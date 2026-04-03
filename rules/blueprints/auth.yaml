@@ -34,6 +34,11 @@ meta:
     every user out of a system that is otherwise fully operational. These are not exotic failure
     modes. They are the default outcome of treating authentication as a peripheral concern.
 
+    Dependency note: AUTH requires DATA and DATA requires AUTH. This circular dependency is
+    intentional — credentials are stored data (AUTH needs DATA's encryption and storage model),
+    and data access is controlled by identity (DATA needs AUTH's access control model). These two
+    domains are co-evolved concerns, not independently decomposable layers.
+
     Scope note: this blueprint is intentionally broader than user login. It defines four credential
     domains that must remain distinct: end-user authentication, worker or service identity,
     delegated authority for consequential actions, and sandbox-only credentials for digital twins.
@@ -50,7 +55,8 @@ rules:
     description: >
       Phished or stolen user credentials compromise user sessions, personal data,
       and account integrity.
-    links: []
+    links:
+      - {target: 24cd299b632f, rel: depends_on}  # AUTH-P-001 passkey-first-password-never
     deprecated: false
 
   - number: AUTH-T-002
@@ -60,7 +66,8 @@ rules:
     description: >
       Algorithm confusion in token verification (e.g., alg:none or HS256
       substitution) allows forged tokens to be accepted.
-    links: []
+    links:
+      - {target: 0ce2a38691c6, rel: depends_on}  # AUTH-P-009 algorithm-pinned-not-negotiated
     deprecated: false
 
   - number: AUTH-T-003
@@ -70,7 +77,8 @@ rules:
     description: >
       A compromised admin account exposes all user data, system configuration,
       and encryption keys.
-    links: []
+    links:
+      - {target: 0962b79e682e, rel: depends_on}  # AUTH-P-007 no-single-actor-authorizes-privileged-operations
     deprecated: false
 
   - number: AUTH-T-004
@@ -81,7 +89,9 @@ rules:
       A rogue AI agent exceeding its authorized scope can access customer records,
       gain write access to production entity types, or steal other agents'
       credentials.
-    links: []
+    links:
+      - {target: adff78a52d6d, rel: depends_on}  # AUTH-P-003 agent-credentials-scoped-and-short-lived
+      - {target: fe40f06bf5c2, rel: depends_on}  # AUTH-P-004 credential-domains-stay-separate
     deprecated: false
 
   - number: AUTH-T-005
@@ -91,7 +101,9 @@ rules:
     description: >
       Replay of intercepted authentication tokens compromises session integrity;
       replayed tokens must not grant access.
-    links: []
+    links:
+      - {target: adff78a52d6d, rel: depends_on}  # AUTH-P-003 agent-credentials-scoped-and-short-lived
+      - {target: b38917607d24, rel: depends_on}  # AUTH-P-005 auth-policy-enforced-through-deterministic-gates
     deprecated: false
 
   - number: AUTH-T-006
@@ -101,7 +113,8 @@ rules:
     description: >
       Credential stuffing or brute-force attacks against login endpoints threaten
       account availability and integrity.
-    links: []
+    links:
+      - {target: 24cd299b632f, rel: depends_on}  # AUTH-P-001 passkey-first-password-never
     deprecated: false
 
   - number: AUTH-T-007
@@ -111,7 +124,8 @@ rules:
     description: >
       A single insider unilaterally approving a privileged operation can compromise
       root key material, bulk data exports, and key rotation.
-    links: []
+    links:
+      - {target: 0962b79e682e, rel: depends_on}  # AUTH-P-007 no-single-actor-authorizes-privileged-operations
     deprecated: false
 
   - number: AUTH-T-008
@@ -121,7 +135,8 @@ rules:
     description: >
       An external authentication provider outage locks users out of an otherwise
       operational system.
-    links: []
+    links:
+      - {target: 701fb5c194b8, rel: depends_on}  # AUTH-P-008 authentication-is-self-hosted
     deprecated: false
 
   - number: AUTH-T-009
@@ -131,7 +146,8 @@ rules:
     description: >
       Session token exposed via client-side script (XSS exfiltration); tokens
       must not be readable by JavaScript.
-    links: []
+    links:
+      - {target: 98659756871c, rel: depends_on}  # AUTH-P-002 tokens-opaque-to-browsers
     deprecated: false
 
   - number: AUTH-T-010
@@ -141,7 +157,8 @@ rules:
     description: >
       Agent credential leaked in logs or error output; blast radius must be
       bounded by scope and TTL.
-    links: []
+    links:
+      - {target: adff78a52d6d, rel: depends_on}  # AUTH-P-003 agent-credentials-scoped-and-short-lived
     deprecated: false
 
   # ── Principles ───────────────────────────────────────────────────────────────

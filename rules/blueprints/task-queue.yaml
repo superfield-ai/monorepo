@@ -153,7 +153,7 @@ rules:
       UPDATE is the sole arbitration mechanism.
     links:
       - {target: 0d888d484349, rel: mitigates}  # TQ-T-001 stale-claim-allows-duplicate-execution
-      - {target: ab32dbdcf326, rel: refines}     # WORKER-C-003 atomic-task-claim
+      - {target: ab32dbdcf326, rel: depends_on}  # WORKER-C-003 atomic-task-claim
     deprecated: false
 
   - number: TQ-P-002
@@ -298,7 +298,7 @@ rules:
     links:
       - {target: 0d888d484349, rel: mitigates}  # TQ-T-001 stale-claim-allows-duplicate-execution
       - {target: 989f89ed43f6, rel: refines}     # TQ-P-004 bounded-retry-with-dead-letter
-      - {target: 56ad6f7154f6, rel: refines}     # WORKER-C-016 task-retry-after-crash
+      - {target: 56ad6f7154f6, rel: depends_on}  # WORKER-C-016 task-retry-after-crash
     deprecated: false
 
   - number: TQ-D-004

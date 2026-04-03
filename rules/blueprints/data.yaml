@@ -47,6 +47,11 @@ meta:
     available locally via Docker Compose from day one and on any managed PostgreSQL service in
     production. There is no architecture to migrate away from.
 
+    Dependency note: DATA requires AUTH and AUTH requires DATA. This circular dependency is
+    intentional — data access control depends on identity (DATA needs AUTH's credential model),
+    and credentials are stored data (AUTH needs DATA's encryption and storage model). These two
+    domains are co-evolved concerns, not independently decomposable layers.
+
 rules:
   # ── Threats ──────────────────────────────────────────────────────────────
 

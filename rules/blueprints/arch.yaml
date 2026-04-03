@@ -35,7 +35,8 @@ rules:
       Server-side code imported into the browser bundle exposes server secrets,
       Node APIs, and database access to the client. Runtime separation must
       prevent any server module from being reachable by client import paths.
-    links: []
+    links:
+      - {target: 0fa329015368, rel: depends_on}  # ARCH-P-001 boundaries-are-physical-not-conceptual
     deprecated: false
 
   - number: ARCH-T-002
@@ -45,7 +46,8 @@ rules:
     description: >
       Browser-side code executed on the server violates the security boundary.
       Untrusted client logic must not run in a trusted server context.
-    links: []
+    links:
+      - {target: 0fa329015368, rel: depends_on}  # ARCH-P-001 boundaries-are-physical-not-conceptual
     deprecated: false
 
   - number: ARCH-T-003
@@ -56,7 +58,8 @@ rules:
       An agent places new code in the wrong directory, breaking structural
       consistency. The directory tree must unambiguously encode where each type
       of code belongs.
-    links: []
+    links:
+      - {target: 5aa848649c8f, rel: depends_on}  # ARCH-P-002 directory-tree-is-architecture-diagram
     deprecated: false
 
   - number: ARCH-T-004
@@ -66,7 +69,8 @@ rules:
     description: >
       Shared types drift between client and server, breaking contract integrity.
       A single source of truth for data shapes must exist and be enforced.
-    links: []
+    links:
+      - {target: ccd33c7dd2c2, rel: depends_on}  # ARCH-P-004 types-shared-logic-not
     deprecated: false
 
   - number: ARCH-T-005
@@ -77,7 +81,8 @@ rules:
       An agent adds a dependency for a trivial function. Each dependency is an
       ongoing maintenance and security liability; dependency minimalism must be
       enforced.
-    links: []
+    links:
+      - {target: 9be37f247b72, rel: depends_on}  # ARCH-P-003 dependencies-are-liabilities
     deprecated: false
 
   - number: ARCH-T-006
@@ -88,7 +93,8 @@ rules:
       A dependency has a deep transitive tree that introduces vulnerabilities.
       The total dependency surface must be auditable and minimal to preserve
       supply chain integrity.
-    links: []
+    links:
+      - {target: 9be37f247b72, rel: depends_on}  # ARCH-P-003 dependencies-are-liabilities
     deprecated: false
 
   - number: ARCH-T-007
@@ -99,7 +105,8 @@ rules:
       An agent generates a new package or service without clear boundaries.
       New packages must have explicit responsibilities that do not overlap with
       existing ones.
-    links: []
+    links:
+      - {target: 5aa848649c8f, rel: depends_on}  # ARCH-P-002 directory-tree-is-architecture-diagram
     deprecated: false
 
   - number: ARCH-T-008
@@ -109,7 +116,8 @@ rules:
     description: >
       API contracts change without updating consumers. API inputs and outputs
       must be validated against actual production schemas to maintain type safety.
-    links: []
+    links:
+      - {target: ccd33c7dd2c2, rel: depends_on}  # ARCH-P-004 types-shared-logic-not
     deprecated: false
 
   - number: ARCH-T-009
@@ -119,7 +127,8 @@ rules:
     description: >
       Monorepo structure becomes too deep or too flat to navigate. An agent must
       be able to locate any component within seconds by reading the directory tree.
-    links: []
+    links:
+      - {target: c4b55c6bb7a0, rel: depends_on}  # ARCH-P-005 simplicity-scales-cleverness-does-not
     deprecated: false
 
   # ── Principles ───────────────────────────────────────────────────────────────
