@@ -276,7 +276,7 @@ rules:
       (httpGet, path: /health/live, period: 10s, failureThreshold: 3).
       If this fails, the process is deadlocked and should be restarted.
     links:
-      - {target: 1a2b3c4d5e6f, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
+      - {target: 9074d442cfb5, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
       - {target: f1a2b3c4d5e6, rel: implements}  # DEPLOY-C-030 liveness-check-configured
     deprecated: false
 
@@ -292,7 +292,7 @@ rules:
       failureThreshold: 3). Failure removes the pod from the Service
       endpoints without restarting it.
     links:
-      - {target: 1a2b3c4d5e6f, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
+      - {target: 9074d442cfb5, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
       - {target: a3b4c5d6e7f8, rel: implements}  # DEPLOY-C-031 readiness-check-configured
     deprecated: false
 
@@ -310,7 +310,7 @@ rules:
       via tokio::join! with individual timeouts (default 2s per check).
       Used by the rollout health gate — failure triggers eager rollback.
     links:
-      - {target: 1a2b3c4d5e6f, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
+      - {target: 9074d442cfb5, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
       - {target: b4c5d6e7f8a9, rel: implements}  # DEPLOY-C-032 deep-health-check-implemented
       - {target: d65e70a5425b, rel: implements}  # DEPLOY-C-020 health-check-includes-dependencies
       - {target: 98a04633e13c, rel: implements}  # DEPLOY-C-009 health-endpoint-returns-200
@@ -328,7 +328,7 @@ rules:
       query, and worker job submission (if applicable). Returns exit 0 on
       success, exit 1 on any failure. Used by CI after each rollout phase.
     links:
-      - {target: 1a2b3c4d5e6f, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
+      - {target: 9074d442cfb5, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
       - {target: c5d6e7f8a9b0, rel: implements}  # DEPLOY-C-033 smoke-test-suite-exists
     deprecated: false
 
@@ -361,7 +361,7 @@ rules:
       job loading fixtures) from being killed by the liveness probe before
       startup completes.
     links:
-      - {target: 1a2b3c4d5e6f, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
+      - {target: 9074d442cfb5, rel: implements}  # DEPLOY-P-015 health-check-taxonomy
       - {target: f1a2b3c4d5e6, rel: implements}  # DEPLOY-C-030 liveness-check-configured
       - {target: a3b4c5d6e7f8, rel: implements}  # DEPLOY-C-031 readiness-check-configured
     deprecated: false

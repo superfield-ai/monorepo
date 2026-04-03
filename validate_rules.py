@@ -2,6 +2,7 @@
 """Validate the YAML rule system."""
 import yaml
 import glob
+import os
 import sys
 from collections import defaultdict
 
@@ -20,8 +21,8 @@ def fail(msg):
 # 1. Parse all YAML files
 print("=== 1. YAML Parsing ===")
 all_files = sorted(
-    glob.glob(f"{RULES_DIR}/blueprints/*.yaml") +
-    glob.glob(f"{RULES_DIR}/implementations/*.yaml")
+    glob.glob(os.path.join(RULES_DIR, "blueprints", "*.yaml")) +
+    glob.glob(os.path.join(RULES_DIR, "implementations", "**", "*.yaml"), recursive=True)
 )
 file_data = {}
 parse_errors = []
@@ -131,7 +132,7 @@ in_source_not_graph = valid_hashes - graph_hashes
 
 if in_graph_not_source:
     fail(f"{len(in_graph_not_source)} nodes in graph.yaml but not in source files")
-    for h in sorted(in_graph_not_source)[:20]:
+    for h in sorted(in_graph_not_source, key=str)[:20]:
         node = graph["nodes"][h]
         print(f"    {h}: {node[0]}")
 else:
@@ -139,7 +140,7 @@ else:
 
 if in_source_not_graph:
     fail(f"{len(in_source_not_graph)} nodes in source files but not in graph.yaml")
-    for h in sorted(in_source_not_graph)[:20]:
+    for h in sorted(in_source_not_graph, key=str)[:20]:
         locs = all_hashes[h]
         print(f"    {h}: {locs[0][1]} (in {locs[0][0].split('/')[-1]})")
 else:

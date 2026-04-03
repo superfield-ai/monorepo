@@ -150,11 +150,11 @@ rules:
       rollback capability.
     links:
       - {target: 4913a0616eea, rel: depends_on}
-      - {target: 30358b6f4470, rel: depends_on}
+      - {target: 11c0e2d55a91, rel: depends_on}
     deprecated: false
 
   - number: DEPLOY-T-010
-    hash: "a1b2c3d4e5f6"
+    hash: "e4658de66b1c"
     name: migration-applied-rollback-destroys-data
     type: threat
     description: >
@@ -167,6 +167,51 @@ rules:
     links:
       - {target: 7c658e789c07, rel: depends_on}
       - {target: b1d2e3f4a5c6, rel: depends_on}
+    deprecated: false
+
+  - number: DEPLOY-T-011
+    hash: "82fc909784a1"
+    name: bootstrap-access-persists-after-init
+    type: threat
+    description: >
+      The initial bootstrap path remains available after cluster
+      initialization. If root SSH or an equivalent unrestricted admin path is
+      left enabled, a leaked key or host compromise becomes a full control-plane
+      compromise. Bootstrap access must be reduced to the minimum emergency path
+      and disabled by default once the orchestration service is initialized.
+    links:
+      - {target: f28913ace8fa, rel: depends_on}
+      - {target: 4287f5044d5c, rel: depends_on}
+    deprecated: false
+
+  - number: DEPLOY-T-012
+    hash: "efc8f546e66d"
+    name: static-control-plane-credentials
+    type: threat
+    description: >
+      Deployment or rollout credentials are long-lived and reused across
+      multiple operations. A leaked kubeconfig, bearer token, or admin API
+      credential gives an attacker indefinite access to patch workloads or
+      inspect secrets. Control-plane credentials must be narrow-scoped,
+      short-lived, and minted per operation.
+    links:
+      - {target: d26fa22ea001, rel: depends_on}
+      - {target: 76b51b494ba9, rel: depends_on}
+    deprecated: false
+
+  - number: DEPLOY-T-013
+    hash: "1013d41580f1"
+    name: control-plane-exposed-outside-trusted-boundary
+    type: threat
+    description: >
+      The orchestration control plane is reachable from arbitrary public
+      networks rather than only from trusted network boundaries. Exposed
+      control-plane endpoints expand the attack surface for credential
+      guessing, control-plane CVEs, and reconnaissance. Rollout access must
+      traverse a trusted private path or an equivalently constrained boundary.
+    links:
+      - {target: d04312f3a350, rel: depends_on}
+      - {target: ca63c71ed4a6, rel: depends_on}
     deprecated: false
 
   # ---------------------------------------------------------------------------
@@ -298,7 +343,7 @@ rules:
       - {target: 7c658e789c07, rel: depends_on}
       - {target: b08792cb7a13, rel: mitigates}
       - {target: 98a04633e13c, rel: refines}
-      - {target: 1a2b3c4d5e6f, rel: refines}
+      - {target: 9074d442cfb5, rel: refines}
     deprecated: false
 
   - number: DEPLOY-P-010
@@ -315,7 +360,7 @@ rules:
       If a migration makes rollback impossible, the release must be corrected
       forward with a new migration, not reverted.
     links:
-      - {target: a1b2c3d4e5f6, rel: mitigates}
+      - {target: e4658de66b1c, rel: mitigates}
       - {target: 7c658e789c07, rel: refines}
       - {target: 4913a0616eea, rel: refines}
     deprecated: false
@@ -368,14 +413,15 @@ rules:
       recovery material for the environment; it is never stored on the host.
       During initial cluster bootstrapping (the one permitted SSH step), the
       administrator derives the root key from the mnemonic and provisions it
-      into the k3s EncryptionConfiguration. All Kubernetes Secrets are encrypted
-      at rest using this key. All subsequent operations use the orchestration
-      control API — no SSH access is required or permitted. The private container
-      image registry credential (organization key) is also provisioned as a
-      Kubernetes Secret at this initialization step. The reference orchestration
-      service is k3s — a lightweight, CNCF-certified Kubernetes distribution
-      that ships as a single binary with built-in containerd, networking, and
-      storage.
+      into the orchestration service encryption configuration. All Kubernetes
+      Secrets are encrypted at rest using this key. All subsequent operations
+      use the orchestration control API — no SSH access is required or
+      permitted. The private container image registry credential (organization
+      key) is also provisioned as a Kubernetes Secret at this initialization
+      step. Any reference orchestration service must satisfy the blueprint's
+      non-root invariant in the target topology. If a candidate platform can
+      only run control-plane services as root in that topology, it is not an
+      acceptable deployment substrate.
     links:
       - {target: 584e64645b8f, rel: refines}
       - {target: bd28ad6f0308, rel: refines}
@@ -400,7 +446,7 @@ rules:
     deprecated: false
 
   - number: DEPLOY-P-015
-    hash: "1a2b3c4d5e6f"
+    hash: "9074d442cfb5"
     name: health-check-taxonomy
     type: principle
     description: >
@@ -455,7 +501,7 @@ rules:
     links:
       - {target: 4913a0616eea, rel: refines}
       - {target: b08792cb7a13, rel: mitigates}
-      - {target: 1a2b3c4d5e6f, rel: refines}
+      - {target: 9074d442cfb5, rel: refines}
     deprecated: false
 
   - number: DEPLOY-P-017
@@ -474,7 +520,7 @@ rules:
       accessible before the migration proceeds.
     links:
       - {target: b2c3d4e5f6a1, rel: refines}
-      - {target: a1b2c3d4e5f6, rel: mitigates}
+      - {target: e4658de66b1c, rel: mitigates}
       - {target: b08792cb7a13, rel: mitigates}
     deprecated: false
 
@@ -497,6 +543,65 @@ rules:
     links:
       - {target: e5f6a1b2c3d4, rel: refines}
       - {target: e0bfaa2d54c3, rel: refines}
+    deprecated: false
+
+  - number: DEPLOY-P-019
+    hash: "f28913ace8fa"
+    name: bootstrap-is-one-time-and-hardened
+    type: principle
+    description: >
+      The one permitted bootstrap step is remote, scripted, idempotent, and
+      security-hardening by default. It creates dedicated non-root service
+      accounts for every bootstrap-installed long-running service, locks
+      password login, installs only the minimum required admin keys, applies
+      CIS Level 1 host hardening, and disables routine root login when
+      initialization is complete. Post-init operations are API-driven;
+      bootstrap access is not the day-two operating path. A platform that
+      requires any long-running service to run as root is rejected for that
+      topology.
+    links:
+      - {target: e5f6a1b2c3d4, rel: refines}
+      - {target: 82fc909784a1, rel: mitigates}
+      - {target: 4287f5044d5c, rel: refines}
+      - {target: 508835566e5e, rel: refines}
+      - {target: 2da56c9625cb, rel: refines}
+    deprecated: false
+
+  - number: DEPLOY-P-020
+    hash: "d26fa22ea001"
+    name: control-plane-credentials-are-ephemeral-and-scoped
+    type: principle
+    description: >
+      Every rollout actor uses credentials minted for that specific operation
+      with the smallest scope that can complete it. Automated non-production
+      rollout jobs receive short-lived namespace-scoped credentials. Human
+      production rollouts use an authenticated request path that is likewise
+      time-bounded and attributable. Static shared kubeconfigs or reusable
+      bearer tokens are forbidden.
+    links:
+      - {target: efc8f546e66d, rel: mitigates}
+      - {target: c3d4e5f6a1b2, rel: refines}
+      - {target: d4e5f6a1b2c3, rel: refines}
+      - {target: 76b51b494ba9, rel: refines}
+    deprecated: false
+
+  - number: DEPLOY-P-021
+    hash: "75a275739d63"
+    name: release-publication-is-separate-from-rollout-authorization
+    type: principle
+    description: >
+      Publishing an immutable release artifact and authorizing an environment
+      rollout are separate concerns. A release pipeline may build, sign, and
+      publish images without deploying them anywhere. Each environment retains
+      its own rollout entrypoint, concurrency guard, and authorization policy.
+      This preserves the demo/stage automation model while keeping production
+      rollout as a distinct human decision.
+    links:
+      - {target: 9f4aeb9be1e8, rel: refines}
+      - {target: c3d4e5f6a1b2, rel: refines}
+      - {target: d4e5f6a1b2c3, rel: refines}
+      - {target: d10a89ac4d50, rel: refines}
+      - {target: a79b45957f80, rel: refines}
     deprecated: false
 
   - number: DEPLOY-P-009
@@ -679,7 +784,7 @@ rules:
     deprecated: false
 
   - number: DEPLOY-D-005
-    hash: "a2b3c4d5e6f7"
+    hash: "4ec05df1d55d"
     name: automated-ci-rollouts-to-non-production
     type: design_pattern
     description: >
@@ -710,6 +815,69 @@ rules:
       - {target: c3d4e5f6a1b2, rel: refines}
       - {target: d4e5f6a1b2c3, rel: refines}
       - {target: 765231ae4d6c, rel: refines}
+    deprecated: false
+
+  - number: DEPLOY-D-007
+    hash: "d04312f3a350"
+    name: trusted-control-plane-access-boundary
+    type: design_pattern
+    description: >
+      The orchestration control plane is reachable only through a trusted
+      boundary: a private network, VPN, mTLS-protected service mesh, or
+      self-hosted runner segment dedicated to deployment traffic. Day-two
+      rollout access does not depend on opening root SSH or public cluster
+      admin ports. The path is narrow, attributable, and designed for API
+      calls rather than interactive shell access. Transport authenticity is
+      always verified; certificate or peer identity checks are mandatory on the
+      chosen access path.
+    problem: |
+      CI jobs and operators need to reach the orchestration service, but a broadly exposed control
+      plane creates a standing public attack surface. Reusing the bootstrap SSH path for ordinary
+      rollouts also violates the blueprint's post-init API-only operating model.
+    solution: |
+      Place the rollout entrypoint behind a trusted boundary and send deployment traffic through
+      that path only. Examples include a private VPC network reachable from a self-hosted runner,
+      a WireGuard or Tailscale segment for operators, or a mutually authenticated control-plane
+      endpoint restricted to known clients. The deployment actor talks to the
+      control API or namespace-scoped Kubernetes API over this path; it does
+      not shell into hosts. Whatever transport is chosen must verify the
+      authenticity of the peer endpoint and fail closed on verification errors.
+    tradeoffs: |
+      Private network access requires runner placement, VPN management, or certificate lifecycle
+      work. That complexity is justified because it removes a permanently exposed admin surface and
+      keeps rollout traffic aligned with the control-plane API model.
+    links:
+      - {target: 1013d41580f1, rel: mitigates}
+      - {target: bd28ad6f0308, rel: refines}
+      - {target: ca63c71ed4a6, rel: refines}
+    deprecated: false
+
+  - number: DEPLOY-D-008
+    hash: "e667f78d38de"
+    name: deployment-audit-fanout
+    type: design_pattern
+    description: >
+      Each rollout writes the deployment audit record to more than one durable
+      surface: the canonical deployment audit log, control-plane annotations on
+      the affected workload, and the source platform's deployment event stream.
+      This keeps incident review possible even if one surface is temporarily
+      unavailable or optimized for a different audience.
+    problem: |
+      A single audit sink is fragile. File logs are durable but not convenient in a repository UI.
+      Platform deployment events are convenient but not sufficient as the only source of truth.
+      Control-plane annotations are local to the workload but do not provide historical browsing by
+      themselves.
+    solution: |
+      Treat the structured deployment audit record as canonical, then fan it out to workload
+      annotations and repository deployment events. Every rollout records actor identity, release
+      identifier, environment, outcome, and timestamp in all three places.
+    tradeoffs: |
+      Extra write calls occur on every rollout and the three surfaces must stay schema-compatible.
+      The operational cost is trivial compared with the benefit of having audit data available in
+      both cluster-local and source-control contexts.
+    links:
+      - {target: 5e6f1a2b3c4d, rel: refines}
+      - {target: e7f8a9b0c1d2, rel: refines}
     deprecated: false
 
   # ---------------------------------------------------------------------------
@@ -861,7 +1029,7 @@ rules:
       - {target: 4913a0616eea, rel: refines}
       - {target: f7384a169540, rel: mitigates}
       - {target: cb07dc6a3f20, rel: refines}
-      - {target: e65b8926fb2d, rel: refines}
+      - {target: 76b51b494ba9, rel: refines}
       - {target: e0bfaa2d54c3, rel: refines}
       - {target: d4e5f6a1b2c3, rel: refines}
       - {target: c3d4e5f6a1b2, rel: refines}
@@ -1025,23 +1193,28 @@ rules:
     name: rollback-procedure-tested
     type: checklist
     description: >
-      Rollback procedure tested: revert to previous commit, restart, and
-      verify health.
+      DEPRECATED. Reverting Git commits and restarting processes is not the
+      deployment rollback model. Superseded by DEPLOY-C-045, which validates
+      rollback by re-applying a prior release artifact or image revision
+      through the orchestration control plane.
     links:
       - {target: b08792cb7a13, rel: verifies}
       - {target: 4913a0616eea, rel: verifies}
-    deprecated: false
+      - {target: 11c0e2d55a91, rel: refines}
+    deprecated: true
 
   - number: DEPLOY-C-015
     hash: "e65b8926fb2d"
     name: ci-service-account-kubeconfig
     type: checklist
     description: >
-      CI service account kubeconfig (KUBE_CONFIG) stored in GitHub Secrets,
-      generated via scripts/setup-ci-deployer.sh.
+      DEPRECATED. Storing a reusable CI kubeconfig in GitHub Secrets
+      contradicts the short-lived credential model. Superseded by
+      DEPLOY-C-039 rollout-credentials-short-lived.
     links:
       - {target: 765231ae4d6c, rel: verifies}
-    deprecated: false
+      - {target: 76b51b494ba9, rel: refines}
+    deprecated: true
 
   - number: DEPLOY-C-016
     hash: "e0bfaa2d54c3"
@@ -1184,7 +1357,7 @@ rules:
       demo and stage namespaces only.
     links:
       - {target: d4e5f6a1b2c3, rel: verifies}
-      - {target: a2b3c4d5e6f7, rel: verifies}
+      - {target: 4ec05df1d55d, rel: verifies}
     deprecated: false
 
   - number: DEPLOY-C-028
@@ -1210,7 +1383,7 @@ rules:
       is required on failure.
     links:
       - {target: b2c3d4e5f6a1, rel: verifies}
-      - {target: a1b2c3d4e5f6, rel: verifies}
+      - {target: e4658de66b1c, rel: verifies}
     deprecated: false
 
   - number: DEPLOY-C-030
@@ -1222,7 +1395,7 @@ rules:
       service. The check confirms the process event loop is responsive. It
       does not check dependencies.
     links:
-      - {target: 1a2b3c4d5e6f, rel: verifies}
+      - {target: 9074d442cfb5, rel: verifies}
     deprecated: false
 
   - number: DEPLOY-C-031
@@ -1234,7 +1407,7 @@ rules:
       workload from traffic rotation without restarting it. Confirms startup
       is complete and the process can serve requests.
     links:
-      - {target: 1a2b3c4d5e6f, rel: verifies}
+      - {target: 9074d442cfb5, rel: verifies}
     deprecated: false
 
   - number: DEPLOY-C-032
@@ -1246,7 +1419,7 @@ rules:
       (database, queues, external APIs). Used by rollout health gates and
       monitoring. Failure during rollout triggers eager rollback.
     links:
-      - {target: 1a2b3c4d5e6f, rel: verifies}
+      - {target: 9074d442cfb5, rel: verifies}
       - {target: d65e70a5425b, rel: verifies}
     deprecated: false
 
@@ -1259,7 +1432,7 @@ rules:
       (HTTP request → handler → database → response). Run after each rollout
       phase. Failure triggers eager rollback.
     links:
-      - {target: 1a2b3c4d5e6f, rel: verifies}
+      - {target: 9074d442cfb5, rel: verifies}
       - {target: 2b3c4d5e6f1a, rel: verifies}
     deprecated: false
 
@@ -1312,6 +1485,125 @@ rules:
       environment and confirming automatic restoration.
     links:
       - {target: 2b3c4d5e6f1a, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-038
+    hash: "4287f5044d5c"
+    name: non-root-service-account-owns-orchestrator
+    type: checklist
+    description: >
+      Every bootstrap-installed long-running platform service, including the
+      orchestrator and its supporting daemons, runs under a dedicated non-root
+      OS account. Root is not the routine owner of day-two cluster state, and
+      password login remains locked. If the chosen platform cannot satisfy this
+      invariant in the target topology, that platform choice fails review.
+    links:
+      - {target: f28913ace8fa, rel: verifies}
+      - {target: 82fc909784a1, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-039
+    hash: "76b51b494ba9"
+    name: rollout-credentials-short-lived
+    type: checklist
+    description: >
+      Automated rollout jobs and human rollout entrypoints use credentials with
+      explicit short TTLs. Credentials are minted per operation, scoped to the
+      target environment or namespace, are not stored as reusable admin
+      kubeconfigs or bearer tokens, and have their effective expiry validated
+      against the deployment policy maximum.
+    links:
+      - {target: d26fa22ea001, rel: verifies}
+      - {target: efc8f546e66d, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-040
+    hash: "ca63c71ed4a6"
+    name: control-plane-not-broadly-public
+    type: checklist
+    description: >
+      The orchestration control plane is not reachable from arbitrary public
+      networks. Access is restricted to a trusted runner network, operator VPN,
+      mTLS client set, or equivalent boundary. Public ingress, if any, is
+      narrowed to explicitly approved clients only, and all approved access
+      paths verify transport authenticity through certificate validation,
+      mutually authenticated peers, or an equivalent mechanism.
+    links:
+      - {target: d04312f3a350, rel: verifies}
+      - {target: 1013d41580f1, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-041
+    hash: "d10a89ac4d50"
+    name: rollout-concurrency-serialized-per-environment
+    type: checklist
+    description: >
+      Each environment enforces a single active rollout at a time. Concurrent
+      rollout requests queue or are rejected according to the environment's
+      policy, but they do not mutate workload state in parallel.
+    links:
+      - {target: 4913a0616eea, rel: verifies}
+      - {target: 75a275739d63, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-042
+    hash: "a79b45957f80"
+    name: release-path-separated-from-rollout-paths
+    type: checklist
+    description: >
+      The release workflow can publish artifacts without implicitly deploying
+      them. Demo, stage, and production use distinct rollout entrypoints with
+      environment-specific authorization and trigger rules.
+    links:
+      - {target: 75a275739d63, rel: verifies}
+      - {target: d4e5f6a1b2c3, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-043
+    hash: "508835566e5e"
+    name: admin-key-lifecycle-managed
+    type: checklist
+    description: >
+      Bootstrap tooling validates admin SSH key algorithm and minimum strength,
+      supports explicit rotation and revocation, and prevents removal of the
+      last authorized recovery key without installing a replacement. Acceptable
+      algorithms and strengths are defined by policy and may, for example,
+      permit Ed25519, ECDSA P-256/P-384, or RSA >= 3072 bits.
+    links:
+      - {target: f28913ace8fa, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-044
+    hash: "2da56c9625cb"
+    name: bootstrap-cis-baseline-applied
+    type: checklist
+    description: >
+      The bootstrap script applies CIS Level 1 baseline hardening relevant to
+      the host role: SSH restrictions, unattended security updates, unused
+      service disablement, and security-focused kernel parameter defaults.
+      Concrete settings are policy-defined and may, for example, include
+      restricted SSH auth attempts and grace periods, explicit allowed-user
+      lists, password-login disablement, and disabling unused services such as
+      printing, mDNS, or mail-transfer daemons.
+    links:
+      - {target: f28913ace8fa, rel: verifies}
+    deprecated: false
+
+  - number: DEPLOY-C-045
+    hash: "11c0e2d55a91"
+    name: rollback-via-prior-release-artifact-tested
+    type: checklist
+    description: >
+      Rollback procedure tested by re-applying a prior release artifact or
+      image digest through the orchestration control plane in a non-production
+      environment and verifying health. The procedure does not revert Git
+      history, does not rely on manual host login, and does not run destructive
+      down-migrations.
+    links:
+      - {target: b08792cb7a13, rel: verifies}
+      - {target: 4913a0616eea, rel: verifies}
+      - {target: b2c3d4e5f6a1, rel: verifies}
+      - {target: 75a275739d63, rel: verifies}
     deprecated: false
 
   # ---------------------------------------------------------------------------
@@ -1430,6 +1722,6 @@ rules:
       readiness, and deep health checks serve different consumers and
       trigger different responses.
     links:
-      - {target: 1a2b3c4d5e6f, rel: contradicts}
+      - {target: 9074d442cfb5, rel: contradicts}
       - {target: 98a04633e13c, rel: contradicts}
     deprecated: false

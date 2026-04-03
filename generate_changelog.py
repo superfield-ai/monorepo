@@ -14,6 +14,7 @@ Outputs:
     - Appends it to rules/changelog.yaml
     - Exits non-zero if number reuse is detected
 """
+import fnmatch
 import glob
 import os
 import subprocess
@@ -24,7 +25,15 @@ from datetime import date
 
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CHANGELOG_PATH = os.path.join(RULES_DIR, "changelog.yaml")
-RULE_GLOBS = ["blueprints/*.yaml", "implementations/*.yaml"]
+RULE_GLOBS = ["blueprints/*.yaml", "implementations/**/*.yaml"]
+
+
+def is_rule_file(relpath: str) -> bool:
+    """Return True when the repo-relative path is a rule YAML file."""
+    if not relpath.startswith("rules/"):
+        return False
+    candidate = relpath[len("rules/"):]
+    return any(fnmatch.fnmatch(candidate, pattern) for pattern in RULE_GLOBS)
 
 
 def parse_rules_from_text(text: str) -> dict:
@@ -47,46 +56,47 @@ def get_base_rules(base_branch: str) -> dict:
     """Read all rule files from the base branch via git show."""
     rules = {}  # hash -> rule_dict
     numbers = {}  # number -> hash
+    rules_by_number = {}  # number -> rule_dict
 
-    for pattern in RULE_GLOBS:
-        # List matching files in the base branch
+    try:
+        ls_output = subprocess.check_output(
+            ["git", "ls-tree", "-r", "--name-only", base_branch, "rules"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except subprocess.CalledProcessError:
+        ls_output = ""
+
+    for fpath in ls_output.splitlines():
+        if not fpath or not is_rule_file(fpath):
+            continue
         try:
-            ls_output = subprocess.check_output(
-                ["git", "ls-tree", "-r", "--name-only", base_branch, f"rules/{pattern}"],
+            content = subprocess.check_output(
+                ["git", "show", f"{base_branch}:{fpath}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
-            ).strip()
+            )
         except subprocess.CalledProcessError:
             continue
+        file_rules = parse_rules_from_text(content)
+        for h, rule in file_rules.items():
+            rules[h] = rule
+            num = rule.get("number")
+            if num:
+                numbers[num] = h
+                rules_by_number[num] = rule
 
-        for fpath in ls_output.splitlines():
-            if not fpath:
-                continue
-            try:
-                content = subprocess.check_output(
-                    ["git", "show", f"{base_branch}:{fpath}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except subprocess.CalledProcessError:
-                continue
-            file_rules = parse_rules_from_text(content)
-            for h, rule in file_rules.items():
-                rules[h] = rule
-                num = rule.get("number")
-                if num:
-                    numbers[num] = h
-
-    return rules, numbers
+    return rules, numbers, rules_by_number
 
 
 def get_current_rules() -> dict:
     """Read all rule files from the current working tree."""
     rules = {}
     numbers = {}
+    rules_by_number = {}
 
     for pattern in RULE_GLOBS:
-        for fpath in sorted(glob.glob(os.path.join(RULES_DIR, pattern))):
+        for fpath in sorted(glob.glob(os.path.join(RULES_DIR, pattern), recursive=True)):
             with open(fpath) as fh:
                 file_rules = parse_rules_from_text(fh.read())
             for h, rule in file_rules.items():
@@ -94,18 +104,42 @@ def get_current_rules() -> dict:
                 num = rule.get("number")
                 if num:
                     numbers[num] = h
+                    rules_by_number[num] = rule
 
-    return rules, numbers
+    return rules, numbers, rules_by_number
 
 
-def diff_rules(base_rules, base_numbers, current_rules, current_numbers):
+def diff_rules(base_rules, base_numbers, base_rules_by_number, current_rules, current_numbers, current_rules_by_number):
     """Compute the diff between base and current rule sets."""
     base_hashes = set(base_rules.keys())
     current_hashes = set(current_rules.keys())
+    hash_repairs = {}
+
+    for num, base_hash in base_numbers.items():
+        curr_hash = current_numbers.get(num)
+        if not curr_hash or curr_hash == base_hash:
+            continue
+
+        base_rule = base_rules_by_number.get(num)
+        curr_rule = current_rules_by_number.get(num)
+        if not base_rule or not curr_rule:
+            continue
+
+        # Allow corrective hash changes for the same semantic rule identity.
+        if (
+            base_rule.get("number") == curr_rule.get("number")
+            and base_rule.get("name") == curr_rule.get("name")
+            and base_rule.get("type") == curr_rule.get("type")
+        ):
+            hash_repairs[num] = (base_hash, curr_hash)
 
     added_hashes = current_hashes - base_hashes
     removed_hashes = base_hashes - current_hashes
     common_hashes = base_hashes & current_hashes
+
+    for old_hash, new_hash in hash_repairs.values():
+        added_hashes.discard(new_hash)
+        removed_hashes.discard(old_hash)
 
     added = []
     for h in sorted(added_hashes, key=lambda h: current_rules[h].get("number", "")):
@@ -164,9 +198,32 @@ def diff_rules(base_rules, base_numbers, current_rules, current_numbers):
                 "fields": changes,
             })
 
+    for num, (old_hash, new_hash) in sorted(hash_repairs.items()):
+        base = base_rules_by_number[num]
+        curr = current_rules_by_number[num]
+        changes = ["hash"]
+        if base.get("description", "").strip() != curr.get("description", "").strip():
+            changes.append("description")
+        if base.get("links") != curr.get("links"):
+            changes.append("links")
+        if base.get("name") != curr.get("name"):
+            changes.append("name")
+        if base.get("type") != curr.get("type"):
+            changes.append("type")
+
+        modified.append({
+            "action": "modified",
+            "number": curr.get("number"),
+            "name": curr.get("name"),
+            "hash": new_hash,
+            "fields": changes,
+        })
+
     # Check for number reuse (append-only invariant)
     reused = []
     for num, curr_hash in current_numbers.items():
+        if num in hash_repairs:
+            continue
         if num in base_numbers and base_numbers[num] != curr_hash:
             reused.append({
                 "number": num,
@@ -207,14 +264,14 @@ def main():
     base_branch = sys.argv[1] if len(sys.argv) > 1 else "main"
 
     print(f"Diffing rules against '{base_branch}'...")
-    base_rules, base_numbers = get_base_rules(base_branch)
-    current_rules, current_numbers = get_current_rules()
+    base_rules, base_numbers, base_rules_by_number = get_base_rules(base_branch)
+    current_rules, current_numbers, current_rules_by_number = get_current_rules()
 
     if not base_rules:
         print(f"No rules found in '{base_branch}'. This may be the initial import.")
 
     added, removed, modified, newly_deprecated, reused = diff_rules(
-        base_rules, base_numbers, current_rules, current_numbers
+        base_rules, base_numbers, base_rules_by_number, current_rules, current_numbers, current_rules_by_number
     )
 
     # Report number reuse violations

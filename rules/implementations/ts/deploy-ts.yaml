@@ -272,14 +272,18 @@ rules:
   # ---------------------------------------------------------------------------
   - number: IMPL-DEPLOY-021
     hash: "3ebf2cc8637b"
-    name: k3s-self-hosted
+    name: rootless-orchestrator-selection
     type: implementation
     description: >
-      k3s adopted as lightweight, CNCF-certified Kubernetes distribution.
-      Single-binary orchestration with built-in containerd, CNI, and KMS
-      support. Self-hosted on single-node clusters.
+      Select an orchestration substrate that can run all long-running platform
+      services unprivileged in the target topology. If evaluating k3s, use it
+      only where its rootless mode constraints fit the deployment shape;
+      otherwise choose a different rootless-capable distribution or a managed
+      control plane.
     links:
       - {target: "e889c6c25ede", rel: implements}  # DEPLOY-A-002 kubernetes-enterprise-deployment
+      - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
+      - {target: "4287f5044d5c", rel: implements}  # DEPLOY-C-038 non-root-service-account-owns-orchestrator
     deprecated: false
 
   - number: IMPL-DEPLOY-022
@@ -318,4 +322,145 @@ rules:
     links:
       - {target: "9d33a458e91a", rel: implements}  # DEPLOY-P-002 no-incremental-hot-reloading-dev-servers
       - {target: "2a5c123b62fc", rel: implements}  # DEPLOY-X-001 hybrid-environments
+    deprecated: false
+
+  # ---------------------------------------------------------------------------
+  # Bootstrap and Rollout Hardening
+  # ---------------------------------------------------------------------------
+  - number: IMPL-DEPLOY-025
+    hash: "a93736f26369"
+    name: bootstrap-service-account-ownership
+    type: implementation
+    description: >
+      init-host.sh creates dedicated service accounts for every bootstrap-
+      installed long-running service, locks password auth, installs only
+      approved admin keys, and transfers orchestration state directories to
+      those accounts during bootstrap. If any required service cannot run
+      unprivileged on the chosen platform, bootstrap fails rather than falling
+      back to root-owned daemons.
+    links:
+      - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
+      - {target: "4287f5044d5c", rel: implements}  # DEPLOY-C-038 non-root-service-account-owns-orchestrator
+    deprecated: false
+
+  - number: IMPL-DEPLOY-026
+    hash: "11b2b280d55d"
+    name: bootstrap-script-disables-routine-root-access
+    type: implementation
+    description: >
+      init-host.sh uses the one permitted bootstrap SSH session to initialize
+      the host, then disables routine root login, locks password-based access,
+      and documents an explicit emergency recovery path rather than leaving root
+      as the default day-two operating user.
+    links:
+      - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
+      - {target: "82fc909784a1", rel: implements}  # DEPLOY-T-011 bootstrap-access-persists-after-init
+      - {target: "bd28ad6f0308", rel: implements}  # DEPLOY-C-019 zero-manual-ssh-steps-post-init
+    deprecated: false
+
+  - number: IMPL-DEPLOY-027
+    hash: "791d16c0d740"
+    name: private-runner-control-plane-access
+    type: implementation
+    description: >
+      Non-production rollout workflows run from a self-hosted or ephemeral
+      runner attached to the trusted deployment network. The runner reaches the
+      control plane over the private path or mTLS-protected boundary instead of
+      exposing the cluster admin interface to arbitrary public runners.
+    links:
+      - {target: "d04312f3a350", rel: implements}  # DEPLOY-D-007 trusted-control-plane-access-boundary
+      - {target: "ca63c71ed4a6", rel: implements}  # DEPLOY-C-040 control-plane-not-broadly-public
+      - {target: "bd28ad6f0308", rel: implements}  # DEPLOY-C-019 zero-manual-ssh-steps-post-init
+    deprecated: false
+
+  - number: IMPL-DEPLOY-028
+    hash: "5309be7aa7ff"
+    name: tokenrequest-scoped-rollout-credentials
+    type: implementation
+    description: >
+      Rollout jobs mint short-lived namespace-scoped Kubernetes credentials at
+      job start via the TokenRequest API or an equivalent control-plane token
+      broker. The workflow validates the returned expiration timestamp or token
+      claims and fails if the effective lifetime exceeds the deployment policy
+      maximum. Credentials expire automatically and are never stored as
+      reusable admin kubeconfigs in CI secrets.
+    links:
+      - {target: "d26fa22ea001", rel: implements}  # DEPLOY-P-020 control-plane-credentials-are-ephemeral-and-scoped
+      - {target: "76b51b494ba9", rel: implements}  # DEPLOY-C-039 rollout-credentials-short-lived
+    deprecated: false
+
+  - number: IMPL-DEPLOY-029
+    hash: "acaddbb18aae"
+    name: separate-release-and-rollout-entrypoints
+    type: implementation
+    description: >
+      The repository defines separate entrypoints for release publication and
+      environment rollout. Release automation builds, signs, and publishes the
+      image. Demo and stage rollouts run through environment-specific workflows
+      with concurrency guards. Production rollout uses a distinct human-invoked
+      control-plane command or service entrypoint.
+    links:
+      - {target: "75a275739d63", rel: implements}  # DEPLOY-P-021 release-publication-is-separate-from-rollout-authorization
+      - {target: "d10a89ac4d50", rel: implements}  # DEPLOY-C-041 rollout-concurrency-serialized-per-environment
+      - {target: "a79b45957f80", rel: implements}  # DEPLOY-C-042 release-path-separated-from-rollout-paths
+      - {target: "d5e6f7a2b3c4", rel: implements}  # DEPLOY-C-027 prod-deployment-requires-human-action
+    deprecated: false
+
+  - number: IMPL-DEPLOY-030
+    hash: "adf47b7e310a"
+    name: deployment-audit-fanout-recording
+    type: implementation
+    description: >
+      Each rollout writes the canonical deployment audit record, annotates the
+      affected workload with release metadata, and publishes a repository
+      deployment event carrying the same actor, environment, outcome, and
+      release identifier.
+    links:
+      - {target: "e667f78d38de", rel: implements}  # DEPLOY-D-008 deployment-audit-fanout
+      - {target: "5e6f1a2b3c4d", rel: implements}  # DEPLOY-D-006 deployment-audit-record
+      - {target: "e7f8a9b0c1d2", rel: implements}  # DEPLOY-C-035 deployment-audit-record-written
+    deprecated: false
+
+  - number: IMPL-DEPLOY-031
+    hash: "4ff75ee9bd78"
+    name: bootstrap-admin-key-validation-and-rotation
+    type: implementation
+    description: >
+      init-host.sh validates admin SSH keys before installation, rejects weak
+      RSA keys, supports explicit rotation and revocation operations, and
+      prevents the last recovery key from being removed without a replacement.
+    links:
+      - {target: "508835566e5e", rel: implements}  # DEPLOY-C-043 admin-key-lifecycle-managed
+      - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
+    deprecated: false
+
+  - number: IMPL-DEPLOY-032
+    hash: "2449dd6e90a4"
+    name: bootstrap-cis-hardening-profile
+    type: implementation
+    description: >
+      init-host.sh applies the bootstrap hardening profile: restricted sshd
+      settings, unattended security updates, removal or disablement of unused
+      host services, and security-focused sysctl defaults aligned with the
+      target distribution.
+    links:
+      - {target: "2da56c9625cb", rel: implements}  # DEPLOY-C-044 bootstrap-cis-baseline-applied
+      - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
+    deprecated: false
+
+  - number: IMPL-DEPLOY-033
+    hash: "8f5ab3747854"
+    name: rollback-via-prior-image-digest
+    type: implementation
+    description: >
+      The rollback entrypoint re-applies a prior approved image digest or
+      release artifact through the orchestration control plane, waits for
+      health, and records the rollback as a deployment event. It does not
+      revert Git history, log into hosts, or attempt destructive schema
+      downgrades.
+    links:
+      - {target: "11c0e2d55a91", rel: implements}  # DEPLOY-C-045 rollback-via-prior-release-artifact-tested
+      - {target: "4913a0616eea", rel: implements}  # DEPLOY-P-008 rollouts-are-ordered-and-health-gated
+      - {target: "b2c3d4e5f6a1", rel: implements}  # DEPLOY-P-010 migrations-are-forward-only
+      - {target: "75a275739d63", rel: implements}  # DEPLOY-P-021 release-publication-is-separate-from-rollout-authorization
     deprecated: false
