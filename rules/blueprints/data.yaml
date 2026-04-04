@@ -822,6 +822,79 @@ rules:
       - {target: 3b73081ac738, rel: depends_on}
     deprecated: false
 
+  - number: DATA-D-015
+    hash: 4fc0f92e5f53
+    name: client-side-encryption-pattern
+    type: design_pattern
+    description: >
+      User-controlled client-side encryption: the server never sees plaintext for designated
+      fields. The decryption key lives only with the authenticated user — derived from their
+      password via PBKDF2 or stored as a non-extractable WebCrypto keypair in the browser. The
+      server stores only ciphertext. This pattern layers on top of the existing server-held
+      ENCRYPTION_MASTER_KEY model (DATA-P-002 layer 4). It is appropriate for V3+ when the
+      threat model requires protection against compromised application servers, not just
+      compromised databases. Data that must be server-searchable, server-aggregatable, or
+      server-inspectable (analytics, audit log content, full-text search) cannot use this
+      pattern without a hybrid approach (see DATA-D-016 blind indexing). Key recovery requires
+      explicit UX: when a user loses their password, client-encrypted data is unrecoverable
+      unless a key escrow or recovery policy is in place. Key rotation (re-encryption) must
+      occur on password change. API keys are already stored as irreversible SHA-256 hashes and
+      are not candidates for this pattern.
+    problem: |
+      Server-side field-level encryption protects against compromised database credentials but not
+      against a compromised application server — the server holds ENCRYPTION_MASTER_KEY and can
+      decrypt any field at any time. For high-sensitivity data (customer PII in regulated contexts),
+      the threat model may require that even the server cannot read plaintext.
+    solution: |
+      The browser derives an encryption key from the user's password (PBKDF2) or generates a
+      non-extractable WebCrypto keypair. Sensitive fields are encrypted in the browser before
+      transmission. The server stores ciphertext and cannot decrypt. Decryption occurs only in
+      the authenticated user's browser session. The server-side ENCRYPTION_MASTER_KEY model remains
+      for fields that require server-side processing.
+    tradeoffs: |
+      Significant complexity: key derivation in the browser, key recovery UX, re-encryption on
+      password change, inability to server-search encrypted fields without blind indexing. Server-side
+      features that require plaintext (analytics aggregation, ML, full-text search) cannot operate on
+      client-encrypted fields. Only appropriate when the threat model and regulatory context justify
+      the complexity — the target user base (restaurant operators, internal staff) may not require
+      this level of protection in V2.
+    links:
+      - {target: 3be027de3daf, rel: refines}
+      - {target: 8b531a730c7d, rel: depends_on}
+    deprecated: false
+
+  - number: DATA-D-016
+    hash: a2724a897352
+    name: blind-indexing-for-encrypted-fields
+    type: design_pattern
+    description: >
+      To preserve server-side searchability for client-encrypted fields, use HMAC-based blind
+      indexes. The client computes HMAC(field_value, blind_index_key) and sends the blind index
+      alongside the ciphertext. The server stores the blind index in a searchable column and
+      the ciphertext in a non-searchable column. Equality queries use the blind index; range
+      queries and full-text search are not supported. The blind index key is derived from the
+      user's password (separate from the encryption key) so the server cannot compute indexes
+      without user participation. For deterministic encryption (same plaintext always produces
+      same ciphertext), the tradeoff is that an attacker who compromises the database can perform
+      frequency analysis on the encrypted column. Blind indexing is appropriate for equality
+      lookups (email, phone number) but not for analytics aggregation or free-text search.
+    problem: |
+      Client-side encryption makes fields opaque to the server. Without an indexing mechanism,
+      the server cannot filter, sort, or search encrypted fields — every query requires downloading
+      all rows and decrypting in the browser, which is infeasible at scale.
+    solution: |
+      HMAC-based blind indexes stored alongside ciphertext. The client computes the index; the
+      server stores and queries it. Equality queries work. Range and full-text queries do not.
+    tradeoffs: |
+      Blind indexes leak equality — an attacker can determine when two rows have the same plaintext
+      value. This is acceptable for fields where equality matching is needed (email lookup) but not
+      for fields where frequency analysis is a meaningful threat. Adds client-side computation and
+      a second derived key to manage.
+    links:
+      - {target: 4fc0f92e5f53, rel: refines}
+      - {target: 3be027de3daf, rel: depends_on}
+    deprecated: false
+
   # ── Architectures ────────────────────────────────────────────────────────
 
   - number: DATA-A-001
@@ -958,6 +1031,83 @@ rules:
       - {target: 95ffe3fd6a11, rel: depends_on}
       - {target: 022223e5985e, rel: depends_on}
       - {target: 11386dd10236, rel: depends_on}
+    deprecated: false
+
+  - number: DATA-A-003
+    hash: 77279ebf396f
+    name: hybrid-encryption-architecture
+    type: architecture
+    description: >
+      Hybrid encryption model for V3+: server-side AES-256-GCM field-level encryption
+      (ENCRYPTION_MASTER_KEY) handles fields that require server-side processing (search,
+      analytics, audit inspection). Client-side encryption (WebCrypto PBKDF2-derived keys)
+      handles high-sensitivity PII fields where the server must not see plaintext. Blind
+      indexes (HMAC-based) enable equality queries on client-encrypted fields without exposing
+      plaintext to the server. API key storage remains SHA-256 hash (irreversible, not a
+      candidate for either model). The two encryption layers coexist within the same entity
+      model — the entity_types registry specifies per-field whether encryption is server-side,
+      client-side, or none, along with the corresponding KMS key ID or blind index
+      configuration. Key recovery: a key escrow policy must be defined before implementation.
+      Users who lose their password lose access to client-encrypted data unless escrowed.
+    diagram: |
+      ┌────────────────────────────────────────────────────────────────────┐
+      │  Browser                                                          │
+      │                                                                   │
+      │  ┌──────────────────────────────────────────────────────────────┐ │
+      │  │  WebCrypto                                                   │ │
+      │  │  ┌─────────────────────┐  ┌───────────────────────────────┐ │ │
+      │  │  │ PBKDF2 key derive   │  │ HMAC blind index compute     │ │ │
+      │  │  │ (from password)     │  │ (from password + field value) │ │ │
+      │  │  └────────┬────────────┘  └──────────────┬────────────────┘ │ │
+      │  │           │ encrypt PII                  │ send index       │ │
+      │  │           ▼                              ▼                  │ │
+      │  │  { ciphertext, blind_index } ──────────────────────────────►│ │
+      │  └──────────────────────────────────────────────────────────────┘ │
+      └──────────────────────────────────┬───────────────────────────────┘
+                                         │ HTTPS
+      ┌──────────────────────────────────▼───────────────────────────────┐
+      │  Application Server                                              │
+      │                                                                  │
+      │  ┌─────────────────────────────────────────────────────────────┐ │
+      │  │  Server-side encryption (ENCRYPTION_MASTER_KEY via KMS)     │ │
+      │  │  Encrypts: searchable PII, analytics-eligible fields       │ │
+      │  │  Stores:   client ciphertext + blind_index as-is           │ │
+      │  └─────────────────────────────────────────────────────────────┘ │
+      │                                                                  │
+      │  entity_types registry: per-field encryption mode                │
+      │    { server_encrypted, client_encrypted, blind_index, none }    │
+      └──────────────────────────────────┬───────────────────────────────┘
+                                         │
+      ┌──────────────────────────────────▼───────────────────────────────┐
+      │  PostgreSQL                                                      │
+      │  ┌──────────────┐  ┌──────────────┐  ┌────────────────────────┐ │
+      │  │ calypso_app  │  │ calypso_     │  │ calypso_audit          │ │
+      │  │ (server +    │  │ analytics    │  │ (server-encrypted only │ │
+      │  │  client      │  │ (server-     │  │  — must be inspectable │ │
+      │  │  ciphertext) │  │  encrypted   │  │  by audit system)      │ │
+      │  └──────────────┘  │  only)       │  └────────────────────────┘ │
+      │                    └──────────────┘                              │
+      └─────────────────────────────────────────────────────────────────┘
+    when_appropriate: |
+      V3+ regulated-industry deployments where the threat model requires protection against
+      compromised application servers, not just compromised databases. Requires: key recovery
+      UX design, key escrow policy, per-field encryption mode in entity_types registry. Not
+      appropriate for V2 (internal staff, restaurant operators) where server-side encryption
+      provides adequate protection. Prerequisites: evaluate blind indexing feasibility for the
+      specific PII fields in use; define key escrow/recovery policy; confirm that the target
+      user base has a threat model justifying the complexity.
+    tradeoffs: |
+      Dual encryption model adds significant complexity: browser key derivation, key recovery UX,
+      re-encryption on password change, blind index management, per-field encryption mode in the
+      registry. Server-side analytics and full-text search cannot operate on client-encrypted
+      fields. The entity_types registry must track which fields use which encryption mode. This is
+      the correct tradeoff only when regulatory or contractual requirements mandate zero-knowledge
+      server-side access to specific PII fields.
+    links:
+      - {target: 3be027de3daf, rel: refines}
+      - {target: 4fc0f92e5f53, rel: refines}
+      - {target: a2724a897352, rel: refines}
+      - {target: c9b045a4c37e, rel: depends_on}
     deprecated: false
 
   # ── Checklist ────────────────────────────────────────────────────────────

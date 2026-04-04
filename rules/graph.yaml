@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1228
+rule_count: 1231
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -155,8 +155,11 @@ nodes:
   ca5f8232e396: [DATA-D-012, pii-scrubbing-log-pipeline, design_pattern, DATA, blueprints/data]
   c5e9baf55574: [DATA-D-013, three-layer-schema-model, design_pattern, DATA, blueprints/data]
   4527709a85b6: [DATA-D-014, migration-file-format, design_pattern, DATA, blueprints/data]
+  4fc0f92e5f53: [DATA-D-015, client-side-encryption-pattern, design_pattern, DATA, blueprints/data]
+  a2724a897352: [DATA-D-016, blind-indexing-for-encrypted-fields, design_pattern, DATA, blueprints/data]
   e58dde384025: [DATA-A-001, three-database-single-instance, architecture, DATA, blueprints/data]
   c9b045a4c37e: [DATA-A-002, multi-tenant-encrypted-platform, architecture, DATA, blueprints/data]
+  77279ebf396f: [DATA-A-003, hybrid-encryption-architecture, architecture, DATA, blueprints/data]
   38d305fb7362: [DATA-C-001, three-databases-provisioned, checklist, DATA, blueprints/data]
   127078d82e9d: [DATA-C-002, three-roles-created, checklist, DATA, blueprints/data]
   90cf3db02e62: [DATA-C-003, property-graph-tables-initialized, checklist, DATA, blueprints/data]
@@ -1475,6 +1478,10 @@ edges:
 - [4527709a85b6, refines, c5e9baf55574]
 - [4527709a85b6, mitigates, 5841f3d1f349]
 - [4527709a85b6, depends_on, 3b73081ac738]
+- [4fc0f92e5f53, refines, 3be027de3daf]
+- [4fc0f92e5f53, depends_on, 8b531a730c7d]
+- [a2724a897352, refines, 4fc0f92e5f53]
+- [a2724a897352, depends_on, 3be027de3daf]
 - [e58dde384025, implements, d7eca61da7e1]
 - [e58dde384025, implements, 2148c73bfc28]
 - [e58dde384025, depends_on, 38d305fb7362]
@@ -1487,6 +1494,10 @@ edges:
 - [c9b045a4c37e, depends_on, 95ffe3fd6a11]
 - [c9b045a4c37e, depends_on, 022223e5985e]
 - [c9b045a4c37e, depends_on, 11386dd10236]
+- [77279ebf396f, refines, 3be027de3daf]
+- [77279ebf396f, refines, 4fc0f92e5f53]
+- [77279ebf396f, refines, a2724a897352]
+- [77279ebf396f, depends_on, c9b045a4c37e]
 - [38d305fb7362, verifies, e58dde384025]
 - [127078d82e9d, verifies, e58dde384025]
 - [90cf3db02e62, verifies, ad20dbdec789]

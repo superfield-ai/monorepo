@@ -137,3 +137,12 @@ entries:
     - TQ-X-005
     - WORKER-D-008
     - WORKER-P-009
+- version: 7
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 3 rules added
+    rules:
+    - DATA-A-003
+    - DATA-D-015
+    - DATA-D-016
