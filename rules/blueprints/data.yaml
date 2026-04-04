@@ -747,6 +747,81 @@ rules:
       - {target: 8069bf079897, rel: depends_on}
     deprecated: false
 
+  - number: DATA-D-013
+    hash: c5e9baf55574
+    name: three-layer-schema-model
+    type: design_pattern
+    description: >
+      All database schema work follows a three-layer model. Layer 1 (init-remote.ts):
+      creates databases, roles, tables, and grants using admin credentials; fully idempotent;
+      runs as a k8s Job during host initialisation. Layer 2 (migrate() in app): runs schema.sql
+      (idempotent DDL) and seeds required entity types at every app startup; no ALTER TABLE, no
+      data backfill. Layer 3 (migrator.ts): versioned, checked ALTER TABLE and data backfill
+      operations following expand-then-contract only; runs as a k8s Job during deployment
+      rollout, never at application startup. The core principle: a migration on a live database
+      must never render the currently deployed application version inoperable, because both old
+      and new versions run simultaneously during rolling updates.
+    problem: |
+      Database schema changes span a wide range of risk: creating initial tables is safe and
+      idempotent, seeding reference data is routine, but ALTER TABLE on a live database with
+      concurrent readers is dangerous. Treating all schema operations uniformly leads to either
+      overly cautious startup (running ALTER TABLEs on every boot) or reckless migrations
+      (running destructive changes without pre/post verification).
+    solution: |
+      Three layers with distinct trust levels and execution contexts. init-remote.ts runs once
+      with admin credentials and verifies the catalogue. migrate() runs on every startup with
+      application credentials and cannot alter structure. migrator.ts runs as a separate Job
+      with privileged credentials, gated by pre-check, post-check, and compatibility
+      verification. Each layer has exactly one responsibility and runs at exactly one point
+      in the lifecycle.
+    tradeoffs: |
+      Three-layer separation means some schema work requires coordination across layers (e.g.
+      adding a new table in init-remote.ts, then seeding its entity types in migrate()). This
+      coordination cost is the price of safety — collapsing the layers loses the ability to
+      reason about what runs when and with what privileges.
+    links:
+      - {target: 5841f3d1f349, rel: mitigates}
+      - {target: 7c658e789c07, rel: refines}
+      - {target: b2c3d4e5f6a1, rel: refines}
+    deprecated: false
+
+  - number: DATA-D-014
+    hash: 4527709a85b6
+    name: migration-file-format
+    type: design_pattern
+    description: >
+      Versioned migration files live in packages/db/migrations/NNN_description.ts. Each file
+      exports id (string), preCheck(sql) (verify DB is in expected state before migration —
+      throw if not), up(sql) (apply migration, must be idempotent), and postCheck(sql) (verify
+      migration had intended effect — throw if not). Every migration file opens with a
+      compatibility comment block with five checkboxes: no column removed/renamed/type-changed
+      that the running version reads; new columns are nullable or carry safe defaults; no
+      constraint or index rejects rows old code writes; data backfill does not acquire blocking
+      locks; rollback path is documented. An unchecked box or missing rollback note is grounds
+      to abort the deploy. The migration runner (packages/db/migrator.ts) is a standalone
+      program not imported by the app server. It connects with DATABASE_URL, creates
+      schema_migrations if missing, runs pending migrations in numeric order (preCheck, up,
+      postCheck, record), and exits non-zero on any failure. A failed postCheck means the
+      migration is not recorded — it can be retried after a fix.
+    problem: |
+      Ad-hoc migration scripts with no pre/post verification run once, succeed or fail silently,
+      and leave the database in an unknown state. Without a compatibility checklist, migrations
+      that break the running application are discovered only during the rolling update.
+    solution: |
+      Structured migration files with mandatory pre-check, post-check, and a human-reviewed
+      compatibility checklist. The runner enforces the check sequence and refuses to record a
+      migration that fails post-check. Deploy agents must read and verify every checkbox before
+      applying the migration Job.
+    tradeoffs: |
+      More ceremony per migration. Every ALTER TABLE requires writing three functions and a
+      compatibility analysis. This overhead is proportional to the risk — ALTER TABLE on a
+      live database is the most dangerous routine operation in the system.
+    links:
+      - {target: c5e9baf55574, rel: refines}
+      - {target: 5841f3d1f349, rel: mitigates}
+      - {target: 3b73081ac738, rel: depends_on}
+    deprecated: false
+
   # ── Architectures ────────────────────────────────────────────────────────
 
   - number: DATA-A-001
@@ -1280,6 +1355,21 @@ rules:
       - {target: 95ffe3fd6a11, rel: depends_on}
     deprecated: false
 
+  - number: DATA-C-036
+    hash: 0c5daf43769f
+    name: migration-compatibility-verified
+    type: checklist
+    description: >
+      Every pending migration file has all five compatibility checkboxes confirmed: no column
+      removed/renamed/type-changed that the running version reads, new columns are nullable or
+      carry safe defaults, no constraint rejects rows old code writes, data backfill does not
+      acquire blocking locks, and rollback path is documented. Deploy agent has read each
+      pending migration file in full before applying the migration Job.
+    links:
+      - {target: 4527709a85b6, rel: verifies}
+      - {target: c5e9baf55574, rel: verifies}
+    deprecated: false
+
   # ── Antipatterns ─────────────────────────────────────────────────────────
 
   - number: DATA-X-001
@@ -1405,4 +1495,19 @@ rules:
     links:
       - {target: 41bebcc94544, rel: contradicts}
       - {target: e929ac34c20d, rel: depends_on}
+    deprecated: false
+
+  - number: DATA-X-010
+    hash: 895b04319399
+    name: migration-at-app-startup
+    type: antipattern
+    description: >
+      Running ALTER TABLE, data backfill, or other destructive schema changes at application
+      startup (inside migrate() or an equivalent boot hook). Application startup runs on every
+      pod restart and cannot be gated by compatibility review. Structural migrations belong in
+      the migration program (migrator.ts), which runs as a separate k8s Job before the rolling
+      update, not during it.
+    links:
+      - {target: c5e9baf55574, rel: contradicts}
+      - {target: 4527709a85b6, rel: contradicts}
     deprecated: false

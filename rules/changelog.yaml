@@ -101,3 +101,16 @@ entries:
     - ENV-T-012
     - ENV-X-012
     - ENV-X-013
+- version: 4
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 7 rules added
+    rules:
+    - DATA-C-036
+    - DATA-D-013
+    - DATA-D-014
+    - DATA-X-010
+    - DEPLOY-C-046
+    - DEPLOY-D-009
+    - DEPLOY-X-009
