@@ -86,3 +86,18 @@ entries:
     rules:
     - DEPLOY-C-014
     - DEPLOY-C-015
+- version: 3
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 9 rules added
+    rules:
+    - ENV-C-026
+    - ENV-C-027
+    - ENV-C-028
+    - ENV-D-007
+    - ENV-D-008
+    - ENV-T-011
+    - ENV-T-012
+    - ENV-X-012
+    - ENV-X-013
