@@ -49,6 +49,15 @@ meta:
     invariants (cursor, journal, idempotent sink) are internal to the runner and independent of
     the dispatch mechanism. What matters is that the invariants hold.
 
+    When dispatched via the task queue, the two systems serve complementary roles: the task queue
+    provides scheduling and coordination (when to run, which worker claims it, retry on failure),
+    while the ETL journal provides crash recovery (where to resume, what was already persisted,
+    whether the source has changed). These are separate concerns — the task queue does not track
+    ETL cursor position, and the ETL journal does not manage worker assignment. A cron-dispatched
+    ETL task uses the task queue's idempotency key to prevent duplicate scheduling within the same
+    window, and uses the ETL journal's cursor to resume from the correct position regardless of
+    how many times the task is retried.
+
 rules:
   # ── Threats ──
 

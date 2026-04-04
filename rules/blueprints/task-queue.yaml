@@ -27,6 +27,14 @@ meta:
     the queue table's schema and the worker's claim-execute-submit lifecycle remain unchanged — only
     the transport layer swaps.
 
+    The dispatch model determines how tasks enter the queue. The API server creates task_queue
+    entries in response to user requests, webhook events, or scheduled triggers — but it never
+    executes CPU-bound work itself. Scheduling is handled externally: cron (pg_cron, OS cron,
+    K8s CronJob) creates task_queue entries on intervals; hooks and webhooks create entries on
+    events. The API server may configure schedules but does not run them. Workers are spawned on
+    demand when tasks exist and no worker is running for that type, or run as persistent poll
+    loops for high-frequency task types.
+
     User stories that motivate this design:
 
     PRIMARY — AI Agent CLI Orchestration: Workers spawn and babysit long-running AI CLI processes
@@ -38,9 +46,19 @@ meta:
     calls to external APIs (AI vendor APIs, internal microservices). The platform orchestrates
     multi-step workflows where each step is an API call with structured input/output.
 
+    PRIMARY — ETL and Scheduled Jobs: Cron-dispatched tasks create task_queue entries at scheduled
+    intervals for ETL workflows, report generation, data cleanup, and other periodic operations.
+    The task queue provides scheduling and coordination; the ETL journal (ETL blueprint) provides
+    crash recovery. These are complementary concerns, not redundant — the task queue says "run this
+    now" while the journal says "resume from where you left off."
+
     SECONDARY — Batch and Analytical Workloads: Analytical tasks (summarization, classification,
     embedding generation) process batches of records by reference, flowing through the same audited,
     access-controlled pipeline as interactive tasks.
+
+    SECONDARY — Document Generation: On-demand or scheduled generation of PDFs, exports, reports.
+    The API server creates a task_queue entry with a reference to the request; the worker generates
+    the artifact and submits it via API.
 
     FUTURE — Streaming and Incremental Results: Users watching long-running tasks see incremental
     progress (streaming CLI output, partial results) without waiting for full completion. The async
@@ -371,6 +389,64 @@ rules:
       - {target: 2d7e6121eb16, rel: mitigates}  # TQ-T-005 priority-inversion-starves-tasks
     deprecated: false
 
+  - number: TQ-D-007
+    hash: 05868a1ea754
+    name: cron-and-hook-dispatch
+    type: design_pattern
+    description: >
+      Tasks enter the queue through two dispatch mechanisms. Cron dispatch: a scheduled trigger
+      (pg_cron, OS cron, K8s CronJob) creates a task_queue entry at a configured interval. The
+      cron trigger calls the API server's task creation endpoint, which validates and inserts the
+      row. Hook dispatch: a webhook receiver or event handler creates a task_queue entry in
+      response to an external event (payment notification, email arrival, repository push). The
+      API server is the sole writer to the task_queue in both cases — cron and hook triggers use
+      the API, not direct database inserts. The API server configures and manages schedules but
+      does not execute the scheduled work.
+    problem: |
+      Without a defined dispatch model, tasks are created ad-hoc by whatever process happens to
+      have database access. Cron jobs that insert directly into the queue bypass validation and
+      audit logging. Webhook handlers that execute work inline block the HTTP response.
+    solution: |
+      All task creation flows through the API server's task creation endpoint, whether triggered
+      by user action, cron, or webhook. The API validates, audits, and inserts. Workers claim and
+      execute. The dispatch mechanism (cron vs hook vs user) is metadata on the task, not a
+      separate code path.
+    tradeoffs: |
+      Cron triggers require network access to the API server, adding a dependency. If the API
+      server is down, cron tasks are not created. This is preferable to cron inserting directly
+      into the database, which would bypass validation.
+    links:
+      - {target: 9a4beaec3954, rel: refines}
+      - {target: 6a18e8f4ff97, rel: mitigates}
+    deprecated: false
+
+  - number: TQ-D-008
+    hash: 611053538f60
+    name: cron-idempotency-key
+    type: design_pattern
+    description: >
+      Cron-dispatched tasks use an idempotency key that includes the scheduled window — e.g.
+      "etl-import:2026-04-04T03:00Z" for an hourly ETL task scheduled at 03:00 UTC. If the cron
+      trigger fires twice within the same window (clock drift, retry, overlapping triggers), the
+      second insert is rejected by the idempotency_key unique constraint. The idempotency key
+      prevents duplicate task creation without requiring the cron trigger to check whether a task
+      already exists.
+    problem: |
+      Cron triggers can fire multiple times for the same scheduled window due to clock drift,
+      trigger retries, or overlapping CronJob pods. Without idempotency, duplicate tasks waste
+      worker capacity and may produce duplicate side effects.
+    solution: |
+      The idempotency key encodes both the task type and the scheduled window. The database's
+      unique constraint on idempotency_key rejects duplicates atomically, without a read-then-write
+      race.
+    tradeoffs: |
+      The cron trigger must know its scheduled window to construct the key. This is straightforward
+      for fixed-interval schedules but requires care for irregular schedules.
+    links:
+      - {target: 05868a1ea754, rel: refines}
+      - {target: d3356916c05d, rel: depends_on}
+    deprecated: false
+
   # ── Architectures ──
 
   - number: TQ-A-001
@@ -570,4 +646,19 @@ rules:
       was disconnected. The polling loop is mandatory; notifications are supplementary.
     links:
       - {target: d3356916c05d, rel: contradicts}  # TQ-P-005 notification-assists-polling-not-replaces
+    deprecated: false
+
+  - number: TQ-X-005
+    hash: 6a18e8f4ff97
+    name: api-server-executes-cpu-bound-work
+    type: antipattern
+    description: >
+      The API server executing CPU-bound work inline — running an ETL pipeline, generating a PDF,
+      or invoking an AI CLI process within an HTTP request handler. CPU-bound work in the request
+      path blocks the event loop (or thread pool), increases response latency for all clients, and
+      makes the operation non-retryable if the request times out. The API server creates a
+      task_queue entry and returns immediately; workers execute the work asynchronously.
+    links:
+      - {target: 1ff01557fc89, rel: contradicts}
+      - {target: 05868a1ea754, rel: contradicts}
     deprecated: false

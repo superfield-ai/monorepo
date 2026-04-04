@@ -126,3 +126,14 @@ entries:
     summary: 1 rules modified
     rules:
     - TEST-D-001
+- version: 6
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 5 rules added
+    rules:
+    - TQ-D-007
+    - TQ-D-008
+    - TQ-X-005
+    - WORKER-D-008
+    - WORKER-P-009

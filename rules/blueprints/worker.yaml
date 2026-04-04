@@ -7,33 +7,40 @@ meta:
     - DATA
     - ENV
   vision: |
-    An AI agent that can write directly to a database is an AI agent that can corrupt data without
-    a human in the loop, without an audit trail, and without the business logic and validation that
-    the application layer enforces. This is not a theoretical risk — it is the inevitable outcome
-    of giving an autonomous process unfettered write access to shared state. The agent will use
-    that access, because it is the path of least resistance to completing its task. Every shortcut
-    the architecture permits will eventually be taken.
+    Workers are the execution model for all asynchronous CPU-bound tasks in Calypso — not just AI
+    workloads. AI agent orchestration (CLI babysitting, vendor API calls) is one category of worker
+    task; ETL workflows, document generation, report compilation, scheduled batch jobs, and any
+    other operation that should not block an HTTP request handler are equally first-class. The API
+    server is HTTP-only: it handles requests, creates task_queue entries, and returns. It never
+    executes CPU-bound work itself.
 
-    Calypso treats agents as first-class service participants with a deliberately constrained
-    capability set. An agent reads from a structured task queue, executes work in its domain —
-    calling AI vendor APIs, invoking vendor CLI tools, applying transformations — and then submits
-    its results to the application's API layer using a delegated user credential. The API layer
-    validates, authorizes, and commits the write exactly as it would for a human-initiated request.
-    The agent is not special. Its writes are subject to the same schema validation, the same access
-    control checks, and the same audit logging as any other request. The agent cannot bypass this
-    path because the database is structurally unreachable from the worker container at the network
-    level.
+    An autonomous process that can write directly to a database is a process that can corrupt data
+    without a human in the loop, without an audit trail, and without the business logic and
+    validation that the application layer enforces. This is not a theoretical risk — it is the
+    inevitable outcome of giving an autonomous process unfettered write access to shared state.
+    The process will use that access, because it is the path of least resistance to completing its
+    task. Every shortcut the architecture permits will eventually be taken.
 
-    This model also separates concerns cleanly. The agent knows how to execute AI work. It does not
-    know how to validate business rules, enforce schema constraints, or make authorization
+    Calypso treats workers as first-class service participants with a deliberately constrained
+    capability set. A worker reads from a structured task queue, executes work in its domain —
+    calling AI vendor APIs, invoking CLI tools, running ETL pipelines, generating documents,
+    applying transformations — and then submits its results to the application's API layer using
+    a delegated user credential. The API layer validates, authorizes, and commits the write exactly
+    as it would for a human-initiated request. The worker is not special. Its writes are subject to
+    the same schema validation, the same access control checks, and the same audit logging as any
+    other request. The worker cannot bypass this path because the database is structurally
+    unreachable from the worker container at the network level.
+
+    This model also separates concerns cleanly. The worker knows how to execute its domain task. It
+    does not know how to validate business rules, enforce schema constraints, or make authorization
     decisions. Those responsibilities belong to the API layer, which has always owned them. Routing
-    agent writes through the API is not bureaucracy — it is a recognition that the agent is good at
-    one thing and should not be trusted to do another.
+    worker writes through the API is not bureaucracy — it is a recognition that the worker is good
+    at one thing and should not be trusted to do another.
 
-    The cost of ignoring this blueprint is an agent-shaped hole in the application's security
-    model. An agent with direct write access can bypass validation, silently corrupt records, act
+    The cost of ignoring this blueprint is a worker-shaped hole in the application's security
+    model. A worker with direct write access can bypass validation, silently corrupt records, act
     on stale reads without conflict detection, and exfiltrate data through any write surface it can
-    reach. These outcomes are not hypothetical. They are the natural consequence of treating agents
+    reach. These outcomes are not hypothetical. They are the natural consequence of treating workers
     as trusted insiders rather than as externally-constrained service participants.
 
 rules:
@@ -291,6 +298,22 @@ rules:
       - {target: f020f72a449a, rel: refines}
     deprecated: false
 
+  - number: WORKER-P-009
+    hash: 1ff01557fc89
+    name: general-purpose-async-execution
+    type: principle
+    description: >
+      Workers handle all async CPU-bound tasks, not just AI workloads. AI agent orchestration
+      (CLI babysitting, vendor API calls) is one category; ETL workflows, document generation,
+      report compilation, and scheduled batch jobs are equally valid worker tasks. The API server
+      is HTTP-only — it handles requests, creates task_queue entries, and returns. It never
+      executes CPU-bound work. This separation ensures the API server's response latency is
+      bounded by I/O, not by worker task duration.
+    links:
+      - {target: 828eead860c0, rel: refines}
+      - {target: 6259fcb38e4b, rel: mitigates}
+    deprecated: false
+
   # ── Design Patterns ──
 
   - number: WORKER-D-001
@@ -511,6 +534,35 @@ rules:
       - {target: f84a99a27579, rel: refines}
       - {target: 6dbf9c26bf09, rel: mitigates}
       - {target: 7bd1b8579f60, rel: mitigates}
+    deprecated: false
+
+  - number: WORKER-D-008
+    hash: 6ce2baacd8ee
+    name: worker-spawning-model
+    type: design_pattern
+    description: >
+      Workers follow one of two spawning models depending on task characteristics. Long-running
+      poll loop: a worker replica runs continuously, polling the task queue at intervals, claiming
+      and executing tasks as they arrive. Appropriate for high-frequency task types where startup
+      cost matters (AI CLI orchestration, ETL runners). Short-running single-task: a worker is
+      spawned on demand (e.g. a k8s Job) to execute a specific task, then exits. Appropriate for
+      infrequent, heavyweight tasks (document generation, batch migration) where idle resource
+      consumption matters. Both models use the same claim-execute-submit lifecycle; the difference
+      is whether the claim loop runs in a persistent process or in a per-task container.
+    problem: |
+      A one-size-fits-all worker model wastes resources: a persistent worker running idle for rare
+      tasks consumes memory and CPU; a per-task spawn for high-frequency tasks incurs container
+      startup overhead on every task.
+    solution: |
+      Two spawning models under the same lifecycle contract. Long-running workers suit frequent
+      tasks. Short-running Jobs suit rare, heavyweight tasks. The task queue and API-mediated write
+      path are identical for both.
+    tradeoffs: |
+      Two operational models to monitor and deploy. The claim-execute-submit contract is shared,
+      so the only divergence is in scheduling and lifecycle management.
+    links:
+      - {target: 1ff01557fc89, rel: refines}
+      - {target: 828eead860c0, rel: refines}
     deprecated: false
 
   # ── Architectures ──
