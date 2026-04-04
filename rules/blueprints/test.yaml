@@ -290,7 +290,11 @@ rules:
       fixtures are committed to the repository and replayed during tests.
       Fixtures are periodically refreshed by re-running the recorder against
       the live API. Stale fixtures are mitigated by scheduled refresh runs and
-      schema drift alerts.
+      schema drift alerts. HTTP interception for both recording and replay uses
+      MSW v2 (Mock Service Worker) at the network transport layer — the
+      recording step uses MSW's passthrough() to capture real traffic, the
+      replay step uses MSW handlers that return fixture data. This ensures the
+      full fetch/Request/Headers/Response code path is exercised in tests.
     problem: |
       Integration tests need realistic API responses, but calling live external APIs on every test
       run is slow, flaky, rate-limited, and may have side effects. Mocking the responses by hand
@@ -300,7 +304,9 @@ rules:
       the full request/response pairs to disk. These "golden" fixtures are committed to the
       repository and replayed during tests. The fixtures are periodically refreshed by re-running
       the recorder against the live API. Tests that use golden fixtures compare actual behavior
-      against known-real behavior.
+      against known-real behavior. MSW v2's setupServer provides the interception layer — recording
+      mode uses passthrough() handlers that capture traffic, replay mode uses handlers that return
+      stored fixture data. The real fetch() call executes through the full code path in both modes.
     tradeoffs: |
       Fixtures become stale if the external API changes and the recorder is not re-run. Stale
       fixtures cause tests to pass while production fails. Mitigation: schedule periodic fixture
@@ -481,6 +487,41 @@ rules:
     links:
       - {target: 7e1f4bd87e6f, rel: refines}
       - {target: 8ff4458283c5, rel: refines}
+    deprecated: false
+
+  - number: TEST-D-008
+    hash: b25f118523ff
+    name: msw-http-interception
+    type: design_pattern
+    description: >
+      HTTP requests to external APIs in tests must be intercepted using MSW v2's Node.js
+      integration (setupServer). MSW patches http.ClientRequest and undici's fetch internals
+      at the transport layer — real fetch() calls execute through the full code path (URL
+      construction, headers, body serialization, content-type handling) before MSW intercepts
+      at the socket level. No vi.fn(), vi.mock(), or global replacements are needed, making
+      this approach conformant with TEST-C-018 (no-mocks). MSW handlers are the test boundary
+      for external HTTP. Alternatives considered and rejected: nock (does not intercept native
+      fetch, only http.ClientRequest), Polly.js (fetch adapter replaces the global, violating
+      TEST-C-018 spirit), Hoverfly/WireMock (standalone proxy processes, heavyweight for unit
+      tests), undici MockAgent (no record/replay, requires dispatcher control).
+    problem: |
+      Tests need to intercept HTTP requests to external APIs without mocking. A custom transport
+      that short-circuits before fetch() is called means the real fetch, Request, Headers, and
+      Response code paths are never exercised — the test validates the fixture system, not the
+      HTTP client code.
+    solution: |
+      MSW v2 intercepts at the network transport layer. The request is fully constructed before
+      interception occurs. Tests exercise the real HTTP client code path. Recording mode uses
+      MSW's passthrough() to capture live traffic; replay mode returns fixture data through MSW
+      handlers. Works with vitest out of the box.
+    tradeoffs: |
+      MSW is an additional dependency. Its interceptor patches internal Node.js networking code,
+      which may break on major Node.js releases. The benefit — exercising the real HTTP client
+      code path in every test — outweighs the maintenance cost.
+    links:
+      - {target: 135eccfbae17, rel: refines}
+      - {target: 757f0cb7f942, rel: depends_on}
+      - {target: 97771e20bb9b, rel: mitigates}
     deprecated: false
 
   # ── Architectures ────────────────────────────────────────────────────────
@@ -1045,4 +1086,20 @@ rules:
     links:
       - {target: db116b037c86, rel: contradicts}
       - {target: 70cc4097e39b, rel: contradicts}
+    deprecated: false
+
+  - number: TEST-X-010
+    hash: 97771e20bb9b
+    name: custom-fetch-bypass
+    type: antipattern
+    description: >
+      Implementing a custom HTTP transport that skips fetch() in test mode — e.g. a fixture
+      replay layer that returns stored responses without calling fetch(), or a test-only HTTP
+      client that short-circuits before the request is constructed. The HTTP client code path
+      (URL construction, header assembly, body serialization, content-type handling) must be
+      exercised in tests. Use network-level interception (MSW) instead of application-level
+      bypass.
+    links:
+      - {target: b25f118523ff, rel: contradicts}
+      - {target: 757f0cb7f942, rel: depends_on}
     deprecated: false

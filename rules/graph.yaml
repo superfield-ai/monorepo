@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1221
+rule_count: 1223
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -626,6 +626,7 @@ nodes:
   e89af6c2f0d3: [TEST-D-005, separate-quality-gate, design_pattern, TEST, blueprints/test]
   a6f272bc5960: [TEST-D-006, ledger-replay-recovery, design_pattern, TEST, blueprints/test]
   9b05a04ba813: [TEST-D-007, digital-twin-lifecycle, design_pattern, TEST, blueprints/test]
+  b25f118523ff: [TEST-D-008, msw-http-interception, design_pattern, TEST, blueprints/test]
   79e2238757ad: [TEST-A-001, single-cluster-sequential-gate, architecture, TEST, blueprints/test]
   298ede0dfa7f: [TEST-A-002, parallel-ci-suites, architecture, TEST, blueprints/test]
   cd574357727a: [TEST-A-003, fixture-refresh-pipeline, architecture, TEST, blueprints/test]
@@ -667,6 +668,7 @@ nodes:
   0dc684f05dd6: [TEST-X-007, tests-after-features, antipattern, TEST, blueprints/test]
   0fc8dd426891: [TEST-X-008, ignored-flakiness, antipattern, TEST, blueprints/test]
   2485ba0453b8: [TEST-X-009, test-environment-shortcuts, antipattern, TEST, blueprints/test]
+  97771e20bb9b: [TEST-X-010, custom-fetch-bypass, antipattern, TEST, blueprints/test]
   103dbdf604b7: [UX-T-001, interface-before-service-design, threat, UX, blueprints/ux]
   ed3622189556: [UX-T-002, multiple-paths-same-action, threat, UX, blueprints/ux]
   5f59ffbb3def: [UX-T-003, admin-ui-afterthought, threat, UX, blueprints/ux]
@@ -2436,6 +2438,9 @@ edges:
 - [a6f272bc5960, refines, b8b90c432e76]
 - [9b05a04ba813, refines, 7e1f4bd87e6f]
 - [9b05a04ba813, refines, 8ff4458283c5]
+- [b25f118523ff, refines, 135eccfbae17]
+- [b25f118523ff, depends_on, 757f0cb7f942]
+- [b25f118523ff, mitigates, 97771e20bb9b]
 - [79e2238757ad, refines, 9f579d269f3e]
 - [79e2238757ad, refines, e9f7459b95e2]
 - [298ede0dfa7f, refines, fab7da1aaf57]
@@ -2504,6 +2509,8 @@ edges:
 - [0fc8dd426891, contradicts, 15aa30217ba8]
 - [2485ba0453b8, contradicts, db116b037c86]
 - [2485ba0453b8, contradicts, 70cc4097e39b]
+- [97771e20bb9b, contradicts, b25f118523ff]
+- [97771e20bb9b, depends_on, 757f0cb7f942]
 - [103dbdf604b7, depends_on, d7f85752c1b1]
 - [103dbdf604b7, depends_on, 173636ad122f]
 - [103dbdf604b7, depends_on, fe86cd8bdfff]

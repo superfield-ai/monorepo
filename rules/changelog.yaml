@@ -114,3 +114,15 @@ entries:
     - DEPLOY-C-046
     - DEPLOY-D-009
     - DEPLOY-X-009
+- version: 5
+  date: '2026-04-04'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - TEST-D-008
+    - TEST-X-010
+  - action: modified
+    summary: 1 rules modified
+    rules:
+    - TEST-D-001
