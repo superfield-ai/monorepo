@@ -61,11 +61,14 @@ rules:
 
   - number: WORKER-T-002
     hash: dc243cc9fac7
-    name: compromised-credential-grants-db-write
+    name: compromised-credential-grants-api-overreach
     type: threat
     description: >
-      A compromised agent credential grants write access to the database. The agent DB role must
-      be read-only; write access is structurally impossible regardless of credential scope.
+      A compromised agent service token is used to access API endpoints beyond its intended scope.
+      Workers hold no database credentials; the only credential a worker possesses is a per-type
+      API service token scoped to task discovery and result submission. Compromise of that token
+      cannot grant database access because the worker has no database network path. API-layer
+      scope validation limits the blast radius to the agent type the token was issued for.
     links:
       - {target: 828eead860c0, rel: depends_on}
       - {target: cebee7387f5b, rel: depends_on}
@@ -76,12 +79,13 @@ rules:
     name: agent-reads-unauthorized-data
     type: threat
     description: >
-      Agent reads data outside its authorized scope such as another user's records. The agent DB
-      role must be restricted to task-queue views and anonymized or aggregated data, enforced by
-      row-level security.
+      Agent reads data outside its authorized scope such as another user's records. Because workers
+      have no database connection, all data reads are mediated by the API. The API enforces
+      authorization on every read endpoint; the delegated token's scope limits which resources the
+      worker may fetch. There is no database-layer read path for a worker to bypass.
     links:
       - {target: f84a99a27579, rel: depends_on}
-      - {target: cebee7387f5b, rel: depends_on}
+      - {target: 828eead860c0, rel: depends_on}
     deprecated: false
 
   - number: WORKER-T-004
@@ -140,9 +144,11 @@ rules:
     name: cross-agent-type-access
     type: threat
     description: >
-      Agent type A accesses task types or data views belonging to agent type B. Each agent
-      type's DB role must grant access only to its own task queue view; type claims are
-      validated by the API.
+      Agent type A subscribes to the task stream or claims tasks belonging to agent type B.
+      Because workers have no database connection, cross-type access must come through the API.
+      The API validates the per-type service token on every request; a coding-agent token cannot
+      subscribe to the analysis SSE stream or claim analysis tasks. Type isolation is enforced
+      at the API layer and by network policy.
     links:
       - {target: f84a99a27579, rel: depends_on}
       - {target: cebee7387f5b, rel: depends_on}
@@ -177,17 +183,21 @@ rules:
 
   - number: WORKER-P-001
     hash: 828eead860c0
-    name: read-only-database-access
+    name: zero-database-connectivity
     type: principle
     description: >
-      Agents are read-authorized, write-prohibited at the database layer. The agent's PostgreSQL
-      role grants read access to curated views only and no write permissions to any table. An
-      agent that attempts a direct write receives a permission error from the database before
-      any application logic runs.
+      Worker containers have no database connection, no database credentials, and no network path
+      to the database port. This is a stronger guarantee than read-only access: even a read-only
+      database connection is an attack surface — credentials can be stolen from the environment,
+      the connection pool can be exhausted, schema structure can be probed, and read-only access
+      creates the conditions for future scope creep. All worker interaction with application state
+      — task discovery, task claiming, data reads, result submission — passes through the API
+      server. The database is physically unreachable from the worker container at the network
+      level, and no credential that could reach it exists in the worker's environment.
     links:
       - {target: 6259fcb38e4b, rel: mitigates}
       - {target: dc243cc9fac7, rel: mitigates}
-      - {target: cebee7387f5b, rel: refines}
+      - {target: bf7fc36b1d50, rel: refines}
     deprecated: false
 
   - number: WORKER-P-002
@@ -287,11 +297,12 @@ rules:
     name: agent-type-isolation
     type: principle
     description: >
-      Agent types are isolated from each other. Different agent types are deployed with
-      different database roles, different task queue views, and different vendor API
-      credentials. An agent of type A cannot read type B's tasks, use type B's API keys, or
-      submit results using type B's identity. Isolation is enforced at network policy, database
-      role, and API validation layers.
+      Agent types are isolated from each other. Different agent types are deployed with different
+      per-type API service tokens and different vendor API credentials. An agent of type A cannot
+      subscribe to type B's task stream, claim type B's tasks, use type B's API keys, or submit
+      results using type B's identity. Isolation is enforced at network policy and API validation
+      layers. There are no per-type database roles for worker containers — workers have no
+      database access of any kind.
     links:
       - {target: 7bd1b8579f60, rel: mitigates}
       - {target: cebee7387f5b, rel: refines}
@@ -318,32 +329,39 @@ rules:
 
   - number: WORKER-D-001
     hash: fec546a4edeb
-    name: task-queue-read-only-view
+    name: api-streaming-task-discovery
     type: design_pattern
     description: >
-      The database exposes a per-agent-type view over the task queue table filtered by task type
-      and status. An agent claims a task by calling the API which executes an atomic UPDATE
-      WHERE status='pending' RETURNING. The agent's DB role can read the view but cannot execute
-      the claim write. This eliminates race conditions and enforces type isolation.
+      Workers discover tasks exclusively through a streaming API endpoint, not by querying the
+      database. The API server maintains one PostgreSQL LISTEN connection per agent type and fans
+      new-task notifications to all connected workers of that type over Server-Sent Events (SSE).
+      The worker connects to GET /api/v1/tasks/stream authenticated with its per-type service
+      token; the API validates the token and opens an SSE stream restricted to that agent type.
+      Each SSE event signals task availability. The worker then calls POST /api/v1/tasks/claim to
+      atomically claim the next available task. The API server's internal poll interval provides a
+      heartbeat SSE event as a fallback when no pg_notify fires within the window.
     problem: |
-      Agents need a reliable, ordered, concurrent-safe mechanism to discover and claim work without
-      racing each other or reading tasks they are not authorized to process.
+      Workers need low-latency task discovery without holding a database connection. A direct
+      database poll requires database credentials in the worker container, a persistent socket to
+      port 5432, and gives workers a surface to probe schema or exhaust the connection pool.
     solution: |
-      The database exposes a per-agent-type view over the task queue table. The view filters by
-      task type and status, returning only unclaimed tasks appropriate for that agent type. An agent
-      claims a task by calling the API (not by writing to the database directly), which executes an
-      atomic UPDATE ... WHERE status = 'pending' RETURNING * and returns the claimed task. The
-      agent's database role can read the view but cannot execute the claim — that write goes through
-      the API. This eliminates race conditions and enforces type isolation.
+      The API server is the only process with a database connection. It LISTENs internally on
+      per-type pg_notify channels and forwards events to workers via SSE. Workers authenticate
+      with a per-type service token scoped to their agent type; the SSE endpoint validates the
+      token and streams only events for that type. If no pg_notify arrives before the poll
+      interval elapses, the API server emits a heartbeat event, prompting connected workers to
+      attempt a claim. The claim itself is an atomic UPDATE ... WHERE status = 'pending'
+      RETURNING *, executed by the API server. Workers have no database credentials and cannot
+      reach port 5432.
     tradeoffs: |
-      The claim operation adds one API round-trip before the agent can begin work. This is the
-      correct cost — the claim is the authorization gate, not a formality to be optimized away. At
-      high task volumes, the API's claim endpoint becomes a bottleneck; the solution is to
-      batch-claim tasks, not to give agents direct write access.
+      SSE adds a persistent long-lived HTTP connection per worker replica. The API server must
+      manage fan-out to N concurrent SSE clients. At high replica counts this is manageable —
+      SSE connections are cheap compared to database connections. The claim operation still adds
+      one API round-trip, which is the correct cost — the claim is the authorization gate.
     links:
       - {target: 828eead860c0, rel: refines}
       - {target: 6f31a0c88cf2, rel: mitigates}
-      - {target: cebee7387f5b, rel: refines}
+      - {target: 869d373d9461, rel: depends_on}
     deprecated: false
 
   - number: WORKER-D-002
@@ -507,28 +525,30 @@ rules:
 
   - number: WORKER-D-007
     hash: cebee7387f5b
-    name: per-agent-type-database-role
+    name: per-agent-type-service-token
     type: design_pattern
     description: >
-      Each agent type is assigned a dedicated PostgreSQL role at database initialization with
-      SELECT on type-specific views only. Row-level security on the task queue table ensures a
-      role only sees rows matching its task type. The agent's database credential corresponds to
-      its type-specific role injected via a Kubernetes Secret. Adding a new agent type requires
-      a database init script update and explicit review.
+      Each agent type is issued a dedicated API service token at deployment time. The token
+      encodes the agent type and is scoped to: subscribing to that type's SSE task stream,
+      calling the claim endpoint for tasks of that type, and submitting results using a delegated
+      user token. The service token is injected via a Kubernetes Secret scoped to that agent
+      type's deployment. Adding a new agent type requires issuing a new service token and
+      explicit review.
     problem: |
-      Multiple agent types running against the same database instance must not be able to read each
-      other's task queues or reference data, even if they share the same container image.
+      Multiple agent types must not be able to subscribe to each other's task streams, claim each
+      other's tasks, or submit results under each other's identity — even if they share the same
+      container image or binary.
     solution: |
-      Each agent type is assigned a dedicated PostgreSQL role at database initialization. The role
-      is granted SELECT on the views and reference tables that agent type requires, and nothing
-      else. Row-level security on the underlying task queue table enforces that even if a role's
-      view definition is incorrect, a SELECT against it only returns rows with the matching task
-      type. The agent's database credential corresponds to its type-specific role; the connection
-      string is injected via a Kubernetes Secret scoped to that agent type's deployment.
+      Each agent type is issued a dedicated API service token at deployment time. The API validates
+      the token on every request and rejects any request where the token's encoded agent type does
+      not match the requested resource (e.g. a coding token cannot subscribe to the analysis stream
+      or claim an analysis task). The service token carries no database credentials and grants no
+      database access. Isolation is enforced at the API layer; there are no per-type database roles
+      for worker containers.
     tradeoffs: |
-      Each new agent type requires a database init script update and a cluster re-apply. Role
-      definitions are not self-service. This is intentional — adding a new agent type is an
-      architectural decision, not a configuration change, and it should require explicit review.
+      Each new agent type requires a new service token provisioned out-of-band and a cluster
+      re-apply. Token issuance is not self-service. This is intentional — adding a new agent type
+      is an architectural decision, not a configuration change, and requires explicit review.
     links:
       - {target: 828eead860c0, rel: refines}
       - {target: f84a99a27579, rel: refines}
@@ -572,34 +592,35 @@ rules:
     name: single-agent-single-replica
     type: architecture
     description: >
-      Single agent type, single replica. Worker container communicates with the API for task
-      claim and result submission. Agent has SELECT-only access to its task queue view; all
-      writes go through the API. Network policy blocks direct DB writes. Appropriate for
-      early-stage projects with low task volume where the task queue provides natural buffering.
+      Single agent type, single replica. Worker container communicates with the API only — for SSE
+      task discovery, task claiming, and result submission. The worker has no database connection,
+      no database credentials, and no network path to port 5432. All application state access is
+      mediated by the API server. Appropriate for early-stage projects with low task volume.
       No redundancy; tasks queue up if the worker dies.
     diagram: |
       ┌─────────────────────────────────────────────────────────────────┐
       │  Cluster                                                        │
       │                                                                 │
       │  ┌─────────────────┐     ┌──────────────────────────────────┐   │
-      │  │  Worker Container│     │  Frontend / API Container      │   │
+      │  │  Worker Container│     │  API Container                 │   │
       │  │                 │     │                                  │   │
-      │  │  Bun daemon     │────▶│  POST /tasks/{id}/claim          │   │
-      │  │  Vendor CLIs    │────▶│  POST /tasks/{id}/result         │   │
-      │  │  (no shell)     │     │  (validates delegated token)     │   │
-      │  └────────┬────────┘     └──────────────┬───────────────────┘   │
-      │           │ SELECT only                 │ writes                 │
-      │           ▼                             ▼                        │
+      │  │  Bun daemon     │────▶│  GET  /tasks/stream (SSE)        │   │
+      │  │  Vendor CLIs    │────▶│  POST /tasks/claim               │   │
+      │  │  (no shell)     │────▶│  POST /tasks/{id}/result         │   │
+      │  │  no DB creds    │     │  (validates delegated token)     │   │
+      │  └─────────────────┘     └──────────────┬───────────────────┘   │
+      │                                         │ reads + writes         │
+      │                                         ▼                        │
       │  ┌─────────────────────────────────────────────────────────┐    │
       │  │  Database Container                                     │    │
-      │  │  task_queue_view_<type>  (agent reads)                  │    │
-      │  │  task_queue table        (API writes)                   │    │
+      │  │  task_queue_view_<type>  (API server reads)             │    │
+      │  │  task_queue table        (API server writes)            │    │
       │  └─────────────────────────────────────────────────────────┘    │
       │                                                                 │
       │  ──────── Network policy ────────────────────────────────────   │
-      │  Agent → API:      allowed (HTTPS)                              │
-      │  Agent → DB:       SELECT on view only (role-enforced)          │
-      │  Agent → DB write: structurally impossible (no write grants)    │
+      │  Worker → API:  allowed (HTTPS)                                 │
+      │  Worker → DB:   blocked (no credentials, no network path)       │
+      │  API    → DB:   allowed (app_rw role, connection pool)          │
       └─────────────────────────────────────────────────────────────────┘
     when_appropriate: |
       Single agent type, early-stage project, low task volume. One replica is sufficient. The task
@@ -619,42 +640,48 @@ rules:
     type: architecture
     description: >
       Multiple agent types running concurrently with per-type replicas scaling independently.
-      Each type has its own Kubernetes deployment, database role, and vendor API credentials. A
-      single API layer serves as the write surface. Requires per-type deployments, roles, and
-      credentials. Isolation guarantees make this necessary at any scale where multiple agent
-      types operate on shared infrastructure.
+      Each type has its own Kubernetes deployment, per-type API service token, and vendor API
+      credentials. No agent type holds database credentials. A single API layer serves as the
+      sole read/write surface for all agent types. Isolation is enforced by API-layer token
+      validation and network policy; there are no per-type database roles for workers.
     diagram: |
       ┌──────────────────────────────────────────────────────────────────────┐
       │  Cluster                                                             │
       │                                                                      │
       │  ┌─────────────────────┐   ┌─────────────────────┐                  │
       │  │  Agent: coding (×N) │   │ Agent: analysis (×M) │                 │
-      │  │  role: agent_coding │   │ role: agent_analysis │                 │
+      │  │  token: coding_svc  │   │ token: analysis_svc  │                 │
       │  │  vendor: claude CLI │   │ vendor: gemini API   │                 │
+      │  │  no DB credentials  │   │ no DB credentials    │                 │
       │  └──────────┬──────────┘   └──────────┬───────────┘                 │
-      │             │                         │                              │
+      │             │ SSE + claim              │ SSE + claim                 │
       │             └──────────┬──────────────┘                              │
       │                        ▼                                             │
       │             ┌──────────────────────┐                                 │
-      │             │  API / Frontend      │  ← single write surface        │
+      │             │  API Server          │  ← sole DB read/write surface  │
+      │             │  SSE fan-out         │                                 │
       │             │  claim + result      │                                 │
       │             │  validates token     │                                 │
-      │             │  enforces ownership  │                                 │
+      │             │  enforces type scope │                                 │
       │             └──────────┬───────────┘                                 │
-      │                        │                                             │
+      │                        │ app_rw role                                 │
       │             ┌──────────▼───────────┐                                 │
       │             │  Database            │                                 │
-      │             │  view: _coding       │◀── agent_coding role           │
-      │             │  view: _analysis     │◀── agent_analysis role         │
-      │             │  task_queue table    │◀── API role (writes)           │
+      │             │  view: _coding       │  (API server reads)            │
+      │             │  view: _analysis     │  (API server reads)            │
+      │             │  task_queue table    │  (API server reads + writes)   │
       │             └──────────────────────┘                                 │
+      │                                                                      │
+      │  ──────── Network policy ─────────────────────────────────────────  │
+      │  Worker → API: allowed (HTTPS, per-type service token)              │
+      │  Worker → DB:  blocked (no credentials, no network path)            │
       └──────────────────────────────────────────────────────────────────────┘
     when_appropriate: |
       Multiple agent types running concurrently. Replicas per agent type scale with task volume.
       Each type is independently deployable and independently scalable.
     tradeoffs: |
-      Requires per-type Kubernetes deployments, per-type database roles, and per-type vendor API
-      credentials. The operational surface grows with each agent type added. The isolation
+      Requires per-type Kubernetes deployments, per-type API service tokens, and per-type vendor
+      API credentials. The operational surface grows with each agent type added. The isolation
       guarantees make this necessary at any scale where multiple agent types operate on shared
       infrastructure.
     links:
@@ -679,11 +706,14 @@ rules:
 
   - number: WORKER-C-002
     hash: ba3b855fc0a5
-    name: select-only-db-role
+    name: no-database-credentials
     type: checklist
     description: >
-      Agent DB role created with SELECT-only grants on the task queue view. INSERT, UPDATE, and
-      DELETE produce permission errors. Must be tested.
+      Worker container environment contains no database credentials. No DATABASE_URL, PGPASSWORD,
+      PGHOST, PGUSER, or any database connection string. Verified by inspecting the container's
+      environment variables and mounted Kubernetes Secrets — none reference the database. Network
+      policy (WORKER-C-006) provides structural enforcement; this check confirms no credentials
+      are accidentally injected via ConfigMap, Secret, or environment override.
     links:
       - {target: 828eead860c0, rel: verifies}
       - {target: cebee7387f5b, rel: verifies}
@@ -730,9 +760,14 @@ rules:
     name: network-policy-blocks-direct-db
     type: checklist
     description: >
-      Agent network policy verified: worker container cannot reach the database port directly.
-      Tested via kubectl exec attempt.
+      Worker container cannot reach the database port under any circumstances. Primary enforcement:
+      Kubernetes network policy denies all egress from the worker namespace to the database port.
+      Secondary enforcement: no database credentials are present in the worker environment
+      (WORKER-C-002). Both layers must be verified independently. Network policy test: kubectl exec
+      into a worker pod and attempt a TCP connection to the database host:port — connection must be
+      refused or timeout. This is the most critical checklist item for zero-database-connectivity.
     links:
+      - {target: 828eead860c0, rel: verifies}
       - {target: 04607753d09a, rel: verifies}
       - {target: 6259fcb38e4b, rel: verifies}
     deprecated: false
@@ -821,11 +856,13 @@ rules:
 
   - number: WORKER-C-014
     hash: f020f72a449a
-    name: per-type-db-role-isolation
+    name: per-type-api-token-isolation
     type: checklist
     description: >
-      Per-agent-type database roles verified to be isolated: agent_coding cannot SELECT from
-      task_queue_view_analysis. Must be tested.
+      Per-agent-type API service token isolation verified: a coding-agent service token cannot
+      subscribe to the analysis SSE task stream, cannot claim analysis tasks, and receives 403
+      on any cross-type request. Must be tested with each token against each other type's
+      endpoints. No database-role isolation test is needed — workers have no database access.
     links:
       - {target: f84a99a27579, rel: verifies}
       - {target: cebee7387f5b, rel: verifies}
@@ -894,8 +931,12 @@ rules:
     name: agent-type-penetration-tested
     type: checklist
     description: >
-      Agent type isolation penetration tested: agent_coding credential used to attempt direct DB
-      write confirms permission denied at DB layer.
+      Agent type isolation penetration tested across three axes: (1) worker network cannot reach
+      database port — network policy enforced, confirmed via kubectl exec TCP probe (WORKER-C-006);
+      (2) coding-agent service token cannot subscribe to analysis stream or claim analysis tasks —
+      API-layer type scope enforced, confirmed with 403 responses (WORKER-C-014); (3) worker
+      container environment contains no database credentials — confirmed by inspecting env and
+      mounted secrets (WORKER-C-002). All three must fail as expected.
     links:
       - {target: 828eead860c0, rel: verifies}
       - {target: f84a99a27579, rel: verifies}
@@ -952,13 +993,16 @@ rules:
 
   - number: WORKER-X-001
     hash: a76fb9bc6f9a
-    name: direct-database-writes
+    name: direct-database-access
     type: antipattern
     description: >
-      An agent with write access to the database bypasses schema validation, business logic,
-      access control, and audit logging simultaneously. Even if writes are correct today they
-      are unreviewed, unvalidated, and unauditable. The write-through-API pattern exists to
-      prevent this. There are no exceptions.
+      A worker container with any database connection — read or write — violates the
+      zero-database-connectivity principle. Read-only access is not safe: it requires database
+      credentials in the worker environment, opens a port-5432 network path, exposes schema
+      structure to probing, risks connection pool exhaustion, and creates conditions for future
+      scope creep. A worker with write access additionally bypasses schema validation, business
+      logic, access control, and audit logging simultaneously. All application state access —
+      reads and writes — goes through the API server. There are no exceptions.
     links:
       - {target: 828eead860c0, rel: contradicts}
       - {target: 04607753d09a, rel: contradicts}
@@ -1010,10 +1054,10 @@ rules:
     name: runtime-capability-selection
     type: antipattern
     description: >
-      An agent that reads configuration at runtime to decide which task types, database views,
-      or vendor APIs it can access has moved the capability boundary from infrastructure to
-      application layer. Infrastructure-layer enforcement (database roles, network policy, K8s
-      manifest) is the only enforcement that cannot be overridden by buggy or adversarial code.
+      An agent that reads configuration at runtime to decide which task types or vendor APIs it
+      can access has moved the capability boundary from infrastructure to application layer.
+      Infrastructure-layer enforcement (API service tokens, network policy, Kubernetes manifest)
+      is the only enforcement that cannot be overridden by buggy or adversarial code.
     links:
       - {target: 01372075c497, rel: contradicts}
     deprecated: false
@@ -1059,4 +1103,23 @@ rules:
     links:
       - {target: 8979f3da3356, rel: contradicts}
       - {target: 1d4f90a4eaed, rel: contradicts}
+    deprecated: false
+
+  - number: WORKER-X-009
+    hash: b1e3f7a2c849
+    name: worker-with-database-credentials
+    type: antipattern
+    description: >
+      Injecting a database connection string, DATABASE_URL, or any database credential into a
+      worker container environment — even with the intent of enforcing read-only access at the
+      PostgreSQL role level. The credential is the vulnerability: it can be extracted from the
+      process environment, leaked via structured logs, or used directly with any PostgreSQL client.
+      The correct enforcement is no credential at all, backed by a network policy that makes port
+      5432 structurally unreachable from the worker namespace. Role-level enforcement at the
+      database is defense-in-depth for the API server; it is not a substitute for credential
+      absence in worker containers.
+    links:
+      - {target: 828eead860c0, rel: contradicts}
+      - {target: ba3b855fc0a5, rel: contradicts}
+      - {target: bf7fc36b1d50, rel: contradicts}
     deprecated: false

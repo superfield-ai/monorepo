@@ -220,13 +220,17 @@ rules:
     name: notification-assists-polling-not-replaces
     type: principle
     description: >
-      PostgreSQL LISTEN/NOTIFY reduces poll latency by waking workers when new tasks are inserted.
-      Notifications are best-effort delivery hints. The polling loop with a bounded interval is the
-      authoritative discovery mechanism. A worker that misses every notification must still discover
-      and claim tasks within one poll interval. The queue table is the source of truth; the
-      notification channel is an optimization.
+      PostgreSQL LISTEN/NOTIFY reduces task delivery latency and is implemented entirely within the
+      API server — workers never hold a database connection. The API server maintains one LISTEN
+      connection per agent type and fans pg_notify events out to workers over Server-Sent Events
+      (SSE). The API server's own poll loop with a bounded interval is the authoritative discovery
+      mechanism: if no pg_notify arrives before the interval elapses, the API server emits a
+      heartbeat SSE event to connected workers. The queue table is the source of truth;
+      notifications and the SSE fan-out are transport optimizations that do not change the
+      claim-execute-submit contract.
     links:
       - {target: 194e91ebc876, rel: mitigates}  # TQ-T-004 notification-missed-causes-stuck-task
+      - {target: 828eead860c0, rel: depends_on}  # WORKER-P-001 zero-database-connectivity
     deprecated: false
 
   # ── Design Patterns ──
@@ -258,7 +262,7 @@ rules:
       not change the worker lifecycle.
     links:
       - {target: c838af843858, rel: refines}     # TQ-P-001 atomic-claim-exactly-one-winner
-      - {target: fec546a4edeb, rel: refines}     # WORKER-D-001 task-queue-read-only-view
+      - {target: fec546a4edeb, rel: refines}     # WORKER-D-001 api-streaming-task-discovery
     deprecated: false
 
   - number: TQ-D-002
@@ -324,47 +328,57 @@ rules:
     name: per-type-filtered-views
     type: design_pattern
     description: >
-      Each agent type reads from a dedicated PostgreSQL view (task_queue_view_<type>) that filters
-      by agent_type and exposes only the columns the worker needs (id, job_type, status, payload,
-      correlation_id, priority, created_at, attempt, max_attempts). Sensitive columns (delegated_token,
-      created_by, result, error_message) are excluded from views. Workers receive delegated tokens
-      only through the claim API response.
+      The API server queries a dedicated PostgreSQL view (task_queue_view_<type>) per agent type
+      when serving SSE heartbeats, the claim endpoint, and task-status reads. Views filter by
+      agent_type and project only non-sensitive columns: id, job_type, status, payload,
+      correlation_id, priority, created_at, attempt, max_attempts. Sensitive columns
+      (delegated_token, created_by, result, error_message) are excluded. Workers never query
+      these views directly — they receive only what the API returns in claim and fetch responses.
     problem: |
-      Workers must discover tasks for their type without seeing other types' tasks or sensitive
-      columns they should not access.
+      The API server must retrieve tasks for a specific agent type without exposing sensitive
+      columns to query results that flow through to worker responses.
     solution: |
-      Per-type views filter rows by agent_type and project only non-sensitive columns. Combined
-      with per-agent-type database roles (WORKER-D-007) and row-level security, a worker can only
-      see its own pending and claimed tasks and only the columns needed to decide whether to claim.
+      Per-type views, queried by the API server only. The API server's database role has SELECT
+      on all views; per-type filtering is enforced by the view definition and agent_type column.
+      Workers receive only the columns the API response explicitly includes — the view structure
+      is an API-server-internal detail, invisible to workers.
     tradeoffs: |
       Each new agent type requires a new view definition. This is intentional overhead — adding an
       agent type is an architectural decision.
     links:
       - {target: dae3a050b125, rel: refines}     # TQ-P-002 opaque-reference-payloads
-      - {target: cebee7387f5b, rel: refines}     # WORKER-D-007 per-agent-type-database-role
-      - {target: fec546a4edeb, rel: refines}     # WORKER-D-001 task-queue-read-only-view
+      - {target: cebee7387f5b, rel: refines}     # WORKER-D-007 per-agent-type-service-token
+      - {target: fec546a4edeb, rel: refines}     # WORKER-D-001 api-streaming-task-discovery
     deprecated: false
 
   - number: TQ-D-005
     hash: 869d373d9461
-    name: listen-notify-wake
+    name: api-server-listen-notify-sse-fanout
     type: design_pattern
     description: >
       A PostgreSQL AFTER INSERT trigger calls pg_notify('task_queue_<agent_type>', task_id) on each
-      new task insertion. Workers LISTEN on their type-specific channel and wake immediately on
-      notification rather than waiting for the next poll interval. The poll loop remains the
-      authoritative discovery mechanism; notifications only reduce latency.
+      new task insertion. The API server — not workers — holds a persistent LISTEN connection per
+      agent type and forwards each notification to all workers of that type over SSE. Workers have
+      no database connection; they receive task-available signals exclusively through the SSE stream.
     problem: |
-      Polling on a fixed interval introduces latency equal to half the interval on average. For
-      interactive tasks (user waiting for a code review), this latency is noticeable.
+      Workers need low-latency task discovery, but holding a database LISTEN connection in each
+      worker replica requires database credentials in the worker environment and violates
+      zero-database-connectivity (WORKER-P-001).
     solution: |
-      A trigger-based pg_notify wakes listening workers immediately. Workers use a select/poll
-      pattern: wake on notification OR wake on poll interval timeout, whichever comes first.
+      The API server is the sole LISTEN client. It maintains one connection per agent-type channel
+      and fans each pg_notify event to all SSE-connected workers of that type as a
+      `data: task_available\n\n` event. The API server also runs a bounded poll loop; if no
+      pg_notify arrives within the poll interval, it emits a `data: heartbeat\n\n` SSE event so
+      workers attempt a claim without waiting indefinitely. Notifications are best-effort; the
+      poll-driven heartbeat provides the guaranteed-discovery fallback.
     tradeoffs: |
-      LISTEN/NOTIFY is best-effort within PostgreSQL — notifications can be lost during connection
-      interruptions. This is acceptable because the poll interval provides guaranteed discovery.
+      The API server manages N persistent LISTEN connections (one per agent type) and M SSE
+      connections (one per worker replica). Both connection types are cheap relative to full
+      database client connections. Missed notifications during API server restarts are recovered
+      by the poll-interval heartbeat on reconnect.
     links:
       - {target: d3356916c05d, rel: refines}     # TQ-P-005 notification-assists-polling-not-replaces
+      - {target: fec546a4edeb, rel: refines}     # WORKER-D-001 api-streaming-task-discovery
     deprecated: false
 
   - number: TQ-D-006
@@ -455,14 +469,15 @@ rules:
     type: architecture
     description: >
       A single task_queue table in the application's PostgreSQL instance serves as the queue for
-      all agent types. Per-type views and row-level security isolate agent types from each other.
-      The API gateway is the sole writer. Workers poll views and claim via API. No external message
-      broker. Appropriate for task volumes up to low hundreds per minute. If throughput exceeds
-      PostgreSQL's capacity, the queue table schema and worker lifecycle remain unchanged — only the
-      transport layer (read path) would swap to a dedicated broker.
+      all agent types. Per-type views are queried by the API server only. The API gateway is the
+      sole reader and writer at the database layer. Workers discover tasks via SSE and claim via
+      API; they hold no database connection. No external message broker. Appropriate for task
+      volumes up to low hundreds per minute. If throughput exceeds PostgreSQL's capacity, the
+      queue table schema and worker lifecycle remain unchanged — only the API server's transport
+      layer would swap to a dedicated broker.
     diagram: |
       ┌──────────────────────────────────────────────────────────────────┐
-      │  PostgreSQL                                                      │
+      │  PostgreSQL (API server access only)                             │
       │                                                                  │
       │  ┌────────────────────────────────────────────────────────────┐  │
       │  │  task_queue (single table, all agent types)                │  │
@@ -472,18 +487,27 @@ rules:
       │  │    idx_stale   (status, claim_expires_at)                  │  │
       │  │    idx_idempotency (idempotency_key)                       │  │
       │  │                                                            │  │
-      │  │  RLS policies: one per agent type                          │  │
       │  └────────────────────────────────────────────────────────────┘  │
       │                                                                  │
       │  ┌───────────────────────┐  ┌───────────────────────┐          │
       │  │ view: _coding         │  │ view: _analysis        │          │
-      │  │ (agent_coding role)   │  │ (agent_analysis role)  │          │
+      │  │ (API server reads)    │  │ (API server reads)     │          │
       │  └───────────┬───────────┘  └───────────┬────────────┘          │
-      │              │ SELECT only               │ SELECT only           │
+      │              │ API server SELECT         │ API server SELECT     │
       └──────────────┼──────────────────────────┼───────────────────────┘
-                     ▼                          ▼
+                     │ LISTEN + SSE fan-out      │ LISTEN + SSE fan-out
+                     ▼                           ▼
+      ┌──────────────────────────────────────────────────────────────┐
+      │  API Server                                                  │
+      │  LISTENs on task_queue_coding, task_queue_analysis channels  │
+      │  Fans out SSE events to connected workers per type           │
+      │  Executes atomic claim on POST /tasks/{id}/claim             │
+      └───────────────────┬──────────────────────┬───────────────────┘
+                          │ SSE stream            │ SSE stream
+                          ▼                       ▼
       ┌──────────────────────┐  ┌──────────────────────────┐
       │  Worker: coding (×N) │  │  Worker: analysis (×M)   │
+      │  no DB connection    │  │  no DB connection        │
       │  claims via API      │  │  claims via API          │
       └──────────────────────┘  └──────────────────────────┘
     when_appropriate: |
@@ -564,11 +588,15 @@ rules:
     name: notification-channel-per-type
     type: checklist
     description: >
-      LISTEN/NOTIFY channels are per agent type (task_queue_coding, task_queue_analysis). A
-      notification on one channel does not wake workers of a different type. Trigger function
-      verified to use NEW.agent_type in the channel name.
+      LISTEN/NOTIFY channels are per agent type (task_queue_coding, task_queue_analysis). The API
+      server holds one LISTEN connection per channel; each SSE client is subscribed to exactly one
+      channel matching its service token's agent type. A pg_notify on one channel does not
+      propagate to SSE clients of a different type. Verified: trigger function uses NEW.agent_type
+      in the channel name; API server fan-out is verified to reach only SSE streams registered for
+      that channel.
     links:
-      - {target: 869d373d9461, rel: verifies}   # TQ-D-005 listen-notify-wake
+      - {target: 869d373d9461, rel: verifies}   # TQ-D-005 api-server-listen-notify-sse-fanout
+      - {target: d3356916c05d, rel: verifies}   # TQ-P-005 notification-assists-polling-not-replaces
     deprecated: false
 
   - number: TQ-C-007
@@ -584,14 +612,16 @@ rules:
 
   - number: TQ-C-008
     hash: 9110f8b7a172
-    name: startup-role-verification-tested
+    name: startup-credential-absence-verified
     type: checklist
     description: >
-      Worker startup with a write-capable database role panics before entering the main loop.
-      Tested by provisioning a role with INSERT on task_queue and verifying the worker exits
-      with a non-zero status and a logged permission error.
+      Worker startup aborts if any database credential environment variable is detected
+      (DATABASE_URL, PGPASSWORD, PGHOST, etc.). The worker binary checks for these variables at
+      startup and exits with a non-zero status and a logged error before entering the main loop.
+      Tested by injecting a dummy DATABASE_URL and verifying the worker refuses to start.
     links:
-      - {target: c19537090360, rel: verifies}   # IMPL-TQ-RS-006 startup-role-verification
+      - {target: ba3b855fc0a5, rel: verifies}   # WORKER-C-002 no-database-credentials
+      - {target: 828eead860c0, rel: verifies}   # WORKER-P-001 zero-database-connectivity
     deprecated: false
 
   # ── Antipatterns ──
@@ -601,10 +631,11 @@ rules:
     name: polling-without-backoff
     type: antipattern
     description: >
-      A worker that polls in a tight loop with no interval or backoff when the queue is empty
-      wastes database connections, CPU, and I/O. The poll loop must sleep for a configurable
-      interval (default: seconds, not milliseconds) when no tasks are found, and notifications
-      should reduce effective latency without tight polling.
+      The API server's internal poll loop running with no interval or backoff when the queue is
+      empty wastes database connections, CPU, and I/O. The API server's poll loop must sleep for
+      a configurable interval (default: seconds, not milliseconds) when no tasks are found.
+      Workers never poll the database directly; they receive SSE heartbeats driven by the API
+      server's poll loop and are never in a position to create a tight database poll loop.
     links:
       - {target: d3356916c05d, rel: contradicts}  # TQ-P-005 notification-assists-polling-not-replaces
     deprecated: false
@@ -640,12 +671,32 @@ rules:
     name: notification-as-sole-trigger
     type: antipattern
     description: >
-      Relying on LISTEN/NOTIFY as the sole mechanism for task discovery. Notifications are
-      best-effort — they are lost during connection interruptions, channel buffer overflows, and
-      worker restarts. A worker that only wakes on notification will miss tasks inserted while it
-      was disconnected. The polling loop is mandatory; notifications are supplementary.
+      The API server relying on LISTEN/NOTIFY as the sole mechanism for task discovery, with no
+      internal poll-loop fallback. Notifications are best-effort — lost during connection
+      interruptions, channel buffer overflows, and API server restarts. The API server's bounded
+      poll loop is mandatory; SSE heartbeats driven by that loop ensure workers receive a wakeup
+      even when no pg_notify fires. Workers that depend only on SSE task_available events (and
+      receive no heartbeat) will stall silently if the API server's LISTEN connection drops.
     links:
       - {target: d3356916c05d, rel: contradicts}  # TQ-P-005 notification-assists-polling-not-replaces
+    deprecated: false
+
+  - number: TQ-X-006
+    hash: d9c4e1b72a30
+    name: worker-direct-database-connection
+    type: antipattern
+    description: >
+      A worker container connecting to the database for any purpose — including reading the task
+      queue view — violates zero-database-connectivity (WORKER-P-001). The task queue is not a
+      public read surface; it is an internal API-server resource. Even a read-only connection
+      grants the worker database credentials, a port-5432 network path, and the ability to probe
+      schema structure and exhaust the connection pool. Task discovery must flow through the API's
+      SSE stream (WORKER-D-001); task claiming must flow through the API's claim endpoint. The
+      database is not a worker API.
+    links:
+      - {target: 828eead860c0, rel: contradicts}   # WORKER-P-001 zero-database-connectivity
+      - {target: fec546a4edeb, rel: contradicts}   # WORKER-D-001 api-streaming-task-discovery
+      - {target: d3356916c05d, rel: contradicts}   # TQ-P-005 notification-assists-polling-not-replaces
     deprecated: false
 
   - number: TQ-X-005
