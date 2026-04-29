@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Calypso — State Machine Visualizer</title>
+  <title>Superfield — State Machine Visualizer</title>
 
   <script src="https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/dist/js-yaml.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.0/dist/mermaid.min.js"></script>
@@ -40,7 +40,7 @@
   </style>
 </head>
 <body>
-  <calypso-app></calypso-app>
+  <superfield-app></superfield-app>
 
   <script type="module">
     import { LitElement, html, css } from 'lit';
@@ -48,15 +48,15 @@
     // ── Constants ──────────────────────────────────────────────────────────────
 
     const WORKFLOWS = [
-      { label: 'Planning',               path: 'examples/workflows/calypso-planning.yaml' },
-      { label: 'Orchestrator Startup',   path: 'examples/workflows/calypso-orchestrator-startup.yaml' },
-      { label: 'Feature Request',        path: 'examples/workflows/calypso-feature-request.yaml' },
-      { label: 'Feature Workflow',       path: 'examples/workflows/calypso-default-feature-workflow.yaml' },
-      { label: 'Implementation Loop',    path: 'examples/workflows/calypso-implementation-loop.yaml' },
-      { label: 'Save State',             path: 'examples/workflows/calypso-save-state.yaml' },
-      { label: 'PR Review & Merge',      path: 'examples/workflows/calypso-pr-review-merge.yaml' },
-      { label: 'Release Pipeline',       path: 'examples/workflows/calypso-release-request.yaml' },
-      { label: 'Deployment Request',     path: 'examples/workflows/calypso-deployment-request.yaml' },
+      { label: 'Planning',               path: 'examples/workflows/superfield-planning.yaml' },
+      { label: 'Orchestrator Startup',   path: 'examples/workflows/superfield-orchestrator-startup.yaml' },
+      { label: 'Feature Request',        path: 'examples/workflows/superfield-feature-request.yaml' },
+      { label: 'Feature Workflow',       path: 'examples/workflows/superfield-default-feature-workflow.yaml' },
+      { label: 'Implementation Loop',    path: 'examples/workflows/superfield-implementation-loop.yaml' },
+      { label: 'Save State',             path: 'examples/workflows/superfield-save-state.yaml' },
+      { label: 'PR Review & Merge',      path: 'examples/workflows/superfield-pr-review-merge.yaml' },
+      { label: 'Release Pipeline',       path: 'examples/workflows/superfield-release-request.yaml' },
+      { label: 'Deployment Request',     path: 'examples/workflows/superfield-deployment-request.yaml' },
     ];
 
     const KIND = {
@@ -245,9 +245,9 @@
       return lines.join('\n');
     }
 
-    // ── <calypso-graph> ────────────────────────────────────────────────────────
+    // ── <superfield-graph> ────────────────────────────────────────────────────────
 
-    class CalypsoGraph extends LitElement {
+    class SuperfieldGraph extends LitElement {
       static properties = {
         doc:      { type: Object  },
         holistic: { type: Boolean },
@@ -289,11 +289,11 @@
 
       render() { return html`<div id="mg"></div>`; }
     }
-    customElements.define('calypso-graph', CalypsoGraph);
+    customElements.define('superfield-graph', SuperfieldGraph);
 
-    // ── <calypso-state-card> ───────────────────────────────────────────────────
+    // ── <superfield-state-card> ───────────────────────────────────────────────────
 
-    class CalypsoStateCard extends LitElement {
+    class SuperfieldStateCard extends LitElement {
       static properties = { id: { type: String }, state: { type: Object } };
 
       static styles = css`
@@ -411,11 +411,11 @@
         `;
       }
     }
-    customElements.define('calypso-state-card', CalypsoStateCard);
+    customElements.define('superfield-state-card', SuperfieldStateCard);
 
-    // ── <calypso-app> ──────────────────────────────────────────────────────────
+    // ── <superfield-app> ──────────────────────────────────────────────────────────
 
-    class CalypsoApp extends LitElement {
+    class SuperfieldApp extends LitElement {
       static properties = {
         doc:        { type: Object  },
         loading:    { type: Boolean },
@@ -774,7 +774,7 @@
 
         return html`
           <header>
-            <div class="logo">calypso <span>/ state machine</span></div>
+            <div class="logo">superfield <span>/ state machine</span></div>
             <span class="divider">|</span>
             ${!this.holistic
               ? html`<select @change=${e => { this.wfIndex = +e.target.value; this._load(+e.target.value); }}>
@@ -831,18 +831,18 @@
                   </button>
                 </div>
                 <div class="diagram-wrap">
-                  <calypso-graph
+                  <superfield-graph
                     .doc=${doc}
                     .holistic=${this.holistic}
                     .allDocs=${this.allDocs}
-                  ></calypso-graph>
+                  ></superfield-graph>
                 </div>
               ` : ''}
 
               ${view === 'states' ? html`
                 <div class="states-grid">
                   ${Object.entries(states).map(([id, s]) => html`
-                    <calypso-state-card .id=${id} .state=${s}></calypso-state-card>
+                    <superfield-state-card .id=${id} .state=${s}></superfield-state-card>
                   `)}
                 </div>
               ` : ''}
@@ -857,7 +857,7 @@
         `;
       }
     }
-    customElements.define('calypso-app', CalypsoApp);
+    customElements.define('superfield-app', SuperfieldApp);
   </script>
 </body>
 </html>
