@@ -18,12 +18,12 @@ meta:
     product owner maintains an Implementation Plan issue that links to feature issues. Each feature
     issue tracks motivation, acceptance criteria, test scenarios, and completion stage. Every commit
     moves work forward through the issue tracker, and the issue descriptions encode the instructions
-    for the next action. In Calypso, that loop is governed by Calypso itself: a YAML workflow
-    definition declares states, transitions, roles, and gates, and the Calypso CLI orchestrates
+    for the next action. In Superfield, that loop is governed by Superfield itself: a YAML workflow
+    definition declares states, transitions, roles, and gates, and the Superfield CLI orchestrates
     agents against that machine. The agent becomes self-advancing under policy control — a human
     can walk away for hours and return to find meaningful, ordered progress.
 
-    Calypso CLI is not the coding agent. It is the process authority. It owns state transitions,
+    Superfield CLI is not the coding agent. It is the process authority. It owns state transitions,
     validates gates, schedules narrow role-specific agents, and records structured outcomes. Git
     and GitHub are part of the control surface, not incidental integrations. The primary interactive
     operator surface is the local CLI and TUI; a browser operator surface may exist, but the
@@ -93,7 +93,7 @@ rules:
     type: threat
     description: >
       Multiple agents work on the same project with conflicting plans. One
-      Calypso state machine must govern advancement; agents do not invent
+      Superfield state machine must govern advancement; agents do not invent
       parallel plans.
     links:
       - {target: 5ad85d2660cc, rel: depends_on}
@@ -225,7 +225,7 @@ rules:
     type: principle
     description: >
       Agents do not decide unilaterally that work is complete, reviewed, or
-      ready for the next phase. Calypso provides a YAML state machine defining
+      ready for the next phase. Superfield provides a YAML state machine defining
       states, allowed transitions, assigned agent roles, validation roles, and
       deterministic gates. The CLI evaluates that machine and advances work
       only when declared transition conditions pass.
@@ -304,7 +304,7 @@ rules:
     description: >
       Every important transition has explicit gates: tests pass, required
       documents exist, review step completed, environment prepared. These
-      gates are deterministic checks controlled by the Calypso state machine
+      gates are deterministic checks controlled by the Superfield state machine
       and executed by the CLI. If a gate is not machine-checkable, it is not
       yet a reliable transition condition.
     links:
@@ -419,10 +419,10 @@ rules:
 
   - number: PROCESS-D-003
     hash: d1479e8e74df
-    name: calypso-yaml-workflow-definition
+    name: superfield-yaml-workflow-definition
     type: design_pattern
     description: >
-      Calypso provides a YAML file declaring the workflow state machine. Each
+      Superfield provides a YAML file declaring the workflow state machine. Each
       state defines the responsible agent role, accepted inputs, required
       outputs, allowed next states, validation requirements, and deterministic
       gates. The default feature workflow includes states: new, prd-review,
@@ -435,10 +435,10 @@ rules:
       agents will interpret the same written process differently and invent incompatible branching
       behavior.
     solution: |
-      Calypso provides a YAML file that declares the workflow state machine. Each state defines the
+      Superfield provides a YAML file that declares the workflow state machine. Each state defines the
       responsible agent role, accepted inputs, required outputs, allowed next states, validation
       requirements, and deterministic gates. The YAML is the process authority. Agents read it; the
-      Calypso CLI enforces it. The feature-unit invariant (one feature = one branch = one worktree
+      Superfield CLI enforces it. The feature-unit invariant (one feature = one branch = one worktree
       = one PR) is required evidence before work can advance.
     tradeoffs: |
       Authoring a correct state machine is more upfront work than writing a loose checklist. That
@@ -484,7 +484,7 @@ rules:
     name: merge-queue-ownership
     type: design_pattern
     description: >
-      Calypso assigns merge ordering and execution to a dedicated merge-queue
+      Superfield assigns merge ordering and execution to a dedicated merge-queue
       role. The merge-queue agent determines which merge-ready features land
       first, records the rationale, marks only the queue-head feature as
       eligible to merge, and executes the merge. Other features remain
@@ -495,7 +495,7 @@ rules:
       dependencies, main drift risk, rollout sequencing, and review ordering all create cases where
       multiple acceptable PRs still need a deterministic landing order.
     solution: |
-      Calypso assigns merge ordering and merge execution to a dedicated merge-queue role. The
+      Superfield assigns merge ordering and merge execution to a dedicated merge-queue role. The
       merge-queue agent does not re-review the whole implementation; it determines which
       merge-ready features should land first, records the rationale, marks only one queue-head
       feature as eligible to merge, and executes that merge when the queue conditions hold. Other
@@ -514,7 +514,7 @@ rules:
     name: gate-groups-and-evidence
     type: design_pattern
     description: >
-      The Calypso YAML groups deterministic gates by concern. Default gate
+      The Superfield YAML groups deterministic gates by concern. Default gate
       groups include specification, implementation, validation, and
       merge-readiness. Each gate declares its owner, evidence source, blocking
       behavior, and PR checklist label. This unifies local checks, CI checks,
@@ -523,9 +523,9 @@ rules:
       Workflow states are not enough on their own. A transition also needs explicit proof that the
       required conditions are satisfied.
     solution: |
-      The Calypso YAML groups deterministic gates by concern. Default gate groups include
+      The Superfield YAML groups deterministic gates by concern. Default gate groups include
       specification, implementation, validation, and merge-readiness. Each gate declares its owner,
-      evidence source, blocking behavior, and PR checklist label. This lets Calypso unify local
+      evidence source, blocking behavior, and PR checklist label. This lets Superfield unify local
       checks, CI checks, agent review tasks, and human approvals into one transition model instead
       of scattering them across shell scripts and tribal process.
     tradeoffs: |
@@ -541,7 +541,7 @@ rules:
     name: task-catalog-backing-workflow
     type: design_pattern
     description: >
-      The Calypso workflow declares a task catalog. Default tasks include
+      The Superfield workflow declares a task catalog. Default tasks include
       builtins (doctor-clean, feature-unit-bound, workflow-files-present,
       rust-quality, test-matrix, main-compatibility), agent tasks (pr-editor,
       documentation-merge, blueprint-review), and human tasks
@@ -552,7 +552,7 @@ rules:
       A workflow state machine can name transitions and gates without defining which executable
       tasks actually satisfy them. That leaves enforcement ambiguous.
     solution: |
-      The Calypso workflow also declares a task catalog. Default task sets include builtins
+      The Superfield workflow also declares a task catalog. Default task sets include builtins
       (doctor-clean, feature-unit-bound, workflow-files-present, rust-quality, test-matrix,
       main-compatibility), agent tasks (pr-editor, documentation-merge, blueprint-review), and
       human tasks (human-clarification, human-review-approval). Each task has a kind and, where
@@ -902,10 +902,10 @@ rules:
 
   - number: PROCESS-A-002
     hash: 309eabc8623a
-    name: calypso-orchestrated-multi-agent
+    name: superfield-orchestrated-multi-agent
     type: architecture
     description: >
-      Calypso YAML state machine assigns the current state to a narrow
+      Superfield YAML state machine assigns the current state to a narrow
       producer agent. The producer emits an artifact; a validator agent checks
       it. The CLI evaluates deterministic gates and decides whether to advance,
       loop, or escalate. Concurrency is explicit and auditable rather than
@@ -913,10 +913,10 @@ rules:
     diagram: |
       ┌────────────────────────────────────────────────────────┐
       │                                                        │
-      │  Calypso YAML state machine                            │
+      │  Superfield YAML state machine                            │
       │       │                                                │
       │       ▼                                                │
-      │  Calypso CLI assigns current state                     │
+      │  Superfield CLI assigns current state                     │
       │  to a narrow producer agent                            │
       │       │                                                │
       │       ▼                                                │
@@ -928,7 +928,7 @@ rules:
       │         │                               │             │
       │         └──────────────┬────────────────┘             │
       │                        ▼                              │
-      │          Calypso CLI evaluates deterministic gates    │
+      │          Superfield CLI evaluates deterministic gates    │
       │                        │                              │
       │               pass ───▶│◀── fail                      │
       │                        ▼                              │
@@ -1026,10 +1026,10 @@ rules:
 
   - number: PROCESS-C-004
     hash: 607b8479a54b
-    name: calypso-workflow-yaml-exists
+    name: superfield-workflow-yaml-exists
     type: checklist
     description: >
-      Calypso workflow YAML exists and defines states, transitions, roles, and
+      Superfield workflow YAML exists and defines states, transitions, roles, and
       gates.
     links:
       - {target: d1479e8e74df, rel: verifies}
@@ -1194,7 +1194,7 @@ rules:
     type: checklist
     description: >
       At least one producer-to-validator transition exercised through the
-      Calypso CLI.
+      Superfield CLI.
     links:
       - {target: 0cb0c7f4709f, rel: verifies}
       - {target: 25b0c6b0529d, rel: verifies}
@@ -1527,7 +1527,7 @@ rules:
 
 repo_standards:
   description: >
-    Concrete repository configuration standards for all Calypso projects.
+    Concrete repository configuration standards for all Superfield projects.
     These are the machine-enforceable settings that back the principles and
     design patterns declared in the rules above.
 
@@ -1588,7 +1588,7 @@ repo_standards:
 
 development_state_machine:
   description: >
-    The top-level lifecycle machine for a Calypso-managed repository. Tracks
+    The top-level lifecycle machine for a Superfield-managed repository. Tracks
     which phase of the development process is active and delegates setup work
     to sub-state-machines. Implemented as the DevelopmentPhase enum in
     cli/src/state.rs. See also: issues #95, #96.
@@ -1598,7 +1598,7 @@ development_state_machine:
       name: Init
       description: >
         Repository setup. Delegates entirely to the init state machine
-        (InitStep). Entering this phase triggers `calypso init`. This is
+        (InitStep). Entering this phase triggers `superfield init`. This is
         the default entry point for a new repository. Completion of the init
         state machine (InitStep::Complete) automatically transitions the
         development state machine to Development.
@@ -1621,17 +1621,17 @@ development_state_machine:
       trigger: feature work ready for validation
     - from: Development
       to: Init
-      trigger: re-init requested (calypso-cli init --reinit)
+      trigger: re-init requested (superfield-cli init --reinit)
     - from: Testing
       to: Development
       trigger: validation complete or correction needed
     - from: Testing
       to: Init
-      trigger: re-init requested (calypso-cli init --reinit)
+      trigger: re-init requested (superfield-cli init --reinit)
 
   nested_state_machine_pattern: >
     The Init phase demonstrates the canonical nested state machine pattern
-    used throughout Calypso:
+    used throughout Superfield:
     1. The outer machine (DevelopmentPhase) enters Init.
     2. Control is delegated entirely to the inner machine (InitStep).
     3. When InitStep reaches Complete, the outer machine transitions from
@@ -1642,9 +1642,9 @@ development_state_machine:
 
   reinit: >
     The Init phase can be re-entered at any time from Development or Testing
-    using `calypso-cli init --reinit`. This re-runs all init steps, refreshing
+    using `superfield-cli init --reinit`. This re-runs all init steps, refreshing
     GitHub Actions workflows and re-verifying setup. It does not destroy
-    existing .calypso/ state.
+    existing .superfield/ state.
 
   implementation_references:
     - "cli/src/state.rs — DevelopmentPhase enum"
@@ -1655,9 +1655,9 @@ development_state_machine:
   init_state_machine:
     description: >
       The first step of the development lifecycle: initializing the environment
-      and control plane. The `calypso init` command drives a strictly linear
-      state machine that sets up a repository for Calypso usage. Progress is
-      persisted to `.calypso/init-state.json` so an interrupted init can be
+      and control plane. The `superfield init` command drives a strictly linear
+      state machine that sets up a repository for Superfield usage. Progress is
+      persisted to `.superfield/init-state.json` so an interrupted init can be
       resumed from the last completed step. Implemented in cli/src/init.rs.
       See also: issues #94, #95.
 
@@ -1698,7 +1698,7 @@ development_state_machine:
       - slug: configure-local
         name: ConfigureLocal
         description: >
-          Write .calypso/ directory with repository-state.json, template YAML
+          Write .superfield/ directory with repository-state.json, template YAML
           files, and the pre-push git hook.
       - slug: verify-setup
         name: VerifySetup
@@ -1727,15 +1727,15 @@ development_state_machine:
       - from: VerifySetup
         to: Complete
 
-    persisted_state_file: ".calypso/init-state.json"
+    persisted_state_file: ".superfield/init-state.json"
 
     cli_commands:
-      - command: "calypso-cli init"
+      - command: "superfield-cli init"
         effect: Run init from the current directory (resume if in progress)
-      - command: "calypso-cli init --reinit"
+      - command: "superfield-cli init --reinit"
         effect: Re-run all init steps even if previously completed
-      - command: "calypso-cli init --state"
-        effect: Show the current init state from .calypso/init-state.json
+      - command: "superfield-cli init --state"
+        effect: Show the current init state from .superfield/init-state.json
 
     implementation_references:
       - "cli/src/init.rs — InitStep, InitProgress, run_init_interactive, scaffold_github_actions"

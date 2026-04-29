@@ -13,7 +13,7 @@ meta:
     changes its token format, sessions break. When a vulnerability is disclosed, the team waits for
     a patch it cannot inspect.
 
-    Calypso treats authentication as owned infrastructure. Identity verification, token issuance,
+    Superfield treats authentication as owned infrastructure. Identity verification, token issuance,
     and session lifecycle are first-class components of the application, not rented services. The
     default authentication mechanism is passkey-based (FIDO2 WebAuthn), which eliminates the
     largest class of credential attacks — phishing, credential stuffing, and password reuse — at

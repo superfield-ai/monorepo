@@ -1,5 +1,5 @@
 version: 1
-name: calypso-demo-rollout
+name: superfield-demo-rollout
 initial_state: branch-push-received
 
 # Automated demo environment rollout.

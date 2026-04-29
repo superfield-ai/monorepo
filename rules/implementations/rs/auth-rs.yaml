@@ -13,7 +13,7 @@ rules:
     type: implementation
     description: >
       All auth data (user, passkey_credential, agent, recovery_shard) lives in
-      calypso_app as distinct entity types in the graph model with their own
+      superfield_app as distinct entity types in the graph model with their own
       schemas and sensitivity settings.
     links:
       - {target: f45cd0927a41, rel: implements}  # AUTH-A-001 single-application-passkey-auth
@@ -118,7 +118,7 @@ rules:
     type: implementation
     description: >
       Every token carries a jti claim. Revocation list is a table in
-      calypso_app queried on every authenticated request via sqlx.
+      superfield_app queried on every authenticated request via sqlx.
     links:
       - {target: 61846075d02a, rel: implements}  # AUTH-D-009 token-revocation-store
     deprecated: false
@@ -398,7 +398,7 @@ rules:
     type: implementation
     description: >
       Never use in-memory-only revocation. A HashMap behind a RwLock is not
-      durable across restarts. The revocation table in calypso_app is the
+      durable across restarts. The revocation table in superfield_app is the
       source of truth; in-memory caching is a read optimization.
     links:
       - {target: 4e13f71c51cd, rel: implements}  # AUTH-X-009 in-memory-revocation

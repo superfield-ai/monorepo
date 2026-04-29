@@ -106,7 +106,7 @@ rules:
     name: unique-error-log
     type: implementation
     description: >
-      Deduplicated error categories written to /var/log/calypso/uniques.log
+      Deduplicated error categories written to /var/log/superfield/uniques.log
       with count and last-seen timestamp. Persisted via volume mounts or a
       dedicated service.
     links:
@@ -246,7 +246,7 @@ rules:
     type: implementation
     description: >
       Server image built via docker build -f apps/server/Dockerfile
-      -t calypso-server:latest producing the immutable container artifact.
+      -t superfield-server:latest producing the immutable container artifact.
     links:
       - {target: "cebbff0e956c", rel: implements}  # DEPLOY-D-001 immutable-distroless-container-builds
       - {target: "123eab1a292b", rel: implements}  # DEPLOY-P-005 deployment-is-a-build-not-a-ceremony

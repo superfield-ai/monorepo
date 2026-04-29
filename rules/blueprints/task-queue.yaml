@@ -512,7 +512,7 @@ rules:
       └──────────────────────┘  └──────────────────────────┘
     when_appropriate: |
       Single PostgreSQL instance, task volumes up to low hundreds per minute, all agent types
-      sharing the same database. This is the starting architecture for any Calypso deployment.
+      sharing the same database. This is the starting architecture for any Superfield deployment.
     tradeoffs: |
       PostgreSQL is not a purpose-built message broker. Poll queries add load proportional to the
       number of worker replicas times the poll frequency. At high scale, a dedicated broker or

@@ -1,5 +1,5 @@
 version: 1
-name: calypso-deployment-request
+name: superfield-deployment-request
 initial_state: resolve-environment
 
 # Per-environment rollout workflow. Used by both CI-triggered (demo/stage)

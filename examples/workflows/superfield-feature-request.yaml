@@ -1,5 +1,5 @@
 version: 1
-name: calypso-feature-request
+name: superfield-feature-request
 initial_state: intake
 
 states:
@@ -78,7 +78,7 @@ states:
 
   planning:
     kind: workflow
-    workflow: calypso-planning
+    workflow: superfield-planning
     description: >
       Run a full planning pass now that the new issue exists. Reconciles the
       new issue into the plan, re-prioritizes by dependency and risk, and

@@ -1,5 +1,5 @@
 version: 1
-name: calypso-implementation-loop
+name: superfield-implementation-loop
 initial_state: write-increment
 
 # The implementation loop is the innermost development cycle:

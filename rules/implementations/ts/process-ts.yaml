@@ -25,13 +25,13 @@ rules:
     name: workflow-state-machine-definition
     type: implementation
     description: >
-      Calypso workflow state machine declared in YAML at
-      agent-context/workflows/calypso-default-feature-workflow.yaml. States
+      Superfield workflow state machine declared in YAML at
+      agent-context/workflows/superfield-default-feature-workflow.yaml. States
       include new, prd-review, architecture-plan, scaffold-tdd, implementation,
       qa-validation, ready-for-review, done, plus recovery states
       waiting-for-human, blocked, aborted.
     links:
-      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 calypso-yaml-workflow-definition
+      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 superfield-yaml-workflow-definition
     deprecated: false
 
   - number: IMPL-PROCESS-003
@@ -42,7 +42,7 @@ rules:
       One feature equals one branch equals one worktree equals one pull request.
       This is the default unit model enforced by the CLI.
     links:
-      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 calypso-yaml-workflow-definition
+      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 superfield-yaml-workflow-definition
     deprecated: false
 
   - number: IMPL-PROCESS-004
@@ -50,11 +50,11 @@ rules:
     name: single-orchestrator-per-repo
     type: implementation
     description: >
-      One Calypso orchestrator per repository context. The CLI is the
+      One Superfield orchestrator per repository context. The CLI is the
       orchestrator, not the coding agent. CLI owns workflow state, task dispatch,
       gate evaluation, and operator interaction.
     links:
-      - {target: 309eabc8623a, rel: implements}  # PROCESS-A-002 calypso-orchestrated-multi-agent
+      - {target: 309eabc8623a, rel: implements}  # PROCESS-A-002 superfield-orchestrated-multi-agent
     deprecated: false
 
   - number: IMPL-PROCESS-005
@@ -65,7 +65,7 @@ rules:
       Pull requests are created early in the feature lifecycle, not deferred
       until work is complete.
     links:
-      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 calypso-yaml-workflow-definition
+      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 superfield-yaml-workflow-definition
     deprecated: false
 
   - number: IMPL-PROCESS-006
@@ -87,7 +87,7 @@ rules:
       The gh CLI is the required GitHub control surface for all GitHub
       operations.
     links:
-      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 calypso-yaml-workflow-definition
+      - {target: d1479e8e74df, rel: implements}  # PROCESS-D-003 superfield-yaml-workflow-definition
     deprecated: false
 
   - number: IMPL-PROCESS-008
@@ -96,9 +96,9 @@ rules:
     type: implementation
     description: >
       CLI and TUI are the primary operator surfaces for interacting with
-      Calypso.
+      Superfield.
     links:
-      - {target: 309eabc8623a, rel: implements}  # PROCESS-A-002 calypso-orchestrated-multi-agent
+      - {target: 309eabc8623a, rel: implements}  # PROCESS-A-002 superfield-orchestrated-multi-agent
     deprecated: false
 
   - number: IMPL-PROCESS-009
@@ -278,5 +278,5 @@ rules:
       The workflow YAML file is a tracked repository artifact, not an ephemeral
       CLI cache.
     links:
-      - {target: 607b8479a54b, rel: implements}  # PROCESS-C-004 calypso-workflow-yaml-exists
+      - {target: 607b8479a54b, rel: implements}  # PROCESS-C-004 superfield-workflow-yaml-exists
     deprecated: false

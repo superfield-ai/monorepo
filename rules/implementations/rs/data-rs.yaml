@@ -13,7 +13,7 @@ rules:
     type: implementation
     description: >
       PostgreSQL is the database from the first commit. Three core tables in
-      calypso_app provide a flexible property graph model.
+      superfield_app provide a flexible property graph model.
     links:
       - {target: 2148c73bfc28, rel: implements}  # DATA-P-004 postgresql-with-graph-patterns
       - {target: 38d305fb7362, rel: implements}  # DATA-C-001 three-databases-provisioned
@@ -39,9 +39,9 @@ rules:
     name: roles-and-privileges
     type: implementation
     description: >
-      Three database roles: app_rw (read/write on calypso_app), analytics_w
-      (INSERT only on calypso_analytics), audit_w (INSERT only on
-      calypso_audit). No role crosses database boundaries.
+      Three database roles: app_rw (read/write on superfield_app), analytics_w
+      (INSERT only on superfield_analytics), audit_w (INSERT only on
+      superfield_audit). No role crosses database boundaries.
     links:
       - {target: 127078d82e9d, rel: implements}  # DATA-C-002 three-roles-created
       - {target: e58dde384025, rel: implements}  # DATA-A-001 three-database-single-instance
@@ -199,8 +199,8 @@ rules:
     name: analytics-write-only-role
     type: implementation
     description: >
-      Events written to calypso_analytics via analytics_w role. This role has
-      no read path back to calypso_app.
+      Events written to superfield_analytics via analytics_w role. This role has
+      no read path back to superfield_app.
     links:
       - {target: f8dc70f7a4ff, rel: implements}  # DATA-D-006 aggregation-tier-separation
     deprecated: false
@@ -222,7 +222,7 @@ rules:
     type: implementation
     description: >
       The mapping between session pseudonym and user identity exists only in
-      calypso_app and is never exported to the analytics store.
+      superfield_app and is never exported to the analytics store.
     links:
       - {target: 41bebcc94544, rel: implements}  # DATA-D-007 session-pseudonymization
     deprecated: false
@@ -233,7 +233,7 @@ rules:
     type: implementation
     description: >
       Laplace noise applied on all aggregation exports. Privacy budget
-      (epsilon) tracked per dataset in calypso_app. The analytics export layer
+      (epsilon) tracked per dataset in superfield_app. The analytics export layer
       checks and decrements atomically before executing the query. Budget
       exhaustion returns a structured error.
     links:
@@ -333,7 +333,7 @@ rules:
     name: audit-backup-independent
     type: implementation
     description: >
-      Audit log backed up independently from calypso_app. Separate databases
+      Audit log backed up independently from superfield_app. Separate databases
       ensure backup isolation. Audit log replication to append-only cold
       storage is required.
     links:

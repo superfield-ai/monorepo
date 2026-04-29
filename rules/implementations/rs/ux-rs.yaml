@@ -156,7 +156,7 @@ rules:
     name: no-gui-dependent-tooling
     type: implementation
     description: >
-      Calypso runs on hosted Linux with no display server. Any tool requiring
+      Superfield runs on hosted Linux with no display server. Any tool requiring
       a live browser window or native GUI is prohibited. Headless Playwright
       screenshot capture and comparison is allowed for targeted visual
       regression because it produces deterministic evidence without an

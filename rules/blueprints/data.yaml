@@ -903,7 +903,7 @@ rules:
     type: architecture
     description: >
       Baseline architecture: a single PostgreSQL instance hosts three databases
-      (calypso_app, calypso_analytics, calypso_audit) with three separate
+      (superfield_app, superfield_analytics, superfield_audit) with three separate
       connection pools and roles (app_rw, analytics_w, audit_w). KMS runs as a
       separate process. Analytics events flow through an in-process pipeline
       that pseudonymizes before writing. Local development uses Kubernetes or
@@ -929,7 +929,7 @@ rules:
                 │  app_rw          analytics_w     audit_w
                 ▼                  ▼               ▼
       ┌──────────────────┐  ┌──────────────┐  ┌──────────────┐
-      │  calypso_app     │  │calypso_      │  │calypso_audit │
+      │  superfield_app     │  │superfield_      │  │superfield_audit │
       │ (entities,       │  │analytics     │  │(INSERT-only  │
       │  relations,      │  │(pseudonymous │  │ role,        │
       │  entity_types)   │  │ events,      │  │ append-only  │
@@ -943,10 +943,10 @@ rules:
       └──────────────────┘
     when_appropriate: |
       The baseline architecture from the first commit. A single PostgreSQL instance hosts three
-      databases: calypso_app (transactional), calypso_analytics (analytics events), calypso_audit
+      databases: superfield_app (transactional), superfield_analytics (analytics events), superfield_audit
       (audit log). The application server holds three separate connection pools with three separate
       database roles. Secrets are managed via k8s Secrets encrypted at rest by the KMS root key. Analytics events flow from the application through an
-      in-process event pipeline that pseudonymizes before writing to calypso_analytics.
+      in-process event pipeline that pseudonymizes before writing to superfield_analytics.
     tradeoffs: |
       All three databases share one PostgreSQL instance — an instance-level failure takes down all
       three simultaneously. This is acceptable for pre-production and early production; the single
@@ -1081,7 +1081,7 @@ rules:
       ┌──────────────────────────────────▼───────────────────────────────┐
       │  PostgreSQL                                                      │
       │  ┌──────────────┐  ┌──────────────┐  ┌────────────────────────┐ │
-      │  │ calypso_app  │  │ calypso_     │  │ calypso_audit          │ │
+      │  │ superfield_app  │  │ superfield_     │  │ superfield_audit          │ │
       │  │ (server +    │  │ analytics    │  │ (server-encrypted only │ │
       │  │  client      │  │ (server-     │  │  — must be inspectable │ │
       │  │  ciphertext) │  │  encrypted   │  │  by audit system)      │ │
@@ -1117,8 +1117,8 @@ rules:
     name: three-databases-provisioned
     type: checklist
     description: >
-      Three PostgreSQL databases provisioned: calypso_app, calypso_analytics,
-      calypso_audit.
+      Three PostgreSQL databases provisioned: superfield_app, superfield_analytics,
+      superfield_audit.
     links:
       - {target: e58dde384025, rel: verifies}
     deprecated: false
@@ -1129,8 +1129,8 @@ rules:
     type: checklist
     description: >
       Three database roles created with correct privilege scope: app_rw
-      (read/write on calypso_app only), analytics_w (insert-only on
-      calypso_analytics only), audit_w (insert-only on calypso_audit, no
+      (read/write on superfield_app only), analytics_w (insert-only on
+      superfield_analytics only), audit_w (insert-only on superfield_audit, no
       UPDATE/DELETE/TRUNCATE).
     links:
       - {target: e58dde384025, rel: verifies}
@@ -1219,7 +1219,7 @@ rules:
     type: checklist
     description: >
       Separate analytics event store operational; analytics queries never touch
-      calypso_app.
+      superfield_app.
     links:
       - {target: d7eca61da7e1, rel: verifies}
       - {target: f8dc70f7a4ff, rel: verifies}
@@ -1431,7 +1431,7 @@ rules:
     type: checklist
     description: >
       Digital twin isolation verified: sandbox writes cannot mutate
-      calypso_app, calypso_analytics, or calypso_audit.
+      superfield_app, superfield_analytics, or superfield_audit.
     links:
       - {target: 2c8d69220e89, rel: verifies}
       - {target: 266d60e3f2a6, rel: verifies}
@@ -1454,7 +1454,7 @@ rules:
     type: checklist
     description: >
       Agent access restricted to analytics tier; no code path from agent
-      processes to calypso_app, verified by architecture review and integration
+      processes to superfield_app, verified by architecture review and integration
       test.
     links:
       - {target: 20f68dd7d339, rel: verifies}

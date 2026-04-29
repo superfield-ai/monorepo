@@ -109,7 +109,7 @@ rules:
     type: implementation
     description: >
       Deduplicated error categories tracked in-memory with count and
-      last-seen timestamp, written to /var/log/calypso/uniques.log. A Tokio
+      last-seen timestamp, written to /var/log/superfield/uniques.log. A Tokio
       background task flushes periodically.
     links:
       - {target: 4b71998780a6, rel: implements}  # DEPLOY-D-002 dual-log-architecture
@@ -217,7 +217,7 @@ rules:
     type: implementation
     description: >
       Server image built via docker build -f crates/server/Dockerfile
-      -t calypso-server:latest producing the immutable container artifact
+      -t superfield-server:latest producing the immutable container artifact
       with the static Rust binary.
     links:
       - {target: cebbff0e956c, rel: implements}  # DEPLOY-D-001 immutable-distroless-container-builds
@@ -373,7 +373,7 @@ rules:
     name: deployment-audit-jsonl
     type: implementation
     description: >
-      Deployment audit records written to /var/log/calypso/deployments.jsonl
+      Deployment audit records written to /var/log/superfield/deployments.jsonl
       as append-only JSON lines. Each record contains: timestamp (ISO 8601),
       operator (CI service account or human identity), release_tag,
       environment, phase, outcome (success | failure | rollback), duration_ms,

@@ -1,5 +1,5 @@
 version: 1
-name: calypso-rs-global
+name: superfield-rs-global
 description: >
   Global orchestrator state machine for a Rust project. The orchestrator reads
   this file whenever it comes online. It follows a linear startup sequence
@@ -7,7 +7,7 @@ description: >
   are evaluated in parallel each cycle. Some branches dispatch agent work
   immediately; others are no-ops until their trigger condition is met.
 
-persisted_state: .calypso/repository-state.json
+persisted_state: .superfield/repository-state.json
 
 # ── Startup (linear) ─────────────────────────────────────────────────────────
 #
@@ -25,7 +25,7 @@ startup:
     check-init:
       kind: deterministic
       description: >
-        Read .calypso/repository-state.json. If phase is "init" or the file
+        Read .superfield/repository-state.json. If phase is "init" or the file
         does not exist, init has not completed — go to run-init. If phase is
         "development" or later, init is done — skip to doctor.
       check: repository-state-phase-is-post-init
@@ -45,21 +45,21 @@ startup:
     doctor:
       kind: deterministic
       description: >
-        Run all calypso doctor checks. If all pass, proceed to the orchestrator
+        Run all superfield doctor checks. If all pass, proceed to the orchestrator
         loop. If any fail, go to doctor-fix to resolve before continuing.
       context:
         - source: command_output
           description: Doctor check results
-          load: "calypso doctor --json"
+          load: "superfield doctor --json"
       checks:
         - doctor-git-installed
         - doctor-gh-authenticated
         - doctor-remote-is-github
         - doctor-workflow-files-present
-        - doctor-calypso-dir-present
+        - doctor-superfield-dir-present
         - doctor-ruleset-applied
       gh_commands:
-        - cmd: "calypso doctor"
+        - cmd: "superfield doctor"
           purpose: Run all prerequisite checks and surface failures
         - cmd: "gh api repos/<org>/<repo>/rulesets"
           purpose: Verify branch protection ruleset is active
@@ -76,33 +76,33 @@ startup:
       context:
         - source: command_output
           description: Doctor failure output
-          load: "calypso doctor --json 2>&1"
+          load: "superfield doctor --json 2>&1"
         - source: file
           description: Current repository state
-          load: .calypso/repository-state.json
+          load: .superfield/repository-state.json
       prompt: |
-        One or more calypso doctor checks failed. Fix each issue:
+        One or more superfield doctor checks failed. Fix each issue:
 
           doctor-workflow-files-present: re-run scaffold-github-actions step.
-            Copy missing workflow files from calypso-blueprint/examples/github-workflows/
+            Copy missing workflow files from superfield-blueprint/examples/github-workflows/
             Commit: git commit -m "ci: restore missing workflow files"
 
           doctor-ruleset-applied: re-apply the branch protection ruleset.
             gh api --method POST repos/<org>/<repo>/rulesets \
-              --input .calypso/ruleset.json
+              --input .superfield/ruleset.json
 
           doctor-gh-authenticated: requires human intervention.
             Post on the Implementation Plan issue:
             "Doctor blocked: gh auth required. Run gh auth login and restart."
 
-          doctor-calypso-dir-present: re-run configure-local step.
+          doctor-superfield-dir-present: re-run configure-local step.
 
         After fixing, do not proceed. Return to doctor state to re-verify.
       expected_response:
         - All failed checks addressed
         - Transition back to doctor (not to orchestrator-loop)
       gh_commands:
-        - cmd: "gh api --method POST repos/<org>/<repo>/rulesets --input .calypso/ruleset.json"
+        - cmd: "gh api --method POST repos/<org>/<repo>/rulesets --input .superfield/ruleset.json"
           purpose: Re-apply ruleset if missing
         - cmd: "gh issue comment <impl-plan-issue> --body 'Doctor blocked: <reason>'"
           purpose: Escalate to human if fix requires interactive auth
@@ -401,7 +401,7 @@ branches:
           - new-release-tag-not-deployed
         context:
           - source: file
-            load: .calypso/repository-state.json
+            load: .superfield/repository-state.json
           - source: command_output
             load: "git tag --sort=-version:refname | head -1"
         next:
@@ -413,7 +413,7 @@ branches:
         role: deploy-agent
         context:
           - source: file
-            load: .calypso/repository-state.json
+            load: .superfield/repository-state.json
           - source: command_output
             load: "git tag --sort=-version:refname | head -1"
           - source: command_output
@@ -436,7 +436,7 @@ branches:
             Open a PR against the tap repository.
 
           After successful deploy:
-            - Update .calypso/repository-state.json:
+            - Update .superfield/repository-state.json:
                 last_deployed_version: <version>
                 last_deployed_at: <ISO timestamp>
             - Annotate the GitHub release: "Deployed to <target>: <version>"
@@ -1045,7 +1045,7 @@ branches:
           - source: github_pr_list
             load: "gh pr list --state open --json number,title,labels,statusCheckRollup,reviews,headRefName"
           - source: file
-            load: .calypso/repository-state.json
+            load: .superfield/repository-state.json
           - source: command_output
             load: "git log origin/main --oneline -10"
         prompt: |
@@ -1083,10 +1083,10 @@ sub_machines:
 
   init_step:
     initial: prompt-directory
-    persisted_state: .calypso/init-state.json
+    persisted_state: .superfield/init-state.json
     description: >
       Linear environment and control plane initialization. All steps are
-      idempotent. Re-run with calypso-cli init --reinit.
+      idempotent. Re-run with superfield-cli init --reinit.
 
     states:
       prompt-directory:
@@ -1096,9 +1096,9 @@ sub_machines:
             load: "$PWD"
         prompt: |
           Confirm the workspace directory. Use $PWD non-interactively when
-          running from CWD. Write repo_path to .calypso/init-state.json.
+          running from CWD. Write repo_path to .superfield/init-state.json.
         expected_response:
-          - .calypso/init-state.json written with repo_path
+          - .superfield/init-state.json written with repo_path
         next:
           on_success: create-git-repo
 
@@ -1155,11 +1155,11 @@ sub_machines:
         kind: orchestrator
         prompt: |
           Write:
-            .calypso/repository-state.json
+            .superfield/repository-state.json
               { "phase": "init", "github_org": "<org>",
                 "github_repo": "<repo>", "initialized_at": "<ISO>" }
 
-            .calypso/workflow.yaml
+            .superfield/workflow.yaml
               Copy of this file (state-machine-rs.yaml).
 
             .git/hooks/pre-push  (chmod +x)
@@ -1172,8 +1172,8 @@ sub_machines:
           The hook must NOT gate on next-prompt.md or any GitHub Issue.
           Quality checks only.
         expected_response:
-          - .calypso/repository-state.json written
-          - .calypso/workflow.yaml written
+          - .superfield/repository-state.json written
+          - .superfield/workflow.yaml written
           - .git/hooks/pre-push written and executable
         next:
           on_success: verify-setup
@@ -1181,11 +1181,11 @@ sub_machines:
       verify-setup:
         kind: orchestrator
         prompt: |
-          1. Run `calypso doctor` — all checks must pass. Fix failures first.
+          1. Run `superfield doctor` — all checks must pass. Fix failures first.
 
           2. Apply branch protection ruleset:
                gh api --method POST repos/<org>/<repo>/rulesets \
-                 --input .calypso/ruleset.json
+                 --input .superfield/ruleset.json
              Verify bypass_actors is [].
 
           3. Pre-register all 9 CI check names:
@@ -1200,13 +1200,13 @@ sub_machines:
           4. Confirm all 9 check names appear in the ruleset:
                gh api repos/<org>/<repo>/rulesets
         expected_response:
-          - calypso doctor exits 0
+          - superfield doctor exits 0
           - Ruleset active with bypass_actors: []
           - All 9 check names registered in GitHub
         gh_commands:
-          - cmd: "calypso doctor"
+          - cmd: "superfield doctor"
             purpose: Validate prerequisites
-          - cmd: "gh api --method POST repos/<org>/<repo>/rulesets --input .calypso/ruleset.json"
+          - cmd: "gh api --method POST repos/<org>/<repo>/rulesets --input .superfield/ruleset.json"
             purpose: Apply branch protection ruleset
           - cmd: "gh api repos/<org>/<repo>/rulesets"
             purpose: Confirm bypass_actors is []
@@ -1468,7 +1468,7 @@ sub_machines:
 roles:
   orchestrator:
     kind: cli
-    description: Calypso CLI. Reads state, evaluates gates, dispatches agents.
+    description: Superfield CLI. Reads state, evaluates gates, dispatches agents.
   planner:
     model: claude-opus-4-x
     description: >
@@ -1516,7 +1516,7 @@ roles:
   blueprint:
     model: claude-sonnet-4-x
     description: >
-      Reviews work against calypso-blueprint YAML rules. Reports violations
+      Reviews work against superfield-blueprint YAML rules. Reports violations
       by rule number. Does not suggest fixes.
   human:
     kind: human
@@ -1527,7 +1527,7 @@ checks:
   # Startup
   repository-state-phase-is-post-init:
     kind: deterministic
-    description: .calypso/repository-state.json exists and phase != "init"
+    description: .superfield/repository-state.json exists and phase != "init"
 
   # Doctor
   doctor-git-installed:
@@ -1542,9 +1542,9 @@ checks:
   doctor-workflow-files-present:
     kind: deterministic
     description: All required .github/workflows/ files present
-  doctor-calypso-dir-present:
+  doctor-superfield-dir-present:
     kind: deterministic
-    description: .calypso/ directory and repository-state.json exist
+    description: .superfield/ directory and repository-state.json exist
   doctor-ruleset-applied:
     kind: deterministic
     cmd: "gh api repos/<org>/<repo>/rulesets"
@@ -1737,7 +1737,7 @@ agent_prompts:
     the older contains a constraint the newer lost.
 
   blueprint: |
-    You review work against calypso-blueprint YAML rules. Flag violations
+    You review work against superfield-blueprint YAML rules. Flag violations
     by rule number and description. Do not suggest fixes.
 
   feature-definer: |

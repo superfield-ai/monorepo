@@ -1,5 +1,5 @@
 version: 1
-name: calypso-save-state
+name: superfield-save-state
 initial_state: stage-changes
 
 # Save-state pipeline: stage → commit → push → update issue → verify CI → evaluate completeness.
@@ -43,7 +43,7 @@ states:
       pre-commit (blocking gates + auto-fix), commit-msg (checklist + Git-Brain).
     prompt: |
       `git commit` with conventional commit message.
-      - prepare-commit-msg injects CALYPSO_CHECKLIST — check every item.
+      - prepare-commit-msg injects SUPERFIELD_CHECKLIST — check every item.
       - Append GIT_BRAIN_METADATA: retroactive_prompt, outcome, context, agent, session, hints.
       - pre-commit BLOCKS on: conflict markers in .md, .js files, npm/yarn, mock libs, skipped tests, forbidden packages, unstaged planning docs. Auto-fixes lint/format (re-stage if modified).
       - commit-msg BLOCKS on: unchecked checklist, missing/invalid GIT_BRAIN_METADATA.
@@ -53,7 +53,7 @@ states:
         hook: prepare-commit-msg
         blocking: false
         behavior: inject
-        injects: CALYPSO_CHECKLIST template
+        injects: SUPERFIELD_CHECKLIST template
       - kind: git-hook
         hook: pre-commit
         checks:
@@ -88,8 +88,8 @@ states:
         hook: commit-msg
         checks:
           - kind: blocking
-            name: calypso-checklist-complete
-            condition: any CALYPSO_CHECKLIST item is unchecked
+            name: superfield-checklist-complete
+            condition: any SUPERFIELD_CHECKLIST item is unchecked
           - kind: blocking
             name: git-brain-metadata-present
             condition: GIT_BRAIN_METADATA block is missing from commit message
@@ -103,7 +103,7 @@ states:
         - no-hard-violations
         - planning-docs-staged
         - lint-format-autofix-passed
-        - calypso-checklist-complete
+        - superfield-checklist-complete
         - git-brain-metadata-present
         - git-brain-metadata-valid
     next:
@@ -300,12 +300,12 @@ checks:
       files re-staged. Unfixable issues annotated to next-prompt.md.
 
   # ── commit: commit-msg hook ────────────────────────────────────────────────
-  calypso-checklist-complete:
+  superfield-checklist-complete:
     kind: git-hook
     hook: commit-msg
     blocking: true
     description: >
-      All CALYPSO_CHECKLIST items are checked. Blocks if any - [ ] remains.
+      All SUPERFIELD_CHECKLIST items are checked. Blocks if any - [ ] remains.
   git-brain-metadata-present:
     kind: git-hook
     hook: commit-msg

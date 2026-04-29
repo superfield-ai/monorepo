@@ -1,9 +1,9 @@
 version: 1
-name: calypso-pr-review-merge
+name: superfield-pr-review-merge
 initial_state: check-pr-structure
 
 # Prerequisite: the GitHub merge queue branch ruleset must be active on the
-# repository (applied by ScaffoldMergeQueue during calypso init). Without it,
+# repository (applied by ScaffoldMergeQueue during superfield init). Without it,
 # the assign-merge-queue and execute-merge states cannot sequence PRs atomically.
 #
 # Review gates (in order):

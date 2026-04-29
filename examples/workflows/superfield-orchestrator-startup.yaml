@@ -1,5 +1,5 @@
 version: 1
-name: calypso-orchestrator-startup
+name: superfield-orchestrator-startup
 initial_state: scan-work-queue
 schedule:
   cron: "0 */5 * * * *"
@@ -28,7 +28,7 @@ states:
 
   dispatch-planning:
     kind: workflow
-    workflow: calypso-planning
+    workflow: superfield-planning
     description: >
       Run the full planning workflow — fetch open issues, reconcile the plan, reprioritize,
       validate, and commit — starting from fetch-open-issues.
@@ -39,7 +39,7 @@ states:
 
   dispatch-merge:
     kind: workflow
-    workflow: calypso-pr-review-merge
+    workflow: superfield-pr-review-merge
     description: >
       Run the full PR review and merge workflow — check feature completeness, CI, dependencies,
       approval, queue position, and execute merge — starting from check-feature-completeness.
@@ -67,7 +67,7 @@ states:
 
   dispatch-development:
     kind: workflow
-    workflow: calypso-default-feature-workflow
+    workflow: superfield-default-feature-workflow
     description: >
       Run the feature development workflow — create or verify the worktree, then
       progress through documentation, stubs, TDD, implementation, and save —

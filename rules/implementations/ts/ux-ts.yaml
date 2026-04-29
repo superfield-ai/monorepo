@@ -165,12 +165,12 @@ rules:
     type: implementation
     description: >
       Form state management is DIY using React useState and controlled
-      inputs. No external form library is needed at Calypso scale.
+      inputs. No external form library is needed at Superfield scale.
     links:
       - {target: e49ebcb9644c, rel: implements}  # UX-P-006 specifications-describe-needs-not-implementations
     deprecated: false
 
-  # ── Antipatterns (TypeScript/Calypso-Specific) ─────────────────────────────────
+  # ── Antipatterns (TypeScript/Superfield-Specific) ─────────────────────────────────
 
   - number: IMPL-UX-014
     hash: a8d946b7440e
@@ -191,7 +191,7 @@ rules:
     name: no-gui-dependent-tooling
     type: implementation
     description: >
-      Calypso runs on hosted Linux with no display server. Any tool requiring
+      Superfield runs on hosted Linux with no display server. Any tool requiring
       a live browser window, native GUI, or local dev server (e.g. Storybook,
       Figma desktop agents, visual diff tools) is prohibited. Visual output
       is evaluated via headless Playwright screenshots. If a tool cannot run

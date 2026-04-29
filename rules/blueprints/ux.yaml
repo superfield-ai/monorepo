@@ -17,7 +17,7 @@ meta:
     blueprint: the controlled vocabularies, derivation rules, and conformance gates required for
     generative UI to be trustworthy.
 
-    Beauty is a gate condition, not a preference. A Calypso application that is not visually
+    Beauty is a gate condition, not a preference. A Superfield application that is not visually
     polished and immediately comprehensible will not survive management review — regardless of its
     technical correctness. The interface is the product to every non-technical stakeholder. UX
     quality must be established from the first screen, the first prototype, and the first demo. An

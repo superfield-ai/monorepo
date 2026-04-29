@@ -7,7 +7,7 @@ meta:
     - DATA
     - ENV
   vision: |
-    Workers are the execution model for all asynchronous CPU-bound tasks in Calypso — not just AI
+    Workers are the execution model for all asynchronous CPU-bound tasks in Superfield — not just AI
     workloads. AI agent orchestration (CLI babysitting, vendor API calls) is one category of worker
     task; ETL workflows, document generation, report compilation, scheduled batch jobs, and any
     other operation that should not block an HTTP request handler are equally first-class. The API
@@ -21,7 +21,7 @@ meta:
     The process will use that access, because it is the path of least resistance to completing its
     task. Every shortcut the architecture permits will eventually be taken.
 
-    Calypso treats workers as first-class service participants with a deliberately constrained
+    Superfield treats workers as first-class service participants with a deliberately constrained
     capability set. A worker reads from a structured task queue, executes work in its domain —
     calling AI vendor APIs, invoking CLI tools, running ETL pipelines, generating documents,
     applying transformations — and then submits its results to the application's API layer using
@@ -251,7 +251,7 @@ rules:
     name: deterministic-policy-gates
     type: principle
     description: >
-      Worker policy is enforced through deterministic gates. The Calypso workflow defines
+      Worker policy is enforced through deterministic gates. The Superfield workflow defines
       machine-checkable gates for write prohibition, image composition, allowed writable paths,
       vendor binary provenance, network egress constraints, and digital-twin isolation. If
       checks cannot be evaluated deterministically, the worker path relies on convention rather

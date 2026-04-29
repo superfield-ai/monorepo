@@ -82,10 +82,10 @@ rules:
 
   - number: IMPL-SCAFFOLD-RS-007
     hash: a1b2c3d4e507
-    name: calypso-config-local-hooks
+    name: superfield-config-local-hooks
     type: implementation
     description: >
-      Create the .calypso/ directory containing state-machine.yml and local
+      Create the .superfield/ directory containing state-machine.yml and local
       git hooks. Hook scripts are the ground truth for local dev gates per
       the fused gate architecture. The state machine YAML declares the
       workflow the agent follows.
@@ -99,7 +99,7 @@ rules:
     name: doctor-scaffold-verification
     type: implementation
     description: >
-      Run calypso doctor to confirm the scaffold is complete. Doctor checks
+      Run superfield doctor to confirm the scaffold is complete. Doctor checks
       required-git-hooks-installed and required-workflows-present to detect
       drift between declared and actual gate state.
     links:

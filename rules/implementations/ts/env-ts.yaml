@@ -86,7 +86,7 @@ rules:
     name: preview-server-port-31415
     type: implementation
     description: >
-      The Calypso dev server binds to port 31415. This is the project-wide
+      The Superfield dev server binds to port 31415. This is the project-wide
       convention and must be exposed on the host firewall.
     links:
       - {target: edd5ed9ab836, rel: implements}  # ENV-C-005

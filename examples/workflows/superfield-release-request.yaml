@@ -1,5 +1,5 @@
 version: 1
-name: calypso-release-request
+name: superfield-release-request
 initial_state: tag-received
 
 # Trigger: a valid semver tag (v*) is pushed to main.
@@ -62,7 +62,7 @@ states:
         - name: Run integration tests
           run: cargo test --test '*' --workspace
         - name: Run e2e tests
-          run: cargo test -p calypso-cli --test '*'
+          run: cargo test -p superfield-cli --test '*'
     checks:
       - ci-unit-tests-green
       - ci-integration-tests-green
@@ -88,7 +88,7 @@ states:
           env:
             GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           run: >
-            gh release create "${{ github.ref_name }}" target/release/calypso
+            gh release create "${{ github.ref_name }}" target/release/superfield
             --title "${{ github.ref_name }}" --generate-notes
     checks:
       - cli-binary-built
@@ -239,12 +239,12 @@ checks:
     kind: deterministic
     source: ci
     workflow: .github/workflows/release-cli.yml
-    description: cargo test -p calypso-cli --test '*' passes.
+    description: cargo test -p superfield-cli --test '*' passes.
   cli-binary-built:
     kind: deterministic
     source: ci
     workflow: .github/workflows/release-cli.yml
-    description: cargo build --release produces target/release/calypso.
+    description: cargo build --release produces target/release/superfield.
   github-release-created:
     kind: deterministic
     source: ci
@@ -252,7 +252,7 @@ checks:
     description: gh release create succeeded for the tag.
   github-release-asset-attached:
     kind: deterministic
-    description: target/release/calypso is attached as an asset on the GitHub release.
+    description: target/release/superfield is attached as an asset on the GitHub release.
   docker-image-built:
     kind: deterministic
     status: proposed

@@ -1,5 +1,5 @@
 version: 1
-name: calypso-default-feature-workflow
+name: superfield-default-feature-workflow
 initial_state: create-worktree
 
 # Entry point: the orchestrator dispatches here with a GitHub issue number.
@@ -109,7 +109,7 @@ states:
 
   implementation-loop:
     kind: workflow
-    workflow: calypso-implementation-loop
+    workflow: superfield-implementation-loop
     description: >
       Run the implementation loop sub-machine: write code, run tests, evaluate,
       iterate. The loop handles its own clarification and infrastructure escalations
@@ -121,7 +121,7 @@ states:
 
   save-state:
     kind: workflow
-    workflow: calypso-save-state
+    workflow: superfield-save-state
     description: >
       Run the save-state sub-machine: stage → commit (pre-commit auto-fix,
       commit-msg gate) → push (pre-push gate) → update issue → verify CI

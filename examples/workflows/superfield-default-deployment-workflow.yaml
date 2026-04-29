@@ -1,10 +1,10 @@
 version: 1
-name: calypso-default-deployment-workflow
+name: superfield-default-deployment-workflow
 initial_state: release-candidate
 
 # The full release-to-production lifecycle.
 # Artifact pipeline → stage auto-deploy → soak → human prod approval → prod rollout.
-# Demo is a separate flow (see calypso-demo-rollout.yaml) because demo deploys
+# Demo is a separate flow (see superfield-demo-rollout.yaml) because demo deploys
 # from development branches, not release candidates.
 
 release_requirements:
@@ -570,7 +570,7 @@ github_actions:
       purpose: >
         Automated rollout to demo on development branch push. Builds
         branch-tagged image, deploys to demo namespace. See
-        calypso-demo-rollout.yaml.
+        superfield-demo-rollout.yaml.
     - workflow: .github/workflows/rollout-production.yml
       used_for:
         - prod-migrations-applied
