@@ -14,18 +14,18 @@ meta:
     out of order).
 
     A correct process for agent-driven development makes the state machine explicit. Product
-    requirements and implementation plans live in GitHub Issues, not in repository files. The
-    product owner maintains an Implementation Plan issue that links to feature issues. Each feature
+    requirements and implementation plans live in the Forge's control surface, not in repository files. The
+    product owner maintains an Implementation Plan that links to feature issues. Each feature
     issue tracks motivation, acceptance criteria, test scenarios, and completion stage. Every commit
-    moves work forward through the issue tracker, and the issue descriptions encode the instructions
+    moves work forward through the plan store, and the issue descriptions encode the instructions
     for the next action. In Superfield, that loop is governed by Superfield itself: a YAML workflow
     definition declares states, transitions, roles, and gates, and the Superfield CLI orchestrates
     agents against that machine. The agent becomes self-advancing under policy control — a human
     can walk away for hours and return to find meaningful, ordered progress.
 
     Superfield CLI is not the coding agent. It is the process authority. It owns state transitions,
-    validates gates, schedules narrow role-specific agents, and records structured outcomes. Git
-    and GitHub are part of the control surface, not incidental integrations. The primary interactive
+    validates gates, schedules narrow role-specific agents, and records structured outcomes. The
+    Forge is the control surface, not incidental integrations. The primary interactive
     operator surface is the local CLI and TUI; a browser operator surface may exist, but the
     process model does not depend on one.
 
