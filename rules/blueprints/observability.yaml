@@ -1,0 +1,451 @@
+meta:
+  domain: OBS
+  title: Observability Blueprint
+  version: 1
+  requires:
+    - ENV
+    - ARCH
+    - DATA
+  vision: |
+    The core promise of AI-led operation is that when something breaks, an agent can traverse the
+    chain from the error to the session that triggered it, to the users it affected, to the
+    requirement it violated, and finally to the code that must change — and propose a corrective
+    change within minutes. That traversal is only possible if the system's behavioural evidence —
+    traces, spans, and logs — exists, is structured, and lives where the agent can join it against
+    source code and transactional records in a single query. Telemetry is not an operations
+    afterthought bolted on once the product works; it is the substrate the diagnostic loop runs on.
+
+    The failure mode is telemetry that is present but unreachable: spans shipped to a proprietary
+    SaaS, logs as free text in a file, metrics behind a vendor dashboard. Each silo is a system
+    boundary the agent cannot cross. A trace the agent cannot query is a trace that does not exist
+    for the purpose of fixing the bug. Worse, every proprietary agent or sidecar collector the
+    telemetry stack drags in breaks the appliance's self-sufficiency: the one-binary guarantee dies
+    the moment correct operation depends on a second process that must be separately deployed,
+    configured, and kept alive.
+
+    Superfield resolves this with a single, non-negotiable standard and a single destination.
+    OpenTelemetry (OTLP) is the only telemetry data model the appliance emits — vendor-neutral,
+    so instrumentation is never rewritten when the analysis backend changes. Spans and logs export
+    directly into the same Postgres instance that holds source objects and transactional blocks,
+    under the reserved episodes schema, with no collector process in between. The result is that the
+    AI analysis step issues one SQL join across behavioural traces, source code, and business records
+    — all in one instance, no system boundary — to find a root cause. Telemetry stops being something
+    you look at and becomes something the agent computes over.
+rules:
+  # ── Threats ──
+
+  - number: OBS-T-001
+    hash: d3eb1f144b25
+    name: telemetry-vendor-lock-in
+    type: threat
+    description: >
+      Instrumentation is written against a proprietary vendor SDK or APM agent. The telemetry data
+      model is owned by the vendor, queryable only through their dashboard, and every change of
+      analysis backend requires re-instrumenting the entire codebase. Vendor-shaped telemetry cannot
+      be joined against source code and transactional records in the appliance's own store.
+    links:
+      - {target: 56c37284172f, rel: depends_on}
+    deprecated: false
+
+  - number: OBS-T-002
+    hash: 727ea0393846
+    name: uninstrumented-failure-path
+    type: threat
+    description: >
+      An error fires on a code path that emits no span and no structured log. The diagnostic loop
+      has nothing to traverse: there is no trace linking the error to the session, the user, or the
+      requirement. An uninstrumented path is invisible to the agent precisely when visibility matters
+      most.
+    links:
+      - {target: 8d8316db79ad, rel: depends_on}
+    deprecated: false
+
+  - number: OBS-T-003
+    hash: b753517d5084
+    name: telemetry-siloed-from-code-and-data
+    type: threat
+    description: >
+      Traces and logs are shipped to a separate observability system, so they cannot be joined in a
+      single query against source objects and transactional records. Root-cause analysis degrades
+      into manual cross-referencing across system boundaries — exactly the work the colocated
+      substrate exists to eliminate.
+    links:
+      - {target: b54de17b119e, rel: depends_on}
+    deprecated: false
+
+  - number: OBS-T-004
+    hash: 4b6fdfa8c75a
+    name: unstructured-uncorrelated-logs
+    type: threat
+    description: >
+      Logs are emitted as free-text lines with no structured fields and no trace or span identifiers.
+      They cannot be filtered, aggregated, or correlated to the trace that produced them, so they
+      carry narrative for a human reader but no signal a query can act on.
+    links:
+      - {target: 8ff983a60d7c, rel: depends_on}
+    deprecated: false
+
+  - number: OBS-T-005
+    hash: 20f616ec1c96
+    name: external-collector-dependency
+    type: threat
+    description: >
+      Telemetry only works when a separate collector process or hosted endpoint is running and
+      reachable. Correct operation now depends on a second deployable, breaking the appliance's
+      single-binary self-sufficiency guarantee: if the collector is down, misconfigured, or absent,
+      the diagnostic loop goes blind.
+    links:
+      - {target: 46e37a5ccb0a, rel: depends_on}
+    deprecated: false
+
+  - number: OBS-T-006
+    hash: 4229b6c87b1c
+    name: trace-context-loss-across-boundary
+    type: threat
+    description: >
+      A request crosses a service boundary without propagating trace context, so the downstream work
+      is recorded under a fresh, unrelated trace. The causal chain breaks at the boundary and the
+      agent cannot reconstruct the end-to-end path from entrypoint to failure.
+    links:
+      - {target: 8d8316db79ad, rel: depends_on}
+    deprecated: false
+
+  - number: OBS-T-007
+    hash: 0d7325529a62
+    name: unbounded-telemetry-growth
+    type: threat
+    description: >
+      Spans and logs accumulate in the substrate with no retention bound and no analysis watermark,
+      so storage grows without limit and the analysis step re-scans the full history on every run.
+      Telemetry must be retained and consumed against an advancing cursor, not hoarded.
+    links:
+      - {target: 7a1874113878, rel: depends_on}
+    deprecated: false
+
+  # ── Principles ──
+
+  - number: OBS-P-001
+    hash: 56c37284172f
+    name: opentelemetry-is-the-telemetry-standard
+    type: principle
+    description: >
+      OpenTelemetry (OTLP) is the single, required telemetry standard for the appliance. All spans
+      and logs are produced and stored in an OTLP-compatible shape, using the OpenTelemetry data
+      model and the standard Rust libraries (opentelemetry, tracing-opentelemetry, opentelemetry-sdk).
+      No proprietary APM agent or vendor SDK is permitted. Because the data model is vendor-neutral,
+      the analysis backend can change without re-instrumenting a single line of application code.
+    links:
+      - {target: d3eb1f144b25, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-P-002
+    hash: b54de17b119e
+    name: telemetry-colocated-with-code-and-data
+    type: principle
+    description: >
+      Behavioural telemetry lives in the same Postgres instance as source code and transactional
+      records, under the reserved episodes schema. Spans and logs must be joinable in one SQL
+      statement against the code and data they describe, with no system boundary in between. Telemetry
+      that cannot be joined to the code it explains has lost most of its diagnostic value.
+    links:
+      - {target: b753517d5084, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-P-003
+    hash: 46e37a5ccb0a
+    name: self-contained-telemetry-no-external-collector
+    type: principle
+    description: >
+      Telemetry export must not introduce a dependency on any process or service outside the
+      appliance binary and its Postgres substrate. Spans and logs are written directly to the
+      substrate; no otel-collector sidecar, no hosted ingest endpoint. Observability must never be
+      the reason the one-binary self-sufficiency guarantee breaks.
+    links:
+      - {target: 20f616ec1c96, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-P-004
+    hash: 8ff983a60d7c
+    name: structured-and-trace-correlated
+    type: principle
+    description: >
+      Every log record is structured (typed fields, not interpolated prose) and carries the trace
+      and span identifiers of the work that emitted it. Logs and spans are two views of one event
+      stream and must be correlatable by identifier, so a query can pivot from a failing span to the
+      exact logs it produced.
+    links:
+      - {target: 4b6fdfa8c75a, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-P-005
+    hash: 8d8316db79ad
+    name: telemetry-feeds-the-diagnostic-loop
+    type: principle
+    description: >
+      Telemetry exists to be computed over, not merely viewed. Its purpose is to let the agent
+      traverse the chain error to span to session to affected user to requirement to code. Every
+      instrumentation decision is judged by whether it makes that traversal possible: a span that
+      cannot be linked back to a requirement or forward to a code location is incomplete.
+    links:
+      - {target: 727ea0393846, rel: mitigates}
+      - {target: 4229b6c87b1c, rel: mitigates}
+    deprecated: false
+
+  # ── Design patterns ──
+
+  - number: OBS-D-001
+    hash: afca8c209e82
+    name: direct-to-postgres-otlp-export
+    type: design_pattern
+    description: >
+      A custom span/log exporter batches OTLP records in memory and flushes them directly into the
+      episodes schema over the appliance's existing database pool, with no collector in between.
+    problem: |
+      OTLP spans and logs must reach durable, queryable storage that sits alongside code and data,
+      without adding a second process to the deployment. The default OTLP export path assumes a
+      collector endpoint, which would break the appliance's self-sufficiency guarantee.
+    solution: |
+      Implement a custom exporter that buffers spans and logs in memory and writes them to
+      episodes.spans and episodes.logs via parameterised INSERTs over the same connection pool the
+      application already holds. Flush on a configurable interval, on the buffer reaching a span
+      count threshold, and on shutdown (drain). Rows are stored in an OTLP-compatible column shape
+      so the data model survives a later change of analysis backend.
+    tradeoffs: |
+      Writing telemetry through the application's own database pool couples export load to the same
+      Postgres instance that serves requests. This is acceptable because batching bounds write
+      amplification and because colocating telemetry with code and data is the entire point — the
+      join is only cheap when there is no boundary to cross. A separate collector would remove the
+      coupling at the cost of the self-sufficiency guarantee, which is not a trade the appliance makes.
+    links:
+      - {target: 46e37a5ccb0a, rel: refines}
+      - {target: b54de17b119e, rel: refines}
+      - {target: 20f616ec1c96, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-D-002
+    hash: 2d9636cbfefb
+    name: shared-tracing-registry
+    type: design_pattern
+    description: >
+      One process-wide tracing-subscriber Registry composes the OpenTelemetry layer, and every crate
+      emits spans and logs through it rather than initialising tracing ad hoc.
+    problem: |
+      If each binary or crate initialises tracing independently (a bare fmt subscriber here, an
+      eprintln there), there is no single place to attach the OTLP export layer, instrumentation is
+      inconsistent, and some code paths never reach the exporter at all.
+    solution: |
+      Provide a single init routine that builds the shared tracing-subscriber Registry, composes the
+      tracing-opentelemetry layer onto it, and is called once at process start. All crates depend on
+      tracing and emit through this Registry. The export layer is conditionally composed so it can be
+      omitted entirely when telemetry is disabled.
+    tradeoffs: |
+      Centralising Registry construction means crates must not call their own subscriber init, which
+      requires refactoring any existing ad-hoc setup. The payoff is uniform instrumentation and a
+      single seam where export, sampling, and the disable guard are controlled.
+    links:
+      - {target: 56c37284172f, rel: refines}
+      - {target: 8ff983a60d7c, rel: refines}
+      - {target: 727ea0393846, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-D-003
+    hash: 7a1874113878
+    name: cursor-driven-trace-analysis
+    type: design_pattern
+    description: >
+      A trace-analysis step advances a watermark cursor over newly exported spans, joins them against
+      code and data context, detects anomaly patterns, and emits blueprint-conformant findings.
+    problem: |
+      Behavioural telemetry only closes the diagnostic loop if something reads it. Re-scanning the
+      full span history on every run is wasteful, and analysis must produce findings the planning
+      loop can act on, not just dashboards a human reads.
+    solution: |
+      Maintain an analysis_cursor watermark. Each run selects spans past the watermark, joins them
+      with source objects and transactional records by the identifiers carried on span attributes,
+      detects anomaly patterns (ERROR-status clusters, latency outliers, repeated calls with no
+      matching requirement), emits each finding as a blueprint-conformant issue description, and
+      advances the cursor. The step is exercised standalone against fixtures until the planning loop
+      is ready to consume its output.
+    tradeoffs: |
+      A polling watermark adds a small amount of state and latency versus event-driven analysis, but
+      it is restartable, easy to reason about, and decoupled from export timing. Wiring findings into
+      a live planning loop is deliberately deferred until that loop exists, so analysis can ship and
+      be validated before it has a consumer.
+    links:
+      - {target: 8d8316db79ad, rel: refines}
+      - {target: 0d7325529a62, rel: mitigates}
+    deprecated: false
+
+  - number: OBS-D-004
+    hash: e4328d0e60f3
+    name: test-time-telemetry-disable-guard
+    type: design_pattern
+    description: >
+      A single environment guard disables telemetry export so that test runs compose no export layer
+      and write no telemetry rows.
+    problem: |
+      Tests must not write telemetry into a shared substrate, depend on a flush completing, or pay
+      the cost of export. But the disable path must be a true bypass, not a silent no-op that still
+      builds the layer.
+    solution: |
+      Honour a single environment variable (for example SF_OTEL_DISABLED) that, when set, causes the
+      init routine to compose no OpenTelemetry layer into the Registry at all and the exporter to
+      write nothing. The guard is asserted by a test that sets it and verifies zero rows are written.
+    tradeoffs: |
+      A global env guard is coarse — it is all-or-nothing per process — but that is exactly what test
+      isolation wants, and it keeps the disable path trivial to reason about and impossible to half-apply.
+    links:
+      - {target: 2d9636cbfefb, rel: refines}
+    deprecated: false
+
+  # ── Architecture ──
+
+  - number: OBS-A-001
+    hash: 5646914dd59f
+    name: single-instance-otlp-observability
+    type: architecture
+    description: >
+      Appliance crates emit OpenTelemetry spans and logs through one shared tracing Registry; a
+      custom exporter writes them directly into the episodes schema of the single Postgres instance
+      that also holds source code and transactional records; a cursor-driven analysis step joins
+      across all three to produce findings. No collector process and no second store.
+    diagram: |
+      ┌──────────────────────────────────────────────────────────────────────┐
+      │  Appliance binary                                                      │
+      │                                                                        │
+      │  ┌───────────────┐   ┌───────────────┐   shared tracing Registry       │
+      │  │ serving crate │   │  exec crate   │ ─────────────┐                  │
+      │  │ (HTTP spans)  │   │ (exec spans)  │              │                  │
+      │  └───────────────┘   └───────────────┘              ▼                  │
+      │                                          ┌────────────────────────┐    │
+      │                                          │ OpenTelemetry (OTLP)   │    │
+      │                                          │ layer                  │    │
+      │                                          └───────────┬────────────┘    │
+      │                                                      │ batch + flush   │
+      │                                                      ▼                 │
+      │   ┌──────────────────────────────────────────────────────────────┐    │
+      │   │  Single Postgres instance                                     │    │
+      │   │                                                               │    │
+      │   │  episodes.spans  episodes.logs  episodes.analysis_cursor      │    │
+      │   │        ▲   joined in one query   ▲              ▲             │    │
+      │   │        └── source objects ───────┴── txn records ┘            │    │
+      │   └──────────────────────────────────────────────────────────────┘    │
+      │                                                      │                 │
+      │                                                      ▼                 │
+      │                                          ┌────────────────────────┐    │
+      │                                          │ cursor-driven analysis │    │
+      │                                          │ → blueprint findings   │    │
+      │                                          └────────────────────────┘    │
+      └──────────────────────────────────────────────────────────────────────┘
+
+        No otel-collector. No external telemetry backend. One binary, one store.
+    when_appropriate: |
+      The appliance substrate, where the one-binary self-sufficiency guarantee and the ability to
+      join telemetry against code and data in a single query are both first-class constraints.
+    tradeoffs: |
+      Telemetry write load lands on the same Postgres instance that serves the application, so export
+      must be batched and bounded. The benefit — a boundary-free join across traces, code, and data —
+      is the reason the colocated substrate exists, and is unavailable in any split-store topology.
+    links:
+      - {target: afca8c209e82, rel: refines}
+      - {target: 2d9636cbfefb, rel: refines}
+      - {target: b54de17b119e, rel: refines}
+    deprecated: false
+
+  # ── Checklists ──
+
+  - number: OBS-C-001
+    hash: 9c325e06b0c8
+    name: otel-standard-adopted
+    type: checklist
+    description: >
+      Workspace declares opentelemetry, tracing-opentelemetry, and opentelemetry-sdk; no proprietary
+      APM agent or vendor telemetry SDK is present in the dependency graph.
+    links:
+      - {target: 56c37284172f, rel: verifies}
+    deprecated: false
+
+  - number: OBS-C-002
+    hash: 848b0d069315
+    name: episodes-telemetry-schema-present
+    type: checklist
+    description: >
+      episodes.spans, episodes.logs, and episodes.analysis_cursor exist with OTLP-compatible columns
+      and indexes on trace_id and status_code; migrations apply idempotently.
+    links:
+      - {target: b54de17b119e, rel: verifies}
+    deprecated: false
+
+  - number: OBS-C-003
+    hash: ccd19775e08b
+    name: export-is-direct-no-collector
+    type: checklist
+    description: >
+      The deployment runs no otel-collector or external telemetry process; the exporter writes spans
+      and logs directly to the Postgres substrate.
+    links:
+      - {target: 46e37a5ccb0a, rel: verifies}
+    deprecated: false
+
+  - number: OBS-C-004
+    hash: 41be4128c866
+    name: logs-carry-trace-context
+    type: checklist
+    description: >
+      Emitted log records are structured and carry trace_id and span_id, and a log can be joined back
+      to the span that produced it.
+    links:
+      - {target: 8ff983a60d7c, rel: verifies}
+    deprecated: false
+
+  - number: OBS-C-005
+    hash: e84ff20919ab
+    name: disable-guard-honored-in-tests
+    type: checklist
+    description: >
+      With the telemetry disable env var set, no OpenTelemetry layer is composed and no telemetry rows
+      are written, asserted by an automated test.
+    links:
+      - {target: e4328d0e60f3, rel: verifies}
+    deprecated: false
+
+  # ── Antipatterns ──
+
+  - number: OBS-X-001
+    hash: bd2ff11df387
+    name: proprietary-apm-agent
+    type: antipattern
+    description: >
+      Installing a vendor APM agent or proprietary telemetry SDK instead of OpenTelemetry. The
+      telemetry data model becomes vendor-owned and queryable only through the vendor's surface,
+      breaking both the standard and the ability to join telemetry against the appliance's own store.
+    links:
+      - {target: d3eb1f144b25, rel: depends_on}
+      - {target: 56c37284172f, rel: contradicts}
+    deprecated: false
+
+  - number: OBS-X-002
+    hash: 4a75a95cd685
+    name: sidecar-collector-process
+    type: antipattern
+    description: >
+      Running a separate otel-collector or telemetry sidecar that the appliance must export through.
+      Correct operation now depends on a second process, breaking the one-binary self-sufficiency
+      guarantee for the sake of a default export path the appliance does not need.
+    links:
+      - {target: 20f616ec1c96, rel: depends_on}
+      - {target: 46e37a5ccb0a, rel: contradicts}
+    deprecated: false
+
+  - number: OBS-X-003
+    hash: bc75ed5fccb7
+    name: printf-logging-without-correlation
+    type: antipattern
+    description: >
+      Emitting diagnostics via eprintln, println, or console.log instead of the shared structured
+      tracing Registry. The output carries no trace or span context, cannot be correlated to the work
+      that produced it, and never reaches the exporter, so it is invisible to the diagnostic loop.
+    links:
+      - {target: 4b6fdfa8c75a, rel: depends_on}
+      - {target: 8ff983a60d7c, rel: contradicts}
+    deprecated: false

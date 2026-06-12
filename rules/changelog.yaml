@@ -146,3 +146,37 @@ entries:
     - DATA-A-003
     - DATA-D-015
     - DATA-D-016
+- version: 8
+  date: '2026-06-12'
+  changes:
+  - action: added
+    summary: 'New OBS (Observability) blueprint: 25 rules establishing OpenTelemetry
+      as the required telemetry standard, telemetry colocated with code and data in
+      the episodes schema, direct-to-Postgres OTLP export with no external collector,
+      and a cursor-driven trace-analysis loop'
+    rules:
+    - OBS-T-001
+    - OBS-T-002
+    - OBS-T-003
+    - OBS-T-004
+    - OBS-T-005
+    - OBS-T-006
+    - OBS-T-007
+    - OBS-P-001
+    - OBS-P-002
+    - OBS-P-003
+    - OBS-P-004
+    - OBS-P-005
+    - OBS-D-001
+    - OBS-D-002
+    - OBS-D-003
+    - OBS-D-004
+    - OBS-A-001
+    - OBS-C-001
+    - OBS-C-002
+    - OBS-C-003
+    - OBS-C-004
+    - OBS-C-005
+    - OBS-X-001
+    - OBS-X-002
+    - OBS-X-003
