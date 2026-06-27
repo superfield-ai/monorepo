@@ -16,7 +16,9 @@
 // => FAIL, never a false green.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebSocket } from 'ws';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as pathJoin } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 
@@ -454,5 +456,99 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     // proving the framework core does not serve the studio shell on its own (C17).
     const res = await fetch(`${server.url}/studio/watch.html`);
     expect(res.status).toBe(403);
+  });
+});
+
+// ----------------------------------------------------------------------------
+// start({configure}) arms the hub BEFORE the socket listens (§10): the studio
+// composes its extension + registers the token/vouch inside `configure`, so the
+// auth gate is live for the very first connection — no unauthenticated window.
+// ----------------------------------------------------------------------------
+describe('start({configure}) arms the auth gate before listening (§10)', () => {
+  let srv: any;
+  let cfgWsBase: string;
+
+  beforeAll(async () => {
+    srv = await start({
+      port: 0,
+      configure: (hub) => {
+        const ext = createStudioExt(hub);
+        hub.use(ext);
+        ext.registerToken('cfg-sess', 'CFG-TOKEN');
+      },
+    });
+    cfgWsBase = srv.url.replace(/^http/, 'ws') + '/ws';
+  });
+
+  afterAll(async () => {
+    if (srv) await srv.close();
+  });
+
+  it('downgrades a tokenless editor on the FIRST connection (gate already armed)', async () => {
+    const ws = new WebSocket(cfgWsBase);
+    const frames: any[] = [];
+    ws.on('message', (d: any) => {
+      try {
+        frames.push(JSON.parse(d.toString()));
+      } catch {
+        /* ignore */
+      }
+    });
+    await new Promise((resolve, reject) => {
+      ws.on('open', () => resolve(null));
+      ws.on('error', reject);
+    });
+    // First-ever join on this server: editor claim with no token on a tokened session.
+    ws.send(JSON.stringify({ t: 'join', session: 'cfg-sess', actor: 'FIRST', role: 'editor' }));
+    const client = { ws, frames };
+    const st = await waitFrame(client, (f) => f.t === 'state');
+    // The gate ran (configure executed before listen): the editor was downgraded to
+    // watch, so it is excluded from presence — proving no unauthenticated window.
+    expect(st.presence).not.toContain('FIRST');
+    ws.close();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Static-mount symlink escape (C5 defense-in-depth): the logical `..` guard is not
+// enough because stat/readFile follow symlinks. A symlink INSIDE a mounted dir that
+// points OUTSIDE it must NOT be served. Real symlinks on a temp dir drive this.
+// ----------------------------------------------------------------------------
+describe('static mount rejects a symlink that escapes the mount (C5)', () => {
+  let srv: any;
+  let base: string;
+  let mountRoot: string;
+  let secretRoot: string;
+
+  beforeAll(async () => {
+    mountRoot = mkdtempSync(pathJoin(tmpdir(), 'sf-mount-'));
+    writeFileSync(pathJoin(mountRoot, 'ok.txt'), 'inside-the-mount');
+    // A secret OUTSIDE the mount, and a symlink to it placed INSIDE the mount.
+    secretRoot = mkdtempSync(pathJoin(tmpdir(), 'sf-secret-'));
+    writeFileSync(pathJoin(secretRoot, 'secret.txt'), 'TOPSECRET-OUTSIDE');
+    // No try/catch: if the platform cannot make symlinks, the setup FAILS loudly
+    // rather than letting the escape test pass vacuously (test-coverage policy).
+    symlinkSync(pathJoin(secretRoot, 'secret.txt'), pathJoin(mountRoot, 'escape.txt'));
+    srv = await start({ port: 0, staticMounts: [{ prefix: '/m/', dir: mountRoot }] });
+    base = srv.url;
+  });
+
+  afterAll(async () => {
+    if (srv) await srv.close();
+    rmSync(mountRoot, { recursive: true, force: true });
+    rmSync(secretRoot, { recursive: true, force: true });
+  });
+
+  it('serves a real file inside the mount', async () => {
+    const res = await fetch(`${base}/m/ok.txt`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('inside-the-mount');
+  });
+
+  it('refuses to follow a symlink whose target escapes the mount', async () => {
+    const res = await fetch(`${base}/m/escape.txt`);
+    expect(res.status).not.toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain('TOPSECRET-OUTSIDE');
   });
 });

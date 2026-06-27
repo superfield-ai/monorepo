@@ -20,7 +20,8 @@
 // in the session — this is what makes A's spec-op appear for B (CONTRACTS §5).
 //
 // The server is the SOLE authority boundary (C6): roles are enforced here, on the
-// server, against the active spec. A spec/UI can never widen what an actor may do.
+// server, against the BASELINE authority policy pinned at session creation — never
+// the mutable active spec. A spec/UI can never widen what an actor may do.
 //
 // Constraints self-verified in this file:
 //   C5  incoming specs/messages are untrusted: parsed as DATA only, never eval'd,

@@ -20,7 +20,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 import { start } from '../../server/index';
-import { describeReachable } from '../../server/netinfo';
+import { describeReachable } from '../netinfo';
 import { createStudioExt } from '../server-ext';
 import { Harness } from '../../testkit/harness';
 import { startScreencast } from '../../testkit/screencast';
@@ -116,23 +116,27 @@ async function main(): Promise<void> {
   // Serve the studio shell (watch/preview UI) from studio/web at /studio/ — the
   // framework server serves it as a generic mount, never knowing it is "studio" (C17).
   const studioWebDir = join(REPO_ROOT, 'studio', 'web');
+
+  // Compose the studio extension and ARM the auth gate inside `configure`, which the
+  // framework runs after the hub is created but BEFORE the socket listens — so there
+  // is no window where a connection is accepted with the token/vouch not yet set (§10).
+  let studio!: ReturnType<typeof createStudioExt>;
   const server = await start({
     port: args.port,
     host,
     projectDir,
     staticMounts: [{ prefix: '/studio/', dir: studioWebDir }],
+    configure: (hub) => {
+      // The studio's server half (screencast relay, registry, token boundary) lives
+      // entirely in the tooling, composed via hub.use(ext) — never in server/ (C17).
+      studio = createStudioExt(hub);
+      hub.use(studio);
+      // Register the per-session token and vouch our agent actor before listening, so
+      // the first connection already faces the armed gate (no unauthenticated window).
+      studio.registerToken(S, token);
+      studio.vouchActor(S, agentActor);
+    },
   });
-
-  // Compose the studio server extension onto the framework hub (CONTRACTS §1.1):
-  // screencast relay, session registry, and the per-session token boundary all live
-  // in the studio tooling, never in the framework core (C17).
-  const studio = createStudioExt(server.hub);
-  server.hub.use(studio);
-
-  // Arm the auth gate BEFORE any client (including our own agent) connects, so there is
-  // no unauthenticated window on --public: register the token and vouch our agent actor.
-  studio.registerToken(S, token);
-  studio.vouchActor(S, agentActor);
 
   const reachable = args.public
     ? await describeReachable({ port: server.port })

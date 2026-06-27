@@ -1,6 +1,10 @@
-// server/netinfo.ts
+// studio/netinfo.ts — STUDIO TOOLING (CONTRACTS §1/§10, C17).
 //
-// Resolves the reachable network addresses to display on boot (CONTRACTS §10):
+// Resolves the reachable network addresses the studio prints on `--public` boot.
+// This is developer-tooling concern (only studio/bin/studio.ts uses it), so it lives
+// in studio/, never in the pure framework core server/.
+//
+// the public IP (best-effort) plus LAN addresses, so a human can open the live /
 // the public IP (best-effort) plus LAN addresses, so a human can open the live /
 // watch / preview URLs from another device on the network (public dev-serving, C14).
 //

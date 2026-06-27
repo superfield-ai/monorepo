@@ -112,7 +112,7 @@ These watcher-facing capabilities are designed but unimplemented:
 npm run server          # serves http://127.0.0.1:4173  (override with PORT=...)
 ```
 
-The server (`server/index.js`) does two things on one port:
+The server (`server/index.ts`) does two things on one port:
 
 - Static-serves `/fabric`, `/fixtures` (the active project's `tests/fixtures/`), and
   `/node_modules` with ES-module MIME types, so `fabric/index.html` resolves `import "lit"`
@@ -135,7 +135,7 @@ browser; open a second tab as `actor=B` to see shared state propagate live.
 npm run eval            # boots its own ephemeral server + headless harness
 ```
 
-`eval/flagship.js` drives the full cross-actor scenario end-to-end and prints a
+`examples/markdown-editor/tests/flagship.ts` drives the full cross-actor scenario end-to-end and prints a
 **two-axis report** (completeness gated by executed cross-actor assertions; quality
 ranked separately). It exits **non-zero** if the primary completeness gate fails or
 if graceful degradation breaks.
@@ -170,12 +170,12 @@ blank box).
 npm test                # vitest run — unit + server + cross-actor e2e
 ```
 
-- `test/validator.test.js` — deterministic validator: valid specs pass; malformed /
+- `test/validator.test.ts` — deterministic validator: valid specs pass; malformed /
   unknown-component / missing-binding / unknown-capability / version-skew specs
   produce the contracted diagnostic kinds.
-- `test/server.test.js` — real WebSocket clients: join broadcast + presence, an
+- `test/server.test.ts` — real WebSocket clients: join broadcast + presence, an
   A→B `spec-op` propagation, and a role-denied op rejected server-side (C6).
-- `test/flagship.e2e.test.js` — the real headless-browser flagship: asserts
+- `examples/markdown-editor/tests/flagship.test.ts` — the real headless-browser flagship: asserts
   `propagated` + `b-operates` + `propagates-back` + `degrades` from executed actions.
 
 **Loud-skip stance:** there are no `skip` branches. The e2e **fails** (never skips)
