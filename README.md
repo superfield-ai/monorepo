@@ -31,7 +31,8 @@ Give the agent a prompt; it generates the UI, drives a headless browser, and you
 watch it build in real time:
 
 ```bash
-bun run studio --prompt-file examples/markdown-editor/prompt.md
+bun run demo                                                  # shortcut for the markdown-editor demo (no publish)
+bun run studio --prompt-file examples/markdown-editor/prompt.md   # any prompt; publishes the result
 ```
 
 The studio boots the project on a **random high public port** and prints the

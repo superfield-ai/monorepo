@@ -21,9 +21,16 @@ This is the developer-facing way to run the harness: **give the agent a prompt, 
 it drive a headless browser, and preview the published result.**
 
 ```bash
+bun run demo                                                      # shortcut: the markdown-editor demo (no publish)
 bun run studio --prompt "Add a document navigation surface to the editor."
 bun run studio --prompt-file examples/markdown-editor/prompt.md   # or point at a prompt.md
 ```
+
+`bun run demo` is a repeatable, git-clean shortcut for the markdown-editor example
+(`--prompt-file examples/markdown-editor/prompt.md --no-publish`): it shows the full
+generate → inject → live-watch loop without writing a fixture, so the **live** session
+shows the agent's new surface while **preview** still shows the committed baseline. Drop
+`--no-publish` (or use `bun run studio … --publish-name <name>`) to write a version of record.
 
 Flags:
 

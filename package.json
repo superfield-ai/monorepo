@@ -6,6 +6,7 @@
   "description": "Spec-driven runtime and agent harness for generative business applications (MVP). Tooling is TypeScript run by bun; the browser runtime in fabric/ stays no-build JS.",
   "scripts": {
     "studio": "bun bin/studio.ts",
+    "demo": "bun bin/studio.ts --prompt-file examples/markdown-editor/prompt.md --no-publish",
     "server": "bun server/index.ts",
     "eval": "bun eval/flagship.ts",
     "eval:report": "bun eval/flagship.ts --report",
