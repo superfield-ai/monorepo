@@ -44,13 +44,42 @@ come from `git`.
 
 ### Project layout
 
-The repo root is the **framework** (`fabric/`, `server/`, `harness/`, `agent/`,
-`bin/`); the component vocabulary is `fabric/schema.json`. Each example is its own
-Superfield web-framework project under `examples/<name>/`, keeping its
-server-driven-UI data structures in `tests/fixtures/`.
+The repo separates the reusable **framework** from the developer **tooling** that
+exercises it. The rule of thumb: the Studio tooling *uses* the fabric framework,
+but is not the same thing as it.
+
+The target is clean root-level directories. The layout below is **agreed**; the
+restructure is **pending**, so some pieces still live where they were first built
+(noted inline).
+
+**FRAMEWORK — the Superfield Application Fabric** (the reusable, server-driven-UI
+framework):
+- `fabric/` — browser runtime, design system, component vocabulary, store,
+  validator, and schema (`fabric/schema.json`). *(built)*
+- `server/` — framework server core: authoritative shared state, roles/authority,
+  seed-a-session-from-a-version, and an extension seam. *(built)*
+
+**`examples/<name>/`** — products built on the fabric. Each carries its data
+fixtures, its prompt, and its own test scenario. *(built)*
+
+**TESTKIT** — a reusable fabric-testing library that an example's test imports:
+the Playwright harness driver, capture and screencast capture, the two-axis eval
+engine, and journey helpers. *(built as `harness/` + `eval/`; to be consolidated
+into one root-level testkit directory)*
+
+**`agent/`** — the keyless generator engine. *(built)*
+
+**STUDIO** — the standalone developer-tooling shell that drives the harness/agent
+and renders a fabric example: a server extension (screencast relay, session
+registry, auth, chat/steer/annotate), the shell web UI (watch, chat, DOM picker,
+session switcher, app wrapper), and the `bun run studio` CLI. *(planned as a
+root-level `studio/` directory; currently spread across `bin/` and the modules
+above)*
 
 See [`RUNNING.md`](RUNNING.md) for full details (studio, server, eval, tests, and
-where artifacts land).
+where artifacts land). The quickstart commands above (`npm run server`/`eval`,
+`npm test`, `bun run studio`/`demo`) stay stable through the restructure even as
+their underlying paths move.
 
 ## Docs
 

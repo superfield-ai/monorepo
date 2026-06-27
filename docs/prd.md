@@ -22,6 +22,8 @@ This product is two cooperating things, built in the same repository. Everything
 
 The **Operator Console** — where an operator defines tasks, watches variants side by side, reviews grades and evidence, and approves promotions — is itself an application built on the Application Fabric and exercised by the Studio Harness. The product holds its own control surface to the same standard it holds every generated application: on-design, accessible, and graded.
 
+**Product boundary — framework, not tooling.** The product is the application framework: the Application Fabric and everything built on it, including the Operator Console. The Studio Harness and Evaluation is developer *tooling* that drives and observes generation using that framework. The tooling depends on the framework but is not itself the product; the framework is what ships and what every generated application — and the console — is made of.
+
 ## 3. Goals and Success Metrics
 
 - **Generate from intent.** An agent can turn a task description into a working business application without a human writing code. *Metric:* share of tasks that yield a runnable application that passes completeness grading on first or second attempt.
@@ -32,6 +34,11 @@ The **Operator Console** — where an operator defines tasks, watches variants s
 - **Resilient rendering.** A generated application continues to render and remain readable when connectivity is lost. *Metric:* applications render from cache without a live connection (read/view only).
 - **On-design by construction.** Generated interfaces — including the Operator Console — conform to the design system; agents cannot produce off-brand or inaccessible interfaces. *Metric:* accessibility and design-conformance checks pass for generated surfaces and for the console itself.
 - **Run, watch, and preview from one entry point.** An operator can start a generation attempt from a single task description and watch the agent build the application in real time, then preview a published version of the result. *Metric:* an operator can launch an attempt, observe it live as the agent works, and open a specific published version — all without writing code or rebuilding.
+- **Framework, not tooling.** The product is the application framework — the Application Fabric and everything built on it, including the Operator Console; the Studio is developer tooling that drives and observes generation using that framework, not a separate product. *Metric:* the Operator Console and every generated application are delivered by the same framework, and the tooling introduces no interface vocabulary of its own.
+- **Steer a generation while it runs.** An operator can converse with an in-progress generation and redirect the agent toward a desired change, rather than only launching an attempt and waiting for it to finish. *Metric:* an operator can change the direction of a running attempt mid-flight and watch the attempt take up the steer without restarting it.
+- **Annotate to request a fix.** An operator can point at a specific part of a generated interface, attach a note, and send it as a targeted change request that drives a fix. *Metric:* a note attached to a specific part of a surface produces a corresponding, scoped change to that part.
+- **Watch the reasoning across parallel attempts.** An operator can watch the agent's reasoning as it works and switch between several attempts generating in parallel. *Metric:* an operator can follow the reasoning of any running attempt and move between concurrent attempts without losing either one's progress.
+- **One operable experience, live or saved.** Previewing a saved version of a generated application is the same live, operable experience as watching one being generated — there is no second-class preview. *Metric:* an operator can move between live attempts and saved checkpoints in one place, a saved checkpoint is as interactive as a live attempt, and a steered preview can be turned into the saved version of record without rebuilding it elsewhere.
 
 ## 4. User Roles
 
@@ -53,6 +60,10 @@ Authorization for end-users is governed by the application and its server, not b
 - As an **Evaluator Agent**, I want to grade each variant for quality and for completeness independently, with evidence for each verdict, so that operators can trust the ranking.
 - As an **Operator**, I want to start a generation attempt from a single task description and watch the agent build the application live, so that I can follow progress and judge an attempt as it happens rather than only after it finishes.
 - As an **Operator**, I want to preview a specific published version of a generated application, so that I can compare versions and share a stable view while newer attempts continue.
+- As an **Operator**, I want to steer a generation while it is still running — telling the agent what to change as it works — so that I can guide an attempt toward what I want instead of only launching it and waiting.
+- As an **Operator**, I want to point at a specific part of a generated interface, attach a note, and send it as a change request, so that I can ask for a precise fix without re-describing the whole task.
+- As an **Operator**, I want to watch the agent's reasoning and switch between several attempts generating at once, so that I can understand what each attempt is doing and follow the most promising ones.
+- As an **Operator**, I want previewing a saved version to be the same live, operable experience as watching a live one — moving freely between live attempts and saved checkpoints, and turning a steered preview into the saved version of record — so that no preview is second-class.
 - As an **Application End-User**, I want to edit documents together with others and see each other's changes, so that we can collaborate without conflicts or lost work while connected.
 
 ## 6. Core Workflows
@@ -63,6 +74,8 @@ Authorization for end-users is governed by the application and its server, not b
 3. Each candidate runs as its own variant, observable in parallel.
 4. An Evaluator Agent grades each variant for quality and completeness, attaching evidence.
 5. The Operator reviews the ranked variants in the console, keeps the best, and discards the others.
+
+**Steering and review while generating.** While an attempt runs, the Operator can watch its reasoning, steer it in conversation toward a desired change, and annotate a specific part of a generated surface to request a scoped fix. The Operator can switch among parallel attempts, and can open a saved checkpoint as the same live, operable experience as a running attempt — promoting a steered preview to the saved version of record.
 
 **Baseline acceptance scenario — generate-and-manipulate across actors.** (The flagship demonstration of generative, operable interfaces.)
 1. A collaborative document-editing application for Markdown documents is running in a shared session with two actors attached.

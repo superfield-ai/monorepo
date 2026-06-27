@@ -3,6 +3,27 @@
 This is a **no-build** Node ESM project. The browser loads ES modules directly via
 an import map (`fabric/index.html`); there is no bundler or transpiler.
 
+## Repository structure — framework vs tooling
+
+Superfield keeps a hard line between the **FRAMEWORK** (what shipped products run on) and
+the developer **TOOLING** (what drives, renders, and grades them). The agreed layout:
+
+- **FRAMEWORK** — `fabric/` (browser runtime + design system + vocabulary) plus `server/`,
+  the pure framework server core (authoritative Session + a `hub.use(ext)` extension seam).
+- **EXAMPLES** — `examples/<name>/`: products built on the fabric, each carrying its own
+  fixtures + prompt + test scenario.
+- **TESTKIT** — a reusable fabric-testing library (Playwright harness driver + capture +
+  screencast capture + eval engine + journey helpers) that examples import.
+- **AGENT** — `agent/`: the keyless spec generator.
+- **STUDIO** — `studio/`: the developer tooling that drives the harness and renders an
+  example — a server extension composed onto the hub (screencast relay, registry, token
+  auth, chat/steer/annotate/commit), a `web/` shell UI, and `bin/studio.ts`.
+
+> ⚠️ **This split is PLANNED.** Today the code lives in flatter dirs — `fabric/`, `server/`,
+> `harness/`, `agent/`, `eval/`, `bin/`, `test/` — and the restructure is pending. Phases 1–2
+> (runtime + harness) are **built** in the current layout. Full rationale: `docs/architecture.md`
+> (Decisions 16–19, C17–C18).
+
 ## Prerequisites
 
 ```bash
@@ -40,17 +61,25 @@ Flags:
 --provider claude|opencode|auto|off  generator backend (keyless; see the judge section); default auto
 --iterations <n>                     generate/inject N times (default 1)
 --no-publish                         do not write the project fixture on completion
+--public                             bind 0.0.0.0 for LAN/public watching (default: loopback 127.0.0.1)
 --headful                            show the driven browser window locally
 ```
 
-On boot the studio binds **`0.0.0.0` on a random high port** and prints the reachable
-**public IP** (best-effort; LAN addresses as fallback) and three URLs:
+On boot the studio binds **`127.0.0.1` (loopback) on a random high port** by default and
+prints a **per-session token** plus three URLs. Pass **`--public`** to bind **`0.0.0.0`**
+instead and additionally print the reachable **public IP** (best-effort; LAN addresses as
+fallback) for watching/previewing from the host's network:
 
 - **live** — `…/fabric/index.html?session=studio&actor=you&role=editor`: the running app.
   Any tab open here updates the instant the agent changes the UI (server-broadcast state).
 - **watch** — `…/fabric/watch.html?session=studio`: a real-time view of **what the agent's
   headless browser is driving** (CDP screencast frames streamed over the same `/ws`).
 - **preview** — a fresh session that loads the **published** version of the application.
+
+The printed **token** gates the privileged (write/steer/publish) roles: on a tokened
+session an unauthenticated privileged role claim is **downgraded to `watch`**, so the
+`role=editor` live URL above grants edit only when accompanied by the token. The studio's
+own agent is **auto-authenticated** (server-vouched), so it always drives with full authority.
 
 The agent generates a domain spec from the prompt (keyless local CLI), validates and
 repairs it, and injects it through the harness so every open tab re-renders. On **explicit
@@ -66,6 +95,15 @@ keep watching/previewing until you stop it (Ctrl-C).
 > `git checkout -- examples/markdown-editor/tests/fixtures/baseline.json` (the flagship
 > eval also fails loudly with this hint if the baseline already contains the surface).
 
+**Planned (not yet built).** The watch surface is currently observe-only screencast frames.
+These watcher-facing capabilities are designed but unimplemented:
+
+- live **chain-of-thought** streaming to watchers;
+- a **chat panel** to steer the running agent (queue/abort/restart) or start a **new** session;
+- a shadow-DOM-aware **DOM-element annotation picker** that sends targeted fix requests;
+- **multi-session** watching with a session **switcher**;
+- the **isomorphic app wrapper** so preview == live (one session model, seeded by version of record).
+
 ## Run the server (the Application Fabric host)
 
 ```bash
@@ -78,8 +116,9 @@ The server (`server/index.js`) does two things on one port:
   `/node_modules` with ES-module MIME types, so `fabric/index.html` resolves `import "lit"`
   (and lit's transitive bare specifiers) through its import map with no build step, fetches
   the active project's specs from `/fixtures`, and the component vocabulary from
-  `/fabric/schema.json`. `npm run server` binds `127.0.0.1`; `bun run studio` binds `0.0.0.0`
-  on a random high port for public watching/preview.
+  `/fabric/schema.json`. `npm run server` and `bun run studio` both bind `127.0.0.1`
+  (loopback) by default; `bun run studio --public` binds `0.0.0.0` on a random high port
+  for LAN/public watching/preview.
 - Hosts the authoritative shared-state WebSocket endpoint at **`/ws`**. Clients
   send intents (`join` / `doc-op` / `spec-op` / `nav`); the server applies them to
   authoritative state, enforces roles, and broadcasts a fresh `state` frame to every

@@ -3,7 +3,7 @@
 This file is the **frozen integration interface** every component is built against.
 It is authored before implementation so parallel agents do not drift. If a contract
 must change, the change is made here first, then in code. Anchors: `docs/whitepaper.md`,
-`docs/prd.md`, `docs/architecture.md`. Constraint IDs (C1–C13) are from `architecture.md §4`.
+`docs/prd.md`, `docs/architecture.md`. Constraint IDs (C1–C16) are from `architecture.md §4`.
 
 ## 0. What the MVP must demonstrate (definition of done)
 
@@ -20,16 +20,22 @@ end-to-end and prints a two-axis report:
 > **validate → one repair attempt → fall back to a polymorphic default**, never blank-box.
 
 Beyond the flagship eval, the **studio harness** is runnable as a developer tool (§10):
-`bun run studio --prompt-file examples/markdown-editor/prompt.md` boots the active project on a **random
-high public port** (printing the reachable IP), opens the generator agent against a headless browser,
+`bun run studio --prompt-file examples/markdown-editor/prompt.md` boots the active project (loopback by
+default; `--public` for a reachable high port, printing the IP), opens the generator agent against a headless browser,
 **streams what the agent is driving** to a live watch surface, and — on explicit completion — **publishes**
 the generated application to that project's `tests/fixtures/` as the **version of record** (preview by
 opening a fresh session; older versions via `git`).
 
 ## 1. Directory layout (each top-level dir is owned by one implementer; do not write outside yours)
 
+**Implementation status.** Phases 1–2 (fabric runtime + framework Session/wire) landed against the
+pre-restructure layout. The structure below — `testkit/` extraction, the `studio/` shell, the studio
+wire frames (§5), and the security posture (§8/§10) — is the **target** that the restructure + Phases
+3–6 land; this contract registers that target so parallel work does not drift.
+
 ```
-fabric/                 # PART A — browser runtime + design system. NO BUILD STEP (ESM + import map).
+# ── FRAMEWORK — the Superfield Application Fabric (fabric/ + server/). Knows nothing about studio. ──
+fabric/                 # FRAMEWORK, client half — browser runtime + design system. NO BUILD STEP (ESM + import map).
   index.html            #   app-shell host page; loads runtime.js as <script type=module>; declares import map for "lit"
   runtime.js            #   app shell: spec compile -> mount, binding engine, action dispatcher, shared-state client
   registry.js           #   component registry: name -> custom element tag (the whitelist)
@@ -37,45 +43,54 @@ fabric/                 # PART A — browser runtime + design system. NO BUILD S
   compat.js             #   compatibility manifest check (runtime version <-> spec.runtimeVersion)
   store.js              #   in-browser shared-state client (connects to server WS) + local fixture fallback (offline read)
   schema.json           #   JSON Schema (draft 2020-12) for the domain spec — the FRAMEWORK vocabulary (served at /fabric/schema.json)
-  watch.html            #   live-watch surface: paints the agent browser's screencast frames; links to live + preview
   primitives/           #   Lit components, one file per primitive (see §4)
-server/                 # authoritative shared-state service (Node + ws) + static server for fabric/ and the active project's fixtures
-  index.js              #   boots HTTP static server (/fabric, /fixtures, /node_modules) + WS (/ws); binds a random high port on 0.0.0.0 for public dev-serving
-  session.js            #   Session: authoritative shared doc+spec state; broadcasts ops to all actors; relays screencast frames to watchers
-  netinfo.js            #   resolves the reachable public IP (+ LAN addresses) to display on boot
-harness/                # PART B — Playwright long-lived browser; one context per actor/variant; structured capture
-  harness.js            #   Harness class (see §6 RPC) — long-lived browser, openActor, injectSpec, capture, drive, close
-  capture.js            #   capture(): screenshot + DOM/a11y snapshot + console log + runtime diagnostics
-  screencast.js         #   CDP Page.startScreencast bridge: streams the agent page's JPEG frames to the server watch channel (live watch)
-agent/                  # the GENERATOR that drives the harness from a prompt (keyless local CLI; §8)
-  llm-cli.js            #   keyless local agent CLI (claude OAuth / opencode free model) -> assistant text
-  driver.js             #   prompt (string | prompt.md) -> domain spec; validate -> (one repair) -> spec
-  publish.js            #   publish a completed spec to <project>/tests/fixtures/<name>.json (the version of record)
-bin/
-  studio.js             #   `bun run studio` entrypoint: boot server (public), open agent actor + screencast, drive, publish, keep watching
-examples/               # example PROJECTS — each is a superfield web-framework project with its own tests/fixtures/
+server/                 # FRAMEWORK, server CORE — authoritative Session ONLY. PURE: no screencast/registry/token/intents.
+  index.js              #   boots HTTP static server (/fabric, /fixtures, /node_modules) + WS (/ws); binds 127.0.0.1 by default (--public => 0.0.0.0); creates the hub
+  hub.js                #   session hub: owns sessions, routes /ws frames, exposes the `hub.use(ext)` extension seam (§1.1)
+  session.js            #   Session: authoritative doc+spec+nav state; roles + authority FROZEN from baseline (C6); broadcasts state; presence; seeds a session from a version-of-record fixture
+# ── EXAMPLES — products built ON the fabric. Each owns its fixtures, prompt, and test scenario. ──
+examples/               # each is a Superfield web-framework PROJECT with its own tests/ (fixtures = versions of record)
   markdown-editor/
     prompt.md           #   the agent task (the flagship "add a document navigation surface" prompt)
-    tests/fixtures/     #   the server-driven-UI data structures for this project (the version of record; git = history)
-      baseline.json     #     collaborative Markdown editor application spec
-      nav-surface.json  #     the surface Agent A emits (the document navigation surface)
-      seed.json         #     deterministic seed data (documents w/ markdown bodies + headings)
+    tests/
+      flagship.test.js  #   THIS product's scenario, composed from testkit helpers (the flagship eval)
+      fixtures/         #   the server-driven-UI data structures = versions of record (git = history)
+        baseline.json   #     collaborative Markdown editor application spec (seeds the baseline session)
+        nav-surface.json  #   the surface Agent A emits (the document navigation surface)
+        seed.json       #     deterministic seed data (documents w/ markdown bodies + headings)
   operator-console/
     tests/fixtures/
-      console.json      #   Operator Console application spec (dogfood Part A)
-eval/
+      console.json      #   Operator Console application spec (dogfood the fabric)
+# ── TESTKIT — the fabric-testing LIBRARY an example's test imports. No product code. ──
+testkit/                # reusable test/agent helpers: harness driver + capture + screencast CAPTURE, and the eval engine
+  harness.js            #   Harness class (see §6 RPC) — long-lived Playwright browser, openActor, injectSpec, capture, drive, close
+  capture.js            #   capture(): screenshot + DOM/a11y snapshot + console log + runtime diagnostics
+  screencast.js         #   CDP Page.startScreencast CAPTURE: emits the agent page's JPEG frames (the studio RELAYS them, §10)
   gates.js              #   deterministic gates (schema valid, 0 unresolved bindings, 0 unknown components/actions, 0 console errors)
-  journeys.js           #   executed cross-actor journeys (the completeness backbone)
+  journeys.js           #   executed cross-actor journey helpers (the completeness backbone)
   heuristics.js         #   heuristic quality metrics (a11y-tree, layout sanity, render errors)
   judge.js              #   adversarial model-judge via a LOCAL agent CLI (keyless: claude OAuth / opencode free model); DEGRADES to heuristic-only ranking if no backend is usable (logged, not silent)
   report.js             #   two-axis report assembly + pretty printer
-  flagship.js           #   entrypoint: drives the flagship scenario through the harness, prints report, exits non-zero if completeness gate fails
+# ── AGENT — the keyless generator engine that drives the harness from a prompt (§8). ──
+agent/
+  llm-cli.js            #   keyless local agent CLI (claude OAuth / opencode free model) -> assistant text
+  driver.js             #   prompt (string | prompt.md) -> domain spec; validate -> (one repair) -> spec
+  publish.js            #   publish a completed spec to <project>/tests/fixtures/<name>.json (the version of record)
+# ── STUDIO — the standalone developer-tooling shell. MAY use the fabric; NEVER conflated with it. ──
+studio/                 # tooling only: relay, registry, tokens, intents, shell UI — none of this leaks into fabric/ or server/
+  server-ext.ts         #   studio hub extension, composed via `hub.use(ext)`: screencast RELAY, session registry, token auth, chat/steer/annotate/commit intent bus
+  web/                  #   shell UI (NOT in fabric/): watch, chat, DOM picker, session switcher, app wrapper
+    watch.html          #     live-watch surface: paints the agent browser's screencast frames; session switcher + app wrapper
+  netinfo.ts            #   resolves the reachable public IP (+ LAN addresses) to print when --public
+  bin/
+    studio.ts           #   `bun run studio` entrypoint: boot framework server, hub.use(studio ext), open agent actor + screencast, drive, publish
+# ── SHARED ──
 test/
   *.test.js             #   vitest; MUST include loud-skip-honoring e2e (fails, not skips, if browser/server absent)
 artifacts/              # gitignored; eval writes screenshots / snapshots / report.json here at runtime
 ```
 
-**Project layout convention (C16).** The repo root is the **framework**; the component vocabulary lives at
+**Project layout convention (C16).** The **framework** is `fabric/` + `server/`; the component vocabulary lives at
 `fabric/schema.json`. Every Superfield web-framework **project** (each `examples/<name>/`, and any product
 built on the fabric) keeps its server-driven-UI data structures in its own `tests/fixtures/`. The server is
 pointed at one active project (`--project`, default `examples/markdown-editor`) and serves that project's
@@ -84,6 +99,28 @@ pointed at one active project (`--project`, default `examples/markdown-editor`) 
 Shared rule: **only the owner of a directory writes files in it.** `package.json`, `CONTRACTS.md`,
 `fabric/schema.json` and the example fixtures are shared anchors — read them, do not rewrite them
 (the one exception: `agent/publish.js` writes a *completed* project's `tests/fixtures/<name>.json`, §10).
+
+## 1.1 Framework / tooling boundary + the `hub.use(ext)` seam
+
+**The boundary is load-bearing.** `fabric/` + `server/` are the **Superfield Application Fabric** and
+nothing else: sessions, specs, docs, nav, roles, authority (C6), broadcast, presence, and seeding a
+session from a version of record. They know NOTHING about screencast, session registries, tokens,
+agents, or intents. `studio/` is the developer-tooling shell — it MAY render the fabric and speak the
+framework wire, but its concerns never leak inward: **tooling UI never lives in `fabric/`**, and
+**studio server concerns never live in `server/`'s Session**. `testkit/` is a library examples import;
+`agent/` is the generator engine. Studio attaches its server half through one seam.
+
+**`hub.use(ext)` — the single extension seam.** The framework hub accepts at-most-additive extensions;
+the studio registers exactly one (`studio/server-ext.ts`). An extension is a plain object of optional
+hooks the hub calls. The hooks may read state and write to their OWN side-channels, but can NEVER apply
+a mutating op or broadcast authoritative `state` (only `server/session.js` does that, gated against the
+frozen baseline — C6):
+
+```js
+ext.beforeJoin(ctx) -> ctx           // inspect a join; MAY downgrade the requested role (token check fails => watch). MUST NOT widen.
+ext.onJoin(actor) / ext.onLeave(actor)   // presence/registry bookkeeping (the studio session registry)
+ext.handle(actor, frame) -> handled  // claim an UNKNOWN (non-framework) /ws frame; framework frames are never routed here.
+```
 
 ## 2. The domain spec (authored fully as `fabric/schema.json` in the foundation phase)
 
@@ -156,35 +193,77 @@ tree, timeline, chart (infers axes), action (button), placeholder (safe fallback
 - The **polymorphic default fallback** for a failed generative surface is `data-table` (or `key-value`)
   rendering the raw bound data (C9).
 
-## 5. Shared-state wire protocol (server `ws` <-> `fabric/store.js`) — authoritative in-session (C-collab)
+## 5. Wire protocol (server `ws` <-> clients) — additive frames, identity is server-stamped (C6/C14)
 
-JSON text frames. Authoritative server holds the truth; clients send intents, server broadcasts state.
+JSON text frames over `/ws`. The authoritative server holds the truth; clients send intents, the server
+broadcasts state. Every frame is decoded as **DATA, never code**, and a frame's `session`/`actor`/`role`
+identity is **stamped by the server at join** — a client cannot assert its own authority. The protocol
+splits cleanly into **framework frames** (handled by `server/session.js`) and **studio frames** (claimed
+by the studio extension's `ext.handle`/`ext.beforeJoin`, §1.1). The framework half is unchanged from
+baseline; everything studio is purely additive.
+
+- **Isomorphic sessions (one model).** There is exactly ONE session implementation. "Live", "preview",
+  and "checkpoint" are the SAME `/ws`-backed session; they differ only in which version of record
+  `seed`s them. No separate preview/checkpoint code path exists, and `authority` is always frozen from
+  the seeding baseline (C6).
+
+### Framework frames (`server/session.js`)
 
 ```jsonc
 // client -> server
-{ "t": "join",       "session": "s1", "actor": "A", "role": "editor" }
-{ "t": "join",       "session": "s1", "actor": "watch-1", "role": "watch" }          // a human observer (live watch, §10)
-{ "t": "doc-op",     "session": "s1", "docId": "d1", "patch": { "body": "..." } }   // last-writer-wins for MVP
-{ "t": "spec-op",    "session": "s1", "spec": { ...full spec... } }                  // app/spec plane: A mutates the app
-{ "t": "nav",        "session": "s1", "docId": "d1", "headingId": "h2" }             // shared nav/cursor state
+{ "t": "join",    "session": "s1", "actor": "A", "role": "editor",
+                  "seed": "baseline", "token": "<per-session token>" }   // seed = version-of-record fixture (default "baseline"); token gates the privileged role (§10)
+{ "t": "join",    "session": "s1", "actor": "watch-1", "role": "watch" } // a human observer (live watch, §10)
+{ "t": "doc-op",  "session": "s1", "docId": "d1", "patch": { "body": "..." } }   // last-writer-wins for MVP
+{ "t": "spec-op", "session": "s1", "spec": { ...full spec... } }                 // app/spec plane: A mutates the app
+{ "t": "nav",     "session": "s1", "docId": "d1", "headingId": "h2" }            // shared nav/cursor state
 
 // server -> client (broadcast to every actor in the session)
-{ "t": "state", "session": "s1", "spec": {...}, "documents": [...], "nav": {...}, "presence": ["A","B"] }
-// server -> watch-role clients ONLY (relayed from the harness screencast, §6/§10)
-{ "t": "frame", "session": "s1", "data": "data:image/jpeg;base64,..." }              // one frame of the agent's browser
+{ "t": "state",  "session": "s1", "spec": {...}, "documents": [...], "nav": {...}, "presence": ["A","B"] }
+{ "t": "denied", "reason": "..." }   // an op whose role lacked the capability (C6)
+{ "t": "error",  "reason": "..." }   // a malformed / unprocessable frame
 ```
 
-- On `join`, server replies with a full `state`. Every mutating op => server applies to authoritative
-  state => broadcasts a fresh `state` to ALL actors (this is what makes A's nav surface appear for B).
-- Server enforces `roles` (C6): a `doc-op`/`spec-op` from an actor whose role lacks the capability is
-  rejected (server replies `{ "t":"denied", reason }`); the spec/UI can never widen this.
-- **`watch` role (C14):** an observe-only actor. It is excluded from `presence` and carries **no authority**
-  (any mutating op is denied like any other unprivileged role). It receives `frame` frames relayed from the
-  harness screencast (and `state` like everyone else); editors/viewers never receive `frame`.
+- On `join` the server seeds the session from the named version of record (`seed`) and replies with a
+  full `state`. Every mutating op => server applies to authoritative state => broadcasts a fresh `state`
+  to ALL actors (this is what makes A's nav surface appear for B).
+- Server enforces `roles` (C6): a `doc-op`/`spec-op` from a role lacking the capability is rejected with
+  `denied`; the spec/UI can never widen this.
+- **`watch` role (C14):** observe-only, excluded from `presence`, carries **no authority**. A privileged
+  claim on a tokened session without the token is **downgraded to `watch`** (`ext.beforeJoin`, §10), not
+  rejected.
+
+### Studio frames (`studio/server-ext.ts`)
+
+Purely additive; none is a framework op. Studio frames **never mutate authoritative state and never
+broadcast `state`**.
+
+```jsonc
+// server -> client: OUTBOUND TELEMETRY (server-originated, never an op)
+{ "t": "frame",        "session": "s1", "data": "data:image/jpeg;base64,..." }  // screencast, to watch-role clients only (relayed, §6/§10)
+{ "t": "agent-stream", "session": "s1", "kind": "cot|token", "text": "..." }    // agent CoT/tokens, to ALL watchers (public, §8/§10)
+{ "t": "agent-log",    "session": "s1", "level": "...", "text": "..." }         // structured agent/driver log
+
+// client -> server: READ-ONLY QUERIES (pre-join; no session membership)
+{ "t": "list-sessions" }                                              // -> { "t": "session-list", "sessions": [...] }
+{ "t": "list-checkpoints", "project": "examples/markdown-editor" }    // -> { "t": "checkpoint-list", "checkpoints": [...] }  (versions of record)
+
+// client -> server: SIDE-CHANNEL INTENTS (token-gated; NEVER mutate / NEVER broadcast authoritative state)
+{ "t": "chat",     "session": "s1", "text": "..." }                   // operator <-> agent chat
+{ "t": "annotate", "session": "s1", "target": "<dom ref>", "text": "..." }  // pin a note on a DOM target
+{ "t": "steer",    "session": "s1", "text": "..." }                   // nudge the running agent
+{ "t": "commit",   "session": "s1" }                                  // operator-gated: EMITS a commit intent only
+```
+
+- `commit` is **operator-gated** and only *emits an intent*: `studio/bin/studio.ts` performs the publish
+  (`agent/publish.js`); the **server never writes fixtures** (C15).
+- `chat`/`annotate`/`steer`/`commit` are token-gated and C6-safe — they reach the agent/operator
+  side-channel, never the authoritative `spec`/`doc`/`nav` plane. The only state mutators remain
+  `spec-op`/`doc-op`, gated against the frozen baseline floor.
 - `model: "document"` + `shared:true` only. Offline = render last `state` from cache (read-only, C11);
   no offline write/merge (out of scope).
 
-## 6. Harness RPC (`harness/harness.js`) — imported by eval as a JS module (not a network API)
+## 6. Harness RPC (`testkit/harness.js`) — imported by an example's scenario as a JS module (not a network API)
 
 ```js
 const h = await Harness.launch({ baseUrl })          // long-lived headless Chromium (Playwright)
@@ -201,12 +280,13 @@ await h.close()
   so shared state flows A<->B (WP §10.2.3).
 - `capture()` reads the runtime's structured diagnostics from `window.__SF_DIAGNOSTICS__` (the runtime
   must publish its validator diagnostics + console errors there).
-- `startScreencast` (`harness/screencast.js`) opens a CDP session on an actor's page and forwards each
-  `Page.screencastFrame` (base64 JPEG) to `onFrame`; the studio wires `onFrame` to the server's watch
-  channel so a human watches the agent's browser live. It ACKs every frame and `stop()` detaches cleanly.
+- `startScreencast` (`testkit/screencast.js`) opens a CDP session on an actor's page and forwards each
+  `Page.screencastFrame` (base64 JPEG) to `onFrame`; the studio extension relays `onFrame` over `/ws` as
+  `frame` to watch-role clients (§5) so a human watches the agent's browser live. It ACKs every frame and
+  `stop()` detaches cleanly.
 - Deterministic seed data (`<project>/tests/fixtures/seed.json`) loaded by the server; no per-variant network calls.
 
-## 7. Eval contract (`eval/*`) — gate on completeness, rank on quality, axes SEPARATE (C8)
+## 7. Eval contract (`testkit/*`, composed by an example's scenario) — gate on completeness, rank on quality, axes SEPARATE (C8)
 
 ```js
 // report.js
@@ -231,7 +311,8 @@ Scoring stack, cheapest/most-objective first (WP §7.2):
 3. **heuristics.js** quality metrics: a11y-tree correctness (roles/labels present, outline keyboard-operable), layout sanity, zero runtime errors, render budget.
 4. **judge.js** adversarial Claude panel (model `claude-opus-4-8`), bias to REFUTE quality; majority required; **ranking only, never a gate**. No API key => skip judge, rank on heuristics, log the degradation (not silent).
 
-`flagship.js` exits non-zero if the completeness gate fails for the primary variant, and writes
+The example's flagship scenario (`examples/markdown-editor/tests/flagship.test.js`, composed from
+`testkit/*`) exits non-zero if the completeness gate fails for the primary variant, and writes
 `artifacts/report.json` + screenshots. This is the test-coverage stance applied to the product itself:
 exit-0 ≠ tested; a completeness verdict requires an executed assertion.
 
@@ -260,43 +341,69 @@ The **studio driver** (`agent/driver.js`, §10) uses this SAME keyless CLI (via 
 attempts at most one repair on the returned diagnostics, then drives the harness with the result. For
 deterministic tests the driver accepts an injected generator function, so `npm test` never spawns a CLI.
 
+**The real trust boundary is the agent subprocess — not the WS gate.** The keyless CLI the driver and
+judge spawn is **shell-capable with full tools everywhere** — there is no sandbox and no two-tier tool
+split. So any text that arrives over the wire (a prompt, a `steer`, an `annotate`, a document body) is
+folded into a single **delimited DATA-ONLY block** before it reaches the model; that delimiting is the
+**only** mitigation we rely on — we do not pretend the WS role gate contains a hostile prompt. The
+agent's CoT/token output streams to ALL watchers (`agent-stream`, §5): a deliberately accepted
+exfiltration tradeoff for a local tool. Network exposure is contained instead by binding loopback by
+default and the per-session token (§10).
+
 ## 9. Constraint checklist (every implementer self-verifies the ones touching their dir)
 
 C1 no UI-tree control flow · C2 logic only in named capabilities · C3 bounded vocabulary + safe placeholder ·
 C4 bind to real data, never inline values · C5 untrusted spec: schema-validate + capability-bound, no raw HTML, no eval ·
-C6 server is sole authority (roles enforced server-side) · C7 compat manifest · C8 executed-assertion grading ·
+C6 server is sole authority (roles enforced server-side, frozen from baseline; side-channel intents never mutate it) · C7 compat manifest · C8 executed-assertion grading ·
 C9 validate→repair→polymorphic fallback · C10 memoize identical intent · C11 offline read only ·
 C12 one spec contract across desktop+mobile surfaces · C13 Operator Console uses the same fabric, no bypass ·
-C14 live watch is observe-only (no authority) · C15 published version = git-tracked fixture, written only on explicit completion ·
+C14 live watch is observe-only (no authority; privileged role is token-gated, else downgraded to watch) · C15 published version = git-tracked fixture, written only on explicit completion ·
 C16 project layout: server-driven-UI data structures live in `<project>/tests/fixtures/`; vocabulary is framework-level (`fabric/schema.json`).
 
-## 10. Studio developer harness (`bin/studio.js`, `agent/*`, watch + preview)
+## 10. Studio developer harness (`studio/`, `agent/*`, watch + preview)
 
 The developer-facing way to run the harness: **give the agent a prompt, watch it drive, preview the result.**
 
 ```
 bun run studio --prompt "<task>"            # or:  --prompt-file <path/to/prompt.md>
   [--project examples/<name>]               # default: examples/markdown-editor
+  [--public]                                # bind 0.0.0.0 (default: 127.0.0.1, loopback only)
   [--port <n>]                              # default: a random high port
   [--provider claude|opencode|auto|off]     # generator backend (§8); default auto
   [--iterations <n>] [--no-publish]         # iterate N times; skip writing the fixture
+  [--tasks <manifest>] [--concurrency <n>]  # run many sessions from a manifest, N at a time
   [--headful]                               # show the driven browser locally
 ```
 
-The same modules are importable as a **library**; `bin/studio.js` is the experiment entrypoint we run with `bun`.
+The same modules are importable as a **library**; `studio/bin/studio.ts` is the experiment entrypoint we run with `bun`.
 
-- **Public dev-serving (C14).** The server binds `0.0.0.0` on a **random high port** (override `--port`).
-  On boot it prints the reachable **public IP** (best-effort via `server/netinfo.js`, LAN addresses as
-  fallback) and the three URLs: **live** (`/fabric/index.html?session=studio&...`), **watch**
-  (`/fabric/watch.html?session=studio`), and **preview** (a fresh session that loads the published fixture).
+- **Local-first dev-serving (C14, §8).** The framework server binds **`127.0.0.1` by default**;
+  `--public` opts into `0.0.0.0` on a **random high port** (override `--port`). When public, studio prints
+  the reachable **public IP** (best-effort via `studio/netinfo.ts`, LAN addresses as fallback) and the
+  three URLs: **live** (`/fabric/index.html?session=studio&...`), **watch**
+  (`/studio/watch.html?session=studio`), and **preview** (a fresh session seeded by the published fixture).
+- **Per-session token + privilege downgrade (§5).** `studio/bin/studio.ts` mints and prints a per-session
+  **token** that gates the privileged (editor/operator) role. An unauthenticated privileged claim on a
+  tokened session is **downgraded to `watch`** by `ext.beforeJoin` (§1.1), never rejected — observers
+  still observe. The studio's own agent authenticates by a **server-side vouch of a random actor nonce**
+  (the token never rides in the agent's argv). The real trust boundary, though, is the agent subprocess
+  (§8), not this WS gate.
+- **Multi-session.** `--tasks <manifest>` runs many prompts as concurrent sessions (`--concurrency`),
+  each with its own token and watch URL; the studio session registry (`ext.onJoin`/`onLeave`) lists them
+  and answers `list-sessions` (§5).
 - **Live watch (C14).** A human opens the watch URL and sees, in real time, what the agent is driving:
-  `harness/screencast.js` streams the agent page's CDP screencast frames over `/ws` to `watch`-role
-  clients (§5/§6). Because every `spec-op` re-mounts all open tabs, ordinary tabs joined to the same
+  `testkit/screencast.js` captures the agent page's CDP screencast frames and the studio extension relays
+  them over `/ws` as `frame` to `watch`-role clients (§5/§6). The agent's chain-of-thought/tokens also
+  stream to **all** watchers as `agent-stream` — a deliberately **accepted exfiltration tradeoff** for a
+  local dev tool (§8). Because every `spec-op` re-mounts all open tabs, ordinary tabs joined to the same
   session also update live — watching never mutates and carries no authority.
 - **Generation.** `agent/driver.js` resolves the prompt (string or `prompt.md`), generates a domain spec
   via the keyless CLI (§8), validates + repairs once (`fabric/validator.js`), and injects it through the
   harness as a `spec-op` so it propagates to every actor and the watch surface.
-- **Version preview (C15).** The agent iterates on **ephemeral** live-session state. On **explicit
-  completion** it publishes the spec to `<project>/tests/fixtures/<name>.json` via `agent/publish.js` —
-  the **git-tracked version of record**. Preview = open a fresh session (it loads the published fixture);
-  earlier versions = `git checkout`. Nothing is written to a project's fixtures until the agent completes.
+- **Version preview (C15, isomorphic §5).** The agent iterates on **ephemeral** live-session state. On
+  **explicit completion** the operator's `commit` intent makes `studio/bin/studio.ts` publish the spec to
+  `<project>/tests/fixtures/<name>.json` via `agent/publish.js` — the **git-tracked version of record**
+  (the server never writes fixtures). Preview is **not a separate path**: it is the same `/ws` session
+  seeded by a chosen version of record — open a fresh session to seed from the published fixture; earlier
+  versions = seed from a `git checkout` (or pick via `list-checkpoints`). Nothing is written to a
+  project's fixtures until the agent completes.
