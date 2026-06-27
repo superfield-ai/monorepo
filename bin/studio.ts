@@ -173,7 +173,10 @@ async function main(): Promise<void> {
         throw new Error(`generation failed to produce a valid spec on iteration ${iter}`);
       }
 
-      console.log(`[studio] iteration ${iter}: spec valid (${result.attempts} attempt(s)); injecting…`);
+      const via = result.backend ? ` via ${result.backend}/${result.model}` : '';
+      console.log(
+        `[studio] iteration ${iter}: spec valid (${result.attempts} attempt(s)${via}); injecting…`,
+      );
       await actor.injectSpec(result.spec);
       const cap = await actor.capture();
       const errCount = (cap.console || []).filter((c: any) => c.type === 'error').length;
@@ -185,6 +188,14 @@ async function main(): Promise<void> {
       if (args.publish) {
         const path = await publishFixture({ projectDir, name: args.publishName, spec: result.spec });
         console.log(`[studio] iteration ${iter}: published version of record -> ${path}`);
+        if (args.publishName === 'baseline') {
+          console.warn(
+            `[studio] note: this OVERWROTE the project's 'baseline' fixture (the served starting ` +
+              `app the flagship eval + demo depend on). For throwaway runs use --no-publish or ` +
+              `--publish-name <name>. Restore the committed baseline with:\n` +
+              `         git checkout -- ${path}`,
+          );
+        }
       } else {
         console.log(`[studio] iteration ${iter}: --no-publish set; nothing written to fixtures.`);
       }

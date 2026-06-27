@@ -59,6 +59,13 @@ git-tracked version of record. Preview a published version by opening a fresh se
 earlier versions come from `git checkout`. The server stays up after the run so you can
 keep watching/previewing until you stop it (Ctrl-C).
 
+> ⚠️ **Publishing overwrites `baseline.json` by default** (`--publish-name baseline`), which
+> is the project's *starting* app that `npm test` and `bun run demo` depend on. For
+> throwaway experiments use **`bun run demo`** (which sets `--no-publish`) or pass
+> `--publish-name <name>`. If a run clobbered the baseline, restore it with
+> `git checkout -- examples/markdown-editor/tests/fixtures/baseline.json` (the flagship
+> eval also fails loudly with this hint if the baseline already contains the surface).
+
 ## Run the server (the Application Fabric host)
 
 ```bash

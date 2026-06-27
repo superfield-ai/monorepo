@@ -118,6 +118,11 @@ export class Session {
   documents: any[];
   nav: { docId: string | null; headingId: string | null };
   clients: Set<Client>;
+  // The most recent screencast frame (a data: URL), cached so a watcher that joins
+  // AFTER the agent's last visual change still sees the current view immediately
+  // (CDP only emits frames on change, so without this a late watcher gets a blank
+  // <img> until the next change). Null until the first frame is relayed.
+  lastFrame: string | null;
 
   /**
    * @param id
@@ -151,6 +156,7 @@ export class Session {
     this.nav = clone(seed.nav || { docId: null, headingId: null });
 
     this.clients = new Set();
+    this.lastFrame = null;
   }
 
   // ---- presence -----------------------------------------------------------
@@ -199,6 +205,7 @@ export class Session {
    * Editors/viewers never receive `frame` frames; only observe-only watchers do.
    */
   frame(dataUrl: string): void {
+    this.lastFrame = dataUrl; // cache so a later-joining watcher gets the current view
     const msg = { t: 'frame', session: this.id, data: dataUrl };
     for (const c of this.clients) {
       if (c.role !== 'watch') continue;
@@ -212,10 +219,22 @@ export class Session {
 
   // ---- lifecycle ----------------------------------------------------------
 
-  /** Attach a joined client; reply with full state to all (so presence updates). */
+  /**
+   * Attach a joined client; reply with full state to all (so presence updates). A
+   * watch-role client (C14) ALSO immediately gets the most recent cached screencast
+   * frame, if any, so the watch view paints the current view on connect instead of a
+   * blank/broken <img> while waiting for the next visual change.
+   */
   join(client: Client): void {
     this.clients.add(client);
     this.broadcast();
+    if (client.role === 'watch' && this.lastFrame) {
+      try {
+        client.send({ t: 'frame', session: this.id, data: this.lastFrame });
+      } catch {
+        /* reaped on its own close event */
+      }
+    }
   }
 
   /** Detach a client; broadcast updated presence to the rest. */

@@ -163,4 +163,66 @@ describe('shared-state server', () => {
     e.ws.close();
     v.ws.close();
   });
+
+  it('relays a screencast frame to watch-role clients ONLY (C14)', async () => {
+    const session = 's-frame';
+    const e = await open();
+    const w = await open();
+    e.send({ t: 'join', session, actor: 'E', role: 'editor' });
+    w.send({ t: 'join', session, actor: 'W', role: 'watch' });
+    await waitFrame(e, (f) => f.t === 'state');
+    await waitFrame(w, (f) => f.t === 'state');
+
+    e.frames.length = 0;
+    w.frames.length = 0;
+    server.hub.broadcastFrame(session, 'data:image/jpeg;base64,AAAA');
+
+    const wf = await waitFrame(w, (f) => f.t === 'frame');
+    expect(wf.data).toBe('data:image/jpeg;base64,AAAA');
+    // the editor must NEVER receive a frame (frames are watch-only)
+    await new Promise((r) => setTimeout(r, 150));
+    expect(e.frames.find((f: any) => f.t === 'frame')).toBeUndefined();
+
+    e.ws.close();
+    w.ws.close();
+  });
+
+  it('replays the last cached frame to a watcher that joins AFTER it (no broken image)', async () => {
+    const session = 's-frame-replay';
+    const e = await open();
+    e.send({ t: 'join', session, actor: 'E', role: 'editor' });
+    await waitFrame(e, (f) => f.t === 'state');
+
+    // a frame is produced while NO watcher is connected (the common case: the studio
+    // starts the screencast before a human opens the watch page).
+    server.hub.broadcastFrame(session, 'data:image/jpeg;base64,BBBB');
+
+    // a watcher joins later and must immediately receive the cached current frame.
+    const w = await open();
+    w.send({ t: 'join', session, actor: 'W2', role: 'watch' });
+    const wf = await waitFrame(w, (f) => f.t === 'frame');
+    expect(wf.data).toBe('data:image/jpeg;base64,BBBB');
+
+    e.ws.close();
+    w.ws.close();
+  });
+
+  it('excludes watch-role clients from presence (C14)', async () => {
+    const session = 's-presence-watch';
+    const ed = await open();
+    const w = await open();
+    ed.send({ t: 'join', session, actor: 'ED', role: 'editor' });
+    await waitFrame(ed, (f) => f.t === 'state');
+
+    ed.frames.length = 0;
+    w.send({ t: 'join', session, actor: 'WATCHER', role: 'watch' });
+    // the editor gets a fresh state broadcast when the watcher joins; presence must
+    // include the editor but NOT the observe-only watcher.
+    const st = await waitFrame(ed, (f) => f.t === 'state');
+    expect(st.presence).toContain('ED');
+    expect(st.presence).not.toContain('WATCHER');
+
+    ed.ws.close();
+    w.ws.close();
+  });
 });

@@ -96,11 +96,26 @@ async function waitForBody(actor: any) {
 
 async function main() {
   // --- load specs / seed / validator deps ---
-  const [navSpec, seed, deps] = await Promise.all([
+  const [navSpec, baseSpec, seed, deps] = await Promise.all([
     loadJson('../examples/markdown-editor/tests/fixtures/nav-surface.json'),
+    loadJson('../examples/markdown-editor/tests/fixtures/baseline.json'),
     loadJson('../examples/markdown-editor/tests/fixtures/seed.json'),
     loadDeps(),
   ]);
+
+  // Guard: the flagship PROVES that injecting nav-surface mutates the baseline. If the
+  // baseline already equals nav-surface (e.g. a `bun run studio` publish overwrote it —
+  // publishing defaults to `baseline`), the injected spec is identical and the runtime
+  // correctly memoizes it (C10), so no re-mount happens and `injectSpec` would hang for
+  // the full timeout with an opaque error. Fail LOUD and actionable instead.
+  if (JSON.stringify(baseSpec) === JSON.stringify(navSpec)) {
+    throw new Error(
+      'baseline.json is identical to nav-surface.json — the flagship inject would be a ' +
+        'no-op (the runtime memoizes identical specs, C10). A studio publish likely ' +
+        'overwrote the baseline. Restore it:\n' +
+        '  git checkout -- examples/markdown-editor/tests/fixtures/baseline.json',
+    );
+  }
 
   const activeDocId = seed?.nav?.docId ?? 'd1';
   const activeDoc = (seed.documents || []).find((d: any) => d.id === activeDocId) ?? seed.documents[0];

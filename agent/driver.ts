@@ -162,7 +162,15 @@ export async function generateSpec(opts: {
   model?: string;
   maxRepairs?: number;
   runAgent?: typeof runAgentCLI;
-}): Promise<{ spec: any; raw: string; attempts: number; valid: boolean; diagnostics: any[] }> {
+}): Promise<{
+  spec: any;
+  raw: string;
+  attempts: number;
+  valid: boolean;
+  diagnostics: any[];
+  backend?: string;
+  model?: string;
+}> {
   const runAgent = opts.runAgent ?? (await import('./llm-cli')).runAgentCLI;
   const maxRepairs = opts.maxRepairs ?? 1;
   const componentNames = componentNamesFromSchema(opts.schema);
@@ -172,6 +180,8 @@ export async function generateSpec(opts: {
   let lastSpec: any = null;
   let lastRaw = '';
   let lastDiagnostics: any[] = [];
+  let lastBackend: string | undefined;
+  let lastModel: string | undefined;
   let diagnostics: any[] | undefined;
 
   // 1 generation attempt + up to maxRepairs retries.
@@ -182,7 +192,7 @@ export async function generateSpec(opts: {
       seed: opts.seed,
       diagnostics,
     });
-    const { text } = await runAgent({
+    const { text, backend, model } = await runAgent({
       prompt: user,
       system,
       provider: opts.provider,
@@ -190,6 +200,8 @@ export async function generateSpec(opts: {
     });
     attempts += 1;
     lastRaw = text;
+    lastBackend = backend;
+    lastModel = model;
 
     const spec = extractJson(text);
     lastSpec = spec;
@@ -202,13 +214,29 @@ export async function generateSpec(opts: {
         diagnostics = lastDiagnostics;
         continue;
       }
-      return { spec: null, raw: lastRaw, attempts, valid: false, diagnostics: lastDiagnostics };
+      return {
+        spec: null,
+        raw: lastRaw,
+        attempts,
+        valid: false,
+        diagnostics: lastDiagnostics,
+        backend: lastBackend,
+        model: lastModel,
+      };
     }
 
     const result = opts.validateSpec(spec, { schema: opts.schema, registry: opts.registry });
     lastDiagnostics = result?.diagnostics ?? [];
     if (result?.ok) {
-      return { spec, raw: lastRaw, attempts, valid: true, diagnostics: lastDiagnostics };
+      return {
+        spec,
+        raw: lastRaw,
+        attempts,
+        valid: true,
+        diagnostics: lastDiagnostics,
+        backend: lastBackend,
+        model: lastModel,
+      };
     }
     // Invalid: repair once on the diagnostics if we still have budget (C9).
     if (attempts <= maxRepairs) {
@@ -218,7 +246,15 @@ export async function generateSpec(opts: {
     break;
   }
 
-  return { spec: lastSpec, raw: lastRaw, attempts, valid: false, diagnostics: lastDiagnostics };
+  return {
+    spec: lastSpec,
+    raw: lastRaw,
+    attempts,
+    valid: false,
+    diagnostics: lastDiagnostics,
+    backend: lastBackend,
+    model: lastModel,
+  };
 }
 
 export default { resolvePrompt, generateSpec };

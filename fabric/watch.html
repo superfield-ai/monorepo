@@ -53,7 +53,9 @@
       <span class="status" id="status">connecting…</span>
     </header>
     <main>
-      <img id="frame" alt="Live screencast of the agent's browser" />
+      <!-- hidden until the first real frame arrives, so the browser never shows a
+           broken-image icon for an empty src while we wait (CONTRACTS §10). -->
+      <img id="frame" alt="Live screencast of the agent's browser" style="display: none" />
       <span class="empty" id="empty">waiting for the first frame…</span>
     </main>
 
@@ -70,42 +72,62 @@
       const statusEl = document.getElementById('status');
       const frameEl = document.getElementById('frame');
       const emptyEl = document.getElementById('empty');
+      const watchId = 'watch-' + Math.random().toString(36).slice(2, 8);
+      let frames = 0;
+
+      // If a frame's data URL fails to decode, say so instead of showing a silent
+      // broken-image icon (this is how we'd notice a malformed frame on the wire).
+      frameEl.addEventListener('error', () => {
+        if (!frames) return; // ignore the empty initial src
+        statusEl.textContent = 'frame decode error';
+        statusEl.classList.remove('live');
+      });
 
       // ---- raw WebSocket to the server; join as a watch-role observer -------------
+      // Reconnects automatically (e.g. when the studio is restarted) with a short backoff.
       const wsUrl =
         (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
-      const ws = new WebSocket(wsUrl);
-      const watchId = 'watch-' + Math.random().toString(36).slice(2, 8);
+      let ws;
+      let reconnectMs = 500;
 
-      ws.addEventListener('open', () => {
-        statusEl.textContent = 'connected';
-        ws.send(JSON.stringify({ t: 'join', session, actor: watchId, role: 'watch' }));
-      });
+      function connect() {
+        ws = new WebSocket(wsUrl);
 
-      ws.addEventListener('message', (ev) => {
-        let msg;
-        try {
-          msg = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        // Only watch-role clients receive {t:"frame"} frames (CONTRACTS §5).
-        if (msg && msg.t === 'frame' && typeof msg.data === 'string') {
-          frameEl.src = msg.data;
-          if (emptyEl) emptyEl.style.display = 'none';
-          statusEl.textContent = 'live';
-          statusEl.classList.add('live');
-        }
-      });
+        ws.addEventListener('open', () => {
+          reconnectMs = 500;
+          statusEl.textContent = frames ? 'live' : 'connected — waiting for frames';
+          ws.send(JSON.stringify({ t: 'join', session, actor: watchId, role: 'watch' }));
+        });
 
-      ws.addEventListener('close', () => {
-        statusEl.textContent = 'disconnected';
-        statusEl.classList.remove('live');
-      });
-      ws.addEventListener('error', () => {
-        statusEl.textContent = 'connection error';
-        statusEl.classList.remove('live');
-      });
+        ws.addEventListener('message', (ev) => {
+          let msg;
+          try {
+            msg = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+          // Only watch-role clients receive {t:"frame"} frames (CONTRACTS §5).
+          if (msg && msg.t === 'frame' && typeof msg.data === 'string') {
+            frameEl.src = msg.data;
+            frameEl.style.display = '';
+            if (emptyEl) emptyEl.style.display = 'none';
+            frames += 1;
+            statusEl.textContent = 'live';
+            statusEl.classList.add('live');
+          }
+        });
+
+        ws.addEventListener('close', () => {
+          statusEl.textContent = 'disconnected — reconnecting…';
+          statusEl.classList.remove('live');
+          setTimeout(connect, reconnectMs);
+          reconnectMs = Math.min(reconnectMs * 2, 5000); // capped backoff
+        });
+        ws.addEventListener('error', () => {
+          try { ws.close(); } catch {} // triggers the reconnect path above
+        });
+      }
+      connect();
     </script>
   </body>
 </html>
