@@ -21,6 +21,7 @@ import { randomBytes } from 'node:crypto';
 
 import { start } from '../server/index';
 import { describeReachable } from '../server/netinfo';
+import { createStudioExt } from '../studio/server-ext';
 import { Harness } from '../harness/harness';
 import { startScreencast } from '../harness/screencast';
 import { resolvePrompt, generateSpec } from '../agent/driver';
@@ -114,10 +115,16 @@ async function main(): Promise<void> {
   const host = args.public ? '0.0.0.0' : '127.0.0.1';
   const server = await start({ port: args.port, host, projectDir });
 
+  // Compose the studio server extension onto the framework hub (CONTRACTS §1.1):
+  // screencast relay, session registry, and the per-session token boundary all live
+  // in the studio tooling, never in the framework core (C17).
+  const studio = createStudioExt(server.hub);
+  server.hub.use(studio);
+
   // Arm the auth gate BEFORE any client (including our own agent) connects, so there is
   // no unauthenticated window on --public: register the token and vouch our agent actor.
-  server.hub.registerToken(S, token);
-  server.hub.vouchActor(S, agentActor);
+  studio.registerToken(S, token);
+  studio.vouchActor(S, agentActor);
 
   const reachable = args.public
     ? await describeReachable({ port: server.port })
@@ -156,9 +163,9 @@ async function main(): Promise<void> {
   //    The agent joins as the VOUCHED `agentActor`, so the gate keeps its editor role.
   const harness = await Harness.launch({ baseUrl: server.url, headless: !args.headful });
   const actor = await harness.openActor({ session: S, actor: agentActor, role: 'editor' });
-  server.hub.markAgent(S, 'studio agent');
+  studio.markAgent(S, 'studio agent');
   await actor.waitFor(() => !!document.body);
-  const screencast = await startScreencast(actor, (dataUrl) => server.hub.broadcastFrame(S, dataUrl));
+  const screencast = await startScreencast(actor, (dataUrl) => studio.broadcastFrame(S, dataUrl));
 
   // Long-lived cleanup: stop the screencast, close the browser, close the server.
   // `exitCode` starts at 0 (clean) and is bumped to 1 if generation fails, so Ctrl-C

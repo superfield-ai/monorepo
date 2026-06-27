@@ -1,6 +1,12 @@
 // server/session.ts
 //
-// Authoritative in-session shared-state service (CONTRACTS §5).
+// FRAMEWORK CORE — the authoritative in-session shared-state service (CONTRACTS §5,
+// C17). This file is PURE framework: it knows about sessions, specs, docs, nav,
+// roles, authority (C6), broadcast, presence, and seeding a session from a version
+// of record. It knows NOTHING about screencast, session registries, tokens, agents,
+// or intents — those are studio TOOLING concerns and live in `studio/server-ext.ts`,
+// composed onto the hub via `hub.use(ext)` (CONTRACTS §1.1). The studio uses the
+// fabric; it is never conflated with it.
 //
 // A `Session` holds the AUTHORITATIVE state for one session id:
 //   - spec       : the active domain spec (starts as the baseline; replaced by spec-op)
@@ -29,50 +35,22 @@
 //   C11 offline read only: there is no write/merge queue; doc body is last-writer-
 //       wins (LWW) for the MVP; the server never reconciles divergent histories.
 //   C14 the `watch` role is observe-only: excluded from presence and carrying no
-//       authority (mutating ops stay denied like any other unprivileged role). It
-//       receives relayed screencast `frame` frames; editors/viewers never do.
+//       authority (mutating ops stay denied like any other unprivileged role). The
+//       studio extension relays screencast frames to it; the framework core only
+//       knows it is a no-authority, non-participant role.
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, normalize, relative, isAbsolute } from 'node:path';
 
 // The domain spec is untrusted dynamic JSON — typed loosely on purpose (C5).
 type Spec = Record<string, any>;
 
-// ---- registry / checkpoint shapes (CONTRACTS §5 read-only queries) ----------
-
-// One row of the hub-scoped session registry (server -> { t:'session-list' }).
-// `seed` is the registry label of the fixture this session was seeded from
-// (SINGLE field name `seedName` on Session; surfaced as `seed` on the wire).
-export interface SessionMeta {
-  id: string;
-  seed: string;
-  label: string;
-  createdAt: number;
-  presence: string[];
-  watchers: number;
-  hasFrame: boolean;
-  agent: boolean;
-}
-
-// One publishable checkpoint = a project fixture MINUS the scaffolding fixtures
-// (seed data / the Agent-A nav surface), surfaced by { t:'checkpoint-list' }.
-export interface CheckpointMeta {
-  name: string;
-  mtime: number;
-  bytes: number;
-}
-
-// Fixtures that are scaffolding, NOT publishable checkpoints: the deterministic
-// seed data and the canned Agent-A nav surface. Everything else under a project's
-// fixtures dir is a version-of-record a fresh session can be seeded from.
-const SCAFFOLDING = new Set(['seed.json', 'nav-surface.json']);
-
 /**
- * Resolve and load a named seed fixture from `fixturesDir`, with the SAME traversal
- * guard the static `/fixtures` route uses (C5): only a bare fixture base name inside
- * `fixturesDir` is reachable; a `..`-escape or absolute path resolves to null, and a
- * missing/unreadable/non-JSON file resolves to null. The caller (getOrCreate) treats
- * null as a LOUD fallback to the baseline — a hostile or bad seed never silently wins.
+ * Resolve and load a named seed fixture from `fixturesDir`, with a traversal guard
+ * (C5): only a bare fixture base name inside `fixturesDir` is reachable; a
+ * `..`-escape or absolute path resolves to null, and a missing/unreadable/non-JSON
+ * file resolves to null. The caller (getOrCreate) treats null as a LOUD fallback to
+ * the baseline — a hostile or bad seed never silently wins.
  */
 export function loadSeedFixture(fixturesDir: string, name: string): Spec | null {
   if (typeof fixturesDir !== 'string' || typeof name !== 'string' || !name) {
@@ -163,27 +141,6 @@ export function isAllowed(
   return false;
 }
 
-// Capabilities that make a role "privileged" for the Phase-2 authentication gate:
-// holding any of these means a role can WRITE/STEER/PUBLISH and therefore — on a
-// session that has a registered token — must authenticate before it is honored. For
-// the MVP the only such capability is `entity.save` (spec-op/doc-op); steer/publish
-// capabilities arrive in later phases and are added here when they land.
-const GATED_CAPABILITIES = ['entity.save'];
-
-/**
- * Whether `role` holds a token-gated (write/steer/publish) capability under the
- * server's PINNED authority floor. `watch`/`viewer` hold none and so never need a
- * token; `editor` holds `entity.save` and so does. Checked against the SAME pinned
- * baseline policy `handle()` uses (never the mutable active spec), so a hostile seed
- * can no more change who is gated than it can change who may mutate (C6).
- */
-export function roleIsPrivileged(
-  authority: { roles?: Record<string, any>; actions?: any[] } | null | undefined,
-  role: string,
-): boolean {
-  return GATED_CAPABILITIES.some((cap) => isAllowed(authority, role, cap));
-}
-
 export interface SessionOpts {
   baseSpec?: Spec;
   seed?: Spec;
@@ -194,13 +151,11 @@ export interface SessionOpts {
   seedSpec?: Spec;
   // The registry label of the seed (the fixture name; 'baseline' when unseeded).
   seedName?: string;
-  // Optional human label for the registry (e.g. set when the agent attaches).
-  label?: string;
   // Injectable creation time for deterministic registry-ordering tests.
   createdAt?: number;
-  // Back-reference to the owning hub (plumbed through getOrCreate). Later features
+  // Back-reference to the owning hub (plumbed through getOrCreate). Studio features
   // (intent fan-out, publish-back) reach the hub from a Session through this.
-  hub?: SessionHub;
+  hub?: any;
 }
 
 export class Session {
@@ -210,23 +165,14 @@ export class Session {
   documents: any[];
   nav: { docId: string | null; headingId: string | null };
   clients: Set<Client>;
-  // ---- registry metadata (CONTRACTS §5 read-only queries) -----------------
-  // When this session was created (ms epoch); registry rows are ordered by it.
+  // When this session was created (ms epoch). A neutral creation fact the studio
+  // registry orders rows by; the framework itself does not maintain a registry.
   createdAt: number;
-  // The fixture label this session was seeded from ('baseline' when unseeded).
-  // SINGLE canonical field name across the codebase: `seedName` (never `seedRef`).
+  // The version-of-record fixture this session was seeded from ('baseline' when
+  // unseeded). The authority floor is always the baseline; this is descriptive.
   seedName: string;
-  // Optional human label surfaced in the registry (set by markAgent()).
-  label: string;
-  // Whether the studio OWN agent actor is attached to this session.
-  agentAttached: boolean;
   // Back-reference to the owning hub (set in getOrCreate); null for bare Sessions.
-  hub: SessionHub | null;
-  // The most recent screencast frame (a data: URL), cached so a watcher that joins
-  // AFTER the agent's last visual change still sees the current view immediately
-  // (CDP only emits frames on change, so without this a late watcher gets a blank
-  // <img> until the next change). Null until the first frame is relayed.
-  lastFrame: string | null;
+  hub: any;
 
   /**
    * @param id
@@ -266,14 +212,9 @@ export class Session {
     this.nav = clone(seed.nav || { docId: null, headingId: null });
 
     this.clients = new Set();
-    this.lastFrame = null;
 
-    // Registry metadata. `seedName` records WHICH fixture seeded the active spec
-    // (the authority floor is always the baseline; this is purely descriptive).
     this.createdAt = typeof opts.createdAt === 'number' ? opts.createdAt : Date.now();
     this.seedName = opts.seedName || 'baseline';
-    this.label = opts.label || '';
-    this.agentAttached = false;
     this.hub = opts.hub || null;
   }
 
@@ -290,35 +231,6 @@ export class Session {
       if (c.actor != null && !seen.includes(c.actor)) seen.push(c.actor);
     }
     return seen;
-  }
-
-  /**
-   * Count of observe-only watch-role connections (C14). These are excluded from
-   * `presence()` but surfaced separately so the registry can show viewer load.
-   */
-  watcherCount(): number {
-    let n = 0;
-    for (const c of this.clients) if (c.role === 'watch') n++;
-    return n;
-  }
-
-  /** Whether a screencast frame has ever been relayed (registry display hint). */
-  hasFrame(): boolean {
-    return this.lastFrame != null;
-  }
-
-  /** One read-only registry row for this session (CONTRACTS §5 SessionMeta). */
-  meta(): SessionMeta {
-    return {
-      id: this.id,
-      seed: this.seedName,
-      label: this.label,
-      createdAt: this.createdAt,
-      presence: this.presence(),
-      watchers: this.watcherCount(),
-      hasFrame: this.hasFrame(),
-      agent: this.agentAttached,
-    };
   }
 
   // ---- state frame --------------------------------------------------------
@@ -347,41 +259,16 @@ export class Session {
     }
   }
 
-  /**
-   * Relay one screencast frame to this session's watch-role clients ONLY (C14/§5/§6).
-   * Editors/viewers never receive `frame` frames; only observe-only watchers do.
-   */
-  frame(dataUrl: string): void {
-    this.lastFrame = dataUrl; // cache so a later-joining watcher gets the current view
-    const msg = { t: 'frame', session: this.id, data: dataUrl };
-    for (const c of this.clients) {
-      if (c.role !== 'watch') continue;
-      try {
-        c.send(msg);
-      } catch {
-        /* a dead connection is reaped on its own close event */
-      }
-    }
-  }
-
   // ---- lifecycle ----------------------------------------------------------
 
   /**
-   * Attach a joined client; reply with full state to all (so presence updates). A
-   * watch-role client (C14) ALSO immediately gets the most recent cached screencast
-   * frame, if any, so the watch view paints the current view on connect instead of a
-   * blank/broken <img> while waiting for the next visual change.
+   * Attach a joined client; reply with full state to all (so presence updates).
+   * Screencast frame replay for a late-joining watcher is a studio concern handled
+   * by the studio extension's `onJoin` hook (CONTRACTS §1.1), not here.
    */
   join(client: Client): void {
     this.clients.add(client);
     this.broadcast();
-    if (client.role === 'watch' && this.lastFrame) {
-      try {
-        client.send({ t: 'frame', session: this.id, data: this.lastFrame });
-      } catch {
-        /* reaped on its own close event */
-      }
-    }
   }
 
   /** Detach a client; broadcast updated presence to the rest. */
@@ -492,253 +379,5 @@ export class Session {
     const headingId =
       typeof msg.headingId === 'string' ? msg.headingId : null;
     this.nav = { docId, headingId };
-  }
-}
-
-/**
- * Registry of live sessions keyed by session id. Transport-agnostic: it speaks to
- * `client` handles that expose `{ actor, role, send(obj) }`, so it can be driven by
- * real WebSockets (server/index.ts) or by in-memory fakes (tests).
- */
-export class SessionHub {
-  opts: SessionOpts;
-  sessions: Map<string, Session>;
-  // ---- Phase 2: per-session authentication boundary -----------------------
-  // The per-session join secret. A session id present here is "tokened": a join
-  // claiming a privileged (write/steer/publish) role must present a matching
-  // `msg.token` (or be a vouched actor) or it is silently downgraded to `watch`.
-  // A session id ABSENT here is un-tokened and accepts role claims exactly as
-  // before (the non-breaking default path the existing tests/flagship rely on).
-  tokens: Map<string, string>;
-  // Server-vouched actor ids per session. The studio's OWN agent actor cannot
-  // carry a token through the (frozen) browser runtime, so bin/studio vouches its
-  // agent actor — a random nonce only the studio knows — server-side; a vouched
-  // actor is authenticated WITHOUT a token. Identity stays server-decided: only
-  // actor ids the studio explicitly vouched are trusted (C5).
-  vouched: Map<string, Set<string>>;
-
-  constructor(opts: SessionOpts = {}) {
-    this.opts = opts; // { baseSpec?, seed?, fixturesDir? } forwarded to each Session
-    this.sessions = new Map();
-    this.tokens = new Map();
-    this.vouched = new Map();
-  }
-
-  /**
-   * Register the per-session join secret (Phase 2). Once set, a privileged-role join
-   * for `sessionId` must present this exact token (or be a vouched actor) to keep its
-   * role; otherwise it is downgraded to `watch`. Sessions with no registered token are
-   * unaffected (default path unchanged). bin/studio mints + prints this secret.
-   */
-  registerToken(sessionId: string, token: string): void {
-    if (typeof sessionId === 'string' && typeof token === 'string' && token) {
-      this.tokens.set(sessionId, token);
-    }
-  }
-
-  /** Whether `sessionId` has a registered token (i.e. its privileged joins are gated). */
-  hasToken(sessionId: string): boolean {
-    return this.tokens.has(sessionId);
-  }
-
-  /**
-   * Vouch a specific actor id on a session: a join from this actor is authenticated
-   * for a privileged role WITHOUT a token. Used by bin/studio so its OWN agent actor
-   * (which joins through the token-less browser runtime) is privileged while every
-   * other network client on a tokened session still needs the token.
-   */
-  vouchActor(sessionId: string, actor: string): void {
-    if (typeof sessionId !== 'string' || typeof actor !== 'string' || !actor) return;
-    let set = this.vouched.get(sessionId);
-    if (!set) {
-      set = new Set();
-      this.vouched.set(sessionId, set);
-    }
-    set.add(actor);
-  }
-
-  /** Whether `actor` has been server-vouched on `sessionId`. */
-  isVouched(sessionId: string, actor: string | null): boolean {
-    if (actor == null) return false;
-    const set = this.vouched.get(sessionId);
-    return !!set && set.has(actor);
-  }
-
-  /**
-   * Get the session for `id`, creating it on first reference. The FIRST joiner pins
-   * the seed: an optional `seedRef` (a fixture base name from the join frame) seeds
-   * the new session's ACTIVE spec via loadSeedFixture — containment-guarded, with a
-   * LOUD fallback to the baseline on miss/escape (a hostile seed never silently wins,
-   * and the authority floor is the baseline regardless, C6). Subsequent references
-   * reuse the existing session and ignore `seedRef`.
-   */
-  getOrCreate(id: string, seedRef?: string): Session {
-    let s = this.sessions.get(id);
-    if (!s) {
-      let seedSpec: Spec | undefined;
-      let seedName = 'baseline';
-      if (seedRef && seedRef !== 'baseline') {
-        const fixturesDir = this.opts.fixturesDir;
-        const loaded = fixturesDir ? loadSeedFixture(fixturesDir, seedRef) : null;
-        if (loaded) {
-          seedSpec = loaded;
-          seedName = seedRef;
-        } else {
-          // LOUD fallback (test-coverage policy): never silently honor a bad/escaping
-          // seed — log it and fall through to the baseline spec.
-          // eslint-disable-next-line no-console
-          console.warn(
-            `[session] seed '${seedRef}' not found or escaped containment for session ` +
-              `'${id}'; falling back to baseline.`,
-          );
-        }
-      }
-      s = new Session(id, { ...this.opts, seedSpec, seedName, hub: this });
-      this.sessions.set(id, s);
-    }
-    return s;
-  }
-
-  /**
-   * Read-only registry of live sessions (CONTRACTS §5), ordered by creation time
-   * (then id) so the listing is stable across calls.
-   */
-  listSessions(): SessionMeta[] {
-    return [...this.sessions.values()]
-      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
-      .map((s) => s.meta());
-  }
-
-  /**
-   * Publishable checkpoints = the active project's fixtures MINUS the scaffolding
-   * (seed data / canned nav surface). Read-only (CONTRACTS §5 checkpoint-list); the
-   * server never writes fixtures (that is agent/publish.ts on explicit completion).
-   */
-  listCheckpoints(): CheckpointMeta[] {
-    const fixturesDir = this.opts.fixturesDir;
-    if (!fixturesDir) return [];
-    let entries: string[];
-    try {
-      entries = readdirSync(fixturesDir);
-    } catch {
-      return [];
-    }
-    const out: CheckpointMeta[] = [];
-    for (const file of entries) {
-      if (!file.endsWith('.json') || SCAFFOLDING.has(file)) continue;
-      let info;
-      try {
-        info = statSync(join(fixturesDir, file));
-      } catch {
-        continue;
-      }
-      if (!info.isFile()) continue;
-      out.push({
-        name: file.replace(/\.json$/, ''),
-        mtime: info.mtimeMs,
-        bytes: info.size,
-      });
-    }
-    out.sort((a, b) => a.name.localeCompare(b.name));
-    return out;
-  }
-
-  /**
-   * Mark a session as having the studio OWN agent actor attached, optionally setting
-   * its registry label. No-op if the session does not exist.
-   */
-  markAgent(sessionId: string, label?: string): void {
-    const s = this.sessions.get(sessionId);
-    if (!s) return;
-    s.agentAttached = true;
-    if (typeof label === 'string' && label) s.label = label;
-  }
-
-  /**
-   * Route one decoded message from a client.
-   * `client` is mutable: on `join` we bind { sessionId, actor, role } to it; later
-   * ops use those bound values, NOT anything the op message claims (C5/C6).
-   */
-  route(client: Client, msg: any): void {
-    if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') {
-      client.send({ t: 'error', reason: 'bad-message' });
-      return;
-    }
-
-    // Read-only hub-scoped queries (CONTRACTS §5). Handled BEFORE join — they carry
-    // no authority, mutate nothing, and never broadcast(). A connection may inspect
-    // the registry / checkpoints without joining a session.
-    if (msg.t === 'list-sessions') {
-      client.send({ t: 'session-list', sessions: this.listSessions() });
-      return;
-    }
-    if (msg.t === 'list-checkpoints') {
-      client.send({ t: 'checkpoint-list', checkpoints: this.listCheckpoints() });
-      return;
-    }
-
-    if (msg.t === 'join') {
-      if (typeof msg.session !== 'string' || typeof msg.actor !== 'string') {
-        client.send({ t: 'error', reason: 'bad-join' });
-        return;
-      }
-      // The ONLY place a role is asserted by the client (C5). It is bound to the
-      // connection and never re-read from later op frames.
-      client.sessionId = msg.session;
-      client.actor = msg.actor;
-      client.role = typeof msg.role === 'string' ? msg.role : '';
-      // An optional `seed` (fixture base name) rides the join frame. The first joiner
-      // of a session pins it; it is containment-guarded with a LOUD baseline fallback
-      // inside getOrCreate. Absent => 'baseline' (the default path, byte-identical).
-      const seedRef = typeof msg.seed === 'string' ? msg.seed : undefined;
-      const session = this.getOrCreate(msg.session, seedRef);
-
-      // Phase 2 authentication boundary. On a TOKENED session a privileged-role
-      // claim (one that can write/steer/publish) must present a valid token, or be a
-      // server-vouched actor (the studio's own agent). Otherwise the role is SILENTLY
-      // downgraded to `watch` — no error spam, no authority spoofing: the connection
-      // simply observes. Identity (role) stays server-decided here (C5/C6). On an
-      // un-tokened session this whole block is inert, so the default path is unchanged.
-      if (
-        this.tokens.has(msg.session) &&
-        roleIsPrivileged(session.authority, client.role)
-      ) {
-        const presented = typeof msg.token === 'string' ? msg.token : '';
-        const authed =
-          presented === this.tokens.get(msg.session) ||
-          this.isVouched(msg.session, client.actor);
-        if (!authed) client.role = 'watch';
-      }
-
-      client.session = session;
-      session.join(client);
-      return;
-    }
-
-    // All other ops require a prior join on this connection.
-    const session = client.session;
-    if (!session) {
-      client.send({ t: 'error', reason: 'not-joined' });
-      return;
-    }
-    session.handle(client, msg);
-  }
-
-  /**
-   * Relay one screencast frame to a session's watch-role clients (C14/§6/§10).
-   * No-op if the session does not exist.
-   */
-  broadcastFrame(sessionId: string, dataUrl: string): void {
-    const session = this.sessions.get(sessionId);
-    if (!session) return;
-    session.frame(dataUrl);
-  }
-
-  /** Remove a client from its session (on socket close). */
-  disconnect(client: Client): void {
-    const session = client.session;
-    if (!session) return;
-    session.leave(client);
-    if (session.empty) this.sessions.delete(session.id);
   }
 }

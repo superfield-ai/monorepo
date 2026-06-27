@@ -1,12 +1,13 @@
-// test/studio-wrapper.test.ts — Phase 1: isomorphic split + per-session seed.
+// test/session.test.ts — FRAMEWORK CORE: isomorphic Session split + per-session seed.
 //
-// Proves the two load-bearing refactors the interactive studio is built on:
+// These are framework-core tests (the studio half lives in test/studio-ext.test.ts,
+// per the framework/tooling boundary C17). Proves the two load-bearing refactors the
+// interactive studio is built on:
 //   - the constructor authority/spec split: a SEEDED active spec can reshape the
 //     presentation surface but NEVER widens the pinned baseline authority floor
 //     (C6), and the UNSEEDED path is byte-identical to the baseline (compat pin);
 //   - seed resolution over the real /ws: a first joiner can pin a checkpoint seed,
-//     a bad/escaping seed LOUD-falls back to baseline, and list-checkpoints lists
-//     the publishable fixtures (scaffolding excluded), all WITHOUT joining.
+//     and a bad/escaping seed LOUD-falls back to baseline, all WITHOUT joining.
 //
 // Loud-skip (test-coverage policy): there is NO skip branch. If the server / ws /
 // fixtures are unavailable, these tests FAIL — never a false green.
@@ -141,21 +142,5 @@ describe('seed resolution over /ws (first joiner pins, loud fallback)', () => {
       expect(state.spec).toEqual(baseSpec);
       c.ws.close();
     }
-  });
-
-  it('list-checkpoints (no join) lists publishable fixtures, scaffolding excluded', async () => {
-    const c = await open();
-    c.send({ t: 'list-checkpoints' });
-    const list = await waitFrame(c, (f) => f.t === 'checkpoint-list');
-    const names = list.checkpoints.map((cp: any) => cp.name);
-    // 'baseline' is a publishable version of record; seed/nav-surface are scaffolding.
-    expect(names).toContain('baseline');
-    expect(names).not.toContain('seed');
-    expect(names).not.toContain('nav-surface');
-    const baseline = list.checkpoints.find((cp: any) => cp.name === 'baseline');
-    expect(typeof baseline.mtime).toBe('number');
-    expect(typeof baseline.bytes).toBe('number');
-    expect(baseline.bytes).toBeGreaterThan(0);
-    c.ws.close();
   });
 });

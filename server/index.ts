@@ -27,7 +27,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 
-import { SessionHub } from './session';
+import { SessionHub } from './hub';
 
 const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
