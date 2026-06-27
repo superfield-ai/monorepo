@@ -64,10 +64,12 @@
       const params = new URLSearchParams(location.search);
       const session = params.get('session') || 'studio';
       document.getElementById('sessionLabel').textContent = 'session: ' + session;
+      // This page is served from /studio/; the fabric app lives at /fabric/, so the
+      // live/preview links are absolute paths into the framework app shell.
       document.getElementById('liveLink').href =
-        'index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
+        '/fabric/index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
       document.getElementById('previewLink').href =
-        'index.html?session=' + encodeURIComponent(session) + '-preview&actor=you&role=viewer';
+        '/fabric/index.html?session=' + encodeURIComponent(session) + '-preview&actor=you&role=viewer';
 
       const statusEl = document.getElementById('status');
       const frameEl = document.getElementById('frame');

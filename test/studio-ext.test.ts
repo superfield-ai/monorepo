@@ -405,3 +405,54 @@ describe('Phase 2 authentication boundary (token-gated privileged join)', () => 
     ed.ws.close();
   });
 });
+
+// ----------------------------------------------------------------------------
+// Studio web shell served at /studio/ via a generic static mount (CONTRACTS §10).
+// The framework server serves studio/web/ ONLY because the studio passes it as a
+// mount — the framework core has no studio-specific code (C17). This boots its own
+// server with the mount (the shared `server` above is deliberately mount-free).
+// ----------------------------------------------------------------------------
+const studioWebDir = fileURLToPath(new URL('../studio/web/', import.meta.url));
+
+describe('studio web shell served at /studio/ (static mount)', () => {
+  let mounted: any;
+  let base: string;
+
+  beforeAll(async () => {
+    mounted = await start({
+      port: 0,
+      staticMounts: [{ prefix: '/studio/', dir: studioWebDir }],
+    });
+    base = mounted.url;
+  });
+
+  afterAll(async () => {
+    if (mounted) await mounted.close();
+  });
+
+  it('serves studio/web/watch.html at /studio/watch.html', async () => {
+    const res = await fetch(`${base}/studio/watch.html`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toMatch(/text\/html/);
+    const body = await res.text();
+    // the watch surface joins as a watch-role observer — a load-bearing string.
+    expect(body).toContain("role: 'watch'");
+    expect(body).toContain('Superfield Studio — Watch');
+  });
+
+  it('rejects a traversal escape out of the studio mount (C5)', async () => {
+    // %2e%2e%2f = ../  — the leading `..` segments are stripped, so the request is
+    // neutralized to a within-mount miss (never the repo's real package.json).
+    const res = await fetch(`${base}/studio/%2e%2e%2f%2e%2e%2fpackage.json`);
+    expect(res.status).not.toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain('"superfield-studio"');
+  });
+
+  it('does NOT serve the studio mount on a framework-only server (no mount)', async () => {
+    // The shared `server` (booted without staticMounts) must 403 /studio/* —
+    // proving the framework core does not serve the studio shell on its own (C17).
+    const res = await fetch(`${server.url}/studio/watch.html`);
+    expect(res.status).toBe(403);
+  });
+});

@@ -113,6 +113,40 @@ function resolveFixturePath(pathname: string, fixturesDir: string): string | nul
   return abs;
 }
 
+/**
+ * An extra static mount the caller asks the server to serve: every request under
+ * `prefix` resolves to a file inside `dir` (CONTRACTS §10). This is a GENERIC
+ * capability — the framework server has no knowledge of *what* is mounted; the
+ * studio tooling (studio/bin/studio.ts) uses it to serve its own `studio/web/`
+ * shell at `/studio/` without the framework core ever referencing the studio (C17).
+ */
+export interface StaticMount {
+  prefix: string;
+  dir: string;
+}
+
+/**
+ * Resolve a request to a file inside a mounted `dir` whose URL prefix matches, or
+ * null if the path does not match the mount / escapes the sandbox (C5 traversal
+ * guard). Same containment rule as the /fixtures route.
+ */
+function resolveMountPath(pathname: string, mount: StaticMount): string | null {
+  const prefix = mount.prefix.endsWith('/') ? mount.prefix : `${mount.prefix}/`;
+  if (!pathname.startsWith(prefix)) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname.slice(prefix.length));
+  } catch {
+    return null;
+  }
+  const rel = path.normalize(decoded).replace(/^(\.\.([/\\]|$))+/, '').replace(/^[/\\]+/, '');
+  if (!rel) return null;
+  const abs = path.join(mount.dir, rel);
+  const relCheck = path.relative(mount.dir, abs);
+  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
+  return abs;
+}
+
 /** Stream one resolved regular file with the right MIME (shared by both routes). */
 async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, abs: string): Promise<void> {
   try {
@@ -151,6 +185,7 @@ async function handleStatic(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   fixturesDir: string,
+  staticMounts: StaticMount[],
 ): Promise<void> {
   const { pathname } = new URL(req.url || '', 'http://localhost');
 
@@ -185,6 +220,18 @@ async function handleStatic(
     return;
   }
 
+  // Caller-configured static mounts (CONTRACTS §10): e.g. the studio shell at
+  // `/studio/`. Checked before the framework static roots so a mounted prefix that
+  // is not a framework root (like `/studio/`) is reachable. The framework has no
+  // studio-specific knowledge — it just serves whatever mounts it was handed (C17).
+  for (const mount of staticMounts) {
+    const mabs = resolveMountPath(pathname, mount);
+    if (mabs) {
+      await serveFile(req, res, mabs);
+      return;
+    }
+  }
+
   const abs = resolveStaticPath(pathname);
   if (!abs) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -211,6 +258,9 @@ export interface StartOpts {
   port?: number;
   host?: string;
   projectDir?: string;
+  // Extra static mounts the server should serve (CONTRACTS §10). Generic: the
+  // framework has no studio-specific code; the studio passes its own `web/` here.
+  staticMounts?: StaticMount[];
 }
 
 export interface Started {
@@ -233,11 +283,12 @@ export function start({
   port = 0,
   host = '127.0.0.1',
   projectDir = DEFAULT_PROJECT_DIR,
+  staticMounts = [],
 }: StartOpts = {}): Promise<Started> {
   const fixturesDir = path.join(projectDir, 'tests', 'fixtures');
   const hub = new SessionHub({ fixturesDir });
   const server = http.createServer((req, res) => {
-    handleStatic(req, res, fixturesDir).catch(() => {
+    handleStatic(req, res, fixturesDir, staticMounts).catch(() => {
       if (!res.headersSent) res.writeHead(500);
       res.end();
     });

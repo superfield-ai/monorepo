@@ -33,8 +33,8 @@ npx playwright install chromium   # one-time: the headless browser the harness d
 #   npx playwright install-deps chromium
 ```
 
-Studio experiments are run with **bun** (`bun run studio`); bun ≥ 1.3 is recommended.
-The core is plain Node ESM and also runs under `node bin/studio.js`.
+Studio experiments are run with **bun** (`bun run studio`, i.e. `bun studio/bin/studio.ts`);
+bun ≥ 1.3 is recommended. The framework server core is plain Node ESM (`bun server/index.ts`).
 
 ## Run the studio harness — drive an agent and watch it live (`bun run studio`)
 
@@ -72,7 +72,7 @@ fallback) for watching/previewing from the host's network:
 
 - **live** — `…/fabric/index.html?session=studio&actor=you&role=editor`: the running app.
   Any tab open here updates the instant the agent changes the UI (server-broadcast state).
-- **watch** — `…/fabric/watch.html?session=studio`: a real-time view of **what the agent's
+- **watch** — `…/studio/watch.html?session=studio`: a real-time view of **what the agent's
   headless browser is driving** (CDP screencast frames streamed over the same `/ws`).
 - **preview** — a fresh session that loads the **published** version of the application.
 

@@ -1,4 +1,4 @@
-// bin/studio.ts — `bun run studio` entrypoint (CONTRACTS §10).
+// studio/bin/studio.ts — `bun run studio` entrypoint (CONTRACTS §10).
 //
 // The developer-facing way to run the harness: give the agent a prompt, watch it drive,
 // preview the result. This orchestrator:
@@ -19,19 +19,19 @@ import { fileURLToPath } from 'node:url';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-import { start } from '../server/index';
-import { describeReachable } from '../server/netinfo';
-import { createStudioExt } from '../studio/server-ext';
-import { Harness } from '../harness/harness';
-import { startScreencast } from '../harness/screencast';
-import { resolvePrompt, generateSpec } from '../agent/driver';
-import { publishFixture } from '../agent/publish';
+import { start } from '../../server/index';
+import { describeReachable } from '../../server/netinfo';
+import { createStudioExt } from '../server-ext';
+import { Harness } from '../../harness/harness';
+import { startScreencast } from '../../harness/screencast';
+import { resolvePrompt, generateSpec } from '../../agent/driver';
+import { publishFixture } from '../../agent/publish';
 // fabric/ stays JS (no build step) — keep the .js extension on these imports.
-import { validateSpec } from '../fabric/validator.js';
-import * as registry from '../fabric/registry.js';
+import { validateSpec } from '../../fabric/validator.js';
+import * as registry from '../../fabric/registry.js';
 
-// Repo root: bin/ -> ../ is the framework root.
-const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
+// Repo root: studio/bin/ -> ../../ is the repo root.
+const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 interface Args {
   prompt?: string;
@@ -89,7 +89,7 @@ function urlsFor(host: string, port: number, session: string, token: string) {
   const tok = `&token=${token}`;
   return {
     live: `${origin}/fabric/index.html?session=${session}&actor=you&role=editor${tok}`,
-    watch: `${origin}/fabric/watch.html?session=${session}`,
+    watch: `${origin}/studio/watch.html?session=${session}`,
     preview: `${origin}/fabric/index.html?session=${session}-preview&actor=you&role=viewer`,
   };
 }
@@ -113,7 +113,15 @@ async function main(): Promise<void> {
   //    `server.url` is always loopback-normalized so the local harness/Playwright can
   //    navigate regardless of the bind.
   const host = args.public ? '0.0.0.0' : '127.0.0.1';
-  const server = await start({ port: args.port, host, projectDir });
+  // Serve the studio shell (watch/preview UI) from studio/web at /studio/ — the
+  // framework server serves it as a generic mount, never knowing it is "studio" (C17).
+  const studioWebDir = join(REPO_ROOT, 'studio', 'web');
+  const server = await start({
+    port: args.port,
+    host,
+    projectDir,
+    staticMounts: [{ prefix: '/studio/', dir: studioWebDir }],
+  });
 
   // Compose the studio server extension onto the framework hub (CONTRACTS §1.1):
   // screencast relay, session registry, and the per-session token boundary all live
