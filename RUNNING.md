@@ -1,0 +1,136 @@
+# Running Superfield Studio (MVP)
+
+This is a **no-build** Node ESM project. The browser loads ES modules directly via
+an import map (`fabric/index.html`); there is no bundler or transpiler.
+
+## Prerequisites
+
+```bash
+npm install                       # install deps (Node 18+; developed on Node 25)
+npx playwright install chromium   # one-time: the headless browser the harness drives
+# If chromium fails to launch on a bare Linux host, also run:
+#   npx playwright install-deps chromium
+```
+
+Studio experiments are run with **bun** (`bun run studio`); bun ≥ 1.3 is recommended.
+The core is plain Node ESM and also runs under `node bin/studio.js`.
+
+## Run the studio harness — drive an agent and watch it live (`bun run studio`)
+
+This is the developer-facing way to run the harness: **give the agent a prompt, watch
+it drive a headless browser, and preview the published result.**
+
+```bash
+bun run studio --prompt "Add a document navigation surface to the editor."
+bun run studio --prompt-file examples/markdown-editor/prompt.md   # or point at a prompt.md
+```
+
+Flags:
+
+```
+--project examples/<name>            active project (default: examples/markdown-editor)
+--port <n>                           bind port (default: a random high port)
+--provider claude|opencode|auto|off  generator backend (keyless; see the judge section); default auto
+--iterations <n>                     generate/inject N times (default 1)
+--no-publish                         do not write the project fixture on completion
+--headful                            show the driven browser window locally
+```
+
+On boot the studio binds **`0.0.0.0` on a random high port** and prints the reachable
+**public IP** (best-effort; LAN addresses as fallback) and three URLs:
+
+- **live** — `…/fabric/index.html?session=studio&actor=you&role=editor`: the running app.
+  Any tab open here updates the instant the agent changes the UI (server-broadcast state).
+- **watch** — `…/fabric/watch.html?session=studio`: a real-time view of **what the agent's
+  headless browser is driving** (CDP screencast frames streamed over the same `/ws`).
+- **preview** — a fresh session that loads the **published** version of the application.
+
+The agent generates a domain spec from the prompt (keyless local CLI), validates and
+repairs it, and injects it through the harness so every open tab re-renders. On **explicit
+completion** it publishes the spec to `<project>/tests/fixtures/<name>.json` — the
+git-tracked version of record. Preview a published version by opening a fresh session;
+earlier versions come from `git checkout`. The server stays up after the run so you can
+keep watching/previewing until you stop it (Ctrl-C).
+
+## Run the server (the Application Fabric host)
+
+```bash
+npm run server          # serves http://127.0.0.1:4173  (override with PORT=...)
+```
+
+The server (`server/index.js`) does two things on one port:
+
+- Static-serves `/fabric`, `/fixtures` (the active project's `tests/fixtures/`), and
+  `/node_modules` with ES-module MIME types, so `fabric/index.html` resolves `import "lit"`
+  (and lit's transitive bare specifiers) through its import map with no build step, fetches
+  the active project's specs from `/fixtures`, and the component vocabulary from
+  `/fabric/schema.json`. `npm run server` binds `127.0.0.1`; `bun run studio` binds `0.0.0.0`
+  on a random high port for public watching/preview.
+- Hosts the authoritative shared-state WebSocket endpoint at **`/ws`**. Clients
+  send intents (`join` / `doc-op` / `spec-op` / `nav`); the server applies them to
+  authoritative state, enforces roles, and broadcasts a fresh `state` frame to every
+  actor in the session.
+
+Open `http://127.0.0.1:4173/fabric/index.html?session=s1&actor=A&role=editor` in a
+browser; open a second tab as `actor=B` to see shared state propagate live.
+
+## Run the flagship eval (`npm run eval`)
+
+```bash
+npm run eval            # boots its own ephemeral server + headless harness
+```
+
+`eval/flagship.js` drives the full cross-actor scenario end-to-end and prints a
+**two-axis report** (completeness gated by executed cross-actor assertions; quality
+ranked separately). It exits **non-zero** if the primary completeness gate fails or
+if graceful degradation breaks.
+
+The adversarial model-judge is **ranking-only** (never a gate) and is **keyless**: it
+spawns a local agent CLI, not the Anthropic SDK. Selected by `SF_LLM_PROVIDER`:
+
+- `claude` (default) — the local `claude` CLI, authenticated via OAuth in `~/.claude`
+  (no API key). `SF_LLM_MODEL` defaults to `opus`.
+- `opencode` — `opencode run` against a free model (`opencode/big-pickle`); a fresh
+  install is keyless, which is how CI runs it.
+- `auto` — try `claude`, fall back to `opencode`. `off` disables the judge.
+
+```bash
+npm run eval                          # default: local claude judge
+SF_LLM_PROVIDER=opencode npm run eval # keyless opencode judge (CI-style)
+SF_LLM_PROVIDER=off npm run eval      # skip the judge; rank on heuristics
+```
+
+If no backend is usable, the judge **degrades to heuristic-only ranking** (logged,
+never silent). `npm test` forces `SF_LLM_PROVIDER=off` so tests stay deterministic
+and offline.
+
+Criteria proven by executed harness actions: `nav-added`, `binds-real`,
+`propagated`, `b-operates`, `propagates-back`, plus a forced-failure `degrades`
+(invalid spec → validate → repair → polymorphic `data-table` fallback, never a
+blank box).
+
+## Run the tests (`npm test`)
+
+```bash
+npm test                # vitest run — unit + server + cross-actor e2e
+```
+
+- `test/validator.test.js` — deterministic validator: valid specs pass; malformed /
+  unknown-component / missing-binding / unknown-capability / version-skew specs
+  produce the contracted diagnostic kinds.
+- `test/server.test.js` — real WebSocket clients: join broadcast + presence, an
+  A→B `spec-op` propagation, and a role-denied op rejected server-side (C6).
+- `test/flagship.e2e.test.js` — the real headless-browser flagship: asserts
+  `propagated` + `b-operates` + `propagates-back` + `degrades` from executed actions.
+
+**Loud-skip stance:** there are no `skip` branches. The e2e **fails** (never skips)
+if the browser or server is unavailable, and `vitest` is configured with
+`passWithNoTests: false`, so "no tests collected" is red.
+
+## Where artifacts land
+
+`npm run eval` (and the e2e test) write to `artifacts/` (gitignored):
+
+- `artifacts/report.json` — the full two-axis report with per-criterion evidence.
+- `artifacts/nav-surface.png` — screenshot of the primary variant.
+- `artifacts/forced-failure.png` — screenshot of the degraded fallback variant.

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superfield Studio — Watch</title>
+
+    <!--
+      LIVE-WATCH SURFACE (CONTRACTS §10, C14). This page is OBSERVE-ONLY: it joins the
+      session with role "watch" and only RECEIVES the agent browser's screencast frames
+      ({t:"frame"}). It carries NO authority — it never sends a mutating op, and the
+      server denies one from a watch-role client anyway. Dependency-free vanilla JS, no
+      build step, no imports (matches fabric's no-build stance).
+    -->
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        display: flex; flex-direction: column;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #0b0d12; color: #e6e9ef;
+      }
+      header {
+        display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+        padding: 10px 16px; background: #141821; border-bottom: 1px solid #232a36;
+      }
+      header .title { font-weight: 600; }
+      header .session { color: #9aa4b2; font-variant-numeric: tabular-nums; }
+      header .status { margin-left: auto; font-size: 13px; color: #9aa4b2; }
+      header .status.live { color: #3ddc84; }
+      header a { color: #6ea8fe; text-decoration: none; }
+      header a:hover { text-decoration: underline; }
+      .links { display: flex; gap: 12px; font-size: 13px; }
+      main {
+        flex: 1; display: flex; align-items: center; justify-content: center;
+        background: #06070a; padding: 16px; box-sizing: border-box;
+      }
+      #frame {
+        max-width: 100%; max-height: 100%;
+        background: #06070a; border: 1px solid #232a36; border-radius: 8px;
+      }
+      .empty { color: #5b6675; font-size: 14px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="title">Superfield Studio — Watch</span>
+      <span class="session" id="sessionLabel">session: …</span>
+      <span class="links">
+        <a id="liveLink" href="#">open live (editor)</a>
+        <a id="previewLink" href="#">open preview</a>
+      </span>
+      <span class="status" id="status">connecting…</span>
+    </header>
+    <main>
+      <img id="frame" alt="Live screencast of the agent's browser" />
+      <span class="empty" id="empty">waiting for the first frame…</span>
+    </main>
+
+    <script>
+      // ---- read the session from the URL (observe-only; no authority) -------------
+      const params = new URLSearchParams(location.search);
+      const session = params.get('session') || 'studio';
+      document.getElementById('sessionLabel').textContent = 'session: ' + session;
+      document.getElementById('liveLink').href =
+        'index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
+      document.getElementById('previewLink').href =
+        'index.html?session=' + encodeURIComponent(session) + '-preview&actor=you&role=viewer';
+
+      const statusEl = document.getElementById('status');
+      const frameEl = document.getElementById('frame');
+      const emptyEl = document.getElementById('empty');
+
+      // ---- raw WebSocket to the server; join as a watch-role observer -------------
+      const wsUrl =
+        (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
+      const ws = new WebSocket(wsUrl);
+      const watchId = 'watch-' + Math.random().toString(36).slice(2, 8);
+
+      ws.addEventListener('open', () => {
+        statusEl.textContent = 'connected';
+        ws.send(JSON.stringify({ t: 'join', session, actor: watchId, role: 'watch' }));
+      });
+
+      ws.addEventListener('message', (ev) => {
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        // Only watch-role clients receive {t:"frame"} frames (CONTRACTS §5).
+        if (msg && msg.t === 'frame' && typeof msg.data === 'string') {
+          frameEl.src = msg.data;
+          if (emptyEl) emptyEl.style.display = 'none';
+          statusEl.textContent = 'live';
+          statusEl.classList.add('live');
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        statusEl.textContent = 'disconnected';
+        statusEl.classList.remove('live');
+      });
+      ws.addEventListener('error', () => {
+        statusEl.textContent = 'connection error';
+        statusEl.classList.remove('live');
+      });
+    </script>
+  </body>
+</html>

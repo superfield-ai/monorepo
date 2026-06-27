@@ -1,0 +1,29 @@
+{
+  "name": "superfield-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Spec-driven runtime and agent harness for generative business applications (MVP). Tooling is TypeScript run by bun; the browser runtime in fabric/ stays no-build JS.",
+  "scripts": {
+    "studio": "bun bin/studio.ts",
+    "server": "bun server/index.ts",
+    "eval": "bun eval/flagship.ts",
+    "eval:report": "bun eval/flagship.ts --report",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "lit": "^3.2.1",
+    "playwright": "^1.49.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.8"
+  }
+}

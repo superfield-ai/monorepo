@@ -31,6 +31,7 @@ The **Operator Console** — where an operator defines tasks, watches variants s
 - **One description, many surfaces.** A single application description delivers to more than one surface, each purpose-designed rather than a single layout reflowed. *Metric:* the same application renders a desktop and a distinct mobile surface from one description without diverging the underlying model.
 - **Resilient rendering.** A generated application continues to render and remain readable when connectivity is lost. *Metric:* applications render from cache without a live connection (read/view only).
 - **On-design by construction.** Generated interfaces — including the Operator Console — conform to the design system; agents cannot produce off-brand or inaccessible interfaces. *Metric:* accessibility and design-conformance checks pass for generated surfaces and for the console itself.
+- **Run, watch, and preview from one entry point.** An operator can start a generation attempt from a single task description and watch the agent build the application in real time, then preview a published version of the result. *Metric:* an operator can launch an attempt, observe it live as the agent works, and open a specific published version — all without writing code or rebuilding.
 
 ## 4. User Roles
 
@@ -50,6 +51,8 @@ Authorization for end-users is governed by the application and its server, not b
 - As a **Generator Agent**, I want to add an interface surface to a running application for information that was not anticipated, so that the application can present new needs without new hand-built screens.
 - As a **Collaborator Agent**, I want to operate a surface that another actor just created in a shared session, so that work produced by one actor is immediately usable by another.
 - As an **Evaluator Agent**, I want to grade each variant for quality and for completeness independently, with evidence for each verdict, so that operators can trust the ranking.
+- As an **Operator**, I want to start a generation attempt from a single task description and watch the agent build the application live, so that I can follow progress and judge an attempt as it happens rather than only after it finishes.
+- As an **Operator**, I want to preview a specific published version of a generated application, so that I can compare versions and share a stable view while newer attempts continue.
 - As an **Application End-User**, I want to edit documents together with others and see each other's changes, so that we can collaborate without conflicts or lost work while connected.
 
 ## 6. Core Workflows

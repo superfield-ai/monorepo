@@ -14,6 +14,43 @@ The Operator Console is itself built on the Fabric and graded by the Harness.
 
 **Baseline:** a collaborative Markdown editor. **Flagship eval:** one agent adds a navigation surface; a second agent operates it.
 
+## Running
+
+No build step. Quick start:
+
+```bash
+npm install && npx playwright install chromium
+npm run server   # serve the fabric at http://127.0.0.1:4173
+npm run eval     # run the flagship two-axis eval end-to-end
+npm test         # unit + server + cross-actor e2e
+```
+
+### Drive an agent and watch it live (`bun run studio`)
+
+Give the agent a prompt; it generates the UI, drives a headless browser, and you
+watch it build in real time:
+
+```bash
+bun run studio --prompt-file examples/markdown-editor/prompt.md
+```
+
+The studio boots the project on a **random high public port** and prints the
+reachable IP plus three URLs: **live** (the running app), **watch** (a real-time
+view of what the agent is driving), and **preview** (the published version). On
+completion the agent **publishes** the result to the project's `tests/fixtures/`
+as the version of record — preview it by opening a fresh session; older versions
+come from `git`.
+
+### Project layout
+
+The repo root is the **framework** (`fabric/`, `server/`, `harness/`, `agent/`,
+`bin/`); the component vocabulary is `fabric/schema.json`. Each example is its own
+Superfield web-framework project under `examples/<name>/`, keeping its
+server-driven-UI data structures in `tests/fixtures/`.
+
+See [`RUNNING.md`](RUNNING.md) for full details (studio, server, eval, tests, and
+where artifacts land).
+
 ## Docs
 
 - [`docs/whitepaper.md`](docs/whitepaper.md) — motivation and architecture argument

@@ -65,6 +65,9 @@ Mandatory patterns and prohibitions. Each cites its whitepaper/PRD anchor.
 - **C11 — Offline scope.** Offline read/render is supported; offline write with later merge is out of scope. (WP §8.5; PRD §9)
 - **C12 — Single spec contract across surfaces.** Every delivery surface (desktop, mobile) and every web renderer (JS components, WASM) consumes the same domain-spec contract; a surface may compile a distinct layout but may not fork the model. (WP §4.5; PRD §3)
 - **C13 — Console parity.** The Operator Console is built on the fabric and graded by the harness; it may not bypass the bounded vocabulary, the design system, or accessibility guarantees. (PRD §2, §9, §10)
+- **C14 — Watching is observe-only.** The studio's live-watch surface lets a human watch what the agent is driving in real time; an observer carries no authority (it cannot mutate state) and is never trusted as an actor. Public dev-serving exposes only observation and preview, never a wider authority boundary. (PRD §4; C6)
+- **C15 — Published version is a checked-in fixture.** A generated application's *version of record* is a git-tracked fixture under the project's `tests/fixtures/`, written only when the agent **explicitly completes**; the live working session stays ephemeral until then. Version history is the fixture's git history. (PRD §6 promotion; §7 lifecycle)
+- **C16 — Project layout convention.** The component vocabulary is framework-level (`fabric/schema.json`); every Superfield web-framework project keeps its server-driven-UI data structures in its own `tests/fixtures/`, and example projects live under `examples/<name>/`. (PRD §2)
 
 ## 5. Decisions
 
@@ -81,6 +84,10 @@ Every in-scope decision is resolved.
 9. **Eval scoring stack:** deterministic gates → executed cross-actor journeys → heuristic metrics → adversarial judge panels; **gate on completeness, rank on quality**, axes reported separately. (WP §7.2, §7.4)
 10. **Promotion pipeline:** recurring, well-graded generated surfaces are frozen into the standard vocabulary after review; runtime explores, build-time consolidates. (WP §6.4)
 11. **Multi-surface delivery: one spec, per-surface compilation.** Desktop and mobile are compiled from the same spec; the web renderer is swappable (JS → WASM) behind the spec contract. (WP §4.5)
+12. **Studio is a prompt-driven CLI that drives the agent that drives the harness.** The developer entrypoint (`bin/studio.js`, run with `bun`) takes a task prompt (string or `prompt.md`), generates a domain spec via the keyless local CLI (Decision 7 / §8), and injects it through the harness so every open tab re-renders. The same modules are importable as a library. (PRD §3, §5; C8)
+13. **Live watch via DevTools-protocol screencast.** To let a human watch what the agent is driving in real time, the harness streams the agent page's screencast frames (CDP `Page.startScreencast`) over the existing shared-state channel to an observe-only watch surface. Watching is authority-free (C14). (WP §6.2)
+14. **Public dev-serving on a random high port.** The studio server binds all interfaces on a random high port and prints the reachable public IP (LAN addresses as fallback) plus the live/watch/preview URLs, so a developer on the host's network can watch and preview without extra setup. (PRD §3)
+15. **Version preview via a checked-in fixture published on completion.** Generation iterates on ephemeral session state; on explicit completion the agent publishes the spec to the project's `tests/fixtures/` as the git-tracked version of record (C15/C16). Preview opens a fresh session that loads the published fixture; older versions come from git. (PRD §6, §7)
 
 ## 6. Blueprint Coverage
 
