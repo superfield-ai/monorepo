@@ -2,7 +2,7 @@
 // the GENERATOR's keyless local agent CLI (CONTRACTS §8, architecture §2/§5 Decision 7).
 //
 // This is the studio driver's model backend — it turns a prompt into assistant text
-// by spawning a LOCAL agent CLI exactly the way eval/judge.js (and the superfield
+// by spawning a LOCAL agent CLI exactly the way testkit/judge.ts (and the superfield
 // monorepo's `packages/core/agent.ts`) does. It mirrors judge.js's spawn pattern
 // (backendChain / buildArgs / runCli / parseClaude / parseOpencode / modelFor) so the
 // two share one keyless contract.
@@ -76,7 +76,7 @@ export function describeRun(run: RunResult): string {
   );
 }
 
-/** Fenced-or-braces JSON extraction (identical to eval/judge.js). */
+/** Fenced-or-braces JSON extraction (identical to testkit/judge.ts). */
 export function extractJson(text: string): any | null {
   if (!text) return null;
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);

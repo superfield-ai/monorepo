@@ -2,7 +2,7 @@
 // PART B — the COMPLETENESS BACKBONE: executed cross-actor journeys.
 //
 // C8 is the whole point: "loaded != complete". Each flagship criterion is a real
-// journey driven THROUGH THE HARNESS (../harness/harness.js), and each returns
+// journey driven THROUGH THE HARNESS (./harness.ts), and each returns
 //   { id, pass, evidence }
 // where `evidence` is ACTUAL output from harness actions (DOM/a11y reads, clicks,
 // keypresses, propagated state) — never appearance, never an assumption.

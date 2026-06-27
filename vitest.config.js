@@ -2,13 +2,14 @@
 //
 // Enforces the project test-coverage invariants:
 //   - passWithNoTests:false  => "no tests collected" is RED (exit-0 != tested).
-//   - include is explicit so only test/*.test.ts run.
+//   - include is explicit: the framework/tooling tests under test/, plus each
+//     example PRODUCT's own scenario under examples/**/tests (the flagship eval).
 //   - generous timeouts because the e2e drives a real headless-Chromium harness.
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    include: ['test/**/*.test.ts'],
+    include: ['test/**/*.test.ts', 'examples/**/*.test.ts'],
     passWithNoTests: false,
     testTimeout: 180000,
     hookTimeout: 60000,

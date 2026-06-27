@@ -19,10 +19,12 @@ the developer **TOOLING** (what drives, renders, and grades them). The agreed la
   example — a server extension composed onto the hub (screencast relay, registry, token
   auth, chat/steer/annotate/commit), a `web/` shell UI, and `bin/studio.ts`.
 
-> ⚠️ **This split is PLANNED.** Today the code lives in flatter dirs — `fabric/`, `server/`,
-> `harness/`, `agent/`, `eval/`, `bin/`, `test/` — and the restructure is pending. Phases 1–2
-> (runtime + harness) are **built** in the current layout. Full rationale: `docs/architecture.md`
-> (Decisions 16–19, C17–C18).
+> ✅ **The framework/tooling split is realized.** The repo is laid out as above: the pure
+> framework core (`fabric/` + `server/`, with the `hub.use(ext)` seam), the `testkit/`
+> fabric-testing library, the `studio/` tooling shell (`server-ext.ts` + `web/` + `bin/`), and
+> each example PRODUCT's scenario under `examples/<name>/tests/`. Phases 1–2 (runtime, harness,
+> isomorphic session, registry, token auth, watch) are **built**; the interactive features
+> (Phases 3–6) are pending. Full rationale: `docs/architecture.md` (Decisions 16–19, C17–C18).
 
 ## Prerequisites
 

@@ -48,9 +48,8 @@ The repo separates the reusable **framework** from the developer **tooling** tha
 exercises it. The rule of thumb: the Studio tooling *uses* the fabric framework,
 but is not the same thing as it.
 
-The target is clean root-level directories. The layout below is **agreed**; the
-restructure is **pending**, so some pieces still live where they were first built
-(noted inline).
+The repository is laid out in clean root-level directories — the framework/tooling
+restructure has **landed** (noted inline below).
 
 **FRAMEWORK — the Superfield Application Fabric** (the reusable, server-driven-UI
 framework):
@@ -62,19 +61,18 @@ framework):
 **`examples/<name>/`** — products built on the fabric. Each carries its data
 fixtures, its prompt, and its own test scenario. *(built)*
 
-**TESTKIT** — a reusable fabric-testing library that an example's test imports:
+**`testkit/`** — a reusable fabric-testing library that an example's test imports:
 the Playwright harness driver, capture and screencast capture, the two-axis eval
-engine, and journey helpers. *(built as `harness/` + `eval/`; to be consolidated
-into one root-level testkit directory)*
+engine (gates/heuristics/judge/report), and journey helpers. *(built)*
 
 **`agent/`** — the keyless generator engine. *(built)*
 
-**STUDIO** — the standalone developer-tooling shell that drives the harness/agent
-and renders a fabric example: a server extension (screencast relay, session
-registry, auth, chat/steer/annotate), the shell web UI (watch, chat, DOM picker,
-session switcher, app wrapper), and the `bun run studio` CLI. *(planned as a
-root-level `studio/` directory; currently spread across `bin/` and the modules
-above)*
+**`studio/`** — the standalone developer-tooling shell that drives the harness/agent
+and renders a fabric example: a server extension composed via `hub.use(ext)`
+(screencast relay, session registry, token auth — chat/steer/annotate to come),
+the shell web UI under `studio/web/` (watch now; chat/DOM-picker/switcher/wrapper to
+come), and the `bun run studio` CLI at `studio/bin/studio.ts`. *(built; interactive
+intents are Phases 3–6)*
 
 See [`RUNNING.md`](RUNNING.md) for full details (studio, server, eval, tests, and
 where artifacts land). The quickstart commands above (`npm run server`/`eval`,

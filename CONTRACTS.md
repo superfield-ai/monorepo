@@ -28,10 +28,13 @@ opening a fresh session; older versions via `git`).
 
 ## 1. Directory layout (each top-level dir is owned by one implementer; do not write outside yours)
 
-**Implementation status.** Phases 1–2 (fabric runtime + framework Session/wire) landed against the
-pre-restructure layout. The structure below — `testkit/` extraction, the `studio/` shell, the studio
-wire frames (§5), and the security posture (§8/§10) — is the **target** that the restructure + Phases
-3–6 land; this contract registers that target so parallel work does not drift.
+**Implementation status.** Phases 1–2 (fabric runtime + framework Session/wire) landed, and the
+**directory restructure below is now realized**: the pure framework core (`fabric/` + `server/` with
+the `hub.use(ext)` seam), the `testkit/` fabric-testing library, the `studio/` shell
+(`server-ext.ts` + `web/` + `bin/`), and each example PRODUCT's scenario under
+`examples/<name>/tests/`. Still pending: the studio interactive wire frames (§5 chat/steer/annotate/
+commit) and Phases 3–6. The read-only studio query frames (`list-sessions`/`list-checkpoints`) and
+the security posture (§8/§10 token auth, loopback default) are in place.
 
 ```
 # ── FRAMEWORK — the Superfield Application Fabric (fabric/ + server/). Knows nothing about studio. ──

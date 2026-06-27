@@ -8,8 +8,8 @@
     "studio": "bun studio/bin/studio.ts",
     "demo": "bun studio/bin/studio.ts --prompt-file examples/markdown-editor/prompt.md --no-publish",
     "server": "bun server/index.ts",
-    "eval": "bun eval/flagship.ts",
-    "eval:report": "bun eval/flagship.ts --report",
+    "eval": "bun examples/markdown-editor/tests/flagship.ts",
+    "eval:report": "bun examples/markdown-editor/tests/flagship.ts --report",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"

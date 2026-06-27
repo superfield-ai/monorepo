@@ -1,6 +1,7 @@
 {
-  // TypeScript config for the TOOLING (server/, harness/, agent/, eval/, bin/, test/),
-  // which bun runs directly (no emit, no build step). The browser runtime in fabric/
+  // TypeScript config for the framework + tooling TS (server/, testkit/, agent/,
+  // studio/, examples/**/tests, test/), which bun runs directly (no emit, no build
+  // step). The browser runtime in fabric/
   // stays plain JavaScript so the no-build, direct-ESM-via-import-map story is intact;
   // we still type-check the .js it exposes via `allowJs` + `checkJs: false`.
   "compilerOptions": {
@@ -26,12 +27,12 @@
   },
   "include": [
     "server/**/*.ts",
-    "harness/**/*.ts",
+    "testkit/**/*.ts",
     "agent/**/*.ts",
-    "eval/**/*.ts",
-    "bin/**/*.ts",
+    "studio/**/*.ts",
+    "examples/**/*.ts",
     "test/**/*.ts",
     "fabric/**/*.js"
   ],
-  "exclude": ["node_modules", "artifacts", "examples"]
+  "exclude": ["node_modules", "artifacts"]
 }

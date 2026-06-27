@@ -1,8 +1,11 @@
-// eval/flagship.ts
-// PART B — ENTRYPOINT. `npm run eval` (package.json -> bun eval/flagship.ts).
+// examples/markdown-editor/tests/flagship.ts
+// The markdown-editor PRODUCT's flagship eval, composed from the testkit fabric-
+// testing library (CONTRACTS §1/§7). Runnable directly via `npm run eval`
+// (package.json -> bun examples/markdown-editor/tests/flagship.ts); the vitest
+// wrapper that asserts on it is flagship.test.ts in this directory.
 //
 // Drives the flagship scenario (CONTRACTS §0, WP §10.3) deterministically:
-//   1. Boot the authoritative server (import { start } from ../server/index),
+//   1. Boot the authoritative server (import { start } from ../../../server/index),
 //      which serves /fabric + /fixtures and holds shared session state seeded from
 //      examples/markdown-editor/tests/fixtures/baseline.json + seed.json.
 //   2. Launch the long-lived harness (Playwright) and open TWO actors A, B as
@@ -26,7 +29,10 @@
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
-import { runGates, loadDeps } from './gates';
+// This product scenario is composed from the testkit fabric-testing library
+// (CONTRACTS §1/§7). testkit/ is the framework's reusable test engine; this file
+// is the markdown-editor PRODUCT's flagship eval that imports it.
+import { runGates, loadDeps } from '../../../testkit/gates';
 import {
   navAdded,
   bindsReal,
@@ -36,10 +42,10 @@ import {
   degrades,
   waitForOutline,
   pollUntil,
-} from './journeys';
-import { runHeuristics } from './heuristics';
-import { runJudge } from './judge';
-import { makeCompleteness, makeQuality, assembleReport, printReport, writeReport } from './report';
+} from '../../../testkit/journeys';
+import { runHeuristics } from '../../../testkit/heuristics';
+import { runJudge } from '../../../testkit/judge';
+import { makeCompleteness, makeQuality, assembleReport, printReport, writeReport } from '../../../testkit/report';
 
 const SESSION = 'flagship';
 const TASK =
@@ -49,7 +55,7 @@ const TASK =
 const TARGET_TEXT = 'Overview'; // seed d1 heading h2 (the wire example resolves here)
 const TARGET_HEADING_ID = 'h2';
 
-const ARTIFACTS = new URL('../artifacts/', import.meta.url);
+const ARTIFACTS = new URL('../../../artifacts/', import.meta.url);
 
 async function loadJson(rel: string) {
   return JSON.parse(await readFile(new URL(rel, import.meta.url), 'utf8'));
@@ -71,7 +77,7 @@ async function closeServer(server: any) {
     if (server?.stop) return await server.stop();
     if (server?.server?.close) return await new Promise((r) => server.server.close(r));
   } catch (err: any) {
-    console.warn(`[eval/flagship] server close warning: ${err?.message ?? err}`);
+    console.warn(`[flagship] server close warning: ${err?.message ?? err}`);
   }
 }
 
@@ -97,9 +103,9 @@ async function waitForBody(actor: any) {
 async function main() {
   // --- load specs / seed / validator deps ---
   const [navSpec, baseSpec, seed, deps] = await Promise.all([
-    loadJson('../examples/markdown-editor/tests/fixtures/nav-surface.json'),
-    loadJson('../examples/markdown-editor/tests/fixtures/baseline.json'),
-    loadJson('../examples/markdown-editor/tests/fixtures/seed.json'),
+    loadJson('./fixtures/nav-surface.json'),
+    loadJson('./fixtures/baseline.json'),
+    loadJson('./fixtures/seed.json'),
     loadDeps(),
   ]);
 
@@ -131,17 +137,18 @@ async function main() {
   if (invalidSpec.surfaces.mobile) invalidSpec.surfaces.mobile = JSON.parse(JSON.stringify(broken));
 
   // --- boot server + harness ---
-  const { start } = await import('../server/index');
-  const { Harness } = await import('../harness/harness');
+  const { start } = await import('../../../server/index');
+  const { Harness } = await import('../../../testkit/harness');
 
   await mkdir(ARTIFACTS, { recursive: true });
 
   const server = await start({
     port: Number(process.env.PORT) || 0,
-    projectDir: fileURLToPath(new URL('../examples/markdown-editor', import.meta.url)),
+    // The active project is this example: tests/ -> ../ is examples/markdown-editor.
+    projectDir: fileURLToPath(new URL('../', import.meta.url)),
   });
   const baseUrl = resolveBaseUrl(server);
-  console.log(`[eval/flagship] server up at ${baseUrl}`);
+  console.log(`[flagship] server up at ${baseUrl}`);
 
   const harness = await Harness.launch({ baseUrl });
   let exitCode = 0;
@@ -217,7 +224,7 @@ async function main() {
     // nav-surface.png was already written before judging (above).
     await writeScreenshot('forced-failure', deg.capture);
     const reportPath = await writeReport(report, ARTIFACTS);
-    console.log(`[eval/flagship] wrote ${reportPath}`);
+    console.log(`[flagship] wrote ${reportPath}`);
 
     // --- verdict / exit (C8: completeness GATES; quality only ranks) ---
     const primaryGateFail = primaryReport.completeness.gate !== 'pass';
@@ -225,19 +232,19 @@ async function main() {
     exitCode = primaryGateFail || degradationBroken ? 1 : 0;
 
     if (primaryGateFail) {
-      console.error('[eval/flagship] FAIL — primary variant completeness gate did not pass.');
+      console.error('[flagship] FAIL — primary variant completeness gate did not pass.');
     }
     if (degradationBroken) {
-      console.error('[eval/flagship] FAIL — forced-failure variant did not degrade gracefully (C9).');
+      console.error('[flagship] FAIL — forced-failure variant did not degrade gracefully (C9).');
     }
     if (exitCode === 0) {
-      console.log('[eval/flagship] PASS — completeness gate held; degradation graceful. Quality ranked.');
+      console.log('[flagship] PASS — completeness gate held; degradation graceful. Quality ranked.');
     }
     // Return the assembled report alongside the exit code so test harnesses
     // (test/flagship.e2e.test.ts) can assert on the executed evidence directly.
     return { exitCode, report };
   } finally {
-    await harness.close().catch((e: any) => console.warn(`[eval/flagship] harness close warning: ${e?.message ?? e}`));
+    await harness.close().catch((e: any) => console.warn(`[flagship] harness close warning: ${e?.message ?? e}`));
     await closeServer(server);
   }
 }
@@ -249,7 +256,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     .then(({ exitCode }) => process.exit(exitCode))
     .catch((err) => {
       // loud failure (never a silent exit-0): missing seams, crashes, etc.
-      console.error('[eval/flagship] fatal error:');
+      console.error('[flagship] fatal error:');
       console.error(err?.stack ?? err);
       process.exit(1);
     });

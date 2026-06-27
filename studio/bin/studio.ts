@@ -22,8 +22,8 @@ import { randomBytes } from 'node:crypto';
 import { start } from '../../server/index';
 import { describeReachable } from '../../server/netinfo';
 import { createStudioExt } from '../server-ext';
-import { Harness } from '../../harness/harness';
-import { startScreencast } from '../../harness/screencast';
+import { Harness } from '../../testkit/harness';
+import { startScreencast } from '../../testkit/screencast';
 import { resolvePrompt, generateSpec } from '../../agent/driver';
 import { publishFixture } from '../../agent/publish';
 // fabric/ stays JS (no build step) — keep the .js extension on these imports.
