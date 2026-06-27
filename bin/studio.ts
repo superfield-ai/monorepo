@@ -17,6 +17,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { isAbsolute, join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 import { start } from '../server/index';
 import { describeReachable } from '../server/netinfo';
@@ -43,6 +44,7 @@ interface Args {
   publishName: string;
   headful: boolean;
   session: string;
+  public: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -54,6 +56,7 @@ function parseArgs(argv: string[]): Args {
     publishName: 'baseline',
     headful: false,
     session: 'studio',
+    public: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -70,6 +73,7 @@ function parseArgs(argv: string[]): Args {
       case '--publish-name': a.publishName = next(); break;
       case '--headful': a.headful = true; break;
       case '--session': a.session = next(); break;
+      case '--public': a.public = true; break;
       default:
         console.warn(`[studio] ignoring unknown flag: ${flag}`);
     }
@@ -77,10 +81,13 @@ function parseArgs(argv: string[]): Args {
   return a;
 }
 
-function urlsFor(host: string, port: number, session: string) {
+function urlsFor(host: string, port: number, session: string, token: string) {
   const origin = `http://${host}:${port}`;
+  // Privileged surfaces (editor) carry the session token so a remote operator can
+  // authenticate the role claim; the watch surface is observe-only and needs none.
+  const tok = `&token=${token}`;
   return {
-    live: `${origin}/fabric/index.html?session=${session}&actor=you&role=editor`,
+    live: `${origin}/fabric/index.html?session=${session}&actor=you&role=editor${tok}`,
     watch: `${origin}/fabric/watch.html?session=${session}`,
     preview: `${origin}/fabric/index.html?session=${session}-preview&actor=you&role=viewer`,
   };
@@ -94,26 +101,51 @@ async function main(): Promise<void> {
   // 1. Resolve the prompt up front (fail fast if neither --prompt nor --prompt-file).
   const prompt = await resolvePrompt({ prompt: args.prompt, promptFile: args.promptFile });
 
-  // 2. Boot the server PUBLICLY (0.0.0.0). `server.url` uses a loopback host so the
-  //    local harness/Playwright can navigate even though we bind all interfaces.
-  const server = await start({ port: args.port, host: '0.0.0.0', projectDir });
-  const reachable = await describeReachable({ port: server.port });
-  const displayHost = reachable.publicIp || reachable.lan[0] || '127.0.0.1';
-  const u = urlsFor(displayHost, server.port, S);
+  // 1b. Mint the per-session authentication secret (Phase 2). It is printed below and
+  //     gates any privileged (write/steer/publish) role claim on this session. The
+  //     studio's OWN agent actor gets a non-guessable id we VOUCH server-side, so it is
+  //     privileged without carrying the token through the (token-less) browser runtime.
+  const token = randomBytes(24).toString('hex');
+  const agentActor = `agent-${randomBytes(6).toString('hex')}`;
+
+  // 2. Bind loopback by DEFAULT (private); --public binds all interfaces (0.0.0.0).
+  //    `server.url` is always loopback-normalized so the local harness/Playwright can
+  //    navigate regardless of the bind.
+  const host = args.public ? '0.0.0.0' : '127.0.0.1';
+  const server = await start({ port: args.port, host, projectDir });
+
+  // Arm the auth gate BEFORE any client (including our own agent) connects, so there is
+  // no unauthenticated window on --public: register the token and vouch our agent actor.
+  server.hub.registerToken(S, token);
+  server.hub.vouchActor(S, agentActor);
+
+  const reachable = args.public
+    ? await describeReachable({ port: server.port })
+    : { publicIp: null as string | null, lan: [] as string[], hosts: ['127.0.0.1'] };
+  const displayHost = args.public
+    ? reachable.publicIp || reachable.lan[0] || '127.0.0.1'
+    : '127.0.0.1';
+  const u = urlsFor(displayHost, server.port, S, token);
 
   console.log('');
   console.log('=============================================================');
-  console.log(' Superfield Studio — live');
+  console.log(` Superfield Studio — live (${args.public ? 'public' : 'loopback/private'})`);
   console.log('=============================================================');
   console.log(` project   : ${projectDir}`);
-  console.log(` bound     : 0.0.0.0:${server.port}`);
-  console.log(` public IP : ${reachable.publicIp ?? '(none)'}`);
-  console.log(` LAN       : ${reachable.lan.length ? reachable.lan.join(', ') : '(none)'}`);
+  console.log(` bound     : ${host}:${server.port}`);
+  if (args.public) {
+    console.log(` public IP : ${reachable.publicIp ?? '(none)'}`);
+    console.log(` LAN       : ${reachable.lan.length ? reachable.lan.join(', ') : '(none)'}`);
+  }
+  console.log(` token     : ${token}`);
   console.log('-------------------------------------------------------------');
   console.log(` live    : ${u.live}`);
   console.log(` watch   : ${u.watch}`);
   console.log(` preview : ${u.preview}`);
-  if (reachable.hosts.length > 1) {
+  if (!args.public) {
+    console.log('-------------------------------------------------------------');
+    console.log(' (loopback only — pass --public to bind 0.0.0.0 / share on the LAN)');
+  } else if (reachable.hosts.length > 1) {
     console.log('-------------------------------------------------------------');
     console.log(' (reachable on: ' + reachable.hosts.join(', ') + ')');
   }
@@ -121,8 +153,10 @@ async function main(): Promise<void> {
   console.log('');
 
   // 3. Open the agent actor in a (headless by default) browser + start the screencast.
+  //    The agent joins as the VOUCHED `agentActor`, so the gate keeps its editor role.
   const harness = await Harness.launch({ baseUrl: server.url, headless: !args.headful });
-  const actor = await harness.openActor({ session: S, actor: 'agent', role: 'editor' });
+  const actor = await harness.openActor({ session: S, actor: agentActor, role: 'editor' });
+  server.hub.markAgent(S, 'studio agent');
   await actor.waitFor(() => !!document.body);
   const screencast = await startScreencast(actor, (dataUrl) => server.hub.broadcastFrame(S, dataUrl));
 

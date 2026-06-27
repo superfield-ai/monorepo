@@ -17,12 +17,16 @@ import { readFile } from 'node:fs/promises';
 let server: any;
 let wsBase: string;
 let navSurface: any;
+let baseline: any;
 
 beforeAll(async () => {
   server = await start({ port: 0 });
   wsBase = server.url.replace(/^http/, 'ws') + '/ws';
   navSurface = JSON.parse(
     (await readFile(new URL('../examples/markdown-editor/tests/fixtures/nav-surface.json', import.meta.url))).toString(),
+  );
+  baseline = JSON.parse(
+    (await readFile(new URL('../examples/markdown-editor/tests/fixtures/baseline.json', import.meta.url))).toString(),
   );
 });
 
@@ -68,6 +72,16 @@ describe('shared-state server', () => {
     expect(state.documents.length).toBeGreaterThan(0);
     expect(state.presence).toContain('A');
     expect(state.spec).toBeTruthy();
+    a.ws.close();
+  });
+
+  it('an unseeded join still yields the baseline spec (Phase 1 non-breaking pin)', async () => {
+    // The default path (no `seed` on the join frame) must be byte-identical to today:
+    // the active spec deep-equals the served baseline fixture.
+    const a = await open();
+    a.send({ t: 'join', session: 's-default-seed', actor: 'A', role: 'editor' });
+    const state = await waitFrame(a, (f) => f.t === 'state');
+    expect(state.spec).toEqual(baseline);
     a.ws.close();
   });
 
@@ -224,5 +238,132 @@ describe('shared-state server', () => {
 
     ed.ws.close();
     w.ws.close();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Phase 2 — the per-session authentication boundary (CONTRACTS §5/§6, the
+// load-bearing security gate). On a TOKENED session a privileged (write/steer/
+// publish) role claim must present a valid token (or be a server-vouched actor)
+// or it is SILENTLY downgraded to `watch`; `watch`/`viewer` need no token; and a
+// session with NO registered token behaves exactly as before (non-breaking).
+//
+// The token is the boundary, NOT the self-asserted join role: these tests pin
+// that an `editor` claim is honored iff the connection authenticates. Real ws
+// clients (which CAN carry a token, unlike the frozen browser runtime) drive it.
+const TOKEN = 'phase2-secret-token';
+
+/** A spec-op that succeeds is observable as a fresh broadcast state with this name. */
+function distinctSpec(navSurfaceSpec: any, name: string) {
+  return { ...JSON.parse(JSON.stringify(navSurfaceSpec)), name };
+}
+
+describe('Phase 2 authentication boundary (token-gated privileged join)', () => {
+  it('downgrades a tokenless editor claim to watch and DENIES its spec-op', async () => {
+    const session = 'auth-no-token';
+    server.hub.registerToken(session, TOKEN);
+
+    const ed = await open();
+    // editor claim WITHOUT a token on a tokened session -> server downgrades to watch.
+    ed.send({ t: 'join', session, actor: 'NOTOK', role: 'editor' });
+    const st = await waitFrame(ed, (f) => f.t === 'state');
+    // downgraded to watch: excluded from presence (C14), proving the role was NOT honored.
+    expect(st.presence).not.toContain('NOTOK');
+
+    ed.frames.length = 0;
+    ed.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'tokenless-hijack') });
+    const denied = await waitFrame(ed, (f) => f.t === 'denied');
+    expect(denied.op).toBe('spec-op');
+    // the denial is against the DOWNGRADED watch role, not editor.
+    expect(String(denied.reason)).toMatch(/watch/);
+    // and no state carrying the rejected spec was ever broadcast.
+    expect(
+      ed.frames.find((f: any) => f.t === 'state' && f.spec && f.spec.name === 'tokenless-hijack'),
+    ).toBeUndefined();
+
+    ed.ws.close();
+  });
+
+  it('accepts an editor claim that presents the correct token (can spec-op)', async () => {
+    const session = 'auth-good-token';
+    server.hub.registerToken(session, TOKEN);
+
+    const ed = await open();
+    ed.send({ t: 'join', session, actor: 'AUTHED', role: 'editor', token: TOKEN });
+    const st = await waitFrame(ed, (f) => f.t === 'state');
+    // authenticated: the editor role is honored, so it appears in presence...
+    expect(st.presence).toContain('AUTHED');
+
+    ed.frames.length = 0;
+    ed.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'authed-edit') });
+    // ...and the spec-op lands (a fresh broadcast state carries the new spec).
+    const applied = await waitFrame(ed, (f) => f.t === 'state' && f.spec && f.spec.name === 'authed-edit');
+    expect(applied.spec.name).toBe('authed-edit');
+
+    ed.ws.close();
+  });
+
+  it('rejects a WRONG token the same as none (downgraded, spec-op denied)', async () => {
+    const session = 'auth-wrong-token';
+    server.hub.registerToken(session, TOKEN);
+
+    const ed = await open();
+    ed.send({ t: 'join', session, actor: 'WRONG', role: 'editor', token: 'not-the-token' });
+    const st = await waitFrame(ed, (f) => f.t === 'state');
+    expect(st.presence).not.toContain('WRONG');
+
+    ed.frames.length = 0;
+    ed.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'wrong-token-hijack') });
+    const denied = await waitFrame(ed, (f) => f.t === 'denied');
+    expect(denied.op).toBe('spec-op');
+
+    ed.ws.close();
+  });
+
+  it('lets a server-vouched actor (the studio agent) spec-op WITHOUT a token', async () => {
+    const session = 'auth-vouched';
+    server.hub.registerToken(session, TOKEN);
+    // The studio vouches its OWN agent actor server-side (it cannot carry a token
+    // through the frozen browser runtime) — so this actor is privileged token-free.
+    server.hub.vouchActor(session, 'STUDIO-AGENT');
+
+    const ag = await open();
+    ag.send({ t: 'join', session, actor: 'STUDIO-AGENT', role: 'editor' });
+    const st = await waitFrame(ag, (f) => f.t === 'state');
+    expect(st.presence).toContain('STUDIO-AGENT');
+
+    ag.frames.length = 0;
+    ag.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'agent-edit') });
+    const applied = await waitFrame(ag, (f) => f.t === 'state' && f.spec && f.spec.name === 'agent-edit');
+    expect(applied.spec.name).toBe('agent-edit');
+    // a non-vouched actor on the same session is still gated (token is the boundary).
+    ag.ws.close();
+  });
+
+  it('lets a watch role join a tokened session with NO token (no capability => no gate)', async () => {
+    const session = 'auth-watch';
+    server.hub.registerToken(session, TOKEN);
+
+    const w = await open();
+    w.send({ t: 'join', session, actor: 'WX', role: 'watch' });
+    // watch holds no write/steer/publish capability, so it is never gated: it joins
+    // and receives state without a token.
+    const st = await waitFrame(w, (f) => f.t === 'state');
+    expect(Array.isArray(st.presence)).toBe(true);
+    w.ws.close();
+  });
+
+  it('a NON-tokened session is unchanged: an editor can spec-op without any token', async () => {
+    const session = 'auth-untokened'; // never registerToken'd
+    const ed = await open();
+    ed.send({ t: 'join', session, actor: 'E', role: 'editor' });
+    await waitFrame(ed, (f) => f.t === 'state');
+
+    ed.frames.length = 0;
+    ed.send({ t: 'spec-op', session, spec: distinctSpec(navSurface, 'untokened-edit') });
+    const applied = await waitFrame(ed, (f) => f.t === 'state' && f.spec && f.spec.name === 'untokened-edit');
+    expect(applied.spec.name).toBe('untokened-edit');
+
+    ed.ws.close();
   });
 });
