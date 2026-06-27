@@ -6,12 +6,24 @@ C17–C18). Honor those as the source of truth. Branch: `feat/studio-harness-dri
 
 ## Where we are
 
-- **Built (committed):** Phases 1–2 of the interactive studio in the *current flat layout* —
-  isomorphic `Session` split (authority always frozen from baseline), session registry,
-  per-session token auth (loopback default + `--public`), screencast watch with frame
-  replay-on-join, and the agent-interface logging + offline tests. Suite green; flagship e2e
-  passes. Latest checkpoint commit: `35dd783` (plus the doc-registration commit to follow).
-- **Agreed but NOT yet done:** the framework/tooling restructure and Phases 3–6.
+- **Built (committed):** Phases 1–2 (isomorphic `Session` split with authority frozen from
+  baseline, session registry, per-session token auth, screencast watch with frame replay,
+  agent-interface logging) **and the full framework/tooling restructure R1–R3**, now realized
+  in the target layout and adversarially reviewed:
+  - **R1** (`7c9a5f8`) — `server/` split into pure `session.ts` + `hub.ts` with the
+    `hub.use(ext)` seam; studio concerns (screencast relay, registry, token auth) in
+    `studio/server-ext.ts`; studio tests in `test/studio-ext.test.ts`.
+  - **R2** (`1d348b3`) — `studio/web/watch.html` + `studio/bin/studio.ts`; framework gains a
+    generic `staticMounts` capability serving `studio/web` at `/studio/` (no studio code in core).
+  - **R3** (`253dbba`) — `harness/` + `eval/` folded into the `testkit/` library; flagship
+    scenario in `examples/markdown-editor/tests/` (`flagship.ts` runner + `flagship.test.ts`);
+    `vitest.config` collects `examples/**/*.test.ts`.
+  - **Review fixes** (`8f538fa`) — closed an unauthenticated-window via a `start({configure})`
+    hook (gate armed before listen); symlink-traversal hardening (realpath containment) on all
+    static resolvers; moved `netinfo.ts` into `studio/`; doc drift (`.js`→`.ts`) corrected.
+
+  Suite green (73 tests, 7 files); flagship e2e + `npm run eval` pass. **Latest commit: `8f538fa`.**
+- **NOT yet done:** Phases 3–6 (the interactive features) — start here.
 
 ## Invariants to keep at every step
 
@@ -30,20 +42,12 @@ C17–C18). Honor those as the source of truth. Branch: `feat/studio-harness-dri
 
 ## Plan (each step its own verified, committed checkpoint)
 
-### Restructure (do first — realizes the framework/tooling separation)
-- **R1 — server split.** Purify `server/` to the framework core; extract a `hub.use(ext)` seam
-  (`beforeJoin`/`onJoin`/`onLeave`/`handle`). Move the P1–2 studio concerns (screencast relay,
-  session registry, token auth) into `studio/server-ext.ts` composed onto the hub. Relocate the
-  studio-specific tests to a studio test file. (Detailed spec was drafted; re-derive from
-  CONTRACTS §1.1 + §5.)
-- **R2 — studio web + bin.** Create `studio/web/` and move `fabric/watch.html` → `studio/web/`;
-  move `bin/studio.ts` → `studio/bin/studio.ts`; serve `studio/web` from the studio (not the
-  framework server). Update `package.json` scripts.
-- **R3 — testkit + example scenario.** Fold `harness/` + `eval/` into a `testkit/` fabric-testing
-  library (harness driver, capture, screencast capture, gates/heuristics/judge/report, journey
-  helpers). Move the markdown-editor scenario (`eval/flagship.ts`) into
-  `examples/markdown-editor/tests/flagship.test.ts`, importing testkit. Update `vitest.config`
-  to collect `examples/**/*.test.ts`.
+### Restructure (DONE ✅ — realizes the framework/tooling separation)
+The restructure (R1–R3) + adversarial review fixes are committed and green; see "Where we are"
+above for commit hashes. The repo is now in the target layout: pure framework core
+(`fabric/` + `server/` with the `hub.use(ext)` seam), `testkit/` library, `studio/` shell
+(`server-ext.ts` + `web/` + `bin/` + `netinfo.ts`), and per-example scenarios under
+`examples/<name>/tests/`. Phases 3–6 build into this structure.
 
 ### Then the interactive features (into the new `studio/` structure)
 - **Phase 3 — interactive core.** chat/annotate/steer/commit side-channel intents on the studio
