@@ -74,10 +74,22 @@ const INTENT_TYPES = new Set<StudioIntentType>(['chat', 'steer', 'annotate', 'co
 
 // Capabilities that make a role "privileged" for the authentication gate: holding
 // any of these means a role can WRITE/STEER/PUBLISH and therefore — on a session
-// that has a registered token — must authenticate before it is honored. For the MVP
-// the only such capability is `entity.save` (spec-op/doc-op); steer/publish
-// capabilities arrive in later phases and are added here when they land.
-const GATED_CAPABILITIES = ['entity.save'];
+// that has a registered token — must authenticate before it is honored.
+//   entity.save    -> spec-op/doc-op (editor/operator write to authoritative state)
+//   studio.steer   -> chat/annotate/steer the agent (reviewer/operator side-channel)
+//   studio.publish -> commit a steered preview as the version of record (operator)
+const GATED_CAPABILITIES = ['entity.save', 'studio.steer', 'studio.publish'];
+
+// The capability each side-channel intent requires (the capability matrix, §5/§10).
+// chat/annotate/steer all need `studio.steer` (direct the agent); commit needs
+// `studio.publish` (operator-gated, C15). Checked against the session's frozen
+// baseline authority — never the active spec (C6).
+const INTENT_CAPABILITY: Record<StudioIntentType, string> = {
+  chat: 'studio.steer',
+  annotate: 'studio.steer',
+  steer: 'studio.steer',
+  commit: 'studio.publish',
+};
 
 /**
  * Whether `role` holds a token-gated (write/steer/publish) capability under the
@@ -180,11 +192,16 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       client.send({ t: 'error', reason: 'not-joined' });
       return true;
     }
-    if (!roleIsPrivileged(session.authority, client.role)) {
+    // Capability-gate the intent against the session's FROZEN baseline authority
+    // (C6) — chat/annotate/steer need studio.steer; commit needs studio.publish. A
+    // tokenless privileged claim was already downgraded to `watch` at join, so an
+    // authorized role here is also authenticated (the token-gate, §10).
+    const cap = INTENT_CAPABILITY[msg.t as StudioIntentType];
+    if (!isAllowed(session.authority, client.role, cap)) {
       client.send({
         t: 'denied',
         op: msg.t,
-        reason: `role '${client.role}' may not send '${msg.t}' intents`,
+        reason: `role '${client.role}' lacks capability '${cap}'`,
       });
       return true;
     }

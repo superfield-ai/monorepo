@@ -84,11 +84,13 @@ function parseArgs(argv: string[]): Args {
 
 function urlsFor(host: string, port: number, session: string, token: string) {
   const origin = `http://${host}:${port}`;
-  // Privileged surfaces (editor) carry the session token so a remote operator can
-  // authenticate the role claim; the watch surface is observe-only and needs none.
+  // The live surface is the human OPERATOR (steer + publish capabilities, §10): they
+  // direct the agent and commit versions of record rather than hand-writing specs
+  // (the agent actor is the `editor` that writes via spec-op). The privileged role
+  // carries the session token to authenticate; the watch surface needs none.
   const tok = `&token=${token}`;
   return {
-    live: `${origin}/fabric/index.html?session=${session}&actor=you&role=editor${tok}`,
+    live: `${origin}/fabric/index.html?session=${session}&actor=you&role=operator${tok}`,
     watch: `${origin}/studio/watch.html?session=${session}`,
     preview: `${origin}/fabric/index.html?session=${session}-preview&actor=you&role=viewer`,
   };

@@ -554,28 +554,30 @@ describe('static mount rejects a symlink that escapes the mount (C5)', () => {
 });
 
 // ----------------------------------------------------------------------------
-// Phase 3a — side-channel intent bus (CONTRACTS §5/§10). chat/steer/annotate/commit
-// are token-gated and NON-authoritative: only an authenticated privileged connection
-// may send them; they ride the studio bus (recorded + delivered to subscribers) and
-// NEVER mutate or broadcast authoritative state (C6). The shared `studio` ext handle
-// lets these tests assert the server-side recording directly.
+// Phase 3a/3b — side-channel intent bus + capability matrix (CONTRACTS §5/§10).
+// chat/steer/annotate/commit are token-gated and NON-authoritative: they ride the
+// studio bus (recorded + delivered to subscribers) and NEVER mutate or broadcast
+// authoritative state (C6). The capability matrix (Phase 3b) gates them specifically:
+// chat/annotate/steer need `studio.steer`; commit needs `studio.publish`. Roles:
+// operator = steer+publish, reviewer = steer only, editor = entity.save only (cannot
+// steer), viewer/watch = nothing. The shared `studio` ext lets tests assert recording.
 // ----------------------------------------------------------------------------
-describe('side-channel intent bus (chat/steer/annotate/commit)', () => {
-  it('records a privileged editor\'s intents and delivers them to subscribers', async () => {
+describe('side-channel intent bus + capability matrix', () => {
+  it('records an operator\'s intents (steer+publish) and delivers them to subscribers', async () => {
     const session = 'intent-ok';
     const got: any[] = [];
     const unsub = studio.onIntent((i) => {
       if (i.session === session) got.push(i);
     });
 
-    const ed = await open();
-    ed.send({ t: 'join', session, actor: 'OP', role: 'editor' });
-    await waitFrame(ed, (f) => f.t === 'state');
+    const op = await open();
+    op.send({ t: 'join', session, actor: 'OP', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
 
-    ed.send({ t: 'chat', session, text: 'hello agent' });
-    ed.send({ t: 'steer', session, text: 'use a tree, not a list' });
-    ed.send({ t: 'annotate', session, target: '#heading-h2', text: 'rename this' });
-    ed.send({ t: 'commit', session });
+    op.send({ t: 'chat', session, text: 'hello agent' });
+    op.send({ t: 'steer', session, text: 'use a tree, not a list' });
+    op.send({ t: 'annotate', session, target: '#heading-h2', text: 'rename this' });
+    op.send({ t: 'commit', session });
 
     // poll the server-side log until all four land (no outbound ack frame by design).
     const startT = Date.now();
@@ -590,14 +592,14 @@ describe('side-channel intent bus (chat/steer/annotate/commit)', () => {
     expect(got.map((i) => i.t)).toEqual(['chat', 'steer', 'annotate', 'commit']);
 
     unsub();
-    ed.ws.close();
+    op.ws.close();
   });
 
   it('is NON-authoritative: an intent never broadcasts state and never mutates docs (C6)', async () => {
     const session = 'intent-nonauth';
     const a = await open();
     const b = await open();
-    a.send({ t: 'join', session, actor: 'A', role: 'editor' });
+    a.send({ t: 'join', session, actor: 'A', role: 'operator' });
     b.send({ t: 'join', session, actor: 'B', role: 'editor' });
     const before = await waitFrame(b, (f) => f.t === 'state');
 
@@ -616,6 +618,45 @@ describe('side-channel intent bus (chat/steer/annotate/commit)', () => {
     b.ws.close();
   });
 
+  it('reviewer (studio.steer) may chat/annotate/steer but NOT commit (lacks studio.publish)', async () => {
+    const session = 'intent-reviewer';
+    const r = await open();
+    r.send({ t: 'join', session, actor: 'REV', role: 'reviewer' });
+    await waitFrame(r, (f) => f.t === 'state');
+
+    r.send({ t: 'steer', session, text: 'reviewer steer' });
+    r.send({ t: 'annotate', session, target: '#x', text: 'note' });
+    // these two land on the bus...
+    const startT = Date.now();
+    while (studio.intentsFor(session).length < 2 && Date.now() - startT < 5000) {
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    expect(studio.intentsFor(session).map((i) => i.t)).toEqual(['steer', 'annotate']);
+
+    // ...but commit is denied (operator-only capability).
+    r.send({ t: 'commit', session });
+    const denied = await waitFrame(r, (f) => f.t === 'denied');
+    expect(denied.op).toBe('commit');
+    expect(String(denied.reason)).toMatch(/studio\.publish/);
+    // the denied commit was NOT recorded.
+    expect(studio.intentsFor(session).map((i) => i.t)).toEqual(['steer', 'annotate']);
+    r.ws.close();
+  });
+
+  it('editor (entity.save only) may NOT steer — the matrix is capability-specific, not blanket', async () => {
+    const session = 'intent-editor';
+    const ed = await open();
+    ed.send({ t: 'join', session, actor: 'ED', role: 'editor' });
+    await waitFrame(ed, (f) => f.t === 'state');
+
+    ed.send({ t: 'steer', session, text: 'editor tries to steer' });
+    const denied = await waitFrame(ed, (f) => f.t === 'denied');
+    expect(denied.op).toBe('steer');
+    expect(String(denied.reason)).toMatch(/studio\.steer/);
+    expect(studio.intentsFor(session)).toHaveLength(0);
+    ed.ws.close();
+  });
+
   it('denies an intent from a watch-role client (observe-only, C14)', async () => {
     const session = 'intent-watch';
     const w = await open();
@@ -625,44 +666,61 @@ describe('side-channel intent bus (chat/steer/annotate/commit)', () => {
     w.send({ t: 'steer', session, text: 'try to steer as a watcher' });
     const denied = await waitFrame(w, (f) => f.t === 'denied');
     expect(denied.op).toBe('steer');
-    expect(String(denied.reason)).toMatch(/watch/);
+    expect(String(denied.reason)).toMatch(/studio\.steer/);
     expect(studio.intentsFor(session)).toHaveLength(0);
     w.ws.close();
   });
 
-  it('denies an intent from a tokenless (downgraded) editor on a tokened session', async () => {
+  it('denies an intent from a tokenless (downgraded) operator on a tokened session', async () => {
     const session = 'intent-tokened';
     studio.registerToken(session, 'INTENT-TOKEN');
 
-    const ed = await open();
-    // tokenless editor claim -> downgraded to watch by the gate -> may not steer.
-    ed.send({ t: 'join', session, actor: 'NOPE', role: 'editor' });
-    await waitFrame(ed, (f) => f.t === 'state');
+    const op = await open();
+    // tokenless operator claim -> downgraded to watch by the gate -> may not steer.
+    op.send({ t: 'join', session, actor: 'NOPE', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
 
-    ed.send({ t: 'steer', session, text: 'sneaky steer' });
-    const denied = await waitFrame(ed, (f) => f.t === 'denied');
+    op.send({ t: 'steer', session, text: 'sneaky steer' });
+    const denied = await waitFrame(op, (f) => f.t === 'denied');
     expect(denied.op).toBe('steer');
     expect(studio.intentsFor(session)).toHaveLength(0);
-    ed.ws.close();
+    op.ws.close();
+  });
+
+  it('an authenticated operator (correct token) CAN steer on a tokened session', async () => {
+    const session = 'intent-tokened-ok';
+    studio.registerToken(session, 'GOOD-TOKEN');
+
+    const op = await open();
+    op.send({ t: 'join', session, actor: 'AUTHED-OP', role: 'operator', token: 'GOOD-TOKEN' });
+    await waitFrame(op, (f) => f.t === 'state');
+
+    op.send({ t: 'steer', session, text: 'authorized steer' });
+    const startT = Date.now();
+    while (studio.intentsFor(session).length < 1 && Date.now() - startT < 5000) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(studio.intentsFor(session).map((i) => i.t)).toEqual(['steer']);
+    op.ws.close();
   });
 
   it('rejects malformed intents (chat without text, annotate without target)', async () => {
     const session = 'intent-bad';
-    const ed = await open();
-    ed.send({ t: 'join', session, actor: 'OP', role: 'editor' });
-    await waitFrame(ed, (f) => f.t === 'state');
+    const op = await open();
+    op.send({ t: 'join', session, actor: 'OP', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
 
-    ed.send({ t: 'chat', session }); // missing text
-    const e1 = await waitFrame(ed, (f) => f.t === 'error');
+    op.send({ t: 'chat', session }); // missing text
+    const e1 = await waitFrame(op, (f) => f.t === 'error');
     expect(String(e1.reason)).toMatch(/bad-intent:chat/);
 
-    ed.frames.length = 0;
-    ed.send({ t: 'annotate', session, text: 'note but no target' }); // missing target
-    const e2 = await waitFrame(ed, (f) => f.t === 'error');
+    op.frames.length = 0;
+    op.send({ t: 'annotate', session, text: 'note but no target' }); // missing target
+    const e2 = await waitFrame(op, (f) => f.t === 'error');
     expect(String(e2.reason)).toMatch(/bad-intent:annotate/);
 
     expect(studio.intentsFor(session)).toHaveLength(0);
-    ed.ws.close();
+    op.ws.close();
   });
 
   it('rejects an intent sent before joining (not-joined)', async () => {

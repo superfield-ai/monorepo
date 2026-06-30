@@ -36,6 +36,26 @@ describe('validateSpec — valid specs pass', () => {
     expect(r.ok).toBe(true);
     expect(r.diagnostics).toEqual([]);
   });
+
+  it('accepts the studio capability matrix (studio.steer / studio.publish actions)', () => {
+    // Phase 3b: the baseline declares steer/publish actions for the reviewer/operator
+    // roles. The framework registry whitelists these capability names so the validator
+    // accepts them (it never acts on their meaning — the studio does, C17).
+    const spec = JSON.parse(JSON.stringify(baseline));
+    expect(spec.actions.map((a: any) => a.capability)).toEqual(
+      expect.arrayContaining(['studio.steer', 'studio.publish']),
+    );
+    const r = validateSpec(spec, { schema, registry });
+    expect(r.ok).toBe(true);
+    expect(r.diagnostics).toEqual([]);
+
+    // ...but a capability NOT on the whitelist still flags unknown-capability (the
+    // matrix did not relax the whitelist into a free-for-all).
+    spec.actions.push({ name: 'sneak', capability: 'studio.exfiltrate' });
+    const bad = validateSpec(spec, { schema, registry });
+    expect(bad.ok).toBe(false);
+    expect(kinds(bad)).toContain('unknown-capability');
+  });
 });
 
 describe('validateSpec — malformed / unknown / missing-binding produce the right diagnostics', () => {

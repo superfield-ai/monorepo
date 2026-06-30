@@ -35,11 +35,20 @@ export const COMPONENTS = Object.freeze({
 export const COMPONENT_NAMES = Object.freeze(Object.keys(COMPONENTS));
 
 // Capability whitelist (C2/C3). action.capability MUST be one of these.
-// entity.save  -> persist an entity (baseline save button)
-// view.navigate-> move the shared cursor/nav to a target (outline -> editor)
+// entity.save     -> persist an entity (baseline save button)
+// view.navigate   -> move the shared cursor/nav to a target (outline -> editor)
 // surface.promote -> Operator Console: promote a variant's surface
+// studio.steer    -> direct the running agent (chat/annotate/steer side-channel, §10)
+// studio.publish  -> commit a steered preview as the version of record (§10, C15)
+//
+// The framework only validates that a spec's declared capability NAMES are known and
+// enforces role->capability generically (server/session.ts isAllowed). It never acts
+// on a capability's MEANING: studio.steer/studio.publish are interpreted entirely by
+// the studio tooling (studio/server-ext.ts gates intents on them). Whitelisting the
+// names here is what lets the baseline declare the studio capability matrix (C17;
+// sanctioned by the Phase-3 plan "update fabric/schema.json if the validator rejects it").
 export const CAPABILITIES = Object.freeze(
-  new Set(['entity.save', 'view.navigate', 'surface.promote'])
+  new Set(['entity.save', 'view.navigate', 'surface.promote', 'studio.steer', 'studio.publish'])
 );
 
 // Reserved pure-navigation intents: action-reference NAMES that resolve to a

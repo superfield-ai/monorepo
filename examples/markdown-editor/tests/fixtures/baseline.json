@@ -59,10 +59,14 @@
     }
   },
   "actions": [
-    { "name": "save", "capability": "entity.save", "entity": "Document" }
+    { "name": "save", "capability": "entity.save", "entity": "Document" },
+    { "name": "steer", "capability": "studio.steer" },
+    { "name": "publish", "capability": "studio.publish" }
   ],
   "roles": {
     "viewer": ["editor", "docList"],
-    "editor": ["editor", "docList", "save"]
+    "editor": ["editor", "docList", "save"],
+    "reviewer": ["editor", "docList", "steer"],
+    "operator": ["editor", "docList", "steer", "publish"]
   }
 }
