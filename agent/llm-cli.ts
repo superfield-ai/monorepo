@@ -52,8 +52,14 @@ export interface RunResult {
   durationMs: number;
 }
 
-/** The low-level runner seam — overridable in tests via runAgentCLI's `deps.runCli`. */
-export type RunCli = (backend: string, args: string[], timeoutMs: number) => Promise<RunResult>;
+/** The low-level runner seam — overridable in tests via runAgentCLI's `deps.runCli`.
+ * `signal` (optional) aborts an in-flight subprocess (the studio steer loop, §10). */
+export type RunCli = (
+  backend: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+) => Promise<RunResult>;
 
 // ---- logging ---------------------------------------------------------------
 // Diagnostics go to STDERR so they never corrupt a stdout JSON consumer.
@@ -119,8 +125,15 @@ export function buildArgs(backend: string, model: string, prompt: string): strin
 }
 
 /** Spawn one backend subprocess and collect its result (the real `RunCli`). */
-export const runCli: RunCli = (backend, args, timeoutMs) => {
+export const runCli: RunCli = (backend, args, timeoutMs, signal) => {
   return new Promise<RunResult>((resolve, reject) => {
+    // Already aborted before we spawned anything — don't start the subprocess (§10).
+    if (signal?.aborted) {
+      const e = new Error(`${backend} aborted before start`);
+      e.name = 'AbortError';
+      reject(e);
+      return;
+    }
     const startedAt = Date.now();
     const proc = spawn(backend, args, {
       cwd: REPO_ROOT,
@@ -135,22 +148,40 @@ export const runCli: RunCli = (backend, args, timeoutMs) => {
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let timedOut = false;
+    let aborted = false;
     const timer = setTimeout(() => {
       timedOut = true;
       proc.kill('SIGKILL');
     }, timeoutMs);
 
+    // Abort: kill the subprocess so a superseded steer generation stops promptly (§10).
+    const onAbort = () => {
+      aborted = true;
+      proc.kill('SIGKILL');
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
     proc.stdout.on('data', (c: Buffer) => out.push(c));
     proc.stderr.on('data', (c: Buffer) => err.push(c));
     proc.on('error', (e: any) => {
-      clearTimeout(timer);
+      cleanup();
       // e.g. ENOENT when the CLI is not installed — make it explicit.
       const why = e?.code === 'ENOENT' ? `command not found: ${backend}` : e?.message ?? String(e);
       reject(new Error(`${backend} could not be spawned (${why})`));
     });
-    proc.on('close', (code, signal) => {
-      clearTimeout(timer);
+    proc.on('close', (code, signal2) => {
+      cleanup();
       const durationMs = Date.now() - startedAt;
+      if (aborted) {
+        const e = new Error(`${backend} aborted after ${durationMs}ms (killed)`);
+        e.name = 'AbortError';
+        reject(e);
+        return;
+      }
       if (timedOut) {
         reject(new Error(`${backend} timed out after ${timeoutMs}ms (killed)`));
         return;
@@ -158,7 +189,7 @@ export const runCli: RunCli = (backend, args, timeoutMs) => {
       resolve({
         backend,
         code,
-        signal,
+        signal: signal2,
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: Buffer.concat(err).toString('utf8'),
         durationMs,
@@ -249,6 +280,9 @@ export async function runAgentCLI(
     provider?: string;
     model?: string;
     timeoutMs?: number;
+    // Abort an in-flight generation (the studio steer loop, §10). When aborted, the
+    // chain stops immediately (no fallback to the next backend) and an AbortError throws.
+    signal?: AbortSignal;
   },
   deps: { runCli?: RunCli } = {},
 ): Promise<{ text: string; backend: string; model: string; durationMs: number }> {
@@ -269,12 +303,17 @@ export async function runAgentCLI(
 
   const failures: string[] = [];
   for (const backend of chain) {
+    if (opts.signal?.aborted) {
+      const e = new Error('[agent/llm-cli] generation aborted');
+      e.name = 'AbortError';
+      throw e;
+    }
     const model = modelFor(backend, opts.model);
     const args = buildArgs(backend, model, fullPrompt);
     log(`→ generating via ${backend} (model=${model}, prompt=${fullPrompt.length} chars)…`);
     debug(`${backend} argv: ${[backend, ...args.slice(0, -1)].join(' ')} <prompt:${fullPrompt.length}c>`);
     try {
-      const run = await exec(backend, args, timeoutMs);
+      const run = await exec(backend, args, timeoutMs, opts.signal);
       const text = parseFor(backend, run);
       if (!text || !text.trim()) {
         throw new Error(`${backend} produced empty text — ${describeRun(run)}`);
@@ -283,6 +322,9 @@ export async function runAgentCLI(
       if (DEBUG) debug(`${backend} text head: ${JSON.stringify(text.slice(0, 200))}`);
       return { text, backend, model, durationMs: run.durationMs };
     } catch (err: any) {
+      // An abort is intentional cancellation (a newer steer superseded this run) —
+      // stop immediately, never fall through to another backend (§10).
+      if (err?.name === 'AbortError' || opts.signal?.aborted) throw err;
       const msg = err?.message ?? String(err);
       log(`✗ ${backend} failed: ${msg}${chain.length > 1 ? ' — trying next backend if any.' : ''}`);
       failures.push(`${backend}: ${msg}`);

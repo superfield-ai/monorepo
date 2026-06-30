@@ -22,6 +22,7 @@ import { randomBytes } from 'node:crypto';
 import { start } from '../../server/index';
 import { describeReachable } from '../netinfo';
 import { createStudioExt } from '../server-ext';
+import { spawnAgentForSession, type SteerLoop } from '../steer-loop';
 import { Harness } from '../../testkit/harness';
 import { startScreencast } from '../../testkit/screencast';
 import { resolvePrompt, generateSpec } from '../../agent/driver';
@@ -186,10 +187,12 @@ async function main(): Promise<void> {
   // after a failed run still exits non-zero (exit-0 ≠ success, §8).
   let stopping = false;
   let exitCode = 0;
+  let steerLoop: SteerLoop | null = null;
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
     console.log('\n[studio] shutting down…');
+    steerLoop?.stop(); // abort any in-flight steered generation
     await screencast.stop().catch(() => {});
     await harness.close().catch(() => {});
     await server.close().catch(() => {});
@@ -263,8 +266,54 @@ async function main(): Promise<void> {
     return;
   }
 
-  // 6. Keep the server + screencast running so humans can watch / preview.
-  console.log('[studio] watching — Ctrl-C to stop.');
+  // 6. Steer-driven loop (§10, Phase 3c). An operator `steer` intent cancels the
+  //    in-flight generation and restarts it with the steer folded into the delimited
+  //    DATA-ONLY task block (foldSteer, §8); the refined spec is injected via the same
+  //    harness spec-op path so every actor + the watch surface update. Steering never
+  //    mutates authoritative state directly (C6) — it just re-runs generation.
+  steerLoop = spawnAgentForSession({
+    generate: ({ steers, signal }) =>
+      generateSpec({
+        prompt,
+        steers,
+        signal,
+        schema,
+        registry,
+        validateSpec,
+        baseSpec,
+        seed,
+        provider: args.provider,
+        model: args.model,
+      }),
+    onResult: async (result) => {
+      if (!result.valid) {
+        console.error(
+          `[studio] steered generation did NOT validate after ${result.attempts} attempt(s); ` +
+            `keeping the previous spec.`,
+        );
+        for (const d of result.diagnostics) {
+          console.error(`   - [${d?.kind}] ${d?.message}${d?.path ? ` (${d.path})` : ''}`);
+        }
+        return;
+      }
+      const via = result.backend ? ` via ${result.backend}/${result.model}` : '';
+      console.log(`[studio] steered: spec valid (${result.attempts} attempt(s)${via}); injecting…`);
+      await actor.injectSpec(result.spec);
+    },
+    onError: (err: any) =>
+      console.error(`[studio] steer generation error: ${err?.message ?? err}`),
+  });
+
+  // Subscribe to operator steer intents for THIS session (token-gated upstream by the
+  // studio ext capability matrix — only studio.steer holders reach the bus, §5/§10).
+  studio.onIntent((intent) => {
+    if (intent.session !== S || intent.t !== 'steer' || !intent.text) return;
+    console.log(`[studio] steer received: ${JSON.stringify(intent.text.slice(0, 120))}`);
+    steerLoop!.steer(intent.text);
+  });
+
+  // 7. Keep the server + screencast running so humans can watch / preview / steer.
+  console.log('[studio] watching — Ctrl-C to stop (send a steer to refine the app).');
 }
 
 main().catch((err) => {

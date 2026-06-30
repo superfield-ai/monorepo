@@ -167,6 +167,25 @@ describe('llm-cli — runCli REALLY spawns a subprocess (node -e stubs)', () => 
   it('rejects with a clear message when the binary is missing (ENOENT)', async () => {
     await expect(runCli('sf-no-such-binary-zzz', [], 2000)).rejects.toThrow(/could not be spawned|command not found/);
   });
+
+  it('kills the subprocess and rejects with AbortError when the signal aborts (§10 steer)', async () => {
+    const ctrl = new AbortController();
+    const startedAt = Date.now();
+    const p = runCli(NODE, ['-e', 'setTimeout(()=>{}, 5000)'], 5000, ctrl.signal);
+    setTimeout(() => ctrl.abort(), 50);
+    const err = await p.catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    // it returned promptly on abort, not after the 5s sleep / 5s timeout.
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+  });
+
+  it('rejects immediately (no spawn) if the signal is already aborted', async () => {
+    const ctrl = new AbortController();
+    ctrl.abort();
+    const err = await runCli(NODE, ['-e', 'setTimeout(()=>{}, 5000)'], 5000, ctrl.signal).catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    expect(String(err.message)).toMatch(/before start/);
+  });
 });
 
 describe('llm-cli — runAgentCLI orchestration (injected runner; no real spawn)', () => {
@@ -204,6 +223,32 @@ describe('llm-cli — runAgentCLI orchestration (injected runner; no real spawn)
     };
     await expect(runAgentCLI({ prompt: 'p', provider: 'off' }, { runCli: fake })).rejects.toThrow(/disables it/);
     expect(called).toBe(false);
+  });
+
+  it('an already-aborted signal short-circuits before any backend is tried (§10)', async () => {
+    let called = false;
+    const fake: RunCli = async (b) => {
+      called = true;
+      return mkRun(b, { stdout: JSON.stringify({ is_error: false, result: 'C' }) });
+    };
+    const ctrl = new AbortController();
+    ctrl.abort();
+    const err = await runAgentCLI({ prompt: 'p', provider: 'auto', signal: ctrl.signal }, { runCli: fake }).catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    expect(called).toBe(false);
+  });
+
+  it('an AbortError from a backend does NOT fall through to the next backend (§10)', async () => {
+    const calls: string[] = [];
+    const fake: RunCli = async (b) => {
+      calls.push(b);
+      const e = new Error('aborted mid-run');
+      e.name = 'AbortError';
+      throw e;
+    };
+    const err = await runAgentCLI({ prompt: 'p', provider: 'auto' }, { runCli: fake }).catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    expect(calls).toEqual(['claude']); // never tried opencode
   });
 
   it('provider=claude does not fall back', async () => {
