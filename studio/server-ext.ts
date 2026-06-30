@@ -52,6 +52,26 @@ export interface CheckpointMeta {
 // fixtures dir is a version-of-record a fresh session can be seeded from.
 const SCAFFOLDING = new Set(['seed.json', 'nav-surface.json']);
 
+// ---- side-channel intents (CONTRACTS §5/§10, Phase 3) ------------------------
+
+// The token-gated, NON-authoritative operator/agent intents. None mutates or
+// broadcasts authoritative state (only spec-op/doc-op do that, C6); they ride a
+// side-channel the studio consumes (the steer loop, publish-back).
+export type StudioIntentType = 'chat' | 'steer' | 'annotate' | 'commit';
+
+export interface StudioIntent {
+  t: StudioIntentType;
+  session: string;
+  actor: string | null;
+  // chat/steer/annotate carry free text; annotate also carries a DOM target ref.
+  text?: string;
+  target?: string;
+  // Server receive time (ms epoch) — the bus is ordered by arrival.
+  at: number;
+}
+
+const INTENT_TYPES = new Set<StudioIntentType>(['chat', 'steer', 'annotate', 'commit']);
+
 // Capabilities that make a role "privileged" for the authentication gate: holding
 // any of these means a role can WRITE/STEER/PUBLISH and therefore — on a session
 // that has a registered token — must authenticate before it is honored. For the MVP
@@ -100,6 +120,11 @@ export interface StudioExt extends HubExtension {
   broadcastFrame(sessionId: string, dataUrl: string): void;
   listSessions(): SessionMeta[];
   listCheckpoints(): CheckpointMeta[];
+  // Subscribe to side-channel intents as they arrive (the steer loop / publish-back
+  // consume this). Returns an unsubscribe function.
+  onIntent(cb: (intent: StudioIntent) => void): () => void;
+  // The ordered intent log recorded for a session (read-only snapshot).
+  intentsFor(sessionId: string): StudioIntent[];
 }
 
 /**
@@ -119,6 +144,73 @@ export function createStudioExt(hub: SessionHub): StudioExt {
   const vouched = new Map<string, Set<string>>();
   // Studio-owned per-session metadata (label / agent / cached frame).
   const meta = new Map<string, StudioSessionState>();
+  // The side-channel intent bus (Phase 3): an ordered per-session log + live
+  // subscribers. Intents NEVER mutate or broadcast authoritative state (C6); they
+  // reach the agent/operator side-channel only. The studio consumes them.
+  const intentLog = new Map<string, StudioIntent[]>();
+  const intentSubs = new Set<(intent: StudioIntent) => void>();
+
+  const recordIntent = (intent: StudioIntent): void => {
+    let log = intentLog.get(intent.session);
+    if (!log) {
+      log = [];
+      intentLog.set(intent.session, log);
+    }
+    log.push(intent);
+    for (const cb of [...intentSubs]) {
+      try {
+        cb(intent);
+      } catch {
+        /* a faulty subscriber must never break the bus or other subscribers */
+      }
+    }
+  };
+
+  /**
+   * Handle one side-channel intent (chat/steer/annotate/commit, CONTRACTS §5/§10).
+   * Token-gated and C6-safe: it requires a joined connection whose bound role is
+   * PRIVILEGED (a tokenless privileged claim was already downgraded to `watch` at
+   * join, so a still-privileged role here is authenticated). It records the intent on
+   * the bus and NEVER mutates or broadcasts authoritative state. Always returns true
+   * (the frame was claimed — whether recorded, denied, or rejected as malformed).
+   */
+  function handleIntent(client: Client, msg: any): boolean {
+    const session = client.session;
+    if (!session) {
+      client.send({ t: 'error', reason: 'not-joined' });
+      return true;
+    }
+    if (!roleIsPrivileged(session.authority, client.role)) {
+      client.send({
+        t: 'denied',
+        op: msg.t,
+        reason: `role '${client.role}' may not send '${msg.t}' intents`,
+      });
+      return true;
+    }
+    const text = typeof msg.text === 'string' ? msg.text : '';
+    if ((msg.t === 'chat' || msg.t === 'steer') && !text) {
+      client.send({ t: 'error', reason: `bad-intent:${msg.t} requires text` });
+      return true;
+    }
+    if (msg.t === 'annotate' && (!text || typeof msg.target !== 'string' || !msg.target)) {
+      client.send({ t: 'error', reason: 'bad-intent:annotate requires target+text' });
+      return true;
+    }
+    const intent: StudioIntent = {
+      t: msg.t,
+      session: session.id,
+      actor: client.actor,
+      at: Date.now(),
+    };
+    if (msg.t === 'chat' || msg.t === 'steer') intent.text = text;
+    if (msg.t === 'annotate') {
+      intent.text = text;
+      intent.target = msg.target;
+    }
+    recordIntent(intent);
+    return true;
+  }
 
   const metaFor = (sessionId: string): StudioSessionState => {
     let m = meta.get(sessionId);
@@ -191,6 +283,9 @@ export function createStudioExt(hub: SessionHub): StudioExt {
         client.send({ t: 'checkpoint-list', checkpoints: this.listCheckpoints() });
         return true;
       }
+      if (INTENT_TYPES.has(msg.t)) {
+        return handleIntent(client, msg);
+      }
       return false;
     },
 
@@ -230,6 +325,20 @@ export function createStudioExt(hub: SessionHub): StudioExt {
 
     /** Whether `actor` has been server-vouched on `sessionId`. */
     isVouched,
+
+    /**
+     * Subscribe to side-channel intents (chat/steer/annotate/commit) as they arrive.
+     * The studio's steer loop and publish-back consume this. Returns an unsubscribe fn.
+     */
+    onIntent(cb: (intent: StudioIntent) => void): () => void {
+      intentSubs.add(cb);
+      return () => intentSubs.delete(cb);
+    },
+
+    /** Read-only snapshot of the ordered intent log recorded for a session. */
+    intentsFor(sessionId: string): StudioIntent[] {
+      return [...(intentLog.get(sessionId) || [])];
+    },
 
     /**
      * Mark a session as having the studio OWN agent actor attached, optionally
@@ -272,6 +381,9 @@ export function createStudioExt(hub: SessionHub): StudioExt {
     listSessions(): SessionMeta[] {
       for (const id of [...meta.keys()]) {
         if (!hub.sessions.has(id)) meta.delete(id);
+      }
+      for (const id of [...intentLog.keys()]) {
+        if (!hub.sessions.has(id)) intentLog.delete(id);
       }
       return [...hub.sessions.values()]
         .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
