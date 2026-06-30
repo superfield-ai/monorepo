@@ -14,15 +14,21 @@ import { describe, it, expect } from 'vitest';
 import {
   backendChain,
   buildArgs,
+  buildStreamArgs,
   extractJson,
   modelFor,
   parseClaude,
   parseOpencode,
+  parseClaudeStreamLine,
   runCli,
+  runCliStream,
   runAgentCLI,
+  runAgentStream,
   describeRun,
   type RunResult,
   type RunCli,
+  type RunCliStream,
+  type StreamEvent,
 } from '../agent/llm-cli';
 
 const NODE = process.execPath;
@@ -267,5 +273,107 @@ describe('llm-cli — runAgentCLI orchestration (injected runner; no real spawn)
     await expect(runAgentCLI({ prompt: 'p', provider: 'claude' }, { runCli: fake })).rejects.toThrow(
       /no usable agent backend|empty text/,
     );
+  });
+});
+
+describe('llm-cli — streaming (Phase 4: stream-json + degrade to one-shot)', () => {
+  it('buildStreamArgs uses stream-json + --verbose with the prompt last', () => {
+    const a = buildStreamArgs('opus', 'PROMPT');
+    expect(a.slice(a.indexOf('--output-format'), a.indexOf('--output-format') + 2)).toEqual(['--output-format', 'stream-json']);
+    expect(a).toContain('--verbose');
+    expect(a[a.indexOf('--model') + 1]).toBe('opus');
+    expect(a.at(-1)).toBe('PROMPT');
+  });
+
+  it('parseClaudeStreamLine maps text->token, thinking->cot, result->final, is_error->error', () => {
+    expect(parseClaudeStreamLine('not json').events).toEqual([]);
+    const asst = parseClaudeStreamLine(
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'hmm' }, { type: 'text', text: 'hi' }] } }),
+    );
+    expect(asst.events).toEqual([{ kind: 'cot', text: 'hmm' }, { kind: 'token', text: 'hi' }]);
+    expect(parseClaudeStreamLine(JSON.stringify({ type: 'result', is_error: false, result: 'FINAL' })).result).toBe('FINAL');
+    expect(parseClaudeStreamLine(JSON.stringify({ type: 'result', is_error: true, error: 'boom' })).error).toMatch(/boom/);
+  });
+
+  it('runCliStream delivers each stdout line as it arrives (real subprocess)', async () => {
+    const stub = 'process.stdout.write("a\\nb\\n"); process.stdout.write("c\\n");';
+    const lines: string[] = [];
+    const run = await runCliStream(NODE, ['-e', stub], 5000, (l) => lines.push(l));
+    expect(lines).toEqual(['a', 'b', 'c']);
+    expect(run.stdout).toContain('a');
+  });
+
+  it('streams claude events and returns the result text (via injected runCliStream)', async () => {
+    const fakeStream: RunCliStream = async (_b, _a, _t, onLine) => {
+      onLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'plan' }] } }));
+      onLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '{"na' }] } }));
+      onLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'me":"x"}' }] } }));
+      onLine(JSON.stringify({ type: 'result', is_error: false, result: '{"name":"x"}' }));
+      return mkRun('claude', { durationMs: 5 });
+    };
+    const events: StreamEvent[] = [];
+    const r = await runAgentStream({ prompt: 'p', provider: 'claude' }, (e) => events.push(e), { runCliStream: fakeStream });
+    expect(r.backend).toBe('claude');
+    expect(r.text).toBe('{"name":"x"}'); // authoritative result event wins
+    expect(events.map((e) => e.kind)).toEqual(['cot', 'token', 'token']);
+    expect(events[0]).toEqual({ kind: 'cot', text: 'plan' });
+  });
+
+  it('degrades to a one-shot when claude is not the leading backend (provider=opencode)', async () => {
+    let streamed = false;
+    const fakeStream: RunCliStream = async () => {
+      streamed = true;
+      return mkRun('claude');
+    };
+    const fakeCli: RunCli = async () =>
+      mkRun('opencode', {
+        stdout: [JSON.stringify({ sessionID: 's' }), JSON.stringify({ type: 'text', part: { text: 'FROM_OC' } })].join('\n'),
+      });
+    const events: StreamEvent[] = [];
+    const r = await runAgentStream({ prompt: 'p', provider: 'opencode' }, (e) => events.push(e), { runCliStream: fakeStream, runCli: fakeCli });
+    expect(streamed).toBe(false); // never tried to stream
+    expect(r.text).toBe('FROM_OC');
+    expect(events).toEqual([{ kind: 'token', text: 'FROM_OC' }]); // whole text as one event
+  });
+
+  it('degrades to a one-shot when the claude stream fails (non-abort)', async () => {
+    const fakeStream: RunCliStream = async () => {
+      throw new Error('stream boom');
+    };
+    const fakeCli: RunCli = async (b) =>
+      b === 'claude' ? mkRun('claude', { stdout: JSON.stringify({ is_error: false, result: 'ONESHOT' }) }) : mkRun(b);
+    const events: StreamEvent[] = [];
+    const r = await runAgentStream({ prompt: 'p', provider: 'claude' }, (e) => events.push(e), { runCliStream: fakeStream, runCli: fakeCli });
+    expect(r.text).toBe('ONESHOT');
+    expect(events).toEqual([{ kind: 'token', text: 'ONESHOT' }]);
+  });
+
+  it('does NOT degrade an abort to a one-shot (§10)', async () => {
+    const fakeStream: RunCliStream = async () => {
+      const e = new Error('aborted mid-stream');
+      e.name = 'AbortError';
+      throw e;
+    };
+    let oneShot = false;
+    const fakeCli: RunCli = async (b) => {
+      oneShot = true;
+      return mkRun(b);
+    };
+    const err = await runAgentStream({ prompt: 'p', provider: 'claude' }, () => {}, { runCliStream: fakeStream, runCli: fakeCli }).catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    expect(oneShot).toBe(false); // an abort is never degraded to a retry
+  });
+
+  it('short-circuits an already-aborted signal before streaming', async () => {
+    let streamed = false;
+    const fakeStream: RunCliStream = async () => {
+      streamed = true;
+      return mkRun('claude');
+    };
+    const ctrl = new AbortController();
+    ctrl.abort();
+    const err = await runAgentStream({ prompt: 'p', provider: 'claude', signal: ctrl.signal }, () => {}, { runCliStream: fakeStream }).catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    expect(streamed).toBe(false);
   });
 });

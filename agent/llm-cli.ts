@@ -52,6 +52,13 @@ export interface RunResult {
   durationMs: number;
 }
 
+/** One streamed agent event (Phase 4): a visible-output `token` delta or a `cot`
+ * (chain-of-thought / thinking) delta. Relayed to watchers as agent-stream (§5/§8). */
+export interface StreamEvent {
+  kind: 'token' | 'cot';
+  text: string;
+}
+
 /** The low-level runner seam — overridable in tests via runAgentCLI's `deps.runCli`.
  * `signal` (optional) aborts an in-flight subprocess (the studio steer loop, §10). */
 export type RunCli = (
@@ -124,8 +131,82 @@ export function buildArgs(backend: string, model: string, prompt: string): strin
   return ['run', '--format', 'json', '--dir', REPO_ROOT, '--model', model, prompt];
 }
 
-/** Spawn one backend subprocess and collect its result (the real `RunCli`). */
-export const runCli: RunCli = (backend, args, timeoutMs, signal) => {
+/** Claude argv for the LINE-streaming path: `--output-format stream-json` (requires
+ * `--verbose`) emits one JSON event per line as the turn progresses (Phase 4). */
+export function buildStreamArgs(model: string, prompt: string): string[] {
+  return [
+    '--print',
+    '--output-format',
+    'stream-json',
+    '--verbose', // stream-json requires --verbose
+    '--dangerously-skip-permissions',
+    '--max-turns',
+    '6',
+    '--model',
+    model,
+    prompt,
+  ];
+}
+
+/**
+ * Parse ONE claude `stream-json` line into { events, result?, error? } (pure, Phase 4).
+ * Assistant `text` blocks become `token` events; `thinking` blocks become `cot` events;
+ * the terminal `{type:'result'}` carries the authoritative final text (or an error).
+ * Non-JSON / unrecognized lines yield no events (forward-compatible).
+ */
+export function parseClaudeStreamLine(line: string): {
+  events: StreamEvent[];
+  result?: string;
+  error?: string;
+} {
+  const t = (line || '').trim();
+  if (!t.startsWith('{')) return { events: [] };
+  let ev: any;
+  try {
+    ev = JSON.parse(t);
+  } catch {
+    return { events: [] };
+  }
+  const events: StreamEvent[] = [];
+  if (ev && ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+    for (const b of ev.message.content) {
+      if (b && b.type === 'text' && typeof b.text === 'string') events.push({ kind: 'token', text: b.text });
+      else if (b && b.type === 'thinking' && typeof b.thinking === 'string') events.push({ kind: 'cot', text: b.thinking });
+    }
+  }
+  if (ev && ev.type === 'result') {
+    if (ev.is_error) {
+      return { events, error: String(ev.error ?? ev.subtype ?? ev.result ?? 'claude stream error') };
+    }
+    if (typeof ev.result === 'string') return { events, result: ev.result };
+  }
+  return { events };
+}
+
+/** The streaming runner seam (Phase 4): like RunCli but also delivers each complete
+ * stdout LINE to `onLine` as it arrives (for stream-json token relay, §5/§8). */
+export type RunCliStream = (
+  backend: string,
+  args: string[],
+  timeoutMs: number,
+  onLine: (line: string) => void,
+  signal?: AbortSignal,
+) => Promise<RunResult>;
+
+/**
+ * Shared spawn + collect with timeout + abort. Returns the full buffered RunResult (so
+ * error reporting / one-shot parsing is unchanged). If `onLine` is given, stdout is ALSO
+ * split into lines and `onLine` is called per complete line as it arrives — the streaming
+ * path (Phase 4). Both runCli (buffered) and runCliStream (line-emitting) delegate here,
+ * so the timeout / abort / spawn behavior is identical.
+ */
+function spawnAndCollect(
+  backend: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+  onLine?: (line: string) => void,
+): Promise<RunResult> {
   return new Promise<RunResult>((resolve, reject) => {
     // Already aborted before we spawned anything — don't start the subprocess (§10).
     if (signal?.aborted) {
@@ -149,6 +230,7 @@ export const runCli: RunCli = (backend, args, timeoutMs, signal) => {
     const err: Buffer[] = [];
     let timedOut = false;
     let aborted = false;
+    let lineBuf = '';
     const timer = setTimeout(() => {
       timedOut = true;
       proc.kill('SIGKILL');
@@ -165,7 +247,22 @@ export const runCli: RunCli = (backend, args, timeoutMs, signal) => {
       if (signal) signal.removeEventListener('abort', onAbort);
     };
 
-    proc.stdout.on('data', (c: Buffer) => out.push(c));
+    proc.stdout.on('data', (c: Buffer) => {
+      out.push(c);
+      if (onLine) {
+        lineBuf += c.toString('utf8');
+        let nl: number;
+        while ((nl = lineBuf.indexOf('\n')) >= 0) {
+          const line = lineBuf.slice(0, nl);
+          lineBuf = lineBuf.slice(nl + 1);
+          try {
+            onLine(line);
+          } catch {
+            /* a faulty line handler must never kill the run */
+          }
+        }
+      }
+    });
     proc.stderr.on('data', (c: Buffer) => err.push(c));
     proc.on('error', (e: any) => {
       cleanup();
@@ -176,6 +273,13 @@ export const runCli: RunCli = (backend, args, timeoutMs, signal) => {
     proc.on('close', (code, signal2) => {
       cleanup();
       const durationMs = Date.now() - startedAt;
+      if (onLine && lineBuf.trim()) {
+        try {
+          onLine(lineBuf); // flush a trailing partial line (no terminating newline)
+        } catch {
+          /* ignore */
+        }
+      }
       if (aborted) {
         const e = new Error(`${backend} aborted after ${durationMs}ms (killed)`);
         e.name = 'AbortError';
@@ -196,7 +300,16 @@ export const runCli: RunCli = (backend, args, timeoutMs, signal) => {
       });
     });
   });
-};
+}
+
+/** Spawn one backend subprocess and collect its buffered result (the real `RunCli`). */
+export const runCli: RunCli = (backend, args, timeoutMs, signal) =>
+  spawnAndCollect(backend, args, timeoutMs, signal);
+
+/** Spawn one backend subprocess, streaming each stdout line to `onLine` (the real
+ * `RunCliStream`); still returns the full buffered RunResult for the final parse. */
+export const runCliStream: RunCliStream = (backend, args, timeoutMs, onLine, signal) =>
+  spawnAndCollect(backend, args, timeoutMs, signal, onLine);
 
 // Extract the final assistant text from each backend's structured output. Both parsers
 // receive the FULL RunResult so their errors can report exit code + stderr + a stdout head.
@@ -337,4 +450,93 @@ export async function runAgentCLI(
   );
 }
 
-export default { runAgentCLI, extractJson, backendChain, buildArgs, parseClaude, parseOpencode, runCli };
+/**
+ * Stream a claude `stream-json` turn, emitting token / cot deltas to `onEvent` as they
+ * arrive and returning the final assistant text (Phase 4). Same return shape as
+ * runAgentCLI so it is a drop-in for generateSpec's injectable `runAgent`. The studio
+ * relays each event to watchers as agent-stream (§5/§8).
+ *
+ * DEGRADES to a one-shot when streaming is not applicable or fails: when claude is not
+ * the leading backend (e.g. provider=opencode), or the stream errors for a non-abort
+ * reason, it falls back to runAgentCLI (the full one-shot chain) and emits the whole
+ * text as a single `token` event — so the caller always gets a result + at least one
+ * event (CONTRACTS §8: degrade gracefully, logged not silent). Aborts are NOT degraded.
+ */
+export async function runAgentStream(
+  opts: {
+    prompt: string;
+    system?: string;
+    provider?: string;
+    model?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+  onEvent: (ev: StreamEvent) => void,
+  deps: { runCli?: RunCli; runCliStream?: RunCliStream } = {},
+): Promise<{ text: string; backend: string; model: string; durationMs: number }> {
+  const provider = (opts.provider || process.env.SF_LLM_PROVIDER || 'auto').toLowerCase();
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const fullPrompt = opts.system ? `${opts.system}\n\n${opts.prompt}` : opts.prompt;
+  const chain = backendChain(provider);
+
+  // Stream only when claude leads the chain (claude/auto). Otherwise degrade below.
+  if (chain[0] === 'claude') {
+    if (opts.signal?.aborted) {
+      const e = new Error('[agent/llm-cli] generation aborted');
+      e.name = 'AbortError';
+      throw e;
+    }
+    const exec = deps.runCliStream ?? runCliStream;
+    const model = modelFor('claude', opts.model);
+    const args = buildStreamArgs(model, fullPrompt);
+    log(`→ streaming via claude (model=${model}, prompt=${fullPrompt.length} chars)…`);
+    try {
+      let finalText = '';
+      let accum = '';
+      let streamError: string | undefined;
+      const run = await exec(
+        'claude',
+        args,
+        timeoutMs,
+        (line) => {
+          const { events, result, error } = parseClaudeStreamLine(line);
+          for (const e of events) {
+            if (e.kind === 'token') accum += e.text;
+            onEvent(e);
+          }
+          if (typeof result === 'string') finalText = result;
+          if (error) streamError = error;
+        },
+        opts.signal,
+      );
+      if (streamError) throw new Error(`claude stream reported error: ${streamError} — ${describeRun(run)}`);
+      const text = finalText || accum;
+      if (!text || !text.trim()) throw new Error(`claude stream produced no text — ${describeRun(run)}`);
+      log(`✓ claude stream ok in ${run.durationMs}ms (text=${text.length} chars)`);
+      return { text, backend: 'claude', model, durationMs: run.durationMs };
+    } catch (err: any) {
+      // Aborts are intentional — never degrade them to a one-shot retry (§10).
+      if (err?.name === 'AbortError' || opts.signal?.aborted) throw err;
+      log(`✗ claude stream failed: ${err?.message ?? err} — degrading to one-shot.`);
+    }
+  }
+
+  // Degrade: one-shot via the full chain; emit the whole text as a single token event.
+  const r = await runAgentCLI(opts, { runCli: deps.runCli });
+  onEvent({ kind: 'token', text: r.text });
+  return r;
+}
+
+export default {
+  runAgentCLI,
+  runAgentStream,
+  extractJson,
+  backendChain,
+  buildArgs,
+  buildStreamArgs,
+  parseClaude,
+  parseOpencode,
+  parseClaudeStreamLine,
+  runCli,
+  runCliStream,
+};

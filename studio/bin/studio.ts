@@ -26,6 +26,7 @@ import { spawnAgentForSession, type SteerLoop } from '../steer-loop';
 import { Harness } from '../../testkit/harness';
 import { startScreencast } from '../../testkit/screencast';
 import { resolvePrompt, generateSpec } from '../../agent/driver';
+import { runAgentStream } from '../../agent/llm-cli';
 import { publishFixture } from '../../agent/publish';
 // fabric/ stays JS (no build step) — keep the .js extension on these imports.
 import { validateSpec } from '../../fabric/validator.js';
@@ -182,6 +183,13 @@ async function main(): Promise<void> {
     studio.broadcastAgentLog(S, level, text);
   };
 
+  // A streaming generator backend (Phase 4): runAgentStream relays the agent's CoT /
+  // token deltas to every watcher as agent-stream as they arrive (§5/§8). It degrades
+  // to one-shot when streaming is unavailable. Used as generateSpec's runAgent so the
+  // SAME validate -> repair loop is unchanged — only the model call now streams.
+  const streamingRunAgent = ((o: any) =>
+    runAgentStream(o, (ev) => studio.broadcastAgentStream(S, ev.kind, ev.text))) as typeof import('../../agent/llm-cli').runAgentCLI;
+
   // 3. Open the agent actor in a (headless by default) browser + start the screencast.
   //    The agent joins as the VOUCHED `agentActor`, so the gate keeps its editor role.
   const harness = await Harness.launch({ baseUrl: server.url, headless: !args.headful });
@@ -227,6 +235,7 @@ async function main(): Promise<void> {
         seed,
         provider: args.provider,
         model: args.model,
+        runAgent: streamingRunAgent, // stream CoT/tokens to watchers (Phase 4)
       });
 
       if (!result.valid) {
@@ -290,6 +299,7 @@ async function main(): Promise<void> {
         seed,
         provider: args.provider,
         model: args.model,
+        runAgent: streamingRunAgent, // stream the steered regeneration too (Phase 4)
       }),
     onResult: async (result) => {
       if (!result.valid) {
