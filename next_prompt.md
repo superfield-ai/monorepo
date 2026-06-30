@@ -49,6 +49,14 @@ above for commit hashes. The repo is now in the target layout: pure framework co
 (`server-ext.ts` + `web/` + `bin/` + `netinfo.ts`), and per-example scenarios under
 `examples/<name>/tests/`. Phases 3–6 build into this structure.
 
+### Progress on the interactive features
+- **3a (intent bus) — DONE** (`b4aefa2`): chat/steer/annotate/commit on the studio ext, token-gated, non-authoritative.
+- **3b (capability matrix) — DONE** (`f26c8ed`): reviewer/operator roles + studio.steer/studio.publish.
+- **3c (steer-driven loop) — DONE** (`f33df75`): foldSteer delimited DATA-ONLY block, abort+restart, spawnAgentForSession.
+- **3d (DOM picker) — DEFERRED**: operator-convenience UI that only produces `annotate` targets; nothing consumes
+  `annotate` yet and it needs an iframe app-host to run (overlaps the Phase 6 wrapper). Revisit alongside Phase 6,
+  or once annotations are folded into generation context. Low ROI before then.
+
 ### Then the interactive features (into the new `studio/` structure)
 - **Phase 3 — interactive core.** chat/annotate/steer/commit side-channel intents on the studio
   ext (token-gated, non-authoritative); the baseline capability matrix (steer/publish + a

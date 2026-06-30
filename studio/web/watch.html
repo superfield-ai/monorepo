@@ -31,15 +31,35 @@
       header a { color: #6ea8fe; text-decoration: none; }
       header a:hover { text-decoration: underline; }
       .links { display: flex; gap: 12px; font-size: 13px; }
+      .stage { flex: 1; display: flex; min-height: 0; }
       main {
         flex: 1; display: flex; align-items: center; justify-content: center;
-        background: #06070a; padding: 16px; box-sizing: border-box;
+        background: #06070a; padding: 16px; box-sizing: border-box; min-width: 0;
       }
       #frame {
         max-width: 100%; max-height: 100%;
         background: #06070a; border: 1px solid #232a36; border-radius: 8px;
       }
       .empty { color: #5b6675; font-size: 14px; }
+      /* CoT / activity panel (CONTRACTS §5 agent-stream / agent-log, §8). */
+      aside#cot {
+        width: 360px; flex: none; display: flex; flex-direction: column;
+        background: #0e1117; border-left: 1px solid #232a36;
+      }
+      #cot .cot-head {
+        padding: 9px 12px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        color: #9aa4b2; border-bottom: 1px solid #232a36;
+      }
+      #cot .cot-log {
+        flex: 1; overflow: auto; padding: 8px 12px;
+        font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #cot .line { white-space: pre-wrap; word-break: break-word; margin: 0 0 5px; color: #cfd6e0; }
+      #cot .line .tag { color: #5b6675; margin-right: 6px; }
+      #cot .line.error { color: #ff7a7a; }
+      #cot .line.warn { color: #ffd166; }
+      #cot .line.cot { color: #9ad0ff; }
+      #cot .cot-empty { color: #5b6675; }
     </style>
   </head>
   <body>
@@ -52,12 +72,20 @@
       </span>
       <span class="status" id="status">connecting…</span>
     </header>
-    <main>
-      <!-- hidden until the first real frame arrives, so the browser never shows a
-           broken-image icon for an empty src while we wait (CONTRACTS §10). -->
-      <img id="frame" alt="Live screencast of the agent's browser" style="display: none" />
-      <span class="empty" id="empty">waiting for the first frame…</span>
-    </main>
+    <div class="stage">
+      <main>
+        <!-- hidden until the first real frame arrives, so the browser never shows a
+             broken-image icon for an empty src while we wait (CONTRACTS §10). -->
+        <img id="frame" alt="Live screencast of the agent's browser" style="display: none" />
+        <span class="empty" id="empty">waiting for the first frame…</span>
+      </main>
+      <!-- CoT / activity panel: the agent's chain-of-thought + driver log, streamed
+           to every watcher (agent-stream / agent-log, §5/§8 accepted exfiltration). -->
+      <aside id="cot">
+        <div class="cot-head">agent activity</div>
+        <div class="cot-log" id="cotLog"><span class="cot-empty">no agent activity yet…</span></div>
+      </aside>
+    </div>
 
     <script>
       // ---- read the session from the URL (observe-only; no authority) -------------
@@ -84,6 +112,27 @@
         statusEl.textContent = 'frame decode error';
         statusEl.classList.remove('live');
       });
+
+      // ---- CoT / activity panel --------------------------------------------------
+      // Append agent-stream / agent-log lines. The agent text is UNTRUSTED (it can
+      // echo wire-derived content, §8), so it is inserted as a TEXT node — never HTML.
+      const cotLog = document.getElementById('cotLog');
+      let cotLines = 0;
+      function appendCot(cls, tag, text) {
+        if (typeof text !== 'string' || !text || !cotLog) return;
+        if (!cotLines) cotLog.innerHTML = '';
+        const line = document.createElement('div');
+        line.className = 'line' + (cls ? ' ' + cls : '');
+        const tagEl = document.createElement('span');
+        tagEl.className = 'tag';
+        tagEl.textContent = tag;
+        line.appendChild(tagEl);
+        line.appendChild(document.createTextNode(text));
+        cotLog.appendChild(line);
+        cotLines += 1;
+        while (cotLog.childElementCount > 500) cotLog.removeChild(cotLog.firstChild); // cap growth
+        cotLog.scrollTop = cotLog.scrollHeight;
+      }
 
       // ---- raw WebSocket to the server; join as a watch-role observer -------------
       // Reconnects automatically (e.g. when the studio is restarted) with a short backoff.
@@ -116,6 +165,14 @@
             frames += 1;
             statusEl.textContent = 'live';
             statusEl.classList.add('live');
+          }
+          // Agent chain-of-thought / tokens — streamed to every watcher (§5/§8).
+          if (msg && msg.t === 'agent-stream' && typeof msg.text === 'string') {
+            appendCot(msg.kind === 'cot' ? 'cot' : '', msg.kind || 'token', msg.text);
+          }
+          // Structured agent/driver log lines (generation lifecycle, errors).
+          if (msg && msg.t === 'agent-log' && typeof msg.text === 'string') {
+            appendCot(msg.level || 'info', msg.level || 'log', msg.text);
           }
         });
 

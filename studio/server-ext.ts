@@ -130,6 +130,12 @@ export interface StudioExt extends HubExtension {
   isVouched(sessionId: string, actor: string | null): boolean;
   markAgent(sessionId: string, label?: string): void;
   broadcastFrame(sessionId: string, dataUrl: string): void;
+  // Outbound agent telemetry (CONTRACTS §5/§8). agent-stream carries the agent's
+  // chain-of-thought / tokens; it streams to EVERY client in the session — a
+  // deliberately accepted exfiltration tradeoff for a local dev tool (§8/C18).
+  broadcastAgentStream(sessionId: string, kind: 'cot' | 'token', text: string): void;
+  // Structured agent/driver log line (generation lifecycle, errors), same fan-out.
+  broadcastAgentLog(sessionId: string, level: string, text: string): void;
   listSessions(): SessionMeta[];
   listCheckpoints(): CheckpointMeta[];
   // Subscribe to side-channel intents as they arrive (the steer loop / publish-back
@@ -383,6 +389,39 @@ export function createStudioExt(hub: SessionHub): StudioExt {
         if (c.role !== 'watch') continue;
         try {
           c.send(frame);
+        } catch {
+          /* a dead connection is reaped on its own close event */
+        }
+      }
+    },
+
+    /**
+     * Relay the agent's chain-of-thought / tokens to EVERY client in the session
+     * (CONTRACTS §5 agent-stream). Unlike screencast frames (watch-only), CoT streams
+     * to all roles — a deliberately accepted exfiltration tradeoff for a local dev
+     * tool (§8/C18). Server-originated telemetry: never an op, never authoritative.
+     */
+    broadcastAgentStream(sessionId: string, kind: 'cot' | 'token', text: string): void {
+      const session = hub.sessions.get(sessionId);
+      if (!session) return;
+      const msg = { t: 'agent-stream', session: sessionId, kind, text };
+      for (const c of session.clients) {
+        try {
+          c.send(msg);
+        } catch {
+          /* a dead connection is reaped on its own close event */
+        }
+      }
+    },
+
+    /** Relay a structured agent/driver log line to every client in the session (§5). */
+    broadcastAgentLog(sessionId: string, level: string, text: string): void {
+      const session = hub.sessions.get(sessionId);
+      if (!session) return;
+      const msg = { t: 'agent-log', session: sessionId, level, text };
+      for (const c of session.clients) {
+        try {
+          c.send(msg);
         } catch {
           /* a dead connection is reaped on its own close event */
         }

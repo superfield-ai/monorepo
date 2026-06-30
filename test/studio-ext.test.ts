@@ -235,6 +235,53 @@ describe('list-sessions over /ws (no join required)', () => {
   });
 });
 
+// ----------------------------------------------------------------------------
+// Phase 4 — agent telemetry relay (CONTRACTS §5/§8). Unlike screencast frames
+// (watch-only), agent-stream (CoT/tokens) + agent-log fan out to EVERY client in the
+// session — the deliberately accepted exfiltration tradeoff for a local dev tool (§8).
+// ----------------------------------------------------------------------------
+describe('agent telemetry relay (agent-stream / agent-log)', () => {
+  it('relays agent-stream to EVERY role in the session (not watch-only, §8)', async () => {
+    const session = 'cot-all-roles';
+    const ed = await open();
+    const w = await open();
+    ed.send({ t: 'join', session, actor: 'ED', role: 'editor' });
+    w.send({ t: 'join', session, actor: 'WX', role: 'watch' });
+    await waitFrame(ed, (f) => f.t === 'state');
+    await waitFrame(w, (f) => f.t === 'state');
+
+    ed.frames.length = 0;
+    w.frames.length = 0;
+    studio.broadcastAgentStream(session, 'cot', 'thinking about the nav surface…');
+
+    const a = await waitFrame(ed, (f) => f.t === 'agent-stream');
+    const b = await waitFrame(w, (f) => f.t === 'agent-stream');
+    expect(a).toMatchObject({ kind: 'cot', text: 'thinking about the nav surface…', session });
+    expect(b).toMatchObject({ kind: 'cot', text: 'thinking about the nav surface…' });
+
+    ed.ws.close();
+    w.ws.close();
+  });
+
+  it('relays agent-log lines to clients in the session', async () => {
+    const session = 'cot-log';
+    const w = await open();
+    w.send({ t: 'join', session, actor: 'WX', role: 'watch' });
+    await waitFrame(w, (f) => f.t === 'state');
+
+    w.frames.length = 0;
+    studio.broadcastAgentLog(session, 'info', 'iteration 1: generating spec…');
+    const log = await waitFrame(w, (f) => f.t === 'agent-log');
+    expect(log).toMatchObject({ level: 'info', text: 'iteration 1: generating spec…', session });
+    w.ws.close();
+  });
+
+  it('agent telemetry for an unknown session is a no-op (does not throw)', () => {
+    expect(() => studio.broadcastAgentStream('no-such-session', 'token', 'x')).not.toThrow();
+    expect(() => studio.broadcastAgentLog('no-such-session', 'info', 'x')).not.toThrow();
+  });
+});
+
 describe('per-session frame isolation (slice guarantee)', () => {
   it('a frame for s1 reaches s1 watcher ONLY, never an s2 watcher', async () => {
     const w1 = await open();

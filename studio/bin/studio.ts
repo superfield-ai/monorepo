@@ -174,6 +174,14 @@ async function main(): Promise<void> {
   console.log('=============================================================');
   console.log('');
 
+  // A studio log line that ALSO relays to every client in the session as `agent-log`
+  // (CONTRACTS §5) so the watch shell's CoT/activity panel shows live progress. CoT
+  // streaming to all watchers is the accepted exfiltration tradeoff for a dev tool (§8).
+  const slog = (level: 'info' | 'warn' | 'error', text: string) => {
+    (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(`[studio] ${text}`);
+    studio.broadcastAgentLog(S, level, text);
+  };
+
   // 3. Open the agent actor in a (headless by default) browser + start the screencast.
   //    The agent joins as the VOUCHED `agentActor`, so the gate keeps its editor role.
   const harness = await Harness.launch({ baseUrl: server.url, headless: !args.headful });
@@ -209,7 +217,7 @@ async function main(): Promise<void> {
   // 5. Generation loop. Generation errors are LOUD — never exit 0 on failure (§8).
   try {
     for (let iter = 1; iter <= args.iterations; iter++) {
-      console.log(`[studio] iteration ${iter}/${args.iterations}: generating spec…`);
+      slog('info', `iteration ${iter}/${args.iterations}: generating spec…`);
       const result = await generateSpec({
         prompt,
         schema,
@@ -232,9 +240,7 @@ async function main(): Promise<void> {
       }
 
       const via = result.backend ? ` via ${result.backend}/${result.model}` : '';
-      console.log(
-        `[studio] iteration ${iter}: spec valid (${result.attempts} attempt(s)${via}); injecting…`,
-      );
+      slog('info', `iteration ${iter}: spec valid (${result.attempts} attempt(s)${via}); injecting…`);
       await actor.injectSpec(result.spec);
       const cap = await actor.capture();
       const errCount = (cap.console || []).filter((c: any) => c.type === 'error').length;
@@ -287,9 +293,9 @@ async function main(): Promise<void> {
       }),
     onResult: async (result) => {
       if (!result.valid) {
-        console.error(
-          `[studio] steered generation did NOT validate after ${result.attempts} attempt(s); ` +
-            `keeping the previous spec.`,
+        slog(
+          'warn',
+          `steered generation did NOT validate after ${result.attempts} attempt(s); keeping the previous spec.`,
         );
         for (const d of result.diagnostics) {
           console.error(`   - [${d?.kind}] ${d?.message}${d?.path ? ` (${d.path})` : ''}`);
@@ -297,18 +303,17 @@ async function main(): Promise<void> {
         return;
       }
       const via = result.backend ? ` via ${result.backend}/${result.model}` : '';
-      console.log(`[studio] steered: spec valid (${result.attempts} attempt(s)${via}); injecting…`);
+      slog('info', `steered: spec valid (${result.attempts} attempt(s)${via}); injecting…`);
       await actor.injectSpec(result.spec);
     },
-    onError: (err: any) =>
-      console.error(`[studio] steer generation error: ${err?.message ?? err}`),
+    onError: (err: any) => slog('error', `steer generation error: ${err?.message ?? err}`),
   });
 
   // Subscribe to operator steer intents for THIS session (token-gated upstream by the
   // studio ext capability matrix — only studio.steer holders reach the bus, §5/§10).
   studio.onIntent((intent) => {
     if (intent.session !== S || intent.t !== 'steer' || !intent.text) return;
-    console.log(`[studio] steer received: ${JSON.stringify(intent.text.slice(0, 120))}`);
+    slog('info', `steer received: ${JSON.stringify(intent.text.slice(0, 120))}`);
     steerLoop!.steer(intent.text);
   });
 
