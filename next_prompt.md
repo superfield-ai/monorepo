@@ -56,6 +56,11 @@ above for commit hashes. The repo is now in the target layout: pure framework co
 - **3d (DOM picker) — DEFERRED**: operator-convenience UI that only produces `annotate` targets; nothing consumes
   `annotate` yet and it needs an iframe app-host to run (overlaps the Phase 6 wrapper). Revisit alongside Phase 6,
   or once annotations are folded into generation context. Low ROI before then.
+- **Phase 4 (streaming CoT) — DONE**: 4a (`1b1dc34`) agent-stream/agent-log relay to all watchers + CoT panel in
+  the watch shell (XSS-safe text nodes); 4b (`5ca31c8`) stream-json runner (runCliStream/runAgentStream) emitting
+  token/cot deltas, degrading to one-shot, abort-safe, wired into initial + steered generation.
+
+### Next: Phase 5 (multi-session) — `--tasks` manifest + `--concurrency` pool; registry liveness; watch-page switcher.
 
 ### Then the interactive features (into the new `studio/` structure)
 - **Phase 3 — interactive core.** chat/annotate/steer/commit side-channel intents on the studio
