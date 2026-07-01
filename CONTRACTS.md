@@ -249,6 +249,7 @@ broadcast `state`**.
 { "t": "frame",        "session": "s1", "data": "data:image/jpeg;base64,..." }  // screencast, to watch-role clients only (relayed, §6/§10)
 { "t": "agent-stream", "session": "s1", "kind": "cot|token", "text": "..." }    // agent CoT/tokens, to ALL watchers (public, §8/§10)
 { "t": "agent-log",    "session": "s1", "level": "...", "text": "..." }         // structured agent/driver log
+{ "t": "chat-mirror",  "session": "s1", "actor": "A", "text": "...", "at": 1700000000000 }  // NON-authoritative mirror of a recorded `chat` intent (operator's own + agent reply), to ALL clients (chat is public telemetry, §8); shape is EXACTLY { t, session, actor, text, at } — never docs/state (C6)
 
 // client -> server: READ-ONLY QUERIES (pre-join; no session membership)
 { "t": "list-sessions" }                                              // -> { "t": "session-list", "sessions": [...] }
@@ -259,6 +260,10 @@ broadcast `state`**.
 { "t": "annotate", "session": "s1", "target": "<dom ref>", "text": "..." }  // pin a note on a DOM target
 { "t": "steer",    "session": "s1", "text": "..." }                   // nudge the running agent
 { "t": "commit",   "session": "s1" }                                  // operator-gated: EMITS a commit intent only
+{ "t": "fork",     "session": "s1", "from": "<checkpoint name>" }     // operator-gated (studio.publish): request a NEW editable session seeded from a checkpoint (§10.1)
+
+// server -> client: DIRECT REPLY to the requesting operator ONLY (never broadcast)
+{ "t": "session-forked", "session": "s2", "seed": "<checkpoint name>", "token": "<new session secret>" }  // reply to `fork`: the new session's OPERATOR TOKEN is a SECRET, sent only to the requester, NEVER broadcast (§10.1)
 ```
 
 - `commit` is **operator-gated** and only *emits an intent*: `studio/bin/studio.ts` performs the publish
@@ -266,6 +271,19 @@ broadcast `state`**.
 - `chat`/`annotate`/`steer`/`commit` are token-gated and C6-safe — they reach the agent/operator
   side-channel, never the authoritative `spec`/`doc`/`nav` plane. The only state mutators remain
   `spec-op`/`doc-op`, gated against the frozen baseline floor.
+- `chat-mirror` is server-originated and **NON-authoritative**: `recordIntent` mirrors each recorded
+  `chat` intent (the operator's own line and the agent's reply ride the SAME `broadcastToClients`
+  primitive) back to every joined client, carrying **exactly** `{ t, session, actor, text, at }` and
+  nothing else. It fans out to every role (chat is already public telemetry, §8, like
+  `agent-stream`/`agent-log`). It flows through the same `broadcastToClients`/`clientMirror` path, which
+  **hard-refuses an authoritative `state` frame (C6)** — a mirror can never become a state-mutation path.
+- `fork` is **operator-gated** (`studio.publish` under the frozen baseline authority, C6): a watcher can
+  never fork. It only *requests* a fork; `StudioExt.handle`→`handleFork` mints the new session and its
+  token synchronously (no unauthenticated privileged-join window). See §10.1 for the runtime resolution.
+- `session-forked` is the reply to `fork`, sent **only to the requesting operator** — it is **never a
+  broadcast**. Its `token` is the new session's **secret** operator token; the operator UI carries it in
+  the parent `app.html` URL only, never into the embedded viewer iframe (C6/§10). Shape and semantics are
+  defined in full at §10.1 ("Runtime token minting & delivery").
 - `checkpoint-list` entries carry `{ name, mtime, bytes }` (`CheckpointMeta`): `name` is the fixture stem,
   `mtime` its last-modified time (ms epoch), `bytes` its on-disk size. `mtime`/`bytes` are **additive and
   numeric** — populated read-only from `statSync` on the fixture (C6-safe; realpath-hardened; non-regular

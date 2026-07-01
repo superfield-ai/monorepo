@@ -186,8 +186,9 @@ export interface StudioExt extends HubExtension {
   // to mirror recorded chat intents to clients without any authoritative mutation.
   broadcastToClients(sessionId: string, frame: Record<string, any>): void;
   // Runtime session-fork seam (issue #8, resolves #6): create a NEW seeded session
-  // after boot + mint/register its token (+ optional agent vouch). Callable primitive;
-  // no /ws frame triggers it yet (that is #6's feature). See CONTRACTS §10.
+  // after boot + mint/register its token (+ optional agent vouch). Callable primitive,
+  // now WIRED to the `fork` /ws frame (`handle`→`handleFork`), which mints + delivers the
+  // token to the requesting operator via a `session-forked` reply. See CONTRACTS §5/§10.1.
   forkSession(opts: ForkSessionOptions): ForkResult;
   // Fork subscription (issue #6): studio/bin subscribes so it can attach the forked
   // EDITABLE session's own generation/steer/commit loops when a `fork` /ws frame is
