@@ -4,14 +4,41 @@ Source of truth: `CONTRACTS.md` (§1 layout, §1.1 framework/tooling boundary, �
 protocol, §8/§10 studio + security) and `docs/architecture.md` (Decisions 16–19, C17–C18).
 Feature work lands on **`feat/studio-harness-driver-watch`**.
 
-## Status — through Phase 6
+## Status — Operator studio interactions phase shipped
 
-Phases 1–2, the framework/tooling restructure, and Phases 3–6 are built, verified, and
-committed on `feat/studio-harness-driver-watch`. **Suite: 141 tests / 11 files green;
-flagship e2e + `bun run eval` pass** at every checkpoint below.
+Phases 1–2, the framework/tooling restructure, Phases 3–6, and the **Operator studio
+interactions** phase (Phase 3d + all former wrap-up candidates) are built, verified, and
+committed on `feat/studio-harness-driver-watch`. **The flagship e2e + `bun run eval` pass** at
+every checkpoint below.
 
-_Re-verified 2026-07-01 at HEAD `2719792` (clean tree): `bunx tsc --noEmit` exits 0;
-`SF_LLM_PROVIDER=off bunx vitest run` → 141 passed / 11 files, flagship e2e green._
+> **Plan of record:** upcoming and outstanding work is tracked in **GitHub Plan issue #1**, not
+> in this file. `next_prompt.md` is a historical checkpoint tracker; issue #1 is authoritative
+> for what ships next. The Operator studio interactions phase — dev-scout issue #8 (merged as
+> PR #9) plus feature issues #2–#6 (merged as PRs #10–#14) — is fully realized and recorded
+> below; do not treat anything here as pending work.
+
+_Re-verified 2026-07-01 at HEAD `2719792` (clean tree, taken before the Operator studio
+interactions phase merged): `bunx tsc --noEmit` exits 0; `SF_LLM_PROVIDER=off bunx vitest run` →
+141 passed / 11 files, flagship e2e green._
+
+**Operator studio interactions — Phase 3d + wrap-up (realized):**
+_Scout `dce59f5` (dev-scout issue #8 → PR #9) stubbed the integration seams; the five feature
+slices below landed on those seams. Recorded in GitHub Plan issue #1._
+- **DOM element picker** `8f391a2` (issue #2 → PR #10) — operator "Pick element" toggle in
+  `studio/web/app.html`: while armed, clicking a node in the same-origin app iframe computes a
+  stable target ref and sends `{t:'annotate', session, target, text}` over the existing operator
+  socket. The viewer stays read-only (C6 / PRD §4); the token stays in the parent page.
+- **annotate → steered generation** `076af81` (issue #3 → PR #11) — the intent consumer folds
+  `target` + `text` into a steer string via a pure, offline-unit-tested helper and re-runs
+  generation through the `foldSteer` DATA-ONLY block (§8). Non-authoritative (C6): annotate
+  re-runs generation, never mutates authoritative state. The shipped consumer lives in
+  `studio/intent-dispatch.ts` `dispatchStudioIntent` (not `bin/studio.ts`'s `onIntent`).
+- **chat transcript panel** `8f01b39` (issue #4 → PR #12) — `chat` intents surface in a visible
+  operator↔agent transcript in the studio shell.
+- **checkpoint mtime/size** `0e2e7dc` (issue #5 → PR #13) — `list-checkpoints` mtimes/bytes are
+  surfaced in the wrapper version-of-record picker.
+- **new session from checkpoint** `c4b8f62` (issue #6 → PR #14) — operator affordance to start a
+  fresh editable live session seeded (join `seed`) from a checkpoint version of record.
 
 **Phase 6 — isomorphic wrapper + publish-back (realized):**
 - **6a** `94c05f6` — the fabric store/runtime carry the two framework join wire fields the
@@ -74,9 +101,11 @@ _Re-verified 2026-07-01 at HEAD `2719792` (clean tree): `bunx tsc --noEmit` exit
 - **3c** `f33df75` — steer-driven loop: `foldSteer` (delimited DATA-ONLY block, §8),
   `AbortSignal` through `generateSpec`→`runAgentCLI`→`runCli`, `spawnAgentForSession`
   abort+restart. (Reviewed: 0 confirmed findings.)
-- **3d — DEFERRED** (DOM picker): operator-convenience UI producing `annotate` targets;
-  nothing consumes `annotate` yet and it needs an iframe app-host (overlaps Phase 6).
-  Revisit with Phase 6, or once annotations are folded into generation context.
+- **3d — SHIPPED** (DOM picker + annotate→steer fold): once the isomorphic iframe app-host
+  (Phase 6) existed, 3d landed in the Operator studio interactions phase — `8f391a2` (issue #2 /
+  PR #10) adds the operator DOM picker producing `annotate` targets against the same-origin app
+  iframe, and `076af81` (issue #3 / PR #11) folds `annotate` into steered generation. See the
+  "Operator studio interactions" realized section above.
 - **4a** `1b1dc34` — `agent-stream`/`agent-log` relay to ALL watchers (§8 accepted leak) +
   a CoT/activity panel in the watch shell (untrusted agent text rendered as text nodes).
 - **4b** `5ca31c8` — streaming stream-json runner: shared `spawnAndCollect`, `runCliStream`,
@@ -100,32 +129,14 @@ _Re-verified 2026-07-01 at HEAD `2719792` (clean tree): `bunx tsc --noEmit` exit
   every step with `bunx tsc --noEmit` + `SF_LLM_PROVIDER=off bunx vitest run`; the flagship
   e2e must stay green.
 
-## Remaining plan (each step = build → verify → commit its own checkpoint)
-- **Phase 3d — DOM annotation picker (NEXT, the last deferred slice).** What already exists,
-  so 3d does NOT touch the server: the `annotate` intent is fully validated + gated
-  server-side — `studio/server-ext.ts:223` rejects it unless it carries `target`+`text`, and
-  the capability matrix (`server-ext.ts:93`) gates it on `studio.steer`; the operator control
-  socket in `studio/web/app.html` already joins the live session as `operator` with the token.
-  The two missing halves:
-  - **3d-producer** (`studio/web/app.html`) — add a "Pick element" toggle to the operator
-    panel. While armed, clicking a node in the SAME-ORIGIN app iframe computes a stable target
-    ref (a CSS-path/selector for that node), captures a short note, and sends
-    `{t:'annotate', session, target, text}` over the EXISTING operator socket (reuse the
-    steer/commit send path, ~`app.html:219`). Highlight the hovered node; never inject into or
-    hand-edit the iframe (viewer stays read-only, PRD §4). Token stays in the parent page.
-  - **3d-consumer** (`studio/bin/studio.ts` `onIntent`, ~line 291) — the handler currently
-    routes only `steer`+`commit`; add an `annotate` branch that folds `target` + `text` into a
-    steer string and calls `steerLoop.steer(...)`, so a targeted "fix this heading" re-runs
-    generation through the same `foldSteer` DATA-ONLY block (§8). Factor the target+note→steer
-    formatting into a pure helper so it is unit-testable offline. Keep it non-authoritative
-    (C6): annotate re-runs generation, never mutates authoritative state.
-  - **Tests** — server-side `annotate` validation/gating is already covered in
-    `test/studio-ext.test.ts`; add an offline unit test for the new annotate→steer fold helper.
-    The picker itself is UI — exercise it in the flagship/headless path, not a unit test.
-  - Security-sensitive (wire + operator authority): run **"ultracode"** before committing.
-- **Wrap-up candidates (post-3d).** Fold `chat` intents into a visible operator↔agent
-  transcript; surface `list-checkpoints` mtimes/bytes in the wrapper picker; consider an
-  operator "new session from checkpoint" affordance.
+## Remaining plan
+Nothing pending is tracked in this file. **Outstanding and upcoming work lives in GitHub Plan
+issue #1**, the authoritative plan of record for phase execution. Every slice that used to be
+listed here — Phase 3d (the DOM annotation picker and the annotate→steer fold) and all three
+former "wrap-up candidates" (the operator↔agent chat transcript, `list-checkpoints` mtime/size
+in the wrapper picker, and the "new session from checkpoint" affordance) — has shipped and is
+recorded in the realized sections above (issues #2–#6, PRs #10–#14). Consult issue #1 for what
+comes next; do not treat anything in this document as live work.
 
 ## How to work
 - Continue checkpoint-by-checkpoint; commit each verified slice.
