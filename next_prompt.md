@@ -4,11 +4,30 @@ Source of truth: `CONTRACTS.md` (§1 layout, §1.1 framework/tooling boundary, �
 protocol, §8/§10 studio + security) and `docs/architecture.md` (Decisions 16–19, C17–C18).
 Feature work lands on **`feat/studio-harness-driver-watch`**.
 
-## Status — through Phase 5
+## Status — through Phase 6
 
-Phases 1–2, the framework/tooling restructure, and Phases 3–5 are built, verified, and
-committed on `feat/studio-harness-driver-watch`. **Suite: 128 tests / 9 files green;
+Phases 1–2, the framework/tooling restructure, and Phases 3–6 are built, verified, and
+committed on `feat/studio-harness-driver-watch`. **Suite: 141 tests / 11 files green;
 flagship e2e + `npm run eval` pass** at every checkpoint below.
+
+**Phase 6 — isomorphic wrapper + publish-back (realized):**
+- **6a** `94c05f6` — the fabric store/runtime carry the two framework join wire fields the
+  isomorphic model needs: optional `seed` (version-of-record ref) + `token` (privileged
+  gate, §10). Sent ONLY when set, so an unseeded/un-tokened join is byte-identical to the
+  framework default. `testkit/harness.openActor` accepts optional seed/token; offline
+  `test/store.test.ts` asserts the join frame.
+- **6b** `fab8628` — publish-back: `studio/publish-loop.ts` (`spawnPublishOnCommit`, serialized
+  commits, error-isolated, unit-tested) subscribes to the operator `commit` intent and
+  publishes the session's CURRENT authoritative spec via `agent/publish.ts` — the server
+  never writes fixtures (C15). `bin/studio.ts` wires it per session; commit may carry an
+  optional version-of-record `name`.
+- **6c** `a3e7173` — `studio/web/app.html`: the isomorphic wrapper embeds the real framework
+  app (iframe, viewer) and toggles live vs any `list-checkpoints` version of record (each a
+  fresh session seeded via join `seed`). One operator control socket joins the live session
+  with the token and sends steer + commit; the token never enters the iframe URL. Retired
+  the `?session-preview` hack (watch link + printed URLs now point at the wrapper). Verified
+  live in headless Chromium (embed live → list checkpoints → reseed a checkpoint session
+  rendering the seeded spec → operator steer+commit land on the bus).
 
 **Phase 5 — multi-session (realized):**
 - **5a** `4ea1dcc` — `studio/tasks.ts` (pure, unit-tested): `parseManifest` (JSON array |
@@ -79,11 +98,18 @@ flagship e2e + `npm run eval` pass** at every checkpoint below.
   e2e must stay green.
 
 ## Remaining plan (each step = build → verify → commit its own checkpoint)
-- **Phase 6 — isomorphic wrapper + publish-back (NEXT).** One studio app wrapper (`studio/web`)
-  toggling live vs checkpoint-seeded sessions — replace the `?session-preview` convention
-  with real sessions seeded via the join `seed`. Operator-gated `commit` intent →
-  `studio/bin` publishes via `agent/publish.ts` (the server never writes fixtures, C15).
-  Natural home to revisit **3d (the DOM picker)**.
+- **Phase 3d — DOM annotation picker (NEXT, the last deferred slice).** The `annotate` intent
+  + `studio.steer` capability already exist end-to-end (server-ext bus + gate); nothing
+  produces or consumes `annotate` yet. Now that the wrapper (`studio/web/app.html`) provides
+  the iframe app-host, add an operator-convenience picker: click a DOM node in the embedded
+  app → emit an `annotate` intent carrying a stable target ref + note. Consume it by folding
+  annotations into the steered generation context (like `foldSteer`, §8) so a targeted "fix
+  this heading" refines the spec. Cross-origin note: the app iframe is same-origin (served
+  from the same server), so the wrapper can reach into its DOM for the picker. Keep it
+  non-authoritative (C6) and gated on `studio.steer`.
+- **Wrap-up candidates (post-3d).** Fold `chat` intents into a visible operator↔agent
+  transcript; surface `list-checkpoints` mtimes/bytes in the wrapper picker; consider an
+  operator "new session from checkpoint" affordance.
 
 ## How to work
 - Continue checkpoint-by-checkpoint; commit each verified slice.
