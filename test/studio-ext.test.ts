@@ -653,6 +653,31 @@ describe('side-channel intent bus + capability matrix', () => {
     op.ws.close();
   });
 
+  it('records an optional version-of-record name on a commit intent (Phase 6 publish-back)', async () => {
+    const session = 'intent-commit-name';
+    const op = await open();
+    op.send({ t: 'join', session, actor: 'OP', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
+
+    // commit MAY carry a `name` (the checkpoint the operator publishes under); the server
+    // only records it — studio/bin performs the actual publish (C15).
+    op.send({ t: 'commit', session, name: '  release-2  ' });
+    const startT = Date.now();
+    while (studio.intentsFor(session).length < 1 && Date.now() - startT < 5000) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const [intent] = studio.intentsFor(session);
+    expect(intent).toMatchObject({ t: 'commit', actor: 'OP', name: 'release-2' }); // trimmed
+
+    // a bare commit (no name) records no name field — bin falls back to its default.
+    op.send({ t: 'commit', session });
+    while (studio.intentsFor(session).length < 2 && Date.now() - startT < 5000) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect('name' in studio.intentsFor(session)[1]).toBe(false);
+    op.ws.close();
+  });
+
   it('is NON-authoritative: an intent never broadcasts state and never mutates docs (C6)', async () => {
     const session = 'intent-nonauth';
     const a = await open();

@@ -24,6 +24,7 @@ import { start } from '../../server/index';
 import { describeReachable } from '../netinfo';
 import { createStudioExt } from '../server-ext';
 import { spawnAgentForSession, type SteerLoop } from '../steer-loop';
+import { spawnPublishOnCommit, type PublishLoop } from '../publish-loop';
 import { parseManifest, mapWithConcurrency, type StudioTask } from '../tasks';
 import { Harness } from '../../testkit/harness';
 import { startScreencast } from '../../testkit/screencast';
@@ -128,6 +129,7 @@ interface StudioContext {
   // Live handles tracked for shutdown (each session pushes its own).
   screencasts: Array<{ stop(): Promise<void> }>;
   steerLoops: SteerLoop[];
+  publishLoops: PublishLoop[];
 }
 
 /**
@@ -255,15 +257,48 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
   });
   ctx.steerLoops.push(steerLoop);
 
-  // Subscribe to operator steer intents for THIS session (token-gated upstream by the
-  // studio ext capability matrix — only studio.steer holders reach the bus, §5/§10).
+  // Publish-back loop (§10, Phase 6, C15). An operator `commit` intent promotes THIS
+  // session's CURRENT authoritative spec to a git-tracked version of record. The server
+  // never writes fixtures — it records the intent and this subscriber performs the write
+  // via agent/publish.ts. Reading the authoritative spec + writing a file never mutates
+  // authoritative state (C6). Commits are serialized so two rapid ones cannot interleave.
+  const publishLoop = spawnPublishOnCommit({
+    publish: async ({ name }) => {
+      const session = ctx.server.hub.sessions.get(S);
+      if (!session) throw new Error(`session '${S}' is no longer live`);
+      const publishName = name && name.trim() ? name.trim() : rt.task.publishName;
+      const path = await publishFixture({ projectDir: ctx.projectDir, name: publishName, spec: session.spec });
+      return path;
+    },
+    onPublished: (path, { name }) => {
+      slog('info', `operator commit: published version of record -> ${path}`);
+      const publishName = name && name.trim() ? name.trim() : rt.task.publishName;
+      if (publishName === 'baseline') {
+        console.warn(
+          `[studio ${S}] note: commit OVERWROTE the 'baseline' fixture (the served starting ` +
+            `app). Commit under a name to keep the baseline: pass a checkpoint name from the ` +
+            `wrapper, or restore with: git checkout -- ${path}`,
+        );
+      }
+    },
+    onError: (err: any) => slog('error', `commit publish failed: ${err?.message ?? err}`),
+  });
+  ctx.publishLoops.push(publishLoop);
+
+  // Subscribe to operator intents for THIS session (token-gated upstream by the studio
+  // ext capability matrix — steer needs studio.steer, commit needs studio.publish, §5/§10).
   ctx.studio.onIntent((intent) => {
-    if (intent.session !== S || intent.t !== 'steer' || !intent.text) return;
-    slog('info', `steer received: ${JSON.stringify(intent.text.slice(0, 120))}`);
-    steerLoop.steer(intent.text);
+    if (intent.session !== S) return;
+    if (intent.t === 'steer' && intent.text) {
+      slog('info', `steer received: ${JSON.stringify(intent.text.slice(0, 120))}`);
+      steerLoop.steer(intent.text);
+    } else if (intent.t === 'commit') {
+      slog('info', `commit received${intent.name ? ` (name=${intent.name})` : ''} — publishing the current spec…`);
+      publishLoop.commit({ name: intent.name });
+    }
   });
 
-  slog('info', 'watching — send a steer to refine the app.');
+  slog('info', 'watching — send a steer to refine the app, or commit to publish it.');
 }
 
 /** Build the task list: a --tasks manifest, else ONE implicit task from --prompt(-file). */
@@ -389,6 +424,7 @@ async function main(): Promise<void> {
     iterations: args.iterations,
     screencasts: [],
     steerLoops: [],
+    publishLoops: [],
   };
 
   // Long-lived cleanup: abort every steer loop, stop every screencast, close the browser,
@@ -401,6 +437,7 @@ async function main(): Promise<void> {
     stopping = true;
     console.log('\n[studio] shutting down…');
     for (const s of ctx.steerLoops) s.stop(); // abort any in-flight steered generation
+    for (const p of ctx.publishLoops) p.stop(); // ignore any further commits
     for (const s of ctx.screencasts) await s.stop().catch(() => {});
     await harness.close().catch(() => {});
     await server.close().catch(() => {});

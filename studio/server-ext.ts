@@ -66,6 +66,10 @@ export interface StudioIntent {
   // chat/steer/annotate carry free text; annotate also carries a DOM target ref.
   text?: string;
   target?: string;
+  // commit may carry an OPTIONAL version-of-record name the operator is publishing
+  // under (the wrapper's checkpoint field). Absent => studio/bin uses the session's
+  // configured publish name. The publish itself is bin's job, never the server (C15).
+  name?: string;
   // Server receive time (ms epoch) — the bus is ordered by arrival.
   at: number;
 }
@@ -230,6 +234,11 @@ export function createStudioExt(hub: SessionHub): StudioExt {
     if (msg.t === 'annotate') {
       intent.text = text;
       intent.target = msg.target;
+    }
+    // commit optionally names the version of record to publish under; the server only
+    // RECORDS the intent (studio/bin performs the actual publish, C15).
+    if (msg.t === 'commit' && typeof msg.name === 'string' && msg.name.trim()) {
+      intent.name = msg.name.trim();
     }
     recordIntent(intent);
     return true;
