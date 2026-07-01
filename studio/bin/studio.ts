@@ -114,6 +114,11 @@ interface SessionRuntime {
   task: StudioTask;
   token: string;
   agentActor: string;
+  // A runtime FORK (issue #6): an EDITABLE session seeded from a checkpoint AFTER boot.
+  // The seed IS its starting point, so it SKIPS the initial from-prompt generation loop
+  // — it still opens the vouched agent actor + screencast and attaches the steer/commit
+  // loops so the operator can refine + publish it. Absent => an up-front session.
+  fork?: { seed: string };
 }
 
 // ---- shared context every session's runSession() closes over ------------------------
@@ -171,8 +176,19 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
   const screencast = await startScreencast(actor, (dataUrl) => ctx.studio.broadcastFrame(S, dataUrl));
   ctx.screencasts.push(screencast); // tracked for shutdown even if generation throws below
 
+  // A FORK (issue #6) seeds its active spec from a checkpoint via the join `seed` path
+  // (server forkSession → hub.getOrCreate), so it SKIPS the initial from-prompt
+  // generation that would overwrite that seed. It still attaches the steer/commit loops
+  // below so the operator refines + publishes from the seeded starting point.
+  if (rt.fork) {
+    slog(
+      'info',
+      `forked editable session seeded from '${rt.fork.seed}' — steer to refine, commit to publish.`,
+    );
+  }
+
   // Generation loop. Generation errors are LOUD — never exit 0 on failure (§8).
-  for (let iter = 1; iter <= ctx.iterations; iter++) {
+  for (let iter = 1; !rt.fork && iter <= ctx.iterations; iter++) {
     slog('info', `iteration ${iter}/${ctx.iterations}: generating spec…`);
     const result = await generateSpec({
       prompt,
@@ -424,6 +440,36 @@ async function main(): Promise<void> {
     steerLoops: [],
     publishLoops: [],
   };
+
+  // Runtime session-fork (issue #6, §10). When an authenticated operator forks a
+  // checkpoint over /ws, the studio ext mints the new session + its token SYNCHRONOUSLY
+  // and hands us the ForkResult here. The server never runs the harness — WE attach the
+  // fork's own generation/steer/commit loops (runSession) when it is EDITABLE
+  // (`attachLoop`). The fork's agent joins as the server-vouched `agentActor`, so it is
+  // privileged token-free; the operator's secret token stays with the requesting client.
+  studio.onFork((result) => {
+    if (!result.attachLoop || !result.agentActor) return;
+    const forkTask: StudioTask = {
+      id: result.sessionId,
+      label: `fork of ${result.seed}`,
+      prompt:
+        `Continue refining the existing app (seeded from the '${result.seed}' version of ` +
+        `record). Apply the operator's steering and keep everything else intact.`,
+      publish: args.publish,
+      publishName: result.seed, // default commit target = the version of record it forked from
+    };
+    const forkRt: SessionRuntime = {
+      task: forkTask,
+      token: result.token,
+      agentActor: result.agentActor,
+      fork: { seed: result.seed },
+    };
+    void runSession(ctx, forkRt).catch((err) => {
+      console.error(
+        `[studio] fork session '${result.sessionId}' failed: ${err?.message ?? err}`,
+      );
+    });
+  });
 
   // Long-lived cleanup: abort every steer loop, stop every screencast, close the browser,
   // close the server. exitCode is bumped to 1 if ANY session's generation failed, so

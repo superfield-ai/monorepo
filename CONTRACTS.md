@@ -444,9 +444,10 @@ feature behaviour. The seams:
 
 ### Resolution of #6's open_questions (new-session-from-checkpoint)
 
-The runtime session-fork primitive is `StudioExt.forkSession(opts)` in `studio/server-ext.ts`. It is a
-**callable stub**: defined + armed, but NOT wired to any `/ws` frame (that auth/UX is #6). It resolves
-the three open questions:
+The runtime session-fork primitive is `StudioExt.forkSession(opts)` in `studio/server-ext.ts`. The scout
+defined + armed it; issue #6 WIRED it to the `/ws` `{ t: "fork", session, from }` frame (operator-gated in
+`StudioExt.handle`) and to the operator UI (`studio/web/app.html`'s "New editable session" control). It
+resolves the three open questions:
 
 #### Runtime session-fork API
 
@@ -463,14 +464,17 @@ frame, §5/§10): `join.seed` (the checkpoint to seed from) and `join.token` (th
 optionally `vouchActor(sessionId, agentActor)` — all SYNCHRONOUSLY, before any socket can join the new
 session, so the §10 gate is armed with **no unauthenticated privileged-join window**. The token is
 **returned to the requesting (already-authenticated) operator** as a non-authoritative reply frame
-(proposed `{ t: "session-forked", session, seed, token }` sent only to that client) — it is a secret and
-is **never broadcast**. A tokenless privileged join to the fork is downgraded to `watch` exactly as for
-an up-front session.
+(`{ t: "session-forked", session, seed, token }` sent only to that client) — it is a secret and is
+**never broadcast**. A tokenless privileged join to the fork is downgraded to `watch` exactly as for an
+up-front session. The operator UI opens the fork by carrying that token in the parent `app.html` URL only;
+it is never propagated into the embedded (viewer) app iframe (C6/§10).
 
 #### Forked-session generation-loop decision
 
 **Decision: an EDITABLE fork attaches its own generation loop by default; a read-only fork joins
 loop-less.** `forkSession` returns `attachLoop` (default `true`) declaring the intent; `studio/bin`
-acts on it by spawning `spawnAgentForSession` / `runSession` (made runtime-callable) for the fork. The
-server extension NEVER runs the harness — spawning stays in studio/bin, so the fork gets the same
-steer/commit loops as an up-front session without a new authoritative path.
+acts on it via `StudioExt.onFork` — when `attachLoop` is set it calls `runSession` (runtime-callable) for
+the fork, which SKIPS the initial from-prompt generation (the seed IS its starting point) and attaches the
+fork's own agent actor + screencast + steer/commit loops. The server extension NEVER runs the harness —
+spawning stays in studio/bin, so the fork gets the same steer/commit loops as an up-front session without a
+new authoritative path.

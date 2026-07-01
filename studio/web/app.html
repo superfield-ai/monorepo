@@ -44,6 +44,12 @@
         border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px; max-width: 320px;
       }
       header select:hover { border-color: #33507e; }
+      header button#forkBtn {
+        background: #1142b8; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px;
+        font: inherit; font-size: 13px; cursor: pointer;
+      }
+      header button#forkBtn:hover { background: #1650db; }
+      header button#forkBtn:disabled { background: #2a2f3a; color: #6b7280; cursor: not-allowed; }
       header .links { display: flex; gap: 12px; font-size: 13px; margin-left: auto; }
       header a { color: #6ea8fe; text-decoration: none; }
       header a:hover { text-decoration: underline; }
@@ -113,6 +119,12 @@
           <option value="">Live session</option>
         </select>
       </label>
+      <!-- #6: fork the SELECTED checkpoint into a NEW EDITABLE live session (§10.1).
+           Operator-gated (needs the token); inert/disabled without it. -->
+      <button id="forkBtn" type="button"
+              title="Start a new editable, agent-driven session seeded from the selected checkpoint">
+        New editable session
+      </button>
       <span class="links">
         <a id="watchLink" href="#">open watch</a>
         <a id="rawLink" href="#" target="_blank" rel="noopener">open raw app ↗</a>
@@ -201,6 +213,7 @@
       const commitBtn = document.getElementById('commitBtn');
       const annotateNote = document.getElementById('annotateNote');
       const annotateBtn = document.getElementById('annotateBtn');
+      const forkBtn = document.getElementById('forkBtn');
       const oplog = document.getElementById('oplog');
       const chatText = document.getElementById('chatText');
       const chatBtn = document.getElementById('chatBtn');
@@ -316,7 +329,12 @@
         if (typeof cp.mtime === 'number' && isFinite(cp.mtime)) meta.push(formatRelativeTime(cp.mtime));
         if (typeof cp.bytes === 'number' && isFinite(cp.bytes)) meta.push(formatBytes(cp.bytes));
         if (meta.length) opt.textContent += ' — ' + meta.join(', ');
-        // #6 SLOT: attach a fork/new-session affordance keyed on cp.name here.
+        // #6 SLOT: mark this row as a FORKABLE version of record (keyed on cp.name) so
+        // the "New editable session" control can fork the selected checkpoint into a
+        // fresh agent-driven live session (server forkSession, §10.1). The Live row
+        // ('') carries no checkpoint and so is never forkable — you fork a saved version
+        // of record, not the mutable live session. Untrusted name -> data attr only.
+        if (cp.name) opt.dataset.checkpoint = cp.name;
         return opt;
       }
 
@@ -354,6 +372,7 @@
         commitBtn.disabled = !on;
         annotateBtn.disabled = !on;
         chatBtn.disabled = !on; // #4 chat rides the same joined control socket
+        forkBtn.disabled = !on; // forking is operator-gated too (§10.1)
       }
       setControlsEnabled(false);
 
@@ -378,6 +397,22 @@
         'chat-mirror': (msg) => {
           if (typeof msg.text === 'string') appendChat(msg.actor, msg.text);
         },
+        // #6: the server minted a NEW editable session seeded from a checkpoint and sent
+        // its OPERATOR token to us ONLY (a secret, never broadcast, §10.1). Open it as
+        // operator by navigating THIS wrapper to the new session — the token rides the
+        // PARENT app.html url only. The embedded app iframe still joins as a tokenless
+        // viewer (appUrlFor never adds a token), so the token never reaches the
+        // read-only surface (C6/§10).
+        'session-forked': (msg) => {
+          if (!msg || typeof msg.session !== 'string' || typeof msg.token !== 'string') return;
+          const p = new URLSearchParams();
+          p.set('session', msg.session);
+          p.set('actor', actor);
+          p.set('token', msg.token);
+          logLine('ok', 'new editable session ready: ' + msg.session + ' (seed ' + (msg.seed || 'baseline') + ') — opening…');
+          location.href = '/studio/app.html?' + p.toString();
+        },
+        // '<feature frame>': (msg) => { ... }  // <- new DISJOINT branch goes here
       };
       function dispatchSocketMessage(msg) {
         const handler = socketHandlers[msg.t];
@@ -557,6 +592,24 @@
       }
 
       annotateBtn.addEventListener('click', () => { picking ? disarmPicker() : armPicker(); });
+
+      // #6: fork the SELECTED checkpoint into a NEW editable live session (§10.1). The
+      // forkable name comes from the selected option's #6 dataset (the Live row carries
+      // none, so it is not forkable). The server authenticates the fork against our
+      // operator token, mints the new session + its OWN token, and replies
+      // `session-forked` to us only (handled above). We NEVER send our own token in the
+      // fork frame — the socket is already authenticated by the join.
+      forkBtn.addEventListener('click', () => {
+        const opt = pickerEl.selectedOptions && pickerEl.selectedOptions[0];
+        const from = (opt && opt.dataset && opt.dataset.checkpoint) || '';
+        if (!from) {
+          logLine('error', 'select a saved checkpoint to fork into a new editable session');
+          return;
+        }
+        if (send({ t: 'fork', session, from })) {
+          logLine('ok', 'forking a new editable session from ' + from + '…');
+        }
+      });
 
       // ---- boot ------------------------------------------------------------------
       showSource(''); // start on the live session

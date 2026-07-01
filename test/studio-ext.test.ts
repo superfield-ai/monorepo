@@ -575,6 +575,23 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     expect(body).toContain('opt.textContent +=');
   });
 
+  it('#6: serves the fork/new-editable-session control wired to the operator socket (§10.1)', async () => {
+    const body = await (await fetch(`${base}/studio/app.html`)).text();
+    // A gated fork control lives in the header (operator-only; disabled without a token).
+    expect(body).toContain('id="forkBtn"');
+    expect(body).toContain('forkBtn.disabled = !on'); // gated with steer/commit
+    // The #6 SLOT of buildCheckpointOption stamps the forkable checkpoint on the option row.
+    expect(body).toContain('opt.dataset.checkpoint = cp.name');
+    // Clicking fork emits a `fork` frame (from the selected version of record) through send().
+    expect(body).toMatch(/send\(\{\s*t:\s*'fork'/);
+    // A DISJOINT dispatch branch handles the server's session-forked reply.
+    expect(body).toContain("'session-forked':");
+    // SECURITY (§10): the fork's minted token opens the NEW session in the PARENT url only —
+    // it must NEVER be appended to the embedded (viewer) app iframe URL.
+    expect(body).toContain("location.href = '/studio/app.html?'");
+    expect(body).not.toMatch(/index\.html[^'"`]*token/);
+  });
+
   it('rejects a traversal escape out of the studio mount (C5)', async () => {
     // %2e%2e%2f = ../  — the leading `..` segments are stripped, so the request is
     // neutralized to a within-mount miss (never the repo's real package.json).
@@ -1054,5 +1071,122 @@ describe('runtime session-fork seam (forkSession — resolves #6)', () => {
     const st2 = await waitFrame(ok, (f) => f.t === 'state');
     expect(st2.presence).toContain('OPER');
     ok.ws.close();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Issue #6 — the WIRED /ws fork request path (new editable session from a checkpoint,
+// CONTRACTS §10.1). The scout above tested the forkSession PRIMITIVE directly; these
+// tests exercise the FEATURE: an authenticated operator sends a `fork` frame, the
+// server mints the new session + its token synchronously, replies `session-forked`
+// to that operator ONLY, and notifies in-process subscribers (studio/bin). The
+// security invariants: forking is operator-gated (studio.publish); a tokenless/
+// downgraded client cannot fork; the minted token gates the new session's privileged
+// joins with NO unauthenticated window.
+// ----------------------------------------------------------------------------
+describe('#6 wired /ws fork request path (new editable session from a checkpoint, §10.1)', () => {
+  it('an authenticated operator forks a checkpoint: session-forked reply, new tokened session with seed=<checkpoint> in listSessions, tokenless privileged join downgraded to watch', async () => {
+    const base = 'fork-ws-base';
+    // Authenticated operator on the (untokened) base session: the role is honored, so it
+    // holds studio.publish and may fork. (In production the base session is itself
+    // tokened; the fork gate is the same capability check either way.)
+    const op = await open();
+    op.send({ t: 'join', session: base, actor: 'OP', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
+
+    // Fork from a real, non-baseline version of record so the seed plumbing carries a
+    // distinct ref end to end (nav-surface is a loadable fixture in the active project).
+    op.send({ t: 'fork', session: base, from: 'nav-surface' });
+    const forked = await waitFrame(op, (f) => f.t === 'session-forked');
+    expect(typeof forked.session).toBe('string');
+    expect(forked.session).not.toBe(base);
+    expect(forked.seed).toBe('nav-surface'); // seeded from the requested checkpoint (C6-guarded)
+    expect(typeof forked.token).toBe('string');
+    expect(forked.token.length).toBeGreaterThan(0);
+
+    // The new session is registered WITH a token (its privileged joins are gated)...
+    expect(studio.hasToken(forked.session)).toBe(true);
+    // ...and surfaces in the live registry with seed=<checkpoint>.
+    const sessions = await querySessions();
+    const row = sessions.find((s: any) => s.id === forked.session);
+    expect(row).toBeTruthy();
+    expect(row.seed).toBe('nav-surface');
+
+    // SECURITY (§10): a tokenless privileged join to the fork is DOWNGRADED to watch —
+    // there is no unauthenticated privileged-join window (the token was armed before the
+    // reply was ever sent).
+    const intruder = await open();
+    intruder.send({ t: 'join', session: forked.session, actor: 'NOTOK', role: 'operator' });
+    const stI = await waitFrame(intruder, (f) => f.t === 'state');
+    expect(stI.presence).not.toContain('NOTOK'); // downgraded → excluded from presence
+    intruder.frames.length = 0;
+    intruder.send({ t: 'spec-op', session: forked.session, spec: distinctSpec(navSurface, 'fork-hijack') });
+    const denied = await waitFrame(intruder, (f) => f.t === 'denied');
+    expect(denied.op).toBe('spec-op'); // denied against the downgraded watch role
+
+    // ...but the operator that presents the RETURNED token keeps the operator role.
+    const authed = await open();
+    authed.send({ t: 'join', session: forked.session, actor: 'AUTHED', role: 'operator', token: forked.token });
+    const stA = await waitFrame(authed, (f) => f.t === 'state');
+    expect(stA.presence).toContain('AUTHED');
+
+    op.ws.close();
+    intruder.ws.close();
+    authed.ws.close();
+  });
+
+  it('SECURITY: a tokenless (downgraded) client cannot fork — the request is DENIED and no session leaks', async () => {
+    const base = 'fork-ws-tokened';
+    studio.registerToken(base, TOKEN);
+    // An operator claim WITHOUT the token on a tokened session is downgraded to watch,
+    // which holds no studio.publish capability — so it may not fork.
+    const w = await open();
+    w.send({ t: 'join', session: base, actor: 'WATCHER', role: 'operator' });
+    await waitFrame(w, (f) => f.t === 'state');
+
+    w.frames.length = 0;
+    w.send({ t: 'fork', session: base, from: 'nav-surface' });
+    const denied = await waitFrame(w, (f) => f.t === 'denied');
+    expect(denied.op).toBe('fork');
+    expect(String(denied.reason)).toMatch(/studio\.publish/);
+    // no session-forked (and thus no secret token) was ever sent to the unauthorized client.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(w.frames.find((f: any) => f.t === 'session-forked')).toBeUndefined();
+    w.ws.close();
+  });
+
+  it('a fork frame without `from` is rejected loudly (no silent default)', async () => {
+    const op = await open();
+    op.send({ t: 'join', session: 'fork-ws-nofrom', actor: 'OP', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
+    op.frames.length = 0;
+    op.send({ t: 'fork', session: 'fork-ws-nofrom' });
+    const err = await waitFrame(op, (f) => f.t === 'error');
+    expect(String(err.reason)).toMatch(/from/);
+    op.ws.close();
+  });
+
+  it('notifies onFork subscribers (studio/bin) with the ForkResult so the fork attaches its own loop', async () => {
+    const got: any[] = [];
+    const unsub = studio.onFork((r) => got.push(r));
+    const op = await open();
+    op.send({ t: 'join', session: 'fork-ws-notify', actor: 'OP', role: 'operator' });
+    await waitFrame(op, (f) => f.t === 'state');
+
+    op.send({ t: 'fork', session: 'fork-ws-notify', from: 'baseline' });
+    const forked = await waitFrame(op, (f) => f.t === 'session-forked');
+
+    const startT = Date.now();
+    while (!got.length && Date.now() - startT < 5000) await new Promise((r) => setTimeout(r, 20));
+    expect(got).toHaveLength(1);
+    expect(got[0].sessionId).toBe(forked.session);
+    expect(got[0].attachLoop).toBe(true); // an editable fork attaches a loop by default
+    // the fork gets its OWN minted+vouched agent actor (privileged token-free) for its loop.
+    expect(typeof got[0].agentActor).toBe('string');
+    expect(got[0].agentActor.length).toBeGreaterThan(0);
+    expect(studio.isVouched(forked.session, got[0].agentActor)).toBe(true);
+
+    unsub();
+    op.ws.close();
   });
 });
