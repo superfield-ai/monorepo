@@ -413,3 +413,59 @@ The same modules are importable as a **library**; `studio/bin/studio.ts` is the 
   seeded by a chosen version of record — open a fresh session to seed from the published fixture; earlier
   versions = seed from a `git checkout` (or pick via `list-checkpoints`). Nothing is written to a
   project's fixtures until the agent completes.
+
+## 10.1 Operator studio interactions — integration seams (issue #8 dev-scout)
+
+Five gated operator-panel features (#2 DOM picker producer, #3 annotate→steer consumer, #4 chat
+transcript, #5 checkpoint mtime/size render, #6 new-session-from-checkpoint) share three hot files.
+This scout cut behaviour-preserving **seams** so they extend DISJOINT surfaces in parallel — no new
+feature behaviour. The seams:
+
+- **Operator panel (`studio/web/app.html`).** The single shared `send()` contract is unchanged.
+  DISJOINT per-feature mount containers live inside `<aside id="ops">`: `#ops-annotate` (#2) and
+  `#ops-transcript` (#4) — each feature appends only to its own node. A single socket onmessage
+  **dispatch** (`socketHandlers` keyed by `msg.t`, routed by `dispatchSocketMessage`) has a documented
+  extension point for a new disjoint branch (#4 mirrored chat). `buildCheckpointOption(cp)` is extracted
+  from `renderCheckpoints` so #5 (extend the label with mtime/size) and #6 (a per-row fork control)
+  extend disjoint parts of one option row.
+- **Intent dispatch (`studio/intent-dispatch.ts`).** `studio/bin/studio.ts`'s former inline `onIntent`
+  closure is now `dispatchStudioIntent(intent, { session, steerLoop, publishLoop, log })`: a single
+  documented switch over `intent.t` (steer → `steerLoop.steer`, commit → `publishLoop.commit`, unchanged)
+  with a behaviour-preserving `annotate` slot for #3. Unit-testable offline with fake loops.
+- **Client-mirror (`studio/server-ext.ts`).** `broadcastToClients(sessionId, frame)` relays a
+  NON-authoritative frame to joined clients and HARD-refuses an authoritative `state` frame (C6). A
+  documented `recordIntent → client-mirror` extension point lets #4 mirror recorded chat intents. It
+  NEVER broadcasts authoritative state.
+
+### Resolution of #6's open_questions (new-session-from-checkpoint)
+
+The runtime session-fork primitive is `StudioExt.forkSession(opts)` in `studio/server-ext.ts`. It is a
+**callable stub**: defined + armed, but NOT wired to any `/ws` frame (that auth/UX is #6). It resolves
+the three open questions:
+
+#### Runtime session-fork API
+
+A forked session is a **normal seeded session created after boot**. `forkSession({ from })` calls the
+framework's own `hub.getOrCreate(sessionId, from)`, reusing the SAME containment-guarded seed plumbing a
+join `seed` uses: the active spec is seeded from the named version-of-record, with a LOUD baseline
+fallback on miss/escape and the baseline **authority floor** regardless of the seed (C6). No second
+authoritative write path and no second socket are introduced. Additive wire fields (already on the join
+frame, §5/§10): `join.seed` (the checkpoint to seed from) and `join.token` (the fork's secret).
+
+#### Runtime token minting & delivery
+
+`forkSession` mints the fork's token (`randomBytes`), calls `registerToken(sessionId, token)`, and
+optionally `vouchActor(sessionId, agentActor)` — all SYNCHRONOUSLY, before any socket can join the new
+session, so the §10 gate is armed with **no unauthenticated privileged-join window**. The token is
+**returned to the requesting (already-authenticated) operator** as a non-authoritative reply frame
+(proposed `{ t: "session-forked", session, seed, token }` sent only to that client) — it is a secret and
+is **never broadcast**. A tokenless privileged join to the fork is downgraded to `watch` exactly as for
+an up-front session.
+
+#### Forked-session generation-loop decision
+
+**Decision: an EDITABLE fork attaches its own generation loop by default; a read-only fork joins
+loop-less.** `forkSession` returns `attachLoop` (default `true`) declaring the intent; `studio/bin`
+acts on it by spawning `spawnAgentForSession` / `runSession` (made runtime-callable) for the fork. The
+server extension NEVER runs the harness — spawning stays in studio/bin, so the fork gets the same
+steer/commit loops as an up-front session without a new authoritative path.

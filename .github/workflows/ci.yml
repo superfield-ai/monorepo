@@ -1,0 +1,53 @@
+# CI — the repository's test-executing gate.
+#
+# Until now "CI" was the local suite only; the deterministic merge gate
+# (merge-ready.sh) requires at least one green check, and the test-coverage policy
+# (skills/_shared/test-coverage-policy.md, invariant #4) requires a *test-executing*
+# job for every language present. This workflow provides exactly that for the
+# TypeScript-run-by-bun stack: it type-checks AND runs the full vitest suite (which
+# executes real runtime behaviour — the server, the Playwright harness, cross-actor
+# journeys, and the CONTRACTS.md seam grep in test/contracts-seams.test.ts).
+#
+# CI_CLASS: test (executes the diff; a required context for branch protection).
+# The runner convention makes "0 tests collected" RED: vitest.config.js sets
+# passWithNoTests:false, so exit 0 always implies >0 tests ran (invariant #2).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # The vitest suite drives a real headless Chromium via the Playwright harness
+      # (testkit/harness.ts) — install the browser + its OS deps so those tests
+      # actually execute in CI (not skip). LLM is forced off (SF_LLM_PROVIDER=off in
+      # vitest.config.js) so the suite is deterministic and keyless.
+      - name: Install Playwright Chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Typecheck (tsc --noEmit, must be clean)
+        run: bunx tsc --noEmit
+
+      # passWithNoTests:false in vitest.config.js => "no tests collected" is RED, so a
+      # green here is real evidence the diff was exercised (test-coverage invariant #2).
+      - name: Test (vitest run, >0 tests executed)
+        run: bunx vitest run

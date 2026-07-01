@@ -20,6 +20,7 @@
 
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 import { isAllowed, type Client } from '../server/session';
 import type { HubExtension, JoinContext, SessionHub } from '../server/hub';
@@ -51,6 +52,45 @@ export interface CheckpointMeta {
 // seed data and the canned Agent-A nav surface. Everything else under a project's
 // fixtures dir is a version-of-record a fresh session can be seeded from.
 const SCAFFOLDING = new Set(['seed.json', 'nav-surface.json']);
+
+// ---- runtime session-fork seam (issue #8 scout — resolves #6's open_questions) ----
+//
+// What #6 (new-session-from-checkpoint) needs and this scout DEFINES + STUBS. It is a
+// callable primitive (`forkSession`), NOT a wired feature: no `/ws` frame triggers it
+// yet (that auth/UX wiring is #6). Behaviour is therefore unchanged until #6 wires it.
+
+/** Options for {@link StudioExt.forkSession}. */
+export interface ForkSessionOptions {
+  // The version-of-record (checkpoint) name to seed the new session's active spec from.
+  // Flows through the SAME containment-guarded seed plumbing a join `seed` uses; a
+  // miss/escape falls back LOUDLY to baseline (C6 — the authority floor stays baseline).
+  from: string;
+  // Optional explicit new session id; a unique one is derived from `from` if absent.
+  sessionId?: string;
+  // Optional agent actor to server-vouch on the new session (so the forked session's
+  // OWN agent is privileged token-free, exactly like the up-front sessions in main()).
+  agentActor?: string;
+  // Whether the forked EDITABLE session should attach a generation loop (see the
+  // decision recorded in CONTRACTS §10). This module only DECLARES the intent; spawning
+  // the loop is studio/bin's job. Defaults to true (an editable fork is agent-driven).
+  attachLoop?: boolean;
+}
+
+/** Result of a {@link StudioExt.forkSession} — the operator client receives this. */
+export interface ForkResult {
+  // The new (now-live) session id, registered in listSessions().
+  sessionId: string;
+  // The version-of-record the new session was actually seeded from (baseline on a
+  // LOUD fallback), read back off the framework Session (never the requested string).
+  seed: string;
+  // The freshly minted per-session token gating its privileged roles (§10). Delivered
+  // to the REQUESTING operator as a non-authoritative reply — never broadcast (secret).
+  token: string;
+  // The vouched agent actor id, or null if none was requested.
+  agentActor: string | null;
+  // Whether studio/bin should attach a generation loop to this fork (the §10 decision).
+  attachLoop: boolean;
+}
 
 // ---- side-channel intents (CONTRACTS §5/§10, Phase 3) ------------------------
 
@@ -140,6 +180,14 @@ export interface StudioExt extends HubExtension {
   broadcastAgentStream(sessionId: string, kind: 'cot' | 'token', text: string): void;
   // Structured agent/driver log line (generation lifecycle, errors), same fan-out.
   broadcastAgentLog(sessionId: string, level: string, text: string): void;
+  // Client-mirror seam (issue #8, for #4): relay a NON-authoritative frame to every
+  // joined client of a session. HARD-refuses an authoritative `state` frame (C6). Used
+  // to mirror recorded chat intents to clients without any authoritative mutation.
+  broadcastToClients(sessionId: string, frame: Record<string, any>): void;
+  // Runtime session-fork seam (issue #8, resolves #6): create a NEW seeded session
+  // after boot + mint/register its token (+ optional agent vouch). Callable primitive;
+  // no /ws frame triggers it yet (that is #6's feature). See CONTRACTS §10.
+  forkSession(opts: ForkSessionOptions): ForkResult;
   listSessions(): SessionMeta[];
   listCheckpoints(): CheckpointMeta[];
   // Subscribe to side-channel intents as they arrive (the steer loop / publish-back
@@ -186,6 +234,12 @@ export function createStudioExt(hub: SessionHub): StudioExt {
         /* a faulty subscriber must never break the bus or other subscribers */
       }
     }
+    // CLIENT-MIRROR EXTENSION POINT (issue #8 seam, for #4). A chat-transcript feature
+    // mirrors a NON-authoritative chat intent back to joined clients HERE, e.g.:
+    //   if (intent.t === 'chat') broadcastToClients(intent.session,
+    //     { t: 'chat-mirror', session: intent.session, actor: intent.actor, text: intent.text });
+    // It must NEVER broadcast an authoritative `state`/`frame` (C6) — broadcastToClients
+    // enforces that. Left UN-WIRED by the scout: enabling it is #4's feature behaviour.
   };
 
   /**
@@ -435,6 +489,75 @@ export function createStudioExt(hub: SessionHub): StudioExt {
           /* a dead connection is reaped on its own close event */
         }
       }
+    },
+
+    /**
+     * Client-mirror seam (issue #8, for #4): relay a NON-authoritative frame to EVERY
+     * joined client of a session. This is the primitive #4 uses to mirror a recorded
+     * chat intent back to clients (a `chat-mirror` frame) — deliberately fanning out to
+     * all roles like agent telemetry, since chat is already public (§8).
+     *
+     * C6 HARD GUARD: only server/session.ts may broadcast the authoritative `state`
+     * frame (gated against the frozen baseline). A mirror that carried `state` would be
+     * a false authority, so this REFUSES it LOUDLY (throws) rather than silently letting
+     * it through. Server-originated telemetry only; never an op, never authoritative.
+     * No-op if the session does not exist.
+     */
+    broadcastToClients(sessionId: string, frame: Record<string, any>): void {
+      if (frame && frame.t === 'state') {
+        throw new Error('client-mirror: refusing to broadcast an authoritative `state` frame (C6)');
+      }
+      const session = hub.sessions.get(sessionId);
+      if (!session) return;
+      for (const c of session.clients) {
+        try {
+          c.send(frame);
+        } catch {
+          /* a dead connection is reaped on its own close event */
+        }
+      }
+    },
+
+    /**
+     * Runtime session-fork seam (issue #8 — resolves #6's three open_questions). A
+     * callable primitive that creates a NEW seeded session AFTER boot (today all
+     * sessions are minted up-front in main()) and arms its authentication:
+     *
+     *   (a) SESSION CREATION — reuses the SAME seed plumbing a join uses
+     *       (hub.getOrCreate(id, from)): the active spec is seeded from the named
+     *       version-of-record, containment-guarded, with a LOUD baseline fallback and
+     *       the baseline authority FLOOR regardless of the seed (C6). No new
+     *       authoritative write path is added.
+     *   (b) TOKEN MINTING/DELIVERY — mints the fork's token and registers it (+ vouches
+     *       its agent actor) SYNCHRONOUSLY here, before any socket can join the new
+     *       session, so the §10 gate is armed with no unauthenticated privileged-join
+     *       window. The token is RETURNED to the (already-authenticated) requesting
+     *       operator as a non-authoritative reply — never broadcast (it is a secret).
+     *   (c) GENERATION-LOOP DECISION — an editable fork attaches its own generation loop
+     *       by default (`attachLoop`); studio/bin spawns it. This module never runs the
+     *       harness. See CONTRACTS §10 "Forked-session generation-loop decision".
+     *
+     * NOT wired to any /ws frame by the scout (that auth/UX is #6): callable + tests only.
+     */
+    forkSession(opts: ForkSessionOptions): ForkResult {
+      if (!opts || typeof opts.from !== 'string' || !opts.from) {
+        throw new Error('forkSession: `from` (a version-of-record / checkpoint name) is required');
+      }
+      const sessionId =
+        typeof opts.sessionId === 'string' && opts.sessionId
+          ? opts.sessionId
+          : `${opts.from}-fork-${randomBytes(4).toString('hex')}`;
+      // (a) create the seeded session via the framework's own seed path.
+      const session = hub.getOrCreate(sessionId, opts.from);
+      // (b) mint + register the token BEFORE any join can reach this session (§10).
+      const token = randomBytes(24).toString('hex');
+      this.registerToken(sessionId, token);
+      const agentActor =
+        typeof opts.agentActor === 'string' && opts.agentActor ? opts.agentActor : null;
+      if (agentActor) this.vouchActor(sessionId, agentActor);
+      // (c) declare the generation-loop decision (studio/bin acts on it).
+      const attachLoop = opts.attachLoop ?? true;
+      return { sessionId, seed: session.seedName, token, agentActor, attachLoop };
     },
 
     /**

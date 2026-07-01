@@ -92,4 +92,27 @@ describe('Store join frame — seed + token wire fields (§5/§10)', () => {
     expect('seed' in frame).toBe(false);
     expect('token' in frame).toBe(false);
   });
+
+  // Issue #8 scout — the runtime-forked seeded session join seam (#6). A fork is a NEW
+  // session (server-ext forkSession) that the operator client joins with the checkpoint
+  // as `seed` AND the freshly minted per-session `token`. This pins the exact join frame
+  // #6 implements against: seed=<checkpoint> + operator token, carried by the SAME store
+  // join path — no new client transport.
+  it('carries a runtime-forked session join: seed=<checkpoint> + operator token (#6 seam)', async () => {
+    const frame = await joinFrameFor({
+      session: 'studio--fork-abcd',
+      actor: 'you',
+      role: 'operator',
+      seedRef: 'v2', // the checkpoint the fork was seeded from
+      token: 'forked-session-token',
+    });
+    expect(frame).toMatchObject({
+      t: 'join',
+      session: 'studio--fork-abcd',
+      actor: 'you',
+      role: 'operator',
+      seed: 'v2',
+      token: 'forked-session-token',
+    });
+  });
 });

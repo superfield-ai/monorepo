@@ -123,6 +123,17 @@
           <button id="commitBtn" class="commit" type="button">Commit live app</button>
           <div class="hint">Publishes the LIVE session's current app to the project fixtures (studio.publish, C15). Blank name overwrites <code>baseline</code>. The server never writes — studio/bin does.</div>
         </div>
+        <!--
+          DISJOINT per-feature mount slots (issue #8 operator-panel seam). Each gated
+          operator-interaction feature owns EXACTLY ONE container and appends only to
+          it, so parallel features never edit each other's markup or the shared steer/
+          commit groups above. Add a new feature's slot as a new empty sibling here.
+            #ops-annotate   -> #2 DOM picker / annotate producer surface
+            #ops-transcript -> #4 operator<->agent chat transcript
+          Empty + inert until a feature mounts into it (no behaviour today).
+        -->
+        <div class="group feature-slot" id="ops-annotate"></div>
+        <div class="group feature-slot" id="ops-transcript"></div>
         <div class="oplog" id="oplog" aria-live="polite"></div>
       </aside>
     </div>
@@ -193,6 +204,20 @@
 
       pickerEl.addEventListener('change', () => showSource(pickerEl.value));
 
+      // Per-option builder for the source picker (issue #8 seam). Owns the DISJOINT
+      // parts of ONE checkpoint <option> row: today just value + label textContent.
+      // #5 extends the LABEL (append mtime/size to textContent); #6 hangs a fork /
+      // new-session control off the SAME row — each feature touches its own part, so
+      // they extend this builder without colliding. Untrusted names -> textContent only.
+      function buildCheckpointOption(cp) {
+        const opt = document.createElement('option');
+        opt.value = cp.name;
+        opt.textContent = cp.name + (cp.name === 'baseline' ? ' (baseline)' : '');
+        // #5 SLOT: append checkpoint mtime/size to opt.textContent here.
+        // #6 SLOT: attach a fork/new-session affordance keyed on cp.name here.
+        return opt;
+      }
+
       // Populate the picker from {t:"checkpoint-list"} (§5, read-only). Preserves the
       // current selection; untrusted names -> textContent + value only.
       function renderCheckpoints(list) {
@@ -207,10 +232,7 @@
         pickerEl.appendChild(liveOpt);
         for (const cp of rows) {
           if (!cp || typeof cp.name !== 'string') continue;
-          const opt = document.createElement('option');
-          opt.value = cp.name;
-          opt.textContent = cp.name + (cp.name === 'baseline' ? ' (baseline)' : '');
-          pickerEl.appendChild(opt);
+          pickerEl.appendChild(buildCheckpointOption(cp));
         }
         // Restore selection if it still exists.
         if ([...pickerEl.options].some((o) => o.value === current)) pickerEl.value = current;
@@ -231,6 +253,28 @@
       }
       setControlsEnabled(false);
 
+      // ---- single socket onmessage dispatch (issue #8 seam) ----------------------
+      // ONE place every inbound control frame is routed, keyed by msg.t. Each feature
+      // adds a DISJOINT branch here (a new msg.t -> handler entry) without editing any
+      // existing branch. Existing branches (checkpoint-list / denied / error / agent-log)
+      // are unchanged. EXTENSION POINT: #4 adds a mirrored-chat branch that appends to
+      // #ops-transcript; any future intent-driven client frame adds its own key.
+      const socketHandlers = {
+        'checkpoint-list': (msg) => renderCheckpoints(msg.checkpoints),
+        'denied': (msg) => logLine('error', 'denied: ' + (msg.op || '') + ' — ' + (msg.reason || '')),
+        'error': (msg) => logLine('error', 'error: ' + (msg.reason || '')),
+        'agent-log': (msg) => {
+          if (typeof msg.text === 'string') {
+            logLine(msg.level === 'error' ? 'error' : msg.level === 'info' ? 'ok' : '', msg.text);
+          }
+        },
+        // '<feature frame>': (msg) => { ... }  // <- new DISJOINT branch goes here (#4, …)
+      };
+      function dispatchSocketMessage(msg) {
+        const handler = socketHandlers[msg.t];
+        if (handler) handler(msg);
+      }
+
       function connect() {
         const socket = new WebSocket(wsUrl);
         ws = socket;
@@ -249,11 +293,10 @@
           let msg;
           try { msg = JSON.parse(ev.data); } catch { return; }
           if (!msg || typeof msg !== 'object') return;
-          if (msg.t === 'checkpoint-list') renderCheckpoints(msg.checkpoints);
-          // Surface refusals so a wrong/absent token is obvious (not a silent no-op).
-          else if (msg.t === 'denied') logLine('error', 'denied: ' + (msg.op || '') + ' — ' + (msg.reason || ''));
-          else if (msg.t === 'error') logLine('error', 'error: ' + (msg.reason || ''));
-          else if (msg.t === 'agent-log' && typeof msg.text === 'string') logLine(msg.level === 'error' ? 'error' : msg.level === 'info' ? 'ok' : '', msg.text);
+          // Route through the single dispatch (checkpoint-list populates the picker;
+          // denied/error surface refusals so a wrong/absent token is never a silent
+          // no-op; agent-log tails the oplog).
+          dispatchSocketMessage(msg);
         });
         socket.addEventListener('close', () => {
           joined = false;

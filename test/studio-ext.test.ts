@@ -26,6 +26,7 @@ import { start } from '../server/index';
 import { Session } from '../server/session';
 import { SessionHub } from '../server/hub';
 import { createStudioExt, type StudioExt } from '../studio/server-ext';
+import { dispatchStudioIntent } from '../studio/intent-dispatch';
 
 const fixturesDir = fileURLToPath(
   new URL('../examples/markdown-editor/tests/fixtures/', import.meta.url),
@@ -527,6 +528,25 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     expect(body).not.toMatch(/index\.html[^'"`]*token/);
   });
 
+  it('exposes the issue #8 operator-panel seams (shared send, disjoint mounts, dispatch, option builder)', async () => {
+    const body = await (await fetch(`${base}/studio/app.html`)).text();
+    // The single shared send() contract is kept (all features emit through it).
+    expect(body).toContain('function send(');
+    // DISJOINT per-feature mount containers inside <aside id="ops"> (#2 + #4).
+    expect(body).toContain('id="ops-annotate"');
+    expect(body).toContain('id="ops-transcript"');
+    // A single socket onmessage dispatch keyed by msg.t with an extension point.
+    expect(body).toContain('const socketHandlers');
+    expect(body).toContain('function dispatchSocketMessage');
+    expect(body).toContain('dispatchSocketMessage(msg)');
+    // The existing branches remain reachable through the dispatch table (behaviour kept).
+    expect(body).toContain("'checkpoint-list':");
+    expect(body).toContain("'agent-log':");
+    // The extracted per-option builder seam (#5 label, #6 fork control extend it).
+    expect(body).toContain('function buildCheckpointOption');
+    expect(body).toContain('buildCheckpointOption(cp)');
+  });
+
   it('rejects a traversal escape out of the studio mount (C5)', async () => {
     // %2e%2e%2f = ../  — the leading `..` segments are stripped, so the request is
     // neutralized to a within-mount miss (never the repo's real package.json).
@@ -839,5 +859,173 @@ describe('side-channel intent bus + capability matrix', () => {
     const err = await waitFrame(c, (f) => f.t === 'error');
     expect(err.reason).toBe('not-joined');
     c.ws.close();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Issue #8 scout — the operator-intent dispatch seam (studio/intent-dispatch.ts).
+// The routing extracted from studio/bin/studio.ts's onIntent closure, driven OFFLINE
+// with fake steer/publish loops (no server, no browser, no model). Proves the routing
+// is behaviour-preserving (steer -> steerLoop.steer once, commit -> publishLoop.commit
+// once) and that new intent types have a defined-but-inert slot (#3 annotate).
+// Loud: a routing regression FAILS here; there is no skip path.
+// ----------------------------------------------------------------------------
+describe('operator-intent dispatch seam (dispatchStudioIntent)', () => {
+  function fakes() {
+    const calls = { steer: [] as string[], commit: [] as any[] };
+    const steerLoop = {
+      steer: (t: string) => calls.steer.push(t),
+      stop: () => {},
+      idle: () => Promise.resolve(),
+    };
+    const publishLoop = {
+      commit: (a?: { name?: string }) => calls.commit.push(a),
+      stop: () => {},
+      idle: () => Promise.resolve(),
+    };
+    return { calls, steerLoop, publishLoop };
+  }
+
+  it('routes a steer intent to steerLoop.steer exactly once (unchanged)', () => {
+    const { calls, steerLoop, publishLoop } = fakes();
+    dispatchStudioIntent(
+      { t: 'steer', session: 'S', actor: 'OP', text: 'use a tree', at: 1 },
+      { session: 'S', steerLoop: steerLoop as any, publishLoop: publishLoop as any },
+    );
+    expect(calls.steer).toEqual(['use a tree']);
+    expect(calls.commit).toHaveLength(0);
+  });
+
+  it('routes a commit intent to publishLoop.commit exactly once with the name (unchanged)', () => {
+    const { calls, steerLoop, publishLoop } = fakes();
+    dispatchStudioIntent(
+      { t: 'commit', session: 'S', actor: 'OP', name: 'v2', at: 2 },
+      { session: 'S', steerLoop: steerLoop as any, publishLoop: publishLoop as any },
+    );
+    expect(calls.commit).toEqual([{ name: 'v2' }]);
+    expect(calls.steer).toHaveLength(0);
+  });
+
+  it('ignores an intent for a DIFFERENT session (per-session subscription)', () => {
+    const { calls, steerLoop, publishLoop } = fakes();
+    dispatchStudioIntent(
+      { t: 'steer', session: 'OTHER', actor: 'OP', text: 'x', at: 3 },
+      { session: 'S', steerLoop: steerLoop as any, publishLoop: publishLoop as any },
+    );
+    expect(calls.steer).toHaveLength(0);
+    expect(calls.commit).toHaveLength(0);
+  });
+
+  it('has a defined slot for a NEW intent branch (#3 annotate) that is a no-op today', () => {
+    const { calls, steerLoop, publishLoop } = fakes();
+    // annotate is a recognized intent with a dispatch case; today it neither steers nor
+    // commits (behaviour-preserving) — #3 folds it into a steer in that same slot.
+    expect(() =>
+      dispatchStudioIntent(
+        { t: 'annotate', session: 'S', actor: 'OP', target: '#h2', text: 'note', at: 4 },
+        { session: 'S', steerLoop: steerLoop as any, publishLoop: publishLoop as any },
+      ),
+    ).not.toThrow();
+    expect(calls.steer).toHaveLength(0);
+    expect(calls.commit).toHaveLength(0);
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Issue #8 scout — the client-mirror broadcast seam (server-ext broadcastToClients).
+// #4 mirrors recorded chat intents to joined clients as a NON-authoritative frame.
+// This asserts the primitive reaches joined clients AND hard-refuses an authoritative
+// `state` frame (C6) — it can never become a state mutation path.
+// ----------------------------------------------------------------------------
+describe('client-mirror broadcast seam (broadcastToClients)', () => {
+  it('mirrors a NON-authoritative frame to every joined client without a state broadcast (C6)', async () => {
+    const session = 'mirror-ok';
+    const op = await open();
+    const w = await open();
+    op.send({ t: 'join', session, actor: 'OP', role: 'operator' });
+    w.send({ t: 'join', session, actor: 'WX', role: 'watch' });
+    await waitFrame(op, (f) => f.t === 'state');
+    await waitFrame(w, (f) => f.t === 'state');
+
+    op.frames.length = 0;
+    w.frames.length = 0;
+    studio.broadcastToClients(session, { t: 'chat-mirror', session, actor: 'OP', text: 'hi all' });
+
+    const a = await waitFrame(op, (f) => f.t === 'chat-mirror');
+    const b = await waitFrame(w, (f) => f.t === 'chat-mirror');
+    expect(a).toMatchObject({ t: 'chat-mirror', text: 'hi all', session });
+    expect(b).toMatchObject({ t: 'chat-mirror', text: 'hi all' });
+    // no authoritative state frame was produced by the mirror.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(op.frames.find((f: any) => f.t === 'state')).toBeUndefined();
+    expect(w.frames.find((f: any) => f.t === 'state')).toBeUndefined();
+
+    op.ws.close();
+    w.ws.close();
+  });
+
+  it('HARD-refuses to mirror an authoritative `state` frame (C6)', () => {
+    expect(() => studio.broadcastToClients('mirror-ok', { t: 'state', spec: {} })).toThrow(/state/);
+  });
+
+  it('is a no-op for an unknown session (does not throw)', () => {
+    expect(() => studio.broadcastToClients('no-such-session', { t: 'chat-mirror' })).not.toThrow();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Issue #8 scout — the runtime session-fork seam (server-ext forkSession), resolving
+// #6's open_questions. A fork is a normal seeded session created AFTER boot whose token
+// is minted+registered synchronously (§10: no unauthenticated privileged-join window).
+// Asserts: (1) it registers a NEW seeded session that appears in listSessions with
+// seed=<checkpoint>; (2) its privileged role is token-gated — a tokenless privileged
+// claim downgrades to watch, the minted token is honored.
+// ----------------------------------------------------------------------------
+describe('runtime session-fork seam (forkSession — resolves #6)', () => {
+  it('registers a new seeded session (seed=<checkpoint>) + mints/vouches its auth', () => {
+    // Fork from a non-baseline version-of-record so the seed plumbing is proven to carry
+    // a distinct ref through hub.getOrCreate (the shared server uses the example fixtures).
+    const r = studio.forkSession({ from: 'nav-surface', agentActor: 'FORK-AGENT' });
+    expect(r.sessionId).toMatch(/^nav-surface-fork-/);
+    expect(r.seed).toBe('nav-surface'); // seeded from the requested checkpoint (C6-guarded)
+    expect(typeof r.token).toBe('string');
+    expect(r.token.length).toBeGreaterThan(0);
+    expect(r.agentActor).toBe('FORK-AGENT');
+    expect(r.attachLoop).toBe(true); // editable fork attaches a loop by default
+
+    // The new session is registered + gated + vouched.
+    expect(studio.hasToken(r.sessionId)).toBe(true);
+    expect(studio.isVouched(r.sessionId, 'FORK-AGENT')).toBe(true);
+    const row = studio.listSessions().find((s) => s.id === r.sessionId);
+    expect(row).toBeTruthy();
+    expect(row!.seed).toBe('nav-surface');
+  });
+
+  it('a read-only fork can opt out of the generation loop (attachLoop=false)', () => {
+    const r = studio.forkSession({ from: 'baseline', attachLoop: false });
+    expect(r.attachLoop).toBe(false);
+    expect(r.agentActor).toBeNull();
+  });
+
+  it('rejects a fork without a `from` checkpoint (loud, not a silent default)', () => {
+    expect(() => studio.forkSession({} as any)).toThrow(/from/);
+  });
+
+  it('§10: a tokenless privileged join to the fork downgrades to watch; the minted token is honored', async () => {
+    const r = studio.forkSession({ from: 'baseline' });
+
+    // tokenless operator claim on the forked (tokened) session -> downgraded to watch.
+    const no = await open();
+    no.send({ t: 'join', session: r.sessionId, actor: 'NOPE', role: 'operator' });
+    const st1 = await waitFrame(no, (f) => f.t === 'state');
+    expect(st1.presence).not.toContain('NOPE');
+    no.ws.close();
+
+    // the operator that presents the MINTED token keeps the operator role (in presence).
+    const ok = await open();
+    ok.send({ t: 'join', session: r.sessionId, actor: 'OPER', role: 'operator', token: r.token });
+    const st2 = await waitFrame(ok, (f) => f.t === 'state');
+    expect(st2.presence).toContain('OPER');
+    ok.ws.close();
   });
 });

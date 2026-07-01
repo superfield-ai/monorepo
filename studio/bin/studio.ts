@@ -25,6 +25,7 @@ import { describeReachable } from '../netinfo';
 import { createStudioExt } from '../server-ext';
 import { spawnAgentForSession, type SteerLoop } from '../steer-loop';
 import { spawnPublishOnCommit, type PublishLoop } from '../publish-loop';
+import { dispatchStudioIntent } from '../intent-dispatch';
 import { parseManifest, mapWithConcurrency, type StudioTask } from '../tasks';
 import { Harness } from '../../testkit/harness';
 import { startScreencast } from '../../testkit/screencast';
@@ -288,16 +289,12 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
 
   // Subscribe to operator intents for THIS session (token-gated upstream by the studio
   // ext capability matrix — steer needs studio.steer, commit needs studio.publish, §5/§10).
-  ctx.studio.onIntent((intent) => {
-    if (intent.session !== S) return;
-    if (intent.t === 'steer' && intent.text) {
-      slog('info', `steer received: ${JSON.stringify(intent.text.slice(0, 120))}`);
-      steerLoop.steer(intent.text);
-    } else if (intent.t === 'commit') {
-      slog('info', `commit received${intent.name ? ` (name=${intent.name})` : ''} — publishing the current spec…`);
-      publishLoop.commit({ name: intent.name });
-    }
-  });
+  // Routing lives in the single documented dispatch seam (studio/intent-dispatch.ts) so
+  // parallel operator-interaction features extend DISJOINT branches; behaviour is
+  // unchanged (steer -> steerLoop.steer, commit -> publishLoop.commit).
+  ctx.studio.onIntent((intent) =>
+    dispatchStudioIntent(intent, { session: S, steerLoop, publishLoop, log: slog }),
+  );
 
   slog('info', 'watching — send a steer to refine the app, or commit to publish it.');
 }
