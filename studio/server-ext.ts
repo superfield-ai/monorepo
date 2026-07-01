@@ -220,6 +220,28 @@ export function createStudioExt(hub: SessionHub): StudioExt {
   const intentLog = new Map<string, StudioIntent[]>();
   const intentSubs = new Set<(intent: StudioIntent) => void>();
 
+  /**
+   * Client-mirror fan-out (issue #8 seam, now WIRED for #4). Relays a
+   * NON-authoritative frame to every joined client of a session. Shared by the
+   * public `broadcastToClients` method AND by `recordIntent` (which mirrors chat
+   * intents). HARD-refuses an authoritative `state` frame (C6): a mirror can never
+   * become a state-mutation path. No-op if the session does not exist.
+   */
+  const clientMirror = (sessionId: string, frame: Record<string, any>): void => {
+    if (frame && frame.t === 'state') {
+      throw new Error('client-mirror: refusing to broadcast an authoritative `state` frame (C6)');
+    }
+    const session = hub.sessions.get(sessionId);
+    if (!session) return;
+    for (const c of session.clients) {
+      try {
+        c.send(frame);
+      } catch {
+        /* a dead connection is reaped on its own close event */
+      }
+    }
+  };
+
   const recordIntent = (intent: StudioIntent): void => {
     let log = intentLog.get(intent.session);
     if (!log) {
@@ -234,12 +256,22 @@ export function createStudioExt(hub: SessionHub): StudioExt {
         /* a faulty subscriber must never break the bus or other subscribers */
       }
     }
-    // CLIENT-MIRROR EXTENSION POINT (issue #8 seam, for #4). A chat-transcript feature
-    // mirrors a NON-authoritative chat intent back to joined clients HERE, e.g.:
-    //   if (intent.t === 'chat') broadcastToClients(intent.session,
-    //     { t: 'chat-mirror', session: intent.session, actor: intent.actor, text: intent.text });
-    // It must NEVER broadcast an authoritative `state`/`frame` (C6) — broadcastToClients
-    // enforces that. Left UN-WIRED by the scout: enabling it is #4's feature behaviour.
+    // CLIENT-MIRROR (issue #8 seam, WIRED for #4). Mirror a recorded `chat` intent
+    // back to every joined client as a NON-authoritative `chat-mirror` frame carrying
+    // ONLY {t, session, actor, text, at} — never authoritative docs/state (C6/§10). The
+    // agent's chat replies ride the SAME primitive (any server-side code may call
+    // `broadcastToClients` with a chat-mirror frame). `clientMirror` hard-refuses a
+    // `state` frame, so this can never become a state-mutation path. Chat is already
+    // public telemetry (§8), so it fans out to every role like agent-stream/agent-log.
+    if (intent.t === 'chat') {
+      clientMirror(intent.session, {
+        t: 'chat-mirror',
+        session: intent.session,
+        actor: intent.actor,
+        text: intent.text,
+        at: intent.at,
+      });
+    }
   };
 
   /**
@@ -504,18 +536,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
      * No-op if the session does not exist.
      */
     broadcastToClients(sessionId: string, frame: Record<string, any>): void {
-      if (frame && frame.t === 'state') {
-        throw new Error('client-mirror: refusing to broadcast an authoritative `state` frame (C6)');
-      }
-      const session = hub.sessions.get(sessionId);
-      if (!session) return;
-      for (const c of session.clients) {
-        try {
-          c.send(frame);
-        } catch {
-          /* a dead connection is reaped on its own close event */
-        }
-      }
+      clientMirror(sessionId, frame);
     },
 
     /**

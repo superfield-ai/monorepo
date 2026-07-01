@@ -87,6 +87,18 @@
       #ops .oplog .line { margin: 0 0 4px; white-space: pre-wrap; word-break: break-word; }
       #ops .oplog .line.error { color: #ff7a7a; }
       #ops .oplog .line.ok { color: #3ddc84; }
+      /* #4 operator<->agent chat transcript (mounted into #ops-transcript). */
+      #ops-transcript .xlog {
+        border: 1px solid #232a36; border-radius: 6px; background: #0b0d12;
+        padding: 6px 8px; max-height: 200px; overflow: auto;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #ops-transcript .xline { margin: 0 0 5px; white-space: pre-wrap; word-break: break-word; color: #cfd6e0; }
+      #ops-transcript .xline .who { color: #6ea8fe; margin-right: 6px; }
+      #ops-transcript .xline.agent .who { color: #9ad0ff; }
+      #ops-transcript .xempty { color: #5b6675; }
+      #ops-transcript .xrow { display: flex; gap: 6px; }
+      #ops-transcript .xrow input[type="text"] { flex: 1; }
     </style>
   </head>
   <body>
@@ -148,7 +160,20 @@
           <button id="annotateBtn" type="button">Pick element</button>
           <div class="hint">Arms a picker: hover the app to highlight a node, then click it to attach your note (studio.steer). The embedded app stays a read-only viewer.</div>
         </div>
-        <div class="group feature-slot" id="ops-transcript"></div>
+        <!-- #4 operator<->agent chat transcript. Append-only + auto-scrolling. Operator
+             text is sent as a `chat` side-channel intent over the EXISTING /ws control
+             socket (studio.steer-gated); mirrored chat-mirror frames (own + agent) are
+             appended here. ALL transcript text is inserted as a TEXT NODE, never HTML
+             (agent text is untrusted, §8). -->
+        <div class="group feature-slot" id="ops-transcript">
+          <h2>Chat with the agent</h2>
+          <div class="xlog" id="transcriptLog" aria-live="polite"><span class="xempty">no messages yet…</span></div>
+          <div class="xrow">
+            <input id="chatText" type="text" placeholder="message the agent" aria-label="Chat message" />
+            <button id="chatBtn" type="button">Send</button>
+          </div>
+          <div class="hint">Sends a <code>chat</code> intent (studio.steer). Denied without a valid token; non-authoritative (never mutates the app, C6).</div>
+        </div>
         <div class="oplog" id="oplog" aria-live="polite"></div>
       </aside>
     </div>
@@ -177,6 +202,9 @@
       const annotateNote = document.getElementById('annotateNote');
       const annotateBtn = document.getElementById('annotateBtn');
       const oplog = document.getElementById('oplog');
+      const chatText = document.getElementById('chatText');
+      const chatBtn = document.getElementById('chatBtn');
+      const transcriptLog = document.getElementById('transcriptLog');
 
       function logLine(cls, text) {
         const line = document.createElement('div');
@@ -185,6 +213,31 @@
         oplog.appendChild(line);
         while (oplog.childElementCount > 100) oplog.removeChild(oplog.firstChild);
         oplog.scrollTop = oplog.scrollHeight;
+      }
+
+      // #4 append one chat line to the transcript. The message text is UNTRUSTED (an
+      // agent-origin reply can echo wire-derived content, §8), so it is inserted as a
+      // TEXT NODE — never HTML. The text node is the line's LAST child (an XSS payload
+      // renders verbatim; no element is ever created from it).
+      let transcriptLines = 0;
+      function appendChat(who, text) {
+        if (typeof text !== 'string' || !transcriptLog) return;
+        if (!transcriptLines) transcriptLog.innerHTML = '';
+        const line = document.createElement('div');
+        // A message from anyone other than the local operator is treated as agent-origin
+        // for styling; identity/authority is decided server-side (this is display only).
+        line.className = 'xline' + (who && who === actor ? '' : ' agent');
+        const whoEl = document.createElement('span');
+        whoEl.className = 'who';
+        whoEl.textContent = (who || 'agent') + ':';
+        line.appendChild(whoEl);
+        // The message is the line's LAST child and is the EXACT untrusted text (no
+        // decoration), so an HTML/script payload renders verbatim as a text node.
+        line.appendChild(document.createTextNode(text));
+        transcriptLog.appendChild(line);
+        transcriptLines += 1;
+        while (transcriptLog.childElementCount > 500) transcriptLog.removeChild(transcriptLog.firstChild);
+        transcriptLog.scrollTop = transcriptLog.scrollHeight;
       }
 
       // ---- point the embedded app at the selected source -------------------------
@@ -271,6 +324,7 @@
         steerBtn.disabled = !on;
         commitBtn.disabled = !on;
         annotateBtn.disabled = !on;
+        chatBtn.disabled = !on; // #4 chat rides the same joined control socket
       }
       setControlsEnabled(false);
 
@@ -289,7 +343,12 @@
             logLine(msg.level === 'error' ? 'error' : msg.level === 'info' ? 'ok' : '', msg.text);
           }
         },
-        // '<feature frame>': (msg) => { ... }  // <- new DISJOINT branch goes here (#4, …)
+        // #4 DISJOINT branch: a mirrored chat line (operator's own or the agent's
+        // reply) appended to the append-only transcript. Untrusted agent text -> text
+        // node (appendChat), never HTML (§8).
+        'chat-mirror': (msg) => {
+          if (typeof msg.text === 'string') appendChat(msg.actor, msg.text);
+        },
       };
       function dispatchSocketMessage(msg) {
         const handler = socketHandlers[msg.t];
@@ -343,6 +402,21 @@
           logLine('ok', 'steer sent: ' + text.slice(0, 80));
           steerText.value = '';
         }
+      });
+
+      // #4 send an operator chat message as a `chat` side-channel intent over the
+      // EXISTING /ws control socket (studio.steer-gated). The server records it and
+      // mirrors it back as a chat-mirror frame, which appendChat renders — so the
+      // operator's own line appears via the same path as the agent's replies (no
+      // optimistic local echo, keeping order/authority server-decided).
+      function sendChat() {
+        const text = chatText.value.trim();
+        if (!text) return;
+        if (send({ t: 'chat', session, text })) chatText.value = '';
+      }
+      chatBtn.addEventListener('click', sendChat);
+      chatText.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); sendChat(); }
       });
 
       commitBtn.addEventListener('click', () => {

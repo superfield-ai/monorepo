@@ -68,6 +68,23 @@
       #cot .line.warn { color: #ffd166; }
       #cot .line.cot { color: #9ad0ff; }
       #cot .cot-empty { color: #5b6675; }
+      /* #4 operator<->agent chat transcript — VIEW-ONLY here (watch carries no
+         authority, C14). Append-only, auto-scrolling; agent text as text nodes (§8). */
+      aside#transcript {
+        width: 320px; flex: none; display: flex; flex-direction: column;
+        background: #0e1117; border-left: 1px solid #232a36;
+      }
+      #transcript .tx-head {
+        padding: 9px 12px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        color: #9aa4b2; border-bottom: 1px solid #232a36;
+      }
+      #transcript .tx-log {
+        flex: 1; overflow: auto; padding: 8px 12px;
+        font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #transcript .tx-line { white-space: pre-wrap; word-break: break-word; margin: 0 0 5px; color: #cfd6e0; }
+      #transcript .tx-line .who { color: #6ea8fe; margin-right: 6px; }
+      #transcript .tx-empty { color: #5b6675; }
     </style>
   </head>
   <body>
@@ -97,6 +114,13 @@
       <aside id="cot">
         <div class="cot-head">agent activity</div>
         <div class="cot-log" id="cotLog"><span class="cot-empty">no agent activity yet…</span></div>
+      </aside>
+      <!-- #4 operator<->agent chat transcript, VIEW-ONLY (append-only). Mirrored
+           chat-mirror frames are appended; message text is inserted as a TEXT NODE
+           (untrusted agent text, §8) — never HTML. -->
+      <aside id="transcript">
+        <div class="tx-head">operator ↔ agent chat</div>
+        <div class="tx-log" id="txLog"><span class="tx-empty">no messages yet…</span></div>
       </aside>
     </div>
 
@@ -156,6 +180,28 @@
         cotLog.scrollTop = cotLog.scrollHeight;
       }
 
+      // ---- #4 chat transcript (VIEW-ONLY) ----------------------------------------
+      // Append mirrored chat lines. Message text is UNTRUSTED (agent replies can echo
+      // wire-derived content, §8), so it is inserted as a TEXT node — never HTML.
+      const txLog = document.getElementById('txLog');
+      let txLines = 0;
+      function appendChat(who, text) {
+        if (typeof text !== 'string' || !txLog) return;
+        if (!txLines) txLog.innerHTML = '';
+        const line = document.createElement('div');
+        line.className = 'tx-line';
+        const whoEl = document.createElement('span');
+        whoEl.className = 'who';
+        whoEl.textContent = (who || 'agent') + ':';
+        line.appendChild(whoEl);
+        // exact untrusted text as the line's LAST child (payload renders verbatim).
+        line.appendChild(document.createTextNode(text));
+        txLog.appendChild(line);
+        txLines += 1;
+        while (txLog.childElementCount > 500) txLog.removeChild(txLog.firstChild);
+        txLog.scrollTop = txLog.scrollHeight;
+      }
+
       // ---- session switcher (Phase 5b): render the live registry ------------------
       // Populated from {t:"session-list"} (§5, read-only). Always includes the current
       // session even if the registry has not listed it yet, so the picker never appears
@@ -192,6 +238,8 @@
         if (emptyEl) emptyEl.style.display = '';
         cotLines = 0;
         if (cotLog) cotLog.innerHTML = '<span class="cot-empty">no agent activity yet…</span>';
+        txLines = 0; // #4 clear the transcript so a prior session's chat never bleeds in
+        if (txLog) txLog.innerHTML = '<span class="tx-empty">no messages yet…</span>';
       }
 
       // ---- raw WebSocket to the server; join as a watch-role observer -------------
@@ -251,6 +299,10 @@
           // Structured agent/driver log lines (generation lifecycle, errors).
           if (msg && msg.t === 'agent-log' && typeof msg.text === 'string') {
             appendCot(msg.level || 'info', msg.level || 'log', msg.text);
+          }
+          // #4 mirrored operator/agent chat line — append to the view-only transcript.
+          if (msg && msg.t === 'chat-mirror' && typeof msg.text === 'string') {
+            appendChat(msg.actor, msg.text);
           }
         });
 
