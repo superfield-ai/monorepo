@@ -1,0 +1,32 @@
+// fabric/compat.js — compatibility manifest check (C7, WP §4.1/§8.3).
+//
+// The runtime and the spec are two cached artifacts with different lifecycles.
+// A spec declares the runtime major version it requires (`runtimeVersion`). If a
+// spec asks for a runtime we are not, we must NOT crash or blank-box; we emit a
+// `version-skew` diagnostic and let the runtime degrade (repair -> polymorphic
+// fallback). Pure, no I/O, isomorphic.
+
+// The single runtime major this build implements (matches schema enum ["1"]).
+export const RUNTIME_VERSION = '1';
+
+// Diagnostic = { kind:'version-skew', message, path }
+export function checkCompat(spec, { runtimeVersion = RUNTIME_VERSION } = {}) {
+  const out = [];
+  if (!spec || typeof spec !== 'object') return out;
+  const v = spec.runtimeVersion;
+  // A missing/empty version is a schema concern (required), not a skew; let the
+  // schema validator own that message so we do not double-report.
+  if (v === undefined || v === null || v === '') return out;
+  if (String(v) !== String(runtimeVersion)) {
+    out.push({
+      kind: 'version-skew',
+      path: 'runtimeVersion',
+      message: `spec.runtimeVersion "${v}" is not compatible with runtime "${runtimeVersion}"`,
+    });
+  }
+  return out;
+}
+
+export function isCompatible(specVersion, runtimeVersion = RUNTIME_VERSION) {
+  return String(specVersion) === String(runtimeVersion);
+}

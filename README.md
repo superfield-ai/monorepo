@@ -14,6 +14,71 @@ The Operator Console is itself built on the Fabric and graded by the Harness.
 
 **Baseline:** a collaborative Markdown editor. **Flagship eval:** one agent adds a navigation surface; a second agent operates it.
 
+## Running
+
+No build step. Quick start:
+
+```bash
+npm install && npx playwright install chromium
+npm run server   # serve the fabric at http://127.0.0.1:4173
+npm run eval     # run the flagship two-axis eval end-to-end
+npm test         # unit + server + cross-actor e2e
+```
+
+### Drive an agent and watch it live (`bun run studio`)
+
+Give the agent a prompt; it generates the UI, drives a headless browser, and you
+watch it build in real time:
+
+```bash
+bun run demo                                                  # shortcut for the markdown-editor demo (no publish)
+bun run studio --prompt-file examples/markdown-editor/prompt.md   # any prompt; publishes the result
+```
+
+The studio boots the project on a **random high public port** and prints the
+reachable IP plus three URLs: **live** (the running app), **watch** (a real-time
+view of what the agent is driving), and **preview** (the published version). On
+completion the agent **publishes** the result to the project's `tests/fixtures/`
+as the version of record — preview it by opening a fresh session; older versions
+come from `git`.
+
+### Project layout
+
+The repo separates the reusable **framework** from the developer **tooling** that
+exercises it. The rule of thumb: the Studio tooling *uses* the fabric framework,
+but is not the same thing as it.
+
+The repository is laid out in clean root-level directories — the framework/tooling
+restructure has **landed** (noted inline below).
+
+**FRAMEWORK — the Superfield Application Fabric** (the reusable, server-driven-UI
+framework):
+- `fabric/` — browser runtime, design system, component vocabulary, store,
+  validator, and schema (`fabric/schema.json`). *(built)*
+- `server/` — framework server core: authoritative shared state, roles/authority,
+  seed-a-session-from-a-version, and an extension seam. *(built)*
+
+**`examples/<name>/`** — products built on the fabric. Each carries its data
+fixtures, its prompt, and its own test scenario. *(built)*
+
+**`testkit/`** — a reusable fabric-testing library that an example's test imports:
+the Playwright harness driver, capture and screencast capture, the two-axis eval
+engine (gates/heuristics/judge/report), and journey helpers. *(built)*
+
+**`agent/`** — the keyless generator engine. *(built)*
+
+**`studio/`** — the standalone developer-tooling shell that drives the harness/agent
+and renders a fabric example: a server extension composed via `hub.use(ext)`
+(screencast relay, session registry, token auth — chat/steer/annotate to come),
+the shell web UI under `studio/web/` (watch now; chat/DOM-picker/switcher/wrapper to
+come), and the `bun run studio` CLI at `studio/bin/studio.ts`. *(built; interactive
+intents are Phases 3–6)*
+
+See [`RUNNING.md`](RUNNING.md) for full details (studio, server, eval, tests, and
+where artifacts land). The quickstart commands above (`npm run server`/`eval`,
+`npm test`, `bun run studio`/`demo`) stay stable through the restructure even as
+their underlying paths move.
+
 ## Docs
 
 - [`docs/whitepaper.md`](docs/whitepaper.md) — motivation and architecture argument

@@ -1,0 +1,77 @@
+{
+  "name": "operator-console",
+  "runtimeVersion": "1",
+  "entities": [
+    {
+      "name": "Task",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "title", "type": "text", "required": true },
+        { "name": "status", "type": "enum", "options": ["defined", "running", "graded", "closed"] }
+      ]
+    },
+    {
+      "name": "Variant",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "name", "type": "text", "required": true },
+        { "name": "quality", "type": "number" },
+        { "name": "completeness", "type": "number" },
+        { "name": "status", "type": "enum", "options": ["created", "observed", "graded", "retained", "dropped"] }
+      ]
+    },
+    {
+      "name": "Grade",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "variantId", "type": "id" },
+        { "name": "axis", "type": "enum", "options": ["quality", "completeness"] },
+        { "name": "score", "type": "number" },
+        { "name": "evidence", "type": "text" }
+      ]
+    }
+  ],
+  "views": {
+    "variants": { "type": "list", "entity": "Variant", "columns": ["name", "quality", "completeness", "status"], "rowAction": "open" },
+    "tasks": { "type": "list", "entity": "Task", "columns": ["title", "status"], "rowAction": "open" }
+  },
+  "surfaces": {
+    "desktop": {
+      "component": "stack",
+      "props": { "direction": "column", "gap": "md" },
+      "children": [
+        { "component": "heading", "props": { "text": "Operator Console", "level": 1 } },
+        { "component": "key-value", "bind": "session.summary", "props": { "label": "Run summary" } },
+        {
+          "component": "data-table",
+          "bind": "session.variants",
+          "props": { "columns": ["name", "quality", "completeness", "status"], "rowAction": "open", "label": "Variants", "ariaLabel": "Variants and their scores" }
+        },
+        {
+          "component": "data-table",
+          "bind": "session.grades",
+          "props": { "columns": ["variantId", "axis", "score", "evidence"], "label": "Grades", "ariaLabel": "Per-axis grades with evidence" }
+        }
+      ]
+    },
+    "mobile": {
+      "component": "stack",
+      "props": { "direction": "column", "gap": "sm", "density": "compact" },
+      "children": [
+        { "component": "heading", "props": { "text": "Console", "level": 2 } },
+        { "component": "key-value", "bind": "session.summary", "props": { "label": "Summary", "density": "compact" } },
+        {
+          "component": "list",
+          "bind": "session.variants",
+          "props": { "columns": ["name", "quality", "completeness"], "rowAction": "open", "density": "compact" }
+        }
+      ]
+    }
+  },
+  "actions": [
+    { "name": "promote", "capability": "surface.promote", "entity": "Variant" }
+  ],
+  "roles": {
+    "operator": ["variants", "tasks", "promote"]
+  }
+}

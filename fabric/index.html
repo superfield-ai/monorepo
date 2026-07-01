@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superfield Studio</title>
+
+    <!--
+      NO BUILD STEP (architecture §2). The browser loads ES modules directly and
+      resolves the bare "lit" specifier (and lit's transitive bare imports) via
+      this import map. The server serves /node_modules as static files.
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "lit": "/node_modules/lit/index.js",
+          "lit/": "/node_modules/lit/",
+          "@lit/reactive-element": "/node_modules/@lit/reactive-element/reactive-element.js",
+          "@lit/reactive-element/": "/node_modules/@lit/reactive-element/",
+          "lit-html": "/node_modules/lit-html/lit-html.js",
+          "lit-html/": "/node_modules/lit-html/",
+          "lit-element": "/node_modules/lit-element/index.js",
+          "lit-element/": "/node_modules/lit-element/"
+        }
+      }
+    </script>
+
+    <style>
+      :root { color-scheme: light; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #eef0f4;
+        color: #1b1f27;
+      }
+      #app { display: block; padding: 16px; min-height: 100%; box-sizing: border-box; }
+      /* Skip link for keyboard users (a11y is a launch non-negotiable). */
+      .sf-skip {
+        position: absolute; left: -999px; top: 0; background: #1142b8; color: #fff;
+        padding: 8px 12px; border-radius: 0 0 8px 0; z-index: 10;
+      }
+      .sf-skip:focus { left: 0; }
+    </style>
+  </head>
+  <body>
+    <a class="sf-skip" href="#app">Skip to content</a>
+    <!-- The runtime compiles the active surface into this host element. The
+         ?session, ?actor and ?role query params are read by runtime.js. -->
+    <main id="app" role="main" aria-label="Application surface"></main>
+
+    <script type="module" src="/fabric/runtime.js"></script>
+  </body>
+</html>

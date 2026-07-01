@@ -1,0 +1,79 @@
+// fabric/registry.js — the bounded vocabulary whitelist (CONTRACTS §4, C3).
+//
+// Maps each spec `component` name to its `<sf-...>` custom-element tag, and holds
+// the capability whitelist for `action.capability`. This module is PURE DATA +
+// pure predicates: no DOM, no imports, importable in browser AND node. The
+// validator receives it as the `registry` argument; the runtime imports it to
+// resolve tags. Keeping it import-free means the validator stays isomorphic.
+//
+// The component set is the exact 19-name CONTRACTS §4 vocabulary and matches the
+// `componentName` enum in spec/schema.json one-for-one (so a spec that passes the
+// schema can never reference a component the registry lacks).
+
+export const COMPONENTS = Object.freeze({
+  container: 'sf-container',
+  stack: 'sf-stack',
+  grid: 'sf-grid',
+  text: 'sf-text',
+  heading: 'sf-heading',
+  badge: 'sf-badge',
+  'key-value': 'sf-key-value',
+  list: 'sf-list',
+  'data-table': 'sf-data-table',
+  form: 'sf-form',
+  field: 'sf-field',
+  'markdown-editor': 'sf-markdown-editor',
+  'markdown-preview': 'sf-markdown-preview',
+  outline: 'sf-outline',
+  tree: 'sf-tree',
+  timeline: 'sf-timeline',
+  chart: 'sf-chart',
+  action: 'sf-action',
+  placeholder: 'sf-placeholder',
+});
+
+export const COMPONENT_NAMES = Object.freeze(Object.keys(COMPONENTS));
+
+// Capability whitelist (C2/C3). action.capability MUST be one of these.
+// entity.save     -> persist an entity (baseline save button)
+// view.navigate   -> move the shared cursor/nav to a target (outline -> editor)
+// surface.promote -> Operator Console: promote a variant's surface
+// studio.steer    -> direct the running agent (chat/annotate/steer side-channel, §10)
+// studio.publish  -> commit a steered preview as the version of record (§10, C15)
+//
+// The framework only validates that a spec's declared capability NAMES are known and
+// enforces role->capability generically (server/session.ts isAllowed). It never acts
+// on a capability's MEANING: studio.steer/studio.publish are interpreted entirely by
+// the studio tooling (studio/server-ext.ts gates intents on them). Whitelisting the
+// names here is what lets the baseline declare the studio capability matrix (C17;
+// sanctioned by the Phase-3 plan "update fabric/schema.json if the validator rejects it").
+export const CAPABILITIES = Object.freeze(
+  new Set(['entity.save', 'view.navigate', 'surface.promote', 'studio.steer', 'studio.publish'])
+);
+
+// Reserved pure-navigation intents: action-reference NAMES that resolve to a
+// built-in view navigation and carry NO capability (kept "as in the CONTRACTS
+// skeleton" — baseline docList uses rowAction:"open"). These are always valid
+// action references even though they are not declared in `actions[]`.
+export const NAV_INTENTS = Object.freeze(new Set(['open']));
+
+// Component the runtime renders for an unknown/failed node (C3/C9).
+export const PLACEHOLDER_COMPONENT = 'placeholder';
+// Polymorphic default used by the self-heal fallback (C9).
+export const FALLBACK_COMPONENT = 'data-table';
+
+export function hasComponent(name) {
+  return typeof name === 'string' && Object.prototype.hasOwnProperty.call(COMPONENTS, name);
+}
+
+export function tagFor(name) {
+  return COMPONENTS[name];
+}
+
+export function hasCapability(capability) {
+  return CAPABILITIES.has(capability);
+}
+
+export function isNavIntent(name) {
+  return NAV_INTENTS.has(name);
+}
