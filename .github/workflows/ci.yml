@@ -5,8 +5,8 @@
 # (skills/_shared/test-coverage-policy.md, invariant #4) requires a *test-executing*
 # job for every language present. This workflow provides exactly that for the
 # TypeScript-run-by-bun stack: it type-checks AND runs the full vitest suite (which
-# executes real runtime behaviour — the server, the Playwright harness, cross-actor
-# journeys, and the CONTRACTS.md seam grep in test/contracts-seams.test.ts).
+# executes real runtime behaviour — the server, the Playwright harness, and
+# cross-actor journeys).
 #
 # CI_CLASS: test (executes the diff; a required context for branch protection).
 # The runner convention makes "0 tests collected" RED: vitest.config.js sets

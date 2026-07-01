@@ -3,13 +3,17 @@
 This is a **no-build** Node ESM project. The browser loads ES modules directly via
 an import map (`fabric/index.html`); there is no bundler or transpiler.
 
-## Repository structure — framework vs tooling
+## Repository structure — reference implementation vs tooling
 
-Superfield keeps a hard line between the **FRAMEWORK** (what shipped products run on) and
-the developer **TOOLING** (what drives, renders, and grades them). The agreed layout:
+Superfield is a **protocol for generative / server-driven UI** (`docs/protocol.md`); this repo
+is its **reference implementation** plus the tooling that exercises it. It keeps a hard line
+between that reference implementation (the "framework" half — `fabric/` + `server/`, what shipped
+products run on) and the developer **TOOLING** (what drives, renders, and grades it). Any conformant
+client in any language could speak the same protocol; `fabric/` is simply the JS reference. The layout:
 
-- **FRAMEWORK** — `fabric/` (browser runtime + design system + vocabulary) plus `server/`,
-  the pure framework server core (authoritative Session + a `hub.use(ext)` extension seam).
+- **REFERENCE IMPLEMENTATION (framework half)** — `fabric/` (browser runtime + design system +
+  vocabulary) plus `server/`, the pure server core (authoritative Session + a `hub.use(ext)`
+  extension seam).
 - **EXAMPLES** — `examples/<name>/`: products built on the fabric, each carrying its own
   fixtures + prompt + test scenario.
 - **TESTKIT** — a reusable fabric-testing library (Playwright harness driver + capture +
@@ -24,7 +28,8 @@ the developer **TOOLING** (what drives, renders, and grades them). The agreed la
 > fabric-testing library, the `studio/` tooling shell (`server-ext.ts` + `web/` + `bin/`), and
 > each example PRODUCT's scenario under `examples/<name>/tests/`. Phases 1–2 (runtime, harness,
 > isomorphic session, registry, token auth, watch) are **built**; the interactive features
-> (Phases 3–6) are pending. Full rationale: `docs/architecture.md` (Decisions 16–19, C17–C18).
+> (Phases 3–6) are pending. Full rationale: `docs/architecture.md` (Decisions 16–19, C17–C18);
+> the normative wire contract these implement is `docs/protocol.md`.
 
 ## Prerequisites
 
@@ -64,8 +69,14 @@ Flags:
 --iterations <n>                     generate/inject N times (default 1)
 --no-publish                         do not write the project fixture on completion
 --public                             bind 0.0.0.0 for LAN/public watching (default: loopback 127.0.0.1)
+--tasks <manifest>                   run many prompts as concurrent sessions from a manifest
+--concurrency <n>                    how many sessions from --tasks to run at once
 --headful                            show the driven browser window locally
 ```
+
+`--tasks <manifest>` runs many prompts as concurrent sessions (`--concurrency` at a time), each
+with its own token and watch URL; the studio session registry lists them and answers the read-only
+`list-sessions` query (protocol `docs/protocol.md` §8.2).
 
 On boot the studio binds **`127.0.0.1` (loopback) on a random high port** by default and
 prints a **per-session token** plus three URLs. Pass **`--public`** to bind **`0.0.0.0`**
