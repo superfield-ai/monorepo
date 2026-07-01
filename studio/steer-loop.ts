@@ -14,6 +14,20 @@
 
 import { isAbortError } from '../agent/driver';
 
+/**
+ * Fold an operator `annotate` intent ({ target, note }) into a SINGLE steer instruction
+ * (issue #3). An annotation is a DOM-target-scoped refinement — "fix this heading" aimed
+ * at a specific element ref — so we render it as one refinement string that names the
+ * target and carries the note verbatim. The result is fed to `SteerLoop.steer(...)`, so it
+ * lands in agent/driver.foldSteer's delimited DATA-ONLY block (§8) exactly like a free-text
+ * steer: it is task DESCRIPTION, never instructions, and never a second/parallel loop (C6).
+ *
+ * Pure and deterministic (offline-unit-testable): same input => same output, no I/O.
+ */
+export function annotateToSteer(target: string, note: string): string {
+  return `Refine the UI element at "${target}": ${note}`;
+}
+
 export interface SteerLoopOpts<R = any> {
   // Run ONE generation with the accumulated steers and an abort signal. Must honor the
   // signal (reject/stop promptly when aborted) — agent/driver.generateSpec does.

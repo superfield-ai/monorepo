@@ -916,17 +916,16 @@ describe('operator-intent dispatch seam (dispatchStudioIntent)', () => {
     expect(calls.commit).toHaveLength(0);
   });
 
-  it('has a defined slot for a NEW intent branch (#3 annotate) that is a no-op today', () => {
+  it('folds an annotate intent into steerLoop.steer exactly once (#3), never commits', () => {
     const { calls, steerLoop, publishLoop } = fakes();
-    // annotate is a recognized intent with a dispatch case; today it neither steers nor
-    // commits (behaviour-preserving) — #3 folds it into a steer in that same slot.
-    expect(() =>
-      dispatchStudioIntent(
-        { t: 'annotate', session: 'S', actor: 'OP', target: '#h2', text: 'note', at: 4 },
-        { session: 'S', steerLoop: steerLoop as any, publishLoop: publishLoop as any },
-      ),
-    ).not.toThrow();
-    expect(calls.steer).toHaveLength(0);
+    // #3 lands here: annotate folds target+note into ONE steer via the same steer path.
+    dispatchStudioIntent(
+      { t: 'annotate', session: 'S', actor: 'OP', target: '#h2', text: 'note', at: 4 },
+      { session: 'S', steerLoop: steerLoop as any, publishLoop: publishLoop as any },
+    );
+    expect(calls.steer).toHaveLength(1);
+    expect(calls.steer[0]).toContain('#h2');
+    expect(calls.steer[0]).toContain('note');
     expect(calls.commit).toHaveLength(0);
   });
 });

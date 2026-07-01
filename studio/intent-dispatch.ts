@@ -16,6 +16,7 @@
 
 import type { StudioIntent } from './server-ext';
 import type { SteerLoop } from './steer-loop';
+import { annotateToSteer } from './steer-loop';
 import type { PublishLoop } from './publish-loop';
 
 export interface IntentDispatchDeps {
@@ -54,10 +55,18 @@ export function dispatchStudioIntent(intent: StudioIntent, deps: IntentDispatchD
       publishLoop.commit({ name: intent.name });
       break;
 
-    // ANNOTATE SLOT (#3): a behaviour-preserving no-op today. #3 folds an annotate
-    // intent into a steer here (agent/driver.foldSteer, §8 DATA-ONLY) — a DISJOINT
-    // branch that never edits the steer/commit cases above.
+    // ANNOTATE (#3): fold the DOM target + note into ONE steer string and re-run
+    // generation through the EXISTING steerLoop.steer path — the same accumulated steer
+    // list + monotonic generation token, so the folded text lands in foldSteer's §8
+    // DATA-ONLY block (never as instructions, never a second/parallel loop; C6). The
+    // server already guarantees a valid annotate carries both target and text, but we
+    // re-guard so a malformed intent is a no-op rather than a bad steer.
     case 'annotate':
+      if (intent.target && intent.text) {
+        const folded = annotateToSteer(intent.target, intent.text);
+        log?.('info', `annotate received for ${JSON.stringify(intent.target)} — folding into a steer`);
+        steerLoop.steer(folded);
+      }
       break;
 
     // chat is a NON-authoritative frame mirrored to joined clients on the SERVER side
