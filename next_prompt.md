@@ -8,7 +8,10 @@ Feature work lands on **`feat/studio-harness-driver-watch`**.
 
 Phases 1–2, the framework/tooling restructure, and Phases 3–6 are built, verified, and
 committed on `feat/studio-harness-driver-watch`. **Suite: 141 tests / 11 files green;
-flagship e2e + `npm run eval` pass** at every checkpoint below.
+flagship e2e + `bun run eval` pass** at every checkpoint below.
+
+_Re-verified 2026-07-01 at HEAD `2719792` (clean tree): `bunx tsc --noEmit` exits 0;
+`SF_LLM_PROVIDER=off bunx vitest run` → 141 passed / 11 files, flagship e2e green._
 
 **Phase 6 — isomorphic wrapper + publish-back (realized):**
 - **6a** `94c05f6` — the fabric store/runtime carry the two framework join wire fields the
@@ -98,15 +101,28 @@ flagship e2e + `npm run eval` pass** at every checkpoint below.
   e2e must stay green.
 
 ## Remaining plan (each step = build → verify → commit its own checkpoint)
-- **Phase 3d — DOM annotation picker (NEXT, the last deferred slice).** The `annotate` intent
-  + `studio.steer` capability already exist end-to-end (server-ext bus + gate); nothing
-  produces or consumes `annotate` yet. Now that the wrapper (`studio/web/app.html`) provides
-  the iframe app-host, add an operator-convenience picker: click a DOM node in the embedded
-  app → emit an `annotate` intent carrying a stable target ref + note. Consume it by folding
-  annotations into the steered generation context (like `foldSteer`, §8) so a targeted "fix
-  this heading" refines the spec. Cross-origin note: the app iframe is same-origin (served
-  from the same server), so the wrapper can reach into its DOM for the picker. Keep it
-  non-authoritative (C6) and gated on `studio.steer`.
+- **Phase 3d — DOM annotation picker (NEXT, the last deferred slice).** What already exists,
+  so 3d does NOT touch the server: the `annotate` intent is fully validated + gated
+  server-side — `studio/server-ext.ts:223` rejects it unless it carries `target`+`text`, and
+  the capability matrix (`server-ext.ts:93`) gates it on `studio.steer`; the operator control
+  socket in `studio/web/app.html` already joins the live session as `operator` with the token.
+  The two missing halves:
+  - **3d-producer** (`studio/web/app.html`) — add a "Pick element" toggle to the operator
+    panel. While armed, clicking a node in the SAME-ORIGIN app iframe computes a stable target
+    ref (a CSS-path/selector for that node), captures a short note, and sends
+    `{t:'annotate', session, target, text}` over the EXISTING operator socket (reuse the
+    steer/commit send path, ~`app.html:219`). Highlight the hovered node; never inject into or
+    hand-edit the iframe (viewer stays read-only, PRD §4). Token stays in the parent page.
+  - **3d-consumer** (`studio/bin/studio.ts` `onIntent`, ~line 291) — the handler currently
+    routes only `steer`+`commit`; add an `annotate` branch that folds `target` + `text` into a
+    steer string and calls `steerLoop.steer(...)`, so a targeted "fix this heading" re-runs
+    generation through the same `foldSteer` DATA-ONLY block (§8). Factor the target+note→steer
+    formatting into a pure helper so it is unit-testable offline. Keep it non-authoritative
+    (C6): annotate re-runs generation, never mutates authoritative state.
+  - **Tests** — server-side `annotate` validation/gating is already covered in
+    `test/studio-ext.test.ts`; add an offline unit test for the new annotate→steer fold helper.
+    The picker itself is UI — exercise it in the flagship/headless path, not a unit test.
+  - Security-sensitive (wire + operator authority): run **"ultracode"** before committing.
 - **Wrap-up candidates (post-3d).** Fold `chat` intents into a visible operator↔agent
   transcript; surface `list-checkpoints` mtimes/bytes in the wrapper picker; consider an
   operator "new session from checkpoint" affordance.
