@@ -322,10 +322,31 @@ describe('list-checkpoints over /ws (no join required)', () => {
     expect(names).toContain('baseline');
     expect(names).not.toContain('seed');
     expect(names).not.toContain('nav-surface');
+    // #5: EVERY entry carries additive numeric mtime + bytes (not just baseline).
+    expect(list.checkpoints.length).toBeGreaterThan(0);
+    for (const cp of list.checkpoints) {
+      expect(typeof cp.mtime).toBe('number');
+      expect(typeof cp.bytes).toBe('number');
+      expect(cp.bytes).toBeGreaterThan(0);
+    }
     const baseline = list.checkpoints.find((cp: any) => cp.name === 'baseline');
     expect(typeof baseline.mtime).toBe('number');
     expect(typeof baseline.bytes).toBe('number');
     expect(baseline.bytes).toBeGreaterThan(0);
+    c.ws.close();
+  });
+
+  // #5 backward tolerance: a client that reads ONLY `name` still parses the
+  // response and gets the unchanged name set — the additive mtime/bytes fields
+  // are ignorable, so legacy pickers keep working.
+  it('stays backward-tolerant: a name-only client parses the same name set', async () => {
+    const c = await open();
+    c.send({ t: 'list-checkpoints' });
+    const list = await waitFrame(c, (f) => f.t === 'checkpoint-list');
+    const nameOnly = list.checkpoints.map((cp: any) => cp.name).sort();
+    expect(nameOnly).toContain('baseline');
+    expect(nameOnly).not.toContain('seed');
+    expect(nameOnly).not.toContain('nav-surface');
     c.ws.close();
   });
 });
@@ -545,6 +566,13 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     // The extracted per-option builder seam (#5 label, #6 fork control extend it).
     expect(body).toContain('function buildCheckpointOption');
     expect(body).toContain('buildCheckpointOption(cp)');
+    // #5 renders mtime/size into the option LABEL via textContent-only formatters
+    // (no innerHTML / no HTML injection of the additive metadata).
+    expect(body).toContain('function formatRelativeTime');
+    expect(body).toContain('function formatBytes');
+    expect(body).toContain('cp.mtime');
+    expect(body).toContain('cp.bytes');
+    expect(body).toContain('opt.textContent +=');
   });
 
   it('rejects a traversal escape out of the studio mount (C5)', async () => {

@@ -252,7 +252,7 @@ broadcast `state`**.
 
 // client -> server: READ-ONLY QUERIES (pre-join; no session membership)
 { "t": "list-sessions" }                                              // -> { "t": "session-list", "sessions": [...] }
-{ "t": "list-checkpoints", "project": "examples/markdown-editor" }    // -> { "t": "checkpoint-list", "checkpoints": [...] }  (versions of record)
+{ "t": "list-checkpoints", "project": "examples/markdown-editor" }    // -> { "t": "checkpoint-list", "checkpoints": [{ "name", "mtime", "bytes" }, ...] }  (versions of record)
 
 // client -> server: SIDE-CHANNEL INTENTS (token-gated; NEVER mutate / NEVER broadcast authoritative state)
 { "t": "chat",     "session": "s1", "text": "..." }                   // operator <-> agent chat
@@ -266,6 +266,11 @@ broadcast `state`**.
 - `chat`/`annotate`/`steer`/`commit` are token-gated and C6-safe — they reach the agent/operator
   side-channel, never the authoritative `spec`/`doc`/`nav` plane. The only state mutators remain
   `spec-op`/`doc-op`, gated against the frozen baseline floor.
+- `checkpoint-list` entries carry `{ name, mtime, bytes }` (`CheckpointMeta`): `name` is the fixture stem,
+  `mtime` its last-modified time (ms epoch), `bytes` its on-disk size. `mtime`/`bytes` are **additive and
+  numeric** — populated read-only from `statSync` on the fixture (C6-safe; realpath-hardened; non-regular
+  files skipped), so the wrapper can render recency + size in the picker. Clients that read only `name`
+  keep working (backward-tolerant).
 - `model: "document"` + `shared:true` only. Offline = render last `state` from cache (read-only, C11);
   no offline write/merge (out of scope).
 

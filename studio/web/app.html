@@ -277,6 +277,28 @@
 
       pickerEl.addEventListener('change', () => showSource(pickerEl.value));
 
+      // Human-friendly, deterministic formatters for the #5 checkpoint label. Pure
+      // (no DOM, no locale surprises): relative age from an ms-epoch mtime, and a
+      // binary-unit size from a byte count. Both are textContent-only helpers.
+      function formatRelativeTime(msEpoch) {
+        const deltaSec = Math.max(0, Math.round((Date.now() - msEpoch) / 1000));
+        if (deltaSec < 60) return 'just now';
+        const mins = Math.round(deltaSec / 60);
+        if (mins < 60) return mins + 'm ago';
+        const hours = Math.round(mins / 60);
+        if (hours < 24) return hours + 'h ago';
+        const days = Math.round(hours / 24);
+        return days + 'd ago';
+      }
+      function formatBytes(bytes) {
+        if (bytes < 1024) return bytes + ' B';
+        const units = ['KB', 'MB', 'GB', 'TB'];
+        let val = bytes / 1024;
+        let i = 0;
+        while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+        return (val < 10 ? val.toFixed(1) : Math.round(val)) + ' ' + units[i];
+      }
+
       // Per-option builder for the source picker (issue #8 seam). Owns the DISJOINT
       // parts of ONE checkpoint <option> row: today just value + label textContent.
       // #5 extends the LABEL (append mtime/size to textContent); #6 hangs a fork /
@@ -286,7 +308,14 @@
         const opt = document.createElement('option');
         opt.value = cp.name;
         opt.textContent = cp.name + (cp.name === 'baseline' ? ' (baseline)' : '');
-        // #5 SLOT: append checkpoint mtime/size to opt.textContent here.
+        // #5 SLOT: append checkpoint mtime/size to opt.textContent here. The wire
+        // fields are numeric (mtime = ms epoch, bytes = fixture size, §5); ignore
+        // anything non-finite so a legacy name-only entry still renders. textContent
+        // only — the label stays plain text, never HTML (untrusted-name invariant).
+        const meta = [];
+        if (typeof cp.mtime === 'number' && isFinite(cp.mtime)) meta.push(formatRelativeTime(cp.mtime));
+        if (typeof cp.bytes === 'number' && isFinite(cp.bytes)) meta.push(formatBytes(cp.bytes));
+        if (meta.length) opt.textContent += ' — ' + meta.join(', ');
         // #6 SLOT: attach a fork/new-session affordance keyed on cp.name here.
         return opt;
       }
