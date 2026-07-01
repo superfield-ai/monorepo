@@ -500,6 +500,33 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     expect(body).toContain('function switchSession');
   });
 
+  it('serves the isomorphic app wrapper at /studio/app.html (Phase 6)', async () => {
+    const res = await fetch(`${base}/studio/app.html`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toMatch(/text\/html/);
+    const body = await res.text();
+    // The wrapper embeds the REAL framework app and toggles live vs a seeded checkpoint
+    // — one session model (§5). Load-bearing wiring:
+    expect(body).toContain('id="sourcePicker"'); // live + checkpoints picker
+    expect(body).toContain("t: 'list-checkpoints'"); // read-only versions-of-record query
+    expect(body).toContain('/fabric/index.html?'); // embeds the framework app (not conflated)
+    expect(body).toContain("p.set('seed'"); // a checkpoint opens a FRESH seeded session
+    // The operator control socket joins as operator and carries the two side-channel intents.
+    expect(body).toContain("role: 'operator'");
+    expect(body).toContain("t: 'steer'");
+    expect(body).toContain("t: 'commit'");
+  });
+
+  it('the app wrapper keeps the token in the parent, never in the embedded app URL (§10)', async () => {
+    const body = await (await fetch(`${base}/studio/app.html`)).text();
+    // The embedded app is a read-only viewer; the operator token must NOT be propagated
+    // into the iframe src (it stays on the parent's control socket only).
+    expect(body).toContain("p.set('role', 'viewer')");
+    // appUrlFor builds the iframe URL from session/seed/actor/role only — assert the
+    // token param is never appended to the fabric app URL.
+    expect(body).not.toMatch(/index\.html[^'"`]*token/);
+  });
+
   it('rejects a traversal escape out of the studio mount (C5)', async () => {
     // %2e%2e%2f = ../  — the leading `..` segments are stripped, so the request is
     // neutralized to a within-mount miss (never the repo's real package.json).

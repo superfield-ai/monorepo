@@ -82,8 +82,11 @@ agent/
 # ── STUDIO — the standalone developer-tooling shell. MAY use the fabric; NEVER conflated with it. ──
 studio/                 # tooling only: relay, registry, tokens, intents, shell UI — none of this leaks into fabric/ or server/
   server-ext.ts         #   studio hub extension, composed via `hub.use(ext)`: screencast RELAY, session registry, token auth, chat/steer/annotate/commit intent bus
-  web/                  #   shell UI (NOT in fabric/): watch, chat, DOM picker, session switcher, app wrapper
-    watch.html          #     live-watch surface: paints the agent browser's screencast frames; session switcher + app wrapper
+  steer-loop.ts         #   steer-driven regeneration loop (abort+restart on operator steer)
+  publish-loop.ts       #   publish-back loop: an operator commit publishes the live spec as a version of record (C15)
+  web/                  #   shell UI (NOT in fabric/): watch + isomorphic app wrapper
+    watch.html          #     live-watch surface: paints the agent browser's screencast frames; session switcher
+    app.html            #     isomorphic app wrapper: embeds the framework app, toggles live vs seeded checkpoint, operator steer + commit
   netinfo.ts            #   resolves the reachable public IP (+ LAN addresses) to print when --public
   bin/
     studio.ts           #   `bun run studio` entrypoint: boot framework server, hub.use(studio ext), open agent actor + screencast, drive, publish

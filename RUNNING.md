@@ -72,23 +72,30 @@ prints a **per-session token** plus three URLs. Pass **`--public`** to bind **`0
 instead and additionally print the reachable **public IP** (best-effort; LAN addresses as
 fallback) for watching/previewing from the host's network:
 
-- **live** — `…/fabric/index.html?session=studio&actor=you&role=editor`: the running app.
-  Any tab open here updates the instant the agent changes the UI (server-broadcast state).
+- **live** — `…/studio/app.html?session=studio&actor=you&token=…`: the **isomorphic app
+  wrapper**. It embeds the running framework app, lets you toggle between the **live**
+  session and any saved **checkpoint** (a fresh session seeded from that version of record,
+  one session model — §5), and carries the operator **steer** + **commit** controls. Any
+  tab updates the instant the agent changes the UI (server-broadcast state).
 - **watch** — `…/studio/watch.html?session=studio`: a real-time view of **what the agent's
   headless browser is driving** (CDP screencast frames streamed over the same `/ws`).
-- **preview** — a fresh session that loads the **published** version of the application.
+- **preview** — `…/fabric/index.html?session=studio&actor=you&role=viewer`: a bare,
+  read-only view of the live session (the wrapper's checkpoint picker covers saved
+  versions of record).
 
 The printed **token** gates the privileged (write/steer/publish) roles: on a tokened
 session an unauthenticated privileged role claim is **downgraded to `watch`**, so the
-`role=editor` live URL above grants edit only when accompanied by the token. The studio's
-own agent is **auto-authenticated** (server-vouched), so it always drives with full authority.
+wrapper's operator controls (steer/commit) work only when the live URL carries the token.
+The studio's own agent is **auto-authenticated** (server-vouched), so it always drives with
+full authority.
 
 The agent generates a domain spec from the prompt (keyless local CLI), validates and
-repairs it, and injects it through the harness so every open tab re-renders. On **explicit
-completion** it publishes the spec to `<project>/tests/fixtures/<name>.json` — the
-git-tracked version of record. Preview a published version by opening a fresh session;
-earlier versions come from `git checkout`. The server stays up after the run so you can
-keep watching/previewing until you stop it (Ctrl-C).
+repairs it, and injects it through the harness so every open tab re-renders. On the
+operator's **commit** (or `--iterations` auto-publish), `studio/bin` writes the spec to
+`<project>/tests/fixtures/<name>.json` — the git-tracked version of record (the server
+never writes fixtures, C15). Preview a published version from the wrapper's checkpoint
+picker (a fresh seeded session); earlier versions come from `git checkout`. The server
+stays up after the run so you can keep watching/previewing/steering until you stop it (Ctrl-C).
 
 > ⚠️ **Publishing overwrites `baseline.json` by default** (`--publish-name baseline`), which
 > is the project's *starting* app that `npm test` and `bun run demo` depend on. For
@@ -97,14 +104,16 @@ keep watching/previewing until you stop it (Ctrl-C).
 > `git checkout -- examples/markdown-editor/tests/fixtures/baseline.json` (the flagship
 > eval also fails loudly with this hint if the baseline already contains the surface).
 
-**Planned (not yet built).** The watch surface is currently observe-only screencast frames.
-These watcher-facing capabilities are designed but unimplemented:
+**Built (Phases 3–6).** Live **chain-of-thought** streaming to watchers, operator **steer**
+(abort/restart the running agent), **multi-session** watching with a session **switcher**,
+and the **isomorphic app wrapper** (`/studio/app.html`) — preview == live == checkpoint, one
+session model seeded by version of record, with operator **commit** publish-back — are all
+in place.
 
-- live **chain-of-thought** streaming to watchers;
-- a **chat panel** to steer the running agent (queue/abort/restart) or start a **new** session;
-- a shadow-DOM-aware **DOM-element annotation picker** that sends targeted fix requests;
-- **multi-session** watching with a session **switcher**;
-- the **isomorphic app wrapper** so preview == live (one session model, seeded by version of record).
+**Planned (not yet built).**
+
+- a shadow-DOM-aware **DOM-element annotation picker** that sends targeted `annotate` fix
+  requests (the `annotate` intent + capability exist; no picker UI consumes them yet).
 
 ## Run the server (the Application Fabric host)
 

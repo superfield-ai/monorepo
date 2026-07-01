@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superfield Studio — App</title>
+
+    <!--
+      ISOMORPHIC APP WRAPPER (CONTRACTS §10, arch Decision 17, PRD §41). STUDIO TOOLING,
+      not fabric/: this shell wraps the REAL framework app (embedded from /fabric/) and
+      lets an operator move between the LIVE session and any saved CHECKPOINT in one
+      place. There is no separate preview code path — "live", "preview", and "checkpoint"
+      are the SAME /ws session model differing only by which version of record `seed`s
+      them (§5). Selecting a checkpoint just opens a fresh session seeded from that
+      published fixture; the embedded app is as interactive as the live one.
+
+      Operator controls (steer / commit) are SIDE-CHANNEL intents (§5/§10): they carry no
+      authority (C6) and are token-gated. This wrapper opens ONE control socket joined to
+      the LIVE session as `operator`, presenting the per-session token (?token); a
+      tokenless load is downgraded to `watch` by the server, so the shell still VIEWS live
+      + checkpoints read-only but steer/commit are denied. The token stays in THIS page —
+      it is never propagated into the embedded (viewer, read-only) app iframe.
+
+      Dependency-free vanilla JS, no build step, no imports (matches fabric's + watch's
+      no-build stance). All server/checkpoint text is rendered as textContent, never HTML.
+    -->
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        display: flex; flex-direction: column;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #0b0d12; color: #e6e9ef;
+      }
+      header {
+        display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+        padding: 10px 16px; background: #141821; border-bottom: 1px solid #232a36;
+      }
+      header .title { font-weight: 600; }
+      header .session { color: #9aa4b2; font-variant-numeric: tabular-nums; }
+      header label { font-size: 13px; color: #9aa4b2; display: flex; align-items: center; gap: 6px; }
+      header select {
+        background: #0e1117; color: #e6e9ef; border: 1px solid #232a36;
+        border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px; max-width: 320px;
+      }
+      header select:hover { border-color: #33507e; }
+      header .links { display: flex; gap: 12px; font-size: 13px; margin-left: auto; }
+      header a { color: #6ea8fe; text-decoration: none; }
+      header a:hover { text-decoration: underline; }
+      .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid #232a36; }
+      .badge.live { color: #3ddc84; border-color: #205a3a; }
+      .badge.checkpoint { color: #ffd166; border-color: #6b5a1e; }
+      .stage { flex: 1; display: flex; min-height: 0; }
+      main { flex: 1; display: flex; min-width: 0; background: #06070a; }
+      iframe#app { flex: 1; border: 0; background: #fff; }
+      /* Operator panel (steer + commit). Present but inert without a valid token. */
+      aside#ops {
+        width: 340px; flex: none; display: flex; flex-direction: column; gap: 12px;
+        background: #0e1117; border-left: 1px solid #232a36; padding: 14px; box-sizing: border-box;
+      }
+      #ops h2 {
+        font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        color: #9aa4b2; margin: 0 0 2px; font-weight: 600;
+      }
+      #ops .group { display: flex; flex-direction: column; gap: 6px; }
+      #ops textarea, #ops input[type="text"] {
+        background: #0b0d12; color: #e6e9ef; border: 1px solid #232a36; border-radius: 6px;
+        padding: 7px 9px; font: inherit; font-size: 13px; resize: vertical;
+      }
+      #ops textarea { min-height: 62px; }
+      #ops button {
+        background: #1142b8; color: #fff; border: 0; border-radius: 6px; padding: 8px 12px;
+        font: inherit; font-size: 13px; cursor: pointer;
+      }
+      #ops button:hover { background: #1650db; }
+      #ops button.commit { background: #2a7d4f; }
+      #ops button.commit:hover { background: #33965f; }
+      #ops button:disabled { background: #2a2f3a; color: #6b7280; cursor: not-allowed; }
+      #ops .hint { font-size: 12px; color: #6b7280; line-height: 1.45; }
+      #ops .oplog {
+        margin-top: auto; border-top: 1px solid #232a36; padding-top: 8px;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: #cfd6e0; max-height: 30%; overflow: auto;
+      }
+      #ops .oplog .line { margin: 0 0 4px; white-space: pre-wrap; word-break: break-word; }
+      #ops .oplog .line.error { color: #ff7a7a; }
+      #ops .oplog .line.ok { color: #3ddc84; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="title">Superfield Studio</span>
+      <span class="session" id="sessionLabel">session:</span>
+      <span class="badge live" id="sourceBadge">live</span>
+      <!-- Source picker: LIVE session + every saved version of record (list-checkpoints,
+           §5). Selecting a checkpoint reseeds a fresh session from that fixture. -->
+      <label>view
+        <select id="sourcePicker" aria-label="Choose the app source (live or a saved checkpoint)">
+          <option value="">Live session</option>
+        </select>
+      </label>
+      <span class="links">
+        <a id="watchLink" href="#">open watch</a>
+        <a id="rawLink" href="#" target="_blank" rel="noopener">open raw app ↗</a>
+      </span>
+    </header>
+    <div class="stage">
+      <main>
+        <!-- The REAL framework app, embedded read-only (viewer). Its src carries the
+             session + optional seed; NEVER the operator token (kept in the parent). -->
+        <iframe id="app" title="Application surface" src="about:blank"></iframe>
+      </main>
+      <aside id="ops">
+        <div class="group">
+          <h2>Steer the agent</h2>
+          <textarea id="steerText" placeholder="e.g. use a tree, not a flat list" aria-label="Steer instruction"></textarea>
+          <button id="steerBtn" type="button">Send steer</button>
+          <div class="hint">Redirects the running agent (studio.steer). Non-authoritative — it re-runs generation on the live session.</div>
+        </div>
+        <div class="group">
+          <h2>Commit a version of record</h2>
+          <input id="commitName" type="text" placeholder="checkpoint name (optional, e.g. v2)" aria-label="Checkpoint name" />
+          <button id="commitBtn" class="commit" type="button">Commit live app</button>
+          <div class="hint">Publishes the LIVE session's current app to the project fixtures (studio.publish, C15). Blank name overwrites <code>baseline</code>. The server never writes — studio/bin does.</div>
+        </div>
+        <div class="oplog" id="oplog" aria-live="polite"></div>
+      </aside>
+    </div>
+
+    <script>
+      // ---- read identity from the URL --------------------------------------------
+      const params = new URLSearchParams(location.search);
+      const session = params.get('session') || 'studio';
+      const actor = params.get('actor') || 'you';
+      // The per-session token gates the privileged operator role (§10). Present only in
+      // this parent page; never handed to the embedded viewer app.
+      const token = params.get('token') || '';
+
+      document.getElementById('sessionLabel').textContent = 'session: ' + session;
+      document.getElementById('watchLink').href =
+        '/studio/watch.html?session=' + encodeURIComponent(session);
+
+      const pickerEl = document.getElementById('sourcePicker');
+      const badgeEl = document.getElementById('sourceBadge');
+      const iframeEl = document.getElementById('app');
+      const rawLinkEl = document.getElementById('rawLink');
+      const steerText = document.getElementById('steerText');
+      const steerBtn = document.getElementById('steerBtn');
+      const commitName = document.getElementById('commitName');
+      const commitBtn = document.getElementById('commitBtn');
+      const oplog = document.getElementById('oplog');
+
+      function logLine(cls, text) {
+        const line = document.createElement('div');
+        line.className = 'line' + (cls ? ' ' + cls : '');
+        line.textContent = text; // untrusted server text -> textContent, never HTML
+        oplog.appendChild(line);
+        while (oplog.childElementCount > 100) oplog.removeChild(oplog.firstChild);
+        oplog.scrollTop = oplog.scrollHeight;
+      }
+
+      // ---- point the embedded app at the selected source -------------------------
+      // Live == the running session (no seed). A checkpoint == a FRESH session seeded
+      // from that published fixture (the isomorphic model: one session, differing only by
+      // seed). The embedded app always joins as a read-only VIEWER; the operator drives
+      // via the side-channel controls, not by hand-editing (PRD §4).
+      function appUrlFor(sourceName) {
+        const p = new URLSearchParams();
+        if (sourceName) {
+          // Deterministic per-checkpoint session id so re-selecting reuses the session.
+          p.set('session', session + '--cp-' + sourceName);
+          p.set('seed', sourceName);
+        } else {
+          p.set('session', session);
+        }
+        p.set('actor', actor + '-view');
+        p.set('role', 'viewer');
+        return '/fabric/index.html?' + p.toString();
+      }
+
+      function showSource(sourceName) {
+        const url = appUrlFor(sourceName);
+        iframeEl.src = url;
+        rawLinkEl.href = url;
+        if (sourceName) {
+          badgeEl.textContent = 'checkpoint: ' + sourceName;
+          badgeEl.className = 'badge checkpoint';
+        } else {
+          badgeEl.textContent = 'live';
+          badgeEl.className = 'badge live';
+        }
+      }
+
+      pickerEl.addEventListener('change', () => showSource(pickerEl.value));
+
+      // Populate the picker from {t:"checkpoint-list"} (§5, read-only). Preserves the
+      // current selection; untrusted names -> textContent + value only.
+      function renderCheckpoints(list) {
+        const current = pickerEl.value;
+        const rows = Array.isArray(list) ? list.slice() : [];
+        rows.sort((a, b) => String(a && a.name).localeCompare(String(b && b.name)));
+        // Rebuild: always keep the Live option first.
+        pickerEl.innerHTML = '';
+        const liveOpt = document.createElement('option');
+        liveOpt.value = '';
+        liveOpt.textContent = 'Live session';
+        pickerEl.appendChild(liveOpt);
+        for (const cp of rows) {
+          if (!cp || typeof cp.name !== 'string') continue;
+          const opt = document.createElement('option');
+          opt.value = cp.name;
+          opt.textContent = cp.name + (cp.name === 'baseline' ? ' (baseline)' : '');
+          pickerEl.appendChild(opt);
+        }
+        // Restore selection if it still exists.
+        if ([...pickerEl.options].some((o) => o.value === current)) pickerEl.value = current;
+      }
+
+      // ---- operator control socket (join LIVE session as operator) ---------------
+      // ONE socket, bound to the live session for the page's lifetime. It carries the
+      // token so the server keeps the operator role (else it is downgraded to watch and
+      // steer/commit are denied — the view still works). Reconnects with backoff.
+      const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
+      let ws = null;
+      let joined = false;
+      let reconnectMs = 500;
+
+      function setControlsEnabled(on) {
+        steerBtn.disabled = !on;
+        commitBtn.disabled = !on;
+      }
+      setControlsEnabled(false);
+
+      function connect() {
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        socket.addEventListener('open', () => {
+          reconnectMs = 500;
+          const joinFrame = { t: 'join', session, actor, role: 'operator' };
+          if (token) joinFrame.token = token;
+          socket.send(JSON.stringify(joinFrame));
+          joined = true;
+          setControlsEnabled(true);
+          // Ask for the saved versions of record to populate the picker.
+          socket.send(JSON.stringify({ t: 'list-checkpoints' }));
+          logLine('', token ? 'connected as operator.' : 'connected (no token — view only; steer/commit will be denied).');
+        });
+        socket.addEventListener('message', (ev) => {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.t === 'checkpoint-list') renderCheckpoints(msg.checkpoints);
+          // Surface refusals so a wrong/absent token is obvious (not a silent no-op).
+          else if (msg.t === 'denied') logLine('error', 'denied: ' + (msg.op || '') + ' — ' + (msg.reason || ''));
+          else if (msg.t === 'error') logLine('error', 'error: ' + (msg.reason || ''));
+          else if (msg.t === 'agent-log' && typeof msg.text === 'string') logLine(msg.level === 'error' ? 'error' : msg.level === 'info' ? 'ok' : '', msg.text);
+        });
+        socket.addEventListener('close', () => {
+          joined = false;
+          setControlsEnabled(false);
+          setTimeout(connect, reconnectMs);
+          reconnectMs = Math.min(reconnectMs * 2, 5000);
+        });
+        socket.addEventListener('error', () => { try { socket.close(); } catch {} });
+      }
+
+      function send(obj) {
+        if (ws && joined) { try { ws.send(JSON.stringify(obj)); return true; } catch {} }
+        return false;
+      }
+
+      steerBtn.addEventListener('click', () => {
+        const text = steerText.value.trim();
+        if (!text) return;
+        if (send({ t: 'steer', session, text })) {
+          logLine('ok', 'steer sent: ' + text.slice(0, 80));
+          steerText.value = '';
+        }
+      });
+
+      commitBtn.addEventListener('click', () => {
+        const name = commitName.value.trim();
+        const frame = { t: 'commit', session };
+        if (name) frame.name = name;
+        if (send(frame)) logLine('ok', 'commit sent' + (name ? ' as ' + name : ' (baseline)') + ' — publishing…');
+      });
+
+      // ---- boot ------------------------------------------------------------------
+      showSource(''); // start on the live session
+      connect();
+    </script>
+  </body>
+</html>

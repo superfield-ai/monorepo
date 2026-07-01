@@ -81,7 +81,7 @@
       <select id="sessionPicker" aria-label="Switch watched session"></select>
       <span class="links">
         <a id="liveLink" href="#">open live (editor)</a>
-        <a id="previewLink" href="#">open preview</a>
+        <a id="previewLink" href="#">open app</a>
       </span>
       <span class="status" id="status">connecting…</span>
     </header>
@@ -119,8 +119,11 @@
         document.getElementById('sessionLabel').textContent = 'session:';
         document.getElementById('liveLink').href =
           '/fabric/index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
+        // The isomorphic app wrapper (Phase 6): view the live session AND any saved
+        // checkpoint in one operable place (no `-preview` session hack). Read-only from
+        // here — steer/commit need the per-session token, which the watch page lacks.
         document.getElementById('previewLink').href =
-          '/fabric/index.html?session=' + encodeURIComponent(session) + '-preview&actor=you&role=viewer';
+          '/studio/app.html?session=' + encodeURIComponent(session);
       }
       applySession();
 

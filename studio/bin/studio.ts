@@ -93,15 +93,16 @@ function parseArgs(argv: string[]): Args {
 
 function urlsFor(host: string, port: number, session: string, token: string) {
   const origin = `http://${host}:${port}`;
-  // The live surface is the human OPERATOR (steer + publish capabilities, §10): they
-  // direct the agent and commit versions of record rather than hand-writing specs
-  // (the agent actor is the `editor` that writes via spec-op). The privileged role
-  // carries the session token to authenticate; the watch surface needs none.
-  const tok = `&token=${token}`;
+  // The operator's home is the isomorphic app wrapper (Phase 6, §10): it embeds the live
+  // app, toggles to any saved checkpoint (seeded via join `seed`), and carries the
+  // steer + commit controls. The token authenticates the privileged operator role over
+  // the wrapper's control socket; the watch surface needs none. `preview` is now a bare
+  // read-only view of the SAME live session (no `-preview` session hack) — the wrapper's
+  // checkpoint picker covers saved versions of record.
   return {
-    live: `${origin}/fabric/index.html?session=${session}&actor=you&role=operator${tok}`,
+    live: `${origin}/studio/app.html?session=${session}&actor=you&token=${token}`,
     watch: `${origin}/studio/watch.html?session=${session}`,
-    preview: `${origin}/fabric/index.html?session=${session}-preview&actor=you&role=viewer`,
+    preview: `${origin}/fabric/index.html?session=${session}&actor=you&role=viewer`,
   };
 }
 
