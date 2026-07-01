@@ -489,6 +489,17 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     expect(body).toContain('Superfield Studio — Watch');
   });
 
+  it('serves the Phase 5b session switcher wired to the list-sessions registry (§5)', async () => {
+    const res = await fetch(`${base}/studio/watch.html`);
+    const body = await res.text();
+    // The switcher element + its read-only registry query/response wiring are load-bearing:
+    // it polls list-sessions, renders {t:"session-list"}, and switches sessions client-side.
+    expect(body).toContain('id="sessionPicker"');
+    expect(body).toContain("t: 'list-sessions'");
+    expect(body).toContain("msg.t === 'session-list'");
+    expect(body).toContain('function switchSession');
+  });
+
   it('rejects a traversal escape out of the studio mount (C5)', async () => {
     // %2e%2e%2f = ../  — the leading `..` segments are stripped, so the request is
     // neutralized to a within-mount miss (never the repo's real package.json).

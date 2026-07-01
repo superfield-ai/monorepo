@@ -26,6 +26,14 @@
       }
       header .title { font-weight: 600; }
       header .session { color: #9aa4b2; font-variant-numeric: tabular-nums; }
+      /* Multi-session switcher (Phase 5b): populated from the list-sessions registry
+         (§5) and polled for liveness; selecting a session repoints this watch. */
+      header select#sessionPicker {
+        background: #0e1117; color: #e6e9ef; border: 1px solid #232a36;
+        border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px;
+        max-width: 320px;
+      }
+      header select#sessionPicker:hover { border-color: #33507e; }
       header .status { margin-left: auto; font-size: 13px; color: #9aa4b2; }
       header .status.live { color: #3ddc84; }
       header a { color: #6ea8fe; text-decoration: none; }
@@ -65,7 +73,12 @@
   <body>
     <header>
       <span class="title">Superfield Studio — Watch</span>
-      <span class="session" id="sessionLabel">session: …</span>
+      <span class="session" id="sessionLabel">session:</span>
+      <!-- Session switcher (Phase 5b): the studio can drive MANY concurrent sessions
+           (--tasks/--concurrency, §10); this lists the live ones and switches between
+           them without leaving the page. Observe-only — switching just re-points the
+           watch socket; it never gains authority (C14). -->
+      <select id="sessionPicker" aria-label="Switch watched session"></select>
       <span class="links">
         <a id="liveLink" href="#">open live (editor)</a>
         <a id="previewLink" href="#">open preview</a>
@@ -90,20 +103,26 @@
     <script>
       // ---- read the session from the URL (observe-only; no authority) -------------
       const params = new URLSearchParams(location.search);
-      const session = params.get('session') || 'studio';
-      document.getElementById('sessionLabel').textContent = 'session: ' + session;
-      // This page is served from /studio/; the fabric app lives at /fabric/, so the
-      // live/preview links are absolute paths into the framework app shell.
-      document.getElementById('liveLink').href =
-        '/fabric/index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
-      document.getElementById('previewLink').href =
-        '/fabric/index.html?session=' + encodeURIComponent(session) + '-preview&actor=you&role=viewer';
+      // Mutable: the switcher (Phase 5b) re-points this watch to another live session.
+      let session = params.get('session') || 'studio';
 
       const statusEl = document.getElementById('status');
       const frameEl = document.getElementById('frame');
       const emptyEl = document.getElementById('empty');
+      const pickerEl = document.getElementById('sessionPicker');
       const watchId = 'watch-' + Math.random().toString(36).slice(2, 8);
       let frames = 0;
+
+      // Reflect the current session in the label + the live/preview links. Served from
+      // /studio/; the fabric app lives at /fabric/, so links are absolute app-shell paths.
+      function applySession() {
+        document.getElementById('sessionLabel').textContent = 'session:';
+        document.getElementById('liveLink').href =
+          '/fabric/index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
+        document.getElementById('previewLink').href =
+          '/fabric/index.html?session=' + encodeURIComponent(session) + '-preview&actor=you&role=viewer';
+      }
+      applySession();
 
       // If a frame's data URL fails to decode, say so instead of showing a silent
       // broken-image icon (this is how we'd notice a malformed frame on the wire).
@@ -134,23 +153,75 @@
         cotLog.scrollTop = cotLog.scrollHeight;
       }
 
+      // ---- session switcher (Phase 5b): render the live registry ------------------
+      // Populated from {t:"session-list"} (§5, read-only). Always includes the current
+      // session even if the registry has not listed it yet, so the picker never appears
+      // to "lose" the session being watched. Untrusted labels -> textContent, never HTML.
+      function renderSessions(list) {
+        if (!pickerEl) return;
+        const rows = Array.isArray(list) ? list.slice() : [];
+        if (!rows.some((s) => s && s.id === session)) rows.unshift({ id: session });
+        rows.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        pickerEl.innerHTML = '';
+        for (const s of rows) {
+          if (!s || typeof s.id !== 'string') continue;
+          const opt = document.createElement('option');
+          opt.value = s.id;
+          // id (label) — with a live marker for a session already streaming frames.
+          let text = s.id;
+          if (s.label && s.label !== s.id) text += ' — ' + s.label;
+          const marks = [];
+          if (s.hasFrame) marks.push('●');
+          if (typeof s.watchers === 'number' && s.watchers > 0) marks.push('👁' + s.watchers);
+          if (marks.length) text += '  ' + marks.join(' ');
+          opt.textContent = text;
+          if (s.id === session) opt.selected = true;
+          pickerEl.appendChild(opt);
+        }
+      }
+
+      // Reset the visual surface (frame + CoT) — used when switching sessions so stale
+      // pixels/CoT from the previous session never bleed into the next.
+      function resetSurface() {
+        frames = 0;
+        frameEl.removeAttribute('src');
+        frameEl.style.display = 'none';
+        if (emptyEl) emptyEl.style.display = '';
+        cotLines = 0;
+        if (cotLog) cotLog.innerHTML = '<span class="cot-empty">no agent activity yet…</span>';
+      }
+
       // ---- raw WebSocket to the server; join as a watch-role observer -------------
       // Reconnects automatically (e.g. when the studio is restarted) with a short backoff.
       const wsUrl =
         (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
-      let ws;
+      let ws = null;
       let reconnectMs = 500;
+      let pollTimer = null;
 
       function connect() {
-        ws = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        // Every handler ignores a socket that is no longer the current one (a stale
+        // connection from a prior session/switch), so an in-flight frame can never paint
+        // over the session we switched to.
+        const stale = () => socket !== ws;
 
-        ws.addEventListener('open', () => {
+        socket.addEventListener('open', () => {
+          if (stale()) return;
           reconnectMs = 500;
           statusEl.textContent = frames ? 'live' : 'connected — waiting for frames';
-          ws.send(JSON.stringify({ t: 'join', session, actor: watchId, role: 'watch' }));
+          socket.send(JSON.stringify({ t: 'join', session, actor: watchId, role: 'watch' }));
+          // Ask for the live registry now + poll it for liveness (§5). list-sessions is a
+          // read-only query answered regardless of join, so the same watch socket serves it.
+          const askSessions = () => { if (!stale()) socket.send(JSON.stringify({ t: 'list-sessions' })); };
+          askSessions();
+          clearInterval(pollTimer);
+          pollTimer = setInterval(askSessions, 3000);
         });
 
-        ws.addEventListener('message', (ev) => {
+        socket.addEventListener('message', (ev) => {
+          if (stale()) return;
           let msg;
           try {
             msg = JSON.parse(ev.data);
@@ -166,6 +237,10 @@
             statusEl.textContent = 'live';
             statusEl.classList.add('live');
           }
+          // The live session registry (§5) — populate/refresh the switcher.
+          if (msg && msg.t === 'session-list') {
+            renderSessions(msg.sessions);
+          }
           // Agent chain-of-thought / tokens — streamed to every watcher (§5/§8).
           if (msg && msg.t === 'agent-stream' && typeof msg.text === 'string') {
             appendCot(msg.kind === 'cot' ? 'cot' : '', msg.kind || 'token', msg.text);
@@ -176,16 +251,36 @@
           }
         });
 
-        ws.addEventListener('close', () => {
+        socket.addEventListener('close', () => {
+          if (stale()) return; // a socket we deliberately dropped on switch — no reconnect
+          clearInterval(pollTimer);
           statusEl.textContent = 'disconnected — reconnecting…';
           statusEl.classList.remove('live');
           setTimeout(connect, reconnectMs);
           reconnectMs = Math.min(reconnectMs * 2, 5000); // capped backoff
         });
-        ws.addEventListener('error', () => {
-          try { ws.close(); } catch {} // triggers the reconnect path above
+        socket.addEventListener('error', () => {
+          try { socket.close(); } catch {} // triggers the reconnect path above
         });
       }
+
+      // Re-point this watch to another live session: update links, clear the surface, and
+      // reconnect a fresh socket bound to the new session. Purely observe-only (C14).
+      function switchSession(next) {
+        if (!next || next === session) return;
+        session = next;
+        applySession();
+        resetSurface();
+        statusEl.textContent = 'switching…';
+        statusEl.classList.remove('live');
+        clearInterval(pollTimer);
+        const old = ws;
+        ws = null; // makes the old socket's handlers stale (no reconnect, no stray paint)
+        try { if (old) old.close(); } catch {}
+        connect();
+      }
+      if (pickerEl) pickerEl.addEventListener('change', () => switchSession(pickerEl.value));
+
       connect();
     </script>
   </body>

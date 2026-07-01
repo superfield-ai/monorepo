@@ -4,11 +4,29 @@ Source of truth: `CONTRACTS.md` (§1 layout, §1.1 framework/tooling boundary, �
 protocol, §8/§10 studio + security) and `docs/architecture.md` (Decisions 16–19, C17–C18).
 Feature work lands on **`feat/studio-harness-driver-watch`**.
 
-## Status — through Phase 4
+## Status — through Phase 5
 
-Phases 1–2, the framework/tooling restructure, and Phases 3–4 are built, verified, and
-committed on `feat/studio-harness-driver-watch`. **Suite: 108 tests / 8 files green;
+Phases 1–2, the framework/tooling restructure, and Phases 3–5 are built, verified, and
+committed on `feat/studio-harness-driver-watch`. **Suite: 128 tests / 9 files green;
 flagship e2e + `npm run eval` pass** at every checkpoint below.
+
+**Phase 5 — multi-session (realized):**
+- **5a** `4ea1dcc` — `studio/tasks.ts` (pure, unit-tested): `parseManifest` (JSON array |
+  `{tasks:[]}` | JSONL; loud on malformed) + `mapWithConcurrency` (bounded, order-
+  preserving pool that settles all, never rejects). `studio.ts` refactored so per-session
+  work is a reusable `runSession(ctx, task)`; single `--prompt` mode is a 1-task list
+  through the SAME path. All tokens/vouches registered in `start({configure})` before
+  listen (§10); one live/watch/preview URL block per session; `--concurrency` bounds
+  concurrent initial generation; a failed session is captured + reported LOUDLY (exit 1)
+  without aborting the batch. One active project per run (single `fixturesDir`, §1) —
+  tasks vary the prompt, not the project. Verified: 2-task manifest smoke boots two
+  isolated sessions end-to-end.
+- **5b** — watch-page session switcher + registry liveness: `studio/web/watch.html` polls
+  `list-sessions` (§5) on the watch socket, renders a `#sessionPicker`, and switches
+  sessions client-side (clean ws reconnect → rejoin → server replays the cached frame via
+  `onJoin`; live/preview links repoint). Stale-socket guard prevents a prior session's
+  frame painting over the new one. Verified live in a headless browser (populate + select
+  + switch-repaint).
 
 **Restructure (realized + adversarially reviewed):**
 - **R1** `7c9a5f8` — `server/` split into the pure framework core `session.ts` + `hub.ts`
@@ -61,28 +79,7 @@ flagship e2e + `npm run eval` pass** at every checkpoint below.
   e2e must stay green.
 
 ## Remaining plan (each step = build → verify → commit its own checkpoint)
-- **Phase 5 — multi-session (IN PROGRESS).** `--tasks <manifest>` + `--concurrency <n>`
-  (CONTRACTS §10 CLI; Decision 18/19): run many prompts as concurrent sessions, each with
-  its own token, watch URL, and steer loop. Per-session frame/intent isolation already
-  holds (`test/studio-ext.test.ts`). Split into two checkpoints:
-  - **5a — manifest + concurrency + multi-session bringup.** New `studio/tasks.ts` (pure,
-    unit-tested): `parseManifest` (JSON array | `{tasks:[...]}` | JSONL; each task carries a
-    `prompt`/`promptFile`, optional `id`/`label`/`publishName`/`publish`; loud on malformed)
-    + `mapWithConcurrency` (bounded pool, settles all, never rejects). Refactor `studio.ts`'s
-    per-session work into a reusable `runSession(ctx, task)` (openActor → screencast →
-    generation loop → publish → steer loop → intent subscription); single `--prompt` mode
-    becomes a 1-task list through the SAME path. All tokens/vouches registered in
-    `start({configure})` before listen (no unauthenticated window, §10). Print one
-    live/watch/preview URL block per session.
-    - **Scope decision:** one active PROJECT per studio run (the server has a single
-      `fixturesDir`); tasks vary the PROMPT, not the project. `--concurrency` bounds
-      concurrent initial GENERATION (the rate-limited CLI calls); each session then stays
-      live+steerable. The bound is logged (no silent cap, test-coverage policy).
-  - **5b — registry liveness + watch switcher.** `studio/web/watch.html` gains a session
-    switcher populated by polling `list-sessions` (§5) on the watch socket; selecting a
-    session cleanly reconnects the watch ws to the new session and repoints the live/preview
-    links. Poll-based liveness (subscribe-push deferred as an optional optimization).
-- **Phase 6 — isomorphic wrapper + publish-back.** One studio app wrapper (`studio/web`)
+- **Phase 6 — isomorphic wrapper + publish-back (NEXT).** One studio app wrapper (`studio/web`)
   toggling live vs checkpoint-seeded sessions — replace the `?session-preview` convention
   with real sessions seeded via the join `seed`. Operator-gated `commit` intent →
   `studio/bin` publishes via `agent/publish.ts` (the server never writes fixtures, C15).
