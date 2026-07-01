@@ -75,6 +75,8 @@
       #ops button:hover { background: #1650db; }
       #ops button.commit { background: #2a7d4f; }
       #ops button.commit:hover { background: #33965f; }
+      #ops button.armed { background: #b8431e; }
+      #ops button.armed:hover { background: #d1541f; }
       #ops button:disabled { background: #2a2f3a; color: #6b7280; cursor: not-allowed; }
       #ops .hint { font-size: 12px; color: #6b7280; line-height: 1.45; }
       #ops .oplog {
@@ -132,7 +134,20 @@
             #ops-transcript -> #4 operator<->agent chat transcript
           Empty + inert until a feature mounts into it (no behaviour today).
         -->
-        <div class="group feature-slot" id="ops-annotate"></div>
+        <div class="group feature-slot" id="ops-annotate">
+          <!--
+            #2 DOM element picker (annotate PRODUCER). Arms a picker over the embedded
+            same-origin app iframe: while armed, hovering highlights a node (via a PARENT
+            overlay box — the iframe DOM is never mutated, PRD §4/C6) and clicking a node
+            computes a stable CSS-path target ref and sends {t:'annotate', session, target,
+            text} over the EXISTING operator control socket (the shared send() path). The
+            operator token stays in this parent page; it is never put in the iframe URL.
+          -->
+          <h2>Annotate an element</h2>
+          <input id="annotateNote" type="text" placeholder="note (e.g. rename this heading)" aria-label="Annotation note" />
+          <button id="annotateBtn" type="button">Pick element</button>
+          <div class="hint">Arms a picker: hover the app to highlight a node, then click it to attach your note (studio.steer). The embedded app stays a read-only viewer.</div>
+        </div>
         <div class="group feature-slot" id="ops-transcript"></div>
         <div class="oplog" id="oplog" aria-live="polite"></div>
       </aside>
@@ -159,6 +174,8 @@
       const steerBtn = document.getElementById('steerBtn');
       const commitName = document.getElementById('commitName');
       const commitBtn = document.getElementById('commitBtn');
+      const annotateNote = document.getElementById('annotateNote');
+      const annotateBtn = document.getElementById('annotateBtn');
       const oplog = document.getElementById('oplog');
 
       function logLine(cls, text) {
@@ -190,6 +207,9 @@
       }
 
       function showSource(sourceName) {
+        // Switching the embedded source reloads the iframe (a fresh document), so cancel
+        // any in-flight pick — its listeners live on the OUTGOING document.
+        if (typeof disarmPicker === 'function') disarmPicker();
         const url = appUrlFor(sourceName);
         iframeEl.src = url;
         rawLinkEl.href = url;
@@ -250,6 +270,7 @@
       function setControlsEnabled(on) {
         steerBtn.disabled = !on;
         commitBtn.disabled = !on;
+        annotateBtn.disabled = !on;
       }
       setControlsEnabled(false);
 
@@ -301,6 +322,9 @@
         socket.addEventListener('close', () => {
           joined = false;
           setControlsEnabled(false);
+          // A dropped socket cancels an in-flight pick: its listeners live on the iframe
+          // document, but the shared send() path is dead until we re-join.
+          disarmPicker();
           setTimeout(connect, reconnectMs);
           reconnectMs = Math.min(reconnectMs * 2, 5000);
         });
@@ -327,6 +351,109 @@
         if (name) frame.name = name;
         if (send(frame)) logLine('ok', 'commit sent' + (name ? ' as ' + name : ' (baseline)') + ' — publishing…');
       });
+
+      // ---- #2 DOM element picker (annotate producer) -----------------------------
+      // Arms a click-to-target picker over the embedded SAME-ORIGIN app iframe. While
+      // armed, hovering draws a highlight box in THIS parent page (positioned over the
+      // hovered node) — the iframe DOM is never injected into or mutated, so it stays a
+      // read-only viewer (PRD §4/C6). Clicking a node computes a stable CSS-path target
+      // ref and sends {t:'annotate', session, target, text} through the SHARED send()
+      // over the SINGLE joined operator socket (no new socket; the token stays here).
+      let picking = false;
+
+      // A fixed-position highlight box drawn in the PARENT over the hovered iframe node.
+      const hilite = document.createElement('div');
+      hilite.style.cssText =
+        'position:fixed;pointer-events:none;z-index:9999;display:none;' +
+        'border:2px solid #6ea8fe;background:rgba(110,168,254,0.15);box-sizing:border-box;';
+      document.body.appendChild(hilite);
+
+      // Build a stable CSS path for `el` within the iframe document: prefer an id anchor,
+      // else disambiguate each ancestor by :nth-of-type. Returns '' for a non-element.
+      function cssPathFor(el) {
+        if (!el || el.nodeType !== 1) return '';
+        const parts = [];
+        let node = el;
+        const root = el.ownerDocument && el.ownerDocument.documentElement;
+        while (node && node.nodeType === 1 && node !== root) {
+          if (node.id) {
+            parts.unshift('#' + (window.CSS && CSS.escape ? CSS.escape(node.id) : node.id));
+            break; // an id is unique within the document — a stable anchor, stop here.
+          }
+          let sel = node.tagName.toLowerCase();
+          const parent = node.parentElement;
+          if (parent) {
+            const sameTag = Array.prototype.filter.call(
+              parent.children, (c) => c.tagName === node.tagName);
+            if (sameTag.length > 1) sel += ':nth-of-type(' + (sameTag.indexOf(node) + 1) + ')';
+          }
+          parts.unshift(sel);
+          node = node.parentElement;
+        }
+        return parts.join(' > ');
+      }
+
+      function positionHilite(node) {
+        if (!node || node.nodeType !== 1 || typeof node.getBoundingClientRect !== 'function') {
+          hilite.style.display = 'none';
+          return;
+        }
+        const ir = iframeEl.getBoundingClientRect();
+        const r = node.getBoundingClientRect();
+        hilite.style.left = ir.left + r.left + 'px';
+        hilite.style.top = ir.top + r.top + 'px';
+        hilite.style.width = r.width + 'px';
+        hilite.style.height = r.height + 'px';
+        hilite.style.display = 'block';
+      }
+
+      function onPickerMove(ev) { if (picking) positionHilite(ev.target); }
+
+      function onPickerClick(ev) {
+        if (!picking) return;
+        // Read-only viewer: swallow the click so the embedded app never acts on it.
+        ev.preventDefault();
+        ev.stopPropagation();
+        const target = cssPathFor(ev.target);
+        const text = annotateNote.value.trim();
+        if (!target) { logLine('error', 'annotate: could not resolve a target element.'); return; }
+        if (!text) { logLine('error', 'annotate: add a note first, then pick.'); annotateNote.focus(); return; }
+        if (send({ t: 'annotate', session, target, text })) {
+          logLine('ok', 'annotate sent: ' + target + ' — ' + text.slice(0, 60));
+          annotateNote.value = '';
+        }
+        disarmPicker(); // one annotation per arm — re-arm to pick another.
+      }
+
+      // contentDocument is reachable because the app iframe is SAME-ORIGIN (/fabric/…).
+      function pickerDoc() {
+        try { return iframeEl.contentDocument; } catch { return null; }
+      }
+
+      function armPicker() {
+        const doc = pickerDoc();
+        if (!doc) { logLine('error', 'annotate: app not loaded yet.'); return; }
+        picking = true;
+        annotateBtn.textContent = 'Cancel pick';
+        annotateBtn.classList.add('armed');
+        doc.addEventListener('mousemove', onPickerMove, true);
+        doc.addEventListener('click', onPickerClick, true);
+        logLine('', 'picker armed — hover the app and click an element.');
+      }
+
+      function disarmPicker() {
+        picking = false;
+        annotateBtn.textContent = 'Pick element';
+        annotateBtn.classList.remove('armed');
+        hilite.style.display = 'none';
+        const doc = pickerDoc();
+        if (doc) {
+          doc.removeEventListener('mousemove', onPickerMove, true);
+          doc.removeEventListener('click', onPickerClick, true);
+        }
+      }
+
+      annotateBtn.addEventListener('click', () => { picking ? disarmPicker() : armPicker(); });
 
       // ---- boot ------------------------------------------------------------------
       showSource(''); // start on the live session
