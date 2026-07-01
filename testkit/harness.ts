@@ -267,8 +267,24 @@ export class Harness {
    *
    * @param args.actor    actor id (e.g. "A" / "B")
    * @param args.role     e.g. "editor" / "viewer"
+   * @param args.seed     optional version-of-record fixture to seed a fresh session
+   *                      from (the join `seed`, CONTRACTS §5). Omitted => 'baseline'.
+   * @param args.token    optional per-session token that keeps a privileged role from
+   *                      being downgraded to `watch` on a tokened session (§10).
    */
-  async openActor({ session, actor, role }: { session: string; actor: string; role: string }): Promise<Actor> {
+  async openActor({
+    session,
+    actor,
+    role,
+    seed,
+    token,
+  }: {
+    session: string;
+    actor: string;
+    role: string;
+    seed?: string;
+    token?: string;
+  }): Promise<Actor> {
     if (!session || !actor || !role) {
       throw new Error('[harness] openActor requires { session, actor, role }');
     }
@@ -299,6 +315,11 @@ export class Harness {
     });
 
     const params = new URLSearchParams({ session, actor, role });
+    // Optional join `seed` / `token` (CONTRACTS §5/§10). Appended only when supplied so
+    // the default actor URL is unchanged; the runtime reads them and the store forwards
+    // them on the join frame.
+    if (seed) params.set('seed', seed);
+    if (token) params.set('token', token);
     const url = `${this.baseUrl}/fabric/index.html?${params.toString()}`;
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.timeout });

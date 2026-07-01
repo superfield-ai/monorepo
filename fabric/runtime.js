@@ -359,6 +359,12 @@ export async function boot() {
   const actor = params.get('actor') || 'A';
   const role = params.get('role') || 'editor';
   const wsUrl = params.get('ws') || null;
+  // ?seed = the version-of-record fixture that seeds this session's active spec on the
+  // server (isomorphic "live"/"preview"/"checkpoint" are ONE session model, differing
+  // only by seed, CONTRACTS §5). ?token = the per-session secret that keeps a
+  // privileged role from being downgraded to `watch` (§10). Both optional.
+  const seedRef = params.get('seed') || null;
+  const token = params.get('token') || null;
 
   let schema = null;
   try {
@@ -367,7 +373,7 @@ export async function boot() {
     console.error('failed to load schema.json', e);
   }
 
-  const store = new Store({ session, actor, role, wsUrl });
+  const store = new Store({ session, actor, role, wsUrl, seedRef, token });
   if (typeof window !== 'undefined') window.__SF_STORE__ = store;
 
   const mount = document.getElementById('app');

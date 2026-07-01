@@ -35,6 +35,17 @@ export class Store extends EventTarget {
     actor = 'A',
     role = 'editor',
     wsUrl = null,
+    // `seedRef` is the version-of-record fixture that seeds THIS session's active
+    // spec on the server (the `seed` join field, CONTRACTS §5 / isomorphic §5). It
+    // is distinct from `seedUrl` below (the OFFLINE fallback DATA url): seedRef picks
+    // which published fixture the live session opens on; seedUrl is only fetched when
+    // the socket cannot be established. First joiner pins it; default 'baseline'.
+    seedRef = null,
+    // The per-session token that gates a privileged (editor/operator) role on a
+    // tokened session (§10). A tokenless privileged claim is downgraded to `watch` by
+    // the studio ext's beforeJoin; watch/viewer roles need none. Sent only when set,
+    // so an un-tokened session (and the framework default) is byte-identical.
+    token = null,
     specUrl = '/fixtures/baseline.json',
     seedUrl = '/fixtures/seed.json',
     WebSocketImpl = typeof WebSocket !== 'undefined' ? WebSocket : null,
@@ -43,6 +54,8 @@ export class Store extends EventTarget {
     this.session = session;
     this.actor = actor;
     this.role = role;
+    this.seedRef = seedRef;
+    this.token = token;
     this.wsUrl = wsUrlFromLocation(wsUrl);
     this.specUrl = specUrl;
     this.seedUrl = seedUrl;
@@ -87,7 +100,14 @@ export class Store extends EventTarget {
         this._ws = ws;
         this.online = true;
         this.readOnly = false;
-        this._send({ t: 'join', session: this.session, actor: this.actor, role: this.role });
+        // Include `seed`/`token` only when set: the server treats an absent seed as
+        // 'baseline' and an absent token as "no token presented", so the framework
+        // default join frame is unchanged (CONTRACTS §5). token gates the privileged
+        // role; seed pins the version of record for the FIRST joiner of the session.
+        const joinFrame = { t: 'join', session: this.session, actor: this.actor, role: this.role };
+        if (this.seedRef != null && this.seedRef !== '') joinFrame.seed = this.seedRef;
+        if (this.token != null && this.token !== '') joinFrame.token = this.token;
+        this._send(joinFrame);
         if (!settled) { settled = true; clearTimeout(timer); resolve(true); }
       });
       ws.addEventListener('message', (ev) => this._onMessage(ev));
