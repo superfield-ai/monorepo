@@ -34,6 +34,24 @@ export const COMPONENTS = Object.freeze({
 
 export const COMPONENT_NAMES = Object.freeze(Object.keys(COMPONENTS));
 
+// SCOUT DECISION (issue #29 seam for issue #20) — fabric/capabilities.json loading
+// strategy. The machine-checkable capability registry (docs/protocol.md §7) is a
+// declared normative addition: a pure-JSON fabric/capabilities.json enumerating each
+// token's effect + required authority. This module MUST stay import-free and
+// isomorphic (browser + node, no DOM, no build step — see the header above and
+// fabric/validator.js's isomorphism note), so registry.js MUST NOT gain a
+// JSON-module `import ... with { type: 'json' }` of that artifact (import assertions
+// are not uniformly available in the raw-ESM browser path and would couple this file
+// to a fetch/read).
+//
+// DECISION: keep the CAPABILITIES set below as a LITERAL here, and enforce exact
+// agreement with fabric/capabilities.json by a set-equality TEST (issue #20's
+// test/capability-registry.test.ts), not by importing the JSON at runtime. The
+// artifact is the normative source of record; this literal is the isomorphic mirror
+// the validator consumes; the test makes drift between them RED. Issue #20 authors
+// fabric/capabilities.json and that sync test; it MUST NOT change this file's
+// import-free contract or the five-token vocabulary below.
+//
 // Capability whitelist (C2/C3). action.capability MUST be one of these.
 // entity.save     -> persist an entity (baseline save button)
 // view.navigate   -> move the shared cursor/nav to a target (outline -> editor)

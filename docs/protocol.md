@@ -513,6 +513,49 @@ The suite therefore distinguishes **invariant assertions** — properties every
 variant and every client must satisfy — from **canonical vectors** — exact-output
 recordings that apply to the reference client only.
 
+### 10.1 The expected-observation half — frozen field skeleton
+
+A golden vector is a pair: a **spec half** (the input; the seed fixtures already
+provide these) and an **expected-observation half** — a `<name>.expected.json`
+document recording, in semantic form, what a conformant client MUST observably
+produce for that spec. This subsection freezes the *field-level skeleton* of the
+expected-observation half so that independent work proceeds against one stable
+shape; the recorded field *values* for the seed vectors, and the deterministic
+projection that re-derives an observation from a client's upstream report (§6), are
+filled in alongside the vectors, and the runner (below) grades against these fields.
+
+The expected-observation half is a JSON object with one member per conformance
+assertion class (a)-(e); **no member may carry a DOM-literal or pixel value** (the
+never-literal rule, §10 / C12):
+
+| Field | Class | Semantic contents | Never |
+|-------|-------|-------------------|-------|
+| `verdict` | (a) | `"accept"` or `"reject"`, identical to the schema verdict (§3, §5). | — |
+| `diagnosticKinds` | (b) | The **set** of `Diagnostic.kind` values (§5) the vector must surface — order-insensitive, deduplicated; only kind membership is graded, never `message` text or `path`. An empty set means "no diagnostics expected". | messages, paths |
+| `accessibility` | (c) | Role/label and keyboard-operability facts per §3.4 (the roles and accessible names of mounted primitives; whether entries are operable). | tag names, `outerHTML` |
+| `capabilityIntents` | (d) | The capability tokens invoked with their targets (§7) — raw dotted tokens matched against the spec's declared actions. | handler code, effects |
+| `propagation` | (e) | The C8 executed-assertion evidence shape: which authoritative state change a second actor must observe after the first actor's op. | DOM diffs, screenshots |
+
+Frozen semantics that bind every filler and consumer of this format:
+
+- **Per-vector diagnostic-kind set semantics (b).** `diagnosticKinds` is compared as
+  a **set**: a vector satisfies class (b) iff the derived observation's diagnostic
+  kinds equal the recorded set. A `reject` vector MUST record a non-empty
+  `diagnosticKinds`; an `accept` vector records the kinds it still expects (typically
+  empty). The `Diagnostic.kind` vocabulary is exactly §5's.
+- **Never-literal rule.** No field may contain a DOM markup string, `outerHTML`, a
+  CSS selector, or a screenshot/pixel buffer. Exact-DOM and pixel recordings are
+  reference-client regression artifacts, explicitly **not** conformance artifacts
+  (§10, C12); a structural check enforces this over both halves.
+- **Semantic re-derivation.** The expected half is compared against an observation
+  **re-derived from a client's upstream report** (§6) by a pure projection over its
+  capture/probe/journey/gate outputs — never scraped from markup. Two conformant
+  clients with different DOM satisfy the same vector.
+
+This skeleton is the frozen `(spec → expected-observation)` contract; the recorded
+seed-vector values and the standalone runner that grades a client against them are
+tracked in the bullets below.
+
 - The **seed test vectors** are the example fixtures: `examples/*/tests/fixtures/*.json`
   (e.g. `baseline.json`, `nav-surface.json`, `seed.json`). These are the *spec
   halves* of the seed vectors. **(Experimental / under-specified.)** Recording

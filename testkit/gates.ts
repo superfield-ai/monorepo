@@ -14,12 +14,18 @@
 // Self-verified constraints touching this file: C3 (unknown component/capability
 // detected), C4 (missing-binding detected), C5 (untrusted spec is schema-validated
 // here, the same validator the runtime uses), C8 (gate is a hard pass/fail).
+//
+// This gate is part of the in-process harness grading path. Its diagnostic-kind
+// consumption (union of static + runtime diagnostics, filtered by §5 kind) is
+// delegated to the SHARED grading seam (testkit/grading.ts, protocol §10), so this
+// path, the gate-level coverage (issue #21), and the standalone conformance runner
+// (issue #23) all agree on ONE diagnostic-kind implementation.
 
 import { readFile } from 'node:fs/promises';
+import { collectDiagnostics, filterByKind, type Diagnostic } from './grading';
 
 // The domain spec is untrusted dynamic JSON — keep it loosely typed (CONTRACTS §2).
 type Spec = Record<string, any>;
-type Diagnostic = { kind: string; message: string; path?: string };
 type Deps = { validateSpec: (spec: Spec, deps: any) => { ok: boolean; diagnostics: Diagnostic[] }; registry: any; schema: any };
 
 let _depsPromise: Promise<Deps> | undefined;
@@ -90,18 +96,19 @@ export async function runGates(variant: any, deps?: Deps) {
     };
   }
   const staticDiags = Array.isArray(validation?.diagnostics) ? validation.diagnostics : [];
-  const allDiags = [...staticDiags, ...runtimeDiagnostics(capture)];
+  // Union static (validator) + runtime (capture) diagnostics via the shared seam.
+  const allDiags = collectDiagnostics(staticDiags, runtimeDiagnostics(capture));
 
   const schemaGate = {
     id: 'schema-valid',
     pass: validation?.ok === true,
     detail: validation?.ok
       ? 'spec validates against fabric/schema.json'
-      : staticDiags.filter((d) => d.kind === 'schema' || d.kind === 'version-skew'),
+      : filterByKind(staticDiags, ['schema', 'version-skew']),
   };
 
   // Gate 2 — 0 unresolved bindings. C4.
-  const missing = allDiags.filter((d) => d.kind === 'missing-binding');
+  const missing = filterByKind(allDiags, ['missing-binding']);
   const bindingsGate = {
     id: 'bindings-resolved',
     pass: missing.length === 0,
@@ -109,9 +116,7 @@ export async function runGates(variant: any, deps?: Deps) {
   };
 
   // Gate 3 — 0 unknown components / actions. C3.
-  const unknown = allDiags.filter(
-    (d) => d.kind === 'unknown-component' || d.kind === 'unknown-capability',
-  );
+  const unknown = filterByKind(allDiags, ['unknown-component', 'unknown-capability']);
   const vocabularyGate = {
     id: 'vocabulary-known',
     pass: unknown.length === 0,
