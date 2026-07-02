@@ -299,18 +299,39 @@ export class HeadlessConsumer {
   }
 
   /**
+   * The server-EFFECTIVE role after any §10 authentication downgrade — the role the
+   * server actually bound this connection to, which can DIFFER from the self-asserted
+   * `role` claim. On a tokened session a privileged claim presented WITHOUT a valid
+   * token (and by a non-vouched actor) is downgraded to `watch` server-side
+   * (studio/server-ext.ts `beforeJoin`, C6/§10). `watch` is the ONLY role the
+   * authority excludes from presence (C14, server/session.ts `presence()`), so a
+   * JOINED actor absent from the authoritative presence roster has been downgraded to
+   * watch. Derived PURELY from authoritative state (no new wire frame, no client-side
+   * authority) — an un-joined consumer honestly reports its claimed role.
+   */
+  effectiveRole(): string {
+    if (!this._store) return this.role;
+    const data = (this._store as any).data || {};
+    const presence = Array.isArray(data.presence) ? data.presence : [];
+    // A joined participant is always in presence; absence => downgraded to watch (C14).
+    return presence.includes(this.actor) ? this.role : 'watch';
+  }
+
+  /**
    * Actions the bound role is offered by the active spec's role table (§3.2, §7).
    * An action is enumerable iff it is declared in `spec.actions` AND its name is
-   * granted to this role in `spec.roles[role]`. In the default (baseline) session
-   * the active spec IS the baseline, so this enumerates exactly the baseline
-   * actions granted to the role; after a spec-op that adds/grants an action, the
-   * new action becomes enumerable without reconnecting (§6.3). Authority is still
-   * server-enforced against the pinned baseline (C6): an enumerated action may
-   * still be DENIED on invoke.
+   * granted to the EFFECTIVE role (see {@link effectiveRole}) in `spec.roles[role]`.
+   * In the default (baseline) session the active spec IS the baseline, so this
+   * enumerates exactly the baseline actions granted to the role; after a spec-op that
+   * adds/grants an action, the new action becomes enumerable without reconnecting
+   * (§6.3). It reflects a §10 downgrade: a tokenless privileged claim bound to `watch`
+   * enumerates `[]` (the honest, offered surface), matching the server's authority.
+   * Authority is still server-enforced against the pinned baseline (C6): an enumerated
+   * action may still be DENIED on invoke.
    */
   listActionsForRole(): RoleAction[] {
     const spec = this._activeSpec();
-    const granted = (spec.roles && spec.roles[this.role]) || [];
+    const granted = (spec.roles && spec.roles[this.effectiveRole()]) || [];
     if (!Array.isArray(granted)) return [];
     const actions = Array.isArray(spec.actions) ? spec.actions : [];
     return actions

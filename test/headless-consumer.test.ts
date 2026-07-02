@@ -15,6 +15,7 @@ import { readFile } from 'node:fs/promises';
 import { WebSocket } from 'ws';
 
 import { start } from '../server/index';
+import { createStudioExt } from '../studio/server-ext';
 import { HeadlessConsumer, type AbstractObservation } from '../agent/consumer';
 
 let server: any;
@@ -209,6 +210,119 @@ describe('HeadlessConsumer — spec-bound headless client (§13)', () => {
       expect(actionNames).toEqual(['archive', 'save']);
     } finally {
       b.close();
+      await consumer.close();
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------
+// AC6 (issue #45): token-downgrade denial parity for the REAL HeadlessConsumer.
+//
+// The AC1-AC5 suite above boots start({port:0}) with NO configure, so no studio
+// extension composes and the §10 token-downgrade authority path
+// (studio/server-ext.ts beforeJoin: a tokenless PRIVILEGED claim on a TOKENED
+// session is downgraded to `watch`) is never armed for the headless profile.
+// AC3 there proves only the framework-core role floor (a native viewer is granted
+// no mutating action) — NOT parity at the token-downgrade layer.
+//
+// This suite arms that path exactly as the browser client hits it: start({configure})
+// composes createStudioExt(hub) and registers a per-session token BEFORE the socket
+// listens (§10), so the gate is live for the first connection. It then drives a REAL
+// HeadlessConsumer (agent/consumer.ts) — not a raw ws client — presenting a privileged
+// `editor` claim with NO token, and asserts the server downgraded it to `watch`:
+// its offered surface is empty and its mutating invoke is DENIED, with the denial
+// observed via authoritative state (results buffer + unchanged document), not silently.
+//
+// Loud-skip: there is NO skip path. The server boot, the ws join, and every
+// authoritative verdict either arrive or the test FAILS on timeout — it never
+// silently passes. Offline + deterministic (SF_LLM_PROVIDER=off).
+// ----------------------------------------------------------------------------
+describe('HeadlessConsumer — §10 token-downgrade denial parity (start configure)', () => {
+  const TOKEN = 'HL-DOWNGRADE-SECRET';
+  const SESSION = 's-token-downgrade';
+  let cfgServer: any;
+  let cfgWsUrl: string;
+
+  beforeAll(async () => {
+    // The studio extension composes and registers the session token INSIDE configure,
+    // so beforeJoin's auth gate is armed before the socket accepts the first join.
+    cfgServer = await start({
+      port: 0,
+      configure: (hub: any) => {
+        const ext = createStudioExt(hub);
+        hub.use(ext);
+        ext.registerToken(SESSION, TOKEN);
+      },
+    });
+    cfgWsUrl = cfgServer.url.replace(/^http/, 'ws') + '/ws';
+  });
+
+  afterAll(async () => {
+    if (cfgServer) await cfgServer.close();
+  });
+
+  it('token-downgrade: a tokenless privileged HeadlessConsumer is downgraded to watch and its mutating invoke is DENIED', async () => {
+    // Control: the SAME privileged `editor` claim WITH the valid token keeps its role,
+    // proving the session's editor role IS token-gated-privileged (so the tokenless
+    // [] / denial below is the §10 downgrade, not a vacuously unprivileged role).
+    const authed = new HeadlessConsumer({
+      session: SESSION,
+      actor: 'AUTHED',
+      role: 'editor',
+      wsUrl: cfgWsUrl,
+      token: TOKEN,
+    });
+    await authed.connect();
+    try {
+      expect(authed.observe().state.presence).toContain('AUTHED');
+      expect(authed.listActionsForRole()).toEqual([{ name: 'save', capability: 'entity.save' }]);
+    } finally {
+      await authed.close();
+    }
+
+    // The subject: a privileged `editor` claim with NO token on the tokened session.
+    const consumer = new HeadlessConsumer({
+      session: SESSION,
+      actor: 'TOKENLESS',
+      role: 'editor',
+      wsUrl: cfgWsUrl,
+      // no token
+    });
+    await consumer.connect();
+    try {
+      // Downgraded to `watch` server-side (beforeJoin), so it is EXCLUDED from the
+      // authoritative presence roster (C14) — the derived effective role is watch.
+      const obs0 = consumer.observe();
+      expect(obs0.state.presence).not.toContain('TOKENLESS');
+      expect(consumer.effectiveRole()).toBe('watch');
+      // Its offered surface is empty — a watcher is granted no mutating action, unlike
+      // the authed editor above which enumerates `save`. This is the token-downgrade
+      // parity AC3 could not assert (its native viewer path never arms this gate).
+      expect(consumer.listActionsForRole()).toEqual([]);
+
+      // Pre-state: the seeded title (each fresh session seeds from the baseline).
+      const before = (obs0.state.documents as any[]).find((d) => d.id === 'd1');
+      const beforeTitle = before.title;
+      expect(beforeTitle).toBe('Project Charter');
+
+      // A mutating invoke is DENIED server-side (C6) — identical denial semantics to
+      // the browser client that presents the same tokenless privileged claim.
+      const verdict = await consumer.invoke('save', {
+        docId: 'd1',
+        patch: { title: 'hijacked-by-downgraded-editor' },
+      });
+      expect(verdict.t).toBe('denied');
+
+      // The denial is OBSERVABLE in the §6.1 results surface (not a silent console warn).
+      const obs = consumer.observe();
+      expect(obs.results.some((r) => r.t === 'denied')).toBe(true);
+
+      // Authoritative document state is UNCHANGED: no state transition was broadcast
+      // for the denied op — the downgrade denied the write, it did not fabricate one.
+      const after = (obs.state.documents as any[]).find((d) => d.id === 'd1');
+      expect(after.title).toBe(beforeTitle);
+      expect(after.title).not.toBe('hijacked-by-downgraded-editor');
+    } finally {
       await consumer.close();
     }
   });
