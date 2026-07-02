@@ -1,0 +1,40 @@
+{
+  "name": "runtime-dispatch",
+  "runtimeVersion": "1",
+  "entities": [
+    {
+      "name": "Document",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "title", "type": "text", "required": true },
+        { "name": "body", "type": "markdown" },
+        { "name": "headings", "type": "list", "of": "text" }
+      ]
+    }
+  ],
+  "session": { "shared": true, "model": "document" },
+  "views": {
+    "editor": { "type": "editor", "entity": "Document", "fields": ["title", "body"] }
+  },
+  "surfaces": {
+    "desktop": {
+      "component": "stack",
+      "props": { "direction": "column", "gap": "md" },
+      "children": [
+        { "component": "heading", "props": { "text": "Runtime dispatch", "level": 1 } },
+        { "component": "markdown-editor", "bind": "Document.body", "props": { "label": "Editor" } },
+        { "component": "action", "action": "save", "props": { "label": "Save", "variant": "primary" } },
+        { "component": "action", "action": "promote", "props": { "label": "Promote", "variant": "primary" } },
+        { "component": "markdown-preview", "bind": "Document.body", "props": { "label": "Preview" } }
+      ]
+    }
+  },
+  "actions": [
+    { "name": "save", "capability": "entity.save", "entity": "Document" },
+    { "name": "promote", "capability": "surface.promote" }
+  ],
+  "roles": {
+    "viewer": ["editor"],
+    "editor": ["editor", "save", "promote"]
+  }
+}
