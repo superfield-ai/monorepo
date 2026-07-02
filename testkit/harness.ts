@@ -213,6 +213,75 @@ interface LaunchOpts {
   timeout?: number;
 }
 
+// ----------------------------------------------------------------------------
+// Per-actor option-bag seam (dev-scout #31 — "Product proof surfaces" phase).
+//
+// `openActor` accepts an ADDITIVE bag of per-actor option slots so the phase's
+// three sibling features extend the harness along DISJOINT axes in parallel,
+// without touching each other's slot and without changing behaviour for any
+// existing caller. Each slot's default reproduces the pre-seam context exactly.
+//
+//   • viewport        — #27 (mobile-surface conformance, C12). A per-actor
+//                       viewport override; when omitted it falls back to the
+//                       harness-level viewport, so single-viewport callers are
+//                       byte-identical. #27 opens one actor at a desktop and
+//                       one at a mobile (<=720px) viewport to drive
+//                       fabric/runtime.js pickSurface (see docs/protocol.md §10,
+//                       C12; docs/prd.md one-description-many-surfaces).
+//
+//   • serviceWorkers  — #28 (offline read via Service Worker cache, C11). The
+//                       Playwright context's Service-Worker handling. Undefined
+//                       => Playwright default ('allow'), i.e. unchanged. #28
+//                       toggles this and drives the offline reload with the
+//                       actor's own `context.setOffline(true)` (already exposed
+//                       on Actor.context); the scout only reserves the disjoint
+//                       slot. See docs/architecture.md §2 (caching row: app-shell
+//                       via Service Worker + Cache API) and C11.
+//
+// The two slots are DISJOINT: #27 never sets `serviceWorkers`, #28 never sets
+// `viewport`, so the features cannot collide on this seam. Canonical decision
+// record: examples/operator-console/SEAMS.md.
+// ----------------------------------------------------------------------------
+
+/** Additive, disjoint per-actor option slots for `openActor` (see block above). */
+export interface ActorOptionSlots {
+  /** #27 slot — per-actor viewport override; defaults to the harness viewport. */
+  viewport?: { width: number; height: number };
+  /**
+   * #28 slot — Service-Worker handling for this actor's browser context.
+   * `undefined` => Playwright's default ('allow'), preserving current behaviour.
+   */
+  serviceWorkers?: 'allow' | 'block';
+}
+
+/**
+ * Build the Playwright `newContext` options for one actor from the harness-level
+ * defaults plus the additive per-actor option slots (dev-scout #31 seam). Pure and
+ * side-effect free so the additive/backward-compatible contract is unit-testable
+ * without a real browser.
+ *
+ * DEFAULTS ARE BYTE-IDENTICAL to the pre-seam context literal: with no slots the
+ * returned object equals `{ viewport: <harness viewport>, deviceScaleFactor: 1,
+ * colorScheme: 'light', reducedMotion: 'reduce' }` and carries no `serviceWorkers`
+ * key (so Playwright's default applies).
+ */
+export function buildContextOptions(
+  harnessViewport: { width: number; height: number },
+  slots: ActorOptionSlots = {},
+): Record<string, any> {
+  const opts: Record<string, any> = {
+    // #27 slot (disjoint): per-actor override, else the harness viewport.
+    viewport: slots.viewport ?? harnessViewport,
+    deviceScaleFactor: 1,
+    colorScheme: 'light',
+    reducedMotion: 'reduce', // disable animations for deterministic capture
+  };
+  // #28 slot (disjoint): only set when explicitly requested, so an unset slot
+  // leaves the context byte-identical to the pre-seam behaviour.
+  if (slots.serviceWorkers !== undefined) opts.serviceWorkers = slots.serviceWorkers;
+  return opts;
+}
+
 /**
  * The long-lived headless browser. One instance per eval run; many actors.
  * Construct via `Harness.launch`.
@@ -271,6 +340,11 @@ export class Harness {
    *                      from (the join `seed`, CONTRACTS §5). Omitted => 'baseline'.
    * @param args.token    optional per-session token that keeps a privileged role from
    *                      being downgraded to `watch` on a tokened session (§10).
+   * @param args.viewport (#27 slot) optional per-actor viewport override; defaults to
+   *                      the harness-level viewport (single-viewport callers unchanged).
+   * @param args.serviceWorkers (#28 slot) optional Service-Worker handling for this
+   *                      actor's context; omitted => Playwright default ('allow').
+   *                      See the ActorOptionSlots block above.
    */
   async openActor({
     session,
@@ -278,23 +352,24 @@ export class Harness {
     role,
     seed,
     token,
+    viewport,
+    serviceWorkers,
   }: {
     session: string;
     actor: string;
     role: string;
     seed?: string;
     token?: string;
-  }): Promise<Actor> {
+  } & ActorOptionSlots): Promise<Actor> {
     if (!session || !actor || !role) {
       throw new Error('[harness] openActor requires { session, actor, role }');
     }
 
-    const context = await this.browser.newContext({
-      viewport: this.viewport,
-      deviceScaleFactor: 1,
-      colorScheme: 'light',
-      reducedMotion: 'reduce', // disable animations for deterministic capture
-    });
+    // Additive per-actor option-bag seam (#31): disjoint #27 viewport / #28
+    // serviceWorkers slots. Defaults reproduce the pre-seam context exactly.
+    const context = await this.browser.newContext(
+      buildContextOptions(this.viewport, { viewport, serviceWorkers }),
+    );
 
     // Wire console/error capture BEFORE navigation so first-load errors are caught.
     const consoleLog: ConsoleEntry[] = [];

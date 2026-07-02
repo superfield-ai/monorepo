@@ -135,6 +135,13 @@ export class Store extends EventTarget {
     });
   }
 
+  // dev-scout #31 seam (offline read, #28 / C11): this live-fetch fallback is the
+  // extension point for the last-known state-snapshot mechanism. RESOLVED decision
+  // (see examples/operator-console/SEAMS.md, mirrored on issue #28): #28 persists
+  // the last WS state frame as a synthetic Response in a versioned Cache API bucket
+  // (stale-while-revalidate) and, when genuinely offline, serves the last full state
+  // frame — not just spec+seed — so bound data renders read-only (architecture §2
+  // caching row). No behaviour change here; this comment reserves the seam.
   async _goOffline() {
     this.online = false;
     this.readOnly = true;

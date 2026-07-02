@@ -175,6 +175,14 @@ function resolveMountPath(pathname: string, mount: StaticMount): string | null {
 }
 
 /** Stream one resolved regular file with the right MIME (shared by both routes). */
+// dev-scout #31 seam (Service-Worker scope/serving, #28 / C11): RESOLVED decision
+// (see examples/operator-console/SEAMS.md, mirrored on issue #28): #28 serves
+// `sw.js` from the site ROOT via a dedicated route so it gets default root scope
+// and can control /fabric, /fixtures, and /node_modules WITHOUT a
+// `Service-Worker-Allowed` header and WITHOUT widening the STATIC_ROOTS traversal
+// guards above — the root route reads one known file, no path-traversal surface.
+// serveFile (and its `Cache-Control: no-cache`) stays unchanged; this comment
+// reserves the seam.
 async function serveFile(req: http.IncomingMessage, res: http.ServerResponse, abs: string): Promise<void> {
   try {
     const info = await stat(abs);

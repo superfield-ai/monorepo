@@ -7,6 +7,15 @@
 // fallback). Pure, no I/O, isomorphic.
 
 // The single runtime major this build implements (matches schema enum ["1"]).
+//
+// dev-scout #31 seam (offline SW cache-versioning, #28 / C7): RUNTIME_VERSION is
+// the source of truth for the Service-Worker runtime-cache name. RESOLVED decision
+// (see examples/operator-console/SEAMS.md, mirrored on issue #28): #28 derives a
+// versioned cache name `sf-runtime-v${RUNTIME_VERSION}` and purges stale
+// `sf-runtime-*` caches on the SW `activate` event, rather than a `?v=` asset-URL
+// query — the server serves static with `Cache-Control: no-cache`, so a query bust
+// is unreliable and would rewrite fabric/index.html asset URLs. checkCompat still
+// runs on the served spec for spec-vs-runtime skew. No behaviour change here.
 export const RUNTIME_VERSION = '1';
 
 // Diagnostic = { kind:'version-skew', message, path }
