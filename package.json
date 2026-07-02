@@ -10,6 +10,7 @@
     "server": "bun server/index.ts",
     "eval": "bun examples/markdown-editor/tests/flagship.ts",
     "eval:report": "bun examples/markdown-editor/tests/flagship.ts --report",
+    "eval:console": "bun examples/operator-console/tests/flagship.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"

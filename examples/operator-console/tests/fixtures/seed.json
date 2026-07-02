@@ -1,0 +1,16 @@
+{
+  "documents": [],
+  "nav": { "docId": null, "headingId": null },
+  "tasks": [
+    { "id": "t1", "title": "Grade the checkout redesign", "status": "graded" }
+  ],
+  "variants": [
+    { "id": "v1", "name": "outline-sidebar", "quality": 0.91, "completeness": 1.0, "status": "retained" },
+    { "id": "v2", "name": "top-tabs", "quality": 0.74, "completeness": 1.0, "status": "observed" },
+    { "id": "v3", "name": "flat-list", "quality": 0.62, "completeness": 0.83, "status": "dropped" }
+  ],
+  "grades": [
+    { "id": "g1", "variantId": "v1", "axis": "quality", "score": 0.91, "evidence": "a11y tree complete" }
+  ],
+  "summary": { "tasks": 1, "variants": 3, "topVariant": "outline-sidebar" }
+}

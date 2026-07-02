@@ -165,6 +165,22 @@ export class Session {
   authority: { roles: Record<string, any>; actions: any[] };
   documents: any[];
   nav: { docId: string | null; headingId: string | null };
+  // Additive session-scoped collections (Operator Console, issue #26). These are
+  // shared session STATE — like `documents`/`nav` — bound BY PATH from a spec
+  // (`session.variants`, `session.grades`, `session.summary`, `session.tasks`;
+  // protocol §3.3 "into session state"). They are NOT vocabulary/schema (no new
+  // component, capability, or spec key) and add no wire FRAME type: the client
+  // store already consumes exactly these keys off a `state` frame (fabric/store.js
+  // `_mergeState`). Seeding + broadcasting them here simply completes that existing
+  // session-state contract so an operator-console spec's `session.*` binds RESOLVE
+  // online (else the C4 "0 unresolved bindings" gate fails). Deterministically
+  // loaded from the active project's seed.json; empty for projects (e.g. the
+  // markdown editor) whose surfaces never bind them, so their frames are unaffected
+  // in behaviour. Authority is unchanged (C6): these are read/observe state.
+  variants: any[];
+  grades: any[];
+  summary: any;
+  tasks: any[];
   clients: Set<Client>;
   // When this session was created (ms epoch). A neutral creation fact the studio
   // registry orders rows by; the framework itself does not maintain a registry.
@@ -212,6 +228,14 @@ export class Session {
     this.documents = clone(seed.documents || []);
     this.nav = clone(seed.nav || { docId: null, headingId: null });
 
+    // Additive session collections (see field docs above). Seeded from seed.json;
+    // default empty so a project that does not provide them (and never binds them)
+    // broadcasts empty collections — no missing-binding, no behaviour change.
+    this.variants = clone(seed.variants || []);
+    this.grades = clone(seed.grades || []);
+    this.summary = clone(seed.summary ?? null);
+    this.tasks = clone(seed.tasks || []);
+
     this.clients = new Set();
 
     this.createdAt = typeof opts.createdAt === 'number' ? opts.createdAt : Date.now();
@@ -236,7 +260,14 @@ export class Session {
 
   // ---- state frame --------------------------------------------------------
 
-  /** The full authoritative state frame (CONTRACTS §5 exact shape). */
+  /**
+   * The full authoritative state frame (CONTRACTS §5). Carries the session-scoped
+   * collections a spec binds by path (`documents`/`nav` plus the additive
+   * `variants`/`grades`/`summary`/`tasks` the Operator Console binds — protocol
+   * §3.3 "into session state"). The client store reads exactly these keys
+   * (fabric/store.js `_mergeState`); projects that seed none broadcast empty ones,
+   * so behaviour is unchanged where they are unused.
+   */
   snapshot() {
     return {
       t: 'state',
@@ -245,6 +276,10 @@ export class Session {
       documents: this.documents,
       nav: this.nav,
       presence: this.presence(),
+      variants: this.variants,
+      grades: this.grades,
+      summary: this.summary,
+      tasks: this.tasks,
     };
   }
 
