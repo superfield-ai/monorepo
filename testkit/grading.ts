@@ -122,11 +122,89 @@ export interface ClassGrade {
 }
 
 export interface GradeResult {
-  /** false while any class is ungraded — NEVER a false green (issue #29 stub). */
+  /** true iff every asserted class passed — NEVER a false green (a null class = fail). */
   pass: boolean;
-  /** false until issue #23 fills the per-class grading. */
+  /** true now that issue #23 fills the per-class §10 grading (was false while stubbed). */
   implemented: boolean;
   classes: ClassGrade[];
+}
+
+// -----------------------------------------------------------------------------
+// Pure comparison helpers for the (a)-(e) grading. Kept structural and
+// order-insensitive where the protocol treats a field as a SET, so two conformant
+// clients that emit the same facts in a different order still grade identically
+// (docs/protocol.md §10.1 "semantic re-derivation").
+// -----------------------------------------------------------------------------
+
+/** Set equality over string arrays — the §10 (b) diagnostic-kind set semantics. */
+function sameStringSet(a: unknown, b: unknown): boolean {
+  const A = new Set(Array.isArray(a) ? (a as unknown[]).map(String) : []);
+  const B = new Set(Array.isArray(b) ? (b as unknown[]).map(String) : []);
+  if (A.size !== B.size) return false;
+  for (const x of A) if (!B.has(x)) return false;
+  return true;
+}
+
+/** Deterministic canonical JSON: object keys sorted recursively, arrays left in order. */
+function canonicalJson(value: unknown): string {
+  const norm = (v: any): any => {
+    if (v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(norm);
+    const out: Record<string, any> = {};
+    for (const k of Object.keys(v).sort()) out[k] = norm(v[k]);
+    return out;
+  };
+  return JSON.stringify(norm(value));
+}
+
+/** Structural equality, insensitive to object key order (arrays stay order-sensitive). */
+function deepEqualUnordered(a: unknown, b: unknown): boolean {
+  return canonicalJson(a) === canonicalJson(b);
+}
+
+/**
+ * Multiset equality over an array of objects, insensitive to element order — the
+ * §10 (d) capability-intent semantics (a client may emit the same intents in any
+ * order). Each element is canonicalised, then the canonical forms are sorted and
+ * compared, so ordering never affects the verdict but duplicates still matter.
+ */
+function sameObjectMultiset(a: unknown, b: unknown): boolean {
+  const A = (Array.isArray(a) ? a : []).map(canonicalJson).sort();
+  const B = (Array.isArray(b) ? b : []).map(canonicalJson).sort();
+  if (A.length !== B.length) return false;
+  return A.every((x, i) => x === B[i]);
+}
+
+/** Grade one assertion class given the derived + expected field values. Pure. */
+function gradeClass(c: AssertionClass, derivedVal: unknown, expectedVal: unknown): ClassGrade {
+  // A vector that does not assert a class (expected field absent) is not graded
+  // against it — the runner's other vectors still pin the class. This lets a
+  // profile-limited client (e.g. a headless consumer with no a11y surface) be graded
+  // only on the classes the vector actually records, without a false green.
+  if (expectedVal === undefined) {
+    return { id: c.id, field: c.field, pass: true, detail: `(${c.id}) ${c.label}: not asserted by this vector` };
+  }
+  let pass: boolean;
+  switch (c.id) {
+    case 'a': // accept/reject verdict — strict equality (§3, §5).
+      pass = derivedVal === expectedVal;
+      break;
+    case 'b': // diagnostic KINDS — order-insensitive SET equality (§10.1).
+      pass = sameStringSet(derivedVal, expectedVal);
+      break;
+    case 'd': // capability intents — order-insensitive multiset of tokens/targets (§7).
+      pass = sameObjectMultiset(derivedVal, expectedVal);
+      break;
+    case 'c': // a11y roles/labels + operability (§3.4) — structural, key-insensitive.
+    case 'e': // cross-actor propagation evidence (C8) — structural, key-insensitive.
+    default:
+      pass = deepEqualUnordered(derivedVal, expectedVal);
+      break;
+  }
+  const detail = pass
+    ? `(${c.id}) ${c.label}: match`
+    : `(${c.id}) ${c.label}: expected ${canonicalJson(expectedVal)} but observed ${canonicalJson(derivedVal)}`;
+  return { id: c.id, field: c.field, pass, detail };
 }
 
 /**
@@ -134,27 +212,27 @@ export interface GradeResult {
  *
  * Grade a client's re-derived semantic observation against an expected-observation
  * half across the §10 (a)-(e) assertion classes. The SINGLE grading implementation
- * shared by the harness path and the standalone conformance runner.
+ * shared by the harness path and the standalone conformance runner (issue #23).
  *
- * SCOUT STUB (issue #29 / #23): the per-class comparisons are intentionally not yet
- * implemented — issue #23 replaces each `pass: null` branch with the real semantic
- * comparison (verdict equality, diagnostic-kind SET equality via diagnosticKindSet,
- * a11y role/operability facts, capability-intent tokens, propagation evidence),
- * reusing the pure helpers above. Until then this returns a loud, honest
- * `implemented: false` with every class ungraded, so no caller can mistake the stub
- * for a passing grade.
+ * Grading is SEMANTIC and never literal (§10 / C12): it compares verdicts, the
+ * diagnostic-kind SET, a11y role/operability facts, capability-intent tokens, and
+ * cross-actor propagation evidence — never DOM markup or pixels. Each class is
+ * order-insensitive exactly where the protocol treats the field as a set, so two
+ * conformant clients with different DOM but the same facts grade identically.
+ *
+ * A `null`/absent observation still grades (every asserted class fails), so a client
+ * that reports nothing can never be mistaken for a pass. `implemented` is now `true`.
  */
 export function gradeObservation(
-  _derived: SemanticObservation | null | undefined,
-  _expected: ExpectedObservation | null | undefined,
+  derived: SemanticObservation | null | undefined,
+  expected: ExpectedObservation | null | undefined,
 ): GradeResult {
-  const classes: ClassGrade[] = ASSERTION_CLASSES.map((c) => ({
-    id: c.id,
-    field: c.field,
-    pass: null,
-    detail: `(${c.id}) ${c.label}: grader not yet implemented (issue #23)`,
-  }));
-  return { pass: false, implemented: false, classes };
+  const d: SemanticObservation = derived ?? {};
+  const e: ExpectedObservation = expected ?? {};
+  const classes: ClassGrade[] = ASSERTION_CLASSES.map((c) =>
+    gradeClass(c, (d as any)[c.field], (e as any)[c.field]),
+  );
+  return { pass: classes.every((g) => g.pass === true), implemented: true, classes };
 }
 
 export default {

@@ -77,12 +77,18 @@ describe('grading seam — expected-observation skeleton (§10.1 (a)-(e))', () =
     ]);
   });
 
-  it('gradeObservation is a loud, honest STUB (implemented:false, no false green)', () => {
+  it('gradeObservation is implemented and grades every (a)-(e) class (issue #23)', () => {
+    // matching observation: only the asserted (a) class is graded, and it passes.
     const res = gradeObservation({ verdict: 'accept' }, { verdict: 'accept' });
-    expect(res.implemented).toBe(false);
-    expect(res.pass).toBe(false); // never a false green while ungraded (issue #23 fills)
+    expect(res.implemented).toBe(true);
+    expect(res.pass).toBe(true);
     expect(res.classes.map((c) => c.id)).toEqual(['a', 'b', 'c', 'd', 'e']);
-    for (const c of res.classes) expect(c.pass).toBeNull();
+    for (const c of res.classes) expect(c.pass).toBe(true); // unasserted classes are not failed
+
+    // a diverging verdict fails class (a) loudly — never a false green.
+    const bad = gradeObservation({ verdict: 'reject' }, { verdict: 'accept' });
+    expect(bad.pass).toBe(false);
+    expect(bad.classes.find((c) => c.id === 'a')!.pass).toBe(false);
   });
 });
 

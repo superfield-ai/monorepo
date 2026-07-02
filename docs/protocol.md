@@ -613,10 +613,19 @@ tracked in the bullets below.
   `test` job) re-derives each observation from the reference client via
   `testkit/observation.ts` `deriveSemanticObservation` and deep-diffs it against its
   half, so a reference-client regression fails as a fixture diff and an independent
-  client has a concrete documented target format. Shipping a **standalone conformance
-  runner** an independent (non-JS) client can be pointed at is still planned; today
-  the reference harness drives and grades the vectors. **(The only part still
-  experimental is that standalone runner.)**
+  client has a concrete documented target format. A **standalone conformance runner**
+  (`testkit/conformance-runner.ts`) now ships: an independent client — in any
+  language — is pointed at it and graded purely through the wire. Invoke it as
+  `bun testkit/conformance-runner.ts --vectors <dir> --client <module>`; the runner
+  feeds each spec half over the protocol transport (§8.1 /ws join + spec-op, or spec
+  injection for a pure renderer), collects the client's upstream observation (§6),
+  grades it against the expected-observation half with the SAME `testkit/grading.ts`
+  `gradeObservation` the harness uses (§10 (a)-(e), never DOM literals or pixels),
+  and exits non-zero with a per-vector report on any failure or when zero vectors
+  execute. It imports nothing from `fabric/` or the client under test, so it is the
+  executable gate a second-language client (whitepaper §4.7) must clear; the
+  reference client passes it in the required CI `test` job
+  (`test/conformance-runner.test.ts`).
 - The **reference conformance tester** is the harness (`testkit/`). It is not
   merely a grader: it drives a client through real actions and asserts on real
   observations. Conformance grading is **executed-assertion** grading (C8): "the

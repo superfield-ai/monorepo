@@ -65,6 +65,17 @@ jobs:
           done
           echo "OK: MCP profile documented as shipped with resource URIs + tool names"
 
+      # docs/protocol.md §10 no longer describes the standalone conformance runner as
+      # planned (issue #23): the "planned" phrasing must be gone and the shipped
+      # invocation string must be present. A reproducible grep, no manual review.
+      - name: Protocol §10 conformance-runner doc invariant
+        run: |
+          if [ "$(grep -c 'shipping a standalone conformance runner' docs/protocol.md)" -ne 0 ]; then
+            echo "docs/protocol.md still describes the standalone runner as planned"; exit 1
+          fi
+          grep -q 'bun testkit/conformance-runner.ts' docs/protocol.md \
+            || { echo "docs/protocol.md §10 is missing the shipped conformance-runner invocation"; exit 1; }
+
       - name: Typecheck (tsc --noEmit, must be clean)
         run: bunx tsc --noEmit
 
