@@ -56,7 +56,10 @@ interface Args {
   public: boolean;
 }
 
-function parseArgs(argv: string[]): Args {
+// Exported for offline unit coverage (test/tooling-helpers.test.ts): these are the
+// pure orchestration helpers — argument parsing, URL construction, task resolution —
+// with no server/browser side effects, so a test drives them directly without booting.
+export function parseArgs(argv: string[]): Args {
   const a: Args = {
     project: 'examples/markdown-editor',
     port: 0,
@@ -92,7 +95,7 @@ function parseArgs(argv: string[]): Args {
   return a;
 }
 
-function urlsFor(host: string, port: number, session: string, token: string) {
+export function urlsFor(host: string, port: number, session: string, token: string) {
   const origin = `http://${host}:${port}`;
   // The operator's home is the isomorphic app wrapper (Phase 6, §10): it embeds the live
   // app, toggles to any saved checkpoint (seeded via join `seed`), and carries the
@@ -316,7 +319,7 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
 }
 
 /** Build the task list: a --tasks manifest, else ONE implicit task from --prompt(-file). */
-async function resolveTasks(args: Args): Promise<StudioTask[]> {
+export async function resolveTasks(args: Args): Promise<StudioTask[]> {
   const defaults = {
     idBase: args.session,
     publish: args.publish,
@@ -512,7 +515,13 @@ async function main(): Promise<void> {
   );
 }
 
-main().catch((err) => {
-  console.error('[studio] fatal:', err?.stack || err?.message || err);
-  process.exit(1);
-});
+// Only boot when run as the entrypoint (`bun studio/bin/studio.ts`), NOT when imported
+// as a library — importing the pure helpers above for offline unit tests must never
+// spawn a server or browser. `import.meta.main` is true only for the entry module under
+// bun; it is undefined under the vitest/Vite runner, so the test import stays inert.
+if ((import.meta as any).main) {
+  main().catch((err) => {
+    console.error('[studio] fatal:', err?.stack || err?.message || err);
+    process.exit(1);
+  });
+}
