@@ -123,13 +123,18 @@ const INTENT_TYPES = new Set<StudioIntentType>(['chat', 'steer', 'annotate', 'co
 //   entity.save    -> spec-op/doc-op (editor/operator write to authoritative state)
 //   studio.steer   -> chat/annotate/steer the agent (reviewer/operator side-channel)
 //   studio.publish -> commit a steered preview as the version of record (operator)
-const GATED_CAPABILITIES = ['entity.save', 'studio.steer', 'studio.publish'];
+// Exported so the capability-registry sync test (test/capability-registry.test.ts)
+// can assert these tokens are registered in fabric/capabilities.json and that each
+// registry entry's `privileged` flag agrees with GATED membership (the normative
+// registry is the source of record; this list must stay consistent with it).
+export const GATED_CAPABILITIES = ['entity.save', 'studio.steer', 'studio.publish'];
 
 // The capability each side-channel intent requires (the capability matrix, §5/§10).
 // chat/annotate/steer all need `studio.steer` (direct the agent); commit needs
 // `studio.publish` (operator-gated, C15). Checked against the session's frozen
-// baseline authority — never the active spec (C6).
-const INTENT_CAPABILITY: Record<StudioIntentType, string> = {
+// baseline authority — never the active spec (C6). Exported for the registry-
+// consistency assertion in test/capability-registry.test.ts.
+export const INTENT_CAPABILITY: Record<StudioIntentType, string> = {
   chat: 'studio.steer',
   annotate: 'studio.steer',
   steer: 'studio.steer',

@@ -178,6 +178,24 @@ describe('shared-state server', () => {
     v.ws.close();
   });
 
+  it('serves the normative capability registry at GET /fabric/capabilities.json (§7)', async () => {
+    // The registry artifact is served over the SAME /fabric static root as schema.json,
+    // so an independent client in any language can GET it and parse capability semantics
+    // with a plain JSON parser (no traversal guards touched).
+    const res = await fetch(server.url + '/fabric/capabilities.json');
+    expect(res.status).toBe(200);
+    expect(String(res.headers.get('content-type'))).toMatch(/application\/json/);
+    const served = await res.json();
+
+    // The served body JSON-parses to the on-disk registry artifact, byte-for-byte.
+    const onDisk = JSON.parse(
+      (await readFile(new URL('../fabric/capabilities.json', import.meta.url))).toString(),
+    );
+    expect(served).toEqual(onDisk);
+    expect(Array.isArray(served.capabilities)).toBe(true);
+    expect(served.capabilities.length).toBeGreaterThan(0);
+  });
+
   it('excludes watch-role clients from presence (C14)', async () => {
     const session = 's-presence-watch';
     const ed = await open();

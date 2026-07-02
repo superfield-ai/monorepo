@@ -12,13 +12,15 @@ import * as registry from '../fabric/registry.js';
 let schema: any;
 let baseline: any;
 let navSurface: any;
+let capabilitiesArtifact: any;
 
 beforeAll(async () => {
   const read = (p: string) => readFile(new URL(p, import.meta.url)).then((b) => JSON.parse(b.toString()));
-  [schema, baseline, navSurface] = await Promise.all([
+  [schema, baseline, navSurface, capabilitiesArtifact] = await Promise.all([
     read('../fabric/schema.json'),
     read('../examples/markdown-editor/tests/fixtures/baseline.json'),
     read('../examples/markdown-editor/tests/fixtures/nav-surface.json'),
+    read('../fabric/capabilities.json'),
   ]);
 });
 
@@ -95,6 +97,42 @@ describe('validateSpec — malformed / unknown / missing-binding produce the rig
     const r = validateSpec(bad, { schema, registry });
     expect(r.ok).toBe(false);
     expect(kinds(r)).toContain('unknown-capability');
+  });
+
+  it('the unknown-capability diagnostic is defined against the normative registry (fabric/capabilities.json, §7)', () => {
+    const kindsOf = (spec: any) => validateSpec(spec, { schema, registry }).diagnostics.map((d: any) => d.kind);
+    const registeredTokens: string[] = capabilitiesArtifact.capabilities.map((c: any) => c.token);
+    expect(registeredTokens.length).toBeGreaterThan(0);
+
+    // A minimal, schema-valid spec that declares ONE action carrying `capability` and
+    // whose surface references NO action — so the only capability-whitelist check the
+    // validator runs is on that declared action's token (isolated from action-reference
+    // resolution, which shares the unknown-capability kind).
+    const specWith = (capability: string) => ({
+      name: 'cap-probe',
+      runtimeVersion: '1',
+      entities: [{ name: 'Document', fields: [{ name: 'id', type: 'id' }] }],
+      surfaces: { desktop: { component: 'container' } },
+      actions: [{ name: 'act', capability }],
+    });
+
+    // Positive: an action declaring EACH registered token validates clean — no
+    // unknown-capability diagnostic (the registry entry is what makes it legal).
+    for (const token of registeredTokens) {
+      const r = validateSpec(specWith(token), { schema, registry });
+      expect(r.ok).toBe(true);
+      expect(r.diagnostics.map((d: any) => d.kind)).not.toContain('unknown-capability');
+    }
+
+    // Negative: a token ABSENT from the artifact flags unknown-capability. (Constructed
+    // so it can never accidentally be registered — the vocabulary is frozen at five.)
+    const unregistered = 'entity.exfiltrate';
+    expect(registeredTokens).not.toContain(unregistered);
+    expect(kindsOf(specWith(unregistered))).toContain('unknown-capability');
+
+    // Regression: the baseline spec (whose declared capabilities are all registered)
+    // still validates clean — additive verdict, no currently-legal spec regressed.
+    expect(validateSpec(baseline, { schema, registry }).ok).toBe(true);
   });
 
   it('flags a runtimeVersion mismatch with a version-skew diagnostic (C7)', () => {

@@ -319,18 +319,25 @@ dotted token matching `^[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*$` — e.g.
 `entity.save`, `studio.steer`, `studio.publish` (see the baseline spec).
 Capabilities, not code, are what a spec is permitted to reference (C2/C5).
 
-- **(Experimental / under-specified.) Capability semantics are today agreed per
-  deployment.** The current repository binds capabilities by convention (the
-  `capability` pattern in the schema, the `roles` map, and the server's authority
-  floor) but does **not** yet ship a machine-checkable registry enumerating each
-  capability's effect and required authority. For "any language" to be real,
-  every client and server MUST share the meaning of a capability token:
-  `entity.save` MUST mean the same effect everywhere, and everyone MUST agree
-  the server owns it. Making the capability registry — the mapping capability →
-  effect + required authority — machine-checkable and normative is therefore the
-  protocol's next required normative addition; it would also let the
-  `unknown-capability` diagnostic (§5) be defined against a normative list rather
-  than a per-app one.
+- **The capability registry is normative and machine-checkable
+  (`fabric/capabilities.json`).** The repository ships a pure-JSON registry
+  artifact, `fabric/capabilities.json`, that enumerates every capability token
+  with its `effect`, its `requiredAuthority`, and a `privileged` flag. It is
+  versioned (`registryVersion`) and served alongside `fabric/schema.json` under
+  the `/fabric` static root, so an independent client in any language can
+  `GET /fabric/capabilities.json`, parse it with a plain JSON parser, and agree on
+  capability semantics: `entity.save` means the same effect everywhere, and
+  everyone agrees the server owns it. `fabric/registry.js` keeps its `CAPABILITIES`
+  whitelist as the artifact's isomorphic mirror (kept in exact sync by a
+  set-equality test, not a runtime import, so the validator stays import-free and
+  isomorphic), so the `unknown-capability` diagnostic (§5) is now defined against
+  the normative registry rather than a per-app convention. The studio token gate
+  (`GATED_CAPABILITIES`), the intent-capability matrix (`INTENT_CAPABILITY`), and
+  the wire-op capability map (`OP_CAPABILITY`) are provably consistent with the
+  same artifact. Adding a capability is one reviewed registry entry plus its server
+  implementation. The registry is **descriptive**: it declares which authority a
+  capability requires; it never *grants* authority — the server remains the sole
+  authority boundary (C6, below).
 - **The authority boundary IS normative today (C6).** A capability is *invoked*
   by a client but *effected* only by the authoritative server. The client MUST
   NOT perform a capability's effect locally; it emits an intent and the server,
