@@ -102,9 +102,15 @@ async function waitForBody(actor: any) {
 
 async function main() {
   // --- load specs / seed / validator deps ---
-  const [navSpec, baseSpec, seed, deps] = await Promise.all([
+  // The forced-failure spec is a COMMITTED golden-vector spec half
+  // (fixtures/invalid-nav.json), not an inline mutation: it is the input half of the
+  // reject conformance vector recorded in fixtures/invalid-nav.expected.json (§10),
+  // so the flagship degradation path and the conformance-vector diff exercise the
+  // exact same spec.
+  const [navSpec, baseSpec, invalidSpec, seed, deps] = await Promise.all([
     loadJson('./fixtures/nav-surface.json'),
     loadJson('./fixtures/baseline.json'),
+    loadJson('./fixtures/invalid-nav.json'),
     loadJson('./fixtures/seed.json'),
     loadDeps(),
   ]);
@@ -127,14 +133,10 @@ async function main() {
   const activeDoc = (seed.documents || []).find((d: any) => d.id === activeDocId) ?? seed.documents[0];
   const expectedHeadings = (activeDoc?.headings || []).map((h: any) => h.text);
 
-  // forced-failure spec: unknown component bound to REAL data => validate -> repair
-  // fails -> polymorphic data-table fallback over Document.headings (C9). Genuinely
-  // invalid (component not in schema enum) so the degradation path is exercised.
-  const invalidSpec = JSON.parse(JSON.stringify(navSpec));
-  invalidSpec.name = 'collab-markdown-invalid';
-  const broken = { component: 'spaceship', bind: 'Document.headings', props: { label: 'Broken navigation' } };
-  invalidSpec.surfaces.desktop = JSON.parse(JSON.stringify(broken));
-  if (invalidSpec.surfaces.mobile) invalidSpec.surfaces.mobile = JSON.parse(JSON.stringify(broken));
+  // forced-failure spec (loaded above from fixtures/invalid-nav.json): an unknown
+  // component ("spaceship") bound to REAL data (Document.headings) => validate ->
+  // repair fails -> polymorphic data-table fallback (C9). Genuinely invalid (the
+  // component is not in the schema enum) so the degradation path is exercised.
 
   // --- boot server + harness ---
   const { start } = await import('../../../server/index');

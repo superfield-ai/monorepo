@@ -563,12 +563,19 @@ This skeleton is the frozen `(spec → expected-observation)` contract; the reco
 seed-vector values and the standalone runner that grades a client against them are
 tracked in the bullets below.
 
-- The **seed test vectors** are the example fixtures: `examples/*/tests/fixtures/*.json`
-  (e.g. `baseline.json`, `nav-surface.json`, `seed.json`). These are the *spec
-  halves* of the seed vectors. **(Experimental / under-specified.)** Recording
-  the expected-observation halves, and shipping a standalone conformance runner
-  that an independent client can be pointed at, are planned; today only the
-  reference harness executes the assertions.
+- The **seed test vectors** are the example fixtures under
+  `examples/*/tests/fixtures/`. Each spec half — `baseline.json`, `nav-surface.json`,
+  and the forced-failure `invalid-nav.json` — is now paired with a committed
+  `<name>.expected.json` **expected-observation half** in the §10.1 semantic format.
+  A deterministic diff test
+  (`examples/markdown-editor/tests/conformance-vectors.test.ts`, in the required CI
+  `test` job) re-derives each observation from the reference client via
+  `testkit/observation.ts` `deriveSemanticObservation` and deep-diffs it against its
+  half, so a reference-client regression fails as a fixture diff and an independent
+  client has a concrete documented target format. Shipping a **standalone conformance
+  runner** an independent (non-JS) client can be pointed at is still planned; today
+  the reference harness drives and grades the vectors. **(The only part still
+  experimental is that standalone runner.)**
 - The **reference conformance tester** is the harness (`testkit/`). It is not
   merely a grader: it drives a client through real actions and asserts on real
   observations. Conformance grading is **executed-assertion** grading (C8): "the

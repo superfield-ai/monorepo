@@ -1,0 +1,22 @@
+{
+  "verdict": "accept",
+  "diagnosticKinds": [],
+  "accessibility": {
+    "outline": {
+      "present": false
+    },
+    "fallback": {
+      "present": false,
+      "kind": null
+    }
+  },
+  "capabilityIntents": [
+    {
+      "token": "entity.save",
+      "target": "Document"
+    }
+  ],
+  "propagation": {
+    "crossActor": false
+  }
+}

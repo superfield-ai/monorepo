@@ -1,0 +1,20 @@
+{
+  "verdict": "reject",
+  "diagnosticKinds": [
+    "schema",
+    "unknown-component"
+  ],
+  "accessibility": {
+    "outline": {
+      "present": false
+    },
+    "fallback": {
+      "present": true,
+      "kind": "data-table"
+    }
+  },
+  "capabilityIntents": [],
+  "propagation": {
+    "crossActor": false
+  }
+}

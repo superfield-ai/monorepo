@@ -1,0 +1,92 @@
+{
+  "name": "collab-markdown-invalid",
+  "runtimeVersion": "1",
+  "entities": [
+    {
+      "name": "Document",
+      "fields": [
+        {
+          "name": "id",
+          "type": "id"
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "required": true
+        },
+        {
+          "name": "body",
+          "type": "markdown"
+        },
+        {
+          "name": "headings",
+          "type": "list",
+          "of": "text"
+        }
+      ]
+    }
+  ],
+  "session": {
+    "shared": true,
+    "model": "document"
+  },
+  "views": {
+    "editor": {
+      "type": "editor",
+      "entity": "Document",
+      "fields": [
+        "title",
+        "body"
+      ]
+    },
+    "docList": {
+      "type": "list",
+      "entity": "Document",
+      "columns": [
+        "title"
+      ],
+      "rowAction": "open"
+    }
+  },
+  "surfaces": {
+    "desktop": {
+      "component": "spaceship",
+      "bind": "Document.headings",
+      "props": {
+        "label": "Broken navigation"
+      }
+    },
+    "mobile": {
+      "component": "spaceship",
+      "bind": "Document.headings",
+      "props": {
+        "label": "Broken navigation"
+      }
+    }
+  },
+  "actions": [
+    {
+      "name": "save",
+      "capability": "entity.save",
+      "entity": "Document"
+    },
+    {
+      "name": "navigate",
+      "capability": "view.navigate",
+      "entity": "Document"
+    }
+  ],
+  "roles": {
+    "viewer": [
+      "editor",
+      "docList",
+      "navigate"
+    ],
+    "editor": [
+      "editor",
+      "docList",
+      "save",
+      "navigate"
+    ]
+  }
+}
