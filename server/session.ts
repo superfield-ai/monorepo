@@ -41,31 +41,31 @@
 //       knows it is a no-authority, non-participant role.
 
 import { readFileSync } from 'node:fs';
-import { join, normalize, relative, isAbsolute } from 'node:path';
+import { join } from 'node:path';
+
+import { containedPath } from './path-contain';
 
 // The domain spec is untrusted dynamic JSON — typed loosely on purpose (C5).
 type Spec = Record<string, any>;
 
 /**
- * Resolve and load a named seed fixture from `fixturesDir`, with a traversal guard
- * (C5): only a bare fixture base name inside `fixturesDir` is reachable; a
- * `..`-escape or absolute path resolves to null, and a missing/unreadable/non-JSON
- * file resolves to null. The caller (getOrCreate) treats null as a LOUD fallback to
- * the baseline — a hostile or bad seed never silently wins.
+ * Resolve and load a named seed fixture from `fixturesDir`, with the SHARED containment
+ * guard (C5): only a bare fixture base name inside `fixturesDir` is reachable; a
+ * `..`-escape, an absolute path, OR A SYMLINK that escapes the fixtures dir resolves to
+ * null, and a missing/unreadable/non-JSON file resolves to null. The seed name is
+ * client-supplied (the `join` frame's `seed`) and this turns it into the authoritative
+ * active spec, so it routes through the same `containedPath` helper as the static
+ * routes — the symlink defense the inline copy previously LACKED now covers it too. The
+ * caller (getOrCreate) treats null as a LOUD fallback to the baseline — a hostile or bad
+ * seed never silently wins.
  */
 export function loadSeedFixture(fixturesDir: string, name: string): Spec | null {
   if (typeof fixturesDir !== 'string' || typeof name !== 'string' || !name) {
     return null;
   }
   const file = name.endsWith('.json') ? name : `${name}.json`;
-  // Strip leading `..` segments then re-check containment against fixturesDir.
-  const rel = normalize(file)
-    .replace(/^(\.\.([/\\]|$))+/, '')
-    .replace(/^[/\\]+/, '');
-  if (!rel) return null;
-  const abs = join(fixturesDir, rel);
-  const relCheck = relative(fixturesDir, abs);
-  if (relCheck.startsWith('..') || isAbsolute(relCheck)) return null;
+  const abs = containedPath(fixturesDir, file);
+  if (!abs) return null;
   try {
     const parsed = JSON.parse(readFileSync(abs, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;

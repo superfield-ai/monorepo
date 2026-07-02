@@ -23,12 +23,12 @@
 
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 
 import { SessionHub } from './hub';
+import { containedPath, sanitizeRelative } from './path-contain';
 
 const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -69,34 +69,10 @@ function contentType(filePath: string): string {
 }
 
 /**
- * Defense-in-depth against SYMLINK traversal (C5): the logical-path containment
- * checks below stop `..` escapes, but `stat`/`readFile` follow symlinks, so a symlink
- * INSIDE an allowed dir could still point outside it. After the logical check, resolve
- * the real path and re-verify it stays within `baseDir`. A missing target has nothing
- * to escape to, so it is left for `serveFile` to 404. Returns the (real) path to serve,
- * or null if the resolved path escapes the sandbox.
- */
-function realpathContained(abs: string, baseDir: string): string | null {
-  let real: string;
-  try {
-    real = realpathSync(abs);
-  } catch {
-    return abs; // does not exist (or unreadable) -> 404 downstream; cannot symlink-escape
-  }
-  let realBase: string;
-  try {
-    realBase = realpathSync(baseDir);
-  } catch {
-    realBase = baseDir;
-  }
-  const rel = path.relative(realBase, real);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
-  return real;
-}
-
-/**
  * Resolve a request pathname to an absolute file inside one of the allowed roots,
  * or null if it escapes the sandbox / targets a disallowed root (C5 traversal guard).
+ * Containment + the realpath symlink defense live in the shared `containedPath` helper
+ * (server/path-contain.ts) so every route enforces the same (strongest) protection.
  */
 function resolveStaticPath(pathname: string): string | null {
   let decoded: string;
@@ -105,21 +81,19 @@ function resolveStaticPath(pathname: string): string | null {
   } catch {
     return null;
   }
-  // Strip leading slash and normalize away any `..` segments.
-  const rel = path.normalize(decoded).replace(/^(\.\.([/\\]|$))+/, '').replace(/^[/\\]+/, '');
+  // The top-level directory must be an allowed static root before we resolve further.
+  const rel = sanitizeRelative(decoded);
+  if (!rel) return null;
   const top = rel.split(/[/\\]/)[0];
   if (!STATIC_ROOTS.includes(top)) return null;
-  const abs = path.join(PROJECT_ROOT, rel);
-  // Final containment check: must stay within PROJECT_ROOT (logical, then real-path).
-  const relCheck = path.relative(PROJECT_ROOT, abs);
-  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
-  return realpathContained(abs, PROJECT_ROOT);
+  return containedPath(PROJECT_ROOT, rel);
 }
 
 /**
  * Resolve a `/fixtures/<file>` request to an absolute file inside the active
  * project's fixtures dir, or null if it escapes the sandbox (C5 traversal guard).
- * Only files under `fixturesDir` are reachable; `..` escapes are rejected.
+ * Only files under `fixturesDir` are reachable; `..` and symlink escapes are rejected
+ * by the shared `containedPath` helper.
  */
 function resolveFixturePath(pathname: string, fixturesDir: string): string | null {
   const prefix = '/fixtures/';
@@ -130,14 +104,7 @@ function resolveFixturePath(pathname: string, fixturesDir: string): string | nul
   } catch {
     return null;
   }
-  // Strip leading slash and normalize away any `..` segments.
-  const rel = path.normalize(decoded).replace(/^(\.\.([/\\]|$))+/, '').replace(/^[/\\]+/, '');
-  if (!rel) return null;
-  const abs = path.join(fixturesDir, rel);
-  // Final containment check: must stay within fixturesDir (logical, then real-path).
-  const relCheck = path.relative(fixturesDir, abs);
-  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
-  return realpathContained(abs, fixturesDir);
+  return containedPath(fixturesDir, decoded);
 }
 
 /**
@@ -166,12 +133,7 @@ function resolveMountPath(pathname: string, mount: StaticMount): string | null {
   } catch {
     return null;
   }
-  const rel = path.normalize(decoded).replace(/^(\.\.([/\\]|$))+/, '').replace(/^[/\\]+/, '');
-  if (!rel) return null;
-  const abs = path.join(mount.dir, rel);
-  const relCheck = path.relative(mount.dir, abs);
-  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
-  return realpathContained(abs, mount.dir);
+  return containedPath(mount.dir, decoded);
 }
 
 /** Stream one resolved regular file with the right MIME (shared by both routes). */

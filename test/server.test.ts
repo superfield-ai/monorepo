@@ -13,6 +13,15 @@ import { WebSocket } from 'ws';
 
 import { start } from '../server/index';
 import { readFile } from 'node:fs/promises';
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  symlinkSync,
+  rmSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as pathJoin } from 'node:path';
 
 let server: any;
 let wsBase: string;
@@ -213,5 +222,65 @@ describe('shared-state server', () => {
 
     ed.ws.close();
     w.ws.close();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// /fixtures route — traversal + SYMLINK-escape containment (C5, issue #63). The
+// /fixtures route serves a project's tests/fixtures dir; it now shares the single
+// `containedPath` helper with the static roots, mounts, seed loader, and publish. A
+// dedicated server booted on a TEMP project dir lets us plant a symlink escape (which
+// would pollute the git-tracked example fixtures otherwise) and assert BOTH directions
+// over real HTTP: a contained fixture is served, a `..` traversal and a symlink escape
+// are refused. If the platform cannot make symlinks the setup FAILS loudly.
+// ----------------------------------------------------------------------------
+describe('/fixtures route — traversal + symlink-escape containment (C5, issue #63)', () => {
+  let srv: any;
+  let base: string;
+  let projectDir: string;
+  let secretDir: string;
+
+  beforeAll(async () => {
+    projectDir = mkdtempSync(pathJoin(tmpdir(), 'sf-proj-'));
+    const fixturesDir = pathJoin(projectDir, 'tests', 'fixtures');
+    mkdirSync(fixturesDir, { recursive: true });
+    writeFileSync(
+      pathJoin(fixturesDir, 'ok.json'),
+      JSON.stringify({ name: 'contained-fixture' }),
+    );
+    // A secret OUTSIDE the project, and a symlink to it INSIDE the fixtures dir.
+    secretDir = mkdtempSync(pathJoin(tmpdir(), 'sf-secret-'));
+    writeFileSync(pathJoin(secretDir, 'secret.json'), 'TOPSECRET-OUTSIDE-FIXTURE');
+    symlinkSync(
+      pathJoin(secretDir, 'secret.json'),
+      pathJoin(fixturesDir, 'escape.json'),
+    );
+    srv = await start({ port: 0, projectDir });
+    base = srv.url;
+  });
+
+  afterAll(async () => {
+    if (srv) await srv.close();
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+  });
+
+  it('serves a real CONTAINED fixture in-root', async () => {
+    const res = await fetch(`${base}/fixtures/ok.json`);
+    expect(res.status).toBe(200);
+    expect((await res.json()).name).toBe('contained-fixture');
+  });
+
+  it('REFUSES a ../ traversal out of the fixtures dir', async () => {
+    // %2e%2e%2f = ../ — the escape is neutralized to a within-root miss, never the
+    // project's own package.json / baseline outside the fixtures dir.
+    const res = await fetch(`${base}/fixtures/%2e%2e%2f%2e%2e%2fpackage.json`);
+    expect(res.status).not.toBe(200);
+  });
+
+  it('REFUSES a symlink whose target escapes the fixtures dir (load-bearing)', async () => {
+    const res = await fetch(`${base}/fixtures/escape.json`);
+    expect(res.status).not.toBe(200);
+    expect(await res.text()).not.toContain('TOPSECRET-OUTSIDE-FIXTURE');
   });
 });

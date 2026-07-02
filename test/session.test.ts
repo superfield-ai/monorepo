@@ -13,7 +13,15 @@
 // fixtures are unavailable, these tests FAIL — never a false green.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebSocket } from 'ws';
-import { readFileSync } from 'node:fs';
+import {
+  readFileSync,
+  mkdtempSync,
+  writeFileSync,
+  symlinkSync,
+  rmSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as pathJoin } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { start } from '../server/index';
@@ -111,6 +119,56 @@ describe('loadSeedFixture — containment guard (C5)', () => {
   it('returns null for a traversal escape and for a missing fixture', () => {
     expect(loadSeedFixture(fixturesDir, '../../etc/passwd')).toBeNull();
     expect(loadSeedFixture(fixturesDir, 'nope')).toBeNull();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// SYMLINK-ESCAPE parity (issue #63): loadSeedFixture previously ran a LOGICAL `..`
+// guard but LACKED the realpath symlink defense the static routes carried — a symlink
+// planted inside the fixtures dir pointing OUTSIDE it would read arbitrary file content
+// and load it as the authoritative active spec. Routing through the shared
+// `containedPath` helper closes that gap. These tests drive REAL symlinks on a temp dir
+// and assert BOTH directions: a contained fixture still loads; a symlink escape is
+// refused. If the platform cannot make symlinks the setup FAILS loudly (no vacuous
+// green — test-coverage policy).
+// ----------------------------------------------------------------------------
+describe('loadSeedFixture — symlink-escape defense (C5, issue #63)', () => {
+  let seedDir: string;
+  let secretDir: string;
+
+  beforeAll(() => {
+    seedDir = mkdtempSync(pathJoin(tmpdir(), 'sf-seed-'));
+    // A legitimate, CONTAINED fixture inside the seed dir.
+    writeFileSync(
+      pathJoin(seedDir, 'ok.json'),
+      JSON.stringify({ name: 'contained-seed', surfaces: [] }),
+    );
+    // A secret spec OUTSIDE the seed dir, and a symlink to it placed INSIDE the dir.
+    secretDir = mkdtempSync(pathJoin(tmpdir(), 'sf-secret-'));
+    writeFileSync(
+      pathJoin(secretDir, 'secret.json'),
+      JSON.stringify({ name: 'EXFILTRATED-OUTSIDE-SPEC', surfaces: [] }),
+    );
+    symlinkSync(pathJoin(secretDir, 'secret.json'), pathJoin(seedDir, 'escape.json'));
+  });
+
+  afterAll(() => {
+    rmSync(seedDir, { recursive: true, force: true });
+    rmSync(secretDir, { recursive: true, force: true });
+  });
+
+  it('loads a real CONTAINED fixture by its bare name', () => {
+    const loaded = loadSeedFixture(seedDir, 'ok');
+    expect(loaded).toBeTruthy();
+    expect(loaded!.name).toBe('contained-seed');
+  });
+
+  it('REFUSES a symlink whose target escapes the fixtures dir (load-bearing defense)', () => {
+    // The `escape.json` fixture EXISTS (readFileSync would succeed and return the
+    // outside secret), so this is refused ONLY by the realpath symlink defense — the
+    // exact protection the inline copy previously lacked. Null => LOUD baseline fallback.
+    const loaded = loadSeedFixture(seedDir, 'escape');
+    expect(loaded).toBeNull();
   });
 });
 

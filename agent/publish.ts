@@ -11,7 +11,15 @@
 // escape the project and clobber framework files.
 
 import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
+
+// The one path-containment guard shared with the server routes and the seed loader
+// (server/path-contain.ts). agent/ is tooling and may depend on the framework core
+// (C17). Using the SAME helper here — in strict WRITE mode — gives this, the only
+// sanctioned write into a project's fixtures, the realpath symlink defense the inline
+// copy previously LACKED, so a hostile `name` can neither `..`-escape NOR ride a symlink
+// out of the fixtures dir.
+import { containedPath } from '../server/path-contain';
 
 // The domain spec is untrusted dynamic JSON — typed loosely (protocol §3).
 type Spec = Record<string, any>;
@@ -35,13 +43,14 @@ export async function publishFixture(opts: {
   const name = opts.name && opts.name.trim() ? opts.name.trim() : 'baseline';
 
   // Resolve the target and require it to live INSIDE the fixtures dir — a `name` like
-  // "../../evil" or an absolute path would otherwise escape the project (C15 safety).
-  const target = resolve(fixturesDir, `${name}.json`);
-  const fixturesPrefix = fixturesDir.endsWith(sep) ? fixturesDir : fixturesDir + sep;
-  if (target !== resolve(fixturesDir, `${name}.json`) || !target.startsWith(fixturesPrefix)) {
+  // "../../evil", an absolute path, or a symlink escape would otherwise leave the
+  // project (C15 safety). `strict` so a hostile name is REFUSED, never silently
+  // redirected onto a valid-looking in-root file.
+  const target = containedPath(fixturesDir, `${name}.json`, { strict: true });
+  if (!target) {
     throw new Error(
       `[agent/publish] refusing to write outside the project fixtures dir: ` +
-        `name="${name}" resolved to ${target}, expected under ${fixturesDir}`,
+        `name="${name}" resolves outside ${fixturesDir}`,
     );
   }
 

@@ -16,7 +16,7 @@
 // Loud-skip (test-coverage policy): there is no skip/no-op branch — a regression in any
 // helper turns the required CI `test` job RED. No external resource is required.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, isAbsolute } from 'node:path';
 import { writeFileSync, mkdirSync } from 'node:fs';
@@ -297,6 +297,31 @@ describe('publish.publishFixture — fixtures-containment guard', () => {
       expect(existsSync(path)).toBe(true);
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  // SYMLINK-escape parity (issue #63): publishFixture previously ran a LOGICAL
+  // containment check but LACKED the realpath symlink defense, so a `name` that rode a
+  // symlinked SUBDIR of the fixtures dir out of the project would writeFile OUTSIDE the
+  // repo. Routing through the shared `containedPath` helper (strict mode) closes that
+  // gap. Real symlinks drive it; the platform failing to make one FAILS loudly.
+  it('REFUSES a name that traverses a symlinked subdir out of the fixtures dir', async () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'sf-pub-symlink-'));
+    const secretDir = mkdtempSync(join(tmpdir(), 'sf-pub-secret-'));
+    try {
+      const fixturesDir = join(projectDir, 'tests', 'fixtures');
+      mkdirSync(fixturesDir, { recursive: true });
+      // A symlink INSIDE the fixtures dir pointing at an OUTSIDE directory. Writing to
+      // `link/pwn.json` would land in secretDir without the realpath symlink defense.
+      symlinkSync(secretDir, join(fixturesDir, 'link'));
+      await expect(
+        publishFixture({ projectDir, name: 'link/pwn', spec }),
+      ).rejects.toThrow(/refusing to write outside/);
+      // Nothing was written through the symlink into the outside dir.
+      expect(existsSync(join(secretDir, 'pwn.json'))).toBe(false);
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+      rmSync(secretDir, { recursive: true, force: true });
     }
   });
 });
