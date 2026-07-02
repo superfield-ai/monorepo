@@ -8,15 +8,28 @@
 # executes real runtime behaviour — the server, the Playwright harness, and
 # cross-actor journeys).
 #
-# CI_CLASS: test (executes the diff; a required context for branch protection).
-# The runner convention makes "0 tests collected" RED: vitest.config.js sets
-# passWithNoTests:false, so exit 0 always implies >0 tests ran (invariant #2).
+# CI_CLASS is declared machine-readably in the `env` block below (system-correctness):
+# the vitest suite drives the real server + Playwright cross-actor journeys, i.e.
+# integration/e2e, so it defers to ready-for-review and skips drafts. It is a required
+# context for branch protection. The runner convention makes "0 tests collected" RED:
+# vitest.config.js sets passWithNoTests:false, so exit 0 always implies >0 tests ran
+# (invariant #2).
 name: CI
+
+# Machine-parseable CI taxonomy class (ci-taxonomy-lint.sh reads this env field).
+env:
+  CI_CLASS: system-correctness
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['**.md', '**.txt']
   push:
     branches: [main]
+    paths-ignore: ['**.md', '**.txt']
+  # Nightly full sweep (system-correctness sweep coverage).
+  schedule:
+    - cron: '0 7 * * *'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -26,6 +39,9 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    # system-correctness defers to ready-for-review: run on push/schedule and on
+    # non-draft PRs, skip while the PR is still a draft.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     steps:
       - uses: actions/checkout@v4
 
