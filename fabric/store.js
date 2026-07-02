@@ -68,6 +68,18 @@ export class Store extends EventTarget {
     // merged over any seed-provided collections (variants/grades/summary/tasks).
     this.data = { documents: [], nav: { docId: null, headingId: null }, presence: [] };
     this._ws = null;
+
+    // Agent-native profiles seam (issue #30, scout stub for #24). The store's ONLY
+    // surfacing of a server verdict on a mutating op has historically been a
+    // `console.warn` in `_onMessage` — invisible to a non-browser consumer. This
+    // additive buffer records each observed capability/action RESULT ({t:'denied'|
+    // 'error', op, reason}) so a headless consumer (agent/consumer.ts) can read it
+    // into its §6.1 `observe().results` WITHOUT a console. It is purely additive:
+    // the existing `console.warn` stays, the state getter is unchanged, and the
+    // browser and offline (C11) paths are byte-identical — a browser page that
+    // never reads `results` behaves exactly as before. #24 hardens this into the
+    // real observation-results surface.
+    this.results = [];
   }
 
   // ---- lifecycle ---------------------------------------------------------
@@ -154,7 +166,30 @@ export class Store extends EventTarget {
     } else if (msg.t === 'denied') {
       // Authority refused the op (C6). Surface but do not mutate local state.
       if (typeof console !== 'undefined') console.warn('[store] op denied:', msg.reason);
+      // Additive #30 seam: also record the verdict as an observable result and
+      // emit a `result` event, so a non-console (headless) consumer can observe
+      // the denial (§6.1 observe().results). Behaviour-preserving — the warn above
+      // is unchanged and local state is untouched.
+      this._recordResult({ t: 'denied', op: msg.op, reason: msg.reason });
+    } else if (msg.t === 'error') {
+      // A malformed op verdict (unknown-op / bad-spec / bad-patch, §5). Recorded
+      // for the same headless-consumer seam; no console noise is added (the MVP
+      // browser path never surfaced these, so we stay byte-identical there).
+      this._recordResult({ t: 'error', op: msg.op, reason: msg.reason });
     }
+  }
+
+  // Additive #30 seam: append a capability/action result and fire a `result`
+  // event on this EventTarget. A headless consumer (agent/consumer.ts, #24) reads
+  // `this.results` into its §6.1 observation; a browser page that ignores the
+  // event and the buffer is unaffected (behaviour-preserving).
+  _recordResult(result) {
+    this.results.push(result);
+    const EventCtor = typeof CustomEvent !== 'undefined' ? CustomEvent : Event;
+    const ev = EventCtor === Event
+      ? new Event('result')
+      : new CustomEvent('result', { detail: result });
+    this.dispatchEvent(ev);
   }
 
   // Merge an incoming state frame (or seed) into the session-scoped data.
