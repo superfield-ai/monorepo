@@ -1,21 +1,30 @@
-// agent/consumer.ts — the canonical headless agent-consumer seam (dev-scout stub).
+// agent/consumer.ts — the headless agent-consumer client (issue #24).
 //
-// SCOUT STUB (issue #30). This file declares the CANONICAL `HeadlessConsumer`
-// surface for the "Agent-native profiles" phase without implementing any real
-// bind resolution, action invocation, or observation assembly. Two downstream
-// issues bind to this seam:
+// A conformant docs/protocol.md §13 consumer that binds the spec DIRECTLY over
+// /ws — entities, actions, roles, state — WITHOUT rendering. Pixels are for
+// humans; the spec is the interface (whitepaper §4.8). This module lets an agent
+// operate a generated application end to end (join → observe state → resolve spec
+// bind paths → enumerate the role-scoped surface → invoke capability intents)
+// with no browser and no DOM, and emit the protocol §6.1 ABSTRACT observation.
 //
-//   - #24 (headless agent-consumer client) IMPLEMENTS these methods against the
-//     real server core over /ws (fabric/store.js + fabric/validator.js reused
-//     unchanged in semantics). It owns the method bodies replaced here.
-//   - #25 (MCP profile server) ADAPTS this surface: its `observe` tool returns
-//     the same §6.1 `AbstractObservation` shape, and its `apply-action` /
-//     `emit-spec` tools route through the same capability-intent path. #25 must
-//     NOT re-define a second observation/invoke shape — it consumes this one.
+// The canonical `HeadlessConsumer` surface (types + method signatures) was cut by
+// the phase scout (issue #30). Two issues bind it:
 //
-// Stubbing this seam first is what lets #24 and #25 run in parallel: the shared
-// agent-binding contract (types + method signatures) is fixed here, so neither
-// issue can drift into a divergent §6.1 observation shape or a duplicate binding.
+//   - #24 (this file) IMPLEMENTS the bodies against the real server core over /ws,
+//     REUSING fabric/store.js (transport, join frame, authoritative `state` merge,
+//     `resolve(path)`, and the additive `result` event/`results` buffer seam) and
+//     fabric/validator.js (isomorphic diagnostics) UNCHANGED in semantics.
+//   - #25 (MCP profile server) ADAPTS this surface: its `observe` tool returns the
+//     same §6.1 `AbstractObservation` shape, and its `apply-action`/`emit-spec`
+//     tools route through the same capability-intent path. #25 must NOT re-define a
+//     second observation/invoke shape — it consumes this one. The exported contract
+//     below (types + method signatures) is therefore FROZEN: do not fork it.
+//
+// Authority is entirely server-side (C6). This client sends the SAME §5 wire
+// intents the browser store sends; the server applies or DENIES them against the
+// baseline authorization policy PINNED at session creation — identically to the
+// browser client. The effect of an invoked action is proven ONLY by the
+// subsequent authoritative `state` broadcast (§6.3), never by a call returning.
 //
 // Canonical docs:
 //   - docs/protocol.md §6.1  — the abstract (non-pixel) observation format.
@@ -26,15 +35,15 @@
 //   - docs/protocol.md §9    — the context ladder; a headless consumer verifies
 //                              UP the ladder via state-transition evidence, not
 //                              rungs 5–6 (DOM/screenshot).
-//   - docs/protocol.md §13   — the headless / agent-consumer profile row (#24's
-//                              disjoint edit slot) and the MCP profile row (#25's).
+//   - docs/protocol.md §13   — the headless / agent-consumer profile row.
 //   - CONTRACTS.md §5/§6, C6 — the /ws frame protocol and the authority boundary.
-//
-// This module is PURE type/skeleton declaration: it performs NO network I/O and
-// changes NO runtime behaviour (dev-scout invariant). Methods that would require
-// a live server (connect/join/invoke) throw the loud `stubNotImplemented`
-// sentinel rather than silently succeeding (C8 / loud-skip ethos); read-shaped
-// methods return their honest empty value for an un-joined consumer.
+
+import { readFileSync } from 'node:fs';
+import { WebSocket as NodeWebSocket } from 'ws';
+
+import { Store } from '../fabric/store.js';
+import { validateSpec } from '../fabric/validator.js';
+import * as registry from '../fabric/registry.js';
 
 // The domain spec is untrusted dynamic JSON — typed loosely (CONTRACTS §5, as in
 // server/session.ts and agent/driver.ts).
@@ -100,7 +109,9 @@ export interface AbstractObservation {
 /**
  * An enumerated action available to the bound role (docs/protocol.md §3.2, §7).
  * `listActionsForRole()` returns exactly the actions the joined role is granted
- * by the frozen baseline policy — the same authority floor the server enforces.
+ * by the active spec's role table — the presentation surface the role is offered.
+ * Authority is still enforced server-side against the pinned baseline (C6), so an
+ * enumerated action can still be DENIED on invoke if a spec-op widened the table.
  */
 export interface RoleAction {
   name: string;
@@ -120,9 +131,11 @@ export interface HeadlessConsumerOpts {
 }
 
 /**
- * The loud sentinel a scout stub method throws instead of silently returning a
- * fabricated success. Downstream #24 replaces these bodies; until then any caller
- * fails visibly rather than trusting a no-op (C8, "exit 0 ≠ done").
+ * The loud sentinel a scout stub method threw instead of silently returning a
+ * fabricated success. Retained (and still exercised by the seam-shape lock) as
+ * the canonical "not implemented" error factory; #24's real bodies below no
+ * longer throw it, but a caller that reaches an un-joined server-backed method
+ * still fails visibly rather than trusting a no-op (C8, "exit 0 ≠ done").
  */
 export function stubNotImplemented(method: string): Error {
   return new Error(
@@ -140,15 +153,33 @@ export function emptyObservation(): AbstractObservation {
   };
 }
 
+// Wire op a declared action's capability maps to — the SAME mapping the browser
+// runtime dispatches through (fabric/runtime.js CAPABILITIES) and the server
+// authorises (server/session.ts OP_CAPABILITY). A headless consumer emits the
+// identical intents; the server is the sole authority (C6).
+//   entity.save    -> doc-op   (mutate a document field)
+//   view.navigate  -> nav      (move the shared cursor; not authority-gated)
+//   surface.promote-> spec-op  (operator-console promotion, best-effort)
+const CAPABILITY_WIRE_OP: Record<string, 'doc-op' | 'nav' | 'promote'> = {
+  'entity.save': 'doc-op',
+  'view.navigate': 'nav',
+  'surface.promote': 'promote',
+};
+
+// The shared spec schema (fabric/schema.json) the isomorphic validator structurally
+// checks against — the SAME artifact the browser runtime self-heals with and the
+// eval gates use. Loaded once from disk (Node module; no browser fetch).
+const SCHEMA: Spec = JSON.parse(
+  readFileSync(new URL('../fabric/schema.json', import.meta.url), 'utf8'),
+);
+
 /**
  * HeadlessConsumer — a conformant §13 consumer that binds the spec directly over
- * /ws (entities, actions, roles, state) WITHOUT rendering. This is the canonical
- * seam; the bodies below are scout stubs (issue #30). Issue #24 implements them
- * against the real server core; issue #25 adapts this surface for MCP.
+ * /ws (entities, actions, roles, state) WITHOUT rendering.
  *
- * Reuse contract (unchanged in semantics by #24):
- *   - fabric/store.js  — transport, join frame, authoritative `state` merge, bind
- *                        `resolve(path)`, and the additive `result` event seam.
+ * Reuse contract (fabric/* unchanged in semantics):
+ *   - fabric/store.js     — transport, join frame, authoritative `state` merge, bind
+ *                           `resolve(path)`, and the additive `result` event seam.
  *   - fabric/validator.js — isomorphic diagnostics for `observe().diagnostics`.
  */
 export class HeadlessConsumer {
@@ -159,6 +190,15 @@ export class HeadlessConsumer {
   readonly seedRef: string | null;
   readonly token: string | null;
 
+  // The reused browser store, driven over a Node WebSocket transport. `null` until
+  // connect()/join() opens the authoritative connection.
+  private _store: Store | null = null;
+  // A single chronologically-ordered log of observed capability/action verdicts:
+  // denied/error records arrive via the store's `result` event seam; `applied`
+  // records are appended by invoke() when the server broadcasts a fresh state.
+  private _results: CapabilityResult[] = [];
+  private _WebSocketImpl: any;
+
   constructor(opts: HeadlessConsumerOpts = {}) {
     this.session = opts.session ?? 's1';
     this.actor = opts.actor ?? 'A';
@@ -166,58 +206,199 @@ export class HeadlessConsumer {
     this.wsUrl = opts.wsUrl ?? null;
     this.seedRef = opts.seedRef ?? null;
     this.token = opts.token ?? null;
+    // Node transport: the same `ws` client the framework server tests use. The
+    // store is transport-injectable by design, so it drives it unchanged.
+    this._WebSocketImpl = NodeWebSocket;
   }
 
-  // ---- lifecycle (server-backed — owned by #24) --------------------------
+  // ---- lifecycle (server-backed) -----------------------------------------
 
-  /** Open the /ws connection and join the session (emits the framework join frame). */
-  connect(): Promise<void> {
-    throw stubNotImplemented('connect');
+  /**
+   * Open the /ws connection, JOIN the session (emitting the framework join frame
+   * with the bound role — and `seed`/`token` only when set, byte-identical to the
+   * browser client), and RESOLVE once the first authoritative `state` broadcast
+   * has landed. Rejects loudly if no wsUrl is configured (there is no DOM/location
+   * in Node to derive one) or the authoritative connection cannot be established —
+   * the offline (C11) fallback is a browser-read path, not a headless-consumer one.
+   */
+  async connect(): Promise<void> {
+    if (this._store) return; // idempotent: already joined
+    if (this.wsUrl == null || this.wsUrl === '') {
+      throw new Error(
+        '[agent/consumer] connect() requires an explicit wsUrl (no DOM/location in Node)',
+      );
+    }
+    // The store's options are inferred from fabric/store.js (untyped JS), whose
+    // null-defaulted fields (wsUrl/seedRef/token) infer a `null`-only type; the
+    // cast passes the real string values without weakening this module's own types.
+    const store = new Store({
+      session: this.session,
+      actor: this.actor,
+      role: this.role,
+      wsUrl: this.wsUrl,
+      seedRef: this.seedRef,
+      token: this.token,
+      WebSocketImpl: this._WebSocketImpl,
+    } as any);
+    // Attach the result listener BEFORE connecting so no denied/error verdict is
+    // missed. The store also keeps its own `results` buffer (unchanged).
+    store.addEventListener('result', (ev: any) => {
+      const r: CapabilityResult | undefined =
+        (ev && ev.detail) || store.results[store.results.length - 1];
+      if (r) this._results.push(r);
+    });
+    // Arm the first-state wait before opening the socket (the join → state
+    // broadcast is async over the network; the listener must already be attached).
+    const firstState = this._waitForFirstState(store);
+    const online = await store.connect();
+    if (!online) {
+      throw new Error(
+        '[agent/consumer] connect() failed: no authoritative /ws connection ' +
+          '(offline fallback is a browser-read path, not a headless-consumer one)',
+      );
+    }
+    this._store = store;
+    await firstState;
   }
 
-  /** Join an already-open transport (test/adapter path). */
-  join(): Promise<void> {
-    throw stubNotImplemented('join');
+  /**
+   * Join over the configured transport. In this profile there is no separate
+   * pre-opened transport to adopt, so join() is the same authoritative
+   * open-and-join as connect() — provided for the seam's adapter-path signature.
+   */
+  async join(): Promise<void> {
+    return this.connect();
   }
 
-  // ---- role-scoped enumeration (honest empty for an un-joined consumer) ---
+  /** Close the underlying transport (test/lifecycle hygiene; additive to the seam). */
+  async close(): Promise<void> {
+    const ws = this._store && (this._store as any)._ws;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  }
 
-  /** Entity type names enumerable to the bound role in the active spec (§3.2). */
+  // ---- role-scoped enumeration -------------------------------------------
+
+  /** Entity type names in the active spec (§3.2); honest empty for an un-joined consumer. */
   listEntities(): string[] {
-    return [];
+    const spec = this._activeSpec();
+    return Array.isArray(spec.entities)
+      ? spec.entities.map((e: any) => e && e.name).filter((n: any): n is string => typeof n === 'string')
+      : [];
   }
 
-  /** View names enumerable to the bound role in the active spec (§3.2). */
+  /** View names in the active spec (§3.2); honest empty for an un-joined consumer. */
   listViews(): string[] {
-    return [];
+    const spec = this._activeSpec();
+    return spec.views && typeof spec.views === 'object' ? Object.keys(spec.views) : [];
   }
 
-  /** Actions the bound role is GRANTED by the frozen baseline policy (§7, C6). */
+  /**
+   * Actions the bound role is offered by the active spec's role table (§3.2, §7).
+   * An action is enumerable iff it is declared in `spec.actions` AND its name is
+   * granted to this role in `spec.roles[role]`. In the default (baseline) session
+   * the active spec IS the baseline, so this enumerates exactly the baseline
+   * actions granted to the role; after a spec-op that adds/grants an action, the
+   * new action becomes enumerable without reconnecting (§6.3). Authority is still
+   * server-enforced against the pinned baseline (C6): an enumerated action may
+   * still be DENIED on invoke.
+   */
   listActionsForRole(): RoleAction[] {
-    return [];
+    const spec = this._activeSpec();
+    const granted = (spec.roles && spec.roles[this.role]) || [];
+    if (!Array.isArray(granted)) return [];
+    const actions = Array.isArray(spec.actions) ? spec.actions : [];
+    return actions
+      .filter(
+        (a: any) => a && typeof a.name === 'string' && granted.includes(a.name),
+      )
+      .map((a: any) => ({ name: a.name, capability: a.capability }));
   }
 
-  // ---- binding resolution (honest unresolved for an un-joined consumer) ---
+  // ---- binding resolution -------------------------------------------------
 
   /**
-   * Resolve a spec bind path against session state with NO DOM (C4) — the same
-   * contract fabric/store.js `resolve(path)` satisfies. `undefined` => unresolved
-   * (the runtime would emit a missing-binding diagnostic).
+   * Resolve a spec bind path against session state with NO DOM (C4), delegating to
+   * fabric/store.js `resolve(path)` unchanged. `undefined` => unresolved (the
+   * runtime would emit a missing-binding diagnostic). Honest `undefined` when
+   * un-joined.
    */
-  resolve(_path: string): unknown {
-    return undefined;
+  resolve(path: string): unknown {
+    return this._store ? this._store.resolve(path) : undefined;
   }
 
-  // ---- mutating intent (server-backed — owned by #24) --------------------
+  // ---- mutating intent (server-backed) -----------------------------------
 
   /**
-   * Invoke a granted action by emitting the existing §5 capability intent. The
-   * server applies or DENIES it against the pinned baseline policy identically to
-   * the browser client (C6); the effect is proven only by the subsequent
-   * authoritative state broadcast (§6.3), never by this call returning.
+   * Invoke a declared action by emitting the existing §5 capability intent for its
+   * capability (the SAME wire op the browser runtime dispatches). The server
+   * applies or DENIES it against the pinned baseline policy identically to the
+   * browser client (C6). The returned verdict is derived from the authoritative
+   * response — a fresh `state` broadcast (`applied`) or a `denied`/`error` frame —
+   * so the effect is proven by an observed state transition (§6.3), NEVER by the
+   * call returning. Local state is never mutated by this client.
+   *
+   * `target` shape by capability:
+   *   entity.save    -> { docId?, patch }   (docId defaults to the active document)
+   *   view.navigate  -> { docId?, headingId? }
+   *   surface.promote-> { variantId }
    */
-  invoke(_action: string, _target?: unknown): Promise<CapabilityResult> {
-    throw stubNotImplemented('invoke');
+  async invoke(action: string, target?: unknown): Promise<CapabilityResult> {
+    const store = this._requireStore('invoke');
+    const spec = this._activeSpec();
+    const decl = (Array.isArray(spec.actions) ? spec.actions : []).find(
+      (a: any) => a && a.name === action,
+    );
+    if (!decl) {
+      // No such action in the active spec — an honest error result (recorded so it
+      // is observable), never a fabricated success.
+      return this._recordLocal({ t: 'error', op: 'action', reason: `unknown-action:${action}` });
+    }
+    const cap: string = decl.capability;
+    const wireOp = CAPABILITY_WIRE_OP[cap];
+    if (!wireOp) {
+      // A declared action whose capability has no framework wire op (e.g. the
+      // studio.* capabilities have no core /ws frame). Report honestly.
+      return this._recordLocal({
+        t: 'error',
+        op: 'action',
+        capability: cap,
+        reason: `no-headless-wire-op:${cap}`,
+      });
+    }
+
+    const t = target as any;
+    // Arm the verdict wait BEFORE sending, so a fast authoritative response is not
+    // missed between send and listen.
+    const verdict = this._nextVerdict(cap);
+    switch (wireOp) {
+      case 'doc-op': {
+        const docId =
+          (t && typeof t.docId === 'string' && t.docId) ||
+          (store.activeDocument() && store.activeDocument().id) ||
+          null;
+        const patch = t && t.patch && typeof t.patch === 'object' ? t.patch : {};
+        store.sendDocOp(docId, patch);
+        break;
+      }
+      case 'nav': {
+        const docId = t && typeof t.docId === 'string' ? t.docId : null;
+        const headingId = t && typeof t.headingId === 'string' ? t.headingId : null;
+        store.sendNav(docId, headingId);
+        break;
+      }
+      case 'promote': {
+        const variantId = t && (t.variantId ?? t.id);
+        store.sendPromote(variantId);
+        break;
+      }
+    }
+    return verdict;
   }
 
   // ---- observation (§6.1 abstract shape) ---------------------------------
@@ -228,7 +409,121 @@ export class HeadlessConsumer {
    * un-joined consumer honestly reports the empty observation.
    */
   observe(): AbstractObservation {
-    return emptyObservation();
+    if (!this._store) return emptyObservation();
+    const store = this._store;
+    const spec: Spec | null = store.spec ?? null;
+    const data = (store as any).data || {};
+    const state: StateSnapshot = {
+      spec,
+      documents: Array.isArray(data.documents) ? data.documents : [],
+      nav: data.nav || { docId: null, headingId: null },
+      presence: Array.isArray(data.presence) ? data.presence : [],
+    };
+    return {
+      state,
+      results: this._results.slice(),
+      diagnostics: this._diagnose(spec),
+    };
+  }
+
+  // ---- internals ----------------------------------------------------------
+
+  /** The active spec (from the last authoritative broadcast), or `{}` when un-joined. */
+  private _activeSpec(): Spec {
+    return (this._store && this._store.spec) || {};
+  }
+
+  private _requireStore(method: string): Store {
+    if (!this._store) {
+      throw new Error(
+        `[agent/consumer] HeadlessConsumer.${method}() requires connect()/join() first`,
+      );
+    }
+    return this._store;
+  }
+
+  /** Append a locally-observed verdict to the results log and return it. */
+  private _recordLocal(result: CapabilityResult): CapabilityResult {
+    this._results.push(result);
+    return result;
+  }
+
+  /**
+   * Run the isomorphic validator over a spec and return its §6.1 diagnostics,
+   * normalised to the {kind, message, path?} triple. `null` spec => no diagnostics.
+   */
+  private _diagnose(spec: Spec | null): Diagnostic[] {
+    if (!spec) return [];
+    const { diagnostics } = validateSpec(spec, { schema: SCHEMA, registry });
+    return (diagnostics || []).map((d: any) => {
+      const out: Diagnostic = { kind: d.kind, message: d.message };
+      if (d.path !== undefined) out.path = d.path;
+      return out;
+    });
+  }
+
+  /**
+   * Resolve on the FIRST authoritative state (the join → `state` broadcast merged
+   * into the store). Rejects on timeout so a silent no-connection never masquerades
+   * as a healthy join (loud, never silent).
+   */
+  private _waitForFirstState(store: Store, timeoutMs = 5000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (store.spec) return resolve();
+      const onChange = () => {
+        if (store.spec) {
+          cleanup();
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('[agent/consumer] timed out waiting for first authoritative state'));
+      }, timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        store.removeEventListener('change', onChange);
+      };
+      store.addEventListener('change', onChange);
+    });
+  }
+
+  /**
+   * Resolve on the next authoritative verdict after an emitted op: a `denied`/
+   * `error` result (via the store `result` seam) OR a fresh `state` broadcast
+   * (whose arrival is the §6.3 evidence the op was applied). Rejects on timeout.
+   */
+  private _nextVerdict(capability: string, timeoutMs = 5000): Promise<CapabilityResult> {
+    const store = this._requireStore('invoke');
+    return new Promise((resolve, reject) => {
+      const onResult = (ev: any) => {
+        const r: CapabilityResult =
+          (ev && ev.detail) || store.results[store.results.length - 1];
+        cleanup();
+        resolve(r);
+      };
+      const onChange = () => {
+        // A fresh authoritative broadcast = the op landed (§6.3). Record an
+        // `applied` verdict so it is observable alongside denials.
+        const applied: CapabilityResult = { t: 'applied', capability };
+        this._results.push(applied);
+        cleanup();
+        resolve(applied);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(
+          new Error('[agent/consumer] timed out waiting for the authoritative op verdict'),
+        );
+      }, timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        store.removeEventListener('result', onResult);
+        store.removeEventListener('change', onChange);
+      };
+      store.addEventListener('result', onResult);
+      store.addEventListener('change', onChange);
+    });
   }
 }
 

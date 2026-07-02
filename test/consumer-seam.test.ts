@@ -59,11 +59,16 @@ describe('HeadlessConsumer §6.1 observation seam (#30 scout)', () => {
     expect(consumer.resolve('Document.title')).toBeUndefined();
   });
 
-  it('server-backed methods throw the loud stub sentinel (owned by #24), not silent success', () => {
+  it('server-backed methods fail loudly before a join (implemented by #24), not silent success', async () => {
+    // #24 replaced the stub bodies with real server-backed implementations. The
+    // seam still forbids a fabricated success: an un-joined consumer's server-backed
+    // methods reject loudly rather than returning a fake result. connect()/join()
+    // in Node require an explicit wsUrl (no DOM/location); invoke() requires a join.
     const consumer = new HeadlessConsumer();
-    expect(() => consumer.connect()).toThrow(/dev-scout stub/);
-    expect(() => consumer.join()).toThrow(/dev-scout stub/);
-    expect(() => consumer.invoke('save')).toThrow(/issue #24/);
+    await expect(consumer.connect()).rejects.toThrow(/wsUrl/i);
+    await expect(consumer.join()).rejects.toThrow(/wsUrl/i);
+    await expect(consumer.invoke('save')).rejects.toThrow(/connect|join/i);
+    // The stub-sentinel factory is retained as the canonical "not implemented" error.
     expect(stubNotImplemented('x').message).toContain('dev-scout stub');
   });
 });

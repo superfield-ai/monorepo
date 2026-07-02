@@ -640,7 +640,7 @@ several profiles, each exposing a subset of the ladder's resources and tools:
 | **test-time** | full ladder + observations + eval gates | the conformance harness (`testkit/`, §10) lives here. |
 | **dev-time** | full ladder, human-in-the-loop | the developer shell (watch / steer / DOM-picker) — a human on the same channels. |
 | **MCP** *(planned — designed, not built)* | ladder rungs as MCP resources + tools | rung 3 (schema) and rung 4 (spec) as read resources; rungs 5–6 as observation resources; tools `emit-spec`, `apply-action`, `observe`. No MCP server ships today. |
-| **headless / agent-consumer** *(experimental / planned)* | spec + `/ws` state, no rendering | a conformant *consumer* that binds the spec directly — entities, actions, roles, state over `/ws` — without rendering; its observations are state-transition evidence (§6.1/§6.3). This is the agent-to-agent path: pixels are for humans; the spec is the interface. |
+| **headless / agent-consumer** *(reference client shipped — `agent/consumer.ts`)* | spec + `/ws` state, no rendering | a conformant *consumer* that binds the spec directly — entities, actions, roles, state over `/ws` — without rendering; its observations are state-transition evidence (§6.1/§6.3). This is the agent-to-agent path: pixels are for humans; the spec is the interface. Reference `HeadlessConsumer` (join / resolve / role-scoped enumeration / capability invoke / §6.1 `observe`) reuses `fabric/store.js` + `fabric/validator.js` unchanged; covered by `test/headless-consumer.test.ts`. |
 
 These profiles are **non-normative packaging**. The reference dev-time shell binds
 loopback by default (network-exposure control, §8.4), opts into a reachable
