@@ -1,11 +1,11 @@
 // server/session.ts
 //
-// FRAMEWORK CORE — the authoritative in-session shared-state service (CONTRACTS §5,
+// FRAMEWORK CORE — the authoritative in-session shared-state service (protocol §8,
 // C17). This file is PURE framework: it knows about sessions, specs, docs, nav,
 // roles, authority (C6), broadcast, presence, and seeding a session from a version
 // of record. It knows NOTHING about screencast, session registries, tokens, agents,
 // or intents — those are studio TOOLING concerns and live in `studio/server-ext.ts`,
-// composed onto the hub via `hub.use(ext)` (CONTRACTS §1.1). The studio uses the
+// composed onto the hub via `hub.use(ext)` (architecture §1.1). The studio uses the
 // fabric; it is never conflated with it.
 //
 // A `Session` holds the AUTHORITATIVE state for one session id:
@@ -17,7 +17,7 @@
 //
 // Every mutating op (doc-op / spec-op / nav) is applied to this authoritative
 // state and then a FRESH full {t:"state",...} frame is broadcast to EVERY actor
-// in the session — this is what makes A's spec-op appear for B (CONTRACTS §5).
+// in the session — this is what makes A's spec-op appear for B (protocol §8.1).
 //
 // The server is the SOLE authority boundary (C6): roles are enforced here, on the
 // server, against the BASELINE authority policy pinned at session creation — never
@@ -261,7 +261,7 @@ export class Session {
   // ---- state frame --------------------------------------------------------
 
   /**
-   * The full authoritative state frame (CONTRACTS §5). Carries the session-scoped
+   * The full authoritative state frame (protocol §8.1). Carries the session-scoped
    * collections a spec binds by path (`documents`/`nav` plus the additive
    * `variants`/`grades`/`summary`/`tasks` the Operator Console binds — protocol
    * §3.3 "into session state"). The client store reads exactly these keys
@@ -300,7 +300,7 @@ export class Session {
   /**
    * Attach a joined client; reply with full state to all (so presence updates).
    * Screencast frame replay for a late-joining watcher is a studio concern handled
-   * by the studio extension's `onJoin` hook (CONTRACTS §1.1), not here.
+   * by the studio extension's `onJoin` hook (architecture §1.1), not here.
    */
   join(client: Client): void {
     this.clients.add(client);

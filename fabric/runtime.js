@@ -1,4 +1,4 @@
-// fabric/runtime.js — the app shell (CONTRACTS §2/§4, constraints C1-C13).
+// fabric/runtime.js — the app shell (protocol §3/§3.4, constraints C1-C13).
 //
 // Responsibilities:
 //  - boot: read ?session&actor&role, create the shared Store, fetch the schema.
@@ -308,7 +308,7 @@ export class Runtime {
     this.mountEl.replaceChildren(rootEl);
     this._mountedKey = key;
     // Render epoch: incremented on every confirmed clean (re)mount. The harness
-    // waits on this to confirm a spec-op re-mounted cleanly (CONTRACTS §6).
+    // waits on this to confirm a spec-op re-mounted cleanly (protocol §6).
     if (typeof window !== 'undefined') {
       window.__SF_RENDER_EPOCH__ = (window.__SF_RENDER_EPOCH__ || 0) + 1;
     }
@@ -336,7 +336,7 @@ export class Runtime {
     if (typeof window === 'undefined') return;
     window.__SF_DIAGNOSTICS__ = [...diagnostics, ...consoleErrors];
     // Publish the latest authoritative session state (incl. shared nav/cursor) so
-    // cross-actor journeys can read propagated nav state directly (CONTRACTS §6).
+    // cross-actor journeys can read propagated nav state directly (protocol §6).
     window.__SF_STATE__ = this.store.state;
     window.__SF_RUNTIME__ = {
       renderCount: this.renderCount,
@@ -361,8 +361,8 @@ export async function boot() {
   const wsUrl = params.get('ws') || null;
   // ?seed = the version-of-record fixture that seeds this session's active spec on the
   // server (isomorphic "live"/"preview"/"checkpoint" are ONE session model, differing
-  // only by seed, CONTRACTS §5). ?token = the per-session secret that keeps a
-  // privileged role from being downgraded to `watch` (§10). Both optional.
+  // only by seed, protocol §8). ?token = the per-session secret that keeps a
+  // privileged role from being downgraded to `watch` (protocol §8.3). Both optional.
   const seedRef = params.get('seed') || null;
   const token = params.get('token') || null;
 

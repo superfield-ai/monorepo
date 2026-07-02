@@ -61,7 +61,7 @@ jobs:
         run: bunx playwright install --with-deps chromium
 
       # Reproducible docs gate for the shipped MCP profile (issue #25). The design's
-      # "CONTRACTS.md" home was retired in #19 (substance folded into docs/protocol.md),
+      # retired MVP integration-contracts doc was folded into docs/protocol.md in #19,
       # so the §13 profile row + §8.5 enumeration live in protocol.md. This asserts the
       # profile is documented as SHIPPED and enumerates its resource URIs + tool names —
       # no manual review, a stale/removed doc turns the build RED.

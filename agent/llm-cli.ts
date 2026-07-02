@@ -1,5 +1,5 @@
 // agent/llm-cli.ts
-// the GENERATOR's keyless local agent CLI (CONTRACTS §8, architecture §2/§5 Decision 7).
+// the GENERATOR's keyless local agent CLI (architecture §2/§5 Decision 7).
 //
 // This is the studio driver's model backend — it turns a prompt into assistant text
 // by spawning a LOCAL agent CLI exactly the way testkit/judge.ts (and the superfield
@@ -383,7 +383,7 @@ export function modelFor(backend: string, override?: string): string {
  *                        a fake so the orchestration is exercised without a real subprocess.
  * @returns               { text, backend, model, durationMs } from the first usable backend
  * @throws                a LOUD, DETAILED error if provider="off" or no backend is usable —
- *                        generation cannot silently degrade (CONTRACTS §8). The message
+ *                        generation cannot silently degrade (architecture §5 Decision 7). The message
  *                        aggregates every backend's failure reason (exit code + stderr).
  */
 export async function runAgentCLI(
@@ -460,7 +460,7 @@ export async function runAgentCLI(
  * the leading backend (e.g. provider=opencode), or the stream errors for a non-abort
  * reason, it falls back to runAgentCLI (the full one-shot chain) and emits the whole
  * text as a single `token` event — so the caller always gets a result + at least one
- * event (CONTRACTS §8: degrade gracefully, logged not silent). Aborts are NOT degraded.
+ * event (architecture §5 Decision 7: degrade gracefully, logged not silent). Aborts are NOT degraded.
  */
 export async function runAgentStream(
   opts: {

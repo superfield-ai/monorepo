@@ -1,10 +1,10 @@
-// harness/screencast.ts — live CDP screencast of an actor's page (CONTRACTS §6/§10, C14).
+// harness/screencast.ts — live CDP screencast of an actor's page (protocol §6.2/§8.2, C14).
 //
 // Opens a Chrome DevTools Protocol session on one actor's page and forwards each
 // `Page.screencastFrame` (base64 JPEG) to `onFrame`. The studio (§10) wires
 // `onFrame` to the server's watch channel so a human watches the AGENT'S browser
 // live — `{t:"frame", session, data}` frames are relayed to watch-role clients
-// ONLY (CONTRACTS §5). Watch is observe-only and carries no authority (C14): this
+// ONLY (protocol §8.2). Watch is observe-only and carries no authority (C14): this
 // module never drives the page, it only reads frames off the wire.
 //
 // Every frame is ACKed (CDP backpressure: without the ack Chromium stops sending),

@@ -1,5 +1,5 @@
 // test/studio-picker.test.ts — issue #2, the operator DOM element picker (annotate
-// PRODUCER) in the studio wrapper (studio/web/app.html), CONTRACTS §5/§10, PRD §4.
+// PRODUCER) in the studio wrapper (studio/web/app.html), protocol §8.2/§13, PRD §4.
 //
 // This drives the REAL wrapper in a headless Chromium against a REAL server: it loads
 // /studio/app.html with a valid operator token, arms the "Pick element" picker, clicks

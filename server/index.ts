@@ -1,11 +1,11 @@
 // server/index.ts
 //
-// Boots the authoritative shared-state service (CONTRACTS §5):
+// Boots the authoritative shared-state service (protocol §8):
 //   1. A static file server for the no-build browser runtime. It serves /fabric
 //      and /node_modules with correct MIME types, and crucially an ES-module
 //      content-type (text/javascript) for .js so the browser can `import "lit"`,
 //      `import "ajv"` etc. via the import map declared in fabric/index.html. The
-//      active project's fixtures are served under /fixtures (CONTRACTS §1/§10).
+//      active project's fixtures are served under /fixtures (architecture §1.1, C16).
 //   2. A WebSocket endpoint (ws) on the SAME port, reached by HTTP `upgrade` at
 //      path `/ws`. Every WS connection is a session actor; ops are routed to the
 //      authoritative `SessionHub` (server/session.ts) which broadcasts state.
@@ -32,11 +32,11 @@ import { SessionHub } from './hub';
 
 const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-// Default active project (CONTRACTS §1): the flagship Markdown editor. Its
+// Default active project (architecture §1.1): the flagship Markdown editor. Its
 // tests/fixtures/ dir holds baseline.json / seed.json / nav-surface.json.
 const DEFAULT_PROJECT_DIR = path.join(PROJECT_ROOT, 'examples', 'markdown-editor');
 
-// Only these top-level directories are ever served as static roots (CONTRACTS §5).
+// Only these top-level directories are ever served as static roots (architecture §1.1).
 // The active project's fixtures are served separately under /fixtures.
 const STATIC_ROOTS = ['fabric', 'node_modules'];
 
@@ -142,7 +142,7 @@ function resolveFixturePath(pathname: string, fixturesDir: string): string | nul
 
 /**
  * An extra static mount the caller asks the server to serve: every request under
- * `prefix` resolves to a file inside `dir` (CONTRACTS §10). This is a GENERIC
+ * `prefix` resolves to a file inside `dir` (protocol §13). This is a GENERIC
  * capability — the framework server has no knowledge of *what* is mounted; the
  * studio tooling (studio/bin/studio.ts) uses it to serve its own `studio/web/`
  * shell at `/studio/` without the framework core ever referencing the studio (C17).
@@ -242,7 +242,7 @@ async function handleStatic(
     return;
   }
 
-  // The active project's fixtures (CONTRACTS §1/§10): served from fixturesDir with
+  // The active project's fixtures (architecture §1.1, C16): served from fixturesDir with
   // the SAME MIME + sandbox/traversal guards as the static roots.
   if (pathname.startsWith('/fixtures/')) {
     const fabs = resolveFixturePath(pathname, fixturesDir);
@@ -255,7 +255,7 @@ async function handleStatic(
     return;
   }
 
-  // Caller-configured static mounts (CONTRACTS §10): e.g. the studio shell at
+  // Caller-configured static mounts (protocol §13): e.g. the studio shell at
   // `/studio/`. Checked before the framework static roots so a mounted prefix that
   // is not a framework root (like `/studio/`) is reachable. The framework has no
   // studio-specific knowledge — it just serves whatever mounts it was handed (C17).
@@ -293,7 +293,7 @@ export interface StartOpts {
   port?: number;
   host?: string;
   projectDir?: string;
-  // Extra static mounts the server should serve (CONTRACTS §10). Generic: the
+  // Extra static mounts the server should serve (protocol §13). Generic: the
   // framework has no studio-specific code; the studio passes its own `web/` here.
   staticMounts?: StaticMount[];
   // Configure the hub AFTER it is created but BEFORE the socket starts listening.
@@ -314,7 +314,7 @@ export interface Started {
 /**
  * Boot the server.
  * @param opts port 0 => ephemeral. host '0.0.0.0' binds all interfaces (public
- *   dev-serving, C14). projectDir selects the active project (CONTRACTS §1); its
+ *   dev-serving, C14). projectDir selects the active project (architecture §1.1); its
  *   tests/fixtures/ dir is served at /fixtures and is the source of baseline/seed.
  * @returns the bound url (loopback-normalized so local clients can navigate even
  *   when bound to 0.0.0.0/::), the real bound port, the hub, and close().
@@ -338,7 +338,7 @@ export function start({
     });
   });
 
-  // Share the HTTP port with WS; only accept upgrades on /ws (CONTRACTS §5).
+  // Share the HTTP port with WS; only accept upgrades on /ws (protocol §8).
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
     let pathname;

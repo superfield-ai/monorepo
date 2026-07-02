@@ -1,10 +1,10 @@
 // examples/markdown-editor/tests/flagship.ts
 // The markdown-editor PRODUCT's flagship eval, composed from the testkit fabric-
-// testing library (CONTRACTS §1/§7). Runnable directly via `npm run eval`
+// testing library (architecture §1.1/§1.3). Runnable directly via `npm run eval`
 // (package.json -> bun examples/markdown-editor/tests/flagship.ts); the vitest
 // wrapper that asserts on it is flagship.test.ts in this directory.
 //
-// Drives the flagship scenario (CONTRACTS §0, WP §10.3) deterministically:
+// Drives the flagship scenario (protocol §10, WP §10.3) deterministically:
 //   1. Boot the authoritative server (import { start } from ../../../server/index),
 //      which serves /fabric + /fixtures and holds shared session state seeded from
 //      examples/markdown-editor/tests/fixtures/baseline.json + seed.json.
@@ -13,7 +13,7 @@
 //   3. GENERATE (deterministic, no model call needed to RUN): actor A injects
 //      examples/markdown-editor/tests/fixtures/nav-surface.json as a server spec-op
 //      (its "add a document navigation surface" step). The full nav spec is the
-//      payload (CONTRACTS §5).
+//      payload (protocol §8.1).
 //   4. Run the executed cross-actor COMPLETENESS journeys (the backbone, C8).
 //   5. Grade QUALITY separately (heuristics + adversarial judge; ranking only).
 //   6. Run the FORCED-FAILURE variant: an invalid nav spec must
@@ -30,7 +30,7 @@ import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 // This product scenario is composed from the testkit fabric-testing library
-// (CONTRACTS §1/§7). testkit/ is the framework's reusable test engine; this file
+// (architecture §1.1/§1.3). testkit/ is the framework's reusable test engine; this file
 // is the markdown-editor PRODUCT's flagship eval that imports it.
 import { runGates, loadDeps } from '../../../testkit/gates';
 import {

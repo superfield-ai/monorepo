@@ -1,5 +1,5 @@
 // eval/judge.ts
-// PART B — adversarial model-judge panel (CONTRACTS §7 step 4; WP §7.2).
+// PART B — adversarial model-judge panel (protocol §11; WP §7.2 step 4).
 //
 // RANKING ONLY — never a gate (C8: completeness gates, quality only ranks). A panel
 // of N independent judges each scores the rendered screenshot with a deliberate bias
@@ -15,7 +15,7 @@
 //   - provider "auto"     -> try claude, fall back to opencode (mirrors agent.ts).
 // Knobs match the monorepo: SF_LLM_PROVIDER (claude|opencode|auto|off), SF_LLM_MODEL.
 //
-// Graceful degradation (CONTRACTS §8 / C9 spirit): if no backend is usable (CLI absent,
+// Graceful degradation (architecture §5 Decision 7 / C9 spirit): if no backend is usable (CLI absent,
 // not authenticated, errors, or provider="off"), the judge DEGRADES to heuristic-only
 // ranking and that degradation is LOGGED (console.warn), never silent. A single failed
 // panelist degrades that one vote (logged) rather than crashing the run.

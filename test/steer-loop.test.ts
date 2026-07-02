@@ -1,4 +1,4 @@
-// test/steer-loop.test.ts — the steer-driven generation loop (CONTRACTS §10, Phase 3c).
+// test/steer-loop.test.ts — the steer-driven generation loop (protocol §13, Phase 3c).
 //
 // Exercises studio/steer-loop.ts (spawnAgentForSession) with a fully controllable fake
 // `generate` (no model, no browser): a new steer must ABORT the in-flight generation and

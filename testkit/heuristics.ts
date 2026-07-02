@@ -1,5 +1,5 @@
 // eval/heuristics.ts
-// PART B — QUALITY metrics (CONTRACTS §7 step 3). Quality is graded SEPARATELY from
+// PART B — QUALITY metrics (protocol §11; WP §7.2 step 3). Quality is graded SEPARATELY from
 // completeness (C8 / WP §7.4) and is used to RANK, never to gate.
 //
 // Metrics:

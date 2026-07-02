@@ -1,4 +1,4 @@
-// test/agent-llm-cli.test.ts — the GENERATOR's keyless process interface (CONTRACTS §8).
+// test/agent-llm-cli.test.ts — the GENERATOR's keyless process interface (architecture §5 Decision 7).
 //
 // Exercises agent/llm-cli.ts WITHOUT a real model:
 //   - pure helpers (backendChain / buildArgs / extractJson / modelFor),

@@ -3,17 +3,17 @@
 // The agent iterates on EPHEMERAL live-session state; nothing is written to a project's
 // fixtures until the run explicitly completes. On completion, publishFixture writes the
 // spec to <projectDir>/tests/fixtures/<name>.json — the git-tracked version of record
-// (CONTRACTS §10). Preview = open a fresh session (it loads the published fixture);
+// (protocol §13, C15). Preview = open a fresh session (it loads the published fixture);
 // earlier versions = `git checkout`.
 //
-// This is the ONE sanctioned write into a project's fixtures (CONTRACTS §1): the path is
+// This is the ONE sanctioned write into a project's fixtures (architecture §1.1): the path is
 // resolved and CONTAINED to that project's fixtures dir, so a crafted `name` can never
 // escape the project and clobber framework files.
 
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 
-// The domain spec is untrusted dynamic JSON — typed loosely (CONTRACTS §2).
+// The domain spec is untrusted dynamic JSON — typed loosely (protocol §3).
 type Spec = Record<string, any>;
 
 /**

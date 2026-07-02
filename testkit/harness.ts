@@ -1,4 +1,4 @@
-// harness/harness.ts — long-lived headless-browser harness (CONTRACTS §6, PART B).
+// harness/harness.ts — long-lived headless-browser harness (architecture §1.2, PART B).
 //
 // A long-lived Playwright/Chromium instance that hosts many application variants
 // at once. Each ACTOR is its own browser CONTEXT (true isolation, WP §6.2), but
@@ -24,7 +24,7 @@
 //                                sendSpecOp(spec) | injectSpec(spec) |
 //                                sendSpec(spec)   | send(spec)
 //                              The sender pushes a `{t:"spec-op", session, spec}`
-//                              frame to the server (CONTRACTS §5) so the server
+//                              frame to the server (protocol §8.1) so the server
 //                              broadcasts a fresh state to ALL actors and the
 //                              runtime re-mounts cleanly (not an in-place patch).
 //
@@ -34,14 +34,14 @@
 //                              harness falls back to a network-idle settle.
 //
 //   window.__SF_DIAGNOSTICS__  the runtime's structured diagnostics array
-//                              (read by capture.ts; CONTRACTS §6).
+//                              (read by capture.ts; protocol §6).
 // ----------------------------------------------------------------------------
 
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, Page } from 'playwright';
 import { capture, type Capture, type ConsoleEntry } from './capture';
 
-// The domain spec is untrusted dynamic JSON — typed loosely (CONTRACTS §2).
+// The domain spec is untrusted dynamic JSON — typed loosely (protocol §3).
 type Spec = Record<string, any>;
 
 /** Pinned viewport for deterministic screenshots (overridable via launch opts). */
@@ -99,12 +99,12 @@ export class Actor {
 
   /**
    * Push a spec change as a `spec-op` THROUGH the page's store, so it travels via
-   * the server and is broadcast to every actor in the session (CONTRACTS §6). This
+   * the server and is broadcast to every actor in the session (protocol §8.1). This
    * is a clean re-mount path, never an in-place patch. Resolves once the re-mount
    * is confirmed (render epoch advanced) or, if the runtime doesn't expose an
    * epoch, after the network settles.
    *
-   * @param spec  a FULL domain spec (CONTRACTS §5 spec-op payload)
+   * @param spec  a FULL domain spec (protocol §8.1 spec-op payload)
    */
   async injectSpec(spec: Spec): Promise<this> {
     const hasEpoch = await this.eval(
@@ -303,7 +303,7 @@ export class Harness {
   }
 
   /**
-   * Launch a long-lived headless Chromium (CONTRACTS §6).
+   * Launch a long-lived headless Chromium (architecture §1.2).
    * @param opts.baseUrl                 e.g. "http://localhost:8080"
    */
   static async launch({
@@ -337,7 +337,7 @@ export class Harness {
    * @param args.actor    actor id (e.g. "A" / "B")
    * @param args.role     e.g. "editor" / "viewer"
    * @param args.seed     optional version-of-record fixture to seed a fresh session
-   *                      from (the join `seed`, CONTRACTS §5). Omitted => 'baseline'.
+   *                      from (the join `seed`, protocol §8.1). Omitted => 'baseline'.
    * @param args.token    optional per-session token that keeps a privileged role from
    *                      being downgraded to `watch` on a tokened session (§10).
    * @param args.viewport (#27 slot) optional per-actor viewport override; defaults to
@@ -390,7 +390,7 @@ export class Harness {
     });
 
     const params = new URLSearchParams({ session, actor, role });
-    // Optional join `seed` / `token` (CONTRACTS §5/§10). Appended only when supplied so
+    // Optional join `seed` / `token` (protocol §8.1/§8.3). Appended only when supplied so
     // the default actor URL is unchanged; the runtime reads them and the store forwards
     // them on the join frame.
     if (seed) params.set('seed', seed);

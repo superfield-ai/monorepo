@@ -1,6 +1,6 @@
 // fabric/primitives/index.js — registers all <sf-*> custom elements as a side
 // effect. The runtime imports this once before compiling any surface. The set is
-// the exact CONTRACTS §4 / schema.json vocabulary (19 components, C3).
+// the exact protocol §3.4 / schema.json vocabulary (19 components, C3).
 import './layout.js';       // container, stack, grid
 import './text.js';         // text, heading, badge
 import './collections.js';  // key-value, list, data-table

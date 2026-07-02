@@ -12,7 +12,7 @@
 // exactly once with the optional name; anything for another session is ignored. It NEVER
 // touches authoritative state (C6) — it only drives the studio's own tooling loops.
 //
-// Canonical docs: CONTRACTS §5 (side-channel intents), §10 (studio harness).
+// Canonical docs: protocol §8.2 (side-channel intents), §13 (studio harness).
 
 import type { StudioIntent } from './server-ext';
 import type { SteerLoop } from './steer-loop';

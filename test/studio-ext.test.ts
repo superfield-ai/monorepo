@@ -1,4 +1,4 @@
-// test/studio-ext.test.ts — STUDIO TOOLING server extension (CONTRACTS §1.1/§5/§10).
+// test/studio-ext.test.ts — STUDIO TOOLING server extension (architecture §1.1; protocol §8.2/§13).
 //
 // These are the studio-specific server tests, separated from the framework-core
 // tests (test/server.test.ts, test/studio-wrapper.test.ts) per the framework/tooling
@@ -148,7 +148,7 @@ describe('screencast frame relay (studio ext)', () => {
 });
 
 // ----------------------------------------------------------------------------
-// Session registry (CONTRACTS §5 read-only queries)
+// Session registry (protocol §8.2 read-only queries)
 // ----------------------------------------------------------------------------
 describe('SessionHub registry via studio ext — shape + ordering (unit)', () => {
   it('orders rows by createdAt and emits the SessionMeta shape', () => {
@@ -237,7 +237,7 @@ describe('list-sessions over /ws (no join required)', () => {
 });
 
 // ----------------------------------------------------------------------------
-// Phase 4 — agent telemetry relay (CONTRACTS §5/§8). Unlike screencast frames
+// Phase 4 — agent telemetry relay (protocol §8.2; architecture §5). Unlike screencast frames
 // (watch-only), agent-stream (CoT/tokens) + agent-log fan out to EVERY client in the
 // session — the deliberately accepted exfiltration tradeoff for a local dev tool (§8).
 // ----------------------------------------------------------------------------
@@ -310,7 +310,7 @@ describe('per-session frame isolation (slice guarantee)', () => {
 });
 
 // ----------------------------------------------------------------------------
-// list-checkpoints (publishable versions of record, CONTRACTS §5)
+// list-checkpoints (publishable versions of record, protocol §8.2)
 // ----------------------------------------------------------------------------
 describe('list-checkpoints over /ws (no join required)', () => {
   it('lists publishable fixtures, scaffolding excluded', async () => {
@@ -352,7 +352,7 @@ describe('list-checkpoints over /ws (no join required)', () => {
 });
 
 // ----------------------------------------------------------------------------
-// Phase 2 — the per-session authentication boundary (CONTRACTS §5/§6/§10, the
+// Phase 2 — the per-session authentication boundary (protocol §8.3, the
 // load-bearing security gate). On a TOKENED session a privileged (write/steer/
 // publish) role claim must present a valid token (or be a server-vouched actor)
 // or it is SILENTLY downgraded to `watch`; `watch`/`viewer` need no token; and a
@@ -478,7 +478,7 @@ describe('Phase 2 authentication boundary (token-gated privileged join)', () => 
 });
 
 // ----------------------------------------------------------------------------
-// Studio web shell served at /studio/ via a generic static mount (CONTRACTS §10).
+// Studio web shell served at /studio/ via a generic static mount (protocol §13).
 // The framework server serves studio/web/ ONLY because the studio passes it as a
 // mount — the framework core has no studio-specific code (C17). This boots its own
 // server with the mount (the shared `server` above is deliberately mount-free).
@@ -704,7 +704,7 @@ describe('static mount rejects a symlink that escapes the mount (C5)', () => {
 });
 
 // ----------------------------------------------------------------------------
-// Phase 3a/3b — side-channel intent bus + capability matrix (CONTRACTS §5/§10).
+// Phase 3a/3b — side-channel intent bus + capability matrix (protocol §8.2).
 // chat/steer/annotate/commit are token-gated and NON-authoritative: they ride the
 // studio bus (recorded + delivered to subscribers) and NEVER mutate or broadcast
 // authoritative state (C6). The capability matrix (Phase 3b) gates them specifically:
@@ -1076,7 +1076,7 @@ describe('runtime session-fork seam (forkSession — resolves #6)', () => {
 
 // ----------------------------------------------------------------------------
 // Issue #6 — the WIRED /ws fork request path (new editable session from a checkpoint,
-// CONTRACTS §10.1). The scout above tested the forkSession PRIMITIVE directly; these
+// protocol §8.2). The scout above tested the forkSession PRIMITIVE directly; these
 // tests exercise the FEATURE: an authenticated operator sends a `fork` frame, the
 // server mints the new session + its token synchronously, replies `session-forked`
 // to that operator ONLY, and notifies in-process subscribers (studio/bin). The

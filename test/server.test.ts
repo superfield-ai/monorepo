@@ -1,4 +1,4 @@
-// test/server.test.ts — authoritative shared-state service tests (CONTRACTS §5/§6).
+// test/server.test.ts — authoritative shared-state service tests (protocol §8/§6).
 //
 // Real WebSocket clients against a real `start()` server on an ephemeral port. No
 // browser. Proves the two load-bearing server invariants:

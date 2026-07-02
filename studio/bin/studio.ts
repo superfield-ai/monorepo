@@ -1,4 +1,4 @@
-// studio/bin/studio.ts — `bun run studio` entrypoint (CONTRACTS §10).
+// studio/bin/studio.ts — `bun run studio` entrypoint (protocol §13).
 //
 // The developer-facing way to run the harness: give the agent a prompt, watch it drive,
 // preview the result. This orchestrator:
@@ -152,8 +152,8 @@ async function runSession(ctx: StudioContext, rt: SessionRuntime): Promise<void>
   const prompt = await resolvePrompt({ prompt: rt.task.prompt, promptFile: rt.task.promptFile });
 
   // A studio log line that ALSO relays to every client in the session as `agent-log`
-  // (CONTRACTS §5) so the watch shell's CoT/activity panel shows live progress. CoT
-  // streaming to all watchers is the accepted exfiltration tradeoff for a dev tool (§8).
+  // (protocol §8.2) so the watch shell's CoT/activity panel shows live progress. CoT
+  // streaming to all watchers is the accepted exfiltration tradeoff for a dev tool (architecture §5 Decision 7).
   const slog = (level: 'info' | 'warn' | 'error', text: string) => {
     (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(
       `[studio ${S}] ${text}`,

@@ -1,5 +1,5 @@
 // test/annotate-fold.test.ts — fold operator `annotate` intents into steered generation
-// (CONTRACTS §5/§8/§10, issue #3).
+// (protocol §8.2/§8.4/§13, issue #3).
 //
 // Three offline, deterministic assertions (no server, no browser, no model — runs green
 // under SF_LLM_PROVIDER=off):

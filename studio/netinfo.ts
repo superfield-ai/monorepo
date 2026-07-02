@@ -1,4 +1,4 @@
-// studio/netinfo.ts — STUDIO TOOLING (CONTRACTS §1/§10, C17).
+// studio/netinfo.ts — STUDIO TOOLING (architecture §1.1, protocol §13, C17).
 //
 // Resolves the reachable network addresses the studio prints on `--public` boot.
 // This is developer-tooling concern (only studio/bin/studio.ts uses it), so it lives

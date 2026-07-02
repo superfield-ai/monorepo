@@ -1,4 +1,4 @@
-// fabric/store.js — in-browser shared-state client (CONTRACTS §5, C6, C11).
+// fabric/store.js — in-browser shared-state client (protocol §8, C6, C11).
 //
 // Connects to the authoritative server over WebSocket and speaks the §5 wire
 // protocol (join / doc-op / spec-op / nav -> state). The server is the SOLE
@@ -36,7 +36,7 @@ export class Store extends EventTarget {
     role = 'editor',
     wsUrl = null,
     // `seedRef` is the version-of-record fixture that seeds THIS session's active
-    // spec on the server (the `seed` join field, CONTRACTS §5 / isomorphic §5). It
+    // spec on the server (the `seed` join field, protocol §8.1 / isomorphic sessions §8). It
     // is distinct from `seedUrl` below (the OFFLINE fallback DATA url): seedRef picks
     // which published fixture the live session opens on; seedUrl is only fetched when
     // the socket cannot be established. First joiner pins it; default 'baseline'.
@@ -114,7 +114,7 @@ export class Store extends EventTarget {
         this.readOnly = false;
         // Include `seed`/`token` only when set: the server treats an absent seed as
         // 'baseline' and an absent token as "no token presented", so the framework
-        // default join frame is unchanged (CONTRACTS §5). token gates the privileged
+        // default join frame is unchanged (protocol §8.1). token gates the privileged
         // role; seed pins the version of record for the FIRST joiner of the session.
         const joinFrame = { t: 'join', session: this.session, actor: this.actor, role: this.role };
         if (this.seedRef != null && this.seedRef !== '') joinFrame.seed = this.seedRef;

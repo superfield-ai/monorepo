@@ -1,6 +1,6 @@
 // test/studio-chat-transcript.test.ts — issue #4 operator<->agent chat transcript.
 //
-// STUDIO TOOLING (CONTRACTS §5/§8/§10, C6/C14). Covers the transcript feature end to
+// STUDIO TOOLING (protocol §8.2/§13; architecture §5, C6/C14). Covers the transcript feature end to
 // end against the REAL server + the REAL studio shell:
 //
 //   (1) HEADLESS-CHROMIUM SEND PATH — boot the real server (studio ext composed +

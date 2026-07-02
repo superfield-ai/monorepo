@@ -6,7 +6,7 @@
     <title>Superfield Studio — Watch</title>
 
     <!--
-      LIVE-WATCH SURFACE (CONTRACTS §10, C14). This page is OBSERVE-ONLY: it joins the
+      LIVE-WATCH SURFACE (protocol §13, C14). This page is OBSERVE-ONLY: it joins the
       session with role "watch" and only RECEIVES the agent browser's screencast frames
       ({t:"frame"}). It carries NO authority — it never sends a mutating op, and the
       server denies one from a watch-role client anyway. Dependency-free vanilla JS, no
@@ -49,7 +49,7 @@
         background: #06070a; border: 1px solid #232a36; border-radius: 8px;
       }
       .empty { color: #5b6675; font-size: 14px; }
-      /* CoT / activity panel (CONTRACTS §5 agent-stream / agent-log, §8). */
+      /* CoT / activity panel (protocol §8.2 agent-stream / agent-log, architecture §5). */
       aside#cot {
         width: 360px; flex: none; display: flex; flex-direction: column;
         background: #0e1117; border-left: 1px solid #232a36;
@@ -105,7 +105,7 @@
     <div class="stage">
       <main>
         <!-- hidden until the first real frame arrives, so the browser never shows a
-             broken-image icon for an empty src while we wait (CONTRACTS §10). -->
+             broken-image icon for an empty src while we wait (protocol §13). -->
         <img id="frame" alt="Live screencast of the agent's browser" style="display: none" />
         <span class="empty" id="empty">waiting for the first frame…</span>
       </main>
@@ -279,7 +279,7 @@
           } catch {
             return;
           }
-          // Only watch-role clients receive {t:"frame"} frames (CONTRACTS §5).
+          // Only watch-role clients receive {t:"frame"} frames (protocol §8.2).
           if (msg && msg.t === 'frame' && typeof msg.data === 'string') {
             frameEl.src = msg.data;
             frameEl.style.display = '';

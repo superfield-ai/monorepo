@@ -1,5 +1,5 @@
 // eval/report.ts
-// PART B — two-axis report assembly + pretty printer (CONTRACTS §7).
+// PART B — two-axis report assembly + pretty printer (architecture §1.3).
 //
 // Report = {
 //   task,

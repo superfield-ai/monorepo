@@ -1,4 +1,4 @@
-// test/validator.test.ts — deterministic spec-validator unit tests (CONTRACTS §3).
+// test/validator.test.ts — deterministic spec-validator unit tests (protocol §5).
 //
 // Pure node tests over the SAME isomorphic validator the runtime self-heals with
 // and the eval gates use. No browser, no server. Asserts the exact diagnostic

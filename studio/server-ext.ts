@@ -1,7 +1,7 @@
 // studio/server-ext.ts
 //
 // STUDIO TOOLING — the studio's server half, composed onto the FRAMEWORK hub via
-// `hub.use(ext)` (CONTRACTS §1.1, C17). Everything here is developer-tooling
+// `hub.use(ext)` (architecture §1.1, C17). Everything here is developer-tooling
 // concern that must NEVER live in `server/` (the pure framework core): the
 // screencast relay, the session registry, the per-session token-authentication
 // boundary, and (later phases) the chat/steer/annotate/commit intent bus.
@@ -25,7 +25,7 @@ import { randomBytes } from 'node:crypto';
 import { isAllowed, type Client } from '../server/session';
 import type { HubExtension, JoinContext, SessionHub } from '../server/hub';
 
-// ---- registry / checkpoint shapes (CONTRACTS §5 read-only queries) -----------
+// ---- registry / checkpoint shapes (protocol §8.2 read-only queries) -----------
 
 // One row of the hub-scoped session registry (server -> { t:'session-list' }).
 // `seed` is the version-of-record label the session was seeded from.
@@ -58,7 +58,7 @@ const SCAFFOLDING = new Set(['seed.json', 'nav-surface.json']);
 // What #6 (new-session-from-checkpoint) needs: the scout DEFINED + armed the `forkSession`
 // primitive; issue #6 WIRED it to the operator-gated `{ t:"fork", session, from }` /ws frame
 // (see `handle`/`handleFork`) and the `onFork` subscription studio/bin uses to attach the
-// fork's own generation loop. See CONTRACTS §10.1.
+// fork's own generation loop. See protocol §8.2.
 
 /** Options for {@link StudioExt.forkSession}. */
 export interface ForkSessionOptions {
@@ -72,7 +72,7 @@ export interface ForkSessionOptions {
   // OWN agent is privileged token-free, exactly like the up-front sessions in main()).
   agentActor?: string;
   // Whether the forked EDITABLE session should attach a generation loop (see the
-  // decision recorded in CONTRACTS §10). This module only DECLARES the intent; spawning
+  // decision recorded in architecture §5). This module only DECLARES the intent; spawning
   // the loop is studio/bin's job. Defaults to true (an editable fork is agent-driven).
   attachLoop?: boolean;
 }
@@ -93,7 +93,7 @@ export interface ForkResult {
   attachLoop: boolean;
 }
 
-// ---- side-channel intents (CONTRACTS §5/§10, Phase 3) ------------------------
+// ---- side-channel intents (protocol §8.2, Phase 3) ------------------------
 
 // The token-gated, NON-authoritative operator/agent intents. None mutates or
 // broadcasts authoritative state (only spec-op/doc-op do that, C6); they ride a
@@ -180,9 +180,9 @@ export interface StudioExt extends HubExtension {
   isVouched(sessionId: string, actor: string | null): boolean;
   markAgent(sessionId: string, label?: string): void;
   broadcastFrame(sessionId: string, dataUrl: string): void;
-  // Outbound agent telemetry (CONTRACTS §5/§8). agent-stream carries the agent's
+  // Outbound agent telemetry (protocol §8.2; architecture §5). agent-stream carries the agent's
   // chain-of-thought / tokens; it streams to EVERY client in the session — a
-  // deliberately accepted exfiltration tradeoff for a local dev tool (§8/C18).
+  // deliberately accepted exfiltration tradeoff for a local dev tool (architecture §5/C18).
   broadcastAgentStream(sessionId: string, kind: 'cot' | 'token', text: string): void;
   // Structured agent/driver log line (generation lifecycle, errors), same fan-out.
   broadcastAgentLog(sessionId: string, level: string, text: string): void;
@@ -193,7 +193,7 @@ export interface StudioExt extends HubExtension {
   // Runtime session-fork seam (issue #8, resolves #6): create a NEW seeded session
   // after boot + mint/register its token (+ optional agent vouch). Callable primitive,
   // now WIRED to the `fork` /ws frame (`handle`→`handleFork`), which mints + delivers the
-  // token to the requesting operator via a `session-forked` reply. See CONTRACTS §5/§10.1.
+  // token to the requesting operator via a `session-forked` reply. See protocol §8.2.
   forkSession(opts: ForkSessionOptions): ForkResult;
   // Fork subscription (issue #6): studio/bin subscribes so it can attach the forked
   // EDITABLE session's own generation/steer/commit loops when a `fork` /ws frame is
@@ -302,7 +302,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
   };
 
   /**
-   * Handle one side-channel intent (chat/steer/annotate/commit, CONTRACTS §5/§10).
+   * Handle one side-channel intent (chat/steer/annotate/commit, protocol §8.2).
    * Token-gated and C6-safe: it requires a joined connection whose bound role is
    * PRIVILEGED (a tokenless privileged claim was already downgraded to `watch` at
    * join, so a still-privileged role here is authenticated). It records the intent on
@@ -359,7 +359,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
 
   /**
    * Handle one `fork` /ws frame (issue #6 — start a NEW editable live session from a
-   * checkpoint, CONTRACTS §10.1). SECURITY-CRITICAL (§10):
+   * checkpoint, protocol §8.2). SECURITY-CRITICAL (protocol §8.3):
    *   - Requires a joined connection whose bound role holds `studio.publish` under the
    *     session's FROZEN baseline authority (C6). A tokenless privileged claim was
    *     already downgraded to `watch` at join, so a still-privileged role here is
@@ -436,7 +436,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
   }
 
   return {
-    // ---- hub hooks (CONTRACTS §1.1) --------------------------------------
+    // ---- hub hooks (architecture §1.1) --------------------------------------
 
     // Authentication boundary (§5/§10). On a TOKENED session a privileged-role claim
     // must present a valid token, or be a server-vouched actor (the studio's own
@@ -471,7 +471,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       /* watcher count is derived from live clients; nothing to unwind here */
     },
 
-    // Studio frames (CONTRACTS §5): read-only registry/checkpoint queries. They are
+    // Studio frames (protocol §8.2): read-only registry/checkpoint queries. They are
     // pre-join, carry no authority, mutate nothing, and never broadcast `state`.
     handle(client: Client, msg: any): boolean {
       if (msg.t === 'list-sessions') {
@@ -586,9 +586,9 @@ export function createStudioExt(hub: SessionHub): StudioExt {
 
     /**
      * Relay the agent's chain-of-thought / tokens to EVERY client in the session
-     * (CONTRACTS §5 agent-stream). Unlike screencast frames (watch-only), CoT streams
+     * (protocol §8.2 agent-stream). Unlike screencast frames (watch-only), CoT streams
      * to all roles — a deliberately accepted exfiltration tradeoff for a local dev
-     * tool (§8/C18). Server-originated telemetry: never an op, never authoritative.
+     * tool (architecture §5/C18). Server-originated telemetry: never an op, never authoritative.
      */
     broadcastAgentStream(sessionId: string, kind: 'cot' | 'token', text: string): void {
       const session = hub.sessions.get(sessionId);
@@ -645,12 +645,12 @@ export function createStudioExt(hub: SessionHub): StudioExt {
      *       authoritative write path is added.
      *   (b) TOKEN MINTING/DELIVERY — mints the fork's token and registers it (+ vouches
      *       its agent actor) SYNCHRONOUSLY here, before any socket can join the new
-     *       session, so the §10 gate is armed with no unauthenticated privileged-join
+     *       session, so the protocol §8.3 gate is armed with no unauthenticated privileged-join
      *       window. The token is RETURNED to the (already-authenticated) requesting
      *       operator as a non-authoritative reply — never broadcast (it is a secret).
      *   (c) GENERATION-LOOP DECISION — an editable fork attaches its own generation loop
      *       by default (`attachLoop`); studio/bin spawns it. This module never runs the
-     *       harness. See CONTRACTS §10 "Forked-session generation-loop decision".
+     *       harness. See architecture §5 (the forked-session generation-loop decision).
      *
      * Issue #6 WIRES this to the `{ t:"fork" }` /ws frame (operator-gated in `handle`) and
      * fans the ForkResult to `onFork` subscribers (studio/bin attaches the fork's loop).
@@ -677,7 +677,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
     },
 
     /**
-     * Read-only registry of live sessions (CONTRACTS §5), ordered by creation time
+     * Read-only registry of live sessions (protocol §8.2), ordered by creation time
      * (then id) so the listing is stable across calls. Presence + seed come from the
      * framework Session; label/agent/frame are studio-owned. Prunes studio metadata
      * for sessions the hub no longer holds.
@@ -708,7 +708,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
 
     /**
      * Publishable checkpoints = the active project's fixtures MINUS the scaffolding
-     * (seed data / canned nav surface). Read-only (CONTRACTS §5 checkpoint-list); the
+     * (seed data / canned nav surface). Read-only (protocol §8.2 checkpoint-list); the
      * server never writes fixtures (that is agent/publish.ts on explicit completion).
      */
     listCheckpoints(): CheckpointMeta[] {

@@ -1,7 +1,7 @@
 // eval/gates.ts
 // PART B — deterministic completeness gates over a CAPTURED VARIANT.
 //
-// CONTRACTS §7 scoring stack, step 1 (cheapest / most objective first):
+// protocol §10 scoring stack, step 1 (cheapest / most objective first):
 //   schema valid (reuse fabric/validator.js) · 0 unresolved bindings ·
 //   0 unknown components/actions · 0 console errors.
 // Fail => the variant is REJECTED before any judging (C8: a gate failure means the
@@ -24,7 +24,7 @@
 import { readFile } from 'node:fs/promises';
 import { collectDiagnostics, filterByKind, type Diagnostic } from './grading';
 
-// The domain spec is untrusted dynamic JSON — keep it loosely typed (CONTRACTS §2).
+// The domain spec is untrusted dynamic JSON — keep it loosely typed (protocol §3).
 type Spec = Record<string, any>;
 type Deps = { validateSpec: (spec: Spec, deps: any) => { ok: boolean; diagnostics: Diagnostic[] }; registry: any; schema: any };
 
@@ -33,7 +33,7 @@ let _depsPromise: Promise<Deps> | undefined;
 /**
  * Load the deterministic-validation dependencies ONCE and cache them.
  * Reuses fabric/validator.js (the SAME validator the runtime self-heals with —
- * CONTRACTS §3, isomorphic browser+node) and fabric/schema.json + fabric/registry.js.
+ * protocol §5, isomorphic browser+node) and fabric/schema.json + fabric/registry.js.
  * The registry export shape is normalized defensively so this seam survives whether
  * fabric exports `registry`, a default, or a namespace.
  */

@@ -1,5 +1,5 @@
 // test/tasks.test.ts — STUDIO TOOLING: multi-session manifest + concurrency pool
-// (CONTRACTS §10 `--tasks`/`--concurrency`, Phase 5a). These are PURE unit tests: no
+// (protocol §13 `--tasks`/`--concurrency`, Phase 5a). These are PURE unit tests: no
 // server, no browser. They pin the manifest contract (three accepted shapes; loud on
 // malformed input — never a silent zero-task run) and the bounded pool's guarantees
 // (order preserved, concurrency capped, one failure never aborts the batch).

@@ -1,6 +1,6 @@
 // server/hub.ts
 //
-// FRAMEWORK CORE — the session hub (CONTRACTS §1.1, C17). It owns the live sessions,
+// FRAMEWORK CORE — the session hub (architecture §1.1, C17). It owns the live sessions,
 // routes decoded /ws frames to the authoritative `Session`, seeds a new session from
 // a named version of record, and exposes the SINGLE `hub.use(ext)` extension seam the
 // studio tooling composes onto. It is PURE framework: it knows nothing about
@@ -34,7 +34,7 @@ export interface JoinContext {
 }
 
 /**
- * The `hub.use(ext)` extension seam (CONTRACTS §1.1). An extension is a plain object
+ * The `hub.use(ext)` extension seam (architecture §1.1). An extension is a plain object
  * of optional hooks. Hooks may read state and write to their OWN side-channels, but
  * can NEVER apply a mutating op or broadcast authoritative `state` (only Session
  * does that, gated against the frozen baseline — C6).
@@ -59,7 +59,7 @@ export interface HubExtension {
 export class SessionHub {
   opts: SessionOpts;
   sessions: Map<string, Session>;
-  // The single composed studio extension (CONTRACTS §1.1), or null for a bare
+  // The single composed studio extension (architecture §1.1), or null for a bare
   // framework hub (the default the framework tests + flagship eval run against).
   ext: HubExtension | null;
 
@@ -70,7 +70,7 @@ export class SessionHub {
   }
 
   /**
-   * Compose a studio extension onto the hub (CONTRACTS §1.1). At most one extension
+   * Compose a studio extension onto the hub (architecture §1.1). At most one extension
    * is registered (the studio's `studio/server-ext.ts`); a second call replaces it.
    */
   use(ext: HubExtension): this {
@@ -145,8 +145,8 @@ export class SessionHub {
       const seedRef = typeof msg.seed === 'string' ? msg.seed : undefined;
       const session = this.getOrCreate(msg.session, seedRef);
 
-      // Extension seam (CONTRACTS §1.1): the studio's `beforeJoin` enforces the
-      // per-session authentication boundary (§10) — a tokenless privileged claim is
+      // Extension seam (architecture §1.1): the studio's `beforeJoin` enforces the
+      // per-session authentication boundary (protocol §8.3) — a tokenless privileged claim is
       // DOWNGRADED to `watch`, never rejected. It MAY only downgrade; identity stays
       // server-decided here (C5/C6). With no extension this block is inert, so the
       // bare-framework default path is unchanged.

@@ -7,7 +7,7 @@
 // where `evidence` is ACTUAL output from harness actions (DOM/a11y reads, clicks,
 // keypresses, propagated state) — never appearance, never an assumption.
 //
-// Criteria implemented (CONTRACTS §7 / WP §10.3):
+// Criteria implemented (protocol §10 / WP §10.3):
 //   nav-added       A's DOM contains an `outline` surface after A's spec-op.
 //   binds-real      outline entries == the real Document.headings from seed (not invented).
 //   propagated      B's DOM shows the SAME outline after broadcast (B never got the spec directly).

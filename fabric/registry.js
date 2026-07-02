@@ -1,4 +1,4 @@
-// fabric/registry.js — the bounded vocabulary whitelist (CONTRACTS §4, C3).
+// fabric/registry.js — the bounded vocabulary whitelist (protocol §3.4, C3).
 //
 // Maps each spec `component` name to its `<sf-...>` custom-element tag, and holds
 // the capability whitelist for `action.capability`. This module is PURE DATA +
@@ -6,7 +6,7 @@
 // validator receives it as the `registry` argument; the runtime imports it to
 // resolve tags. Keeping it import-free means the validator stays isomorphic.
 //
-// The component set is the exact 19-name CONTRACTS §4 vocabulary and matches the
+// The component set is the exact 19-name protocol §3.4 vocabulary and matches the
 // `componentName` enum in spec/schema.json one-for-one (so a spec that passes the
 // schema can never reference a component the registry lacks).
 
@@ -70,8 +70,8 @@ export const CAPABILITIES = Object.freeze(
 );
 
 // Reserved pure-navigation intents: action-reference NAMES that resolve to a
-// built-in view navigation and carry NO capability (kept "as in the CONTRACTS
-// skeleton" — baseline docList uses rowAction:"open"). These are always valid
+// built-in view navigation and carry NO capability (kept as in the baseline
+// spec skeleton, protocol §3.2 rowAction — baseline docList uses rowAction:"open"). These are always valid
 // action references even though they are not declared in `actions[]`.
 export const NAV_INTENTS = Object.freeze(new Set(['open']));
 

@@ -36,7 +36,7 @@
 //                              UP the ladder via state-transition evidence, not
 //                              rungs 5–6 (DOM/screenshot).
 //   - docs/protocol.md §13   — the headless / agent-consumer profile row.
-//   - CONTRACTS.md §5/§6, C6 — the /ws frame protocol and the authority boundary.
+//   - docs/protocol.md §8/§7, C6 — the /ws frame protocol and the authority boundary.
 
 import { readFileSync } from 'node:fs';
 import { WebSocket as NodeWebSocket } from 'ws';
@@ -45,7 +45,7 @@ import { Store } from '../fabric/store.js';
 import { validateSpec } from '../fabric/validator.js';
 import * as registry from '../fabric/registry.js';
 
-// The domain spec is untrusted dynamic JSON — typed loosely (CONTRACTS §5, as in
+// The domain spec is untrusted dynamic JSON — typed loosely (protocol §3, as in
 // server/session.ts and agent/driver.ts).
 type Spec = Record<string, any>;
 

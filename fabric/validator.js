@@ -1,4 +1,4 @@
-// fabric/validator.js — deterministic, isomorphic spec validator (CONTRACTS §3).
+// fabric/validator.js — deterministic, isomorphic spec validator (protocol §5).
 //
 //   validateSpec(spec, { schema, registry }) -> { ok: boolean, diagnostics: [] }
 //   Diagnostic = { kind, message, path }
@@ -9,7 +9,7 @@
 // be pure (no I/O), deterministic, and importable in the browser with NO build
 // step.
 //
-// DESIGN NOTE on Ajv: CONTRACTS §3 suggests Ajv. Ajv 8 ships CommonJS in its
+// DESIGN NOTE on Ajv: JSON-Schema validation (protocol §5) invites a library like Ajv. Ajv 8 ships CommonJS in its
 // `dist/` (no native ESM entry), so a static `import` of it inside a file that is
 // also loaded as a raw browser ES module breaks the runtime module graph — which
 // would blank-box the whole app and violate C3/C9 ("never a blank box"). To keep

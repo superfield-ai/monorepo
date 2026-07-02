@@ -1,4 +1,4 @@
-// test/store.test.ts — the in-browser shared-state client's JOIN frame (CONTRACTS §5).
+// test/store.test.ts — the in-browser shared-state client's JOIN frame (protocol §8.1).
 //
 // Phase 6a wires the two framework wire fields the isomorphic session model needs onto
 // the store's `join`: an optional `seed` (the version-of-record fixture that seeds a

@@ -1,4 +1,4 @@
-// harness/capture.ts — structured per-actor capture (CONTRACTS §6, supports C8/C9).
+// harness/capture.ts — structured per-actor capture (protocol §6, supports C8/C9).
 //
 // capture() turns one rendered page into machine-gradable evidence. It is the
 // observation half of the harness: eval/click/press DRIVE the app, capture()
@@ -20,7 +20,7 @@ export interface ConsoleEntry {
   location?: unknown;
 }
 
-/** Structured evidence captured from one rendered page (CONTRACTS §6). */
+/** Structured evidence captured from one rendered page (protocol §6). */
 export interface Capture {
   screenshot: Buffer;
   axTree: object | null;
@@ -30,7 +30,7 @@ export interface Capture {
 }
 
 /**
- * Window seam the runtime publishes its diagnostics under (CONTRACTS §6).
+ * Window seam the runtime publishes its diagnostics under (protocol §6.2).
  * The runtime MUST set `window.__SF_DIAGNOSTICS__` to the array of validator
  * Diagnostics ({ kind, message, path }) plus any captured runtime errors.
  */

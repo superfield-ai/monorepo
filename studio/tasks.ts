@@ -1,5 +1,5 @@
 // studio/tasks.ts — STUDIO TOOLING: multi-session task manifest + concurrency pool
-// (CONTRACTS §10 `--tasks`/`--concurrency`, Decision 18/19). Pure and transport-free
+// (protocol §13 `--tasks`/`--concurrency`, Decision 18/19). Pure and transport-free
 // so it is unit-testable WITHOUT booting a server or a browser (test/tasks.test.ts):
 // studio/bin/studio.ts reads the manifest file, hands the text here, and drives the
 // resulting task list through `mapWithConcurrency`.

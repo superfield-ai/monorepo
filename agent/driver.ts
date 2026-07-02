@@ -1,4 +1,4 @@
-// agent/driver.ts — prompt -> validated domain spec (CONTRACTS §8/§10).
+// agent/driver.ts — prompt -> validated domain spec (architecture §5 Decision 7; protocol §13).
 //
 // The studio driver resolves a prompt (string or prompt.md), asks the keyless local
 // agent CLI (agent/llm-cli.ts) for a domain spec, validates it with fabric/validator.js,
@@ -7,7 +7,7 @@
 // validator the runtime and eval use is the boundary (C5/C9).
 //
 // The model call is INJECTABLE (`runAgent`): tests pass a deterministic fake so
-// `npm test` never spawns a CLI (CONTRACTS §8).
+// `npm test` never spawns a CLI (architecture §5 Decision 7).
 //
 // Constraints touched: C1 (the spec is data only — no control flow), C2 (logic only in
 // named capabilities), C3 (component names come ONLY from the schema's whitelist),
@@ -17,7 +17,7 @@ import { readFile } from 'node:fs/promises';
 import type { runAgentCLI } from './llm-cli';
 import { extractJson } from './llm-cli';
 
-// The domain spec is untrusted dynamic JSON — typed loosely (CONTRACTS §2).
+// The domain spec is untrusted dynamic JSON — typed loosely (protocol §3).
 type Spec = Record<string, any>;
 
 /** A uniform abort error (name 'AbortError') for cancelled generations (§10 steer). */
@@ -128,7 +128,7 @@ const WIRE_END = `${WIRE_TOKEN}>>>`;
 
 /**
  * Fold ALL wire-derived text — the base task prompt plus every operator `steer` — into
- * ONE delimited DATA-ONLY block (CONTRACTS §8, the injection mitigation).
+ * ONE delimited DATA-ONLY block (protocol §8.4, the injection mitigation).
  *
  * The agent CLI is shell-capable with full tools and NO sandbox, so the real trust
  * boundary is the subprocess, not the WS gate. This delimiting is the ONLY mitigation

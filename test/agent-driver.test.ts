@@ -1,4 +1,4 @@
-// test/agent-driver.test.ts — the generation PROCESS (CONTRACTS §8/§10, C3/C4/C9).
+// test/agent-driver.test.ts — the generation PROCESS (architecture §5 Decision 7; protocol §13, C3/C4/C9).
 //
 // Exercises agent/driver.ts with the INJECTED runAgent seam (no CLI spawned) and an
 // injected validateSpec, so the validate -> one-repair loop, JSON extraction, prompt

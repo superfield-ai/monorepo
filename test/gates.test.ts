@@ -1,8 +1,8 @@
 // test/gates.test.ts — executed gate-level coverage for validator diagnostic
-// consumption (issue #21, CONTRACTS §7 / protocol §5, C3/C4/C7).
+// consumption (issue #21, protocol §10 / §5, C3/C4/C7).
 //
 // Canonical docs: docs/prd.md, docs/protocol.md §5 (validator diagnostic-kind
-// vocabulary), CONTRACTS.md §7 (the scoring stack: schema-valid · 0 unresolved
+// vocabulary), docs/protocol.md §10 (the scoring stack: schema-valid · 0 unresolved
 // bindings · 0 unknown components/actions · 0 console errors).
 //
 // WHY THIS FILE EXISTS: fabric/compat.js/validator.js already emit the §5
@@ -42,7 +42,7 @@ const VALID_SPEC = Object.freeze({
   },
 });
 
-// The domain spec is untrusted dynamic JSON (CONTRACTS §2) — clone to a loose
+// The domain spec is untrusted dynamic JSON (protocol §3) — clone to a loose
 // object so tests can mutate any field without fighting the frozen literal type.
 const clone = (x: unknown): any => JSON.parse(JSON.stringify(x));
 const gate = (res: any, id: string) => res.gates.find((g: any) => g.id === id);
