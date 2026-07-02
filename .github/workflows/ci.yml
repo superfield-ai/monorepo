@@ -44,6 +44,27 @@ jobs:
       - name: Install Playwright Chromium
         run: bunx playwright install --with-deps chromium
 
+      # Reproducible docs gate for the shipped MCP profile (issue #25). The design's
+      # "CONTRACTS.md" home was retired in #19 (substance folded into docs/protocol.md),
+      # so the §13 profile row + §8.5 enumeration live in protocol.md. This asserts the
+      # profile is documented as SHIPPED and enumerates its resource URIs + tool names —
+      # no manual review, a stale/removed doc turns the build RED.
+      - name: Docs — MCP profile enumerated as shipped (protocol.md §13/§8.5)
+        run: |
+          set -euo pipefail
+          doc=docs/protocol.md
+          # The §13 MCP profile row must no longer describe the profile as unbuilt.
+          if grep -nE '^\| \*\*MCP\*\*' "$doc" | grep -qiE 'not built|designed, not built|No MCP server ships'; then
+            echo "FAIL: the §13 MCP profile row still says the profile is not built"; exit 1
+          fi
+          # The resource URIs and tool names are the profile's public contract.
+          grep -q 'superfield://ladder/rung3/schema' "$doc"
+          grep -q 'superfield://ladder/rung4/spec' "$doc"
+          for tool in emit-spec apply-action observe; do
+            grep -q "$tool" "$doc"
+          done
+          echo "OK: MCP profile documented as shipped with resource URIs + tool names"
+
       - name: Typecheck (tsc --noEmit, must be clean)
         run: bunx tsc --noEmit
 

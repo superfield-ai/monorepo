@@ -473,6 +473,47 @@ delimited **data-only** block before it reaches any model; the delimiting is the
 mitigation relied on, not the WS role gate. Network exposure is contained by
 binding loopback by default and by the per-session token (§13).
 
+### 8.5 The MCP profile (stdio)
+
+The **MCP profile** (`studio/mcp-server.ts`, §13) is an additive, agent-facing
+*second transport* onto the same authoritative hub — a Model Context Protocol
+server that lets an off-the-shelf MCP-capable agent list/read the context ladder
+(§9) and drive the app with no bespoke glue and **no API key** (Decision 7). It is
+a **studio tooling** surface: it composes onto the framework hub and opens **no
+second write path** — every mutating tool routes through the same authority-gated
+session path (`hub.route` → `Session.handle`, C6) the browser store uses.
+
+- **Transport.** Hand-rolled, minimal, **newline-delimited JSON-RPC 2.0** over a
+  byte stream (stdin/stdout) — *not* `@modelcontextprotocol/sdk`, and **no new
+  runtime dependency** (Node built-ins only). Loopback/stdio only (§8.4); no
+  network is opened. Methods: `initialize`, `resources/list`, `resources/read`,
+  `tools/list`, `tools/call`.
+- **Resources (rung 3–4 read resources, §9).**
+
+  | URI | Rung | Contents |
+  |-----|------|----------|
+  | `superfield://ladder/rung3/schema` | 3 — schema rules | `fabric/schema.json` (what is legal). |
+  | `superfield://ladder/rung4/spec` | 4 — spec | the bound session's active domain spec (what is). |
+
+  Rungs 5–6 (DOM/screenshot) are the §6.2 web surface-class profile and are **not**
+  exposed by this profile (deferred).
+- **Tools.**
+
+  | Tool | Effect | Authority |
+  |------|--------|-----------|
+  | `emit-spec` | replace the active spec (a `spec-op`) | routed through the gated path; needs `entity.save` (C6). |
+  | `apply-action` | invoke a declared action (v1: an `entity.save` doc-op, `target = { docId, patch }`) | routed through the gated path; needs the action's capability (C6). |
+  | `observe` | return the §6.1 abstract observation (state snapshot + capability results + validator diagnostics) with §6.3 state-transition evidence — no §6.2 DOM/pixels | read-only. |
+
+- **Trust boundary (identity is server-stamped, §8.2/§8.3).** The studio injects the
+  per-session operator token into the spawned server process; it is held **in-process**
+  and presented **once at the authority-gated join** — it is **never** a tool-call
+  argument (that would leak the secret into transcripts and let a client assert its own
+  authority, which C6/§8/§10 forbid). A server without the injected token on a tokened
+  session is **downgraded to `watch`** at join, and every write tool is `denied` with no
+  state change. Keyless (Decision 7): the operator token is a per-session **capability**
+  secret, never a provider API key — the server process carries no API-key variables.
+
 ## 9. The context ladder (agent-facing sub-protocol)
 
 The protocol defines a uniform way to request and emit **one application at six
@@ -494,8 +535,8 @@ surface-class serialization** of the general observation (§6.1): "what rendered
 and "what a human sees" apply when the consumer has eyes. A headless consumer
 (§13) verifies up the ladder via state-transition evidence (§6.3) instead. A
 conformant tooling surface **SHOULD** expose each rung as an independently
-requestable resource and emit each as an observation; the planned MCP profile
-(§13) maps the rungs to MCP resources. Rung 2 is deliberately *not* normative
+requestable resource and emit each as an observation; the MCP profile
+(§13, §8.5) maps rungs 3–4 to MCP resources. Rung 2 is deliberately *not* normative
 (§11): it is eval-owned.
 
 ## 10. Conformance
@@ -639,7 +680,7 @@ several profiles, each exposing a subset of the ladder's resources and tools:
 | **runtime / generative-UI** | downstream only, low latency | no eval; a pure rendering client (§2). |
 | **test-time** | full ladder + observations + eval gates | the conformance harness (`testkit/`, §10) lives here. |
 | **dev-time** | full ladder, human-in-the-loop | the developer shell (watch / steer / DOM-picker) — a human on the same channels. |
-| **MCP** *(planned — designed, not built)* | ladder rungs as MCP resources + tools | rung 3 (schema) and rung 4 (spec) as read resources; rungs 5–6 as observation resources; tools `emit-spec`, `apply-action`, `observe`. No MCP server ships today. |
+| **MCP** *(shipped — stdio, keyless; §8.5)* | ladder rungs as MCP resources + tools | rung 3 (schema) and rung 4 (spec) as read resources at `superfield://ladder/rung3/schema` and `superfield://ladder/rung4/spec`; tools `emit-spec`, `apply-action`, `observe` (the §6.1 abstract observation with §6.3 state-transition evidence). Rungs 5–6 (DOM/screenshot) are the §6.2 web surface-class profile, deferred. Hand-rolled newline-delimited JSON-RPC 2.0 over stdio (no SDK, no new dependency); binds an already-running hub session; every write routes through the authority-gated session path (C6). |
 | **headless / agent-consumer** *(reference client shipped — `agent/consumer.ts`)* | spec + `/ws` state, no rendering | a conformant *consumer* that binds the spec directly — entities, actions, roles, state over `/ws` — without rendering; its observations are state-transition evidence (§6.1/§6.3). This is the agent-to-agent path: pixels are for humans; the spec is the interface. Reference `HeadlessConsumer` (join / resolve / role-scoped enumeration / capability invoke / §6.1 `observe`) reuses `fabric/store.js` + `fabric/validator.js` unchanged; covered by `test/headless-consumer.test.ts`. |
 
 These profiles are **non-normative packaging**. The reference dev-time shell binds
