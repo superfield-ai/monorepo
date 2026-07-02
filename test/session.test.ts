@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 import { start } from '../server/index';
 import { Session, isAllowed, loadSeedFixture } from '../server/session';
+import { SessionHub } from '../server/hub';
 
 const fixturesDir = fileURLToPath(
   new URL('../examples/markdown-editor/tests/fixtures/', import.meta.url),
@@ -105,6 +106,36 @@ describe('Session constructor — authority/spec split (C6)', () => {
     // and the spec is an OWN deep clone, not an alias of the injected baseSpec.
     expect(s.spec).not.toBe(baseSpec);
     expect(s.seedName).toBe('baseline');
+  });
+});
+
+describe('Session holds NO hub back-reference (C17 core→shell seam — issue #64)', () => {
+  // The pure framework core (server/session.ts) must not carry an any-typed
+  // back-reference to the studio hub: every studio consumer reaches the hub through
+  // cleaner paths (the createStudioExt closure, mcp-server injection, ctx.server.hub),
+  // so the field was dead, any-typed coupling that eroded the boundary and served as a
+  // ready-made escape hatch nothing asserted against. These lock it removed.
+  it('a constructed Session exposes no `hub` property (runtime)', () => {
+    const s = new Session('no-hub', { baseSpec, fixturesDir });
+    expect('hub' in s).toBe(false);
+    expect((s as any).hub).toBeUndefined();
+  });
+
+  it('a getOrCreate-minted Session (the studio path) also exposes no `hub`', () => {
+    const hub = new SessionHub({ baseSpec, fixturesDir });
+    const s = hub.getOrCreate('via-hub');
+    expect('hub' in s).toBe(false);
+    expect((s as any).hub).toBeUndefined();
+  });
+
+  it('SOURCE: server/session.ts declares no `hub` field and getOrCreate passes none', () => {
+    const sessionSrc = readFileSync(fileURLToPath(new URL('../server/session.ts', import.meta.url)), 'utf8');
+    const hubSrc = readFileSync(fileURLToPath(new URL('../server/hub.ts', import.meta.url)), 'utf8');
+    // no field declaration, no SessionOpts.hub, no `this.hub = ...` assignment.
+    expect(sessionSrc).not.toMatch(/\bhub\s*[?:]?\s*:\s*any/);
+    expect(sessionSrc).not.toMatch(/this\.hub\s*=/);
+    // getOrCreate no longer threads `hub: this` into the Session it mints.
+    expect(hubSrc).not.toMatch(/hub:\s*this/);
   });
 });
 

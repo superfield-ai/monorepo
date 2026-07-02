@@ -154,9 +154,6 @@ export interface SessionOpts {
   seedName?: string;
   // Injectable creation time for deterministic registry-ordering tests.
   createdAt?: number;
-  // Back-reference to the owning hub (plumbed through getOrCreate). Studio features
-  // (intent fan-out, publish-back) reach the hub from a Session through this.
-  hub?: any;
 }
 
 export class Session {
@@ -188,8 +185,6 @@ export class Session {
   // The version-of-record fixture this session was seeded from ('baseline' when
   // unseeded). The authority floor is always the baseline; this is descriptive.
   seedName: string;
-  // Back-reference to the owning hub (set in getOrCreate); null for bare Sessions.
-  hub: any;
 
   /**
    * @param id
@@ -240,7 +235,6 @@ export class Session {
 
     this.createdAt = typeof opts.createdAt === 'number' ? opts.createdAt : Date.now();
     this.seedName = opts.seedName || 'baseline';
-    this.hub = opts.hub || null;
   }
 
   // ---- presence -----------------------------------------------------------

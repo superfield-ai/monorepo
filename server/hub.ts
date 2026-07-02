@@ -107,7 +107,7 @@ export class SessionHub {
           );
         }
       }
-      s = new Session(id, { ...this.opts, seedSpec, seedName, hub: this });
+      s = new Session(id, { ...this.opts, seedSpec, seedName });
       this.sessions.set(id, s);
     }
     return s;

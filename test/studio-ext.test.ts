@@ -25,7 +25,12 @@ import { readFile } from 'node:fs/promises';
 import { start } from '../server/index';
 import { Session } from '../server/session';
 import { SessionHub } from '../server/hub';
-import { createStudioExt, type StudioExt } from '../studio/server-ext';
+import {
+  createStudioExt,
+  fanOutToClients,
+  mintSessionCredentials,
+  type StudioExt,
+} from '../studio/server-ext';
 import { dispatchStudioIntent } from '../studio/intent-dispatch';
 
 const fixturesDir = fileURLToPath(
@@ -1188,5 +1193,130 @@ describe('#6 wired /ws fork request path (new editable session from a checkpoint
 
     unsub();
     op.ws.close();
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Issue #64 — the SINGLE guarded client fan-out (server-ext fanOutToClients).
+//
+// Every studio relay (broadcastFrame [watch-only], broadcastAgentStream/agent-log
+// [all roles], and the chat-mirror/broadcastToClients path) now routes through ONE
+// helper that ALWAYS carries the C6 state-frame refusal. Before this, the guard lived
+// in only the clientMirror copy; the other three had their own inline session.clients
+// loops, so extending any of them to take a caller-supplied frame would silently lose
+// the guard. These tests drive the helper directly AND assert (at the source level)
+// that no unguarded inline fan-out loop survives — a test that goes RED the moment an
+// authoritative `state` frame could leak to a client through a new/ungated path.
+// ----------------------------------------------------------------------------
+describe('single guarded client fan-out (fanOutToClients — issue #64)', () => {
+  /** A fake joined client that records every frame it is sent. */
+  function fakeClient(role: string) {
+    const sent: any[] = [];
+    return { role, sent, send: (f: any) => sent.push(f) } as any;
+  }
+
+  it('HARD-refuses an authoritative `state` frame BEFORE touching any client (C6)', () => {
+    const c = fakeClient('watch');
+    const session = { clients: new Set([c]) } as any;
+    expect(() => fanOutToClients(session, { t: 'state', spec: {} })).toThrow(/state/);
+    // no partial leak: the refusal happens before the loop, so nothing was delivered.
+    expect(c.sent).toHaveLength(0);
+  });
+
+  it('delivers a NON-authoritative frame to EVERY client when no filter is given', () => {
+    const a = fakeClient('editor');
+    const b = fakeClient('watch');
+    const session = { clients: new Set([a, b]) } as any;
+    fanOutToClients(session, { t: 'agent-log', level: 'info', text: 'hi' });
+    expect(a.sent).toEqual([{ t: 'agent-log', level: 'info', text: 'hi' }]);
+    expect(b.sent).toEqual([{ t: 'agent-log', level: 'info', text: 'hi' }]);
+  });
+
+  it('applies a role filter (watch-only delivery, C14) while still guarding state', () => {
+    const ed = fakeClient('editor');
+    const w = fakeClient('watch');
+    const session = { clients: new Set([ed, w]) } as any;
+    const watchOnly = (x: any) => x.role === 'watch';
+    // a normal frame reaches ONLY the watcher through the filtered path…
+    fanOutToClients(session, { t: 'frame', data: 'x' }, watchOnly);
+    expect(w.sent).toHaveLength(1);
+    expect(ed.sent).toHaveLength(0);
+    // …and the state guard still fires on the SAME filtered path (no bypass).
+    expect(() => fanOutToClients(session, { t: 'state' }, watchOnly)).toThrow(/state/);
+  });
+
+  it('is a no-op for an undefined session (does not throw)', () => {
+    expect(() => fanOutToClients(undefined, { t: 'agent-log', text: 'x' })).not.toThrow();
+  });
+
+  it('a throwing (dead) client never breaks fan-out to the others', () => {
+    const dead = { role: 'watch', send: () => { throw new Error('closed'); } } as any;
+    const live = fakeClient('watch');
+    const session = { clients: new Set([dead, live]) } as any;
+    expect(() => fanOutToClients(session, { t: 'agent-log', text: 'x' })).not.toThrow();
+    expect(live.sent).toHaveLength(1);
+  });
+
+  it('SOURCE: exactly ONE session.clients fan-out loop exists (no unguarded copies)', () => {
+    const src = readFileSync(fileURLToPath(new URL('../studio/server-ext.ts', import.meta.url)), 'utf8');
+    // Every relay must delegate to the single guarded helper: there is precisely ONE
+    // block-body `session.clients` fan-out loop (the sending loop) in the whole module,
+    // and it lives in fanOutToClients. (A separate single-statement watcher-COUNT loop
+    // `for (const c of session.clients) if (...) n++` never sends, so it is not fan-out.)
+    const loops = src.match(/of\s+session\.clients\)\s*\{/g) || [];
+    expect(loops).toHaveLength(1);
+    // The three relays that were previously unguarded now name the shared helper. Use
+    // lastIndexOf so we inspect the IMPLEMENTATION, not the earlier interface declaration.
+    for (const relay of ['broadcastFrame', 'broadcastAgentStream', 'broadcastAgentLog']) {
+      const at = src.lastIndexOf(`${relay}(`);
+      const body = src.slice(at, at + 400);
+      expect(body).toContain('fanOutToClients');
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Issue #64 — session credentials are minted from ONE helper (mintSessionCredentials).
+//
+// The up-front path (studio/bin/studio.ts main()) and the runtime fork path
+// (forkSession + the operator `fork` frame) both derive their secret from this single
+// source, so a security-parameter change (token entropy/length, agent-actor format)
+// can never update one path and miss the other.
+// ----------------------------------------------------------------------------
+describe('single-sourced session credential minting (issue #64)', () => {
+  const TOKEN_RE = /^[0-9a-f]{48}$/; // 24 random bytes, hex
+  const ACTOR_RE = /^agent-[0-9a-f]{12}$/; // agent-<6 random bytes, hex>
+
+  it('mints a 24-byte hex token and an agent-<6-byte-hex> actor', () => {
+    const c = mintSessionCredentials();
+    expect(c.token).toMatch(TOKEN_RE);
+    expect(c.agentActor).toMatch(ACTOR_RE);
+  });
+
+  it('produces a fresh (non-constant) secret on each call', () => {
+    const a = mintSessionCredentials();
+    const b = mintSessionCredentials();
+    expect(a.token).not.toBe(b.token);
+    expect(a.agentActor).not.toBe(b.agentActor);
+  });
+
+  it('the FORK path mints its token/actor in the SAME format as the helper', () => {
+    const r = studio.forkSession({ from: 'baseline', agentActor: mintSessionCredentials().agentActor });
+    expect(r.token).toMatch(TOKEN_RE); // fork token single-sourced through mintSessionCredentials
+    expect(r.agentActor).toMatch(ACTOR_RE);
+  });
+
+  it('SOURCE: the up-front and fork paths both reference the ONE helper (no inline mint)', () => {
+    const extSrc = readFileSync(fileURLToPath(new URL('../studio/server-ext.ts', import.meta.url)), 'utf8');
+    const binSrc = readFileSync(fileURLToPath(new URL('../studio/bin/studio.ts', import.meta.url)), 'utf8');
+    // Both paths call the shared minter…
+    expect(binSrc).toContain('mintSessionCredentials');
+    expect(extSrc).toContain('mintSessionCredentials');
+    // …and neither reintroduces an inline duplicate of the token/actor mint.
+    expect(binSrc).not.toMatch(/randomBytes\(24\)/);
+    expect(binSrc).not.toMatch(/agent-\$\{randomBytes/);
+    // In server-ext, the ONLY token/actor mint format lives inside mintSessionCredentials.
+    expect((extSrc.match(/randomBytes\(24\)/g) || [])).toHaveLength(1);
+    expect((extSrc.match(/agent-\$\{randomBytes/g) || [])).toHaveLength(1);
   });
 });

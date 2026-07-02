@@ -18,11 +18,10 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
 
 import { start } from '../../server/index';
 import { describeReachable } from '../netinfo';
-import { createStudioExt } from '../server-ext';
+import { createStudioExt, mintSessionCredentials } from '../server-ext';
 import { spawnAgentForSession, type SteerLoop } from '../steer-loop';
 import { spawnPublishOnCommit, type PublishLoop } from '../publish-loop';
 import { dispatchStudioIntent } from '../intent-dispatch';
@@ -350,8 +349,11 @@ async function main(): Promise<void> {
   const tasks = await resolveTasks(args);
   const runtimes: SessionRuntime[] = tasks.map((task) => ({
     task,
-    token: randomBytes(24).toString('hex'),
-    agentActor: `agent-${randomBytes(6).toString('hex')}`,
+    // Single-sourced credential minting (server-ext.mintSessionCredentials): the
+    // up-front path shares the EXACT token entropy/format and agent-actor format as
+    // the runtime fork path, so a security-parameter change can never update one and
+    // miss the other.
+    ...mintSessionCredentials(),
   }));
 
   // 2. Bind loopback by DEFAULT (private); --public binds all interfaces (0.0.0.0).

@@ -210,6 +210,64 @@ export interface StudioExt extends HubExtension {
 }
 
 /**
+ * The SINGLE guarded client fan-out (C6). Relays one server-originated,
+ * NON-authoritative frame to a session's joined clients, optionally restricted by
+ * `filter` (e.g. watch-only for screencast frames). Every studio relay
+ * (`broadcastFrame`, `broadcastAgentStream`, `broadcastAgentLog`, and the
+ * chat-mirror / `broadcastToClients` path) routes through here, so there is exactly
+ * ONE `session.clients` loop — no per-relay copy can drift out of guard.
+ *
+ * C6 HARD GUARD: only server/session.ts may emit the authoritative `state` frame
+ * (gated against the frozen baseline authority). A relay that mirrored `state` would
+ * be a false authority, so this REFUSES it LOUDLY (throws) BEFORE touching any
+ * client — never a partial leak — rather than silently letting it through. This is
+ * why the guard lives in the shared helper: adding a new caller-supplied-frame relay,
+ * or extending an existing relay to take a caller frame, cannot bypass it. No-op if
+ * the session does not exist.
+ */
+export function fanOutToClients(
+  session: { clients: Set<Client> } | undefined,
+  frame: Record<string, any>,
+  filter?: (c: Client) => boolean,
+): void {
+  if (frame && frame.t === 'state') {
+    throw new Error(
+      'client fan-out: refusing to broadcast an authoritative `state` frame (C6)',
+    );
+  }
+  if (!session) return;
+  for (const c of session.clients) {
+    if (filter && !filter(c)) continue;
+    try {
+      c.send(frame);
+    } catch {
+      /* a dead connection is reaped on its own close event */
+    }
+  }
+}
+
+/**
+ * Mint a session's authentication credentials from ONE place (protocol §8.3/§10).
+ * Both the up-front path (`studio/bin/studio.ts` main()) and the runtime fork path
+ * (`forkSession` + the operator `fork` frame) derive their secret from this single
+ * source, so the security parameters (token entropy/length, agent-actor format) can
+ * never drift between the two paths — a change here updates every mint site at once.
+ *   - `token`: the per-session join secret gating privileged roles — 24 random bytes,
+ *     hex-encoded (48 hex chars).
+ *   - `agentActor`: the studio's OWN agent actor id, a non-guessable nonce that is
+ *     server-vouched so the agent is privileged token-free — `agent-<6 random bytes
+ *     hex>` (`agent-` + 12 hex chars).
+ * Each call site consumes the field(s) its path needs (an up-front session mints both;
+ * `forkSession` mints the token while its agent actor rides in from the fork frame).
+ */
+export function mintSessionCredentials(): { token: string; agentActor: string } {
+  return {
+    token: randomBytes(24).toString('hex'),
+    agentActor: `agent-${randomBytes(6).toString('hex')}`,
+  };
+}
+
+/**
  * Create the studio server extension, closing over the framework `hub` it composes
  * onto. Compose it with `hub.use(createStudioExt(hub))`.
  */
@@ -255,18 +313,7 @@ export function createStudioExt(hub: SessionHub): StudioExt {
    * become a state-mutation path. No-op if the session does not exist.
    */
   const clientMirror = (sessionId: string, frame: Record<string, any>): void => {
-    if (frame && frame.t === 'state') {
-      throw new Error('client-mirror: refusing to broadcast an authoritative `state` frame (C6)');
-    }
-    const session = hub.sessions.get(sessionId);
-    if (!session) return;
-    for (const c of session.clients) {
-      try {
-        c.send(frame);
-      } catch {
-        /* a dead connection is reaped on its own close event */
-      }
-    }
+    fanOutToClients(hub.sessions.get(sessionId), frame);
   };
 
   const recordIntent = (intent: StudioIntent): void => {
@@ -393,9 +440,10 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       return true;
     }
     // Mint the fork's OWN agent actor (a random nonce) so its editable generation loop
-    // is privileged token-free, exactly like an up-front session's agent. An editable
-    // fork attaches a loop by default; a caller may request a read-only fork.
-    const agentActor = `agent-${randomBytes(6).toString('hex')}`;
+    // is privileged token-free, exactly like an up-front session's agent. Single-sourced
+    // through mintSessionCredentials so its format matches every other mint site. An
+    // editable fork attaches a loop by default; a caller may request a read-only fork.
+    const agentActor = mintSessionCredentials().agentActor;
     const attachLoop = msg.attachLoop !== false;
     const result = ext.forkSession({ from: msg.from, agentActor, attachLoop });
     // Deliver the secret token to ONLY the requesting (already-authenticated) operator
@@ -573,15 +621,13 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       const session = hub.sessions.get(sessionId);
       if (!session) return;
       metaFor(sessionId).lastFrame = dataUrl;
-      const frame = { t: 'frame', session: sessionId, data: dataUrl };
-      for (const c of session.clients) {
-        if (c.role !== 'watch') continue;
-        try {
-          c.send(frame);
-        } catch {
-          /* a dead connection is reaped on its own close event */
-        }
-      }
+      // Watch-only delivery (C14): editors/viewers never receive `frame` frames. Routed
+      // through the single guarded fan-out with a role filter (C6 guard applies).
+      fanOutToClients(
+        session,
+        { t: 'frame', session: sessionId, data: dataUrl },
+        (c) => c.role === 'watch',
+      );
     },
 
     /**
@@ -591,30 +637,23 @@ export function createStudioExt(hub: SessionHub): StudioExt {
      * tool (architecture §5/C18). Server-originated telemetry: never an op, never authoritative.
      */
     broadcastAgentStream(sessionId: string, kind: 'cot' | 'token', text: string): void {
-      const session = hub.sessions.get(sessionId);
-      if (!session) return;
-      const msg = { t: 'agent-stream', session: sessionId, kind, text };
-      for (const c of session.clients) {
-        try {
-          c.send(msg);
-        } catch {
-          /* a dead connection is reaped on its own close event */
-        }
-      }
+      // Fans out to EVERY role (not watch-only) via the single guarded fan-out (§8).
+      fanOutToClients(hub.sessions.get(sessionId), {
+        t: 'agent-stream',
+        session: sessionId,
+        kind,
+        text,
+      });
     },
 
     /** Relay a structured agent/driver log line to every client in the session (§5). */
     broadcastAgentLog(sessionId: string, level: string, text: string): void {
-      const session = hub.sessions.get(sessionId);
-      if (!session) return;
-      const msg = { t: 'agent-log', session: sessionId, level, text };
-      for (const c of session.clients) {
-        try {
-          c.send(msg);
-        } catch {
-          /* a dead connection is reaped on its own close event */
-        }
-      }
+      fanOutToClients(hub.sessions.get(sessionId), {
+        t: 'agent-log',
+        session: sessionId,
+        level,
+        text,
+      });
     },
 
     /**
@@ -666,7 +705,9 @@ export function createStudioExt(hub: SessionHub): StudioExt {
       // (a) create the seeded session via the framework's own seed path.
       const session = hub.getOrCreate(sessionId, opts.from);
       // (b) mint + register the token BEFORE any join can reach this session (§10).
-      const token = randomBytes(24).toString('hex');
+      // Single-sourced through mintSessionCredentials so the fork path's token entropy/
+      // format is identical to the up-front path's (studio/bin main()).
+      const token = mintSessionCredentials().token;
       this.registerToken(sessionId, token);
       const agentActor =
         typeof opts.agentActor === 'string' && opts.agentActor ? opts.agentActor : null;
