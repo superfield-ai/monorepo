@@ -19,12 +19,32 @@
 // fabric/ — they are the real implementations, and fabric/ no longer exists in
 // the tree. The seam-repoint assertions below were updated accordingly.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
 function read(rel: string): string {
   return readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8');
+}
+
+// Recursively collects every *.ts/*.js file under `dir`, skipping node_modules and
+// .git. Mirrors issue #74's test-plan grep gate — `grep -rE "..." --include='*.ts'
+// --include='*.js' . | grep -v node_modules` — as an executed vitest walk instead of
+// a manual/undocumented shell step, so a fabric/ resurrection turns CI red.
+function collectSourceFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectSourceFiles(full, out);
+    } else if (entry.isFile() && (entry.name.endsWith('.ts') || entry.name.endsWith('.js'))) {
+      out.push(full);
+    }
+  }
+  return out;
 }
 
 describe('dev-scout #70 — chord/REFACTOR-PLAN.md records all three resolutions', () => {
@@ -82,6 +102,33 @@ describe('dev-scout #70 — shared-module home repoint', () => {
       );
       expect(src).not.toMatch(/from ['"]\.\.\/fabric\//);
     }
+  });
+});
+
+describe('#74 — fabric/ retirement is CI-enforced, not just true-at-merge-time', () => {
+  // Closes the compliance gap on issue #74's two checked acceptance items: those
+  // items claim a CI-enforced guard proves the retirement is complete and stays
+  // complete. Nothing before this block actually asserted that in an executed test —
+  // a future revert or bad merge that resurrected the directory, or reintroduced a
+  // stray reference anywhere in the tree, would not have turned CI red. These two
+  // cases run unconditionally (no skip guard, no env gate).
+
+  it('the fabric/ directory no longer exists in the tree', () => {
+    expect(existsSync(join(REPO_ROOT, 'fabric'))).toBe(false);
+  });
+
+  it('no *.ts/*.js file in the repo references a retired fabric/ module path', () => {
+    // Same four module names as above, plus "runtime" (the issue's test-plan grep
+    // gate covers all five: store, validator, registry, compat, runtime).
+    const retiredModules = ['store', 'validator', 'registry', 'compat', 'runtime'];
+    const pattern = new RegExp(`fabric/(${retiredModules.join('|')})`);
+    const offenders: string[] = [];
+    for (const file of collectSourceFiles(REPO_ROOT)) {
+      if (readFileSync(file, 'utf8').match(pattern)) {
+        offenders.push(relative(REPO_ROOT, file));
+      }
+    }
+    expect(offenders, `files still referencing a retired fabric/ module path: ${offenders.join(', ')}`).toEqual([]);
   });
 });
 
