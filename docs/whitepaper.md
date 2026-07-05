@@ -1,6 +1,9 @@
 # The Superfield UI Protocol — Why the Durable Asset Is a Protocol, Not a Framework
 
 > **Status:** Draft v0.3 · Architecture whitepaper (the *argument*; the normative spec is [`docs/protocol.md`](./protocol.md))
+> **Names:** The protocol is **Chord**; its reference conformance harness is **Vamp**
+> (`vamp/`). ("The Superfield UI Protocol" remains the descriptive long-form title
+> of this document.)
 > **Audience:** Engineering, design-system, and AI-platform stakeholders
 > **Thesis in one sentence:** Server-driven UI spent fifteen years defining how interfaces travel down the wire; nobody defined the wire back up — and for agents, the upstream channel is the whole game.
 
@@ -24,7 +27,7 @@ Superfield is a bet that the right substrate is a **bidirectional UI protocol** 
 - A **downstream render channel** — a bounded **domain spec** (entities/views/forms/actions/roles) travels over the wire as *data*, and any conformant client renders it through a vetted design system. The vocabulary is small, the configuration carries no logic, and data is bound by path, never inlined. This is the server-driven-UI half.
 - An **upstream observation channel** — the client reports back *what actually rendered*: DOM/layout shape, screenshot pixels, diagnostics, and the results of actions. This upstream half is what makes the protocol **agent-native**: a producer can close the loop between what it *intended* and what a human would actually *see*. It already exists de facto in the reference `vamp/capture.ts` (DOM/console/diagnostics) and `vamp/screencast.ts` (pixels); the protocol promotes it to a **normative wire format** (see [`protocol.md` §6](./protocol.md)).
 
-What makes "any client, any language" real is not a shared codebase but a **conformance suite**: golden `(spec → expected observation)` vectors that grade a client's accept/reject verdicts and observable behavior (§6.5). The reference **harness** (`vamp/`) is therefore recast as the **reference conformance tester**, and the harness, the developer shell, and an MCP surface are recast as **profiles** of the one protocol — runtime, test-time, dev-time packagings, not three peer systems.
+What makes "any client, any language" real is not a shared codebase but a **conformance suite**: golden `(spec → expected observation)` vectors that grade a client's accept/reject verdicts and observable behavior (§6.5). The reference **harness**, **Vamp** (`vamp/`), is therefore recast as the **reference conformance tester**, and the harness, the developer shell, and an MCP surface are recast as **profiles** of the one protocol — runtime, test-time, dev-time packagings, not three peer systems.
 
 One principle organizes the whole stack, and it deserves a name: **gate on completeness, rank on quality.** Deterministic conformance — schema validity, resolved bindings, executed cross-actor journeys — is a *gate*; design quality — "good", "on-design", "well-composed" — is a *ranking*, graded by an eval corpus and never frozen into the wire (§7.4; [`protocol.md` §11](./protocol.md)).
 
@@ -234,9 +237,9 @@ The one place logic is *named* — never *expressed* — is a spec's `actions`, 
 
 ---
 
-## 6. The harness — the reference conformance tester
+## 6. Vamp — the harness, the reference conformance tester
 
-The reference runtime makes variants cheap; the **harness** (`vamp/`) is what lets agents *exploit* that cheapness — and, under the protocol reframe, it is also the **reference conformance tester**: the executable definition of what it means for *any* client to conform. It is the **test-time profile** of the protocol (§6.5), not a peer system.
+The reference runtime makes variants cheap; the **harness**, **Vamp** (`vamp/`), is what lets agents *exploit* that cheapness — and, under the protocol reframe, it is also the **reference conformance tester**: the executable definition of what it means for *any* client to conform. It is the **test-time profile** of the protocol (§6.5), not a peer system.
 
 ### 6.1 What it is
 
@@ -413,19 +416,19 @@ This single scenario exercises generate → render → observe → propagate →
 
 ## 11. Glossary
 
-- **Protocol** — the durable asset: the bidirectional wire contract (downstream render channel + upstream observation channel), constraint checklist, capability/authority boundary, and conformance model that any client, in any language, conforms to. Normatively defined in [`docs/protocol.md`](./protocol.md). *Today: one implementation and a spec. It becomes a protocol in the full sense the day a second client passes the vectors — everything here is structured to make that day cheap.*
+- **Protocol** — **Chord**, the durable asset: the bidirectional wire contract (downstream render channel + upstream observation channel), constraint checklist, capability/authority boundary, and conformance model that any client, in any language, conforms to. Normatively defined in [`docs/protocol.md`](./protocol.md). *Today: one implementation and a spec. It becomes a protocol in the full sense the day a second client passes the vectors — everything here is structured to make that day cheap.*
 - **Reference implementation** — `fabric/` (browser runtime, component registry, reference validator, store) + `server/` (authoritative session hub). Normative only insofar as it realizes the protocol; where they disagree, the spec and `fabric/schema.json` govern.
 - **Downstream / render channel** — the half of the protocol that carries a **spec** to a client to be rendered (server-driven UI).
 - **Observation channel** — the **upstream** half: the client's structured report of what actually rendered — DOM/layout, screenshot pixels, `console`, and validator `diagnostics`. What makes the protocol agent-native; normative shape in [`protocol.md` §6](./protocol.md).
 - **Context ladder** — one application at six rising altitudes (intent → design-system rules → schema → spec → DOM/layout → screenshot); the agent-facing sub-protocol. Agents reason *down* and verify *up* ([`protocol.md` §9](./protocol.md)).
-- **Conformance suite** — the golden `(spec → expected observation)` vectors that define what it means for any client to conform, asserted at the semantic level (§6.5). The spec halves are seeded from `examples/*/tests/fixtures/*.json`; the expected-observation halves and an independent-client runner are planned. The **harness** (`vamp/`) is its **reference conformance tester**.
+- **Conformance suite** — the golden `(spec → expected observation)` vectors that define what it means for any client to conform, asserted at the semantic level (§6.5). The spec halves are seeded from `examples/*/tests/fixtures/*.json`; the expected-observation halves and an independent-client runner are planned. The **harness**, **Vamp** (`vamp/`), is its **reference conformance tester**.
 - **Spec** — a declarative *domain model* (entities/surfaces/views/actions/roles) carried on the downstream channel; the unit of the render channel. Shape in [`protocol.md` §3](./protocol.md).
 - **Primitive** — a member of the closed 19-name component enum (the bounded registry, C3); *polymorphic* primitives accept arbitrary bound data shapes.
 - **Capability** — a server-owned token (`entity.save`, `studio.publish`) a spec's action binds to; the only place logic is *named*. The server is the sole authority boundary (C6); the machine-checkable capability *registry* is the protocol's next required normative addition (§5.2).
 - **Profile** — a packaging of the one protocol, not a peer layer: **runtime/generative-UI** (downstream only), **test-time** (full ladder + observations + eval gates — the harness), **dev-time** (the Studio shell — a human on the same channels), plus the planned **MCP** and **headless** profiles. See [`protocol.md` §13](./protocol.md).
 - **Binding** — see **Profile**. (In this document "binding" otherwise means *data* binding: a node's `bind` path into real state, C4.)
 - **Headless / agent-consumer profile** *(planned)* — an agent consumer binds the domain spec directly — entities, actions, roles, state — without rendering; effects are verified by the same state-transition evidence (C8). Depends on the normative capability registry (§4.8).
-- **Harness** — the long-lived headless browser that feeds specs downstream and reads observations upstream; both the variant-experimentation environment and the **reference conformance tester**.
+- **Harness** — **Vamp** (`vamp/`): the long-lived headless browser that feeds specs downstream and reads observations upstream; both the variant-experimentation environment and the **reference conformance tester**.
 - **Eval layer** — the tooling that drives the harness and grades variants for **completeness** (executed-assertion conformance, normative) and **quality** (eval-owned, non-normative); gates on completeness, ranks on quality.
 - **Variant** — one spec rendered in one client instance; cheap to create and drop because it is data, not a build.
 - **Promotion pipeline** — the path by which recurring, well-scored runtime-generated layouts are frozen into the static catalog under graduated governance (§6.4), growing the eval-owned vocabulary deliberately.

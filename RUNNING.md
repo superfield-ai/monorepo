@@ -5,19 +5,22 @@ an import map (`fabric/index.html`); there is no bundler or transpiler.
 
 ## Repository structure — reference implementation vs tooling
 
-Superfield is a **protocol for generative / server-driven UI** (`docs/protocol.md`); this repo
-is its **reference implementation** plus the tooling that exercises it. It keeps a hard line
-between that reference implementation (the "framework" half — `fabric/` + `server/`, what shipped
-products run on) and the developer **TOOLING** (what drives, renders, and grades it). Any conformant
-client in any language could speak the same protocol; `fabric/` is simply the JS reference. The layout:
+Superfield is home to **Chord**, a **protocol for generative / server-driven UI**
+(`docs/protocol.md`); this repo is its **reference implementation** plus the tooling
+that exercises it. Chord's reference conformance harness is **Vamp**. It keeps a
+hard line between that reference implementation (the "framework" half — `fabric/` +
+`server/`, what shipped products run on) and the developer **TOOLING** (what drives,
+renders, and grades it). Any conformant client in any language could speak the same
+protocol; `fabric/` is simply the JS reference. The layout:
 
 - **REFERENCE IMPLEMENTATION (framework half)** — `fabric/` (browser runtime + design system +
   vocabulary) plus `server/`, the pure server core (authoritative Session + a `hub.use(ext)`
   extension seam).
 - **EXAMPLES** — `examples/<name>/`: products built on the fabric, each carrying its own
   fixtures + prompt + test scenario.
-- **TESTKIT** — a reusable fabric-testing library (Playwright harness driver + capture +
-  screencast capture + eval engine + journey helpers) that examples import.
+- **VAMP** — `vamp/`: the reference conformance harness, a reusable fabric-testing
+  library (Playwright driver + capture + screencast capture + eval engine + journey
+  helpers) that examples import.
 - **AGENT** — `agent/`: the keyless spec generator.
 - **STUDIO** — `studio/`: the developer tooling that drives the harness and renders an
   example — a server extension composed onto the hub (screencast relay, registry, token
@@ -25,7 +28,7 @@ client in any language could speak the same protocol; `fabric/` is simply the JS
 
 > ✅ **The framework/tooling split is realized.** The repo is laid out as above: the pure
 > framework core (`fabric/` + `server/`, with the `hub.use(ext)` seam), the `vamp/`
-> fabric-testing library, the `studio/` tooling shell (`server-ext.ts` + `web/` + `bin/`), and
+> fabric-testing library (**Vamp**), the `studio/` tooling shell (`server-ext.ts` + `web/` + `bin/`), and
 > each example PRODUCT's scenario under `examples/<name>/tests/`. Phases 1–2 (runtime, harness,
 > isomorphic session, registry, token auth, watch) are **built**; the interactive features
 > (Phases 3–6) are pending. Full rationale: `docs/architecture.md` (Decisions 16–19, C17–C18);

@@ -10,8 +10,9 @@ npm install && npx playwright install chromium
 npm run eval     # the flagship two-actor eval, end to end
 ```
 
-Superfield is a **protocol for generative / server-driven UI** — a
-language-neutral wire contract — not a framework. Most business apps share the
+Superfield is home to **Chord**, a **protocol for generative / server-driven
+UI** — a language-neutral wire contract — not a framework; its reference
+conformance harness is **Vamp**. Most business apps share the
 same shape (entities, lists, forms, actions, roles); their quality comes from
 the design system, not bespoke code. Superfield lets agents emit these apps as
 data, varied and graded at agent speed, on one headline principle: **gate on
@@ -28,10 +29,11 @@ is even scored.
    accessible by construction, bounded to a safe vocabulary, one spec driving
    desktop and mobile, cached content readable offline. The server stays the
    sole authority boundary. Normative spec:
-   [`docs/protocol.md`](docs/protocol.md).
+   [`docs/protocol.md`](docs/protocol.md), whose machine-checkable artifacts
+   live under `chord/` (`chord/schema.json`, `chord/capabilities.json`).
 
-2. **The Studio harness, conformance suite & two-axis eval.** A headless-browser
-   harness that runs many variants in parallel, gates each on completeness
+2. **Vamp — the Studio harness, conformance suite & two-axis eval.** A
+   headless-browser harness that runs many variants in parallel, gates each on completeness
    (executed evidence, never appearance) and ranks on quality. Its
    `(spec → expected observation)` golden vectors are the conformance suite as
    a falsifiable commitment: today there is one JS client and the example
@@ -84,7 +86,7 @@ fabric.
   session seeding, and an extension seam. *(built)*
 - `examples/<name>/` — products built on the fabric; each carries its fixtures,
   prompt, and test scenario. *(built)*
-- `vamp/` — reusable fabric-testing library: Playwright driver,
+- `vamp/` — **Vamp**, the reference conformance harness: Playwright driver,
   capture/screencast, two-axis eval engine, journey helpers. *(built)*
 - `agent/` — the keyless generator engine. *(built)*
 - `studio/` — the developer shell: `bun run studio` CLI, server extension, and
@@ -96,7 +98,7 @@ and where artifacts land).
 
 ## Docs
 
-- [`docs/protocol.md`](docs/protocol.md) — the normative specification of the Superfield UI protocol (wire contract, constraints, conformance)
+- [`docs/protocol.md`](docs/protocol.md) — the normative specification of the Superfield UI protocol, **Chord** (wire contract, constraints, conformance)
 - [`docs/whitepaper.md`](docs/whitepaper.md) — motivation and architecture argument
 - [`docs/prd.md`](docs/prd.md) — product requirements
 - [`docs/architecture.md`](docs/architecture.md) — technical decisions

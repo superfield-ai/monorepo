@@ -1,0 +1,69 @@
+# Docs Lint — the doc-correctness gate for the Chord (protocol) / Vamp
+# (harness) naming cleanup (issue #75).
+#
+# ci.yml's `test` job is CI_CLASS: system-correctness and carries
+# `paths-ignore: ['**.md', '**.txt']`, so a docs-only PR triggers zero checks
+# there. doc-correctness is the one class the taxonomy requires to run on a
+# docs-only PR (docs/CI-TAXONOMY.md §4), so it lives in its own workflow,
+# scoped to docs paths, with no draft guard.
+#
+# These are reproducible structural greps, not manual review: README.md,
+# docs/whitepaper.md, and RUNNING.md must stay internally consistent with the
+# reconciled naming already landed in docs/protocol.md — no doc may use the
+# old descriptive name ("the Superfield UI protocol") as its sole term without
+# also introducing Chord, and none may present the planned chord-server-rs
+# server as already shipped.
+name: Docs Lint
+
+env:
+  CI_CLASS: doc-correctness
+
+on:
+  pull_request:
+    paths: ['**.md', '**.txt', 'docs/**']
+  push:
+    branches: [main]
+    paths: ['**.md', '**.txt', 'docs/**']
+  schedule:
+    - cron: '0 7 * * *'
+
+concurrency:
+  group: docs-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-lint:
+    name: docs-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: README names both Chord (protocol) and Vamp (harness)
+        run: grep -qi 'chord' README.md && grep -qi 'vamp' README.md
+
+      - name: Whitepaper names Chord
+        run: grep -qi 'chord' docs/whitepaper.md
+
+      - name: No doc uses the old descriptive name without also naming Chord
+        run: |
+          set -euo pipefail
+          for f in README.md docs/whitepaper.md RUNNING.md; do
+            if grep -qi 'the Superfield UI protocol' "$f"; then
+              grep -qi 'chord' "$f" \
+                || { echo "FAIL: $f uses the old descriptive name without introducing Chord"; exit 1; }
+            fi
+          done
+          echo "OK: no doc uses the old descriptive name as its sole term"
+
+      - name: Structural non-overclaim — chord-server-rs is not presented as shipped
+        run: |
+          set -euo pipefail
+          for f in README.md docs/whitepaper.md RUNNING.md; do
+            # chord-server-rs is planned (docs/architecture.md Phase 5), not built — these
+            # top-level docs must not mention it without also flagging it as planned.
+            if grep -qi 'chord-server-rs' "$f"; then
+              grep -qi 'planned' "$f" \
+                || { echo "FAIL: $f mentions chord-server-rs without framing it as planned"; exit 1; }
+            fi
+          done
+          echo "OK: no doc overclaims chord-server-rs as shipped"
