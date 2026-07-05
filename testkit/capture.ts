@@ -1,4 +1,4 @@
-// harness/capture.ts — structured per-actor capture (protocol §6, supports C8/C9).
+// testkit/capture.ts — structured per-actor capture (protocol §6, supports C8/C9).
 //
 // capture() turns one rendered page into machine-gradable evidence. It is the
 // observation half of the harness: eval/click/press DRIVE the app, capture()
@@ -67,7 +67,7 @@ export async function capture(page: Page, consoleLog: ConsoleEntry[] = []): Prom
   }
 
   // DOM: full outerHTML structural snapshot (light DOM). Journeys assert on the
-  // presence/shape of mounted primitives (e.g. an <sf-outline> after a spec-op).
+  // presence/shape of mounted primitives (e.g. an <sf-NAME> primitive after a spec-op).
   const dom = await page.evaluate(() => document.documentElement.outerHTML);
 
   // Runtime diagnostics: read from the window seam. Normalised to an array so a

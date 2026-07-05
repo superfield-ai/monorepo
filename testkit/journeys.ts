@@ -1,4 +1,4 @@
-// eval/journeys.ts
+// testkit/journeys.ts
 // PART B — the COMPLETENESS BACKBONE: executed cross-actor journeys.
 //
 // C8 is the whole point: "loaded != complete". Each flagship criterion is a real
@@ -8,52 +8,44 @@
 // keypresses, propagated state) — never appearance, never an assumption.
 //
 // Criteria implemented (protocol §10 / WP §10.3):
-//   nav-added       A's DOM contains an `outline` surface after A's spec-op.
-//   binds-real      outline entries == the real Document.headings from seed (not invented).
-//   propagated      B's DOM shows the SAME outline after broadcast (B never got the spec directly).
+//   nav-added       A's DOM contains a nav surface after A's spec-op.
+//   binds-real      surface entries == the real Document.headings from seed (not invented).
+//   propagated      B's DOM shows the SAME surface after broadcast (B never got the spec directly).
 //   b-operates      B clicks an entry => B's editor navigates to that heading (observable).
 //   propagates-back the nav change is observable for A too.
 //   degrades        an INVALID nav spec => validate->repair->data-table fallback, no blank box / crash. (C9)
 //
-// All DOM reads use a deep query that pierces OPEN shadow roots (Lit primitives
-// render `<sf-*>` custom elements). Selectors are resilient: `<sf-NAME>` tag,
+// EXAMPLE-AGNOSTIC: the surface COMPONENT NAME (e.g. "outline") is a parameter
+// (`inPageProbe({ surfaceName })`, default "outline") rather than a hardcoded
+// fixture, and the example supplies its own heading/target-text expectations to
+// the journeys. No markdown-editor content literals live in this shared library.
+//
+// All DOM reads use ONE deep query that pierces OPEN shadow roots (Lit primitives
+// render `<sf-*>` custom elements), shared from ./dom-probe.ts via `inPage(...)` so
+// the traversal is defined exactly once. Selectors are resilient: `<sf-NAME>` tag,
 // `[data-sf-component=NAME]`, and ARIA-role fallbacks, so the seam survives the
 // fabric implementer's exact element-authoring style.
 
+import { inPage } from './dom-probe';
+
+// Ambient: `deepQueryAll` is injected into every serialized probe by `inPage(...)`
+// (see ./dom-probe.ts). Declared so TypeScript accepts the in-page references; it
+// resolves to the injected source at runtime, never to a module import.
+declare function deepQueryAll(selector: string, root?: any): any[];
+
 // ----------------------------------------------------------------------------
-// In-page probes (serialized by the harness into the page via actor.eval).
-// MUST be fully self-contained: no references to module scope, helpers inlined.
+// In-page probes (serialized by the harness into the page via actor.eval). Each
+// body is wrapped by `inPage(...)`, which prepends the shared `deepQueryAll`
+// traversal; the bodies otherwise reference only page globals + their `arg`.
 // ----------------------------------------------------------------------------
 
-/** Read structured evidence from a rendered actor page in one round-trip. */
-function inPageProbe() {
-  // deep query across open shadow roots
-  function deepQueryAll(selector: string, root?: any) {
-    root = root || document;
-    const out: any[] = [];
-    const seen = new Set();
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      for (const el of found) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          out.push(el);
-        }
-      }
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      // Pierce the passed-in root's OWN shadow root too (e.g. when `root` is the
-      // <sf-outline> element itself, its entry <button>s live in its shadow DOM).
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(root);
-    return out;
-  }
+/**
+ * Read structured evidence from a rendered actor page in one round-trip.
+ * @param arg.surfaceName  the nav-surface component name (default "outline"); the
+ *                         probe looks for `sf-<name>` / `[data-sf-component=<name>]`.
+ */
+const inPageProbe = inPage(function (arg?: { surfaceName?: string }) {
+  const surfaceName = (arg && arg.surfaceName) || 'outline';
   function norm(s: any) {
     return (s || '').trim().replace(/\s+/g, ' ');
   }
@@ -66,16 +58,16 @@ function inPageProbe() {
     }
   }
 
-  // --- outline surface ---
+  // --- nav surface ---
   function findOutline() {
-    let cands = deepQueryAll('sf-outline');
-    if (!cands.length) cands = deepQueryAll('[data-sf-component="outline"]');
-    if (!cands.length) cands = deepQueryAll('[data-component="outline"]');
+    let cands = deepQueryAll('sf-' + surfaceName);
+    if (!cands.length) cands = deepQueryAll('[data-sf-component="' + surfaceName + '"]');
+    if (!cands.length) cands = deepQueryAll('[data-component="' + surfaceName + '"]');
     if (cands.length) return cands[0];
     const roled = deepQueryAll('[role="tree"], [role="navigation"], nav');
     for (const r of roled) {
       const lbl = (r.getAttribute('aria-label') || '').toLowerCase();
-      if (lbl.includes('outline')) return r;
+      if (lbl.includes(surfaceName)) return r;
     }
     return null;
   }
@@ -181,38 +173,16 @@ function inPageProbe() {
   };
 
   return { outline, fallback, navState, body };
-}
+});
 
-/** Tag the outline entry whose text matches `text`; return whether it was found. */
-function inPageTag(text: string) {
-  function deepQueryAll(selector: string, root?: any) {
-    root = root || document;
-    const out: any[] = [];
-    const seen = new Set();
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      for (const el of found) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          out.push(el);
-        }
-      }
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      // Pierce the passed-in root's OWN shadow root too (e.g. when `root` is the
-      // <sf-outline> element itself, its entry <button>s live in its shadow DOM).
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(root);
-    return out;
-  }
+/** Tag the nav-surface entry whose text matches `text`; return whether it was found. */
+const inPageTag = inPage(function (text: string) {
+  const surfaceName = 'outline';
   const norm = (s: any) => (s || '').trim().replace(/\s+/g, ' ');
-  let root = deepQueryAll('sf-outline')[0] || deepQueryAll('[data-sf-component="outline"]')[0] || document;
+  let root =
+    deepQueryAll('sf-' + surfaceName)[0] ||
+    deepQueryAll('[data-sf-component="' + surfaceName + '"]')[0] ||
+    document;
   const entries = deepQueryAll(
     'button, a[href], [role="button"], [role="link"], [role="treeitem"], [role="menuitem"], [role="option"], [tabindex]',
     root,
@@ -231,60 +201,25 @@ function inPageTag(text: string) {
       (target.dataset ? target.dataset.headingId || null : null),
     role: target.getAttribute('role') || target.tagName.toLowerCase(),
   };
-}
+});
 
 /** In-page fallback click (used only if harness actor.click cannot reach the entry). */
-function inPageClickTarget() {
-  function deepQueryAll(selector: string) {
-    const out: any[] = [];
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      out.push(...found);
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      // Pierce the passed-in root's OWN shadow root too (e.g. when `root` is the
-      // <sf-outline> element itself, its entry <button>s live in its shadow DOM).
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(document);
-    return out;
-  }
+const inPageClickTarget = inPage(function () {
   const el = deepQueryAll('[data-sf-test-target="sf-eval-target"]')[0];
   if (!el) return { clicked: false };
   el.focus && el.focus();
   el.click();
   return { clicked: true };
-}
+});
 
-/** Focus an outline entry by text (for keyboard-operability evidence). */
-function inPageFocusEntry(text: string) {
-  function deepQueryAll(selector: string, root?: any) {
-    root = root || document;
-    const out: any[] = [];
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      out.push(...found);
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      // Pierce the passed-in root's OWN shadow root too (e.g. when `root` is the
-      // <sf-outline> element itself, its entry <button>s live in its shadow DOM).
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(root);
-    return out;
-  }
+/** Focus a nav-surface entry by text (for keyboard-operability evidence). */
+const inPageFocusEntry = inPage(function (text: string) {
+  const surfaceName = 'outline';
   const norm = (s: any) => (s || '').trim().replace(/\s+/g, ' ');
-  const root = deepQueryAll('sf-outline')[0] || deepQueryAll('[data-sf-component="outline"]')[0] || document;
+  const root =
+    deepQueryAll('sf-' + surfaceName)[0] ||
+    deepQueryAll('[data-sf-component="' + surfaceName + '"]')[0] ||
+    document;
   const entries = deepQueryAll(
     'button, a[href], [role="button"], [role="link"], [role="treeitem"], [role="menuitem"], [role="option"], [tabindex]',
     root,
@@ -306,7 +241,7 @@ function inPageFocusEntry(text: string) {
     role: el.getAttribute('role') || el.tagName.toLowerCase(),
     tabIndex: typeof el.tabIndex === 'number' ? el.tabIndex : null,
   };
-}
+});
 
 // ----------------------------------------------------------------------------
 // Node-side helpers
@@ -436,24 +371,28 @@ export function propagated(probeB: any, expectedHeadingTexts: any[], { bInjected
 }
 
 /**
- * b-operates: B clicks an outline entry => B's editor navigates to that heading.
+ * b-operates: B clicks a nav-surface entry => B's editor navigates to that heading.
  * Drives the click through the harness (actor.click), falling back to an in-page
  * click only if the harness selector cannot reach the entry. Observability is the
  * shared nav state (window.__SF_STATE__.nav) and/or the DOM active-heading marker.
+ *
+ * `targetText` / `expectedHeadingId` are EXAMPLE-SUPPLIED (from the example's own
+ * seed fixture) — this shared library carries no markdown-editor content literals.
  */
 export async function bOperates(
   actorB: any,
   {
     targetEntryIndex = 1,
-    targetText = 'Overview',
+    targetText,
     expectedValue,
     expectedHeadingId,
-  }: { targetEntryIndex?: number; targetText?: string; expectedValue?: string; expectedHeadingId?: string } = {},
+  }: { targetEntryIndex?: number; targetText: string; expectedValue?: string; expectedHeadingId?: string },
 ) {
   // The vector's `journey` (VECTOR-FORMAT §2.5) is the source of truth: drive the
-  // entry it names and assert the value it pins. The `'h2'`/`'Overview'` constants
-  // survive only as fallbacks for callers that pass nothing.
-  const expected = expectedValue ?? expectedHeadingId ?? 'h2';
+  // entry it names and assert the value it pins. `targetText` / `expectedValue` /
+  // `expectedHeadingId` are EXAMPLE-SUPPLIED (from the example's own seed fixture) —
+  // this shared library carries no markdown-editor content literals.
+  const expected = expectedValue ?? expectedHeadingId;
   const navBefore = await readNav(actorB);
   const tag = await actorB.eval(inPageTag, targetText);
   if (!tag.found) {
@@ -463,7 +402,7 @@ export async function bOperates(
       selectedHeadingId: expected,
       selectedText: targetText,
       evidence: {
-        reason: 'target outline entry not found',
+        reason: 'target nav-surface entry not found',
         available: tag.available,
         navBefore,
         targetEntryIndex,
@@ -519,16 +458,21 @@ export async function bOperates(
   };
 }
 
-/** propagates-back: the nav change B made is observable for A too. */
+/**
+ * propagates-back: the nav change B made is observable for A too.
+ * `expectedValue` / `expectedHeadingId` / `targetText` are EXAMPLE-SUPPLIED (no
+ * shared-library literals) — `expectedValue` is the VECTOR-FORMAT §2.5 alias for
+ * `expectedHeadingId`, kept for callers driven by golden vectors.
+ */
 export async function propagatesBack(
   actorA: any,
   {
     expectedValue,
     expectedHeadingId,
-    targetText = 'Overview',
-  }: { expectedValue?: string; expectedHeadingId?: string; targetText?: string } = {},
+    targetText,
+  }: { expectedValue?: string; expectedHeadingId?: string; targetText: string },
 ) {
-  const expected = expectedValue ?? expectedHeadingId ?? 'h2';
+  const expected = expectedValue ?? expectedHeadingId;
   const navA =
     (await pollUntil(async () => {
       const n = await readNav(actorA);

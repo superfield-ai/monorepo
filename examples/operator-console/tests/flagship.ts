@@ -55,6 +55,7 @@ import {
   propagated,
   bOperates,
   propagatesBack,
+  consoleA11yDescriptor,
   pollUntil,
 } from './journeys';
 
@@ -210,7 +211,14 @@ async function main() {
 
     // --- gates + quality for the primary variant ---
     const primaryGates = await runGates(primaryVariant, deps);
-    const primaryHeur = await runHeuristics(primaryVariant, { probe: { body: probeA.body } });
+    // EXAMPLE-AGNOSTIC a11y (issue #62): drive the shared heuristic on THIS example's
+    // real interactive surface (the Variants data-table's focusable row buttons), so
+    // the console gets a NON-vacuous a11y assertion instead of a silent empty-outline
+    // pass. The flagship.test.ts asserts `metrics.a11y.detail.vacuous === false`.
+    const primaryHeur = await runHeuristics(primaryVariant, {
+      probe: { body: probeA.body },
+      a11y: consoleA11yDescriptor(probeA),
+    });
     const primaryShotUrl = await writeScreenshot('console', captureA);
     const primaryJudge = await runJudge(primaryVariant, {
       task: TASK,

@@ -1,4 +1,4 @@
-// eval/report.ts
+// testkit/report.ts
 // PART B — two-axis report assembly + pretty printer (architecture §1.3).
 //
 // Report = {

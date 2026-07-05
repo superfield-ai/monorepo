@@ -66,7 +66,7 @@ export interface DerivationInput {
 
 // The in-page probe collapses `getAttribute('role') || tagName` into one string,
 // so a primitive that carries no explicit ARIA role leaks its custom-element tag
-// (e.g. "sf-outline"). The never-literal rule (§10.1) forbids tag names in the
+// (e.g. a "sf-NAME" tag). The never-literal rule (§10.1) forbids tag names in the
 // accessibility field, so we normalise: keep the value ONLY when it is a real ARIA
 // role token; otherwise record `null` (the honest fact "no explicit ARIA role").
 const ARIA_ROLES = new Set<string>([
@@ -240,9 +240,9 @@ export function deriveSemanticObservation(input: DerivationInput): SemanticObser
 // -----------------------------------------------------------------------------
 
 // Patterns that betray a DOM-literal / pixel value leaking into a semantic field:
-//   - HTML markup or a custom-element tag ("<div>", "<sf-outline>")
+//   - HTML markup or a custom-element tag ("<div>", "<sf-NAME>")
 //   - the outerHTML / innerHTML property name
-//   - a CSS/attribute selector ("[data-...]", ".class", "#id", "sf-outline" tag)
+//   - a CSS/attribute selector ("[data-...]", ".class", "#id", a "sf-NAME" tag)
 //   - an inline image / screenshot data URL
 const LITERAL_PATTERNS: Array<{ re: RegExp; why: string }> = [
   { re: /<[a-z!/]/i, why: 'HTML markup / tag' },

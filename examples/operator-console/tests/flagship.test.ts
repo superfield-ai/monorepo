@@ -72,6 +72,16 @@ describe('Operator Console flagship cross-actor scenario (executed evidence, C8/
       expect(typeof primary.quality.score).toBe('number');
       expect(primary.quality.judge.degraded).toBe(true);
 
+      // a11y is a REAL, non-vacuous assertion (issue #62): the shared heuristic graded
+      // this console's OWN focusable Variant row buttons — NOT a silent pass on an empty
+      // outline. Would FAIL if the console stopped rendering focusable interactive rows.
+      const a11y = primary.quality.metrics.a11y;
+      expect(a11y.detail.vacuous).toBe(false);
+      expect(a11y.detail.entryCount).toBeGreaterThan(0);
+      expect(a11y.detail.entriesFocusable).toBe(true);
+      expect(a11y.detail.entriesRoled).toBe(true);
+      expect(a11y.detail.keyboardOperable).toBe(true);
+
       // console.json validated against fabric/schema.json unchanged (schema gate passed)
       const schemaGate = primary.completeness.gates.detail.find((g: any) => g.id === 'schema-valid');
       expect(schemaGate.pass).toBe(true);

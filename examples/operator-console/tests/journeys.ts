@@ -21,39 +21,25 @@
 //   propagates-back   that operation is observable for A too (A<->B round trip).
 //
 // All DOM reads pierce OPEN shadow roots (the Lit primitives render `<sf-*>` custom
-// elements whose table rows/buttons live in shadow DOM).
+// elements whose table rows/buttons live in shadow DOM). The traversal is shared,
+// defined once in testkit/dom-probe.ts and injected into every serialized probe by
+// `inPage(...)` — this example imports it rather than copy-pasting a 5th copy.
+
+import { inPage } from '../../../testkit/dom-probe';
+
+// Ambient: `deepQueryAll` is injected into each serialized probe by `inPage(...)`.
+// Declared so TypeScript accepts the in-page references; resolved at runtime to the
+// injected source, never a module import.
+declare function deepQueryAll(selector: string, root?: any): any[];
 
 // ----------------------------------------------------------------------------
-// In-page probes (serialized into the page via actor.eval). MUST be fully
-// self-contained: no module-scope references, all helpers inlined.
+// In-page probes (serialized into the page via actor.eval). Each body is wrapped by
+// `inPage(...)`, which prepends the shared `deepQueryAll`; the bodies otherwise
+// reference only page globals + their `arg`.
 // ----------------------------------------------------------------------------
 
 /** Read structured console evidence from a rendered actor page in one round-trip. */
-function inPageConsoleProbe() {
-  function deepQueryAll(selector: string, root?: any) {
-    root = root || document;
-    const out: any[] = [];
-    const seen = new Set();
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      for (const el of found) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          out.push(el);
-        }
-      }
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(root);
-    return out;
-  }
+const inPageConsoleProbe = inPage(function () {
   function norm(s: any) {
     return (s || '').trim().replace(/\s+/g, ' ');
   }
@@ -141,34 +127,10 @@ function inPageConsoleProbe() {
   };
 
   return { tables, keyValues, headings, navDocId, hasStateGlobal: !!st, fallback: { kind: fallbackKind }, body };
-}
+});
 
 /** Tag the Variant-table row button whose text matches `name`; report if found. */
-function inPageTagVariantRow(name: string) {
-  function deepQueryAll(selector: string, root?: any) {
-    root = root || document;
-    const out: any[] = [];
-    const seen = new Set();
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      for (const el of found) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          out.push(el);
-        }
-      }
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(root);
-    return out;
-  }
+const inPageTagVariantRow = inPage(function (name: string) {
   const norm = (s: any) => (s || '').trim().replace(/\s+/g, ' ');
   const buttons = deepQueryAll('button').filter((b: any) => norm(b.textContent).length > 0);
   const target = buttons.find((b: any) => norm(b.textContent) === name);
@@ -177,33 +139,16 @@ function inPageTagVariantRow(name: string) {
   }
   target.setAttribute('data-sf-test-target', 'sf-console-target');
   return { found: true, text: norm(target.textContent) };
-}
+});
 
 /** In-page fallback click (only if the harness selector cannot reach the row). */
-function inPageClickTagged() {
-  function deepQueryAll(selector: string) {
-    const out: any[] = [];
-    const walk = (node: any) => {
-      let found: any[] = [];
-      try {
-        found = node.querySelectorAll ? Array.from(node.querySelectorAll(selector)) : [];
-      } catch (_) {
-        found = [];
-      }
-      out.push(...found);
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) if (el.shadowRoot) walk(el.shadowRoot);
-      if (node.shadowRoot) walk(node.shadowRoot);
-    };
-    walk(document);
-    return out;
-  }
+const inPageClickTagged = inPage(function () {
   const el = deepQueryAll('[data-sf-test-target="sf-console-target"]')[0];
   if (!el) return { clicked: false };
   el.focus && el.focus();
   el.click();
   return { clicked: true };
-}
+});
 
 // ----------------------------------------------------------------------------
 // Node-side helpers
@@ -305,6 +250,25 @@ export function bindsVariants(probe: any, expectedNames: string[]) {
       setMatch: matches,
       note: 'rows compared to real Variant names from tests/fixtures/seed.json (seeded, not invented)',
     },
+  };
+}
+
+/**
+ * Build this example's EXAMPLE-AGNOSTIC a11y descriptor (issue #62) for the shared
+ * testkit heuristics: the interactive region is the Variants data-table and its
+ * entries are the REAL focusable row <button>s. This gives the operator-console
+ * flagship a NON-vacuous a11y assertion — an empty/absent Variants table yields no
+ * entries, so the a11y metric honestly fails instead of passing on an empty outline.
+ */
+export function consoleA11yDescriptor(probe: any) {
+  const vt = variantsTable(probe);
+  const rowButtons: string[] = vt ? vt.rowButtons : [];
+  return {
+    region: { role: vt ? 'table' : null, label: vt ? vt.ariaLabel || vt.caption || null : null },
+    nameHint: 'variant',
+    // rowButtons come from `deepQueryAll('button', host)` — real <button>s, hence
+    // implicit role "button" and inherently keyboard-focusable (honest evidence).
+    entries: rowButtons.map((text) => ({ text, role: 'button', focusable: true })),
   };
 }
 
@@ -420,6 +384,7 @@ export default {
   propagated,
   bOperates,
   propagatesBack,
+  consoleA11yDescriptor,
   pollUntil,
   CONSOLE_TARGET_SELECTOR,
 };

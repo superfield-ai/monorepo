@@ -42,6 +42,8 @@ import {
   degrades,
   waitForOutline,
   pollUntil,
+  readNav,
+  _inPage,
 } from '../../../testkit/journeys';
 import { runHeuristics } from '../../../testkit/heuristics';
 import { runJudge } from '../../../testkit/judge';
@@ -54,6 +56,11 @@ const TASK =
   'editor navigates), with the resulting nav state propagating back to the first actor.';
 const TARGET_TEXT = 'Overview'; // seed d1 heading h2 (the wire example resolves here)
 const TARGET_HEADING_ID = 'h2';
+// a11y keyboard-operability fixture (this example's seed): focusing 'Goals' (h3) and
+// pressing Enter must move the shared cursor to that heading. Supplied to the shared
+// testkit heuristics as an EXAMPLE param (the library carries no such content literal).
+const A11Y_FOCUS_TEXT = 'Goals';
+const A11Y_FOCUS_HEADING_ID = 'h3';
 
 const ARTIFACTS = new URL('../../../artifacts/', import.meta.url);
 
@@ -188,7 +195,30 @@ async function main() {
 
     // --- gates + quality for the primary variant ---
     const primaryGates = await runGates(primaryVariant, deps);
-    const primaryHeur = await runHeuristics(primaryVariant, { actor: actorA, probe: probeA });
+    // Build this example's EXAMPLE-AGNOSTIC a11y descriptor from its own outline probe:
+    // the interactive region + focusable entries + an executed-keyboard fixture. The
+    // shared heuristics grade this without knowing the markdown-editor's vocabulary.
+    const a11yDescriptor = {
+      region: { role: probeA.outline?.role ?? null, label: probeA.outline?.label ?? null },
+      nameHint: 'outline',
+      entries: (probeA.outline?.entries || []).map((e: any) => ({
+        text: e.text,
+        role: e.role,
+        focusable: e.focusable,
+      })),
+      keyboard: {
+        focusFn: _inPage.inPageFocusEntry,
+        focusText: A11Y_FOCUS_TEXT,
+        readNav,
+        expectActive: A11Y_FOCUS_HEADING_ID,
+        expectDomActive: A11Y_FOCUS_TEXT,
+      },
+    };
+    const primaryHeur = await runHeuristics(primaryVariant, {
+      actor: actorA,
+      probe: probeA,
+      a11y: a11yDescriptor,
+    });
     // The judge runs a local agent CLI that READS the screenshot file, so it must
     // exist on disk before judging (keyless: claude OAuth / opencode free model).
     const primaryShotUrl = await writeScreenshot('nav-surface', captureA);

@@ -1,4 +1,4 @@
-// eval/gates.ts
+// testkit/gates.ts
 // PART B — deterministic completeness gates over a CAPTURED VARIANT.
 //
 // protocol §10 scoring stack, step 1 (cheapest / most objective first):
