@@ -46,6 +46,7 @@ import {
   runConformance,
   runCli,
   loadVectors,
+  parseArgs,
   type ConformanceClient,
   type Vector,
 } from '../testkit/conformance-runner';
@@ -333,6 +334,28 @@ describe('conformance runner — loud-fail + boundary (§10, no false green)', (
     });
     expect(report.ok).toBe(false);
     expect(report.reason).toBe('zero-vectors');
+  });
+
+  // dev-scout (#70) seam: `--endpoint <ws-url>` is a recorded-but-stubbed CLI flag
+  // (chord/REFACTOR-PLAN.md "Vamp runner --endpoint contract") that #72 will need for
+  // grading chord-server-rs over the wire. With no built-in WS client wired yet, it
+  // must loud-fail (never silently pass) when passed without --client.
+  it('--endpoint with no --client loud-fails (stubbed seam, not yet implemented)', async () => {
+    const lines: string[] = [];
+    const { code, report } = await runCli(['--vectors', FIXTURES_DIR, '--endpoint', 'ws://127.0.0.1:9/ws'], {
+      log: (s) => lines.push(s),
+      out: () => {},
+    });
+    expect(code).toBe(1);
+    expect(report.ok).toBe(false);
+    expect(report.reason).toBe('client-error');
+    expect(lines.join('\n')).toMatch(/--endpoint/);
+  });
+
+  it('parseArgs captures --endpoint alongside --vectors', () => {
+    const args = parseArgs(['--vectors', FIXTURES_DIR, '--endpoint', 'ws://127.0.0.1:9/ws']);
+    expect(args.endpoint).toBe('ws://127.0.0.1:9/ws');
+    expect(args.vectorDir).toBe(FIXTURES_DIR);
   });
 
   // AC5 — the runner imports nothing from fabric/ or the client under test.

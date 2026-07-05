@@ -41,9 +41,14 @@
 import { readFileSync } from 'node:fs';
 import { WebSocket as NodeWebSocket } from 'ws';
 
-import { Store } from '../fabric/store.js';
-import { validateSpec } from '../fabric/validator.js';
-import * as registry from '../fabric/registry.js';
+// dev-scout (#70) seam: imported from chord-runtime-js/, the fabric-independent
+// shared home decided in chord/REFACTOR-PLAN.md ("shared-module home") — not from
+// `fabric/` directly, since `fabric/` is scheduled for retirement (#74). Today
+// chord-runtime-js/*.js is a thin re-export of the still-unmoved fabric/*.js; #74
+// performs the actual file relocation.
+import { Store } from '../chord-runtime-js/store.js';
+import { validateSpec } from '../chord-runtime-js/validator.js';
+import * as registry from '../chord-runtime-js/registry.js';
 
 // The domain spec is untrusted dynamic JSON — typed loosely (protocol §3, as in
 // server/session.ts and agent/driver.ts).

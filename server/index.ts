@@ -40,7 +40,11 @@ const DEFAULT_PROJECT_DIR = path.join(PROJECT_ROOT, 'examples', 'markdown-editor
 // The active project's fixtures are served separately under /fixtures.
 // `chord-client-js` is the Phase-4 Alpine reference client (chord/REFACTOR-PLAN.md);
 // it is served alongside the retiring Lit `fabric/` client until fabric is removed.
-const STATIC_ROOTS = ['fabric', 'chord', 'chord-client-js', 'node_modules'];
+// `chord-runtime-js` is the dev-scout (#70) fabric-independent shared home for the
+// four framework-neutral modules (store/validator/registry/compat) — a served root
+// so chord-client-js/runtime.js's `../chord-runtime-js/*.js` relative import
+// resolves in the browser exactly like its old `../fabric/*.js` import did.
+const STATIC_ROOTS = ['fabric', 'chord', 'chord-client-js', 'chord-runtime-js', 'node_modules'];
 
 // Extension -> Content-Type. .js MUST be an ES-module-loadable type so the
 // import map in fabric/index.html resolves bare specifiers in the browser.

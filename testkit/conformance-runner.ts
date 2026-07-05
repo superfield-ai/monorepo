@@ -234,6 +234,17 @@ export interface CliArgs {
   vectorDir?: string;
   clientModule?: string;
   serverUrl?: string;
+  /**
+   * dev-scout (#70) seam: the external-endpoint contract recorded in
+   * chord/REFACTOR-PLAN.md ("Vamp runner --endpoint contract") — `--endpoint
+   * <ws-url>` grades a booted server directly over its `/ws` endpoint (chord/
+   * frames.md) with NO `--client` module, for a non-JS server such as
+   * chord-server-rs (#72). Parsed here as a STUB: the built-in verdict-level WS
+   * client this flag will dispatch to is a follow-up implementation task (a
+   * prerequisite of #72, not this scout); see the loud "not yet implemented"
+   * path in `runCli` below.
+   */
+  endpoint?: string;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -243,6 +254,7 @@ export function parseArgs(argv: string[]): CliArgs {
     if (a === '--vectors') args.vectorDir = argv[++i];
     else if (a === '--client') args.clientModule = argv[++i];
     else if (a === '--server') args.serverUrl = argv[++i];
+    else if (a === '--endpoint') args.endpoint = argv[++i];
   }
   return args;
 }
@@ -263,12 +275,25 @@ export async function runCli(
   const vectorDir = args.vectorDir ?? '';
 
   if (!vectorDir) {
-    log('[conformance-runner] usage: --vectors <dir> --client <module> [--server <url>]');
+    log('[conformance-runner] usage: --vectors <dir> --client <module> [--server <url>] | --vectors <dir> --endpoint <ws-url>');
     return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'zero-vectors', vectorDir } };
   }
 
   let client = deps.client;
   if (!client) {
+    // dev-scout (#70) stub: `--endpoint <ws-url>` is the recorded external-endpoint
+    // seam (chord/REFACTOR-PLAN.md "Vamp runner --endpoint contract") for grading a
+    // booted server directly over /ws with no `--client` module — the shape #72
+    // (chord-server-rs over the wire) needs. The built-in verdict-level WS client it
+    // dispatches to is a follow-up implementation task, not this scout's scope,
+    // so this loud-fails rather than silently no-op-passing.
+    if (args.endpoint && !args.clientModule) {
+      log(
+        `[conformance-runner] --endpoint ${args.endpoint} is a recorded seam (chord/REFACTOR-PLAN.md) with no ` +
+          'built-in WS client wired yet; pass --client <module> instead until that follow-up implementation lands',
+      );
+      return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'client-error', vectorDir } };
+    }
     if (!args.clientModule) {
       log('[conformance-runner] --client <module> is required (a module default-exporting a ConformanceClientFactory)');
       return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'client-error', vectorDir } };

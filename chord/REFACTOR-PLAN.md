@@ -52,6 +52,43 @@ passes the suite. This is why the suite is built before either server.
   Conformance is proven by `chord-server-ts/tests/conformance.test.ts` booting the
   new package through the flagship vectors.
 
+## Phase 5 dev-scout resolutions (#70)
+
+The Phase-5 dev-scout (issue #70) cut the seams the phase's five downstream issues
+(#71-#75) needed to proceed in parallel without conflicting. Three resolutions:
+
+- **D7 — shared-module home.** The four framework-neutral modules (`store.js`,
+  `validator.js`, `registry.js`, `compat.js`) get a fabric-independent stable home
+  at `chord-runtime-js/`. `chord-client-js/runtime.js` and `agent/consumer.ts` now
+  import from `chord-runtime-js/` instead of `fabric/` directly; `server/index.ts`
+  `STATIC_ROOTS` serves it so the browser-side relative import still resolves.
+  Today `chord-runtime-js/*.js` is a thin re-export of the still-unmoved
+  `fabric/*.js` (byte-identical semantics, zero behaviour change) — every OTHER
+  importer (`studio/*`, `testkit/gates.ts`, the store/validator/consumer-seam/
+  capability-registry tests) keeps importing `fabric/*.js` unchanged. Issue #74
+  ("retire fabric/") performs the actual file relocation into this home, repoints
+  those remaining importers, then deletes the Lit-only files (`fabric/runtime.js`,
+  `fabric/index.html`, `fabric/primitives/`).
+- **D8 — Vamp runner `--endpoint`/`--vectors` contract.** `testkit/
+  conformance-runner.ts` gains a `--endpoint <ws-url>` CLI flag alongside the
+  existing `--vectors <dir>` flag — the external-endpoint seam #72 (grading
+  `chord-server-rs` over the wire) needs to point the runner at a booted server's
+  `/ws` directly, with no `--client` module. This scout only parses `--endpoint`
+  and loud-fails (`reason: 'client-error'`, never a silent pass) when it is
+  supplied without `--client`: the built-in verdict-level WS client `--endpoint`
+  will dispatch to is a follow-up implementation task #72 depends on, not built by
+  this scout.
+- **D9 — `testkit/` → `vamp/` rename strategy + #62 sequencing.** Issue #73 (the
+  bulk directory rename + ~17-importer repoint) must land strictly AFTER #62
+  ("make testkit/ example-agnostic") merges — both touch `testkit/heuristics.ts`
+  and `testkit/journeys.ts` (#62 edits their content; #73 does a `git mv` of the
+  whole directory plus the importer repoint), so landing #73 first would force #62
+  to rebase a parameterization diff through a directory rename. **Resolved: #62
+  merged** (PR #68, `4c3a8fe`) before this scout closed, so the collision this
+  sequencing rule exists to avoid is moot — #73 is unblocked and may start
+  immediately; its rename picks up #62's already-parameterized `testkit/
+  heuristics.ts`/`testkit/journeys.ts` as a clean, content-free `git mv`.
+
 ## Phase sequence
 
 Each phase's **exit gate is: passes the conformance suite** (from phase 2 onward).
@@ -123,7 +160,10 @@ cross-actor assertions returning `{ pass, evidence }` against the frozen vectors
   before either server; D5 renames + doc reconciliation in scope; D6 `chord-server-ts`
   built additively (reuses the pure core, `server/` left untouched for testkit/studio,
   its retirement deferred to final cleanup; conformance proven by
-  `chord-server-ts/tests/conformance.test.ts` booting the flagship vectors).
+  `chord-server-ts/tests/conformance.test.ts` booting the flagship vectors); D7-D9
+  (dev-scout #70) shared-module home `chord-runtime-js/`, the Vamp runner
+  `--endpoint`/`--vectors` contract (stubbed), and the `testkit/`→`vamp/` rename
+  sequenced strictly after #62.
 - Phases: (1) freeze `chord/` *(this phase)*; (2) Vamp runner + record vectors; (3)
   `chord-server-ts`; (4) `chord-client-js` + retire `fabric/`; (5) `chord-server-rs`
   + rename/cleanup. Every phase exits by passing the conformance suite.

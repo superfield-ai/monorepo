@@ -4,7 +4,9 @@
 // runtime on Alpine.js + HTML <template>s, PRESERVING every framework-neutral
 // algorithm and every `window.__SF_*` global the Vamp harness asserts on. Only the
 // Lit/DOM RENDERING mechanics are rewritten (see primitives.js); the pure/isomorphic
-// core is REUSED VERBATIM from ../fabric:
+// core is REUSED VERBATIM via chord-runtime-js/ (dev-scout #70's fabric-independent
+// shared home — see chord/REFACTOR-PLAN.md "shared-module home"; today a thin
+// re-export of the still-unmoved fabric/*.js, until #74 relocates the real files):
 //
 //   validator.js  — validateSpec + its 5 diagnostic kinds
 //   registry.js   — the 19 component names, 5 capabilities, NAV_INTENTS('open')
@@ -19,10 +21,10 @@
 // schedule; the primitives render in LIGHT DOM so the conformance probe sees the same
 // accessible tree it saw for the Lit client.
 import Alpine from 'alpinejs';
-import { validateSpec } from '../fabric/validator.js';
-import * as registry from '../fabric/registry.js';
-import { RUNTIME_VERSION } from '../fabric/compat.js';
-import { Store } from '../fabric/store.js';
+import { validateSpec } from '../chord-runtime-js/validator.js';
+import * as registry from '../chord-runtime-js/registry.js';
+import { RUNTIME_VERSION } from '../chord-runtime-js/compat.js';
+import { Store } from '../chord-runtime-js/store.js';
 import { createPrimitive, refillPrimitive, slotOf, SLOTTED } from './primitives.js';
 
 const MEMO_LIMIT = 32;
