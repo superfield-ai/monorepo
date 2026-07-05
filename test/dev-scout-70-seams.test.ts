@@ -13,6 +13,11 @@
 //      agent/consumer.ts import from it, not from fabric/ directly.
 //   3. vamp/conformance-runner.ts (renamed from testkit/ by #73) exposes the
 //      stubbed --endpoint <ws-url> + --vectors <dir> external-endpoint seam.
+//
+// #74 ("retire fabric/") completed the relocation this scout staged: the
+// chord-runtime-js/ modules below are no longer re-export shims over an unmoved
+// fabric/ — they are the real implementations, and fabric/ no longer exists in
+// the tree. The seam-repoint assertions below were updated accordingly.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -67,12 +72,15 @@ describe('dev-scout #70 — shared-module home repoint', () => {
     expect(src).toMatch(/STATIC_ROOTS\s*=\s*\[[^\]]*'chord-runtime-js'[^\]]*\]/);
   });
 
-  it('the four chord-runtime-js/ modules exist and re-export the fabric/ originals (byte-identical semantics)', () => {
+  it('the four chord-runtime-js/ modules exist and are the real relocated implementations, not fabric/ re-export shims (#74)', () => {
     for (const mod of ['store', 'validator', 'registry', 'compat']) {
       const src = read(`chord-runtime-js/${mod}.js`);
-      expect(src, `chord-runtime-js/${mod}.js should re-export fabric/${mod}.js`).toContain(
+      expect(src.length).toBeGreaterThan(0);
+      // #74 relocated the real files here; none of them re-export from fabric/ any more.
+      expect(src, `chord-runtime-js/${mod}.js should no longer re-export from fabric/`).not.toContain(
         `from '../fabric/${mod}.js'`,
       );
+      expect(src).not.toMatch(/from ['"]\.\.\/fabric\//);
     }
   });
 });

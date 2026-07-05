@@ -12,7 +12,7 @@
 // Drives the flagship scenario deterministically (SF_LLM_PROVIDER=off keeps the
 // adversarial judge off; heuristic ranking is asserted instead):
 //   1. Boot the authoritative server with projectDir=examples/operator-console, so it
-//      serves /fabric + /fixtures and seeds the shared session from this example's
+//      serves /chord-client-js + /fixtures and seeds the shared session from this example's
 //      tests/fixtures/baseline.json (a minimal console shell) + seed.json (the
 //      in-memory Task/Variant/Grade data backing the session.* binds).
 //   2. Launch the harness (headless Chromium) and open TWO operators A, B as separate
@@ -33,8 +33,8 @@
 //      if the primary completeness gate fails (or if graceful degradation is broken).
 //
 // C13 (no-bypass) is honoured by CONSTRUCTION: the scenario lives entirely under
-// examples/ and drives console.json through the SAME fabric runtime, validator, and
-// design-system primitives as every generated application — it edits no fabric/ spec
+// examples/ and drives console.json through the SAME framework runtime, validator, and
+// design-system primitives as every generated application — it edits no framework spec
 // vocabulary or schema.
 
 import { mkdir, writeFile, readFile } from 'node:fs/promises';

@@ -31,7 +31,7 @@ let browser: Browser;
 let base: string;
 
 beforeAll(async () => {
-  // The framework server serves /fabric (STATIC_ROOTS) natively; the studio shell is
+  // The framework server serves /chord-client-js (STATIC_ROOTS) natively; the studio shell is
   // exposed only via an explicit mount (C17). Both are same-origin, which is what lets
   // the parent page reach the embedded viewer's contentDocument for the picker.
   server = await start({
@@ -70,7 +70,7 @@ async function openWrapper(session: string, actor: string, token: string) {
   );
 
   // Wait for the embedded SAME-ORIGIN app iframe to have loaded its document with a
-  // clickable host (#app is present in the static fabric shell, independent of runtime).
+  // clickable host (#app is present in the static reference-client shell, independent of runtime).
   await page.waitForFunction(
     () => {
       const f = document.getElementById('app') as HTMLIFrameElement | null;
@@ -148,10 +148,10 @@ describe('operator DOM element picker → annotate producer (studio/web/app.html
     await page.click('#annotateBtn');
     await page.frameLocator('#app').locator('#app').click({ timeout: 15000 });
 
-    // Read the embedded viewer's src straight off the DOM: it must point at the fabric
-    // app as a read-only VIEWER and must NOT contain the operator token in any form.
+    // Read the embedded viewer's src straight off the DOM: it must point at the reference
+    // client app as a read-only VIEWER and must NOT contain the operator token in any form.
     const src = (await page.locator('#app').getAttribute('src')) || '';
-    expect(src).toContain('/fabric/index.html');
+    expect(src).toContain('/chord-client-js/index.html');
     expect(src).toContain('role=viewer');
     // No `token=` query param on the embedded viewer, and the token VALUE never leaks.
     expect(src).not.toMatch(/[?&]token=/i);

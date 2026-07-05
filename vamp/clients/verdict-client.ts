@@ -18,7 +18,8 @@
 // network. `observe` is a pure function of `(spec, seed=none)` — the validator is
 // the only input, matching §3.4's "deterministic, no network during observation".
 //
-// The runner imports NOTHING from this module or from fabric/ (the boundary AC);
+// The runner imports NOTHING from this module or from chord-runtime-js/ directly
+// (the boundary AC);
 // this client is dynamic-imported by the CLI (`--client <module>`) and MAY import
 // the reference validator, because it IS the implementation under test.
 
@@ -33,7 +34,7 @@ import type { SemanticObservation } from '../observation';
 
 /**
  * Reproduce the reference validator's OBSERVED verdict + diagnostic-kind set for
- * one spec (VECTOR-FORMAT.md §5.1). `validateSpec` (fabric/validator.js) applies,
+ * one spec (VECTOR-FORMAT.md §5.1). `validateSpec` (chord-runtime-js/validator.js) applies,
  * in order: the version-skew compat check (with the empty/missing-`runtimeVersion`
  * carve-out — §5.1(1)), the deterministic draft-2020-12 subset schema check, then
  * the registry-aware semantic passes (unknown-component / unknown-capability /

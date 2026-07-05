@@ -7,12 +7,13 @@
 
     <!--
       NO BUILD STEP (architecture §2). The browser loads ES modules directly. The
-      Lit fabric client mapped the "lit" specifier here; this Alpine client maps only
-      "alpinejs" (served from /node_modules as a plain, self-contained ESM bundle).
-      Everything else the runtime imports is relative ("../fabric/*.js", "./*.js"),
-      so it resolves without a map. The framework-neutral core (validator / registry /
-      compat / store) is REUSED verbatim from ../fabric — only the Lit rendering is
-      rewritten here as Alpine + HTML <template>s.
+      retired Lit fabric client mapped the "lit" specifier here; this Alpine client maps
+      only "alpinejs" (served from /node_modules as a plain, self-contained ESM bundle).
+      Everything else the runtime imports is relative ("../chord-runtime-js/*.js",
+      "./*.js"), so it resolves without a map. The framework-neutral core (validator /
+      registry / compat / store) is REUSED verbatim from ../chord-runtime-js (relocated
+      from the retired fabric/ by #74) — only the Lit rendering is rewritten here as
+      Alpine + HTML <template>s.
     -->
     <script type="importmap">
       {

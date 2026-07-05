@@ -7,7 +7,7 @@
 //
 // Covered acceptance criteria:
 //   - initialize + resources/list expose the rung-3 (schema) and rung-4 (spec) URIs;
-//   - resources/read of the schema deep-equals fabric/schema.json, and of the spec
+//   - resources/read of the schema deep-equals chord-runtime-js/schema.json, and of the spec
 //     equals the seeded session's active spec (baseline);
 //   - emit-spec with a valid spec-op APPLIES via the authority-gated path, and a
 //     subsequent spec read reflects the mutation;
@@ -27,7 +27,7 @@ import { apiKeyEnvVars, MCP_RESOURCE_URIS, MCP_TOOL_NAMES } from '../studio/mcp-
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const MCP_ENTRY = fileURLToPath(new URL('../studio/bin/mcp.ts', import.meta.url));
-const SCHEMA = JSON.parse(readFileSync(fileURLToPath(new URL('../fabric/schema.json', import.meta.url)), 'utf8'));
+const SCHEMA = JSON.parse(readFileSync(fileURLToPath(new URL('../chord-runtime-js/schema.json', import.meta.url)), 'utf8'));
 const BASELINE = JSON.parse(
   readFileSync(
     fileURLToPath(new URL('../examples/markdown-editor/tests/fixtures/baseline.json', import.meta.url)),
@@ -188,7 +188,7 @@ describe('MCP profile server — authorized (token injected)', () => {
     expect(tools.result.tools.map((t: any) => t.name).sort()).toEqual([...MCP_TOOL_NAMES].sort());
   });
 
-  it('resources/read: schema deep-equals fabric/schema.json; spec equals the seeded active spec', async () => {
+  it('resources/read: schema deep-equals chord-runtime-js/schema.json; spec equals the seeded active spec', async () => {
     const schemaRead = await client.request('resources/read', { uri: MCP_RESOURCE_URIS.schema });
     expect(JSON.parse(schemaRead.result.contents[0].text)).toEqual(SCHEMA);
 

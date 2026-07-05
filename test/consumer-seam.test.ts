@@ -9,7 +9,7 @@
 //   2. The HeadlessConsumer stub is honest: read-shaped methods return their empty
 //      value for an un-joined consumer; server-backed methods throw the loud
 //      `stubNotImplemented` sentinel rather than silently succeeding (C8).
-//   3. The additive fabric/store.js `result` event seam records a denied/error
+//   3. The additive chord-runtime-js/store.js `result` event seam records a denied/error
 //      verdict as an observable result AND leaves the browser join-frame path
 //      byte-identical (behaviour-preserving — #24 reuses store.js unchanged).
 //
@@ -22,7 +22,7 @@ import {
   stubNotImplemented,
   type AbstractObservation,
 } from '../agent/consumer';
-import { Store } from '../fabric/store.js';
+import { Store } from '../chord-runtime-js/store.js';
 
 // §6.2 web surface-class members a headless (non-pixel) observation MUST NOT carry.
 const WEB_SURFACE_MEMBERS = ['dom', 'axTree', 'screenshot', 'console'] as const;
@@ -97,7 +97,7 @@ class FakeWS {
   close(): void {}
 }
 
-describe('fabric/store.js additive result-event seam (#30 scout)', () => {
+describe('chord-runtime-js/store.js additive result-event seam (#30 scout)', () => {
   it('records a denied verdict as an observable result and fires a `result` event', async () => {
     const store = new Store({ WebSocketImpl: FakeWS as any, session: 's1', actor: 'A', role: 'editor' });
     await store.connect();

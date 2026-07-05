@@ -7,7 +7,8 @@
 
     <!--
       ISOMORPHIC APP WRAPPER (protocol §13, arch Decision 17, PRD §41). STUDIO TOOLING,
-      not fabric/: this shell wraps the REAL framework app (embedded from /fabric/) and
+      not the reference client: this shell wraps the REAL framework app (embedded from
+      /chord-client-js/) and
       lets an operator move between the LIVE session and any saved CHECKPOINT in one
       place. There is no separate preview code path — "live", "preview", and "checkpoint"
       are the SAME /ws session model differing only by which version of record `seed`s
@@ -21,8 +22,9 @@
       + checkpoints read-only but steer/commit are denied. The token stays in THIS page —
       it is never propagated into the embedded (viewer, read-only) app iframe.
 
-      Dependency-free vanilla JS, no build step, no imports (matches fabric's + watch's
-      no-build stance). All server/checkpoint text is rendered as textContent, never HTML.
+      Dependency-free vanilla JS, no build step, no imports (matches the reference
+      client's + watch's no-build stance). All server/checkpoint text is rendered as
+      textContent, never HTML.
     -->
     <style>
       :root { color-scheme: dark; }
@@ -269,7 +271,7 @@
         }
         p.set('actor', actor + '-view');
         p.set('role', 'viewer');
-        return '/fabric/index.html?' + p.toString();
+        return '/chord-client-js/index.html?' + p.toString();
       }
 
       function showSource(sourceName) {
@@ -563,7 +565,7 @@
         disarmPicker(); // one annotation per arm — re-arm to pick another.
       }
 
-      // contentDocument is reachable because the app iframe is SAME-ORIGIN (/fabric/…).
+      // contentDocument is reachable because the app iframe is SAME-ORIGIN (/chord-client-js/…).
       function pickerDoc() {
         try { return iframeEl.contentDocument; } catch { return null; }
       }

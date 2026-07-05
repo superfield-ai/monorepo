@@ -1,7 +1,0 @@
-{
-  "documents": [
-    { "id": "d1", "title": "Project Charter", "body": "# Project Charter\n\nDeterministic seed document one.\n", "headings": [] },
-    { "id": "d2", "title": "Meeting Notes", "body": "# Meeting Notes\n\nDeterministic seed document two.\n", "headings": [] }
-  ],
-  "nav": { "docId": "d1", "headingId": null }
-}

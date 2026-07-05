@@ -89,8 +89,8 @@ describe('#31 seam-decision record (examples/operator-console/SEAMS.md)', () => 
   });
 
   it('binds each #28 decision to its runtime anchor', () => {
-    expect(seams).toContain('fabric/store.js');   // Q1 state-snapshot anchor
-    expect(seams).toContain('fabric/compat.js');  // Q2 cache-versioning anchor (RUNTIME_VERSION)
+    expect(seams).toContain('chord-runtime-js/store.js');   // Q1 state-snapshot anchor
+    expect(seams).toContain('chord-runtime-js/compat.js');  // Q2 cache-versioning anchor (RUNTIME_VERSION)
     expect(seams).toContain('server/index.ts');   // Q3 SW scope/serving anchor
   });
 });

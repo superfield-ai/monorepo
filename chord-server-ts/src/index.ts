@@ -70,7 +70,7 @@ export async function loadRegistry(): Promise<CapabilityRegistry> {
 /**
  * Boot the reference Chord server.
  *
- * Delegates the entire transport (static serving of `fabric`/`chord`/`node_modules`
+ * Delegates the entire transport (static serving of `chord-client-js`/`chord-runtime-js`/`chord`/`node_modules`
  * + `/fixtures`, the `/ws` WebSocket bridge to the authoritative `SessionHub`, and
  * the `{ url, port, host, hub, close }` contract) to the consolidated core `start()`.
  * On top of that it applies the Chord default `projectDir` and advertises the

@@ -50,7 +50,7 @@ export interface JourneyResult {
 export interface DerivationInput {
   /** The domain spec that was fed downstream (§3). Untrusted dynamic JSON (§2). */
   spec: Record<string, any>;
-  /** The static validator verdict (fabric/validator.js) — the source of class (a). */
+  /** The static validator verdict (chord-runtime-js/validator.js) — the source of class (a). */
   validation: { ok: boolean; diagnostics: Diagnostic[] };
   /** The in-page probe (vamp/journeys.ts inPageProbe) read from the client. */
   probe: any;

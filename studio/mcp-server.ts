@@ -17,7 +17,7 @@
 // spawn-oriented transport does not model cleanly. NO new runtime dependency is
 // added — Node built-ins only.
 //
-// Scope (OQ2, resolved by scout #30): v1 = rung 3 (`fabric/schema.json`) + rung 4
+// Scope (OQ2, resolved by scout #30): v1 = rung 3 (`chord-runtime-js/schema.json`) + rung 4
 // (the active spec) as READ resources, plus the `observe` tool returning the §6.1
 // `AbstractObservation` (adapted from agent/consumer.ts — one shared shape, never a
 // second) with §6.3 state-transition evidence. NO browser-attach path for rungs 5-6
@@ -44,8 +44,8 @@ import type {
   Diagnostic,
   StateSnapshot,
 } from '../agent/consumer';
-// fabric/ stays JS (no build step) — keep the .js extension on this import.
-import { validateSpec } from '../fabric/validator.js';
+// chord-runtime-js/ stays JS (no build step) — keep the .js extension on this import.
+import { validateSpec } from '../chord-runtime-js/validator.js';
 
 // ---- ladder resources + protocol tools (docs/protocol.md §8.5, §9) -----------
 
@@ -56,7 +56,7 @@ import { validateSpec } from '../fabric/validator.js';
  * the profile's public contract — documented in protocol.md §8.5 and asserted by CI.
  */
 export const MCP_RESOURCE_URIS = {
-  /** Rung 3 — `fabric/schema.json`: what is LEGAL (the normative schema, §3-§4). */
+  /** Rung 3 — `chord-runtime-js/schema.json`: what is LEGAL (the normative schema, §3-§4). */
   schema: 'superfield://ladder/rung3/schema',
   /** Rung 4 — the active domain spec: what IS (the normative wire, §3). */
   spec: 'superfield://ladder/rung4/spec',
@@ -145,9 +145,9 @@ export interface McpProfileServerOpts {
    * write tool is denied with no state change (C6/§10).
    */
   token?: string | null;
-  /** Absolute path to `fabric/schema.json` (the rung-3 read resource). */
+  /** Absolute path to `chord-runtime-js/schema.json` (the rung-3 read resource). */
   schemaPath: string;
-  /** `fabric/registry.js` module (component/capability registry) for observe diagnostics. */
+  /** `chord-runtime-js/registry.js` module (component/capability registry) for observe diagnostics. */
   registry?: any;
   name?: string;
   version?: string;
@@ -254,7 +254,7 @@ export class McpProfileServer {
    * it APPLIED (§6.3 — effect is proven by the broadcast, never by the call returning);
    * a `denied`/`error` frame proves the authority floor refused it. The result is
    * appended to the observation buffer (the non-console surfacing of a verdict, mirroring
-   * fabric/store.js `results`).
+   * chord-runtime-js/store.js `results`).
    */
   private routeOp(op: Record<string, any>, capability?: string): CapabilityResult {
     this.ensureJoined();
@@ -307,7 +307,7 @@ export class McpProfileServer {
       resources: [
         {
           uri: MCP_RESOURCE_URIS.schema,
-          name: 'Rung 3 — schema rules (fabric/schema.json)',
+          name: 'Rung 3 — schema rules (chord-runtime-js/schema.json)',
           description: 'What is legal: the normative domain-spec JSON Schema (protocol §3-§4).',
           mimeType: 'application/json',
         },

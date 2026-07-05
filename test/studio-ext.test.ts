@@ -536,7 +536,7 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     // — one session model (§5). Load-bearing wiring:
     expect(body).toContain('id="sourcePicker"'); // live + checkpoints picker
     expect(body).toContain("t: 'list-checkpoints'"); // read-only versions-of-record query
-    expect(body).toContain('/fabric/index.html?'); // embeds the framework app (not conflated)
+    expect(body).toContain('/chord-client-js/index.html?'); // embeds the framework app (not conflated)
     expect(body).toContain("p.set('seed'"); // a checkpoint opens a FRESH seeded session
     // The operator control socket joins as operator and carries the two side-channel intents.
     expect(body).toContain("role: 'operator'");
@@ -550,7 +550,7 @@ describe('studio web shell served at /studio/ (static mount)', () => {
     // into the iframe src (it stays on the parent's control socket only).
     expect(body).toContain("p.set('role', 'viewer')");
     // appUrlFor builds the iframe URL from session/seed/actor/role only — assert the
-    // token param is never appended to the fabric app URL.
+    // token param is never appended to the reference-client app URL.
     expect(body).not.toMatch(/index\.html[^'"`]*token/);
   });
 

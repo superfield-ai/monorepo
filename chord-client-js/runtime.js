@@ -4,9 +4,9 @@
 // runtime on Alpine.js + HTML <template>s, PRESERVING every framework-neutral
 // algorithm and every `window.__SF_*` global the Vamp harness asserts on. Only the
 // Lit/DOM RENDERING mechanics are rewritten (see primitives.js); the pure/isomorphic
-// core is REUSED VERBATIM via chord-runtime-js/ (dev-scout #70's fabric-independent
-// shared home — see chord/REFACTOR-PLAN.md "shared-module home"; today a thin
-// re-export of the still-unmoved fabric/*.js, until #74 relocates the real files):
+// core is REUSED VERBATIM via chord-runtime-js/ (dev-scout #70's framework-neutral
+// shared home — see chord/REFACTOR-PLAN.md "shared-module home"; #74 relocated the
+// real files here and retired the Lit client):
 //
 //   validator.js  — validateSpec + its 5 diagnostic kinds
 //   registry.js   — the 19 component names, 5 capabilities, NAV_INTENTS('open')
@@ -15,8 +15,8 @@
 //
 // The re-hosted (framework-neutral) ALGORITHMS below — selfHeal/repair/fallbackSpec,
 // the 3 capability impls, dispatch, memo(stableHash|viewport, limit 32), viewport,
-// pickSurface, error capture, publish — are lifted essentially as-is from
-// fabric/runtime.js. Alpine is the reactive HOST: the render loop runs inside an
+// pickSurface, error capture, publish — are lifted essentially as-is from the
+// retired Lit client's runtime module. Alpine is the reactive HOST: the render loop runs inside an
 // Alpine effect over $store.sf.tick, replacing Lit reactivity + the manual microtask
 // schedule; the primitives render in LIGHT DOM so the conformance probe sees the same
 // accessible tree it saw for the Lit client.

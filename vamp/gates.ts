@@ -2,7 +2,7 @@
 // PART B — deterministic completeness gates over a CAPTURED VARIANT.
 //
 // protocol §10 scoring stack, step 1 (cheapest / most objective first):
-//   schema valid (reuse fabric/validator.js) · 0 unresolved bindings ·
+//   schema valid (reuse chord-runtime-js/validator.js) · 0 unresolved bindings ·
 //   0 unknown components/actions · 0 console errors.
 // Fail => the variant is REJECTED before any judging (C8: a gate failure means the
 // variant cannot be "complete" no matter how it looks).
@@ -32,17 +32,17 @@ let _depsPromise: Promise<Deps> | undefined;
 
 /**
  * Load the deterministic-validation dependencies ONCE and cache them.
- * Reuses fabric/validator.js (the SAME validator the runtime self-heals with —
- * protocol §5, isomorphic browser+node) and fabric/schema.json + fabric/registry.js.
+ * Reuses chord-runtime-js/validator.js (the SAME validator the runtime self-heals with —
+ * protocol §5, isomorphic browser+node) and chord/schema.json + chord-runtime-js/registry.js.
  * The registry export shape is normalized defensively so this seam survives whether
- * fabric exports `registry`, a default, or a namespace.
+ * the module exports `registry`, a default, or a namespace.
  */
 export function loadDeps(): Promise<Deps> {
   if (!_depsPromise) {
     _depsPromise = (async () => {
       const [{ validateSpec }, registryMod, schemaText] = await Promise.all([
-        import('../fabric/validator.js'),
-        import('../fabric/registry.js'),
+        import('../chord-runtime-js/validator.js'),
+        import('../chord-runtime-js/registry.js'),
         readFile(new URL('../chord/schema.json', import.meta.url), 'utf8'),
       ]);
       const registry = (registryMod as any).registry ?? (registryMod as any).default ?? registryMod;
@@ -103,7 +103,7 @@ export async function runGates(variant: any, deps?: Deps) {
     id: 'schema-valid',
     pass: validation?.ok === true,
     detail: validation?.ok
-      ? 'spec validates against fabric/schema.json'
+      ? 'spec validates against chord-runtime-js/schema.json'
       : filterByKind(staticDiags, ['schema', 'version-skew']),
   };
 

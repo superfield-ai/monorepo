@@ -6,7 +6,7 @@
 //
 // Drives the flagship scenario (protocol §10, WP §10.3) deterministically:
 //   1. Boot the authoritative server (import { start } from ../../../server/index),
-//      which serves /fabric + /fixtures and holds shared session state seeded from
+//      which serves /chord-client-js + /fixtures and holds shared session state seeded from
 //      examples/markdown-editor/tests/fixtures/baseline.json + seed.json.
 //   2. Launch the long-lived harness (Playwright) and open TWO actors A, B as
 //      separate browser contexts bound to the SAME session (shared state flows A<->B).
@@ -24,7 +24,7 @@
 //
 // Constraints self-verified here: C8 (every completeness verdict is an executed
 // cross-actor assertion; exit-0 != tested), C9 (forced-failure degradation path),
-// plus it wires C3/C4/C5 gates and C13 (same fabric) by reusing the shared seams.
+// plus it wires C3/C4/C5 gates and C13 (same framework) by reusing the shared seams.
 
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL, fileURLToPath } from 'node:url';

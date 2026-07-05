@@ -1,37 +1,39 @@
 // test/capability-registry.test.ts — the normative capability registry (§7)
-// AND the single-source-of-truth drift guards for fabric's other hand-mirrored
-// normative vocabularies (issue #61).
+// AND the single-source-of-truth drift guards for the framework's other
+// hand-mirrored normative vocabularies (issue #61).
 //
-// Offline, no browser, no server. Proves fabric/capabilities.json is the machine-
-// checkable capability registry docs/protocol.md §7 promises, and that every place
-// capability knowledge lives in the repo is provably consistent with that one
+// Offline, no browser, no server. Proves chord-runtime-js/capabilities.json is the
+// machine-checkable capability registry docs/protocol.md §7 promises, and that every
+// place capability knowledge lives in the repo is provably consistent with that one
 // artifact:
-//   - fabric/registry.js CAPABILITIES (the isomorphic mirror the validator consumes),
+//   - chord-runtime-js/registry.js CAPABILITIES (the isomorphic mirror the validator consumes),
 //   - studio/server-ext.ts GATED_CAPABILITIES + INTENT_CAPABILITY (token gating + the
 //     intent-capability matrix),
 //   - server/session.ts OP_CAPABILITY (wire op -> required capability).
 //
 // It ALSO guards the three other normative vocabularies that were hand-copied
-// across 2-4 fabric artifacts with no drift test (issue #61 — asymmetric with the
+// across 2-4 shared artifacts with no drift test (issue #61 — asymmetric with the
 // capability registry that #20 already guarded):
-//   - the component/primitive enum: fabric/registry.js COMPONENTS keys vs
-//     fabric/schema.json $defs.componentName.enum,
-//   - the banned control-flow keys: fabric/runtime.js repair() BANNED vs
-//     fabric/schema.json $defs.safeKey.not.enum vs $defs.node.not.anyOf,
-//   - the runtime major version: fabric/compat.js RUNTIME_VERSION vs
-//     fabric/schema.json properties.runtimeVersion.enum,
-//   - the runtime capability IMPLEMENTATIONS: fabric/runtime.js CAPABILITIES keys
+//   - the component/primitive enum: chord-runtime-js/registry.js COMPONENTS keys vs
+//     chord-runtime-js/schema.json $defs.componentName.enum,
+//   - the banned control-flow keys: chord-client-js/runtime.js repair() BANNED vs
+//     chord-runtime-js/schema.json $defs.safeKey.not.enum vs $defs.node.not.anyOf,
+//   - the runtime major version: chord-runtime-js/compat.js RUNTIME_VERSION vs
+//     chord-runtime-js/schema.json properties.runtimeVersion.enum,
+//   - the runtime capability IMPLEMENTATIONS: chord-client-js/runtime.js CAPABILITIES keys
 //     vs the non-studio registered tokens (a registered non-studio capability that
 //     the runtime cannot dispatch would render 'unknown-capability' at runtime).
 //
-// Why parse JS source text for runtime.js: fabric/runtime.js imports
-// ./primitives/index.js (custom elements) and is NOT import-free/no-DOM, so it
+// Why parse JS source text for runtime.js: chord-client-js/runtime.js imports
+// ./primitives.js (custom elements / DOM) and is NOT import-free/no-DOM, so it
 // cannot be imported into this node/offline suite the way registry.js and
 // compat.js (both isomorphic) can. Following the same #20 pattern — keep the
 // canonical literal where the import-free/no-DOM contract requires it, and make
 // divergence RED with an executed set-equality test — the runtime.js literals are
 // read from disk with plain parsers. compat.js and registry.js ARE isomorphic, so
-// their canonical values are imported directly.
+// their canonical values are imported directly. (Before #74 retired the Lit client's
+// directory, this same guard read the Lit runtime module — the reference client's
+// runtime.js now carries the identical BANNED/CAPABILITIES structures asserted below.)
 //
 // Loud-skip: there is no skip path. Every artifact is read from disk (plain
 // JSON.parse / plain source parse) or imported; if any is missing or malformed the
@@ -40,8 +42,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 
-import * as registry from '../fabric/registry.js';
-import { RUNTIME_VERSION } from '../fabric/compat.js';
+import * as registry from '../chord-runtime-js/registry.js';
+import { RUNTIME_VERSION } from '../chord-runtime-js/compat.js';
 import { GATED_CAPABILITIES, INTENT_CAPABILITY } from '../studio/server-ext';
 import { OP_CAPABILITY } from '../server/session';
 
@@ -56,7 +58,7 @@ function setsEqual<T>(a: Iterable<T>, b: Iterable<T>): boolean {
   return true;
 }
 
-// The capability token pattern the schema enforces (fabric/schema.json $defs.capability).
+// The capability token pattern the schema enforces (chord-runtime-js/schema.json $defs.capability).
 const CAPABILITY_PATTERN = /^[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*$/;
 
 interface CapabilityEntry {
@@ -72,14 +74,14 @@ let tokens: string[];
 
 beforeAll(async () => {
   // Plain JSON.parse loadability — exactly what an independent client in any
-  // language does after GET /fabric/capabilities.json.
-  const raw = (await readFile(new URL('../fabric/capabilities.json', import.meta.url))).toString();
+  // language does after GET /chord-runtime-js/capabilities.json.
+  const raw = (await readFile(new URL('../chord-runtime-js/capabilities.json', import.meta.url))).toString();
   artifact = JSON.parse(raw);
   entries = artifact.capabilities as CapabilityEntry[];
   tokens = entries.map((e) => e.token);
 });
 
-describe('fabric/capabilities.json — shape', () => {
+describe('chord-runtime-js/capabilities.json — shape', () => {
   it('parses with plain JSON.parse into a versioned registry with a capabilities array', () => {
     expect(typeof artifact).toBe('object');
     expect(artifact.registryVersion).toBe('1');
@@ -104,7 +106,7 @@ describe('fabric/capabilities.json — shape', () => {
   });
 });
 
-describe('fabric/capabilities.json — sync with fabric/registry.js CAPABILITIES', () => {
+describe('chord-runtime-js/capabilities.json — sync with chord-runtime-js/registry.js CAPABILITIES', () => {
   it('the token set is EXACTLY equal to registry CAPABILITIES (no extra, no missing)', () => {
     // Set-equality — the scout-recorded drift guard (issue #29 seam). registry.js keeps
     // CAPABILITIES a literal Set to stay import-free/isomorphic; this test is what makes
@@ -116,7 +118,7 @@ describe('fabric/capabilities.json — sync with fabric/registry.js CAPABILITIES
   });
 });
 
-describe('fabric/capabilities.json — consistency with the server capability surfaces', () => {
+describe('chord-runtime-js/capabilities.json — consistency with the server capability surfaces', () => {
   const registered = (t: string) => tokens.includes(t);
 
   it('every GATED_CAPABILITIES token is a registered entry', () => {
@@ -153,7 +155,7 @@ describe('fabric/capabilities.json — consistency with the server capability su
 // trivially green).
 // ---------------------------------------------------------------------------
 
-// The fabric artifacts, read as raw text/JSON with plain parsers (no runtime import
+// The shared artifacts, read as raw text/JSON with plain parsers (no runtime import
 // for the non-isomorphic runtime.js — see the header note).
 let schemaJson: any;
 let runtimeSrc: string;
@@ -176,9 +178,9 @@ function extractRuntimeCapabilityImpls(src: string): string[] {
 
 beforeAll(async () => {
   schemaJson = JSON.parse(
-    (await readFile(new URL('../fabric/schema.json', import.meta.url))).toString(),
+    (await readFile(new URL('../chord-runtime-js/schema.json', import.meta.url))).toString(),
   );
-  runtimeSrc = (await readFile(new URL('../fabric/runtime.js', import.meta.url))).toString();
+  runtimeSrc = (await readFile(new URL('../chord-client-js/runtime.js', import.meta.url))).toString();
 });
 
 describe('#61 — component/primitive enum: registry.js COMPONENTS == schema.json componentName.enum', () => {
@@ -286,49 +288,50 @@ describe('#61 — runtime capability implementations cover every non-studio regi
 });
 
 // ---------------------------------------------------------------------------
-// #61 (extended by #76) — chord/ vs fabric/ normative-artifact drift guard.
+// #61 (extended by #76, updated by #74) — chord/ vs chord-runtime-js/
+// normative-artifact drift guard.
 //
 // The Chord/Vamp refactor promotes chord/schema.json + chord/capabilities.json to
 // the normative homes (D1) and repoints the RUNTIME consumers at them — the
 // validator gate (vamp/gates.ts reads ../chord/schema.json), the runtime clients
-// (fabric/runtime.js + chord-client-js/runtime.js fetch /chord/schema.json), and
-// chord-server-ts (loads chord/capabilities.json and advertises GET /chord/*.json).
-// But the #61 single-source-of-truth guards above cross-check registry.js/compat.js
-// against the fabric/ copies. Until fabric/ is retired (REFACTOR-PLAN phase 4/final
-// cleanup) the two copies coexist, so without this guard a registry change would
-// keep fabric/*.json in sync (guard-forced) while chord/*.json silently went stale —
-// and the runtime would then enforce a STALE schema/registry with no CI signal. This
-// asserts the two copies are byte-identical, so the #61 guards transitively cover the
-// chord/ copies the runtime actually consumes. Same pattern: a real equality assertion
-// plus a load-bearing negative meta-assertion.
+// (chord-client-js/runtime.js fetches /chord/schema.json), and chord-server-ts (loads
+// chord/capabilities.json and advertises GET /chord/*.json). But the #61
+// single-source-of-truth guards above cross-check registry.js/compat.js against the
+// chord-runtime-js/ copies (relocated from fabric/ by #74, which retired the Lit
+// client). Without this guard a registry change would keep chord-runtime-js/*.json in
+// sync (guard-forced) while chord/*.json silently went stale — and the runtime would
+// then enforce a STALE schema/registry with no CI signal. This asserts the two copies
+// are byte-identical, so the #61 guards transitively cover the chord/ copies the
+// runtime actually consumes. Same pattern: a real equality assertion plus a
+// load-bearing negative meta-assertion.
 // ---------------------------------------------------------------------------
-describe('#76 — chord/ normative artifacts are byte-identical to their fabric/ source', () => {
-  let fabricSchema: string;
+describe('#76 — chord/ normative artifacts are byte-identical to their chord-runtime-js/ source', () => {
+  let runtimeSchema: string;
   let chordSchema: string;
-  let fabricCaps: string;
+  let runtimeCaps: string;
   let chordCaps: string;
 
   beforeAll(async () => {
-    fabricSchema = (await readFile(new URL('../fabric/schema.json', import.meta.url))).toString();
+    runtimeSchema = (await readFile(new URL('../chord-runtime-js/schema.json', import.meta.url))).toString();
     chordSchema = (await readFile(new URL('../chord/schema.json', import.meta.url))).toString();
-    fabricCaps = (await readFile(new URL('../fabric/capabilities.json', import.meta.url))).toString();
+    runtimeCaps = (await readFile(new URL('../chord-runtime-js/capabilities.json', import.meta.url))).toString();
     chordCaps = (await readFile(new URL('../chord/capabilities.json', import.meta.url))).toString();
   });
 
-  it('chord/schema.json === fabric/schema.json (byte-for-byte)', () => {
-    expect(fabricSchema.length).toBeGreaterThan(0);
-    expect(chordSchema).toBe(fabricSchema);
+  it('chord/schema.json === chord-runtime-js/schema.json (byte-for-byte)', () => {
+    expect(runtimeSchema.length).toBeGreaterThan(0);
+    expect(chordSchema).toBe(runtimeSchema);
   });
 
-  it('chord/capabilities.json === fabric/capabilities.json (byte-for-byte)', () => {
-    expect(fabricCaps.length).toBeGreaterThan(0);
-    expect(chordCaps).toBe(fabricCaps);
+  it('chord/capabilities.json === chord-runtime-js/capabilities.json (byte-for-byte)', () => {
+    expect(runtimeCaps.length).toBeGreaterThan(0);
+    expect(chordCaps).toBe(runtimeCaps);
   });
 
   it('is load-bearing: a one-character drift between the copies is reported UNEQUAL', () => {
     // Proves the equality assertions above are not trivially green — mutating either
     // copy by a single byte must be reported as a mismatch (both directions).
-    expect(chordSchema + ' ').not.toBe(fabricSchema);
-    expect(chordCaps.slice(1)).not.toBe(fabricCaps);
+    expect(chordSchema + ' ').not.toBe(runtimeSchema);
+    expect(chordCaps.slice(1)).not.toBe(runtimeCaps);
   });
 });

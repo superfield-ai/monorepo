@@ -66,7 +66,7 @@ describe('remapped back-links cite the correct current sections', () => {
     // The /ws transport / frame protocol lives at docs/protocol.md §8 (was "§5").
     // Representative transport-facing modules must cite protocol §8 (or its §8.x
     // sub-sections) and must NOT retain the pre-#19 marker.
-    for (const rel of ['fabric/store.js', 'server/session.ts', 'server/index.ts']) {
+    for (const rel of ['chord-runtime-js/store.js', 'server/session.ts', 'server/index.ts']) {
       const src = read(rel);
       expect(src, `${rel} should cite the current transport section`).toMatch(/protocol §8/);
       expect(src, `${rel} must not retain the deleted-doc marker`).not.toContain(MARKER);
@@ -75,7 +75,7 @@ describe('remapped back-links cite the correct current sections', () => {
 
   it('validation backlinks point at protocol §5', () => {
     // The validation contract lives at docs/protocol.md §5 (was "§3").
-    for (const rel of ['fabric/validator.js', 'test/validator.test.ts']) {
+    for (const rel of ['chord-runtime-js/validator.js', 'test/validator.test.ts']) {
       const src = read(rel);
       expect(src, `${rel} should cite the current validation section`).toMatch(/protocol §5/);
       expect(src, `${rel} must not retain the deleted-doc marker`).not.toContain(MARKER);

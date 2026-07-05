@@ -167,7 +167,7 @@ export class Session {
   // (`session.variants`, `session.grades`, `session.summary`, `session.tasks`;
   // protocol §3.3 "into session state"). They are NOT vocabulary/schema (no new
   // component, capability, or spec key) and add no wire FRAME type: the client
-  // store already consumes exactly these keys off a `state` frame (fabric/store.js
+  // store already consumes exactly these keys off a `state` frame (chord-runtime-js/store.js
   // `_mergeState`). Seeding + broadcasting them here simply completes that existing
   // session-state contract so an operator-console spec's `session.*` binds RESOLVE
   // online (else the C4 "0 unresolved bindings" gate fails). Deterministically
@@ -259,7 +259,7 @@ export class Session {
    * collections a spec binds by path (`documents`/`nav` plus the additive
    * `variants`/`grades`/`summary`/`tasks` the Operator Console binds — protocol
    * §3.3 "into session state"). The client store reads exactly these keys
-   * (fabric/store.js `_mergeState`); projects that seed none broadcast empty ones,
+   * (chord-runtime-js/store.js `_mergeState`); projects that seed none broadcast empty ones,
    * so behaviour is unchanged where they are unused.
    */
   snapshot() {
@@ -390,7 +390,7 @@ export class Session {
   // and is never re-derived from this spec, so a spec-op cannot widen who may
   // mutate. The widened claims may change what a client *attempts*; the server
   // still denies it. Deep schema validation/repair/fallback is intentionally the
-  // runtime's job (C9, fabric/validator.js) — doing it here would suppress the
+  // runtime's job (C9, chord-runtime-js/validator.js) — doing it here would suppress the
   // forced-failure degradation path, which depends on the server accepting an
   // invalid spec so the runtime can degrade it to a polymorphic default.
   #applySpecOp(client: Client, msg: any): boolean {

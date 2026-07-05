@@ -1,11 +1,12 @@
 // server/index.ts
 //
 // Boots the authoritative shared-state service (protocol §8):
-//   1. A static file server for the no-build browser runtime. It serves /fabric
-//      and /node_modules with correct MIME types, and crucially an ES-module
-//      content-type (text/javascript) for .js so the browser can `import "lit"`,
-//      `import "ajv"` etc. via the import map declared in fabric/index.html. The
-//      active project's fixtures are served under /fixtures (architecture §1.1, C16).
+//   1. A static file server for the no-build browser runtime. It serves
+//      /chord-client-js and /node_modules with correct MIME types, and crucially an
+//      ES-module content-type (text/javascript) for .js so the browser can
+//      `import "alpinejs"` etc. via the import map declared in
+//      chord-client-js/index.html. The active project's fixtures are served under
+//      /fixtures (architecture §1.1, C16).
 //   2. A WebSocket endpoint (ws) on the SAME port, reached by HTTP `upgrade` at
 //      path `/ws`. Every WS connection is a session actor; ops are routed to the
 //      authoritative `SessionHub` (server/session.ts) which broadcasts state.
@@ -38,16 +39,16 @@ const DEFAULT_PROJECT_DIR = path.join(PROJECT_ROOT, 'examples', 'markdown-editor
 
 // Only these top-level directories are ever served as static roots (architecture §1.1).
 // The active project's fixtures are served separately under /fixtures.
-// `chord-client-js` is the Phase-4 Alpine reference client (chord/REFACTOR-PLAN.md);
-// it is served alongside the retiring Lit `fabric/` client until fabric is removed.
-// `chord-runtime-js` is the dev-scout (#70) fabric-independent shared home for the
-// four framework-neutral modules (store/validator/registry/compat) — a served root
-// so chord-client-js/runtime.js's `../chord-runtime-js/*.js` relative import
-// resolves in the browser exactly like its old `../fabric/*.js` import did.
-const STATIC_ROOTS = ['fabric', 'chord', 'chord-client-js', 'chord-runtime-js', 'node_modules'];
+// `chord-client-js` is the Phase-4 Alpine reference client (chord/REFACTOR-PLAN.md) —
+// the served reference client now that the Lit `fabric/` client is retired (#74).
+// `chord-runtime-js` is the fabric-independent shared home (dev-scout #70, relocated
+// by #74) for the four framework-neutral modules (store/validator/registry/compat) —
+// a served root so chord-client-js/runtime.js's `../chord-runtime-js/*.js` relative
+// import resolves in the browser.
+const STATIC_ROOTS = ['chord', 'chord-client-js', 'chord-runtime-js', 'node_modules'];
 
 // Extension -> Content-Type. .js MUST be an ES-module-loadable type so the
-// import map in fabric/index.html resolves bare specifiers in the browser.
+// import map in chord-client-js/index.html resolves bare specifiers in the browser.
 const MIME: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -146,7 +147,7 @@ function resolveMountPath(pathname: string, mount: StaticMount): string | null {
 // dev-scout #31 seam (Service-Worker scope/serving, #28 / C11): RESOLVED decision
 // (see examples/operator-console/SEAMS.md, mirrored on issue #28): #28 serves
 // `sw.js` from the site ROOT via a dedicated route so it gets default root scope
-// and can control /fabric, /fixtures, and /node_modules WITHOUT a
+// and can control /chord-client-js, /fixtures, and /node_modules WITHOUT a
 // `Service-Worker-Allowed` header and WITHOUT widening the STATIC_ROOTS traversal
 // guards above — the root route reads one known file, no path-traversal surface.
 // serveFile (and its `Cache-Control: no-cache`) stays unchanged; this comment
@@ -200,7 +201,7 @@ async function handleStatic(
 
   // Convenience routes.
   if (pathname === '/' || pathname === '') {
-    res.writeHead(302, { Location: '/fabric/index.html' });
+    res.writeHead(302, { Location: '/chord-client-js/index.html' });
     res.end();
     return;
   }

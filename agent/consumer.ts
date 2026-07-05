@@ -11,9 +11,9 @@
 // the phase scout (issue #30). Two issues bind it:
 //
 //   - #24 (this file) IMPLEMENTS the bodies against the real server core over /ws,
-//     REUSING fabric/store.js (transport, join frame, authoritative `state` merge,
-//     `resolve(path)`, and the additive `result` event/`results` buffer seam) and
-//     fabric/validator.js (isomorphic diagnostics) UNCHANGED in semantics.
+//     REUSING chord-runtime-js/store.js (transport, join frame, authoritative `state`
+//     merge, `resolve(path)`, and the additive `result` event/`results` buffer seam)
+//     and chord-runtime-js/validator.js (isomorphic diagnostics) UNCHANGED in semantics.
 //   - #25 (MCP profile server) ADAPTS this surface: its `observe` tool returns the
 //     same §6.1 `AbstractObservation` shape, and its `apply-action`/`emit-spec`
 //     tools route through the same capability-intent path. #25 must NOT re-define a
@@ -41,11 +41,9 @@
 import { readFileSync } from 'node:fs';
 import { WebSocket as NodeWebSocket } from 'ws';
 
-// dev-scout (#70) seam: imported from chord-runtime-js/, the fabric-independent
-// shared home decided in chord/REFACTOR-PLAN.md ("shared-module home") — not from
-// `fabric/` directly, since `fabric/` is scheduled for retirement (#74). Today
-// chord-runtime-js/*.js is a thin re-export of the still-unmoved fabric/*.js; #74
-// performs the actual file relocation.
+// dev-scout (#70) seam, completed by #74: imported from chord-runtime-js/, the
+// framework-neutral shared home decided in chord/REFACTOR-PLAN.md ("shared-module
+// home") — the Lit client's directory (which held these modules pre-#74) is retired.
 import { Store } from '../chord-runtime-js/store.js';
 import { validateSpec } from '../chord-runtime-js/validator.js';
 import * as registry from '../chord-runtime-js/registry.js';
@@ -56,7 +54,7 @@ type Spec = Record<string, any>;
 
 /**
  * A shared-validator diagnostic (docs/protocol.md §5 / §6.1). The exact
- * `{ kind, message, path }` triple fabric/validator.js emits, plus any captured
+ * `{ kind, message, path }` triple chord-runtime-js/validator.js emits, plus any captured
  * runtime errors. `path` is optional (some diagnostics are document-scoped).
  */
 export interface Diagnostic {
@@ -68,7 +66,7 @@ export interface Diagnostic {
 /**
  * An observed capability / action RESULT (docs/protocol.md §6.1, §6.3). This is
  * the non-console surfacing of what the browser store today only `console.warn`s
- * — see the additive `result` event seam in fabric/store.js. A result is evidence
+ * — see the additive `result` event seam in chord-runtime-js/store.js. A result is evidence
  * of the server's authoritative verdict on an invoked action (C6): the effect is
  * proven by the subsequent authoritative `state` broadcast, never by this record
  * alone.
@@ -123,7 +121,7 @@ export interface RoleAction {
   capability: string;
 }
 
-/** Options for constructing a headless consumer (mirrors the fabric/store.js join fields). */
+/** Options for constructing a headless consumer (mirrors the chord-runtime-js/store.js join fields). */
 export interface HeadlessConsumerOpts {
   session?: string;
   actor?: string;
@@ -159,7 +157,7 @@ export function emptyObservation(): AbstractObservation {
 }
 
 // Wire op a declared action's capability maps to — the SAME mapping the browser
-// runtime dispatches through (fabric/runtime.js CAPABILITIES) and the server
+// runtime dispatches through (chord-client-js/runtime.js CAPABILITIES) and the server
 // authorises (server/session.ts OP_CAPABILITY). A headless consumer emits the
 // identical intents; the server is the sole authority (C6).
 //   entity.save    -> doc-op   (mutate a document field)
@@ -171,21 +169,21 @@ const CAPABILITY_WIRE_OP: Record<string, 'doc-op' | 'nav' | 'promote'> = {
   'surface.promote': 'promote',
 };
 
-// The shared spec schema (fabric/schema.json) the isomorphic validator structurally
-// checks against — the SAME artifact the browser runtime self-heals with and the
-// eval gates use. Loaded once from disk (Node module; no browser fetch).
+// The shared spec schema (chord-runtime-js/schema.json) the isomorphic validator
+// structurally checks against — the SAME artifact the browser runtime self-heals with
+// and the eval gates use. Loaded once from disk (Node module; no browser fetch).
 const SCHEMA: Spec = JSON.parse(
-  readFileSync(new URL('../fabric/schema.json', import.meta.url), 'utf8'),
+  readFileSync(new URL('../chord-runtime-js/schema.json', import.meta.url), 'utf8'),
 );
 
 /**
  * HeadlessConsumer — a conformant §13 consumer that binds the spec directly over
  * /ws (entities, actions, roles, state) WITHOUT rendering.
  *
- * Reuse contract (fabric/* unchanged in semantics):
- *   - fabric/store.js     — transport, join frame, authoritative `state` merge, bind
+ * Reuse contract (chord-runtime-js/* unchanged in semantics):
+ *   - chord-runtime-js/store.js     — transport, join frame, authoritative `state` merge, bind
  *                           `resolve(path)`, and the additive `result` event seam.
- *   - fabric/validator.js — isomorphic diagnostics for `observe().diagnostics`.
+ *   - chord-runtime-js/validator.js — isomorphic diagnostics for `observe().diagnostics`.
  */
 export class HeadlessConsumer {
   readonly session: string;
@@ -233,7 +231,7 @@ export class HeadlessConsumer {
         '[agent/consumer] connect() requires an explicit wsUrl (no DOM/location in Node)',
       );
     }
-    // The store's options are inferred from fabric/store.js (untyped JS), whose
+    // The store's options are inferred from chord-runtime-js/store.js (untyped JS), whose
     // null-defaulted fields (wsUrl/seedRef/token) infer a `null`-only type; the
     // cast passes the real string values without weakening this module's own types.
     const store = new Store({
@@ -350,7 +348,7 @@ export class HeadlessConsumer {
 
   /**
    * Resolve a spec bind path against session state with NO DOM (C4), delegating to
-   * fabric/store.js `resolve(path)` unchanged. `undefined` => unresolved (the
+   * chord-runtime-js/store.js `resolve(path)` unchanged. `undefined` => unresolved (the
    * runtime would emit a missing-binding diagnostic). Honest `undefined` when
    * un-joined.
    */

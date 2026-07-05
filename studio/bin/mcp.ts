@@ -23,8 +23,8 @@ import { join, isAbsolute, resolve } from 'node:path';
 import { SessionHub } from '../../server/hub';
 import { createStudioExt } from '../server-ext';
 import { McpProfileServer, serveStdio } from '../mcp-server';
-// fabric/ stays JS (no build step) — keep the .js extension on this import.
-import * as registry from '../../fabric/registry.js';
+// chord-runtime-js/ stays JS (no build step) — keep the .js extension on this import.
+import * as registry from '../../chord-runtime-js/registry.js';
 
 // Repo root: studio/bin/ -> ../../ is the repo root.
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -42,7 +42,7 @@ function main(): void {
   const projectArg = env('SF_MCP_PROJECT', 'examples/markdown-editor');
   const projectDir = isAbsolute(projectArg) ? projectArg : resolve(REPO_ROOT, projectArg);
   const fixturesDir = join(projectDir, 'tests', 'fixtures');
-  const schemaPath = join(REPO_ROOT, 'fabric', 'schema.json');
+  const schemaPath = join(REPO_ROOT, 'chord-runtime-js', 'schema.json');
 
   // The token the STUDIO gated this session with (registerToken) — makes the session
   // tokened so a privileged join must authenticate (§8.3).

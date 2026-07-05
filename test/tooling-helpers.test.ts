@@ -183,7 +183,7 @@ describe('studio.urlsFor', () => {
     expect(urlsFor('192.168.1.10', 8080, 'sess', 'secrettok')).toEqual({
       live: 'http://192.168.1.10:8080/studio/app.html?session=sess&actor=you&token=secrettok',
       watch: 'http://192.168.1.10:8080/studio/watch.html?session=sess',
-      preview: 'http://192.168.1.10:8080/fabric/index.html?session=sess&actor=you&role=viewer',
+      preview: 'http://192.168.1.10:8080/chord-client-js/index.html?session=sess&actor=you&role=viewer',
     });
   });
 });

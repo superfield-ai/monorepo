@@ -124,7 +124,7 @@ const INTENT_TYPES = new Set<StudioIntentType>(['chat', 'steer', 'annotate', 'co
 //   studio.steer   -> chat/annotate/steer the agent (reviewer/operator side-channel)
 //   studio.publish -> commit a steered preview as the version of record (operator)
 // Exported so the capability-registry sync test (test/capability-registry.test.ts)
-// can assert these tokens are registered in fabric/capabilities.json and that each
+// can assert these tokens are registered in chord-runtime-js/capabilities.json and that each
 // registry entry's `privileged` flag agrees with GATED membership (the normative
 // registry is the source of record; this list must stay consistent with it).
 export const GATED_CAPABILITIES = ['entity.save', 'studio.steer', 'studio.publish'];

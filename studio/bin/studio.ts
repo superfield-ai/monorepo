@@ -31,9 +31,9 @@ import { startScreencast } from '../../vamp/screencast';
 import { resolvePrompt, generateSpec } from '../../agent/driver';
 import { runAgentStream } from '../../agent/llm-cli';
 import { publishFixture } from '../../agent/publish';
-// fabric/ stays JS (no build step) — keep the .js extension on these imports.
-import { validateSpec } from '../../fabric/validator.js';
-import * as registry from '../../fabric/registry.js';
+// chord-runtime-js/ stays JS (no build step) — keep the .js extension on these imports.
+import { validateSpec } from '../../chord-runtime-js/validator.js';
+import * as registry from '../../chord-runtime-js/registry.js';
 
 // Repo root: studio/bin/ -> ../../ is the repo root.
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -105,7 +105,7 @@ export function urlsFor(host: string, port: number, session: string, token: stri
   return {
     live: `${origin}/studio/app.html?session=${session}&actor=you&token=${token}`,
     watch: `${origin}/studio/watch.html?session=${session}`,
-    preview: `${origin}/fabric/index.html?session=${session}&actor=you&role=viewer`,
+    preview: `${origin}/chord-client-js/index.html?session=${session}&actor=you&role=viewer`,
   };
 }
 
@@ -425,7 +425,7 @@ async function main(): Promise<void> {
 
   // 4. Load the framework schema + the active project's baseline/seed fixtures (shared
   //    by every session — one active project per studio run, §1).
-  const schema = JSON.parse(await readFile(join(REPO_ROOT, 'fabric', 'schema.json'), 'utf8'));
+  const schema = JSON.parse(await readFile(join(REPO_ROOT, 'chord-runtime-js', 'schema.json'), 'utf8'));
   const fixturesDir = join(projectDir, 'tests', 'fixtures');
   const baseSpec = JSON.parse(await readFile(join(fixturesDir, 'baseline.json'), 'utf8'));
   const seed = JSON.parse(await readFile(join(fixturesDir, 'seed.json'), 'utf8'));

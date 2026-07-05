@@ -4,7 +4,7 @@
 //
 // It boots the REFERENCE CHORD SERVER — chord-server-ts's own `start`/`startChordServer`
 // bin export, NOT `server/index` — with the flagship Markdown-editor project, launches
-// the Harness (headless Chromium) with the reference fabric client, and drives the
+// the Harness (headless Chromium) with the reference chord-client-js client, and drives the
 // SAME cross-actor journeys proven in test/conformance-runner.test.ts. For each flagship
 // a–e vector (baseline, nav-surface, invalid-nav) it derives the semantic observation
 // from the live browser journey and asserts gradeObservation(observed, expected).pass.

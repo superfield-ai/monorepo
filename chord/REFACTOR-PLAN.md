@@ -18,9 +18,10 @@ passes the suite. This is why the suite is built before either server.
 | `chord-server-ts/` | Reference TypeScript server (clean refactor of today's `server/`). | server |
 | `chord-server-rs/` | Independent Rust server + validator, passing the SAME suite. | server |
 | `chord-client-js/` | Alpine.js + HTML-templates client. **Replaces the retired Lit `fabric/`.** | client |
+| `chord-runtime-js/` | Framework-neutral shared home for `store.js`/`validator.js`/`registry.js`/`compat.js` (+ `schema.json`/`capabilities.json`), relocated from `fabric/` by #74. | runtime |
 | `vamp/` | The agent UI-testing harness + conformance runner (renamed from `testkit/`). | tooling |
 | `examples/` | Products built on the protocol; each carries its fixtures, prompt, scenario. | unchanged |
-| `fabric/` | The retired Lit reference client. **RETIRED once `chord-client-js` reaches parity** (phase 4). | retiring |
+| `fabric/` | The retired Lit reference client. **RETIRED** (issue #74, phase 4 exit). | retired |
 
 ## Resolved decisions
 
@@ -57,18 +58,19 @@ passes the suite. This is why the suite is built before either server.
 The Phase-5 dev-scout (issue #70) cut the seams the phase's five downstream issues
 (#71-#75) needed to proceed in parallel without conflicting. Three resolutions:
 
-- **D7 — shared-module home.** The four framework-neutral modules (`store.js`,
-  `validator.js`, `registry.js`, `compat.js`) get a fabric-independent stable home
-  at `chord-runtime-js/`. `chord-client-js/runtime.js` and `agent/consumer.ts` now
-  import from `chord-runtime-js/` instead of `fabric/` directly; `server/index.ts`
-  `STATIC_ROOTS` serves it so the browser-side relative import still resolves.
-  Today `chord-runtime-js/*.js` is a thin re-export of the still-unmoved
-  `fabric/*.js` (byte-identical semantics, zero behaviour change) — every OTHER
+- **D7 — shared-module home (relocation complete, #74).** The four
+  framework-neutral modules (`store.js`, `validator.js`, `registry.js`,
+  `compat.js`, plus their data deps `schema.json`/`capabilities.json`) now live at
+  their fabric-independent stable home, `chord-runtime-js/`. `chord-client-js/
+  runtime.js` and `agent/consumer.ts` import from `chord-runtime-js/`; every OTHER
   importer (`studio/*`, `testkit/gates.ts`, the store/validator/consumer-seam/
-  capability-registry tests) keeps importing `fabric/*.js` unchanged. Issue #74
-  ("retire fabric/") performs the actual file relocation into this home, repoints
-  those remaining importers, then deletes the Lit-only files (`fabric/runtime.js`,
-  `fabric/index.html`, `fabric/primitives/`).
+  capability-registry tests) was repointed there too. `server/index.ts`
+  `STATIC_ROOTS` serves it (and no longer serves `fabric`) so the browser-side
+  relative import resolves, and the served-client redirect + `testkit/harness.ts`
+  default `clientPath` now point at `/chord-client-js/index.html`. Issue #74
+  ("retire fabric/") performed this relocation and then deleted the Lit-only files
+  (`fabric/runtime.js`, `fabric/index.html`, `fabric/primitives/`) and their
+  Lit-only tests — `fabric/` no longer exists in the tree.
 - **D8 — Vamp runner `--endpoint`/`--vectors` contract.** `testkit/
   conformance-runner.ts` gains a `--endpoint <ws-url>` CLI flag alongside the
   existing `--vectors <dir>` flag — the external-endpoint seam #72 (grading
@@ -118,12 +120,13 @@ to the final cleanup phase** rather than done here. `chord-server-ts` is proven
 conformant by `chord-server-ts/tests/conformance.test.ts`, which boots it through the
 flagship vectors. **Exit:** passes the full conformance suite.
 
-### Phase 4 — `chord-client-js` on Alpine, retire `fabric/`
+### Phase 4 — `chord-client-js` on Alpine, retire `fabric/` *(done, #74)*
 Build `chord-client-js` on Alpine.js + HTML templates, **preserving all
 framework-neutral logic** (store, validator, registry semantics) **and the `__SF_*`
 globals** the harness depends on. Once it reaches parity, **RETIRE `fabric/`**.
 **Exit:** `chord-client-js` passes the same conformance suite the reference client
-passed; `fabric/` removed.
+passed; `fabric/` removed (#74 relocated its four framework-neutral modules to
+`chord-runtime-js/` and deleted the Lit-only rendering code).
 
 ### Phase 5 — `chord-server-rs` + rename/cleanup
 Build `chord-server-rs` as an independent Rust validator + server (axum +
@@ -151,19 +154,21 @@ cross-actor assertions returning `{ pass, evidence }` against the frozen vectors
 ## Summary
 
 - Renames protocol → Chord, harness → Vamp; extracts the contract into `chord/`;
-  replaces retired Lit `fabric/` with Alpine `chord-client-js`.
+  replaces retired Lit `fabric/` with Alpine `chord-client-js` (done, #74).
 - Target layout: `chord/` (contract, no code), `chord-server-ts/`,
-  `chord-server-rs/`, `chord-client-js/`, `vamp/` (was `testkit/`), `examples/`
-  (unchanged), `fabric/` (retired at phase 4).
+  `chord-server-rs/`, `chord-client-js/`, `chord-runtime-js/` (the framework-neutral
+  shared modules relocated from `fabric/`), `vamp/` (was `testkit/`), `examples/`
+  (unchanged), `fabric/` (retired at phase 4, #74).
 - Decisions: D1 capabilities normative (+ reconcile protocol.md §7/§11); D2
   verdict-level conformance; D3 Rust = axum + tokio-tungstenite; D4 build the suite
-  before either server; D5 renames + doc reconciliation in scope; D6 `chord-server-ts`
-  built additively (reuses the pure core, `server/` left untouched for testkit/studio,
-  its retirement deferred to final cleanup; conformance proven by
-  `chord-server-ts/tests/conformance.test.ts` booting the flagship vectors); D7-D9
-  (dev-scout #70) shared-module home `chord-runtime-js/`, the Vamp runner
-  `--endpoint`/`--vectors` contract (stubbed), and the `testkit/`→`vamp/` rename
-  sequenced strictly after #62.
+  before either server; D5 renames + doc reconciliation in scope (fabric/ retirement
+  done, #74); D6 `chord-server-ts` built additively (reuses the pure core, `server/`
+  left untouched for testkit/studio, its retirement deferred to final cleanup;
+  conformance proven by `chord-server-ts/tests/conformance.test.ts` booting the
+  flagship vectors); D7-D9 (dev-scout #70) shared-module home `chord-runtime-js/`
+  (relocation completed by #74), the Vamp runner `--endpoint`/`--vectors` contract
+  (stubbed), and the `testkit/`→`vamp/` rename sequenced strictly after #62.
 - Phases: (1) freeze `chord/` *(this phase)*; (2) Vamp runner + record vectors; (3)
-  `chord-server-ts`; (4) `chord-client-js` + retire `fabric/`; (5) `chord-server-rs`
-  + rename/cleanup. Every phase exits by passing the conformance suite.
+  `chord-server-ts`; (4) `chord-client-js` + retire `fabric/` *(done, #74)*; (5)
+  `chord-server-rs` + rename/cleanup. Every phase exits by passing the conformance
+  suite.

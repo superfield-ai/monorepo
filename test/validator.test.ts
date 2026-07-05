@@ -6,8 +6,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 
-import { validateSpec } from '../fabric/validator.js';
-import * as registry from '../fabric/registry.js';
+import { validateSpec } from '../chord-runtime-js/validator.js';
+import * as registry from '../chord-runtime-js/registry.js';
 
 let schema: any;
 let baseline: any;
@@ -17,10 +17,10 @@ let capabilitiesArtifact: any;
 beforeAll(async () => {
   const read = (p: string) => readFile(new URL(p, import.meta.url)).then((b) => JSON.parse(b.toString()));
   [schema, baseline, navSurface, capabilitiesArtifact] = await Promise.all([
-    read('../fabric/schema.json'),
+    read('../chord-runtime-js/schema.json'),
     read('../examples/markdown-editor/tests/fixtures/baseline.json'),
     read('../examples/markdown-editor/tests/fixtures/nav-surface.json'),
-    read('../fabric/capabilities.json'),
+    read('../chord-runtime-js/capabilities.json'),
   ]);
 });
 
@@ -99,7 +99,7 @@ describe('validateSpec — malformed / unknown / missing-binding produce the rig
     expect(kinds(r)).toContain('unknown-capability');
   });
 
-  it('the unknown-capability diagnostic is defined against the normative registry (fabric/capabilities.json, §7)', () => {
+  it('the unknown-capability diagnostic is defined against the normative registry (chord-runtime-js/capabilities.json, §7)', () => {
     const kindsOf = (spec: any) => validateSpec(spec, { schema, registry }).diagnostics.map((d: any) => d.kind);
     const registeredTokens: string[] = capabilitiesArtifact.capabilities.map((c: any) => c.token);
     expect(registeredTokens.length).toBeGreaterThan(0);

@@ -1,22 +1,24 @@
 # Running Superfield Studio (MVP)
 
 This is a **no-build** Node ESM project. The browser loads ES modules directly via
-an import map (`fabric/index.html`); there is no bundler or transpiler.
+an import map (`chord-client-js/index.html`); there is no bundler or transpiler.
 
 ## Repository structure — reference implementation vs tooling
 
 Superfield is home to **Chord**, a **protocol for generative / server-driven UI**
 (`docs/protocol.md`); this repo is its **reference implementation** plus the tooling
 that exercises it. Chord's reference conformance harness is **Vamp**. It keeps a
-hard line between that reference implementation (the "framework" half — `fabric/` +
-`server/`, what shipped products run on) and the developer **TOOLING** (what drives,
-renders, and grades it). Any conformant client in any language could speak the same
-protocol; `fabric/` is simply the JS reference. The layout:
+hard line between that reference implementation (the "framework" half — the Alpine
+reference client `chord-client-js/` + `server/`, what shipped products run on) and
+the developer **TOOLING** (what drives, renders, and grades it). Any conformant
+client in any language could speak the same protocol; `chord-client-js/` is simply
+the JS reference (it replaces the retired Lit `fabric/` client, #74). The layout:
 
-- **REFERENCE IMPLEMENTATION (framework half)** — `fabric/` (browser runtime + design system +
-  vocabulary) plus `server/`, the pure server core (authoritative Session + a `hub.use(ext)`
-  extension seam).
-- **EXAMPLES** — `examples/<name>/`: products built on the fabric, each carrying its own
+- **REFERENCE IMPLEMENTATION (framework half)** — `chord-client-js/` (browser runtime +
+  design system + vocabulary) plus `chord-runtime-js/` (the framework-neutral
+  store/validator/registry/compat modules) plus `server/`, the pure server core
+  (authoritative Session + a `hub.use(ext)` extension seam).
+- **EXAMPLES** — `examples/<name>/`: products built on the framework, each carrying its own
   fixtures + prompt + test scenario.
 - **VAMP** — `vamp/`: the reference conformance harness, a reusable fabric-testing
   library (Playwright driver + capture + screencast capture + eval engine + journey
@@ -27,7 +29,8 @@ protocol; `fabric/` is simply the JS reference. The layout:
   auth, chat/steer/annotate/commit), a `web/` shell UI, and `bin/studio.ts`.
 
 > ✅ **The framework/tooling split is realized.** The repo is laid out as above: the pure
-> framework core (`fabric/` + `server/`, with the `hub.use(ext)` seam), the `vamp/`
+> framework core (`chord-client-js/` + `chord-runtime-js/` + `server/`, with the
+> `hub.use(ext)` seam), the `vamp/`
 > fabric-testing library (**Vamp**), the `studio/` tooling shell (`server-ext.ts` + `web/` + `bin/`), and
 > each example PRODUCT's scenario under `examples/<name>/tests/`. Phases 1–2 (runtime, harness,
 > isomorphic session, registry, token auth, watch) are **built**; the interactive features
@@ -93,7 +96,7 @@ fallback) for watching/previewing from the host's network:
   tab updates the instant the agent changes the UI (server-broadcast state).
 - **watch** — `…/studio/watch.html?session=studio`: a real-time view of **what the agent's
   headless browser is driving** (CDP screencast frames streamed over the same `/ws`).
-- **preview** — `…/fabric/index.html?session=studio&actor=you&role=viewer`: a bare,
+- **preview** — `…/chord-client-js/index.html?session=studio&actor=you&role=viewer`: a bare,
   read-only view of the live session (the wrapper's checkpoint picker covers saved
   versions of record).
 
@@ -137,11 +140,12 @@ npm run server          # serves http://127.0.0.1:4173  (override with PORT=...)
 
 The server (`server/index.ts`) does two things on one port:
 
-- Static-serves `/fabric`, `/fixtures` (the active project's `tests/fixtures/`), and
-  `/node_modules` with ES-module MIME types, so `fabric/index.html` resolves `import "lit"`
-  (and lit's transitive bare specifiers) through its import map with no build step, fetches
-  the active project's specs from `/fixtures`, and the component vocabulary from
-  `/fabric/schema.json`. `npm run server` and `bun run studio` both bind `127.0.0.1`
+- Static-serves `/chord-client-js`, `/chord-runtime-js`, `/fixtures` (the active project's
+  `tests/fixtures/`), and `/node_modules` with ES-module MIME types, so
+  `chord-client-js/index.html` resolves `import "alpinejs"` (and its transitive bare
+  specifiers) through its import map with no build step, fetches the active project's specs
+  from `/fixtures`, and the component vocabulary from `/chord-runtime-js/schema.json`.
+  `npm run server` and `bun run studio` both bind `127.0.0.1`
   (loopback) by default; `bun run studio --public` binds `0.0.0.0` on a random high port
   for LAN/public watching/preview.
 - Hosts the authoritative shared-state WebSocket endpoint at **`/ws`**. Clients
@@ -149,7 +153,7 @@ The server (`server/index.ts`) does two things on one port:
   authoritative state, enforces roles, and broadcasts a fresh `state` frame to every
   actor in the session.
 
-Open `http://127.0.0.1:4173/fabric/index.html?session=s1&actor=A&role=editor` in a
+Open `http://127.0.0.1:4173/chord-client-js/index.html?session=s1&actor=A&role=editor` in a
 browser; open a second tab as `actor=B` to see shared state propagate live.
 
 ## Run the flagship eval (`npm run eval`)

@@ -16,7 +16,7 @@
 // boundary), C11 (deterministic seed served by the server; no per-actor network).
 //
 // ----------------------------------------------------------------------------
-// Runtime seams this harness depends on (published by fabric/ on `window`):
+// Runtime seams this harness depends on (published by the client's runtime on `window`):
 //
 //   window.__SF_STORE__        the in-browser shared-state client instance.
 //                              MUST expose a spec-op sender; the harness calls the
@@ -214,13 +214,11 @@ interface LaunchOpts {
   timeout?: number;
   /**
    * The client app path an actor's page loads, appended to `baseUrl` before the
-   * `?session&actor&role` query. Defaults to `'/fabric/index.html'` (the retiring
-   * Lit client), so every existing caller and its recorded observations are
-   * byte-identical. The Phase-4 Alpine client swap passes
-   * `'/chord-client-js/index.html'` — the client-side symmetric case of the
-   * one-line server swap in test/chord-server-ts-conformance.test.ts. Downstream
-   * (journeys, deriveSemanticObservation, runConformance) is client-agnostic:
-   * it drives the runtime purely through window.__SF_STORE__ / __SF_RENDER_EPOCH__.
+   * `?session&actor&role` query. Defaults to `'/chord-client-js/index.html'` — the
+   * Phase-4 Alpine reference client (the retiring Lit client was removed in #74).
+   * Downstream (journeys, deriveSemanticObservation, runConformance) is
+   * client-agnostic: it drives the runtime purely through
+   * window.__SF_STORE__ / __SF_RENDER_EPOCH__.
    */
   clientPath?: string;
 }
@@ -238,8 +236,8 @@ interface LaunchOpts {
 //                       harness-level viewport, so single-viewport callers are
 //                       byte-identical. #27 opens one actor at a desktop and
 //                       one at a mobile (<=720px) viewport to drive
-//                       fabric/runtime.js pickSurface (see docs/protocol.md §10,
-//                       C12; docs/prd.md one-description-many-surfaces).
+//                       chord-client-js/runtime.js pickSurface (see docs/protocol.md
+//                       §10, C12; docs/prd.md one-description-many-surfaces).
 //
 //   • serviceWorkers  — #28 (offline read via Service Worker cache, C11). The
 //                       Playwright context's Service-Worker handling. Undefined
@@ -325,7 +323,7 @@ export class Harness {
     headless = true,
     viewport = DEFAULT_VIEWPORT,
     timeout = DEFAULT_TIMEOUT,
-    clientPath = '/fabric/index.html',
+    clientPath = '/chord-client-js/index.html',
   }: LaunchOpts = {} as LaunchOpts): Promise<Harness> {
     if (!baseUrl) throw new Error('[harness] Harness.launch requires { baseUrl }');
     const browser = await chromium.launch({
@@ -343,7 +341,7 @@ export class Harness {
 
   /**
    * Open a new actor: a fresh browser CONTEXT (true isolation) whose page loads
-   * `${baseUrl}/fabric/index.html?session&actor&role`. Both actors in a run use
+   * `${baseUrl}${clientPath}?session&actor&role`. Both actors in a run use
    * the SAME `session`, so server-broadcast state flows between them. `role` is
    * passed to the server (which enforces it — C6); the harness never widens it.
    *

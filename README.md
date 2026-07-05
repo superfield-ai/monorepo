@@ -23,7 +23,7 @@ is even scored.
 
 1. **The protocol + its reference implementation.** A bidirectional wire
    contract: a domain *spec* travels **down** to a client that renders it;
-   observations — DOM, pixels, diagnostics — travel **up**. `fabric/` +
+   observations — DOM, pixels, diagnostics — travel **up**. `chord-client-js/` +
    `server/` are the **reference implementation**: agents emit a declarative
    spec, never application code, rendered through a vetted design system —
    accessible by construction, bounded to a safe vocabulary, one spec driving
@@ -49,7 +49,7 @@ by the harness. The baseline app is a collaborative Markdown editor.
 No build step. Beyond the eval above:
 
 ```bash
-npm run server   # serve the fabric at http://127.0.0.1:4173
+npm run server   # serve the reference client at http://127.0.0.1:4173
 npm test         # unit + server + cross-actor e2e
 ```
 
@@ -77,14 +77,17 @@ of record; older versions come from `git`.
 ### Project layout
 
 The **reference implementation** of the protocol is separate from the developer
-**tooling** that exercises it — the tooling *uses* the fabric, it is not the
-fabric.
+**tooling** that exercises it — the tooling *uses* the framework, it is not the
+framework.
 
-- `fabric/` — browser runtime, design system, component vocabulary, store,
-  validator, and schema (`fabric/schema.json`). *(built)*
+- `chord-client-js/` — browser runtime, design system, component vocabulary.
+  *(built)*
+- `chord-runtime-js/` — the framework-neutral store, validator, registry, compat,
+  and schema (`chord-runtime-js/schema.json`) modules `chord-client-js/` and
+  `agent/consumer.ts` both depend on. *(built)*
 - `server/` — server core: authoritative shared state, roles/authority,
   session seeding, and an extension seam. *(built)*
-- `examples/<name>/` — products built on the fabric; each carries its fixtures,
+- `examples/<name>/` — products built on the framework; each carries its fixtures,
   prompt, and test scenario. *(built)*
 - `vamp/` — **Vamp**, the reference conformance harness: Playwright driver,
   capture/screencast, two-axis eval engine, journey helpers. *(built)*

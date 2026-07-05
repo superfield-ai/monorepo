@@ -1,7 +1,7 @@
 // agent/driver.ts — prompt -> validated domain spec (architecture §5 Decision 7; protocol §13).
 //
 // The studio driver resolves a prompt (string or prompt.md), asks the keyless local
-// agent CLI (agent/llm-cli.ts) for a domain spec, validates it with fabric/validator.js,
+// agent CLI (agent/llm-cli.ts) for a domain spec, validates it with chord-runtime-js/validator.js,
 // attempts at most one repair on the returned diagnostics, and returns the result for
 // the harness to inject. It NEVER bypasses the validator — the same isomorphic
 // validator the runtime and eval use is the boundary (C5/C9).

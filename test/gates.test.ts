@@ -5,12 +5,12 @@
 // vocabulary), docs/protocol.md §10 (the scoring stack: schema-valid · 0 unresolved
 // bindings · 0 unknown components/actions · 0 console errors).
 //
-// WHY THIS FILE EXISTS: fabric/compat.js/validator.js already emit the §5
+// WHY THIS FILE EXISTS: chord-runtime-js/compat.js/validator.js already emit the §5
 // diagnostics (version-skew is asserted offline by test/validator.test.ts), and
 // test/grading-seam.test.ts pins the shared diagnostic-kind helpers with INJECTED
 // deps. What had ZERO executed CI coverage was vamp/gates.ts runGates consuming
 // REAL validator diagnostics end-to-end: no test ran runGates over the actual
-// fabric/validator.js + fabric/schema.json + fabric/registry.js. A regression in
+// chord-runtime-js/validator.js + chord-runtime-js/schema.json + chord-runtime-js/registry.js. A regression in
 // gate-level diagnostic consumption (e.g. dropping the version-skew kind from the
 // schema gate detail, or mis-routing missing-binding) would have been invisible.
 //
@@ -51,7 +51,7 @@ const kindsOf = (detail: any): string[] =>
 
 describe('runGates — executed consumption of REAL validator diagnostics (§5)', () => {
   it('passes every static gate on a valid inline spec (control case)', async () => {
-    // No dependency injection: runGates lazily loads fabric/validator.js +
+    // No dependency injection: runGates lazily loads chord-runtime-js/validator.js +
     // schema.json + registry.js and grades against them for real.
     const res = await runGates({ id: 'valid', spec: clone(VALID_SPEC) });
 
@@ -63,7 +63,7 @@ describe('runGates — executed consumption of REAL validator diagnostics (§5)'
   });
 
   it('routes a runtimeVersion skew to the schema-valid gate as a version-skew diagnostic (C7)', async () => {
-    // runtimeVersion:'2' is incompatible with the runtime major "1": fabric/compat.js
+    // runtimeVersion:'2' is incompatible with the runtime major "1": chord-runtime-js/compat.js
     // checkCompat emits { kind:'version-skew', path:'runtimeVersion' } (pass 1 of
     // validateSpec). The schema enum ["1"] also flags it, so the detail carries both
     // — the AC only requires the version-skew entry to reach the gate.
