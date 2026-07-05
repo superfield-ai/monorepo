@@ -85,6 +85,9 @@ framework.
 - `chord-runtime-js/` — the framework-neutral store, validator, registry, compat,
   and schema (`chord-runtime-js/schema.json`) modules `chord-client-js/` and
   `agent/consumer.ts` both depend on. *(built)*
+- `chord-server-rs/` — independent Rust server (axum + tokio-tungstenite)
+  passing the same conformance suite as the reference server, the
+  cross-language proof for the protocol. *(built)*
 - `server/` — server core: authoritative shared state, roles/authority,
   session seeding, and an extension seam. *(built)*
 - `examples/<name>/` — products built on the framework; each carries its fixtures,

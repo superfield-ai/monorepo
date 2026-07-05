@@ -11,8 +11,8 @@
 # docs/whitepaper.md, and RUNNING.md must stay internally consistent with the
 # reconciled naming already landed in docs/protocol.md — no doc may use the
 # old descriptive name ("the Superfield UI protocol") as its sole term without
-# also introducing Chord, and none may present the planned chord-server-rs
-# server as already shipped.
+# also introducing Chord, and none may overclaim the shipped chord-server-rs
+# server (#86/#90) as the sole/production server, superseding chord-server-ts.
 name: Docs Lint
 
 env:
@@ -55,15 +55,17 @@ jobs:
           done
           echo "OK: no doc uses the old descriptive name as its sole term"
 
-      - name: Structural non-overclaim — chord-server-rs is not presented as shipped
+      - name: Structural non-overclaim — chord-server-rs is not presented as the sole/production server
         run: |
           set -euo pipefail
+          # chord-server-rs shipped (#86/#90): a real, tested crate with a required
+          # rust.yml CI job, passing the flagship conformance vectors over /ws. Docs
+          # may name it as shipped — they must not overclaim it as the sole/only/
+          # production server, superseding the reference chord-server-ts.
           for f in README.md docs/whitepaper.md RUNNING.md; do
-            # chord-server-rs is planned (docs/architecture.md Phase 5), not built — these
-            # top-level docs must not mention it without also flagging it as planned.
-            if grep -qi 'chord-server-rs' "$f"; then
-              grep -qi 'planned' "$f" \
-                || { echo "FAIL: $f mentions chord-server-rs without framing it as planned"; exit 1; }
+            if grep -Eqi 'chord-server-rs[^.]{0,60}\b(the )?(sole|only|production)\b[^.]{0,20}server|\b(the )?(sole|only|production)\b[^.]{0,20}server[^.]{0,60}chord-server-rs' "$f"; then
+              echo "FAIL: $f overclaims chord-server-rs as the sole/production server"
+              exit 1
             fi
           done
-          echo "OK: no doc overclaims chord-server-rs as shipped"
+          echo "OK: no doc overclaims chord-server-rs as the sole/production server"
