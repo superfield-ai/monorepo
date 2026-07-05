@@ -290,7 +290,7 @@ describe('#61 — runtime capability implementations cover every non-studio regi
 //
 // The Chord/Vamp refactor promotes chord/schema.json + chord/capabilities.json to
 // the normative homes (D1) and repoints the RUNTIME consumers at them — the
-// validator gate (testkit/gates.ts reads ../chord/schema.json), the runtime clients
+// validator gate (vamp/gates.ts reads ../chord/schema.json), the runtime clients
 // (fabric/runtime.js + chord-client-js/runtime.js fetch /chord/schema.json), and
 // chord-server-ts (loads chord/capabilities.json and advertises GET /chord/*.json).
 // But the #61 single-source-of-truth guards above cross-check registry.js/compat.js

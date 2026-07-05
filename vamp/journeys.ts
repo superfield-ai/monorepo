@@ -1,4 +1,4 @@
-// testkit/journeys.ts
+// vamp/journeys.ts
 // PART B — the COMPLETENESS BACKBONE: executed cross-actor journeys.
 //
 // C8 is the whole point: "loaded != complete". Each flagship criterion is a real

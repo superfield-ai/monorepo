@@ -1,4 +1,4 @@
-// testkit/harness.ts — long-lived headless-browser harness (architecture §1.2, PART B).
+// vamp/harness.ts — long-lived headless-browser harness (architecture §1.2, PART B).
 //
 // A long-lived Playwright/Chromium instance that hosts many application variants
 // at once. Each ACTOR is its own browser CONTEXT (true isolation, WP §6.2), but
@@ -10,7 +10,7 @@
 //
 // Constraints touched (self-verified below): C8 (executed-assertion grading —
 // eval()/click()/press()/waitFor() + capture produce the executed evidence the
-// testkit gates require), C9 (capture surfaces validator diagnostics so degrade→fallback is
+// vamp gates require), C9 (capture surfaces validator diagnostics so degrade→fallback is
 // observable, never a silent blank box), C6 (openActor passes `role` to the server
 // via the page URL; the harness never widens authority — the server stays the
 // boundary), C11 (deterministic seed served by the server; no per-actor network).

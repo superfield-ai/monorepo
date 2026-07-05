@@ -1,6 +1,6 @@
 // agent/keyless-cli.ts
 // The ONE keyless local-agent-CLI contract shared by the GENERATOR (agent/llm-cli.ts)
-// and the adversarial model-JUDGE (testkit/judge.ts) — architecture §2/§5 Decision 7.
+// and the adversarial model-JUDGE (vamp/judge.ts) — architecture §2/§5 Decision 7.
 //
 // Both consumers turn a prompt into assistant text by spawning a LOCAL agent CLI exactly
 // the way the superfield monorepo's `packages/core/agent.ts` does. This module is the
@@ -23,7 +23,7 @@
 // SF_LLM_DEBUG=1 logs raw output snippets.
 //
 // LAYERING: this module imports only node builtins — never fabric/ or server/ — so a
-// tooling consumer (testkit/judge.ts) that routes through it gains no framework-core
+// tooling consumer (vamp/judge.ts) that routes through it gains no framework-core
 // dependency (architecture C17; issue #60 AC).
 //
 // OBSERVABILITY: failures carry the subprocess's exit code, a stderr tail and a stdout
@@ -43,7 +43,7 @@ const DEBUG = /^(1|true|yes|on)$/i.test(process.env.SF_LLM_DEBUG || '');
 export const DEFAULT_MODEL: Record<string, string> = { claude: 'opus', opencode: 'opencode/big-pickle' };
 
 // Repo root: this module lives in agent/ (one level below the framework root), so `../`
-// is that root — the same value both consumers computed from their own agent/ + testkit/
+// is that root — the same value both consumers computed from their own agent/ + vamp/
 // locations. It is the cwd for spawn and the `--dir` opencode is given.
 export const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 

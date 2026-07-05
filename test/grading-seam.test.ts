@@ -3,8 +3,8 @@
 // Canonical docs: docs/protocol.md §10 (conformance assertion classes (a)-(e), the
 // never-literal rule, per-vector diagnostic-kind SET semantics) and §5 (diagnostic
 // kinds). This is a stub-only integration pass: it asserts the SHAPE and the pure
-// diagnostic-kind helpers of the shared grading seam (testkit/grading.ts), and that
-// the existing harness grading path (testkit/gates.ts) consumes those helpers
+// diagnostic-kind helpers of the shared grading seam (vamp/grading.ts), and that
+// the existing harness grading path (vamp/gates.ts) consumes those helpers
 // behaviour-preservingly. It does NOT assert real semantic grading — that is filled
 // by issue #23. Fully offline and deterministic (no browser, no server, no LLM).
 
@@ -20,8 +20,8 @@ import {
   hasDiagnosticKind,
   gradeObservation,
   type Diagnostic,
-} from '../testkit/grading';
-import { runGates } from '../testkit/gates';
+} from '../vamp/grading';
+import { runGates } from '../vamp/gates';
 
 describe('grading seam — shared diagnostic-kind vocabulary (§5)', () => {
   it('freezes exactly the five §5 diagnostic kinds', () => {

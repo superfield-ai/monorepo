@@ -1,4 +1,4 @@
-// testkit/judge.ts
+// vamp/judge.ts
 // PART B — adversarial model-judge panel (protocol §11; WP §7.2 step 4).
 //
 // RANKING ONLY — never a gate (C8: completeness gates, quality only ranks). A panel
@@ -19,7 +19,7 @@
 // Knobs match the monorepo: SF_LLM_PROVIDER (claude|opencode|auto|off), SF_LLM_MODEL.
 //
 // LAYERING: ../agent/keyless-cli imports only node builtins, so routing the judge through
-// it drags NO fabric/ or server/ dependency into testkit/ (architecture C17; issue #60 AC).
+// it drags NO fabric/ or server/ dependency into vamp/ (architecture C17; issue #60 AC).
 //
 // Graceful degradation (architecture §5 Decision 7 / C9 spirit): if no backend is usable (CLI absent,
 // not authenticated, errors, or provider="off"), the judge DEGRADES to heuristic-only
@@ -102,7 +102,7 @@ export async function runJudge(
   const chain = backendChain((provider ?? PROVIDER).toLowerCase());
   if (chain.length === 0) {
     const msg =
-      '[testkit/judge] SF_LLM_PROVIDER=off — SKIPPING adversarial judge; ranking on heuristics only (degraded, not silent).';
+      '[vamp/judge] SF_LLM_PROVIDER=off — SKIPPING adversarial judge; ranking on heuristics only (degraded, not silent).';
     console.warn(msg);
     return { skipped: true, degraded: true, reason: 'provider off', votes: [] };
   }
@@ -112,7 +112,7 @@ export async function runJudge(
   if (!shotPath && typeof variant?.screenshotPath === 'string') shotPath = variant.screenshotPath;
   if (!shotPath) {
     console.warn(
-      '[testkit/judge] no screenshot path provided — SKIPPING judge; ranking on heuristics (degraded, not silent).',
+      '[vamp/judge] no screenshot path provided — SKIPPING judge; ranking on heuristics (degraded, not silent).',
     );
     return { skipped: true, degraded: true, reason: 'no screenshot', votes: [] };
   }
@@ -130,7 +130,7 @@ export async function runJudge(
         backendUsable = true;
       } catch (err: any) {
         console.warn(
-          `[testkit/judge] ${backend} panelist ${i + 1}/${panel} failed: ${err?.message ?? err}`,
+          `[vamp/judge] ${backend} panelist ${i + 1}/${panel} failed: ${err?.message ?? err}`,
         );
         votes.push(null);
         // If the very first vote failed because the backend is unavailable
@@ -141,7 +141,7 @@ export async function runJudge(
 
     const valid = votes.filter((v) => v && typeof v.pass === 'boolean');
     if (valid.length === 0) {
-      console.warn(`[testkit/judge] backend "${backend}" produced no usable votes — trying next backend if any.`);
+      console.warn(`[vamp/judge] backend "${backend}" produced no usable votes — trying next backend if any.`);
       continue;
     }
 
@@ -163,7 +163,7 @@ export async function runJudge(
   }
 
   console.warn(
-    '[testkit/judge] no usable judge backend (tried: ' +
+    '[vamp/judge] no usable judge backend (tried: ' +
       chain.join(', ') +
       ') — ranking on heuristics only (degraded, not silent).',
   );

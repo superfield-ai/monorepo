@@ -1,8 +1,8 @@
-// testkit/clients/verdict-client.ts — a BROWSER-FREE, SERVER-FREE ConformanceClient
+// vamp/clients/verdict-client.ts — a BROWSER-FREE, SERVER-FREE ConformanceClient
 // adapter for the VERDICT-LEVEL conformance profile (VECTOR-FORMAT.md §5).
 //
 // This is the reference verdict-only implementation of the `ConformanceClient`
-// port (testkit/conformance-runner.ts): it proves the runner's `--client <module>`
+// port (vamp/conformance-runner.ts): it proves the runner's `--client <module>`
 // CLI path end-to-end for a headless, non-rendering engine (the stand-in for a
 // non-JS engine such as `chord-server-rs`). It observes a vector by running the
 // reference deterministic validator on `vector.spec` and projecting ONLY classes
@@ -50,7 +50,7 @@ function observeVerdict(
     validation = validateSpec(spec, { schema: deps.schema, registry: deps.registry });
   } catch (err: any) {
     // A validator that throws is an observed REJECT with a schema diagnostic — never
-    // a silent pass (mirrors testkit/gates.ts' defensive catch).
+    // a silent pass (mirrors vamp/gates.ts' defensive catch).
     validation = { ok: false, diagnostics: [{ kind: 'schema' }] };
   }
   return {
@@ -66,7 +66,7 @@ function observeVerdict(
 
 /**
  * The verdict-level client factory. `open` loads (and caches) the reference
- * validator dependencies once via testkit/gates.ts `loadDeps` (validator + schema +
+ * validator dependencies once via vamp/gates.ts `loadDeps` (validator + schema +
  * registry) and returns a client whose `observe` is a pure verdict/diagnostic-kind
  * projection. `serverUrl` is accepted but ignored — this client never opens a wire.
  */

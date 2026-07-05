@@ -3,7 +3,7 @@
 //
 // Two responsibilities:
 //   1. Pin the ADDITIVE, backward-compatible `openActor` option-bag seam
-//      (testkit/harness.ts buildContextOptions): the DISJOINT #27 `viewport`
+//      (vamp/harness.ts buildContextOptions): the DISJOINT #27 `viewport`
 //      and #28 `serviceWorkers` slots, whose defaults reproduce the pre-seam
 //      browser-context literal byte-for-byte so every existing harness caller
 //      is unchanged (AC: "openActor defaults preserve current single-viewport
@@ -17,7 +17,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFile } from 'node:fs/promises';
 
-import { buildContextOptions } from '../testkit/harness';
+import { buildContextOptions } from '../vamp/harness';
 
 const HARNESS_VIEWPORT = { width: 1280, height: 800 };
 

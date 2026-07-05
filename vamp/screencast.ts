@@ -1,4 +1,4 @@
-// testkit/screencast.ts — live CDP screencast of an actor's page (protocol §6.2/§8.2, C14).
+// vamp/screencast.ts — live CDP screencast of an actor's page (protocol §6.2/§8.2, C14).
 //
 // Opens a Chrome DevTools Protocol session on one actor's page and forwards each
 // `Page.screencastFrame` (base64 JPEG) to `onFrame`. The studio (§10) wires

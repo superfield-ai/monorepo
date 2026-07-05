@@ -24,7 +24,7 @@ client in any language could speak the same protocol; `fabric/` is simply the JS
   auth, chat/steer/annotate/commit), a `web/` shell UI, and `bin/studio.ts`.
 
 > ✅ **The framework/tooling split is realized.** The repo is laid out as above: the pure
-> framework core (`fabric/` + `server/`, with the `hub.use(ext)` seam), the `testkit/`
+> framework core (`fabric/` + `server/`, with the `hub.use(ext)` seam), the `vamp/`
 > fabric-testing library, the `studio/` tooling shell (`server-ext.ts` + `web/` + `bin/`), and
 > each example PRODUCT's scenario under `examples/<name>/tests/`. Phases 1–2 (runtime, harness,
 > isomorphic session, registry, token auth, watch) are **built**; the interactive features

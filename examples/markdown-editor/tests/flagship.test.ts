@@ -1,7 +1,7 @@
 // examples/markdown-editor/tests/flagship.test.ts — the cross-actor flagship e2e (C8).
 //
 // The vitest wrapper around this product's flagship scenario runner (./flagship.ts,
-// composed from the testkit library). Runs the REAL scenario through the real harness
+// composed from the vamp library). Runs the REAL scenario through the real harness
 // (headless Chromium), real server, real fabric runtime, and asserts the executed
 // cross-actor evidence: the nav surface PROPAGATES to a second actor, that actor
 // OPERATES it, and an invalid spec DEGRADES to a polymorphic fallback (never blank).

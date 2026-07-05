@@ -4,7 +4,7 @@
 // with SF_LLM_PROVIDER=off (deterministic, keyless, judge off).
 //
 // The vitest wrapper around this product's flagship runner (./flagship.ts, composed
-// from the testkit library reused unchanged). Runs the REAL scenario through the real
+// from the vamp library reused unchanged). Runs the REAL scenario through the real
 // harness (headless Chromium), real server (projectDir=examples/operator-console), real
 // fabric runtime, and asserts the executed cross-actor evidence: an operator injects
 // console.json; it renders bound to the REAL seeded Variant rows; a SECOND operator

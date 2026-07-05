@@ -3,7 +3,7 @@
 //
 // Several fabric/runtime.js code paths are RENDERED/REGISTERED but never DRIVEN, so
 // their behaviour has no executing assertion. This spec boots the REAL server + REAL
-// fabric runtime through the headless-Chromium harness (testkit/harness.ts) and drives
+// fabric runtime through the headless-Chromium harness (vamp/harness.ts) and drives
 // four of them as real user-style journeys, asserting SEMANTIC evidence (protocol §10)
 // — authoritative store state, published runtime heal mode, and the rendered preview
 // DOM's element make-up — never pixels:
@@ -36,8 +36,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { start } from '../server/index';
-import { Harness } from '../testkit/harness';
-import type { Actor } from '../testkit/harness';
+import { Harness } from '../vamp/harness';
+import type { Actor } from '../vamp/harness';
 
 const projectDir = fileURLToPath(new URL('./fixtures/runtime-dispatch/', import.meta.url));
 const baselineSpec = JSON.parse(

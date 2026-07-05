@@ -2,9 +2,9 @@
 //
 // The Operator Console PRODUCT's flagship eval (PRD §2; constraint C13 — the console
 // is an application delivered over the protocol and held to the SAME standard as
-// everything it grades). Composed from the testkit fabric-testing library, reused
-// UNCHANGED (testkit/gates, testkit/heuristics, testkit/judge, testkit/report, and
-// testkit/journeys `degrades`); the console-specific completeness journeys live
+// everything it grades). Composed from the vamp fabric-testing library, reused
+// UNCHANGED (vamp/gates, vamp/heuristics, vamp/judge, vamp/report, and
+// vamp/journeys `degrades`); the console-specific completeness journeys live
 // beside this file in ./journeys.ts. Runnable directly via `bun run eval:console`
 // (package.json -> bun examples/operator-console/tests/flagship.ts); the vitest
 // wrapper that asserts on it is ./flagship.test.ts.
@@ -40,11 +40,11 @@
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
-import { runGates, loadDeps } from '../../../testkit/gates';
-import { degrades } from '../../../testkit/journeys';
-import { runHeuristics } from '../../../testkit/heuristics';
-import { runJudge } from '../../../testkit/judge';
-import { makeCompleteness, makeQuality, assembleReport, printReport, writeReport } from '../../../testkit/report';
+import { runGates, loadDeps } from '../../../vamp/gates';
+import { degrades } from '../../../vamp/journeys';
+import { runHeuristics } from '../../../vamp/heuristics';
+import { runJudge } from '../../../vamp/judge';
+import { makeCompleteness, makeQuality, assembleReport, printReport, writeReport } from '../../../vamp/report';
 
 import {
   consoleProbe,
@@ -163,7 +163,7 @@ async function main() {
 
   // --- boot server + harness ---
   const { start } = await import('../../../server/index');
-  const { Harness } = await import('../../../testkit/harness');
+  const { Harness } = await import('../../../vamp/harness');
 
   await mkdir(ARTIFACTS, { recursive: true });
 

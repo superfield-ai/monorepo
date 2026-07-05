@@ -2,7 +2,7 @@
 // the GENERATOR's keyless local agent CLI (architecture §2/§5 Decision 7).
 //
 // This is the studio driver's model backend — it turns a prompt into assistant text by
-// spawning a LOCAL agent CLI. The keyless CONTRACT it shares with testkit/judge.ts (the
+// spawning a LOCAL agent CLI. The keyless CONTRACT it shares with vamp/judge.ts (the
 // provider chain, per-backend argv, model tiers, OAuth env, spawn/timeout/abort engine,
 // and structured-output parsing) lives in ONE place — ./keyless-cli — so a change to
 // argv/provider-chain/model-tier/parsing is made once and both consumers pick it up

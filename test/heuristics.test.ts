@@ -1,5 +1,5 @@
 // test/heuristics.test.ts — unit coverage for the EXAMPLE-AGNOSTIC quality heuristics
-// (testkit/heuristics.ts), collected by the required CI `test` job via the
+// (vamp/heuristics.ts), collected by the required CI `test` job via the
 // test/**/*.test.ts include glob (vitest.config.js, passWithNoTests:false).
 //
 // Focus (issue #62): the a11y metric must NOT report a vacuous pass on an absent /
@@ -8,7 +8,7 @@
 // These are pure functions (no browser), so they execute deterministically in CI.
 import { describe, it, expect } from 'vitest';
 
-import { runHeuristics } from '../testkit/heuristics';
+import { runHeuristics } from '../vamp/heuristics';
 
 // A capture with no axTree and no console errors — forces the a11y grade onto the
 // example-supplied DOM descriptor (the path that used to pass vacuously).

@@ -39,8 +39,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 // Boot the REFERENCE Chord server (NOT server/index) via its public entry, and point
 // the Harness at the Alpine client — the client-side symmetric case of the server swap.
 import { start } from '../../chord-server-ts/index';
-import { Harness } from '../../testkit/harness';
-import { runGates, loadDeps } from '../../testkit/gates';
+import { Harness } from '../../vamp/harness';
+import { runGates, loadDeps } from '../../vamp/gates';
 import {
   navAdded,
   bindsReal,
@@ -51,9 +51,9 @@ import {
   probe as probeActor,
   waitForOutline,
   pollUntil,
-} from '../../testkit/journeys';
-import { deriveSemanticObservation, type SemanticObservation } from '../../testkit/observation';
-import { gradeObservation, type ExpectedObservation } from '../../testkit/grading';
+} from '../../vamp/journeys';
+import { deriveSemanticObservation, type SemanticObservation } from '../../vamp/observation';
+import { gradeObservation, type ExpectedObservation } from '../../vamp/grading';
 
 const FIXTURES_DIR = fileURLToPath(
   new URL('../../examples/markdown-editor/tests/fixtures', import.meta.url),

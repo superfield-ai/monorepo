@@ -1,11 +1,11 @@
-// testkit/dom-probe.ts — the ONE shadow-DOM-piercing traversal shared by every
-// in-page probe across the fabric-testing library (testkit/journeys.ts) and the
+// vamp/dom-probe.ts — the ONE shadow-DOM-piercing traversal shared by every
+// in-page probe across the fabric-testing library (vamp/journeys.ts) and the
 // example scenarios (examples/**/tests/journeys.ts).
 //
 // WHY this file exists: the deep query that pierces OPEN shadow roots is the
 // load-bearing seam for ALL DOM evidence (Lit primitives render `<sf-*>` custom
 // elements whose entry <button>s live in shadow DOM). It used to be copy-pasted
-// into every in-page probe function (4× in testkit/journeys.ts + a 5th in the
+// into every in-page probe function (4× in vamp/journeys.ts + a 5th in the
 // operator-console example), so a traversal fix needed 5 synchronised edits. Now
 // it is defined ONCE here and injected into every serialized probe.
 //

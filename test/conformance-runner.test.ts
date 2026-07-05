@@ -1,6 +1,6 @@
 // test/conformance-runner.test.ts
 // Executed CI coverage for the STANDALONE transport-level conformance runner
-// (testkit/conformance-runner.ts, docs/protocol.md §10). Runs in the required
+// (vamp/conformance-runner.ts, docs/protocol.md §10). Runs in the required
 // `test` job's `bunx vitest run` (passWithNoTests:false makes an uncollected suite
 // red — invariant #2), so a green here is real evidence the runner executed.
 //
@@ -28,8 +28,8 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { start } from '../server/index';
-import { Harness } from '../testkit/harness';
-import { runGates, loadDeps } from '../testkit/gates';
+import { Harness } from '../vamp/harness';
+import { runGates, loadDeps } from '../vamp/gates';
 import {
   navAdded,
   bindsReal,
@@ -40,8 +40,8 @@ import {
   probe as probeActor,
   waitForOutline,
   pollUntil,
-} from '../testkit/journeys';
-import { deriveSemanticObservation, type SemanticObservation } from '../testkit/observation';
+} from '../vamp/journeys';
+import { deriveSemanticObservation, type SemanticObservation } from '../vamp/observation';
 import {
   runConformance,
   runCli,
@@ -49,10 +49,10 @@ import {
   parseArgs,
   type ConformanceClient,
   type Vector,
-} from '../testkit/conformance-runner';
+} from '../vamp/conformance-runner';
 
 const FIXTURES_DIR = fileURLToPath(new URL('../examples/markdown-editor/tests/fixtures', import.meta.url));
-const RUNNER_SRC = fileURLToPath(new URL('../testkit/conformance-runner.ts', import.meta.url));
+const RUNNER_SRC = fileURLToPath(new URL('../vamp/conformance-runner.ts', import.meta.url));
 
 const TARGET_TEXT = 'Overview';
 const TARGET_HEADING_ID = 'h2';
@@ -375,7 +375,7 @@ describe('conformance runner — loud-fail + boundary (§10, no false green)', (
         /consumer|\/client\b/i,
       );
     }
-    // Whitelist: only node builtins + the shared testkit grading/observation seam.
+    // Whitelist: only node builtins + the shared vamp grading/observation seam.
     const allowed = /^(node:|\.\/(grading|observation))/;
     for (const spec of specifiers) {
       expect(spec, `unexpected runner import specifier: ${spec}`).toMatch(allowed);

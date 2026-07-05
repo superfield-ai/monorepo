@@ -1,11 +1,11 @@
-// testkit/observation.ts — the pure (spec → semantic observation) projection.
+// vamp/observation.ts — the pure (spec → semantic observation) projection.
 //
 // Canonical docs: docs/protocol.md §10 (conformance, assertion classes (a)-(e),
 // the never-literal rule) and §10.1 (the frozen expected-observation field
 // skeleton: verdict / diagnosticKinds / accessibility / capabilityIntents /
 // propagation). This module RE-DERIVES the semantic observation half of a golden
 // vector from a client's already-collected upstream outputs — the validator
-// verdict, the runtime diagnostics, the in-page probe (testkit/journeys.ts
+// verdict, the runtime diagnostics, the in-page probe (vamp/journeys.ts
 // inPageProbe), and the executed cross-actor journeys — and NEVER from raw markup
 // or pixels. Two conformant clients with different DOM must derive the same
 // observation for the same spec (§10.1 "semantic re-derivation").
@@ -19,7 +19,7 @@
 //
 // The recorded VALUES for the three seed vectors live in the .expected.json halves
 // alongside the fixtures; the FROZEN SHAPE + the diagnostic-kind SET semantics are
-// owned by testkit/grading.ts and docs/protocol.md §10.1 (scout seam, issue #29).
+// owned by vamp/grading.ts and docs/protocol.md §10.1 (scout seam, issue #29).
 
 import {
   collectDiagnostics,
@@ -36,7 +36,7 @@ export type { SemanticObservation, ExpectedObservation } from './grading';
 // Inputs — the client's already-collected upstream outputs for ONE spec.
 // -----------------------------------------------------------------------------
 
-/** One executed cross-actor journey result (testkit/journeys.ts). */
+/** One executed cross-actor journey result (vamp/journeys.ts). */
 export interface JourneyResult {
   id: string;
   pass: boolean;
@@ -52,7 +52,7 @@ export interface DerivationInput {
   spec: Record<string, any>;
   /** The static validator verdict (fabric/validator.js) — the source of class (a). */
   validation: { ok: boolean; diagnostics: Diagnostic[] };
-  /** The in-page probe (testkit/journeys.ts inPageProbe) read from the client. */
+  /** The in-page probe (vamp/journeys.ts inPageProbe) read from the client. */
   probe: any;
   /** Runtime diagnostics surfaced by the client (capture.diagnostics, §6). */
   runtimeDiagnostics?: Diagnostic[] | null;

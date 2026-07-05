@@ -1,5 +1,5 @@
 // examples/markdown-editor/tests/flagship.ts
-// The markdown-editor PRODUCT's flagship eval, composed from the testkit fabric-
+// The markdown-editor PRODUCT's flagship eval, composed from the vamp fabric-
 // testing library (architecture §1.1/§1.3). Runnable directly via `npm run eval`
 // (package.json -> bun examples/markdown-editor/tests/flagship.ts); the vitest
 // wrapper that asserts on it is flagship.test.ts in this directory.
@@ -29,10 +29,10 @@
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
-// This product scenario is composed from the testkit fabric-testing library
-// (architecture §1.1/§1.3). testkit/ is the framework's reusable test engine; this file
+// This product scenario is composed from the vamp fabric-testing library
+// (architecture §1.1/§1.3). vamp/ is the framework's reusable test engine; this file
 // is the markdown-editor PRODUCT's flagship eval that imports it.
-import { runGates, loadDeps } from '../../../testkit/gates';
+import { runGates, loadDeps } from '../../../vamp/gates';
 import {
   navAdded,
   bindsReal,
@@ -44,10 +44,10 @@ import {
   pollUntil,
   readNav,
   _inPage,
-} from '../../../testkit/journeys';
-import { runHeuristics } from '../../../testkit/heuristics';
-import { runJudge } from '../../../testkit/judge';
-import { makeCompleteness, makeQuality, assembleReport, printReport, writeReport } from '../../../testkit/report';
+} from '../../../vamp/journeys';
+import { runHeuristics } from '../../../vamp/heuristics';
+import { runJudge } from '../../../vamp/judge';
+import { makeCompleteness, makeQuality, assembleReport, printReport, writeReport } from '../../../vamp/report';
 
 const SESSION = 'flagship';
 const TASK =
@@ -58,7 +58,7 @@ const TARGET_TEXT = 'Overview'; // seed d1 heading h2 (the wire example resolves
 const TARGET_HEADING_ID = 'h2';
 // a11y keyboard-operability fixture (this example's seed): focusing 'Goals' (h3) and
 // pressing Enter must move the shared cursor to that heading. Supplied to the shared
-// testkit heuristics as an EXAMPLE param (the library carries no such content literal).
+// vamp heuristics as an EXAMPLE param (the library carries no such content literal).
 const A11Y_FOCUS_TEXT = 'Goals';
 const A11Y_FOCUS_HEADING_ID = 'h3';
 
@@ -147,7 +147,7 @@ async function main() {
 
   // --- boot server + harness ---
   const { start } = await import('../../../server/index');
-  const { Harness } = await import('../../../testkit/harness');
+  const { Harness } = await import('../../../vamp/harness');
 
   await mkdir(ARTIFACTS, { recursive: true });
 

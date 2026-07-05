@@ -1,4 +1,4 @@
-// testkit/gates.ts
+// vamp/gates.ts
 // PART B — deterministic completeness gates over a CAPTURED VARIANT.
 //
 // protocol §10 scoring stack, step 1 (cheapest / most objective first):
@@ -17,7 +17,7 @@
 //
 // This gate is part of the in-process harness grading path. Its diagnostic-kind
 // consumption (union of static + runtime diagnostics, filtered by §5 kind) is
-// delegated to the SHARED grading seam (testkit/grading.ts, protocol §10), so this
+// delegated to the SHARED grading seam (vamp/grading.ts, protocol §10), so this
 // path, the gate-level coverage (issue #21), and the standalone conformance runner
 // (issue #23) all agree on ONE diagnostic-kind implementation.
 

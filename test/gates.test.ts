@@ -8,7 +8,7 @@
 // WHY THIS FILE EXISTS: fabric/compat.js/validator.js already emit the §5
 // diagnostics (version-skew is asserted offline by test/validator.test.ts), and
 // test/grading-seam.test.ts pins the shared diagnostic-kind helpers with INJECTED
-// deps. What had ZERO executed CI coverage was testkit/gates.ts runGates consuming
+// deps. What had ZERO executed CI coverage was vamp/gates.ts runGates consuming
 // REAL validator diagnostics end-to-end: no test ran runGates over the actual
 // fabric/validator.js + fabric/schema.json + fabric/registry.js. A regression in
 // gate-level diagnostic consumption (e.g. dropping the version-skew kind from the
@@ -24,7 +24,7 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { runGates } from '../testkit/gates';
+import { runGates } from '../vamp/gates';
 
 // A minimal, self-contained spec that passes every static gate: a single entity,
 // a whitelisted `markdown-editor` component, and a binding whose root ("Doc") is a

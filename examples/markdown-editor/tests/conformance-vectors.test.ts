@@ -5,7 +5,7 @@
 // — this test DRIVES the real reference client (real server + headless-Chromium
 // harness, deterministic seeded data, no network in the observation, §6.3),
 // RE-DERIVES the semantic observation half from the client's upstream outputs
-// (testkit/observation.ts deriveSemanticObservation — a pure projection over the
+// (vamp/observation.ts deriveSemanticObservation — a pure projection over the
 // validator verdict, runtime diagnostics, the in-page probe, and the executed
 // cross-actor journeys), and DEEP-DIFFS it against the committed <name>.expected.json
 // golden half. A reference-client regression therefore surfaces here as a fixture
@@ -26,8 +26,8 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { start } from '../../../server/index';
-import { Harness } from '../../../testkit/harness';
-import { runGates, loadDeps } from '../../../testkit/gates';
+import { Harness } from '../../../vamp/harness';
+import { runGates, loadDeps } from '../../../vamp/gates';
 import {
   navAdded,
   bindsReal,
@@ -38,8 +38,8 @@ import {
   probe as probeActor,
   waitForOutline,
   pollUntil,
-} from '../../../testkit/journeys';
-import { deriveSemanticObservation, findDomLiteral, type SemanticObservation } from '../../../testkit/observation';
+} from '../../../vamp/journeys';
+import { deriveSemanticObservation, findDomLiteral, type SemanticObservation } from '../../../vamp/observation';
 
 const TARGET_TEXT = 'Overview';
 const TARGET_HEADING_ID = 'h2';

@@ -12,7 +12,7 @@
 // The ONLY substitution vs. the reference runner test is the server import: because
 // chord-server-ts delegates to the same consolidated core `start()`, the reference
 // client mounts identically, the derived observations equal the committed
-// `.expected.json` halves, and the shared §10 grader (testkit/grading.ts) grades all
+// `.expected.json` halves, and the shared §10 grader (vamp/grading.ts) grades all
 // five classes (a verdict / b diagnostic-kinds / c a11y / d capability-intents /
 // e propagation) green — proving chord-server-ts serves the same authoritative transport
 // THROUGH THE FROZEN VECTORS, not by sharing the test's server import.
@@ -31,8 +31,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 // The ONLY substitution vs. test/conformance-runner.test.ts: boot chord-server-ts,
 // the subject under test, via its public entry — NOT `server/index`.
 import { start } from '../index';
-import { Harness } from '../../testkit/harness';
-import { runGates, loadDeps } from '../../testkit/gates';
+import { Harness } from '../../vamp/harness';
+import { runGates, loadDeps } from '../../vamp/gates';
 import {
   navAdded,
   bindsReal,
@@ -43,9 +43,9 @@ import {
   probe as probeActor,
   waitForOutline,
   pollUntil,
-} from '../../testkit/journeys';
-import { deriveSemanticObservation, type SemanticObservation } from '../../testkit/observation';
-import { gradeObservation, type ExpectedObservation } from '../../testkit/grading';
+} from '../../vamp/journeys';
+import { deriveSemanticObservation, type SemanticObservation } from '../../vamp/observation';
+import { gradeObservation, type ExpectedObservation } from '../../vamp/grading';
 
 const FIXTURES_DIR = fileURLToPath(
   new URL('../../examples/markdown-editor/tests/fixtures', import.meta.url),

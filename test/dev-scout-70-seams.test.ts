@@ -11,8 +11,8 @@
 //   2. The four framework-neutral modules resolve from one fabric-independent
 //      stable path (chord-runtime-js/), and chord-client-js/runtime.js +
 //      agent/consumer.ts import from it, not from fabric/ directly.
-//   3. testkit/conformance-runner.ts exposes the stubbed --endpoint <ws-url> +
-//      --vectors <dir> external-endpoint seam.
+//   3. vamp/conformance-runner.ts (renamed from testkit/ by #73) exposes the
+//      stubbed --endpoint <ws-url> + --vectors <dir> external-endpoint seam.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -78,8 +78,8 @@ describe('dev-scout #70 — shared-module home repoint', () => {
 });
 
 describe('dev-scout #70 — Vamp runner external-endpoint seam', () => {
-  it('testkit/conformance-runner.ts exposes --endpoint and --vectors flag handling', () => {
-    const src = read('testkit/conformance-runner.ts');
+  it('vamp/conformance-runner.ts exposes --endpoint and --vectors flag handling', () => {
+    const src = read('vamp/conformance-runner.ts');
     expect(src).toMatch(/--endpoint/);
     expect(src).toMatch(/--vectors/);
     // The flag must be wired into argument parsing, not just mentioned in a comment.

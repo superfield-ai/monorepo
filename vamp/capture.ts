@@ -1,4 +1,4 @@
-// testkit/capture.ts — structured per-actor capture (protocol §6, supports C8/C9).
+// vamp/capture.ts — structured per-actor capture (protocol §6, supports C8/C9).
 //
 // capture() turns one rendered page into machine-gradable evidence. It is the
 // observation half of the harness: eval/click/press DRIVE the app, capture()

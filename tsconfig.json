@@ -1,5 +1,5 @@
 {
-  // TypeScript config for the framework + tooling TS (server/, testkit/, agent/,
+  // TypeScript config for the framework + tooling TS (server/, vamp/, agent/,
   // studio/, examples/**/tests, test/), which bun runs directly (no emit, no build
   // step). The browser runtime in fabric/
   // stays plain JavaScript so the no-build, direct-ESM-via-import-map story is intact;
@@ -28,7 +28,7 @@
   "include": [
     "server/**/*.ts",
     "chord-server-ts/**/*.ts",
-    "testkit/**/*.ts",
+    "vamp/**/*.ts",
     "agent/**/*.ts",
     "studio/**/*.ts",
     "examples/**/*.ts",

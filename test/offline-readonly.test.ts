@@ -36,8 +36,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { fileURLToPath } from 'node:url';
 
 import { start } from '../server/index';
-import { Harness } from '../testkit/harness';
-import type { Actor } from '../testkit/harness';
+import { Harness } from '../vamp/harness';
+import type { Actor } from '../vamp/harness';
 
 // Reuse the mobile-surface fixture: its surfaces bind session.documents (the
 // broadcast-and-mutable model), so the surface renders REAL rows online and holds its

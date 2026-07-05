@@ -13,7 +13,7 @@ implementation must observably decide and emit*, expressed as verdicts,
 diagnostic-kind sets, accessibility-tree facts, capability tokens, and
 cross-actor state changes. Any implementation that reproduces those semantic
 observations conforms, **regardless of its internal design, framework, or
-language**. The reference validator/runtime/harness under `testkit/` and
+language**. The reference validator/runtime/harness under `vamp/` and
 `fabric/` is *one implementation of the observation projection*, not the
 contract. The contract is this document plus the committed `.expected.json`
 halves.
@@ -21,9 +21,9 @@ halves.
 Canonical cross-references (reference implementation, non-normative except
 where quoted): `docs/protocol.md` §10 / §10.1 (conformance & the frozen field
 skeleton), §5 (diagnostic-kind vocabulary), §6 (observation channel), §8.1
-(transport frames); `testkit/grading.ts` (the shared grader), `testkit/observation.ts`
-(the reference projection), `testkit/conformance-runner.ts` (the runner),
-`testkit/journeys.ts` (the executed cross-actor journeys).
+(transport frames); `vamp/grading.ts` (the shared grader), `vamp/observation.ts`
+(the reference projection), `vamp/conformance-runner.ts` (the runner),
+`vamp/journeys.ts` (the executed cross-actor journeys).
 
 ---
 
@@ -37,7 +37,7 @@ skeleton), §5 (diagnostic-kind vocabulary), §6 (observation channel), §8.1
 | **observation** | A `SemanticObservation` object (§2) an implementation produces for one spec, re-derived from its own upstream outputs — **never scraped from markup**. |
 | **assertion class** | One of the five frozen fields `(a)`–`(e)` (§2) a vector may assert. |
 | **grader** | The pure function `gradeObservation(observed, expected)` (§2.6) that decides pass/fail per class. It is order-insensitive exactly where the protocol treats a field as a set. |
-| **never-literal rule** | No field of either half may carry a DOM markup string, `outerHTML`/`innerHTML`, a CSS/attribute selector, a custom-element tag (`sf-*`), or a screenshot/pixel buffer. Binds **both** halves as a producer obligation; the runner enforces it at runtime via the shared structural guard `findDomLiteral` (defined in `testkit/observation.ts`, §2.7) on the freshly derived observation only. |
+| **never-literal rule** | No field of either half may carry a DOM markup string, `outerHTML`/`innerHTML`, a CSS/attribute selector, a custom-element tag (`sf-*`), or a screenshot/pixel buffer. Binds **both** halves as a producer obligation; the runner enforces it at runtime via the shared structural guard `findDomLiteral` (defined in `vamp/observation.ts`, §2.7) on the freshly derived observation only. |
 
 **Four load-bearing invariants (every producer and consumer of this format
 must uphold them):**
@@ -101,7 +101,7 @@ grader treats an absent expected field as *"not asserted by this vector → pass
 headless verdict-only Rust engine, §5) is graded only on the classes it
 actually pins, with no false green.
 
-Formal shape (TypeScript, mirrors `ExpectedObservation` in `testkit/grading.ts`):
+Formal shape (TypeScript, mirrors `ExpectedObservation` in `vamp/grading.ts`):
 
 ```ts
 interface ExpectedObservation {
@@ -124,7 +124,7 @@ is symmetric so the grader diffs like against like.
 There are **five frozen fields**, `id` `"a"`–`"e"`, grouped into the **four
 assertion families** this format pins. The `id`s are the stable identifiers the
 runner names when a class fails (`failedClasses: ["a", …]`). The registry is
-frozen in `ASSERTION_CLASSES` (`testkit/grading.ts`) and MUST NOT drift:
+frozen in `ASSERTION_CLASSES` (`vamp/grading.ts`) and MUST NOT drift:
 
 | Family | id | Field | Semantic contents | NEVER contains |
 |--------|----|-------|-------------------|----------------|
@@ -307,7 +307,7 @@ markup.
 what makes class (e) reproducible *from the format alone*. Without it, the entry
 B operates (`targetEntryIndex` / `targetEntryText`), the value that entry's op
 must yield (`expectedValue`), and the op order live only as prose (§4.3) and as
-**hardcoded defaults** in the reference adapter (`testkit/journeys.ts`
+**hardcoded defaults** in the reference adapter (`vamp/journeys.ts`
 `bOperates`/`propagatesBack`, whose `targetText`/`expectedHeadingId` parameters
 default to `"Overview"`/`"h2"`). An independent Rust or second-TS
 `ConformanceClient` could not otherwise know to operate the **2nd** heading
@@ -366,8 +366,8 @@ field values. Offenders (case-insensitive):
 
 The runner's structural guard runs over the freshly derived **observation**
 only — `findDomLiteral(observed)` (the guard function is defined in
-`testkit/observation.ts` and imported and called by the runner
-`testkit/conformance-runner.ts`); it does **not** re-scan `v.expected`. So no implementation under test can smuggle a
+`vamp/observation.ts` and imported and called by the runner
+`vamp/conformance-runner.ts`); it does **not** re-scan `v.expected`. So no implementation under test can smuggle a
 literal into what it emits. The recorded expected half is held to the same
 never-literal rule as a **producer/authoring obligation** — enforced when the
 vector is written and reviewed, because a committed `.expected.json` half is
@@ -454,7 +454,7 @@ has; the client adapter projects that to the §2 `SemanticObservation` shape:
   spec-op). These `window.__SF_*` names are **client-published observability
   globals**: the web client itself publishes them (e.g. `fabric/runtime.js`
   publishes `window.__SF_RUNTIME__` and honours `window.__SF_NO_AUTOBOOT__`) —
-  nothing under `testkit/` defines or reads them. They are **harness-optional**:
+  nothing under `vamp/` defines or reads them. They are **harness-optional**:
   a conformant web client SHOULD expose them so a web `ConformanceClient` adapter
   can project an observation without touching the DOM, but the runner and grader
   impose no such requirement on a non-web implementation. The reference adapter
@@ -512,7 +512,7 @@ runConformance({ vectorDir, client }):
 CLI:
 
 ```
-bun testkit/conformance-runner.ts --vectors <dir> --client <module> [--server <url>]
+bun vamp/conformance-runner.ts --vectors <dir> --client <module> [--server <url>]
 ```
 
 Exit `0` iff `ok`; exit `1` on any failure OR zero vectors. The machine-readable

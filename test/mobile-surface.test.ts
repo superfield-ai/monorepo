@@ -38,8 +38,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { start } from '../server/index';
-import { Harness } from '../testkit/harness';
-import type { Actor } from '../testkit/harness';
+import { Harness } from '../vamp/harness';
+import type { Actor } from '../vamp/harness';
 
 const projectDir = fileURLToPath(new URL('./fixtures/mobile-surface/', import.meta.url));
 const baselineSpec = JSON.parse(

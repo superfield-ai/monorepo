@@ -84,7 +84,7 @@ fabric.
   session seeding, and an extension seam. *(built)*
 - `examples/<name>/` — products built on the fabric; each carries its fixtures,
   prompt, and test scenario. *(built)*
-- `testkit/` — reusable fabric-testing library: Playwright driver,
+- `vamp/` — reusable fabric-testing library: Playwright driver,
   capture/screencast, two-axis eval engine, journey helpers. *(built)*
 - `agent/` — the keyless generator engine. *(built)*
 - `studio/` — the developer shell: `bun run studio` CLI, server extension, and

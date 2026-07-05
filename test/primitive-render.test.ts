@@ -11,7 +11,7 @@
 // of them would ship green.
 //
 // This spec closes that gap: it boots the REAL server + REAL fabric runtime through
-// the headless-Chromium harness (testkit/harness.ts), mounts ONE spec whose desktop
+// the headless-Chromium harness (vamp/harness.ts), mounts ONE spec whose desktop
 // surface composes all eight primitives, and asserts each renders its DEFINING
 // semantic structure. Every assertion is semantic per docs/protocol.md §10 — mounted
 // primitives (light-DOM <sf-*> tags), a11y roles read from each primitive's (open)
@@ -33,8 +33,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { fileURLToPath } from 'node:url';
 
 import { start } from '../server/index';
-import { Harness } from '../testkit/harness';
-import type { Actor } from '../testkit/harness';
+import { Harness } from '../vamp/harness';
+import type { Actor } from '../vamp/harness';
 
 const projectDir = fileURLToPath(new URL('./fixtures/primitive-render/', import.meta.url));
 

@@ -37,12 +37,12 @@ in the schema enum `["1"]` **and** trips the compat check, so it carries **both*
 ## Running
 
 ```
-bun testkit/conformance-runner.ts \
+bun vamp/conformance-runner.ts \
   --vectors chord/conformance/vectors/verdict \
-  --client  testkit/clients/verdict-client.ts
+  --client  vamp/clients/verdict-client.ts
 ```
 
-`testkit/clients/verdict-client.ts` is the reference **browser-free, server-free**
+`vamp/clients/verdict-client.ts` is the reference **browser-free, server-free**
 verdict-only `ConformanceClient`: it runs the reference validator
 (`fabric/validator.js`) on each spec and emits only `{ verdict, diagnosticKinds }`.
 A conformant Rust engine substitutes its own `--client` module reproducing these

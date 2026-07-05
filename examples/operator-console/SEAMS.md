@@ -10,7 +10,7 @@ This file is the source of truth the phase replan and the `product-proof-seams`
 CI grep test assert against; it is mirrored by scout comments on #26/#27/#28 and
 by the `superfield-seam-report` on #31.
 
-## Harness option-bag seam (`testkit/harness.ts` `openActor`)
+## Harness option-bag seam (`vamp/harness.ts` `openActor`)
 
 `openActor` gained an ADDITIVE bag of DISJOINT per-actor option slots
 (`ActorOptionSlots`, built by the pure `buildContextOptions`). Every existing
@@ -63,7 +63,7 @@ The slots are disjoint: #27 never sets `serviceWorkers`, #28 never sets
 - DECISION artifacts namespacing: #26 writes its flagship artifacts to the
   NAMESPACED subdir `artifacts/operator-console/` (distinct artifact ids:
   `report.json` + screenshots there) by passing a namespaced `dir` to
-  `testkit/report.ts` `writeReport`, so it never clobbers the markdown-editor's
+  `vamp/report.ts` `writeReport`, so it never clobbers the markdown-editor's
   `artifacts/report.json`. `package.json` gains exactly ONE additive script,
   `eval:console` (`bun examples/operator-console/tests/flagship.ts`), mirroring
   `eval`; no existing script changes. `artifacts/` stays gitignored.

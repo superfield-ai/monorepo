@@ -283,7 +283,7 @@ to produce a DOM or pixels it does not have.
 ### 6.2 The web surface-class profile
 
 For clients rendering to a web surface, the reference capture
-(`testkit/capture.ts`) and screencast (`testkit/screencast.ts`) define the
+(`vamp/capture.ts`) and screencast (`vamp/screencast.ts`) define the
 attachment shape, described here independently of any JS API:
 
 | Member | Requirement | Meaning |
@@ -616,22 +616,22 @@ tracked in the bullets below.
   A deterministic diff test
   (`examples/markdown-editor/tests/conformance-vectors.test.ts`, in the required CI
   `test` job) re-derives each observation from the reference client via
-  `testkit/observation.ts` `deriveSemanticObservation` and deep-diffs it against its
+  `vamp/observation.ts` `deriveSemanticObservation` and deep-diffs it against its
   half, so a reference-client regression fails as a fixture diff and an independent
   client has a concrete documented target format. A **standalone conformance runner**
-  (`testkit/conformance-runner.ts`) now ships: an independent client — in any
+  (`vamp/conformance-runner.ts`) now ships: an independent client — in any
   language — is pointed at it and graded purely through the wire. Invoke it as
-  `bun testkit/conformance-runner.ts --vectors <dir> --client <module>`; the runner
+  `bun vamp/conformance-runner.ts --vectors <dir> --client <module>`; the runner
   feeds each spec half over the protocol transport (§8.1 /ws join + spec-op, or spec
   injection for a pure renderer), collects the client's upstream observation (§6),
-  grades it against the expected-observation half with the SAME `testkit/grading.ts`
+  grades it against the expected-observation half with the SAME `vamp/grading.ts`
   `gradeObservation` the harness uses (§10 (a)-(e), never DOM literals or pixels),
   and exits non-zero with a per-vector report on any failure or when zero vectors
   execute. It imports nothing from `fabric/` or the client under test, so it is the
   executable gate a second-language client (whitepaper §4.7) must clear; the
   reference client passes it in the required CI `test` job
   (`test/conformance-runner.test.ts`).
-- The **reference conformance tester** is the harness, **Vamp** (`testkit/`). It is not
+- The **reference conformance tester** is the harness, **Vamp** (`vamp/`). It is not
   merely a grader: it drives a client through real actions and asserts on real
   observations. Conformance grading is **executed-assertion** grading (C8): "the
   spec loaded" is never evidence; a criterion is proven only by an executed
@@ -691,7 +691,7 @@ several profiles, each exposing a subset of the ladder's resources and tools:
 | Profile | Channels | Notes |
 |---------|----------|-------|
 | **runtime / generative-UI** | downstream only, low latency | no eval; a pure rendering client (§2). |
-| **test-time** | full ladder + observations + eval gates | the conformance harness (`testkit/`, §10) lives here. |
+| **test-time** | full ladder + observations + eval gates | the conformance harness (`vamp/`, §10) lives here. |
 | **dev-time** | full ladder, human-in-the-loop | the developer shell (watch / steer / DOM-picker) — a human on the same channels. |
 | **MCP** *(shipped — stdio, keyless; §8.5)* | ladder rungs as MCP resources + tools | rung 3 (schema) and rung 4 (spec) as read resources at `superfield://ladder/rung3/schema` and `superfield://ladder/rung4/spec`; tools `emit-spec`, `apply-action`, `observe` (the §6.1 abstract observation with §6.3 state-transition evidence). Rungs 5–6 (DOM/screenshot) are the §6.2 web surface-class profile, deferred. Hand-rolled newline-delimited JSON-RPC 2.0 over stdio (no SDK, no new dependency); binds an already-running hub session; every write routes through the authority-gated session path (C6). |
 | **headless / agent-consumer** *(reference client shipped — `agent/consumer.ts`)* | spec + `/ws` state, no rendering | a conformant *consumer* that binds the spec directly — entities, actions, roles, state over `/ws` — without rendering; its observations are state-transition evidence (§6.1/§6.3). This is the agent-to-agent path: pixels are for humans; the spec is the interface. Reference `HeadlessConsumer` (join / resolve / role-scoped enumeration / capability invoke / §6.1 `observe`) reuses `fabric/store.js` + `fabric/validator.js` unchanged; covered by `test/headless-consumer.test.ts`. |

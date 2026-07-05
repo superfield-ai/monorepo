@@ -1,4 +1,4 @@
-// testkit/conformance-runner.ts — the STANDALONE transport-level conformance runner.
+// vamp/conformance-runner.ts — the STANDALONE transport-level conformance runner.
 //
 // Canonical docs: docs/protocol.md §10 (conformance, assertion classes (a)-(e), the
 // never-literal rule), §10.1 (the frozen expected-observation half), §6 (the
@@ -8,11 +8,11 @@
 // same golden vectors and the same semantic grader the reference harness uses.
 //
 // What it is:
-//   - A CLI (`bun testkit/conformance-runner.ts --vectors <dir> --client <module>`)
+//   - A CLI (`bun vamp/conformance-runner.ts --vectors <dir> --client <module>`)
 //     and a library (`runConformance`) that, for every golden vector in a directory,
 //     FEEDS the spec half to a client over the protocol's own transport, COLLECTS the
 //     client's upstream observation (§6), GRADES it against the expected-observation
-//     half at the SEMANTIC level (§10 (a)-(e) — via the SHARED testkit/grading.ts
+//     half at the SEMANTIC level (§10 (a)-(e) — via the SHARED vamp/grading.ts
 //     `gradeObservation`, the one grader the in-process harness also uses), and EXITS
 //     non-zero with a per-vector report on any failure OR when zero vectors execute.
 //
@@ -299,7 +299,7 @@ export async function runCli(
       return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'client-error', vectorDir } };
     }
     // `import()` resolves relative/bare specifiers against THIS module's URL, so a
-    // cwd-relative path like `testkit/clients/verdict-client.ts` (the documented
+    // cwd-relative path like `vamp/clients/verdict-client.ts` (the documented
     // invocation) would fail. Resolve non-absolute, non-`file:`, path-like specifiers
     // against process.cwd() first; leave absolute paths and bare package specifiers
     // (no path separator) untouched so `import()` can resolve them normally.
@@ -319,7 +319,7 @@ export async function runCli(
   return { code: report.ok ? 0 : 1, report };
 }
 
-// Direct invocation (`bun testkit/conformance-runner.ts ...`). Guarded so importing
+// Direct invocation (`bun vamp/conformance-runner.ts ...`). Guarded so importing
 // this module for the library API never triggers a process exit.
 if ((import.meta as any).main) {
   runCli(process.argv.slice(2)).then(({ code }) => process.exit(code));

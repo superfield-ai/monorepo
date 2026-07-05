@@ -8,7 +8,7 @@
 //
 // Today it is a thin, byte-identical-semantics re-export: the real implementation
 // still lives at fabric/store.js (untouched) because #74 owns the actual file move
-// plus repointing fabric/'s REMAINING importers (studio/*, testkit/gates.ts, the
+// plus repointing fabric/'s REMAINING importers (studio/*, vamp/gates.ts, the
 // store/consumer-seam tests). When #74 lands, the real module moves here and
 // fabric/store.js becomes the re-export shim (direction reversed) — this path does
 // not change for either consumer either way.

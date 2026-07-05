@@ -1,10 +1,10 @@
-// testkit/grading.ts — the shared semantic-assertion / grading seam (protocol §10).
+// vamp/grading.ts — the shared semantic-assertion / grading seam (protocol §10).
 //
 // Canonical docs: docs/protocol.md §10 (conformance, assertion classes (a)-(e),
 // the never-literal rule), §5 (validator diagnostic-kind vocabulary), §6 (the
 // observation channel). This module is the ONE grading implementation shared by:
 //
-//   - the existing in-process harness grading path (testkit/gates.ts consumes the
+//   - the existing in-process harness grading path (vamp/gates.ts consumes the
 //     diagnostic-kind helpers here — behaviour-preserving), and
 //   - the standalone transport-level conformance runner (issue #23), which grades a
 //     client's re-derived observation against an expected-observation half.

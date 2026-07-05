@@ -1,6 +1,6 @@
 // test/judge-keyless.test.ts — the JUDGE's keyless process contract (issue #60).
 //
-// Proves testkit/judge.ts routes through the ONE shared keyless-CLI contract
+// Proves vamp/judge.ts routes through the ONE shared keyless-CLI contract
 // (agent/keyless-cli.ts) rather than a private copy:
 //   - the shared buildArgs/backendChain/parse* that the generator (agent/llm-cli.ts)
 //     also uses ARE the ones the judge invokes (referential-identity check),
@@ -14,7 +14,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 
-import { runJudge } from '../testkit/judge';
+import { runJudge } from '../vamp/judge';
 import {
   buildArgs as sharedBuildArgs,
   backendChain as sharedBackendChain,
@@ -121,14 +121,14 @@ describe('judge — the keyless contract is the SHARED module, not a private cop
 });
 
 // Structural drift-guard (issue #60 ACs): the private keyless-CLI copies stay gone and
-// no cross-boundary import creeps into testkit/. Pure source read — offline, deterministic.
+// no cross-boundary import creeps into vamp/. Pure source read — offline, deterministic.
 function read(rel: string): string {
   return readFileSync(new URL(`../${rel}`, import.meta.url)).toString();
 }
 
-describe('the private keyless-CLI copies are gone; testkit stays framework-free (issue #60)', () => {
-  it('testkit/judge.ts defines none of the shared keyless primitives itself', () => {
-    const src = read('testkit/judge.ts');
+describe('the private keyless-CLI copies are gone; vamp stays framework-free (issue #60)', () => {
+  it('vamp/judge.ts defines none of the shared keyless primitives itself', () => {
+    const src = read('vamp/judge.ts');
     // AC1: grep -cE 'function (buildArgs|backendChain|parseOpencode|parseClaude|modelFor|extractJson)' == 0
     const privateDefs = src.match(/function\s+(buildArgs|backendChain|parseOpencode|parseClaude|modelFor|extractJson)\b/g);
     expect(privateDefs, `judge.ts must not redefine shared primitives:\n${privateDefs}`).toBeNull();
@@ -139,9 +139,9 @@ describe('the private keyless-CLI copies are gone; testkit stays framework-free 
     expect(src).toMatch(/from ['"]\.\.\/agent\/keyless-cli['"]/);
   });
 
-  it('routing the judge through the shared module introduces no fabric/ or server/ import into testkit/', () => {
+  it('routing the judge through the shared module introduces no fabric/ or server/ import into vamp/', () => {
     // AC4: the judge (and the shared module it pulls in) stay off the framework core.
-    const judge = read('testkit/judge.ts');
+    const judge = read('vamp/judge.ts');
     expect(judge).not.toMatch(/from ['"]\.\.\/(fabric|server)\//);
     const shared = read('agent/keyless-cli.ts');
     expect(shared).not.toMatch(/from ['"]\.\.\/(fabric|server)\//);

@@ -54,7 +54,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       # The vitest suite drives a real headless Chromium via the Playwright harness
-      # (testkit/harness.ts) — install the browser + its OS deps so those tests
+      # (vamp/harness.ts) — install the browser + its OS deps so those tests
       # actually execute in CI (not skip). LLM is forced off (SF_LLM_PROVIDER=off in
       # vitest.config.js) so the suite is deterministic and keyless.
       - name: Install Playwright Chromium
@@ -89,7 +89,7 @@ jobs:
           if [ "$(grep -c 'shipping a standalone conformance runner' docs/protocol.md)" -ne 0 ]; then
             echo "docs/protocol.md still describes the standalone runner as planned"; exit 1
           fi
-          grep -q 'bun testkit/conformance-runner.ts' docs/protocol.md \
+          grep -q 'bun vamp/conformance-runner.ts' docs/protocol.md \
             || { echo "docs/protocol.md §10 is missing the shipped conformance-runner invocation"; exit 1; }
 
       - name: Typecheck (tsc --noEmit, must be clean)

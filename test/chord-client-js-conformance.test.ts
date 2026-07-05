@@ -24,8 +24,8 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { start } from '../server/index'; // same core server; the CLIENT is what is swapped
-import { Harness } from '../testkit/harness';
-import { runGates, loadDeps } from '../testkit/gates';
+import { Harness } from '../vamp/harness';
+import { runGates, loadDeps } from '../vamp/gates';
 import {
   navAdded,
   bindsReal,
@@ -36,14 +36,14 @@ import {
   probe as probeActor,
   waitForOutline,
   pollUntil,
-} from '../testkit/journeys';
-import { deriveSemanticObservation, type SemanticObservation } from '../testkit/observation';
+} from '../vamp/journeys';
+import { deriveSemanticObservation, type SemanticObservation } from '../vamp/observation';
 import {
   runConformance,
   runCli,
   type ConformanceClient,
   type Vector,
-} from '../testkit/conformance-runner';
+} from '../vamp/conformance-runner';
 
 const FIXTURES_DIR = fileURLToPath(new URL('../examples/markdown-editor/tests/fixtures', import.meta.url));
 

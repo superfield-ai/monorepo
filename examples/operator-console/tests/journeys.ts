@@ -1,7 +1,7 @@
 // examples/operator-console/tests/journeys.ts
 //
 // The Operator Console PRODUCT's completeness backbone: executed cross-actor
-// journeys, LOCAL to this example (scope: testkit/ journeys are reused UNCHANGED;
+// journeys, LOCAL to this example (scope: vamp/ journeys are reused UNCHANGED;
 // console-specific journeys live here). Each criterion is a real journey driven
 // THROUGH the harness and returns { id, pass, evidence } where `evidence` is
 // ACTUAL output from harness actions (deep DOM/a11y reads, a real row click, and
@@ -22,10 +22,10 @@
 //
 // All DOM reads pierce OPEN shadow roots (the Lit primitives render `<sf-*>` custom
 // elements whose table rows/buttons live in shadow DOM). The traversal is shared,
-// defined once in testkit/dom-probe.ts and injected into every serialized probe by
+// defined once in vamp/dom-probe.ts and injected into every serialized probe by
 // `inPage(...)` — this example imports it rather than copy-pasting a 5th copy.
 
-import { inPage } from '../../../testkit/dom-probe';
+import { inPage } from '../../../vamp/dom-probe';
 
 // Ambient: `deepQueryAll` is injected into each serialized probe by `inPage(...)`.
 // Declared so TypeScript accepts the in-page references; resolved at runtime to the
@@ -255,7 +255,7 @@ export function bindsVariants(probe: any, expectedNames: string[]) {
 
 /**
  * Build this example's EXAMPLE-AGNOSTIC a11y descriptor (issue #62) for the shared
- * testkit heuristics: the interactive region is the Variants data-table and its
+ * vamp heuristics: the interactive region is the Variants data-table and its
  * entries are the REAL focusable row <button>s. This gives the operator-console
  * flagship a NON-vacuous a11y assertion — an empty/absent Variants table yields no
  * entries, so the a11y metric honestly fails instead of passing on an empty outline.
