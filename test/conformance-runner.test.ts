@@ -21,11 +21,13 @@
 // headless-Chromium harness in beforeAll; if either is unavailable the hook throws
 // and the cases FAIL — a missing runtime resource can never produce a false green.
 
+import http from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocketServer } from 'ws';
 
 import { start } from '../server/index';
 import { Harness } from '../vamp/harness';
@@ -336,22 +338,6 @@ describe('conformance runner — loud-fail + boundary (§10, no false green)', (
     expect(report.reason).toBe('zero-vectors');
   });
 
-  // dev-scout (#70) seam: `--endpoint <ws-url>` is a recorded-but-stubbed CLI flag
-  // (chord/REFACTOR-PLAN.md "Vamp runner --endpoint contract") that #72 will need for
-  // grading chord-server-rs over the wire. With no built-in WS client wired yet, it
-  // must loud-fail (never silently pass) when passed without --client.
-  it('--endpoint with no --client loud-fails (stubbed seam, not yet implemented)', async () => {
-    const lines: string[] = [];
-    const { code, report } = await runCli(['--vectors', FIXTURES_DIR, '--endpoint', 'ws://127.0.0.1:9/ws'], {
-      log: (s) => lines.push(s),
-      out: () => {},
-    });
-    expect(code).toBe(1);
-    expect(report.ok).toBe(false);
-    expect(report.reason).toBe('client-error');
-    expect(lines.join('\n')).toMatch(/--endpoint/);
-  });
-
   it('parseArgs captures --endpoint alongside --vectors', () => {
     const args = parseArgs(['--vectors', FIXTURES_DIR, '--endpoint', 'ws://127.0.0.1:9/ws']);
     expect(args.endpoint).toBe('ws://127.0.0.1:9/ws');
@@ -380,5 +366,110 @@ describe('conformance runner — loud-fail + boundary (§10, no false green)', (
     for (const spec of specifiers) {
       expect(spec, `unexpected runner import specifier: ${spec}`).toMatch(allowed);
     }
+  });
+});
+
+// ===========================================================================
+// --endpoint dispatch (vamp/clients/ws-endpoint-client.ts, issue #72).
+//
+// A minimal fake Chord server (real `ws` WebSocketServer + a real HTTP
+// listener for /chord/validate, using the REFERENCE validator so its
+// verdicts are genuine, not hand-picked) proves the runner's `--endpoint`
+// flag really dispatches the built-in WS client and drives a real /ws round
+// trip + a real HTTP call — fast and deterministic, without needing the
+// compiled chord-server-rs binary (that full cross-language proof lives in
+// test/chord-server-rs-conformance.test.ts).
+// ===========================================================================
+describe('--endpoint dispatch (vamp/clients/ws-endpoint-client.ts)', () => {
+  const VERDICT_VECTORS_DIR = fileURLToPath(new URL('../chord/conformance/vectors/verdict', import.meta.url));
+
+  function startFakeChordServer(): Promise<{ wsUrl: string; close: () => Promise<void> }> {
+    return new Promise((resolveServer) => {
+      const httpServer = http.createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/chord/validate') {
+          let body = '';
+          req.on('data', (chunk) => (body += chunk));
+          req.on('end', async () => {
+            const spec = JSON.parse(body || '{}');
+            const deps = await loadDeps();
+            const validation = deps.validateSpec(spec, { schema: deps.schema, registry: deps.registry });
+            const kinds = [...new Set(validation.diagnostics.map((d: any) => d.kind))].sort();
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ verdict: validation.ok ? 'accept' : 'reject', diagnosticKinds: kinds }));
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+      wss.on('connection', (ws) => {
+        ws.on('message', (data: any) => {
+          const msg = JSON.parse(data.toString());
+          const state = (spec: any) => ({
+            t: 'state',
+            session: msg.session,
+            spec,
+            documents: [],
+            nav: { docId: null, headingId: null },
+            presence: msg.actor ? [msg.actor] : [],
+            variants: [],
+            grades: [],
+            summary: null,
+            tasks: [],
+          });
+          if (msg.t === 'join') ws.send(JSON.stringify(state({})));
+          else if (msg.t === 'spec-op') ws.send(JSON.stringify(state(msg.spec)));
+        });
+      });
+      httpServer.listen(0, '127.0.0.1', () => {
+        const port = (httpServer.address() as any).port;
+        resolveServer({
+          wsUrl: `ws://127.0.0.1:${port}/ws`,
+          close: () => new Promise((res) => wss.close(() => httpServer.close(() => res()))),
+        });
+      });
+    });
+  }
+
+  let fake: { wsUrl: string; close: () => Promise<void> };
+
+  beforeAll(async () => {
+    fake = await startFakeChordServer();
+  });
+
+  afterAll(async () => {
+    await fake?.close();
+  });
+
+  it('grades the verdict-level vector profile over a real /ws + /chord/validate round trip', async () => {
+    const { code, report } = await runCli(['--vectors', VERDICT_VECTORS_DIR, '--endpoint', fake.wsUrl], {
+      log: () => {},
+      out: () => {},
+    });
+    expect(report.vectorsExecuted).toBeGreaterThan(0);
+    expect(report.ok, `failed vectors: ${JSON.stringify(report.vectors.filter((v) => !v.pass))}`).toBe(true);
+    expect(code).toBe(0);
+  });
+
+  it('an unreachable --endpoint fails loudly with reason client-error (no silent green)', async () => {
+    const { code, report } = await runCli(['--vectors', VERDICT_VECTORS_DIR, '--endpoint', 'ws://127.0.0.1:9/ws'], {
+      log: () => {},
+      out: () => {},
+    });
+    expect(code).toBe(1);
+    expect(report.ok).toBe(false);
+    expect(report.reason).toBe('client-error');
+  });
+
+  it('--endpoint with neither --client nor a live client dependency still requires one of them', async () => {
+    const lines: string[] = [];
+    const { code, report } = await runCli(['--vectors', VERDICT_VECTORS_DIR], {
+      log: (s) => lines.push(s),
+      out: () => {},
+    });
+    expect(code).toBe(1);
+    expect(report.reason).toBe('client-error');
+    expect(lines.join('\n')).toMatch(/--client|--endpoint/);
   });
 });

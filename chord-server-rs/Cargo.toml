@@ -3,12 +3,19 @@ name = "chord-server-rs"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Independent Rust validator for the frozen chord/ contract (chord/schema.json + chord/capabilities.json). Shares zero code with chord-server-ts."
+description = "Independent Rust implementation of the frozen chord/ contract: a validator (chord/schema.json + chord/capabilities.json) plus an axum + tokio-tungstenite /ws server implementing chord/frames.md. Shares zero code with chord-server-ts."
 
 [lib]
 name = "chord_server_rs"
 path = "src/lib.rs"
 
 [dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = "0.3.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
+
+[dev-dependencies]
+futures-util = "0.3.32"
+tokio-tungstenite = "0.29.0"

@@ -10,18 +10,29 @@
 //! (see `chord/conformance/VECTOR-FORMAT.md` §5 for the exact contract this
 //! crate must reproduce, including the version-skew carve-out in §5.1).
 //!
-//! Public API (kept intentionally small and stable — issue #72 is expected
-//! to reuse this crate as a library for a fuller `/ws` server):
+//! Issue #72 builds on this validator: [`server`] (axum + tokio-tungstenite)
+//! and [`session`] implement chord/frames.md's normative `/ws` framework
+//! core on top of it, reusing [`validate_spec`] for the additive
+//! `POST /chord/validate` verdict endpoint rather than re-deriving it.
+//!
+//! Public API:
 //! - [`Verdict`] / [`DiagnosticKind`] — the frozen observation vocabulary.
 //! - [`Observation`] — what a conformant implementation emits for one spec.
 //! - [`component_registry`] / [`capability_registry`] — extract the known
 //!   component names / capability tokens from the frozen contract artifacts.
 //! - [`validate_spec`] — the validator entrypoint.
+//! - [`session`] — the authoritative in-session state + authority gate.
+//! - [`server`] — the axum HTTP + `/ws` boot.
+//! - [`path_contain`] — the shared containment guard.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub mod path_contain;
+pub mod server;
+pub mod session;
 
 /// The accept/reject verdict a conformant implementation observes for a spec
 /// (assertion class `a`, `chord/conformance/VECTOR-FORMAT.md` §2.1).

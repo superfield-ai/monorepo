@@ -45,6 +45,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # test/chord-server-rs-conformance.test.ts (run below by `vitest run`, part
+      # of THIS suite) spawns the compiled chord-server-rs binary as a real
+      # subprocess. rust.yml's ws-endpoint-conformance job builds it too, but
+      # that is a separate workflow run with no artifact sharing — this job
+      # must produce its own binary. Same cache key pattern as rust.yml so
+      # both workflows can reuse a warm cache.
+      - name: Cache cargo registry + target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            chord-server-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('chord-server-rs/Cargo.lock') }}
+
+      - name: Build chord-server-rs binary (required by test/chord-server-rs-conformance.test.ts)
+        run: cargo build --manifest-path chord-server-rs/Cargo.toml --locked --release --bin chord-server
+
       - name: Install bun
         uses: oven-sh/setup-bun@v2
         with:

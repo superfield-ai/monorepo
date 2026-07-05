@@ -235,14 +235,13 @@ export interface CliArgs {
   clientModule?: string;
   serverUrl?: string;
   /**
-   * dev-scout (#70) seam: the external-endpoint contract recorded in
-   * chord/REFACTOR-PLAN.md ("Vamp runner --endpoint contract") — `--endpoint
+   * The external-endpoint contract recorded in chord/REFACTOR-PLAN.md
+   * ("Vamp runner --endpoint contract", dev-scout #70 seam D8) — `--endpoint
    * <ws-url>` grades a booted server directly over its `/ws` endpoint (chord/
    * frames.md) with NO `--client` module, for a non-JS server such as
-   * chord-server-rs (#72). Parsed here as a STUB: the built-in verdict-level WS
-   * client this flag will dispatch to is a follow-up implementation task (a
-   * prerequisite of #72, not this scout); see the loud "not yet implemented"
-   * path in `runCli` below.
+   * chord-server-rs (#72). `runCli` dispatches this to the built-in
+   * `vamp/clients/ws-endpoint-client.ts` `ConformanceClientFactory` (issue
+   * #72) when no `--client` is also supplied.
    */
   endpoint?: string;
 }
@@ -281,36 +280,35 @@ export async function runCli(
 
   let client = deps.client;
   if (!client) {
-    // dev-scout (#70) stub: `--endpoint <ws-url>` is the recorded external-endpoint
-    // seam (chord/REFACTOR-PLAN.md "Vamp runner --endpoint contract") for grading a
-    // booted server directly over /ws with no `--client` module — the shape #72
-    // (chord-server-rs over the wire) needs. The built-in verdict-level WS client it
-    // dispatches to is a follow-up implementation task, not this scout's scope,
-    // so this loud-fails rather than silently no-op-passing.
-    if (args.endpoint && !args.clientModule) {
+    if (!args.clientModule && !args.endpoint) {
       log(
-        `[conformance-runner] --endpoint ${args.endpoint} is a recorded seam (chord/REFACTOR-PLAN.md) with no ` +
-          'built-in WS client wired yet; pass --client <module> instead until that follow-up implementation lands',
+        '[conformance-runner] --client <module> or --endpoint <ws-url> is required ' +
+          '(a module default-exporting a ConformanceClientFactory, or a live server to grade over /ws)',
       );
       return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'client-error', vectorDir } };
     }
-    if (!args.clientModule) {
-      log('[conformance-runner] --client <module> is required (a module default-exporting a ConformanceClientFactory)');
-      return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'client-error', vectorDir } };
+    let factory: ConformanceClientFactory;
+    if (args.clientModule) {
+      // `import()` resolves relative/bare specifiers against THIS module's URL, so a
+      // cwd-relative path like `vamp/clients/verdict-client.ts` (the documented
+      // invocation) would fail. Resolve non-absolute, non-`file:`, path-like specifiers
+      // against process.cwd() first; leave absolute paths and bare package specifiers
+      // (no path separator) untouched so `import()` can resolve them normally.
+      const m = args.clientModule;
+      const spec =
+        isAbsolute(m) || m.startsWith('file:') || !(m.includes('/') || m.includes('\\'))
+          ? m
+          : pathToFileURL(resolve(process.cwd(), m)).href;
+      const mod: any = await import(spec);
+      factory = mod?.default ?? mod;
+    } else {
+      // The external-endpoint seam (chord/REFACTOR-PLAN.md "Vamp runner --endpoint
+      // contract", dev-scout #70 D8): grade a booted server directly over its /ws
+      // endpoint with no --client module (issue #72's chord-server-rs milestone).
+      const mod: any = await import('./clients/ws-endpoint-client');
+      factory = mod?.default ?? mod;
     }
-    // `import()` resolves relative/bare specifiers against THIS module's URL, so a
-    // cwd-relative path like `vamp/clients/verdict-client.ts` (the documented
-    // invocation) would fail. Resolve non-absolute, non-`file:`, path-like specifiers
-    // against process.cwd() first; leave absolute paths and bare package specifiers
-    // (no path separator) untouched so `import()` can resolve them normally.
-    const m = args.clientModule;
-    const spec =
-      isAbsolute(m) || m.startsWith('file:') || !(m.includes('/') || m.includes('\\'))
-        ? m
-        : pathToFileURL(resolve(process.cwd(), m)).href;
-    const mod: any = await import(spec);
-    const factory: ConformanceClientFactory = mod?.default ?? mod;
-    client = await factory.open({ serverUrl: args.serverUrl });
+    client = await factory.open({ serverUrl: args.endpoint ?? args.serverUrl });
   }
 
   const report = await runConformance({ vectorDir, client });
