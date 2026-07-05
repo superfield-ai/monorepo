@@ -368,7 +368,7 @@ export async function boot() {
 
   let schema = null;
   try {
-    schema = await fetch('/fabric/schema.json').then((r) => r.json());
+    schema = await fetch('/chord/schema.json').then((r) => r.json());
   } catch (e) {
     console.error('failed to load schema.json', e);
   }

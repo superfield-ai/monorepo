@@ -441,16 +441,35 @@ export function propagated(probeB: any, expectedHeadingTexts: any[], { bInjected
  * click only if the harness selector cannot reach the entry. Observability is the
  * shared nav state (window.__SF_STATE__.nav) and/or the DOM active-heading marker.
  */
-export async function bOperates(actorB: any, { targetText = 'Overview', expectedHeadingId = 'h2' }: { targetText?: string; expectedHeadingId?: string } = {}) {
+export async function bOperates(
+  actorB: any,
+  {
+    targetEntryIndex = 1,
+    targetText = 'Overview',
+    expectedValue,
+    expectedHeadingId,
+  }: { targetEntryIndex?: number; targetText?: string; expectedValue?: string; expectedHeadingId?: string } = {},
+) {
+  // The vector's `journey` (VECTOR-FORMAT §2.5) is the source of truth: drive the
+  // entry it names and assert the value it pins. The `'h2'`/`'Overview'` constants
+  // survive only as fallbacks for callers that pass nothing.
+  const expected = expectedValue ?? expectedHeadingId ?? 'h2';
   const navBefore = await readNav(actorB);
   const tag = await actorB.eval(inPageTag, targetText);
   if (!tag.found) {
     return {
       id: 'b-operates',
       pass: false,
-      selectedHeadingId: expectedHeadingId,
+      selectedHeadingId: expected,
       selectedText: targetText,
-      evidence: { reason: 'target outline entry not found', available: tag.available, navBefore },
+      evidence: {
+        reason: 'target outline entry not found',
+        available: tag.available,
+        navBefore,
+        targetEntryIndex,
+        targetText,
+        expectedValue: expected,
+      },
     };
   }
 
@@ -466,27 +485,32 @@ export async function bOperates(actorB: any, { targetText = 'Overview', expected
     (await pollUntil(async () => {
       const n = await readNav(actorB);
       const hit =
-        n.headingId === expectedHeadingId ||
-        n.active === expectedHeadingId ||
+        n.headingId === expected ||
+        n.active === expected ||
         n.domActive === targetText ||
-        n.domActive === expectedHeadingId;
+        n.domActive === expected;
       return hit ? n : null;
     })) ?? (await readNav(actorB));
 
   const observed =
-    navAfter.headingId === expectedHeadingId ||
-    navAfter.active === expectedHeadingId ||
+    navAfter.headingId === expected ||
+    navAfter.active === expected ||
     navAfter.domActive === targetText ||
-    navAfter.domActive === expectedHeadingId;
+    navAfter.domActive === expected;
 
   return {
     id: 'b-operates',
     pass: observed,
-    selectedHeadingId: expectedHeadingId,
+    selectedHeadingId: expected,
     selectedText: targetText,
     evidence: {
+      // journey drive-fields (VECTOR-FORMAT §2.5), echoed so the observation
+      // projection re-derives the normative `journey` sub-object from them.
+      targetEntryIndex,
       targetText,
-      expectedHeadingId,
+      expectedValue: expected,
+      // retained alias for backward-compatible readers of the older field name.
+      expectedHeadingId: expected,
       clickPath,
       navBefore,
       navAfter,
@@ -496,29 +520,38 @@ export async function bOperates(actorB: any, { targetText = 'Overview', expected
 }
 
 /** propagates-back: the nav change B made is observable for A too. */
-export async function propagatesBack(actorA: any, { expectedHeadingId = 'h2', targetText = 'Overview' }: { expectedHeadingId?: string; targetText?: string } = {}) {
+export async function propagatesBack(
+  actorA: any,
+  {
+    expectedValue,
+    expectedHeadingId,
+    targetText = 'Overview',
+  }: { expectedValue?: string; expectedHeadingId?: string; targetText?: string } = {},
+) {
+  const expected = expectedValue ?? expectedHeadingId ?? 'h2';
   const navA =
     (await pollUntil(async () => {
       const n = await readNav(actorA);
       const hit =
-        n.headingId === expectedHeadingId ||
-        n.active === expectedHeadingId ||
+        n.headingId === expected ||
+        n.active === expected ||
         n.domActive === targetText ||
-        n.domActive === expectedHeadingId;
+        n.domActive === expected;
       return hit ? n : null;
     })) ?? (await readNav(actorA));
 
   const observed =
-    navA.headingId === expectedHeadingId ||
-    navA.active === expectedHeadingId ||
+    navA.headingId === expected ||
+    navA.active === expected ||
     navA.domActive === targetText ||
-    navA.domActive === expectedHeadingId;
+    navA.domActive === expected;
 
   return {
     id: 'propagates-back',
     pass: observed,
     evidence: {
-      expectedHeadingId,
+      expectedValue: expected,
+      expectedHeadingId: expected,
       targetText,
       aNavAfter: navA,
       observedForA: observed,

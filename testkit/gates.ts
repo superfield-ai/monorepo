@@ -43,7 +43,7 @@ export function loadDeps(): Promise<Deps> {
       const [{ validateSpec }, registryMod, schemaText] = await Promise.all([
         import('../fabric/validator.js'),
         import('../fabric/registry.js'),
-        readFile(new URL('../fabric/schema.json', import.meta.url), 'utf8'),
+        readFile(new URL('../chord/schema.json', import.meta.url), 'utf8'),
       ]);
       const registry = (registryMod as any).registry ?? (registryMod as any).default ?? registryMod;
       const schema = JSON.parse(schemaText);

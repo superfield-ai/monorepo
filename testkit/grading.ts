@@ -13,14 +13,18 @@
 // (issue #21) asserts, so a regression in diagnostic consumption is caught against
 // this shared vocabulary rather than an ad-hoc report shape.
 //
-// SCOUT SEAM (issue #29): this is a stub-only integration pass. The diagnostic-kind
-// helpers below are real, pure, and already consumed by gates.ts. `gradeObservation`
-// is a FROZEN-SHAPE STUB: its per-class grading is intentionally not yet implemented
-// (owned by issue #23, which fills each assertion class), but its input/output shape
-// and the assertion-class registry are frozen here so #22 (which records the
-// expected-observation halves) and #23 (which codes the runner) can proceed against
-// a stable contract. The stub NEVER produces a false green: an ungraded class is
-// reported `pass: null` and the overall result carries `implemented: false`.
+// The diagnostic-kind helpers below are real, pure, and consumed by gates.ts.
+// `gradeObservation` is fully implemented: it grades a client's re-derived semantic
+// observation against an expected-observation half across the five frozen §10
+// assertion classes (a)-(e), each compared SEMANTICALLY — strict equality for the
+// verdict (a), SET equality for the diagnostic kinds (b), key-order-insensitive
+// structural equality for accessibility (c) and cross-actor propagation (e), and an
+// order-insensitive multiset for capability intents (d). The input/output shape and
+// the assertion-class registry (`ASSERTION_CLASSES`) are frozen here so the runner
+// and the recorded expected-observation halves grade against one stable contract.
+// Grading NEVER produces a false green: a class the vector asserts but the
+// observation omits FAILS, a `null`/empty observation fails every asserted class,
+// and `GradeResult.implemented` is `true`.
 
 // The domain spec / observation are untrusted dynamic JSON — typed loosely (§2).
 export type Diagnostic = { kind: string; message?: string; path?: string };
@@ -116,8 +120,8 @@ export type SemanticObservation = ExpectedObservation;
 export interface ClassGrade {
   id: AssertionClass['id'];
   field: AssertionClass['field'];
-  /** true=pass, false=fail, null=not yet graded (stub) */
-  pass: boolean | null;
+  /** true=pass, false=fail */
+  pass: boolean;
   detail: string;
 }
 

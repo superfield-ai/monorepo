@@ -108,6 +108,14 @@ describe('conformance runner — reference client over /ws (§10)', () => {
     baseSpec = _baseSpec;
     deps = _deps;
     baseline_expected = await loadJson('baseline.expected.json');
+    // The nav-surface vector's normative `journey` (VECTOR-FORMAT §2.5) drives the
+    // cross-actor step: which entry B operates and the value its op must yield. The
+    // module constants are only fallbacks when a vector omits the field.
+    const navExpected = await loadJson('nav-surface.expected.json');
+    const navJourney = navExpected?.propagation?.journey ?? {};
+    const targetEntryIndex: number = navJourney.targetEntryIndex ?? 1;
+    const targetText: string = navJourney.targetEntryText ?? TARGET_TEXT;
+    const expectedValue: string = navJourney.expectedValue ?? TARGET_HEADING_ID;
 
     const validate = (spec: any) => deps.validateSpec(spec, { schema: deps.schema, registry: deps.registry });
     const activeDocId = seed?.nav?.docId ?? 'd1';
@@ -146,8 +154,8 @@ describe('conformance runner — reference client over /ws (§10)', () => {
       navAdded(probeA),
       bindsReal(probeA, expectedHeadings),
       propagated(await waitForOutline(B), expectedHeadings, { bInjectedSpec: false }),
-      await bOperates(B, { targetText: TARGET_TEXT, expectedHeadingId: TARGET_HEADING_ID }),
-      await propagatesBack(A, { expectedHeadingId: TARGET_HEADING_ID, targetText: TARGET_TEXT }),
+      await bOperates(B, { targetEntryIndex, targetText, expectedValue }),
+      await propagatesBack(A, { expectedValue, targetText }),
     ];
     derived['nav-surface'] = deriveSemanticObservation({
       spec: navSpec,

@@ -1,8 +1,13 @@
 # The Superfield UI Protocol
 
 **Status:** Draft normative specification.
+**Names:** The protocol is **Chord**; its reference conformance harness is **Vamp**
+(formerly *the testkit*, `testkit/`). Both are developed by **Superfield** (the
+company). The normative artifacts live under `chord/` — `chord/schema.json` and
+`chord/capabilities.json`. ("The Superfield UI Protocol" remains the descriptive
+long-form title of this document.)
 **Reference implementation:** `fabric/` (client half) + `server/` (authoritative session core).
-**Normative artifact:** `fabric/schema.json` (JSON Schema 2020-12).
+**Normative artifact:** `chord/schema.json` (JSON Schema 2020-12).
 
 ---
 
@@ -19,7 +24,7 @@ to it.
 - `fabric/` (browser runtime, component registry, validator, store) and `server/`
   (authoritative session hub) are **the reference implementation**. They are
   normative only insofar as they realize this specification; where the two
-  disagree, the specification and `fabric/schema.json` govern.
+  disagree, the specification and `chord/schema.json` govern.
 - The protocol is **language-neutral**. Any conformant client, in any language or
   runtime — web, WebAssembly, native mobile, server-side — is a first-class
   participant. The reference implementation happens to be JavaScript; the
@@ -74,7 +79,7 @@ downstream only (§13, the runtime profile).
 
 The unit of the downstream channel is the **domain spec**: a single JSON document
 describing a *domain model*, not a UI tree (C1). The machine-checkable definition
-is `fabric/schema.json`, expressed as **JSON Schema draft 2020-12**. That schema
+is `chord/schema.json`, expressed as **JSON Schema draft 2020-12**. That schema
 is the normative artifact of this section; the prose below is a conformance guide
 to it. A conformant client MUST accept exactly the documents that schema accepts
 and MUST reject the rest (§5).
@@ -209,10 +214,10 @@ to the surface it implements.
 | **C13** | The Operator Console **uses the same fabric, with no bypass**. |
 | **C14** | **Live watch is observe-only**: it carries no authority; a privileged role is token-gated, otherwise **downgraded to `watch`**. |
 | **C15** | A **published version is a git-tracked fixture**, written only on explicit completion. |
-| **C16** | **Project layout**: server-driven-UI data structures live in `<project>/tests/fixtures/`; the vocabulary is framework-level (`fabric/schema.json`). |
+| **C16** | **Project layout**: server-driven-UI data structures live in `<project>/tests/fixtures/`; the vocabulary is framework-level (`chord/schema.json`). |
 
 C1–C4 are the load-bearing shape constraints and are enforced structurally by
-`fabric/schema.json` (§3). C5–C16 span validation (§5), authority (§7, §8),
+`chord/schema.json` (§3). C5–C16 span validation (§5), authority (§7, §8),
 degradation (§5), and conformance (§10). C13, C15, and C16 constrain the
 developer/tooling profile (§13) rather than the wire itself.
 
@@ -222,7 +227,7 @@ A conformant client **MUST** validate every spec it receives before rendering it
 and **MUST** reject or degrade — never crash and never render untrusted content
 verbatim (C5).
 
-- The **schema is the normative artifact**. `fabric/schema.json` is the single
+- The **schema is the normative artifact**. `chord/schema.json` is the single
   machine-checkable definition of a well-formed spec. Conformance is defined by
   the schema plus the constraint checklist (§4), not by any implementation.
 - The **validator is one implementation, not the contract**. `fabric/validator.js`
@@ -319,13 +324,13 @@ dotted token matching `^[a-z][a-zA-Z0-9]*\.[a-z][a-zA-Z0-9]*$` — e.g.
 `entity.save`, `studio.steer`, `studio.publish` (see the baseline spec).
 Capabilities, not code, are what a spec is permitted to reference (C2/C5).
 
-- **The capability registry is normative and machine-checkable
-  (`fabric/capabilities.json`).** The repository ships a pure-JSON registry
-  artifact, `fabric/capabilities.json`, that enumerates every capability token
+- **The capability registry is normative today and machine-checkable
+  (`chord/capabilities.json`).** The repository ships a pure-JSON registry
+  artifact, `chord/capabilities.json`, that enumerates every capability token
   with its `effect`, its `requiredAuthority`, and a `privileged` flag. It is
-  versioned (`registryVersion`) and served alongside `fabric/schema.json` under
-  the `/fabric` static root, so an independent client in any language can
-  `GET /fabric/capabilities.json`, parse it with a plain JSON parser, and agree on
+  versioned (`registryVersion`) and served alongside `chord/schema.json` under
+  the `/chord` static root, so an independent client in any language can
+  `GET /chord/capabilities.json`, parse it with a plain JSON parser, and agree on
   capability semantics: `entity.save` means the same effect everywhere, and
   everyone agrees the server owns it. `fabric/registry.js` keeps its `CAPABILITIES`
   whitelist as the artifact's isomorphic mirror (kept in exact sync by a
@@ -492,7 +497,7 @@ session path (`hub.route` → `Session.handle`, C6) the browser store uses.
 
   | URI | Rung | Contents |
   |-----|------|----------|
-  | `superfield://ladder/rung3/schema` | 3 — schema rules | `fabric/schema.json` (what is legal). |
+  | `superfield://ladder/rung3/schema` | 3 — schema rules | `chord/schema.json` (what is legal). |
   | `superfield://ladder/rung4/spec` | 4 — spec | the bound session's active domain spec (what is). |
 
   Rungs 5–6 (DOM/screenshot) are the §6.2 web surface-class profile and are **not**
@@ -524,7 +529,7 @@ verifies *up*:
 |------|----------|-----------------|-----------|
 | 1 | **intent** | *why* — the task/goal | producer |
 | 2 | **design-system rules** | *what is good* — on-design / accessible / composed | eval-owned, non-normative (§11) |
-| 3 | **schema rules** | *what is legal* — `fabric/schema.json` + constraints (§3–§4) | normative |
+| 3 | **schema rules** | *what is legal* — `chord/schema.json` + constraints (§3–§4) | normative |
 | 4 | **spec** | *what is* — the domain spec (§3) | normative wire |
 | 5 | **DOM / layout** | *what rendered* — observation (§6) | normative wire |
 | 6 | **screenshot** | *what a human sees* — pixels (§6) | normative wire |
@@ -626,7 +631,7 @@ tracked in the bullets below.
   executable gate a second-language client (whitepaper §4.7) must clear; the
   reference client passes it in the required CI `test` job
   (`test/conformance-runner.test.ts`).
-- The **reference conformance tester** is the harness (`testkit/`). It is not
+- The **reference conformance tester** is the harness, **Vamp** (`testkit/`). It is not
   merely a grader: it drives a client through real actions and asserts on real
   observations. Conformance grading is **executed-assertion** grading (C8): "the
   spec loaded" is never evidence; a criterion is proven only by an executed
@@ -645,12 +650,11 @@ is frozen in the wire from what is graded by evaluation:
 
 - **Normative, machine-checkable core (this document):** the wire format (spec
   schema, §3), the constraint checklist (§4), validation verdicts (§5), the
-  observation format (§6), the authority boundary (§7), the transport frames
-  (§8), versioning (§12). The capability *registry* is not yet part of this
-  core; it is a declared future normative addition (§7).
+  observation format (§6), the authority boundary and the capability registry
+  (§7), the transport frames (§8), versioning (§12).
 - **Non-normative, eval-owned, versioned:** the design-system rules — "good",
   "on-design", "accessible", "well-composed" (rung 2 of the ladder, §9). These
-  **MUST NOT** be encoded into `fabric/schema.json` or any normative artifact.
+  **MUST NOT** be encoded into `chord/schema.json` or any normative artifact.
   They cannot be frozen into JSON Schema; an eval corpus encodes and grades them
   and is versioned independently.
 

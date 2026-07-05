@@ -27,6 +27,7 @@
   },
   "include": [
     "server/**/*.ts",
+    "chord-server-ts/**/*.ts",
     "testkit/**/*.ts",
     "agent/**/*.ts",
     "studio/**/*.ts",

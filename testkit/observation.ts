@@ -41,6 +41,8 @@ export interface JourneyResult {
   id: string;
   pass: boolean;
   selectedHeadingId?: string | null;
+  /** The accessible name of the entry B operated (bOperates), when applicable. */
+  selectedText?: string | null;
   evidence?: Record<string, any>;
 }
 
@@ -173,8 +175,23 @@ function derivePropagation(journeys?: JourneyResult[] | null): Record<string, an
   // reject): the vector asserts no cross-actor propagation.
   if (!propagated && !bOperates && !back) return { crossActor: false };
 
+  const ev = bOperates?.evidence ?? {};
   const observedValue =
-    (bOperates && (bOperates.selectedHeadingId ?? bOperates.evidence?.expectedHeadingId)) ?? null;
+    (bOperates && (bOperates.selectedHeadingId ?? ev.expectedValue ?? ev.expectedHeadingId)) ?? null;
+  // (§2.5) the normative driving script that makes class (e) reproducible from the
+  // VECTOR ALONE: which outline entry B operates (targetEntryIndex/targetEntryText),
+  // the authoritative value that entry's op must yield (expectedValue, MUST equal
+  // observedValue), and the exact ordered op sequence every ConformanceClient drives.
+  // Every field is derived from the same journey inputs the projection already
+  // receives (bOperates was driven by the vector's journey) — never invented — so an
+  // independent Rust / second-TS client reproduces the step without the reference
+  // adapter's hardcoded defaults. `ops` is the frozen op order from §2.5.
+  const journey = {
+    targetEntryIndex: typeof ev.targetEntryIndex === 'number' ? ev.targetEntryIndex : null,
+    targetEntryText: (bOperates?.selectedText ?? ev.targetText) ?? null,
+    expectedValue: observedValue,
+    ops: ['A:spec-op', 'server:broadcast', 'B:nav@targetEntryIndex', 'server:broadcast', 'A:observe'],
+  };
   return {
     crossActor: true,
     // the authoritative session-state field a second actor must observe change.
@@ -183,6 +200,7 @@ function derivePropagation(journeys?: JourneyResult[] | null): Record<string, an
     operatedBySecondActor: bOperates?.pass === true,
     roundTrip: back?.pass === true,
     observedValue,
+    journey,
   };
 }
 

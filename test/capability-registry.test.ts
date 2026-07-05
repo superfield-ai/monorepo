@@ -284,3 +284,51 @@ describe('#61 — runtime capability implementations cover every non-studio regi
     expect(setsEqual([...implemented, 'entity.delete'], registeredNonStudio)).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #61 (extended by #76) — chord/ vs fabric/ normative-artifact drift guard.
+//
+// The Chord/Vamp refactor promotes chord/schema.json + chord/capabilities.json to
+// the normative homes (D1) and repoints the RUNTIME consumers at them — the
+// validator gate (testkit/gates.ts reads ../chord/schema.json), the runtime clients
+// (fabric/runtime.js + chord-client-js/runtime.js fetch /chord/schema.json), and
+// chord-server-ts (loads chord/capabilities.json and advertises GET /chord/*.json).
+// But the #61 single-source-of-truth guards above cross-check registry.js/compat.js
+// against the fabric/ copies. Until fabric/ is retired (REFACTOR-PLAN phase 4/final
+// cleanup) the two copies coexist, so without this guard a registry change would
+// keep fabric/*.json in sync (guard-forced) while chord/*.json silently went stale —
+// and the runtime would then enforce a STALE schema/registry with no CI signal. This
+// asserts the two copies are byte-identical, so the #61 guards transitively cover the
+// chord/ copies the runtime actually consumes. Same pattern: a real equality assertion
+// plus a load-bearing negative meta-assertion.
+// ---------------------------------------------------------------------------
+describe('#76 — chord/ normative artifacts are byte-identical to their fabric/ source', () => {
+  let fabricSchema: string;
+  let chordSchema: string;
+  let fabricCaps: string;
+  let chordCaps: string;
+
+  beforeAll(async () => {
+    fabricSchema = (await readFile(new URL('../fabric/schema.json', import.meta.url))).toString();
+    chordSchema = (await readFile(new URL('../chord/schema.json', import.meta.url))).toString();
+    fabricCaps = (await readFile(new URL('../fabric/capabilities.json', import.meta.url))).toString();
+    chordCaps = (await readFile(new URL('../chord/capabilities.json', import.meta.url))).toString();
+  });
+
+  it('chord/schema.json === fabric/schema.json (byte-for-byte)', () => {
+    expect(fabricSchema.length).toBeGreaterThan(0);
+    expect(chordSchema).toBe(fabricSchema);
+  });
+
+  it('chord/capabilities.json === fabric/capabilities.json (byte-for-byte)', () => {
+    expect(fabricCaps.length).toBeGreaterThan(0);
+    expect(chordCaps).toBe(fabricCaps);
+  });
+
+  it('is load-bearing: a one-character drift between the copies is reported UNEQUAL', () => {
+    // Proves the equality assertions above are not trivially green — mutating either
+    // copy by a single byte must be reported as a mismatch (both directions).
+    expect(chordSchema + ' ').not.toBe(fabricSchema);
+    expect(chordCaps.slice(1)).not.toBe(fabricCaps);
+  });
+});

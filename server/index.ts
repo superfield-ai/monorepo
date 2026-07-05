@@ -38,7 +38,9 @@ const DEFAULT_PROJECT_DIR = path.join(PROJECT_ROOT, 'examples', 'markdown-editor
 
 // Only these top-level directories are ever served as static roots (architecture §1.1).
 // The active project's fixtures are served separately under /fixtures.
-const STATIC_ROOTS = ['fabric', 'node_modules'];
+// `chord-client-js` is the Phase-4 Alpine reference client (chord/REFACTOR-PLAN.md);
+// it is served alongside the retiring Lit `fabric/` client until fabric is removed.
+const STATIC_ROOTS = ['fabric', 'chord', 'chord-client-js', 'node_modules'];
 
 // Extension -> Content-Type. .js MUST be an ES-module-loadable type so the
 // import map in fabric/index.html resolves bare specifiers in the browser.

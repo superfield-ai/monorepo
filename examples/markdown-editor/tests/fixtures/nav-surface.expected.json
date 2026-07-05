@@ -31,6 +31,12 @@
     "surfacePropagated": true,
     "operatedBySecondActor": true,
     "roundTrip": true,
-    "observedValue": "h2"
+    "observedValue": "h2",
+    "journey": {
+      "targetEntryIndex": 1,
+      "targetEntryText": "Overview",
+      "expectedValue": "h2",
+      "ops": ["A:spec-op", "server:broadcast", "B:nav@targetEntryIndex", "server:broadcast", "A:observe"]
+    }
   }
 }

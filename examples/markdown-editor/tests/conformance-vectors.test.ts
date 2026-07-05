@@ -131,12 +131,19 @@ beforeAll(async () => {
   const probeA = await waitForOutline(A);
   const probeB = await waitForOutline(B);
   const capA = await A.capture();
+  // The vector's normative `journey` (VECTOR-FORMAT §2.5) is the source of truth for
+  // which entry B operates and the value its op must yield; the module constants are
+  // only fallbacks when a vector omits the field.
+  const navJourney = (expected['nav-surface'] as any)?.propagation?.journey ?? {};
+  const targetEntryIndex: number = navJourney.targetEntryIndex ?? 1;
+  const targetText: string = navJourney.targetEntryText ?? TARGET_TEXT;
+  const expectedValue: string = navJourney.expectedValue ?? TARGET_HEADING_ID;
   const journeys = [
     navAdded(probeA),
     bindsReal(probeA, expectedHeadings),
     propagated(probeB, expectedHeadings, { bInjectedSpec: false }),
-    await bOperates(B, { targetText: TARGET_TEXT, expectedHeadingId: TARGET_HEADING_ID }),
-    await propagatesBack(A, { expectedHeadingId: TARGET_HEADING_ID, targetText: TARGET_TEXT }),
+    await bOperates(B, { targetEntryIndex, targetText, expectedValue }),
+    await propagatesBack(A, { expectedValue, targetText }),
   ];
   derived['nav-surface'] = deriveSemanticObservation({
     spec: navSpec,

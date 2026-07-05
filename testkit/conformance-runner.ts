@@ -28,7 +28,8 @@
 // named report entry. There is no silent-green path.
 
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, isAbsolute, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { gradeObservation, type ExpectedObservation, type GradeResult } from './grading';
 import { findDomLiteral, type SemanticObservation } from './observation';
@@ -272,7 +273,17 @@ export async function runCli(
       log('[conformance-runner] --client <module> is required (a module default-exporting a ConformanceClientFactory)');
       return { code: 1, report: { ok: false, vectorsExecuted: 0, vectors: [], reason: 'client-error', vectorDir } };
     }
-    const mod: any = await import(args.clientModule);
+    // `import()` resolves relative/bare specifiers against THIS module's URL, so a
+    // cwd-relative path like `testkit/clients/verdict-client.ts` (the documented
+    // invocation) would fail. Resolve non-absolute, non-`file:`, path-like specifiers
+    // against process.cwd() first; leave absolute paths and bare package specifiers
+    // (no path separator) untouched so `import()` can resolve them normally.
+    const m = args.clientModule;
+    const spec =
+      isAbsolute(m) || m.startsWith('file:') || !(m.includes('/') || m.includes('\\'))
+        ? m
+        : pathToFileURL(resolve(process.cwd(), m)).href;
+    const mod: any = await import(spec);
     const factory: ConformanceClientFactory = mod?.default ?? mod;
     client = await factory.open({ serverUrl: args.serverUrl });
   }

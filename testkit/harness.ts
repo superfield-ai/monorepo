@@ -204,6 +204,7 @@ interface HarnessArgs {
   baseUrl: string;
   viewport: { width: number; height: number };
   timeout: number;
+  clientPath: string;
 }
 
 interface LaunchOpts {
@@ -211,6 +212,17 @@ interface LaunchOpts {
   headless?: boolean;
   viewport?: { width: number; height: number };
   timeout?: number;
+  /**
+   * The client app path an actor's page loads, appended to `baseUrl` before the
+   * `?session&actor&role` query. Defaults to `'/fabric/index.html'` (the retiring
+   * Lit client), so every existing caller and its recorded observations are
+   * byte-identical. The Phase-4 Alpine client swap passes
+   * `'/chord-client-js/index.html'` — the client-side symmetric case of the
+   * one-line server swap in test/chord-server-ts-conformance.test.ts. Downstream
+   * (journeys, deriveSemanticObservation, runConformance) is client-agnostic:
+   * it drives the runtime purely through window.__SF_STORE__ / __SF_RENDER_EPOCH__.
+   */
+  clientPath?: string;
 }
 
 // ----------------------------------------------------------------------------
@@ -291,14 +303,16 @@ export class Harness {
   baseUrl: string;
   viewport: { width: number; height: number };
   timeout: number;
+  clientPath: string;
   actors: Actor[];
 
-  constructor({ browser, baseUrl, viewport, timeout }: HarnessArgs) {
+  constructor({ browser, baseUrl, viewport, timeout, clientPath }: HarnessArgs) {
     this.browser = browser;
     // Normalise: strip a single trailing slash so URL joining is predictable.
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.viewport = viewport;
     this.timeout = timeout;
+    this.clientPath = clientPath;
     this.actors = [];
   }
 
@@ -311,6 +325,7 @@ export class Harness {
     headless = true,
     viewport = DEFAULT_VIEWPORT,
     timeout = DEFAULT_TIMEOUT,
+    clientPath = '/fabric/index.html',
   }: LaunchOpts = {} as LaunchOpts): Promise<Harness> {
     if (!baseUrl) throw new Error('[harness] Harness.launch requires { baseUrl }');
     const browser = await chromium.launch({
@@ -323,7 +338,7 @@ export class Harness {
         '--disable-lcd-text',
       ],
     });
-    return new Harness({ browser, baseUrl, viewport, timeout });
+    return new Harness({ browser, baseUrl, viewport, timeout, clientPath });
   }
 
   /**
@@ -395,7 +410,7 @@ export class Harness {
     // them on the join frame.
     if (seed) params.set('seed', seed);
     if (token) params.set('token', token);
-    const url = `${this.baseUrl}/fabric/index.html?${params.toString()}`;
+    const url = `${this.baseUrl}${this.clientPath}?${params.toString()}`;
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.timeout });
 
