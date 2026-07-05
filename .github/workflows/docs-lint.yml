@@ -13,6 +13,16 @@
 # old descriptive name ("the Superfield UI protocol") as its sole term without
 # also introducing Chord, and none may overclaim the shipped chord-server-rs
 # server (#86/#90) as the sole/production server, superseding chord-server-ts.
+#
+# Issue #103: ci.yml's `test` job carries the same paths-ignore, so a PR that
+# touches only docs/architecture.md and/or docs/prd.md never runs the vitest
+# doc drift-guards (test/docs-chord-server-rs-status.test.ts, issue #99;
+# test/no-stale-contracts-backlink.test.ts, issue #46) pre-merge — only the
+# nightly cron eventually catches a regression, after it has already merged.
+# This job's own path trigger already covers docs/**, so invoking those two
+# guards here (in addition to ci.yml's own nightly + non-docs-path coverage)
+# closes the gap without widening ci.yml's paths-ignore or duplicating drafts
+# gating: this workflow already runs with no draft guard.
 name: Docs Lint
 
 env:
@@ -69,3 +79,21 @@ jobs:
             fi
           done
           echo "OK: no doc overclaims chord-server-rs as the sole/production server"
+
+      # Issue #103: run the two vitest doc drift-guards here too, so a docs-only PR
+      # to docs/architecture.md or docs/prd.md (which never triggers ci.yml's `test`
+      # job, gated by paths-ignore: ['**.md', '**.txt']) still gets a pre-merge signal
+      # instead of waiting for ci.yml's nightly cron. Both guards are pure,
+      # deterministic, offline fs/git-grep checks (no server, no browser, no model),
+      # so only bun + deps are needed here — not the full ci.yml `test` job's Rust
+      # binary build or Playwright Chromium install.
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Doc drift-guards — chord-server-rs status + no stale contracts back-links (issue #103)
+        run: bunx vitest run test/docs-chord-server-rs-status.test.ts test/no-stale-contracts-backlink.test.ts
