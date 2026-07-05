@@ -3,3 +3,4 @@ artifacts/
 *.log
 .DS_Store
 package-lock.json
+chord-server-rs/target/

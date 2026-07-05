@@ -1,0 +1,61 @@
+# Rust — chord-server-rs's test-executing gate.
+#
+# Issue #71: chord-server-rs is the first cross-language proof that Chord is a
+# real contract (chord/schema.json + chord/capabilities.json), not a single
+# codebase. This job runs `cargo test -p chord-server-rs`, which executes:
+#   - the unit tests (accept / missing-runtimeVersion / wrong-runtimeVersion /
+#     unknown-component paths asserting the emitted diagnostic-kind sets),
+#   - `--test conformance_verdict`, which grades the four frozen golden
+#     vectors under chord/conformance/vectors/verdict/ and hard-fails if zero
+#     vectors are discovered (never a silent green), and
+#   - `--test no_shared_code`, the structural guard proving zero shared
+#     code/import surface with fabric/, testkit/, or chord-server-ts/.
+#
+# CI_CLASS is feature-correctness (fast, scoped unit + fixture-graded tests,
+# no external resources) so it runs in every PR context, including drafts —
+# unlike the vitest system-correctness job in ci.yml, it must not defer to
+# ready-for-review.
+name: Rust
+
+env:
+  CI_CLASS: feature-correctness
+
+on:
+  pull_request:
+    paths-ignore: ['**.md', '**.txt']
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', '**.txt']
+  schedule:
+    - cron: '0 7 * * *'
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            chord-server-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('chord-server-rs/Cargo.lock') }}
+
+      - name: cargo fmt --check
+        run: cargo fmt --manifest-path chord-server-rs/Cargo.toml -- --check
+
+      # Executes the unit tests, the verdict conformance grader (>0-vectors
+      # guard included), and the no-shared-code structural guard. A build
+      # failure or any vector mismatch turns this job — and the CI gate — red.
+      - name: cargo test -p chord-server-rs
+        run: cargo test --manifest-path chord-server-rs/Cargo.toml --locked
