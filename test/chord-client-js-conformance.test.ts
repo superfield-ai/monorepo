@@ -4,9 +4,9 @@
 // frozen a–e golden vectors — the client-side symmetric case of
 // test/chord-server-ts-conformance.test.ts. It is a near-clone of the reference-client
 // describe in test/conformance-runner.test.ts, changing EXACTLY ONE THING: the harness
-// loads `/chord-client-js/index.html` (the Alpine client) instead of the default
-// `/fabric/index.html` (the retiring Lit client), via the additive `clientPath` launch
-// option. Everything downstream (harness, cross-actor journeys, deriveSemanticObservation,
+// loads `/chord-client-js/index.html` (the Alpine client, and now the harness's own
+// default — the retired Lit client's `index.html` was the default before #74) via the
+// additive `clientPath` launch option. Everything downstream (harness, cross-actor journeys, deriveSemanticObservation,
 // gradeObservation, runConformance/runCli) is CLIENT-AGNOSTIC — it drives the runtime
 // purely through window.__SF_STORE__ / __SF_RENDER_EPOCH__ / __SF_DIAGNOSTICS__ — so a
 // green here is evidence that the Alpine client produces the SAME semantic observations

@@ -63,7 +63,7 @@ PORT=4173 SF_HOST=127.0.0.1 SF_PROJECT=examples/markdown-editor \
 
 Then:
 
-- `GET /` → 302 to `/fabric/index.html`
+- `GET /` → 302 to `/chord-client-js/index.html`
 - `GET /healthz` → `ok`
 - `GET /chord/capabilities.json` and `GET /chord/schema.json` → the normative artifacts
 - `ws://<host>:<port>/ws` → the authoritative session transport

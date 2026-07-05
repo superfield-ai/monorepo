@@ -1,10 +1,11 @@
 # chord-client-js — the Alpine.js reference Chord client
 
 The Phase-4 reference client of the Chord/Vamp refactor (`chord/REFACTOR-PLAN.md`).
-It re-hosts the retiring Lit client (`fabric/`) on **Alpine.js + HTML `<template>`s**,
-with **no build step** — plain ES modules served from `/node_modules`, exactly like
-`fabric/`. It exists to prove that a client written on a completely different rendering
-stack produces the **same semantic observations (a–e)** the frozen conformance vectors
+It re-hosts the retired Lit client (formerly `fabric/`, retired in #74) on
+**Alpine.js + HTML `<template>`s**, with **no build step** — plain ES modules
+served from `/node_modules`, exactly like the client it replaced. It exists to
+prove that a client written on a completely different rendering stack produces
+the **same semantic observations (a–e)** the frozen conformance vectors
 grade — i.e. that Chord's client contract is real and not Lit-specific.
 
 ## What is reused vs. rewritten
@@ -12,18 +13,19 @@ grade — i.e. that Chord's client contract is real and not Lit-specific.
 The refactor's governing rule: **preserve every framework-neutral algorithm and every
 `window.__SF_*` global; rewrite only the rendering.**
 
-**Reused verbatim (imported from `../fabric`, never re-implemented)** — these carry the
-normative semantics the suite grades:
+**Reused verbatim (imported from `../chord-runtime-js`, never re-implemented)** — these
+carry the normative semantics the suite grades. (Relocated to this framework-neutral
+home from the retired `fabric/` client by #74; see `chord/REFACTOR-PLAN.md` D7.)
 
 | Module | What it provides |
 |---|---|
-| `../fabric/validator.js` | `validateSpec` + its 5 diagnostic kinds |
-| `../fabric/registry.js` | the 19 component names, 5 capabilities, `NAV_INTENTS('open')`, placeholder/fallback names |
-| `../fabric/compat.js` | `RUNTIME_VERSION` + the empty-version carve-out |
-| `../fabric/store.js` | the whole `Store` — WS wire, `resolve()`, offline read-only, optimistic `sendNav`, `sendDocOp`/`sendSpecOp`/`sendPromote` |
+| `../chord-runtime-js/validator.js` | `validateSpec` + its 5 diagnostic kinds |
+| `../chord-runtime-js/registry.js` | the 19 component names, 5 capabilities, `NAV_INTENTS('open')`, placeholder/fallback names |
+| `../chord-runtime-js/compat.js` | `RUNTIME_VERSION` + the empty-version carve-out |
+| `../chord-runtime-js/store.js` | the whole `Store` — WS wire, `resolve()`, offline read-only, optimistic `sendNav`, `sendDocOp`/`sendSpecOp`/`sendPromote` |
 
-**Re-hosted verbatim as pure logic in `runtime.js`** (lifted from `fabric/runtime.js`,
-now Alpine-hosted rather than Lit-coupled): `selfHeal`/`repair`/`fallbackSpec` (the C9
+**Re-hosted verbatim as pure logic in `runtime.js`** (lifted from the retired `fabric/`
+client's `runtime.js`, now Alpine-hosted rather than Lit-coupled): `selfHeal`/`repair`/`fallbackSpec` (the C9
 cascade), the 3 `CAPABILITIES` impls (`entity.save`/`view.navigate`/`surface.promote`),
 `dispatch`, the memo (`stableHash|viewport`, limit 32), `viewport`, `pickSurface`, error
 capture, and `publish` (all the `__SF_*` globals).
@@ -91,8 +93,8 @@ capture, and `publish` (all the `__SF_*` globals).
 
 The server serves this client from the `chord-client-js` static root
 (`server/index.ts` `STATIC_ROOTS`), and Alpine from `/node_modules`. Point the Vamp harness
-at it with the additive `clientPath` launch option (default `'/fabric/index.html'` keeps
-every existing caller byte-identical):
+at it with the additive `clientPath` launch option (defaulting to
+`'/chord-client-js/index.html'`, the current reference client):
 
 ```ts
 const harness = await Harness.launch({ baseUrl, clientPath: '/chord-client-js/index.html' });

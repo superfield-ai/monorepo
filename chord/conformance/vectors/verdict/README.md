@@ -44,7 +44,7 @@ bun vamp/conformance-runner.ts \
 
 `vamp/clients/verdict-client.ts` is the reference **browser-free, server-free**
 verdict-only `ConformanceClient`: it runs the reference validator
-(`fabric/validator.js`) on each spec and emits only `{ verdict, diagnosticKinds }`.
+(`chord-runtime-js/validator.js`) on each spec and emits only `{ verdict, diagnosticKinds }`.
 A conformant Rust engine substitutes its own `--client` module reproducing these
 four observations. Exit `0` iff all four grade; a missing/empty directory or any
 class failure exits `1` (loud-fail, never a silent green).

@@ -7,7 +7,7 @@
 > **Audience:** Engineering, design-system, and AI-platform stakeholders
 > **Thesis in one sentence:** Server-driven UI spent fifteen years defining how interfaces travel down the wire; nobody defined the wire back up — and for agents, the upstream channel is the whole game.
 
-The rest of the claim fits in a paragraph. The durable asset for agent-produced business software is a bounded, bidirectional **wire contract** — a domain spec travels **downstream** to be rendered through a vetted design system, and structured **observations** travel **upstream** to be graded — plus a **conformance suite** any client in any language can be measured against. `fabric/` (with `server/`) is the *reference implementation*, not the product.
+The rest of the claim fits in a paragraph. The durable asset for agent-produced business software is a bounded, bidirectional **wire contract** — a domain spec travels **downstream** to be rendered through a vetted design system, and structured **observations** travel **upstream** to be graded — plus a **conformance suite** any client in any language can be measured against. `chord-client-js/` (with `server/`) is the *reference implementation*, not the product; it supersedes the retired Lit client formerly at `fabric/` (#74).
 
 This document makes the *why*. It defers to [`docs/protocol.md`](./protocol.md) for every normative detail — the wire format, the constraint checklist, the observation format, the transport frames, and the conformance model. Where this paper and the spec appear to disagree, the spec governs.
 
@@ -31,13 +31,15 @@ What makes "any client, any language" real is not a shared codebase but a **conf
 
 One principle organizes the whole stack, and it deserves a name: **gate on completeness, rank on quality.** Deterministic conformance — schema validity, resolved bindings, executed cross-actor journeys — is a *gate*; design quality — "good", "on-design", "well-composed" — is a *ranking*, graded by an eval corpus and never frozen into the wire (§7.4; [`protocol.md` §11](./protocol.md)).
 
-`fabric/` (the browser runtime, registry, validator, store) plus `server/` (the authoritative session hub) are the **reference implementation** — normative only insofar as they realize the spec. The architecture is deliberately conservative where the industry has been burned (logic-in-config, runtime code execution, unbounded vocabularies) and aggressive where the economics have changed (agents as authors, generative runtime UI, machine-speed experimentation, and a *closed observation loop* the SDUI field has left undefined).
+`chord-client-js/` (the browser runtime; registry, validator, and store live in
+`chord-runtime-js/`) plus `server/` (the authoritative session hub) are the
+**reference implementation** — normative only insofar as they realize the spec. The architecture is deliberately conservative where the industry has been burned (logic-in-config, runtime code execution, unbounded vocabularies) and aggressive where the economics have changed (agents as authors, generative runtime UI, machine-speed experimentation, and a *closed observation loop* the SDUI field has left undefined).
 
 ### 1.1 Where this stands today
 
 An honest inventory before the vision.
 
-**Runs today.** One reference client, in JavaScript (`fabric/`, no-build, Lit-based), plus the authoritative session server (`server/`). `npm run eval` runs the flagship two-agent scenario (§10.3) end to end — generate a surface, propagate it to a second actor, have that actor operate it, grade both axes — with executed assertions, not smoke checks. The studio shell runs live watch (screencast), operator↔agent chat, mid-flight steering, DOM-annotation change requests, and forking a checkpoint into a new editable live session.
+**Runs today.** One reference client, in JavaScript (`chord-client-js/`, no-build, Alpine.js-based — supersedes the retired Lit client at `fabric/`, #74), plus the authoritative session server (`server/`). `npm run eval` runs the flagship two-agent scenario (§10.3) end to end — generate a surface, propagate it to a second actor, have that actor operate it, grade both axes — with executed assertions, not smoke checks. The studio shell runs live watch (screencast), operator↔agent chat, mid-flight steering, DOM-annotation change requests, and forking a checkpoint into a new editable live session.
 
 **Specified but not built.** The machine-checkable capability registry ([`protocol.md` §7](./protocol.md) marks it experimental; today capability semantics are per-deployment convention — see §5.2). The expected-observation halves of the golden conformance vectors, and a runner an independent client can execute (the spec halves exist as fixtures; §6.5). Any second-language client.
 
@@ -111,7 +113,7 @@ A producer sits at one end (an agent, or a human via the developer shell); a ren
 
 The reference client caches exactly two things, with different lifecycles:
 
-1. **The runtime** (`fabric/` — app shell, component registry, binding engine, action dispatcher, validator): changes rarely. **Cache-first, versioned by URL.**
+1. **The runtime** (`chord-client-js/` app shell, atop `chord-runtime-js/`'s component registry, binding engine, action dispatcher, and validator): changes rarely. **Cache-first, versioned by URL.**
 2. **The spec** (a JSON document): the declarative description of an application or a component; changes often. **Stale-while-revalidate**, with offline fallback (read-only, C11).
 
 A **compatibility manifest** (`runtimeVersion`, C7) pins which runtime versions a spec requires, so the two lifecycles cannot drift. This split is what makes a variant *free*: swapping a spec requires no bundler, no transpile, no disk write — render is the only cost. Note this is a property of *this* implementation, not of the protocol: another conformant client may cache differently. The protocol constrains the *wire*, not the client's internals.
@@ -139,7 +141,7 @@ The single most important wire decision: **a producer emits a domain spec, not a
 }
 ```
 
-The real spec shape (`name`, `runtimeVersion`, `entities`, `surfaces`, and optional `session`/`views`/`actions`/`roles`) is defined in [`protocol.md` §3](./protocol.md); `fabric/schema.json` (JSON Schema 2020-12) is the machine-checkable artifact. Why this altitude wins for an agent-driven, bounded domain:
+The real spec shape (`name`, `runtimeVersion`, `entities`, `surfaces`, and optional `session`/`views`/`actions`/`roles`) is defined in [`protocol.md` §3](./protocol.md); `chord/schema.json` (JSON Schema 2020-12) is the machine-checkable artifact. Why this altitude wins for an agent-driven, bounded domain:
 
 - It **collapses the producer's output space** from "all possible UIs" to "this app's nouns" — far less to get wrong, faster generation, smaller diffs.
 - It **raises the quality floor**: the design system owns rendering, so a producer cannot make it ugly or inaccessible.
@@ -161,7 +163,7 @@ From a finite lexicon, composition yields an effectively unlimited surface of UI
 
 ### 4.5 Don't hand-write the reference renderer (but do specify the contract)
 
-The reference runtime is built **on top of** an existing no-build library (Lit web components, or Preact + htm), inheriting diffing, reactivity, and lifecycle. We write the *interesting* parts — the registry, the spec compiler, the **reference validator** (`fabric/validator.js`: pure, deterministic, isomorphic), the harness, and the eval layer — not a virtual DOM. Crucially, the validator is **one implementation, not the contract**: the contract is `fabric/schema.json` plus the constraint checklist, and a client in another language must produce equivalent accept/reject verdicts without reusing this code ([`protocol.md` §5](./protocol.md)). This is what neutralizes the "reinvent React badly" objection *and* makes the language-neutrality claim testable (§4.7).
+The reference runtime is built **on top of** an existing no-build library (Lit web components, or Preact + htm), inheriting diffing, reactivity, and lifecycle. We write the *interesting* parts — the registry, the spec compiler, the **reference validator** (`chord-runtime-js/validator.js`: pure, deterministic, isomorphic), the harness, and the eval layer — not a virtual DOM. Crucially, the validator is **one implementation, not the contract**: the contract is `chord/schema.json` plus the constraint checklist, and a client in another language must produce equivalent accept/reject verdicts without reusing this code ([`protocol.md` §5](./protocol.md)). This is what neutralizes the "reinvent React badly" objection *and* makes the language-neutrality claim testable (§4.7).
 
 ### 4.6 The context ladder — the agent-facing sub-protocol
 
@@ -171,7 +173,7 @@ The protocol defines a uniform way to request and emit **one application at six 
 |------|----------|-----------------|-----------|
 | 1 | **intent** | *why* — the task/goal | producer |
 | 2 | **design-system rules** | *what is good* — on-design / accessible / composed | **eval-owned, non-normative** |
-| 3 | **schema rules** | *what is legal* — `fabric/schema.json` + constraints | normative |
+| 3 | **schema rules** | *what is legal* — `chord/schema.json` + constraints | normative |
 | 4 | **spec** | *what is* — the domain spec | normative wire (downstream) |
 | 5 | **DOM / layout** | *what rendered* — observation | normative wire (upstream) |
 | 6 | **screenshot** | *what a human sees* — pixels | normative wire (upstream) |
@@ -277,7 +279,7 @@ Language-neutrality is only a slogan until there is a **conformance suite**. Con
 - **capability-intent emission** (the right capability is invoked, and never effected client-side);
 - **cross-actor state propagation** (a surface added by one actor is observable and operable by another).
 
-This is what lets a non-reference client with its own layout conform — resolving what would otherwise contradict C12's per-surface presentation freedom. Exact-output DOM and pixel comparisons are the *reference client's own regression artifacts*, useful to `fabric/` and binding on no one else.
+This is what lets a non-reference client with its own layout conform — resolving what would otherwise contradict C12's per-surface presentation freedom. Exact-output DOM and pixel comparisons are the *reference client's own regression artifacts*, useful to `chord-client-js/` and binding on no one else.
 
 Status, honestly: the example fixtures (`examples/*/tests/fixtures/*.json` — `baseline.json`, `nav-surface.json`) are the **spec halves** of the seed vectors. Recording the expected-observation halves at the semantic level, and packaging a runner an independent client can execute, is planned work (§1.1). The harness is the **reference conformance tester**: it drives a client through *real actions* and asserts on *real observations* — executed-assertion grading (C8): "the spec loaded" is never evidence; a criterion is proven only by an executed cross-actor assertion returning `{ pass, evidence }`.
 
@@ -395,7 +397,7 @@ Two collaboration planes are distinguished throughout, because the eval (§10.3)
 ### 10.2 Build order
 
 1. **Spec schema** for the collaborative editor — the wire contract: a `Document` entity, an editor view (edit + rendered preview), a document/session model, and roles (viewer/editor/reviewer/operator, per the baseline fixture). Shared state is part of the spec, not bolted on. This *is* the protocol instance.
-2. **Reference client** (`fabric/`, Lit-based) compiling that spec through a small design system whose primitives include `markdown-editor`/`markdown-preview`, a document list, and the polymorphic `outline` primitive (over headings or documents), with the reference validator emitting structured diagnostics.
+2. **Reference client** (`chord-client-js/`, Alpine.js-based) compiling that spec through a small design system whose primitives include `markdown-editor`/`markdown-preview`, a document list, and the polymorphic `outline` primitive (over headings or documents), with the reference validator emitting structured diagnostics.
 3. **Harness / reference conformance tester** hosting the app for **two agent actors (A and B)** as separate browser contexts bound to one shared session, with clean re-mount, shared-state propagation, and observation capture (screenshot + diagnostics + DOM/a11y) per actor.
 4. **Eval layer** driving the harness through the §10.3 scenario: deterministic conformance gates + scripted cross-actor journeys (completeness) + heuristic metrics + a model-judge (quality), producing a scored, two-axis ranking with per-criterion evidence.
 
@@ -417,7 +419,7 @@ This single scenario exercises generate → render → observe → propagate →
 ## 11. Glossary
 
 - **Protocol** — **Chord**, the durable asset: the bidirectional wire contract (downstream render channel + upstream observation channel), constraint checklist, capability/authority boundary, and conformance model that any client, in any language, conforms to. Normatively defined in [`docs/protocol.md`](./protocol.md). *Today: one implementation and a spec. It becomes a protocol in the full sense the day a second client passes the vectors — everything here is structured to make that day cheap.*
-- **Reference implementation** — `fabric/` (browser runtime, component registry, reference validator, store) + `server/` (authoritative session hub). Normative only insofar as it realizes the protocol; where they disagree, the spec and `fabric/schema.json` govern.
+- **Reference implementation** — `chord-client-js/` (browser runtime; component registry, reference validator, and store live in `chord-runtime-js/`) + `server/` (authoritative session hub). Normative only insofar as it realizes the protocol; where they disagree, the spec and `chord/schema.json` govern.
 - **Downstream / render channel** — the half of the protocol that carries a **spec** to a client to be rendered (server-driven UI).
 - **Observation channel** — the **upstream** half: the client's structured report of what actually rendered — DOM/layout, screenshot pixels, `console`, and validator `diagnostics`. What makes the protocol agent-native; normative shape in [`protocol.md` §6](./protocol.md).
 - **Context ladder** — one application at six rising altitudes (intent → design-system rules → schema → spec → DOM/layout → screenshot); the agent-facing sub-protocol. Agents reason *down* and verify *up* ([`protocol.md` §9](./protocol.md)).

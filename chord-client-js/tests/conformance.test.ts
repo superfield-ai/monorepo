@@ -61,7 +61,8 @@ const FIXTURES_DIR = fileURLToPath(
 const PROJECT_DIR = fileURLToPath(new URL('../../examples/markdown-editor', import.meta.url));
 
 // The ONLY substitution vs. chord-server-ts/tests/conformance.test.ts: load the Alpine
-// client (chord-client-js/index.html), not the retiring Lit `fabric/index.html`.
+// client (chord-client-js/index.html), not the retired Lit client's `index.html`
+// (formerly under `fabric/`, retired in #74).
 const CLIENT_PATH = '/chord-client-js/index.html';
 
 // The three flagship vectors that carry a committed `.expected.json` half. `seed.json`

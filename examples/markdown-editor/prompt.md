@@ -18,7 +18,7 @@ navigates the editor to it.
 Hard requirements (the fabric enforces these — stay inside them):
 
 - Emit a **domain spec as data only** — no code, no control flow, no inline data.
-  Use only the whitelisted component vocabulary in `fabric/schema.json`.
+  Use only the whitelisted component vocabulary in `chord/schema.json`.
 - The navigation **binds to real data** (`Document.headings`) — never invent
   heading text inline (C4).
 - Entries are **keyboard-operable** (focusable; activate on click and Enter/Space)

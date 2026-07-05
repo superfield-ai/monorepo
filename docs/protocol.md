@@ -6,7 +6,8 @@
 company). The normative artifacts live under `chord/` — `chord/schema.json` and
 `chord/capabilities.json`. ("The Superfield UI Protocol" remains the descriptive
 long-form title of this document.)
-**Reference implementation:** `fabric/` (client half) + `server/` (authoritative session core).
+**Reference implementation:** `chord-client-js/` (client half) + `server/` (authoritative
+session core). The Lit client it supersedes, formerly at `fabric/`, was retired in #74.
 **Normative artifact:** `chord/schema.json` (JSON Schema 2020-12).
 
 ---
@@ -16,13 +17,14 @@ long-form title of this document.)
 This document is the **normative specification** of the Superfield UI protocol: a
 protocol for generative and server-driven user interfaces. It defines a wire
 contract and a conformance model, not a codebase. The relationship of this
-protocol to `fabric/` is analogous to the relationship of the Language Server
+protocol to `chord-client-js/` is analogous to the relationship of the Language Server
 Protocol or the Model Context Protocol to any one of their servers: the protocol
 is the contract, and every implementation — the reference included — conforms
 to it.
 
-- `fabric/` (browser runtime, component registry, validator, store) and `server/`
-  (authoritative session hub) are **the reference implementation**. They are
+- `chord-client-js/` (browser runtime; component registry, validator, and store live in
+  `chord-runtime-js/`) and `server/` (authoritative session hub) are **the reference
+  implementation**. They are
   normative only insofar as they realize this specification; where the two
   disagree, the specification and `chord/schema.json` govern.
 - The protocol is **language-neutral**. Any conformant client, in any language or
@@ -230,7 +232,7 @@ verbatim (C5).
 - The **schema is the normative artifact**. `chord/schema.json` is the single
   machine-checkable definition of a well-formed spec. Conformance is defined by
   the schema plus the constraint checklist (§4), not by any implementation.
-- The **validator is one implementation, not the contract**. `fabric/validator.js`
+- The **validator is one implementation, not the contract**. `chord-runtime-js/validator.js`
   is the **reference validator**: a pure, deterministic, isomorphic (browser and
   Node, no I/O) function. Its shape is:
 
@@ -332,7 +334,7 @@ Capabilities, not code, are what a spec is permitted to reference (C2/C5).
   the `/chord` static root, so an independent client in any language can
   `GET /chord/capabilities.json`, parse it with a plain JSON parser, and agree on
   capability semantics: `entity.save` means the same effect everywhere, and
-  everyone agrees the server owns it. `fabric/registry.js` keeps its `CAPABILITIES`
+  everyone agrees the server owns it. `chord-runtime-js/registry.js` keeps its `CAPABILITIES`
   whitelist as the artifact's isomorphic mirror (kept in exact sync by a
   set-equality test, not a runtime import, so the validator stays import-free and
   isomorphic), so the `unknown-capability` diagnostic (§5) is now defined against
@@ -627,7 +629,8 @@ tracked in the bullets below.
   grades it against the expected-observation half with the SAME `vamp/grading.ts`
   `gradeObservation` the harness uses (§10 (a)-(e), never DOM literals or pixels),
   and exits non-zero with a per-vector report on any failure or when zero vectors
-  execute. It imports nothing from `fabric/` or the client under test, so it is the
+  execute. It imports nothing from `chord-runtime-js/`, `chord-client-js/`, or the
+  client under test, so it is the
   executable gate a second-language client (whitepaper §4.7) must clear; the
   reference client passes it in the required CI `test` job
   (`test/conformance-runner.test.ts`).
@@ -694,7 +697,7 @@ several profiles, each exposing a subset of the ladder's resources and tools:
 | **test-time** | full ladder + observations + eval gates | the conformance harness (`vamp/`, §10) lives here. |
 | **dev-time** | full ladder, human-in-the-loop | the developer shell (watch / steer / DOM-picker) — a human on the same channels. |
 | **MCP** *(shipped — stdio, keyless; §8.5)* | ladder rungs as MCP resources + tools | rung 3 (schema) and rung 4 (spec) as read resources at `superfield://ladder/rung3/schema` and `superfield://ladder/rung4/spec`; tools `emit-spec`, `apply-action`, `observe` (the §6.1 abstract observation with §6.3 state-transition evidence). Rungs 5–6 (DOM/screenshot) are the §6.2 web surface-class profile, deferred. Hand-rolled newline-delimited JSON-RPC 2.0 over stdio (no SDK, no new dependency); binds an already-running hub session; every write routes through the authority-gated session path (C6). |
-| **headless / agent-consumer** *(reference client shipped — `agent/consumer.ts`)* | spec + `/ws` state, no rendering | a conformant *consumer* that binds the spec directly — entities, actions, roles, state over `/ws` — without rendering; its observations are state-transition evidence (§6.1/§6.3). This is the agent-to-agent path: pixels are for humans; the spec is the interface. Reference `HeadlessConsumer` (join / resolve / role-scoped enumeration / capability invoke / §6.1 `observe`) reuses `fabric/store.js` + `fabric/validator.js` unchanged; covered by `test/headless-consumer.test.ts`. |
+| **headless / agent-consumer** *(reference client shipped — `agent/consumer.ts`)* | spec + `/ws` state, no rendering | a conformant *consumer* that binds the spec directly — entities, actions, roles, state over `/ws` — without rendering; its observations are state-transition evidence (§6.1/§6.3). This is the agent-to-agent path: pixels are for humans; the spec is the interface. Reference `HeadlessConsumer` (join / resolve / role-scoped enumeration / capability invoke / §6.1 `observe`) reuses `chord-runtime-js/store.js` + `chord-runtime-js/validator.js` unchanged; covered by `test/headless-consumer.test.ts`. |
 
 These profiles are **non-normative packaging**. The reference dev-time shell binds
 loopback by default (network-exposure control, §8.4), opts into a reachable

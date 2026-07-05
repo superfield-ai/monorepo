@@ -452,7 +452,7 @@ has; the client adapter projects that to the §2 `SemanticObservation` shape:
   `window.__SF_RUNTIME__` (`{ renderCount, healMode, ok, … }`),
   `window.__SF_RENDER_EPOCH__` (bump on every clean re-mount — await it after a
   spec-op). These `window.__SF_*` names are **client-published observability
-  globals**: the web client itself publishes them (e.g. `fabric/runtime.js`
+  globals**: the web client itself publishes them (e.g. `chord-client-js/runtime.js`
   publishes `window.__SF_RUNTIME__` and honours `window.__SF_NO_AUTOBOOT__`) —
   nothing under `vamp/` defines or reads them. They are **harness-optional**:
   a conformant web client SHOULD expose them so a web `ConformanceClient` adapter

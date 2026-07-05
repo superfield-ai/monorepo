@@ -69,8 +69,8 @@ The Phase-5 dev-scout (issue #70) cut the seams the phase's five downstream issu
   relative import resolves, and the served-client redirect + `testkit/harness.ts`
   default `clientPath` now point at `/chord-client-js/index.html`. Issue #74
   ("retire fabric/") performed this relocation and then deleted the Lit-only files
-  (`fabric/runtime.js`, `fabric/index.html`, `fabric/primitives/`) and their
-  Lit-only tests — `fabric/` no longer exists in the tree.
+  (`runtime.js`, `index.html`, `primitives/`, all formerly under `fabric/`) and
+  their Lit-only tests — `fabric/` no longer exists in the tree.
 - **D8 — Vamp runner `--endpoint`/`--vectors` contract.** `testkit/
   conformance-runner.ts` gains a `--endpoint <ws-url>` CLI flag alongside the
   existing `--vectors <dir>` flag — the external-endpoint seam #72 (grading

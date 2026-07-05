@@ -82,7 +82,7 @@ describe('Operator Console flagship cross-actor scenario (executed evidence, C8/
       expect(a11y.detail.entriesRoled).toBe(true);
       expect(a11y.detail.keyboardOperable).toBe(true);
 
-      // console.json validated against fabric/schema.json unchanged (schema gate passed)
+      // console.json validated against chord/schema.json unchanged (schema gate passed)
       const schemaGate = primary.completeness.gates.detail.find((g: any) => g.id === 'schema-valid');
       expect(schemaGate.pass).toBe(true);
 
