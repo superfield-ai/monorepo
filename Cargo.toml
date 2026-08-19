@@ -1,0 +1,12 @@
+[package]
+name = "project-status"
+version = "0.1.0"
+edition = "2021"
+description = "Minimalist in-memory engineering project status tracker"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+serde_json = "1"
+shlex = "1"
