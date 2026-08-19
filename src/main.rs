@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+// --- Enums ---
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Status {
+enum FeatureStatus {
     Proposed,
     Specced,
     Wontfix,
@@ -15,56 +17,171 @@ enum Status {
     Merged,
 }
 
-impl std::fmt::Display for Status {
+impl FeatureStatus {
+    fn is_done(self) -> bool {
+        matches!(self, FeatureStatus::Merged | FeatureStatus::Wontfix)
+    }
+}
+
+impl std::fmt::Display for FeatureStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            Status::Proposed => "proposed",
-            Status::Specced => "specced",
-            Status::Wontfix => "wontfix",
-            Status::InProgress => "in-progress",
-            Status::Coded => "coded",
-            Status::Qa => "qa",
-            Status::Merged => "merged",
+            FeatureStatus::Proposed => "proposed",
+            FeatureStatus::Specced => "specced",
+            FeatureStatus::Wontfix => "wontfix",
+            FeatureStatus::InProgress => "in-progress",
+            FeatureStatus::Coded => "coded",
+            FeatureStatus::Qa => "qa",
+            FeatureStatus::Merged => "merged",
         };
         write!(f, "{}", s)
     }
 }
 
-impl std::str::FromStr for Status {
+impl std::str::FromStr for FeatureStatus {
     type Err = String;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "proposed" => Ok(Status::Proposed),
-            "specced" => Ok(Status::Specced),
-            "wontfix" => Ok(Status::Wontfix),
-            "in-progress" => Ok(Status::InProgress),
-            "coded" => Ok(Status::Coded),
-            "qa" => Ok(Status::Qa),
-            "merged" => Ok(Status::Merged),
+            "proposed" => Ok(FeatureStatus::Proposed),
+            "specced" => Ok(FeatureStatus::Specced),
+            "wontfix" => Ok(FeatureStatus::Wontfix),
+            "in-progress" => Ok(FeatureStatus::InProgress),
+            "coded" => Ok(FeatureStatus::Coded),
+            "qa" => Ok(FeatureStatus::Qa),
+            "merged" => Ok(FeatureStatus::Merged),
             _ => Err(format!("unknown status: {}", s)),
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum GateVerdict {
+    Pass,
+    Advisory,
+    Fail,
+    Blocker,
+    None,
+}
+
+impl std::fmt::Display for GateVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            GateVerdict::Pass => "pass",
+            GateVerdict::Advisory => "advisory",
+            GateVerdict::Fail => "fail",
+            GateVerdict::Blocker => "blocker",
+            GateVerdict::None => "none",
+        };
+        write!(f, "{}", s)
+    }
+}
+
+impl std::str::FromStr for GateVerdict {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pass" => Ok(GateVerdict::Pass),
+            "advisory" => Ok(GateVerdict::Advisory),
+            "fail" => Ok(GateVerdict::Fail),
+            "blocker" => Ok(GateVerdict::Blocker),
+            "none" => Ok(GateVerdict::None),
+            _ => Err(format!("unknown verdict: {}", s)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum FeatureKind {
+    Feature,
+    DevScout,
+    Chore,
+}
+
+impl std::fmt::Display for FeatureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            FeatureKind::Feature => "feature",
+            FeatureKind::DevScout => "dev-scout",
+            FeatureKind::Chore => "chore",
+        };
+        write!(f, "{}", s)
+    }
+}
+
+impl std::str::FromStr for FeatureKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "feature" => Ok(FeatureKind::Feature),
+            "dev-scout" => Ok(FeatureKind::DevScout),
+            "chore" => Ok(FeatureKind::Chore),
+            _ => Err(format!("unknown kind: {}", s)),
+        }
+    }
+}
+
+// --- Data structs ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Feature {
     id: String,
     problem: String,
     branch_name: String,
-    status: Status,
+    status: FeatureStatus,
     acceptance_criteria: Vec<String>,
     test_plan: Vec<String>,
     agent_handoff: String,
+
+    // dependency graph
+    dependencies: Vec<String>,
+    parallel_safe: bool,
+    parallel_group: Option<String>,
+    kind: FeatureKind,
+    risk: u8,
+    expected_touchpoints: Vec<String>,
+    test_surfaces: Vec<String>,
+
+    // PR (1 feature = 1 PR)
+    pr_number: Option<u32>,
+    pr_head_sha: Option<String>,
+    pr_is_draft: bool,
+    pr_mergeable: bool,
+
+    // CI
+    ci_checks_green: bool,
+    ci_tests_collected: u32,
+    ci_tests_executed: u32,
+
+    // review/gate
+    compliance_verdict: GateVerdict,
+    compliance_head_sha: Option<String>,
+    review_verdict: GateVerdict,
+    review_head_sha: Option<String>,
+    spec_quality: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ParallelGroup {
+    name: String,
+    feature_ids: Vec<String>,
+    depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Phase {
     id: String,
+    name: String,
+    goal: String,
     feature_ids: Vec<String>,
+    release_id: Option<String>,
+    depends_on: Vec<String>,
+    parallelizable: bool,
+    serialization_reason: Option<String>,
+    parallel_groups: Vec<ParallelGroup>,
+    scout_feature_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Release {
     id: String,
     phase_ids: Vec<String>,
@@ -75,7 +192,6 @@ struct Database {
     features: HashMap<String, Feature>,
     phases: HashMap<String, Phase>,
     releases: HashMap<String, Release>,
-    waterfall: Vec<Vec<String>>,
 }
 
 impl Database {
@@ -83,32 +199,8 @@ impl Database {
         Self::default()
     }
 
-    fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        bincode::deserialize(&bytes).map_err(|e| format!("failed to decode {}: {}", path.display(), e))
-    }
-
-    fn save(&self, path: &Path) -> Result<(), String> {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let tmp = dir.join(".project-status.db.tmp");
-        let bytes = bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
-        {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
-            f.write_all(&bytes).map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
-            f.sync_all().map_err(|e| format!("failed to sync {}: {}", tmp.display(), e))?;
-        }
-        std::fs::rename(&tmp, path).map_err(|e| format!("failed to rename {} -> {}: {}", tmp.display(), path.display(), e))
-    }
-
     fn add_feature(&mut self, feature: Feature) {
         self.features.insert(feature.id.clone(), feature);
-    }
-
-    fn get_feature(&self, id: &str) -> Option<&Feature> {
-        self.features.get(id)
     }
 
     fn get_feature_mut(&mut self, id: &str) -> Option<&mut Feature> {
@@ -131,16 +223,143 @@ impl Database {
         self.releases.get_mut(id)
     }
 
-    fn add_to_waterfall(&mut self, step: Vec<String>) {
-        self.waterfall.push(step);
+    fn load(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        bincode::deserialize(&bytes)
+            .map_err(|e| format!("failed to decode {}: {}", path.display(), e))
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let tmp = dir.join(".project-status.db.tmp");
+        let bytes =
+            bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
+        {
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
+            f.write_all(&bytes)
+                .map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to sync {}: {}", tmp.display(), e))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            format!(
+                "failed to rename {} -> {}: {}",
+                tmp.display(),
+                path.display(),
+                e
+            )
+        })
+    }
+
+    fn phase_complete(&self, phase_id: &str) -> bool {
+        match self.phases.get(phase_id) {
+            Some(phase) => phase
+                .feature_ids
+                .iter()
+                .all(|fid| self.features.get(fid).map_or(false, |f| f.status.is_done())),
+            None => false,
+        }
+    }
+
+    fn phase_blocked(&self, phase_id: &str) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if let Some(phase) = self.phases.get(phase_id) {
+            for dep_id in &phase.depends_on {
+                if !self.phase_complete(dep_id) {
+                    blockers.push(dep_id.clone());
+                }
+            }
+        }
+        blockers
+    }
+
+    fn feature_deps_closed(&self, feature_id: &str) -> bool {
+        self.features
+            .get(feature_id)
+            .map_or(false, |f| {
+                f.dependencies.iter().all(|dep_id| {
+                    self.features
+                        .get(dep_id)
+                        .map_or(false, |d| d.status.is_done())
+                })
+            })
+    }
+
+    fn ready_features(&self) -> Vec<String> {
+        let mut ready = Vec::new();
+        for (id, feature) in &self.features {
+            if feature.status.is_done() {
+                continue;
+            }
+            if !self.feature_deps_closed(id) {
+                continue;
+            }
+            // check phase blocking
+            if let Some(phase_id) = self
+                .phases
+                .values()
+                .find(|p| p.feature_ids.contains(id))
+                .map(|p| p.id.clone())
+            {
+                if !self.phase_blocked(&phase_id).is_empty() {
+                    continue;
+                }
+            }
+            ready.push(id.clone());
+        }
+        ready
+    }
+
+    fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        let f = match self.features.get(feature_id) {
+            Some(f) => f,
+            None => return vec!["feature-not-found"],
+        };
+        if f.status.is_done() {
+            reasons.push("already-done");
+        }
+        if f.pr_is_draft {
+            reasons.push("pr-is-draft");
+        }
+        if !f.ci_checks_green {
+            reasons.push("checks-not-green");
+        }
+        if f.ci_tests_executed == 0 && f.status != FeatureStatus::Proposed {
+            reasons.push("tests-did-not-execute");
+        }
+        if f.compliance_verdict == GateVerdict::Fail
+            || f.compliance_verdict == GateVerdict::Blocker
+        {
+            reasons.push("compliance-fail");
+        }
+        if f.compliance_head_sha.as_deref() != f.pr_head_sha.as_deref() {
+            reasons.push("compliance-stale");
+        }
+        if f.review_verdict == GateVerdict::Blocker {
+            reasons.push("review-blocker");
+        }
+        if f.review_head_sha.as_deref() != f.pr_head_sha.as_deref() {
+            reasons.push("review-stale");
+        }
+        if f.pr_number.is_none() {
+            reasons.push("no-pr");
+        }
+        reasons
     }
 }
+
+// --- CLI ---
 
 #[derive(Parser)]
 #[command(name = "project-status")]
 #[command(about = "In-memory engineering project status tracker")]
 struct Cli {
-    /// Path to the database file
     #[arg(long, default_value = ".project-status.db", global = true)]
     db: PathBuf,
 
@@ -156,43 +375,109 @@ enum Commands {
         problem: String,
         branch_name: String,
         #[arg(long, default_value = "proposed")]
-        status: Status,
+        status: FeatureStatus,
         #[arg(long, value_delimiter = ',')]
         acceptance_criteria: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         test_plan: Vec<String>,
         #[arg(long, default_value = "")]
         agent_handoff: String,
+        #[arg(long, default_value = "feature")]
+        kind: FeatureKind,
+        #[arg(long, default_value = "5")]
+        risk: u8,
+        #[arg(long, value_delimiter = ',')]
+        touchpoints: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        test_surfaces: Vec<String>,
+    },
+    /// Update feature status
+    SetStatus { id: String, status: FeatureStatus },
+    /// Link a PR to a feature
+    SetPr {
+        id: String,
+        #[arg(long)]
+        number: u32,
+        #[arg(long)]
+        sha: String,
+    },
+    /// Update CI state for a feature
+    SetCi {
+        id: String,
+        #[arg(long)]
+        green: bool,
+        #[arg(long)]
+        collected: u32,
+        #[arg(long)]
+        executed: u32,
+    },
+    /// Record compliance gate verdict
+    SetCompliance { id: String, verdict: GateVerdict },
+    /// Record review gate verdict
+    SetReview { id: String, verdict: GateVerdict },
+    /// Declare a feature dependency
+    AddDependency {
+        feature: String,
+        #[arg(short = 'd', long = "depends-on")]
+        depends_on: String,
     },
     /// List all features
     ListFeatures,
-    /// Show a single feature
+    /// Show full feature details
     ShowFeature { id: String },
-    /// Update a feature's status
-    SetStatus { id: String, status: Status },
-    /// Add a phase
-    AddPhase { id: String },
+    /// Create a phase
+    AddPhase {
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        goal: String,
+    },
     /// Add a feature to a phase
     PhaseAddFeature { phase_id: String, feature_id: String },
+    /// Declare phase dependency
+    SetPhaseDepends {
+        phase_id: String,
+        #[arg(short = 'd', long = "depends-on")]
+        depends_on: String,
+    },
+    /// Toggle phase parallelizability
+    SetPhaseParallel { phase_id: String, parallel: bool },
+    /// Add a parallel group to a phase
+    AddParallelGroup {
+        phase_id: String,
+        group_name: String,
+        #[arg(value_delimiter = ',')]
+        feature_ids: Vec<String>,
+    },
     /// List phases
     ListPhases,
-    /// Add a release
+    /// Show phase with dependency info
+    ShowPhase { id: String },
+    /// Create a release
     AddRelease { id: String },
     /// Add a phase to a release
     ReleaseAddPhase { release_id: String, phase_id: String },
     /// List releases
     ListReleases,
-    /// Add a waterfall step (parallel feature ids separated by commas)
-    WaterfallAdd { feature_ids: String },
-    /// Show the waterfall
+    /// Show features ready to develop (deps closed, phase unblocked)
+    ShowReady,
+    /// Show phases in dependency order with feature readiness
     ShowWaterfall,
+    /// Check if a feature is mergeable
+    CheckMergeReady { id: String },
+    /// Check if a phase is complete
+    CheckPhaseComplete { id: String },
+    /// Check if a release is ready
+    CheckReleaseReady { id: String },
     /// Export the database as JSON to stdout
     Export,
     /// Start an interactive shell
     Shell,
 }
 
-/// Execute a command. Returns true if the database was mutated.
+// --- Command execution ---
+
 fn execute_command(db: &mut Database, command: Commands) -> bool {
     match command {
         Commands::AddFeature {
@@ -203,6 +488,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             acceptance_criteria,
             test_plan,
             agent_handoff,
+            kind,
+            risk,
+            touchpoints,
+            test_surfaces,
         } => {
             let feature = Feature {
                 id: id.clone(),
@@ -212,39 +501,31 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 acceptance_criteria,
                 test_plan,
                 agent_handoff,
+                dependencies: Vec::new(),
+                parallel_safe: true,
+                parallel_group: None,
+                kind,
+                risk,
+                expected_touchpoints: touchpoints,
+                test_surfaces,
+                pr_number: None,
+                pr_head_sha: None,
+                pr_is_draft: true,
+                pr_mergeable: false,
+                ci_checks_green: false,
+                ci_tests_collected: 0,
+                ci_tests_executed: 0,
+                compliance_verdict: GateVerdict::None,
+                compliance_head_sha: None,
+                review_verdict: GateVerdict::None,
+                review_head_sha: None,
+                spec_quality: None,
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
             true
         }
-        Commands::ListFeatures => {
-            for (id, feature) in &db.features {
-                println!("{} [{}] {}", id, feature.status, feature.problem);
-            }
-            false
-        }
-        Commands::ShowFeature { id } => match db.get_feature(&id) {
-            Some(f) => {
-                println!("Feature: {}", f.id);
-                println!("  Problem: {}", f.problem);
-                println!("  Branch: {}", f.branch_name);
-                println!("  Status: {}", f.status);
-                println!("  Acceptance Criteria:");
-                for c in &f.acceptance_criteria {
-                    println!("    - {}", c);
-                }
-                println!("  Test Plan:");
-                for t in &f.test_plan {
-                    println!("    - {}", t);
-                }
-                println!("  Agent Handoff: {}", f.agent_handoff);
-                false
-            }
-            None => {
-                println!("Feature {} not found", id);
-                false
-            }
-        },
+
         Commands::SetStatus { id, status } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.status = status;
@@ -256,14 +537,190 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 false
             }
         },
-        Commands::AddPhase { id } => {
+
+        Commands::SetPr { id, number, sha } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.pr_number = Some(number);
+                f.pr_head_sha = Some(sha);
+                println!("Linked PR #{} to {}", number, id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetCi {
+            id,
+            green,
+            collected,
+            executed,
+        } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.ci_checks_green = green;
+                f.ci_tests_collected = collected;
+                f.ci_tests_executed = executed;
+                println!(
+                    "Updated CI for {}: green={} collected={} executed={}",
+                    id, green, collected, executed
+                );
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetCompliance { id, verdict } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.compliance_verdict = verdict;
+                f.compliance_head_sha = f.pr_head_sha.clone();
+                println!("Compliance for {}: {}", id, verdict);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetReview { id, verdict } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.review_verdict = verdict;
+                f.review_head_sha = f.pr_head_sha.clone();
+                println!("Review for {}: {}", id, verdict);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::AddDependency { feature, depends_on } => {
+            if !db.features.contains_key(&depends_on) {
+                println!("Dependency {} not found", depends_on);
+                return false;
+            }
+            match db.get_feature_mut(&feature) {
+                Some(f) => {
+                    if !f.dependencies.contains(&depends_on) {
+                        f.dependencies.push(depends_on.clone());
+                    }
+                    println!("{} now depends on {}", feature, depends_on);
+                    true
+                }
+                None => {
+                    println!("Feature {} not found", feature);
+                    false
+                }
+            }
+        }
+
+        Commands::ListFeatures => {
+            for (id, feature) in &db.features {
+                let deps = if feature.dependencies.is_empty() {
+                    String::new()
+                } else {
+                    format!(" deps=[{}]", feature.dependencies.join(","))
+                };
+                let pr = feature
+                    .pr_number
+                    .map_or(String::new(), |n| format!(" PR#{}", n));
+                let ci = if feature.ci_checks_green { " CI✓" } else { "" };
+                println!(
+                    "{} [{}] {}{}{}{}",
+                    id, feature.status, feature.problem, pr, ci, deps
+                );
+            }
+            false
+        }
+
+        Commands::ShowFeature { id } => match db.features.get(&id) {
+            Some(f) => {
+                println!("Feature: {} ({})", f.id, f.kind);
+                println!("  Problem: {}", f.problem);
+                println!("  Branch: {}", f.branch_name);
+                println!("  Status: {}", f.status);
+                println!("  Risk: {}/10", f.risk);
+                if !f.acceptance_criteria.is_empty() {
+                    println!("  Acceptance Criteria:");
+                    for c in &f.acceptance_criteria {
+                        println!("    - {}", c);
+                    }
+                }
+                if !f.test_plan.is_empty() {
+                    println!("  Test Plan:");
+                    for t in &f.test_plan {
+                        println!("    - {}", t);
+                    }
+                }
+                println!("  Agent Handoff: {}", f.agent_handoff);
+                if !f.dependencies.is_empty() {
+                    println!("  Dependencies: {}", f.dependencies.join(", "));
+                }
+                println!(
+                    "  Parallel safe: {} | Parallel group: {}",
+                    f.parallel_safe,
+                    f.parallel_group.as_deref().unwrap_or("none")
+                );
+                if !f.expected_touchpoints.is_empty() {
+                    println!("  Touchpoints: {}", f.expected_touchpoints.join(", "));
+                }
+                if !f.test_surfaces.is_empty() {
+                    println!("  Test surfaces: {}", f.test_surfaces.join(", "));
+                }
+                match f.pr_number {
+                    Some(n) => println!(
+                        "  PR: #{} (sha={}, draft={}, mergeable={})",
+                        n,
+                        f.pr_head_sha.as_deref().unwrap_or("?"),
+                        f.pr_is_draft,
+                        f.pr_mergeable
+                    ),
+                    None => println!("  PR: none"),
+                }
+                println!(
+                    "  CI: green={} collected={} executed={}",
+                    f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed
+                );
+                println!(
+                    "  Compliance: {} (sha={})",
+                    f.compliance_verdict,
+                    f.compliance_head_sha.as_deref().unwrap_or("none")
+                );
+                println!(
+                    "  Review: {} (sha={})",
+                    f.review_verdict,
+                    f.review_head_sha.as_deref().unwrap_or("none")
+                );
+                false
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::AddPhase { id, name, goal } => {
             db.add_phase(Phase {
                 id: id.clone(),
-                feature_ids: vec![],
+                name,
+                goal,
+                feature_ids: Vec::new(),
+                release_id: None,
+                depends_on: Vec::new(),
+                parallelizable: true,
+                serialization_reason: None,
+                parallel_groups: Vec::new(),
+                scout_feature_id: None,
             });
             println!("Added phase {}", id);
             true
         }
+
         Commands::PhaseAddFeature {
             phase_id,
             feature_id,
@@ -274,7 +731,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
             match db.get_phase_mut(&phase_id) {
                 Some(p) => {
-                    p.feature_ids.push(feature_id.clone());
+                    if !p.feature_ids.contains(&feature_id) {
+                        p.feature_ids.push(feature_id.clone());
+                    }
                     println!("Added {} to phase {}", feature_id, phase_id);
                     true
                 }
@@ -284,20 +743,148 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 }
             }
         }
+
+        Commands::SetPhaseDepends {
+            phase_id,
+            depends_on,
+        } => {
+            if !db.phases.contains_key(&depends_on) {
+                println!("Phase {} not found", depends_on);
+                return false;
+            }
+            match db.get_phase_mut(&phase_id) {
+                Some(p) => {
+                    if !p.depends_on.contains(&depends_on) {
+                        p.depends_on.push(depends_on.clone());
+                    }
+                    println!("{} now depends on {}", phase_id, depends_on);
+                    true
+                }
+                None => {
+                    println!("Phase {} not found", phase_id);
+                    false
+                }
+            }
+        }
+
+        Commands::SetPhaseParallel {
+            phase_id,
+            parallel,
+        } => match db.get_phase_mut(&phase_id) {
+            Some(p) => {
+                p.parallelizable = parallel;
+                println!("Phase {} parallelizable={}", phase_id, parallel);
+                true
+            }
+            None => {
+                println!("Phase {} not found", phase_id);
+                false
+            }
+        },
+
+        Commands::AddParallelGroup {
+            phase_id,
+            group_name,
+            feature_ids,
+        } => match db.get_phase_mut(&phase_id) {
+            Some(p) => {
+                p.parallel_groups.push(ParallelGroup {
+                    name: group_name.clone(),
+                    feature_ids: feature_ids.clone(),
+                    depends_on: Vec::new(),
+                });
+                println!("Added group '{}' to phase {}", group_name, phase_id);
+                true
+            }
+            None => {
+                println!("Phase {} not found", phase_id);
+                false
+            }
+        },
+
         Commands::ListPhases => {
             for (id, phase) in &db.phases {
-                println!("{}: {}", id, phase.feature_ids.join(", "));
+                let done = db.phase_complete(id);
+                let blocked = db.phase_blocked(id);
+                let status = if done {
+                    "DONE"
+                } else if !blocked.is_empty() {
+                    "BLOCKED"
+                } else {
+                    "OPEN"
+                };
+                let deps = if phase.depends_on.is_empty() {
+                    String::new()
+                } else {
+                    format!(" deps=[{}]", phase.depends_on.join(","))
+                };
+                println!(
+                    "{} [{}] {} ({}){}",
+                    id,
+                    status,
+                    phase.name,
+                    phase.feature_ids.len(),
+                    deps
+                );
             }
             false
         }
+
+        Commands::ShowPhase { id } => match db.phases.get(&id) {
+            Some(p) => {
+                let done = db.phase_complete(&id);
+                let blocked = db.phase_blocked(&id);
+                println!("Phase: {} ({})", p.id, p.name);
+                println!("  Goal: {}", p.goal);
+                println!(
+                    "  Status: {} | Parallelizable: {}",
+                    if done {
+                        "DONE"
+                    } else if !blocked.is_empty() {
+                        "BLOCKED"
+                    } else {
+                        "OPEN"
+                    },
+                    p.parallelizable
+                );
+                if !blocked.is_empty() {
+                    println!("  Blocked by: {}", blocked.join(", "));
+                }
+                if !p.depends_on.is_empty() {
+                    println!("  Depends on: {}", p.depends_on.join(", "));
+                }
+                println!("  Release: {}", p.release_id.as_deref().unwrap_or("none"));
+                println!("  Features ({}):", p.feature_ids.len());
+                for fid in &p.feature_ids {
+                    let status = db
+                        .features
+                        .get(fid)
+                        .map_or("?".to_string(), |f| f.status.to_string());
+                    println!("    {} [{}]", fid, status);
+                }
+                if !p.parallel_groups.is_empty() {
+                    println!("  Parallel groups:");
+                    for g in &p.parallel_groups {
+                        println!("    {}: {}", g.name, g.feature_ids.join(", "));
+                    }
+                }
+                false
+            }
+            None => {
+                println!("Phase {} not found", id);
+                false
+            }
+        },
+
         Commands::AddRelease { id } => {
             db.add_release(Release {
                 id: id.clone(),
-                phase_ids: vec![],
+                phase_ids: Vec::new(),
             });
             println!("Added release {}", id);
             true
         }
+
         Commands::ReleaseAddPhase {
             release_id,
             phase_id,
@@ -308,7 +895,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
             match db.get_release_mut(&release_id) {
                 Some(r) => {
-                    r.phase_ids.push(phase_id.clone());
+                    if !r.phase_ids.contains(&phase_id) {
+                        r.phase_ids.push(phase_id.clone());
+                    }
                     println!("Added {} to release {}", phase_id, release_id);
                     true
                 }
@@ -318,24 +907,170 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 }
             }
         }
+
         Commands::ListReleases => {
             for (id, release) in &db.releases {
-                println!("{}: {}", id, release.phase_ids.join(", "));
+                let done = release
+                    .phase_ids
+                    .iter()
+                    .all(|pid| db.phase_complete(pid));
+                println!(
+                    "{} [{}] phases: {}",
+                    id,
+                    if done { "DONE" } else { "OPEN" },
+                    release.phase_ids.join(", ")
+                );
             }
             false
         }
-        Commands::WaterfallAdd { feature_ids } => {
-            let ids: Vec<String> = feature_ids.split(',').map(|s| s.trim().to_string()).collect();
-            db.add_to_waterfall(ids.clone());
-            println!("Added waterfall step: {}", ids.join(", "));
-            true
+
+        Commands::ShowReady => {
+            let ready = db.ready_features();
+            if ready.is_empty() {
+                println!("No features ready to develop.");
+            } else {
+                for id in &ready {
+                    let f = &db.features[id];
+                    println!(
+                        "{} [{}] {} (risk={})",
+                        id, f.status, f.problem, f.risk
+                    );
+                }
+            }
+            false
         }
+
         Commands::ShowWaterfall => {
-            for (i, step) in db.waterfall.iter().enumerate() {
-                println!("Step {}: {}", i + 1, step.join(" | "));
+            // topological sort of phases by depends_on
+            let mut sorted_phases: Vec<String> = Vec::new();
+            let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            fn visit(
+                phase_id: &str,
+                phases: &HashMap<String, Phase>,
+                visited: &mut std::collections::HashSet<String>,
+                sorted: &mut Vec<String>,
+            ) {
+                if !visited.insert(phase_id.to_string()) {
+                    return;
+                }
+                if let Some(phase) = phases.get(phase_id) {
+                    for dep in &phase.depends_on {
+                        visit(dep, phases, visited, sorted);
+                    }
+                }
+                sorted.push(phase_id.to_string());
+            }
+
+            let phase_ids: Vec<String> = db.phases.keys().cloned().collect();
+            for pid in &phase_ids {
+                visit(pid, &db.phases, &mut visited, &mut sorted_phases);
+            }
+
+            for (i, pid) in sorted_phases.iter().enumerate() {
+                let phase = &db.phases[pid];
+                let done = db.phase_complete(pid);
+                let blocked = db.phase_blocked(pid);
+                let status = if done {
+                    "DONE"
+                } else if !blocked.is_empty() {
+                    "BLOCKED"
+                } else {
+                    "OPEN"
+                };
+                println!(
+                    "Phase {} {} [{}] {}",
+                    i + 1,
+                    phase.name,
+                    status,
+                    phase.goal
+                );
+                if !blocked.is_empty() {
+                    println!("  blocked by: {}", blocked.join(", "));
+                }
+                for fid in &phase.feature_ids {
+                    let f = &db.features[fid];
+                    let deps_closed = db.feature_deps_closed(fid);
+                    let marker = if f.status.is_done() {
+                        "✓"
+                    } else if deps_closed && blocked.is_empty() {
+                        "→"
+                    } else {
+                        "·"
+                    };
+                    println!(
+                        "  {} {} [{}] {}",
+                        marker,
+                        fid,
+                        f.status,
+                        f.problem
+                    );
+                }
+            }
+            println!();
+            println!("Legend: ✓=done  →=ready  ·=waiting");
+            false
+        }
+
+        Commands::CheckMergeReady { id } => {
+            let reasons = db.check_merge_ready(&id);
+            if reasons.is_empty() {
+                println!("{}: READY to merge", id);
+            } else {
+                println!("{}: NOT ready — {}", id, reasons.join(", "));
             }
             false
         }
+
+        Commands::CheckPhaseComplete { id } => {
+            if db.phase_complete(&id) {
+                println!("{}: COMPLETE", id);
+            } else {
+                let incomplete: Vec<String> = db
+                    .phases
+                    .get(&id)
+                    .map(|p| {
+                        p.feature_ids
+                            .iter()
+                            .filter(|fid| {
+                                db.features
+                                    .get(fid.as_str())
+                                    .map_or(false, |f| !f.status.is_done())
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                println!("{}: INCOMPLETE — open: {}", id, incomplete.join(", "));
+            }
+            false
+        }
+
+        Commands::CheckReleaseReady { id } => match db.releases.get(&id) {
+            Some(release) => {
+                let incomplete: Vec<String> = release
+                    .phase_ids
+                    .iter()
+                    .filter(|pid| !db.phase_complete(pid))
+                    .cloned()
+                    .collect();
+                if incomplete.is_empty() {
+                    println!("{}: READY for release", id);
+                } else {
+                    println!(
+                        "{}: NOT ready — incomplete phases: {}",
+                        id,
+                        incomplete.join(", ")
+                    );
+                }
+                false
+            }
+            None => {
+                println!("Release {} not found", id);
+                false
+            }
+        },
+
         Commands::Export => {
             match serde_json::to_string_pretty(&db) {
                 Ok(json) => println!("{}", json),
@@ -346,6 +1081,8 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         Commands::Shell => unreachable!("shell is handled by main"),
     }
 }
+
+// --- Shell ---
 
 fn run_shell(db: &mut Database, db_path: &Path) {
     println!("project-status shell. Type 'help' for commands, 'exit' to quit.");
@@ -370,19 +1107,25 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                 }
                 if trimmed == "help" {
                     println!("Commands:");
-                    println!("  add-feature <id> <problem> <branch> [--status <status>]");
-                    println!("            [--acceptance-criteria a,b] [--test-plan a,b] [--agent-handoff <text>]");
-                    println!("  list-features");
-                    println!("  show-feature <id>");
+                    println!("  add-feature <id> <problem> <branch> [opts]");
                     println!("  set-status <id> <status>");
-                    println!("  add-phase <id>");
+                    println!("  set-pr <id> --number N --sha <sha>");
+                    println!("  set-ci <id> --green --collected N --executed N");
+                    println!("  set-compliance <id> <verdict>");
+                    println!("  set-review <id> <verdict>");
+                    println!("  add-dependency <feature> --depends-on <dep>");
+                    println!("  list-features / show-feature <id>");
+                    println!("  add-phase <id> --name <name> --goal <goal>");
                     println!("  phase-add-feature <phase> <feature>");
-                    println!("  list-phases");
-                    println!("  add-release <id>");
-                    println!("  release-add-phase <release> <phase>");
+                    println!("  set-phase-depends <phase> --depends-on <dep>");
+                    println!("  set-phase-parallel <phase> <true|false>");
+                    println!("  add-parallel-group <phase> <group-name> <ids,comma-separated>");
+                    println!("  list-phases / show-phase <id>");
+                    println!("  add-release <id> / release-add-phase <release> <phase>");
                     println!("  list-releases");
-                    println!("  waterfall-add <feature-ids-comma-separated>");
-                    println!("  show-waterfall");
+                    println!("  show-ready / show-waterfall");
+                    println!("  check-merge-ready <id>");
+                    println!("  check-phase-complete <id> / check-release-ready <id>");
                     println!("  export");
                     println!("  exit / quit");
                     continue;
@@ -421,6 +1164,8 @@ fn run_shell(db: &mut Database, db_path: &Path) {
         }
     }
 }
+
+// --- Main ---
 
 fn main() {
     let cli = Cli::parse();
