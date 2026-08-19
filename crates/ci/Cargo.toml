@@ -1,0 +1,9 @@
+[package]
+name = "ps-ci"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ps-core = { path = "../core" }
+ps-git = { path = "../git" }
+serde_json = "1"

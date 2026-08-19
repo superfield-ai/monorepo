@@ -1,799 +1,7 @@
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use ps_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Phase, Release, ParallelGroup, phase_status_label};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-// --- Enums ---
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-enum FeatureStatus {
-    Proposed,
-    Specced,
-    InProgress,
-    Coded,
-    Qa,
-    Wontfix,
-    Merged,
-}
-
-impl FeatureStatus {
-    fn is_done(self) -> bool {
-        matches!(self, FeatureStatus::Merged | FeatureStatus::Wontfix)
-    }
-
-    fn ordinal(self) -> u8 {
-        match self {
-            FeatureStatus::Proposed => 0,
-            FeatureStatus::Specced => 1,
-            FeatureStatus::InProgress => 2,
-            FeatureStatus::Coded => 3,
-            FeatureStatus::Qa => 4,
-            FeatureStatus::Wontfix => 5,
-            FeatureStatus::Merged => 6,
-        }
-    }
-}
-
-impl std::fmt::Display for FeatureStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            FeatureStatus::Proposed => "proposed",
-            FeatureStatus::Specced => "specced",
-            FeatureStatus::Wontfix => "wontfix",
-            FeatureStatus::InProgress => "in-progress",
-            FeatureStatus::Coded => "coded",
-            FeatureStatus::Qa => "qa",
-            FeatureStatus::Merged => "merged",
-        };
-        write!(f, "{}", s)
-    }
-}
-
-impl std::str::FromStr for FeatureStatus {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "proposed" => Ok(FeatureStatus::Proposed),
-            "specced" => Ok(FeatureStatus::Specced),
-            "wontfix" => Ok(FeatureStatus::Wontfix),
-            "in-progress" => Ok(FeatureStatus::InProgress),
-            "coded" => Ok(FeatureStatus::Coded),
-            "qa" => Ok(FeatureStatus::Qa),
-            "merged" => Ok(FeatureStatus::Merged),
-            _ => Err(format!("unknown status: {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum GateVerdict {
-    Pass,
-    Advisory,
-    Fail,
-    Blocker,
-    None,
-}
-
-impl GateVerdict {
-    fn is_acceptable(self) -> bool {
-        matches!(self, GateVerdict::Pass | GateVerdict::Advisory)
-    }
-}
-
-impl std::fmt::Display for GateVerdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            GateVerdict::Pass => "pass",
-            GateVerdict::Advisory => "advisory",
-            GateVerdict::Fail => "fail",
-            GateVerdict::Blocker => "blocker",
-            GateVerdict::None => "none",
-        };
-        write!(f, "{}", s)
-    }
-}
-
-impl std::str::FromStr for GateVerdict {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "pass" => Ok(GateVerdict::Pass),
-            "advisory" => Ok(GateVerdict::Advisory),
-            "fail" => Ok(GateVerdict::Fail),
-            "blocker" => Ok(GateVerdict::Blocker),
-            "none" => Ok(GateVerdict::None),
-            _ => Err(format!("unknown verdict: {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum FeatureKind {
-    Feature,
-    DevScout,
-    Chore,
-}
-
-impl std::fmt::Display for FeatureKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            FeatureKind::Feature => "feature",
-            FeatureKind::DevScout => "dev-scout",
-            FeatureKind::Chore => "chore",
-        };
-        write!(f, "{}", s)
-    }
-}
-
-impl std::str::FromStr for FeatureKind {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "feature" => Ok(FeatureKind::Feature),
-            "dev-scout" => Ok(FeatureKind::DevScout),
-            "chore" => Ok(FeatureKind::Chore),
-            _ => Err(format!("unknown kind: {}", s)),
-        }
-    }
-}
-
-// --- Data structs ---
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Feature {
-    id: String,
-    problem: String,
-    branch_name: String,
-    status: FeatureStatus,
-    acceptance_criteria: Vec<String>,
-    test_plan: Vec<String>,
-    agent_handoff: String,
-
-    // dependency graph
-    dependencies: Vec<String>,
-    parallel_safe: bool,
-    parallel_group: Option<String>,
-    kind: FeatureKind,
-    risk: u8,
-    expected_touchpoints: Vec<String>,
-    test_surfaces: Vec<String>,
-
-    // PR (1 feature = 1 PR — local branch in this implementation)
-    pr_number: Option<u32>,
-    pr_head_sha: Option<String>,
-    pr_is_draft: bool,
-    pr_mergeable: bool,
-
-    // CI
-    ci_checks_green: bool,
-    ci_tests_collected: u32,
-    ci_tests_executed: u32,
-
-    // review/gate
-    compliance_verdict: GateVerdict,
-    compliance_head_sha: Option<String>,
-    review_verdict: GateVerdict,
-    review_head_sha: Option<String>,
-    spec_quality: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ParallelGroup {
-    name: String,
-    feature_ids: Vec<String>,
-    depends_on: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Phase {
-    id: String,
-    name: String,
-    goal: String,
-    feature_ids: Vec<String>,
-    release_id: Option<String>,
-    depends_on: Vec<String>,
-    parallelizable: bool,
-    serialization_reason: Option<String>,
-    parallel_groups: Vec<ParallelGroup>,
-    scout_feature_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Release {
-    id: String,
-    phase_ids: Vec<String>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Database {
-    features: HashMap<String, Feature>,
-    phases: HashMap<String, Phase>,
-    releases: HashMap<String, Release>,
-}
-
-fn phase_status_label(done: bool, blocked: bool) -> &'static str {
-    if done {
-        "DONE"
-    } else if blocked {
-        "BLOCKED"
-    } else {
-        "OPEN"
-    }
-}
-
-// --- Shell command helpers ---
-
-struct CmdResult {
-    exit_ok: bool,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_cmd(cmd: &str, args: &[&str]) -> CmdResult {
-    let output = Command::new(cmd)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to run {} {}: {}", cmd, args.join(" "), e));
-    match output {
-        Ok(o) => CmdResult {
-            exit_ok: o.status.success(),
-            stdout: String::from_utf8_lossy(&o.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&o.stderr).to_string(),
-        },
-        Err(e) => CmdResult {
-            exit_ok: false,
-            stdout: String::new(),
-            stderr: e,
-        },
-    }
-}
-
-fn git_branch_exists(branch: &str) -> bool {
-    run_cmd("git", &["rev-parse", "--verify", branch]).exit_ok
-}
-
-fn git_head_sha(branch: &str) -> Option<String> {
-    let r = run_cmd("git", &["rev-parse", branch]);
-    if r.exit_ok {
-        Some(r.stdout.trim().to_string())
-    } else {
-        None
-    }
-}
-
-fn git_is_ancestor(branch: &str, base: &str) -> bool {
-    run_cmd("git", &["merge-base", "--is-ancestor", branch, base]).exit_ok
-}
-
-fn git_branch_ahead(branch: &str, base: &str) -> u32 {
-    let r = run_cmd(
-        "git",
-        &["rev-list", "--count", &format!("{}..{}", base, branch)],
-    );
-    if r.exit_ok {
-        r.stdout.trim().parse().unwrap_or(0)
-    } else {
-        0
-    }
-}
-
-fn git_merge_dry_run(branch: &str) -> bool {
-    let r = run_cmd("git", &["merge-tree", "HEAD", branch]);
-    r.exit_ok && !r.stdout.contains("CONFLICT")
-}
-
-fn git_current_branch() -> Option<String> {
-    let r = run_cmd("git", &["branch", "--show-current"]);
-    if r.exit_ok {
-        let s = r.stdout.trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
-    } else {
-        None
-    }
-}
-
-// --- CI helpers ---
-
-struct CiResult {
-    green: bool,
-    tests_collected: u32,
-    tests_executed: u32,
-}
-
-fn run_ci_suite() -> CiResult {
-    let check = run_cmd("cargo", &["check"]);
-    let clippy = run_cmd("cargo", &["clippy", "--", "-D", "warnings"]);
-    let fmt = run_cmd("cargo", &["fmt", "--", "--check"]);
-
-    let green = check.exit_ok && clippy.exit_ok && fmt.exit_ok;
-
-    let list_r = run_cmd("cargo", &["test", "--", "--list"]);
-    let tests_collected: u32 = if list_r.exit_ok {
-        list_r.stdout.lines().filter(|l| l.ends_with(':')).count() as u32
-    } else {
-        0
-    };
-
-    let test_r = run_cmd("cargo", &["test"]);
-    let tests_executed: u32 = if test_r.exit_ok {
-        test_r
-            .stdout
-            .lines()
-            .filter(|l| l.contains("test result:"))
-            .filter_map(|l| l.split_whitespace().find(|w| w.chars().all(|c| c.is_ascii_digit())))
-            .filter_map(|n| n.parse().ok())
-            .next()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    CiResult {
-        green,
-        tests_collected,
-        tests_executed,
-    }
-}
-
-// --- Database impl ---
-
-impl Database {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add_feature(&mut self, feature: Feature) {
-        self.features.insert(feature.id.clone(), feature);
-    }
-
-    fn get_feature_mut(&mut self, id: &str) -> Option<&mut Feature> {
-        self.features.get_mut(id)
-    }
-
-    fn add_phase(&mut self, phase: Phase) {
-        self.phases.insert(phase.id.clone(), phase);
-    }
-
-    fn get_phase_mut(&mut self, id: &str) -> Option<&mut Phase> {
-        self.phases.get_mut(id)
-    }
-
-    fn add_release(&mut self, release: Release) {
-        self.releases.insert(release.id.clone(), release);
-    }
-
-    fn get_release_mut(&mut self, id: &str) -> Option<&mut Release> {
-        self.releases.get_mut(id)
-    }
-
-    fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        bincode::deserialize(&bytes)
-            .map_err(|e| format!("failed to decode {}: {}", path.display(), e))
-    }
-
-    fn save(&self, path: &Path) -> Result<(), String> {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let tmp = dir.join(".project-status.db.tmp");
-        let bytes =
-            bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
-        {
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
-            f.write_all(&bytes)
-                .map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
-            f.sync_all()
-                .map_err(|e| format!("failed to sync {}: {}", tmp.display(), e))?;
-        }
-        std::fs::rename(&tmp, path).map_err(|e| {
-            format!(
-                "failed to rename {} -> {}: {}",
-                tmp.display(),
-                path.display(),
-                e
-            )
-        })
-    }
-
-    fn phase_complete(&self, phase_id: &str) -> bool {
-        match self.phases.get(phase_id) {
-            Some(phase) => phase
-                .feature_ids
-                .iter()
-                .all(|fid| self.features.get(fid).is_some_and(|f| f.status.is_done())),
-            None => false,
-        }
-    }
-
-    fn phase_blocked(&self, phase_id: &str) -> Vec<String> {
-        let mut blockers = Vec::new();
-        if let Some(phase) = self.phases.get(phase_id) {
-            for dep_id in &phase.depends_on {
-                if !self.phase_complete(dep_id) {
-                    blockers.push(dep_id.clone());
-                }
-            }
-        }
-        blockers
-    }
-
-    fn feature_deps_closed(&self, feature_id: &str) -> bool {
-        self.features.get(feature_id).is_some_and(|f| {
-            f.dependencies
-                .iter()
-                .all(|dep_id| self.features.get(dep_id).is_some_and(|d| d.status.is_done()))
-        })
-    }
-
-    fn has_cycle(&self, feature_id: &str, dep: &str) -> bool {
-        let mut stack = vec![dep.to_string()];
-        let mut visited = HashSet::new();
-        while let Some(current) = stack.pop() {
-            if current == feature_id {
-                return true;
-            }
-            if !visited.insert(current.clone()) {
-                continue;
-            }
-            if let Some(f) = self.features.get(&current) {
-                for d in &f.dependencies {
-                    stack.push(d.clone());
-                }
-            }
-        }
-        false
-    }
-
-    fn status_transition_valid(from: FeatureStatus, to: FeatureStatus) -> bool {
-        if to == FeatureStatus::Wontfix || to == FeatureStatus::Merged {
-            return true;
-        }
-        to.ordinal() > from.ordinal()
-    }
-
-    fn ready_features(&self) -> Vec<String> {
-        let mut ready = Vec::new();
-        for (id, feature) in &self.features {
-            if feature.status.is_done() {
-                continue;
-            }
-            if !self.feature_deps_closed(id) {
-                continue;
-            }
-            if let Some(phase_id) = self
-                .phases
-                .values()
-                .find(|p| p.feature_ids.contains(id))
-                .map(|p| p.id.clone())
-            {
-                if !self.phase_blocked(&phase_id).is_empty() {
-                    continue;
-                }
-            }
-            ready.push(id.clone());
-        }
-        ready
-    }
-
-    fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
-        let f = match self.features.get(feature_id) {
-            Some(f) => f,
-            None => return vec!["feature-not-found"],
-        };
-        if f.status.is_done() {
-            return vec!["already-done"];
-        }
-        let mut reasons = Vec::new();
-        if f.pr_is_draft {
-            reasons.push("pr-is-draft");
-        }
-        if !f.ci_checks_green {
-            reasons.push("checks-not-green");
-        }
-        if f.ci_tests_executed == 0 && f.status != FeatureStatus::Proposed {
-            reasons.push("tests-did-not-execute");
-        }
-        if !f.compliance_verdict.is_acceptable() {
-            reasons.push("compliance-fail");
-        }
-        if f.compliance_head_sha.as_deref() != f.pr_head_sha.as_deref() {
-            reasons.push("compliance-stale");
-        }
-        if !f.review_verdict.is_acceptable() {
-            reasons.push("review-fail");
-        }
-        if f.review_head_sha.as_deref() != f.pr_head_sha.as_deref() {
-            reasons.push("review-stale");
-        }
-        if f.pr_number.is_none() {
-            reasons.push("no-pr");
-        }
-        if !f.pr_mergeable && f.pr_number.is_some() {
-            reasons.push("pr-not-mergeable");
-        }
-        reasons
-    }
-
-    // --- Local sync methods ---
-
-    fn sync_branch(&mut self, feature_id: &str) -> Result<String, String> {
-        let f = self
-            .features
-            .get(feature_id)
-            .ok_or_else(|| format!("feature {} not found", feature_id))?;
-        let branch = f.branch_name.clone();
-
-        if !git_branch_exists(&branch) {
-            return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
-        }
-
-        let sha = git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
-        let merged = git_is_ancestor(&branch, "main");
-        let ahead = git_branch_ahead(&branch, "main");
-        let mergeable = if merged {
-            true
-        } else {
-            git_merge_dry_run(&branch)
-        };
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.pr_head_sha = Some(sha.clone());
-        f.pr_is_draft = ahead > 0 && !merged;
-        f.pr_mergeable = mergeable;
-
-        Ok(format!(
-            "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
-            feature_id, branch, &sha[..8], merged, ahead, mergeable
-        ))
-    }
-
-    fn run_ci(&mut self, feature_id: &str) -> Result<String, String> {
-        let f = self
-            .features
-            .get(feature_id)
-            .ok_or_else(|| format!("feature {} not found", feature_id))?;
-        let branch = f.branch_name.clone();
-
-        if !git_branch_exists(&branch) {
-            return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
-        }
-
-        let r = run_cmd("git", &["checkout", &branch]);
-        if !r.exit_ok {
-            return Err(format!("failed to checkout {}: {}", branch, r.stderr));
-        }
-
-        let ci = run_ci_suite();
-
-        let r = run_cmd("git", &["checkout", "main"]);
-        if !r.exit_ok {
-            eprintln!("warning: failed to checkout main: {}", r.stderr);
-        }
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.ci_checks_green = ci.green;
-        f.ci_tests_collected = ci.tests_collected;
-        f.ci_tests_executed = ci.tests_executed;
-
-        Ok(format!(
-            "{}: green={} collected={} executed={}",
-            feature_id, ci.green, ci.tests_collected, ci.tests_executed
-        ))
-    }
-
-    fn sync_compliance(&mut self, feature_id: &str) -> Result<String, String> {
-        let sha = self
-            .features
-            .get(feature_id)
-            .and_then(|f| f.pr_head_sha.clone())
-            .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
-
-        let check = run_cmd("cargo", &["check"]);
-        let clippy = run_cmd("cargo", &["clippy", "--", "-D", "warnings"]);
-        let fmt = run_cmd("cargo", &["fmt", "--", "--check"]);
-
-        let verdict = if check.exit_ok && clippy.exit_ok && fmt.exit_ok {
-            GateVerdict::Pass
-        } else {
-            GateVerdict::Fail
-        };
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.compliance_verdict = verdict;
-        f.compliance_head_sha = Some(sha.clone());
-
-        Ok(format!("{}: compliance={} sha={}", feature_id, verdict, &sha[..8]))
-    }
-
-    fn sync_review(&mut self, feature_id: &str) -> Result<String, String> {
-        let sha = self
-            .features
-            .get(feature_id)
-            .and_then(|f| f.pr_head_sha.clone())
-            .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
-
-        let f = self.features.get(feature_id).unwrap();
-        let tests_ok = f.ci_tests_executed > 0 || f.status == FeatureStatus::Proposed;
-        let coverage_ok = if f.ci_tests_collected > 0 {
-            f.ci_tests_executed as f64 / f.ci_tests_collected as f64 >= 0.8
-        } else {
-            true
-        };
-
-        let verdict = if tests_ok && coverage_ok {
-            GateVerdict::Pass
-        } else if tests_ok {
-            GateVerdict::Advisory
-        } else {
-            GateVerdict::Fail
-        };
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.review_verdict = verdict;
-        f.review_head_sha = Some(sha.clone());
-
-        Ok(format!("{}: review={} sha={}", feature_id, verdict, &sha[..8]))
-    }
-
-    fn sync_all_feature(&mut self, feature_id: &str) -> Vec<String> {
-        let mut msgs = Vec::new();
-        if let Ok(m) = self.sync_branch(feature_id) {
-            msgs.push(m);
-        }
-        if let Ok(m) = self.sync_compliance(feature_id) {
-            msgs.push(m);
-        }
-        if let Ok(m) = self.sync_review(feature_id) {
-            msgs.push(m);
-        }
-        msgs
-    }
-
-    fn select_next(&self) -> Option<String> {
-        let ready = self.ready_features();
-        if ready.is_empty() {
-            return None;
-        }
-
-        let mut scored: Vec<(String, u8)> = ready
-            .into_iter()
-            .filter_map(|id| {
-                let f = self.features.get(&id)?;
-                let phase_order = self
-                    .phases
-                    .values()
-                    .position(|p| p.feature_ids.contains(&id))
-                    .unwrap_or(99) as u8;
-                Some((id, phase_order.saturating_mul(10).saturating_add(f.risk)))
-            })
-            .collect();
-        scored.sort_by_key(|(_, score)| *score);
-        scored.into_iter().next().map(|(id, _)| id)
-    }
-
-    fn phase_position(&self, feature_id: &str) -> Option<String> {
-        let _f = self.features.get(feature_id)?;
-        let phase = self
-            .phases
-            .values()
-            .find(|p| p.feature_ids.iter().any(|f| f == feature_id))?;
-        let phase_order = self
-            .phases
-            .values()
-            .position(|p| p.id == phase.id)
-            .unwrap_or(0)
-            + 1;
-        let pos_in_phase = phase
-            .feature_ids
-            .iter()
-            .position(|fid| fid == feature_id)
-            .unwrap_or(0)
-            + 1;
-        let blocked = self.phase_blocked(&phase.id);
-        let deps_closed = self.feature_deps_closed(feature_id);
-
-        Some(format!(
-            "phase {} '{}' (#{}/{}), pos {}/{}, deps_closed={}, blocked=[{}]",
-            phase.id,
-            phase.name,
-            phase_order,
-            self.phases.len(),
-            pos_in_phase,
-            phase.feature_ids.len(),
-            deps_closed,
-            blocked.join(", ")
-        ))
-    }
-
-    fn audit_features(&self) -> Vec<String> {
-        let mut issues = Vec::new();
-        for (id, f) in &self.features {
-            if f.status.is_done() {
-                continue;
-            }
-            if f.acceptance_criteria.is_empty() {
-                issues.push(format!("{}: missing acceptance_criteria", id));
-            }
-            if f.test_plan.is_empty() {
-                issues.push(format!("{}: missing test_plan", id));
-            }
-            if f.problem.is_empty() {
-                issues.push(format!("{}: missing problem", id));
-            }
-            if f.risk == 0 || f.risk > 10 {
-                issues.push(format!("{}: risk {} out of range 1-10", id, f.risk));
-            }
-            if !self
-                .phases
-                .values()
-                .any(|p| p.feature_ids.contains(id))
-            {
-                issues.push(format!("{}: not assigned to any phase", id));
-            }
-            if !git_branch_exists(&f.branch_name) {
-                issues.push(format!("{}: branch '{}' does not exist", id, f.branch_name));
-            }
-        }
-        issues
-    }
-
-    fn audit_phases(&self) -> Vec<String> {
-        let mut issues = Vec::new();
-        for (id, p) in &self.phases {
-            if p.goal.is_empty() {
-                issues.push(format!("{}: missing goal", id));
-            }
-            if p.feature_ids.is_empty() {
-                issues.push(format!("{}: no features", id));
-            }
-            for dep in &p.depends_on {
-                if !self.phases.contains_key(dep) {
-                    issues.push(format!("{}: depends on nonexistent phase '{}'", id, dep));
-                }
-            }
-            for fid in &p.feature_ids {
-                if !self.features.contains_key(fid) {
-                    issues.push(format!("{}: references missing feature '{}'", id, fid));
-                }
-            }
-        }
-        issues
-    }
-
-    fn audit_gates(&self) -> Vec<String> {
-        let mut issues = Vec::new();
-        for (id, f) in &self.features {
-            if f.status.is_done() {
-                continue;
-            }
-            if f.pr_head_sha.is_some() {
-                if f.compliance_head_sha.as_deref() != f.pr_head_sha.as_deref() {
-                    issues.push(format!(
-                        "{}: compliance SHA stale (compliance={}, PR={})",
-                        id,
-                        f.compliance_head_sha.as_deref().unwrap_or("none"),
-                        f.pr_head_sha.as_deref().unwrap_or("none")
-                    ));
-                }
-                if f.review_head_sha.as_deref() != f.pr_head_sha.as_deref() {
-                    issues.push(format!(
-                        "{}: review SHA stale (review={}, PR={})",
-                        id,
-                        f.review_head_sha.as_deref().unwrap_or("none"),
-                        f.pr_head_sha.as_deref().unwrap_or("none")
-                    ));
-                }
-            }
-        }
-        issues
-    }
-}
 
 // --- CLI ---
 
@@ -1451,28 +659,28 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Tier 1: Local sync ---
 
-        Commands::SyncBranch { id } => match db.sync_branch(&id) {
+        Commands::SyncBranch { id } => match ps_workflow::sync_branch(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
-        Commands::RunCi { id } => match db.run_ci(&id) {
+        Commands::RunCi { id } => match ps_workflow::run_ci(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
-        Commands::SyncCompliance { id } => match db.sync_compliance(&id) {
+        Commands::SyncCompliance { id } => match ps_workflow::sync_compliance(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
-        Commands::SyncReview { id } => match db.sync_review(&id) {
+        Commands::SyncReview { id } => match ps_workflow::sync_review(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
         Commands::SyncAll { id } => {
-            for msg in db.sync_all_feature(&id) { println!("{}", msg); }
+            for msg in ps_workflow::sync_all_feature(db, &id) { println!("{}", msg); }
             true
         }
 
@@ -1481,7 +689,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 .filter(|id| !db.features[*id].status.is_done())
                 .cloned().collect();
             for id in &ids {
-                for msg in db.sync_all_feature(id) { println!("{}", msg); }
+                for msg in ps_workflow::sync_all_feature(db, id) { println!("{}", msg); }
             }
             true
         }
@@ -1543,21 +751,21 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 Some(f) => f.branch_name.clone(),
                 None => { println!("Feature {} not found", id); return false; }
             };
-            let current = git_current_branch().unwrap_or_default();
+            let current = ps_git::git_current_branch().unwrap_or_default();
             if current != "main" {
-                let r = run_cmd("git", &["checkout", "main"]);
+                let r = ps_git::run("git", &["checkout", "main"]);
                 if !r.exit_ok { println!("Failed to checkout main: {}", r.stderr); return false; }
             }
-            let r = run_cmd("git", &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)]);
+            let r = ps_git::run("git", &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)]);
             if !r.exit_ok {
                 println!("Merge failed: {}", r.stderr);
-                if current != "main" { let _ = run_cmd("git", &["checkout", &current]); }
+                if current != "main" { let _ = ps_git::run("git", &["checkout", &current]); }
                 return false;
             }
             if let Some(f) = db.features.get_mut(&id) {
                 f.status = FeatureStatus::Merged;
             }
-            let _ = run_cmd("git", &["branch", "-d", &branch]);
+            let _ = ps_git::run("git", &["branch", "-d", &branch]);
             println!("Merged {} ({}) into main. Branch deleted.", id, branch);
             true
         }
@@ -1592,7 +800,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
             println!("Syncing {} features...", ids.len());
             for id in &ids {
-                for msg in db.sync_all_feature(id) { println!("  {}", msg); }
+                for msg in ps_workflow::sync_all_feature(db, id) { println!("  {}", msg); }
             }
 
             match db.select_next() {
@@ -1635,7 +843,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 .cloned().collect();
             if stalled.is_empty() { println!("No stalled features."); return false; }
             for id in &stalled {
-                match db.run_ci(id) {
+                match ps_workflow::run_ci(db, id) {
                     Ok(msg) => println!("  {}", msg),
                     Err(e) => println!("  {} error: {}", id, e),
                 }
@@ -1650,25 +858,25 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 match *reason {
                     "checks-not-green" => {
                         println!("  {} remediation: re-running CI...", id);
-                        if let Ok(msg) = db.run_ci(&id) { println!("    {}", msg); }
+                        if let Ok(msg) = ps_workflow::run_ci(db, &id) { println!("    {}", msg); }
                     }
                     "compliance-stale" | "compliance-fail" => {
                         println!("  {} remediation: re-running compliance...", id);
-                        if let Ok(msg) = db.sync_compliance(&id) { println!("    {}", msg); }
+                        if let Ok(msg) = ps_workflow::sync_compliance(db, &id) { println!("    {}", msg); }
                     }
                     "review-stale" | "review-fail" => {
                         println!("  {} remediation: re-running review...", id);
-                        if let Ok(msg) = db.sync_review(&id) { println!("    {}", msg); }
+                        if let Ok(msg) = ps_workflow::sync_review(db, &id) { println!("    {}", msg); }
                     }
                     "pr-not-mergeable" => {
                         println!("  {} remediation: attempting rebase...", id);
                         let f = match db.features.get(&id) { Some(f) => f, None => continue };
                         let branch = f.branch_name.clone();
-                        let r = run_cmd("git", &["checkout", &branch]);
+                        let r = ps_git::run("git", &["checkout", &branch]);
                         if r.exit_ok {
-                            let r2 = run_cmd("git", &["rebase", "main"]);
-                            if !r2.exit_ok { let _ = run_cmd("git", &["rebase", "--abort"]); }
-                            let _ = run_cmd("git", &["checkout", "main"]);
+                            let r2 = ps_git::run("git", &["rebase", "main"]);
+                            if !r2.exit_ok { let _ = ps_git::run("git", &["rebase", "--abort"]); }
+                            let _ = ps_git::run("git", &["checkout", "main"]);
                         }
                     }
                     _ => println!("  {} no auto-remediation for: {}", id, reason),
@@ -1719,7 +927,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         // --- Tier 5: Audit ---
 
         Commands::AuditFeatures => {
-            let issues = db.audit_features();
+            let issues = db.audit_features_pure();
             if issues.is_empty() { println!("All features OK."); }
             else { for i in &issues { println!("  {}", i); } }
             false
@@ -2525,7 +1733,7 @@ mod tests {
     fn audit_features_catches_empty_criteria() {
         let mut db = Database::new();
         let mut f = make_feature("a"); f.acceptance_criteria = Vec::new(); db.add_feature(f);
-        let issues = db.audit_features();
+        let issues = db.audit_features_pure();
         assert!(issues.iter().any(|i| i.contains("acceptance_criteria")));
     }
 

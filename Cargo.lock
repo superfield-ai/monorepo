@@ -150,11 +150,47 @@ dependencies = [
 name = "project-status"
 version = "0.1.0"
 dependencies = [
- "bincode",
  "clap",
- "serde",
+ "ps-ci",
+ "ps-core",
+ "ps-git",
+ "ps-workflow",
  "serde_json",
  "shlex",
+]
+
+[[package]]
+name = "ps-ci"
+version = "0.1.0"
+dependencies = [
+ "ps-core",
+ "ps-git",
+ "serde_json",
+]
+
+[[package]]
+name = "ps-core"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "serde",
+]
+
+[[package]]
+name = "ps-git"
+version = "0.1.0"
+dependencies = [
+ "ps-core",
+ "serde_json",
+]
+
+[[package]]
+name = "ps-workflow"
+version = "0.1.0"
+dependencies = [
+ "ps-ci",
+ "ps-core",
+ "ps-git",
 ]
 
 [[package]]

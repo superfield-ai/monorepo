@@ -1,0 +1,109 @@
+use ps_core::Database;
+
+pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    let f = db
+        .features
+        .get(feature_id)
+        .ok_or_else(|| format!("feature {} not found", feature_id))?;
+    let branch = f.branch_name.clone();
+
+    if !ps_git::git_branch_exists(&branch) {
+        return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
+    }
+
+    let sha = ps_git::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
+    let merged = ps_git::git_is_ancestor(&branch, "main");
+    let ahead = ps_git::git_branch_ahead(&branch, "main");
+    let mergeable = if merged {
+        true
+    } else {
+        ps_git::git_merge_dry_run(&branch)
+    };
+
+    let f = db.features.get_mut(feature_id).unwrap();
+    f.pr_head_sha = Some(sha.clone());
+    f.pr_is_draft = ahead > 0 && !merged;
+    f.pr_mergeable = mergeable;
+
+    Ok(format!(
+        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
+        feature_id, branch, &sha[..8], merged, ahead, mergeable
+    ))
+}
+
+pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    let f = db
+        .features
+        .get(feature_id)
+        .ok_or_else(|| format!("feature {} not found", feature_id))?;
+    let branch = f.branch_name.clone();
+
+    if !ps_git::git_branch_exists(&branch) {
+        return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
+    }
+
+    if !ps_git::git_checkout(&branch) {
+        return Err(format!("failed to checkout {}", branch));
+    }
+
+    let ci = ps_ci::run_ci_suite();
+
+    let _ = ps_git::git_checkout("main");
+
+    let f = db.features.get_mut(feature_id).unwrap();
+    f.ci_checks_green = ci.green;
+    f.ci_tests_collected = ci.tests_collected;
+    f.ci_tests_executed = ci.tests_executed;
+
+    Ok(format!(
+        "{}: green={} collected={} executed={}",
+        feature_id, ci.green, ci.tests_collected, ci.tests_executed
+    ))
+}
+
+pub fn sync_compliance(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    let sha = db
+        .features
+        .get(feature_id)
+        .and_then(|f| f.pr_head_sha.clone())
+        .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
+
+    let verdict = ps_ci::run_compliance();
+
+    let f = db.features.get_mut(feature_id).unwrap();
+    f.compliance_verdict = verdict;
+    f.compliance_head_sha = Some(sha.clone());
+
+    Ok(format!("{}: compliance={} sha={}", feature_id, verdict, &sha[..8]))
+}
+
+pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    let sha = db
+        .features
+        .get(feature_id)
+        .and_then(|f| f.pr_head_sha.clone())
+        .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
+
+    let f = db.features.get(feature_id).unwrap();
+    let verdict = ps_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status);
+
+    let f = db.features.get_mut(feature_id).unwrap();
+    f.review_verdict = verdict;
+    f.review_head_sha = Some(sha.clone());
+
+    Ok(format!("{}: review={} sha={}", feature_id, verdict, &sha[..8]))
+}
+
+pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
+    let mut msgs = Vec::new();
+    if let Ok(m) = sync_branch(db, feature_id) {
+        msgs.push(m);
+    }
+    if let Ok(m) = sync_compliance(db, feature_id) {
+        msgs.push(m);
+    }
+    if let Ok(m) = sync_review(db, feature_id) {
+        msgs.push(m);
+    }
+    msgs
+}
