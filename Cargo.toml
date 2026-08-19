@@ -7,6 +7,6 @@ description = "Minimalist in-memory engineering project status tracker"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-bincode = "1"
+bincode = "=1.3.3"
 serde_json = "1"
 shlex = "1"

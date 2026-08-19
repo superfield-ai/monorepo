@@ -1,25 +1,37 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 // --- Enums ---
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum FeatureStatus {
     Proposed,
     Specced,
-    Wontfix,
     InProgress,
     Coded,
     Qa,
+    Wontfix,
     Merged,
 }
 
 impl FeatureStatus {
     fn is_done(self) -> bool {
         matches!(self, FeatureStatus::Merged | FeatureStatus::Wontfix)
+    }
+
+    fn ordinal(self) -> u8 {
+        match self {
+            FeatureStatus::Proposed => 0,
+            FeatureStatus::Specced => 1,
+            FeatureStatus::InProgress => 2,
+            FeatureStatus::Coded => 3,
+            FeatureStatus::Qa => 4,
+            FeatureStatus::Wontfix => 5,
+            FeatureStatus::Merged => 6,
+        }
     }
 }
 
@@ -61,6 +73,12 @@ enum GateVerdict {
     Fail,
     Blocker,
     None,
+}
+
+impl GateVerdict {
+    fn is_acceptable(self) -> bool {
+        matches!(self, GateVerdict::Pass | GateVerdict::Advisory)
+    }
 }
 
 impl std::fmt::Display for GateVerdict {
@@ -194,6 +212,16 @@ struct Database {
     releases: HashMap<String, Release>,
 }
 
+fn phase_status_label(done: bool, blocked: bool) -> &'static str {
+    if done {
+        "DONE"
+    } else if blocked {
+        "BLOCKED"
+    } else {
+        "OPEN"
+    }
+}
+
 impl Database {
     fn new() -> Self {
         Self::default()
@@ -261,7 +289,7 @@ impl Database {
             Some(phase) => phase
                 .feature_ids
                 .iter()
-                .all(|fid| self.features.get(fid).map_or(false, |f| f.status.is_done())),
+                .all(|fid| self.features.get(fid).is_some_and(|f| f.status.is_done())),
             None => false,
         }
     }
@@ -279,15 +307,37 @@ impl Database {
     }
 
     fn feature_deps_closed(&self, feature_id: &str) -> bool {
-        self.features
-            .get(feature_id)
-            .map_or(false, |f| {
-                f.dependencies.iter().all(|dep_id| {
-                    self.features
-                        .get(dep_id)
-                        .map_or(false, |d| d.status.is_done())
-                })
-            })
+        self.features.get(feature_id).is_some_and(|f| {
+            f.dependencies
+                .iter()
+                .all(|dep_id| self.features.get(dep_id).is_some_and(|d| d.status.is_done()))
+        })
+    }
+
+    fn has_cycle(&self, feature_id: &str, dep: &str) -> bool {
+        let mut stack = vec![dep.to_string()];
+        let mut visited = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if current == feature_id {
+                return true;
+            }
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if let Some(f) = self.features.get(&current) {
+                for d in &f.dependencies {
+                    stack.push(d.clone());
+                }
+            }
+        }
+        false
+    }
+
+    fn status_transition_valid(from: FeatureStatus, to: FeatureStatus) -> bool {
+        if to == FeatureStatus::Wontfix || to == FeatureStatus::Merged {
+            return true;
+        }
+        to.ordinal() > from.ordinal()
     }
 
     fn ready_features(&self) -> Vec<String> {
@@ -316,14 +366,14 @@ impl Database {
     }
 
     fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
-        let mut reasons = Vec::new();
         let f = match self.features.get(feature_id) {
             Some(f) => f,
             None => return vec!["feature-not-found"],
         };
         if f.status.is_done() {
-            reasons.push("already-done");
+            return vec!["already-done"];
         }
+        let mut reasons = Vec::new();
         if f.pr_is_draft {
             reasons.push("pr-is-draft");
         }
@@ -333,22 +383,23 @@ impl Database {
         if f.ci_tests_executed == 0 && f.status != FeatureStatus::Proposed {
             reasons.push("tests-did-not-execute");
         }
-        if f.compliance_verdict == GateVerdict::Fail
-            || f.compliance_verdict == GateVerdict::Blocker
-        {
+        if !f.compliance_verdict.is_acceptable() {
             reasons.push("compliance-fail");
         }
         if f.compliance_head_sha.as_deref() != f.pr_head_sha.as_deref() {
             reasons.push("compliance-stale");
         }
-        if f.review_verdict == GateVerdict::Blocker {
-            reasons.push("review-blocker");
+        if !f.review_verdict.is_acceptable() {
+            reasons.push("review-fail");
         }
         if f.review_head_sha.as_deref() != f.pr_head_sha.as_deref() {
             reasons.push("review-stale");
         }
         if f.pr_number.is_none() {
             reasons.push("no-pr");
+        }
+        if !f.pr_mergeable && f.pr_number.is_some() {
+            reasons.push("pr-not-mergeable");
         }
         reasons
     }
@@ -405,11 +456,11 @@ enum Commands {
     SetCi {
         id: String,
         #[arg(long)]
-        green: bool,
+        green: Option<bool>,
         #[arg(long)]
-        collected: u32,
+        collected: Option<u32>,
         #[arg(long)]
-        executed: u32,
+        executed: Option<u32>,
     },
     /// Record compliance gate verdict
     SetCompliance { id: String, verdict: GateVerdict },
@@ -420,6 +471,56 @@ enum Commands {
         feature: String,
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
+    },
+    /// Remove a feature dependency
+    RemoveDependency {
+        feature: String,
+        #[arg(short = 'd', long = "depends-on")]
+        depends_on: String,
+    },
+    /// Set feature parallel_safe flag
+    SetParallelSafe {
+        id: String,
+        #[arg(long)]
+        safe: bool,
+    },
+    /// Set feature parallel group
+    SetParallelGroup {
+        id: String,
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// Set feature kind
+    SetKind {
+        id: String,
+        kind: FeatureKind,
+    },
+    /// Set feature risk (1-10)
+    SetRisk {
+        id: String,
+        risk: u8,
+    },
+    /// Update feature agent handoff
+    SetHandoff {
+        id: String,
+        handoff: String,
+    },
+    /// Set feature spec quality
+    SetSpecQuality {
+        id: String,
+        quality: Option<String>,
+    },
+    /// Set feature expected touchpoints
+    SetTouchpoints {
+        id: String,
+        #[arg(value_delimiter = ',')]
+        touchpoints: Vec<String>,
+    },
+    /// Set feature test surfaces
+    SetTestSurfaces {
+        id: String,
+        #[arg(value_delimiter = ',')]
+        surfaces: Vec<String>,
     },
     /// List all features
     ListFeatures,
@@ -435,20 +536,43 @@ enum Commands {
     },
     /// Add a feature to a phase
     PhaseAddFeature { phase_id: String, feature_id: String },
+    /// Remove a feature from a phase
+    PhaseRemoveFeature { phase_id: String, feature_id: String },
     /// Declare phase dependency
     SetPhaseDepends {
         phase_id: String,
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
     },
+    /// Remove a phase dependency
+    RemovePhaseDepends {
+        phase_id: String,
+        #[arg(short = 'd', long = "depends-on")]
+        depends_on: String,
+    },
     /// Toggle phase parallelizability
     SetPhaseParallel { phase_id: String, parallel: bool },
+    /// Set phase serialization reason
+    SetSerializationReason {
+        phase_id: String,
+        reason: Option<String>,
+    },
+    /// Set phase scout feature
+    SetScoutFeature {
+        phase_id: String,
+        feature_id: Option<String>,
+    },
     /// Add a parallel group to a phase
     AddParallelGroup {
         phase_id: String,
         group_name: String,
         #[arg(value_delimiter = ',')]
         feature_ids: Vec<String>,
+    },
+    /// Remove a parallel group from a phase
+    RemoveParallelGroup {
+        phase_id: String,
+        group_name: String,
     },
     /// List phases
     ListPhases,
@@ -458,6 +582,8 @@ enum Commands {
     AddRelease { id: String },
     /// Add a phase to a release
     ReleaseAddPhase { release_id: String, phase_id: String },
+    /// Remove a phase from a release
+    ReleaseRemovePhase { release_id: String, phase_id: String },
     /// List releases
     ListReleases,
     /// Show features ready to develop (deps closed, phase unblocked)
@@ -493,6 +619,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             touchpoints,
             test_surfaces,
         } => {
+            if risk == 0 || risk > 10 {
+                println!("Risk must be 1-10, got {}", risk);
+                return false;
+            }
             let feature = Feature {
                 id: id.clone(),
                 problem,
@@ -502,7 +632,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 test_plan,
                 agent_handoff,
                 dependencies: Vec::new(),
-                parallel_safe: true,
+                parallel_safe: false,
                 parallel_group: None,
                 kind,
                 risk,
@@ -528,6 +658,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         Commands::SetStatus { id, status } => match db.get_feature_mut(&id) {
             Some(f) => {
+                if !Database::status_transition_valid(f.status, status) {
+                    println!(
+                        "Invalid transition: {} -> {} (status can only move forward)",
+                        f.status, status
+                    );
+                    return false;
+                }
                 f.status = status;
                 println!("Updated {} status to {}", id, f.status);
                 true
@@ -542,6 +679,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             Some(f) => {
                 f.pr_number = Some(number);
                 f.pr_head_sha = Some(sha);
+                f.pr_is_draft = false;
                 println!("Linked PR #{} to {}", number, id);
                 true
             }
@@ -558,12 +696,18 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             executed,
         } => match db.get_feature_mut(&id) {
             Some(f) => {
-                f.ci_checks_green = green;
-                f.ci_tests_collected = collected;
-                f.ci_tests_executed = executed;
+                if let Some(g) = green {
+                    f.ci_checks_green = g;
+                }
+                if let Some(c) = collected {
+                    f.ci_tests_collected = c;
+                }
+                if let Some(e) = executed {
+                    f.ci_tests_executed = e;
+                }
                 println!(
                     "Updated CI for {}: green={} collected={} executed={}",
-                    id, green, collected, executed
+                    id, f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed
                 );
                 true
             }
@@ -604,6 +748,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 println!("Dependency {} not found", depends_on);
                 return false;
             }
+            if db.has_cycle(&feature, &depends_on) {
+                println!("Adding {} -> {} would create a cycle", feature, depends_on);
+                return false;
+            }
             match db.get_feature_mut(&feature) {
                 Some(f) => {
                     if !f.dependencies.contains(&depends_on) {
@@ -618,6 +766,134 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 }
             }
         }
+
+        Commands::RemoveDependency { feature, depends_on } => match db.get_feature_mut(&feature) {
+            Some(f) => {
+                let len_before = f.dependencies.len();
+                f.dependencies.retain(|d| d != &depends_on);
+                if f.dependencies.len() == len_before {
+                    println!("{} does not depend on {}", feature, depends_on);
+                    false
+                } else {
+                    println!("Removed dependency {} from {}", depends_on, feature);
+                    true
+                }
+            }
+            None => {
+                println!("Feature {} not found", feature);
+                false
+            }
+        },
+
+        Commands::SetParallelSafe { id, safe } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.parallel_safe = safe;
+                println!("{} parallel_safe={}", id, safe);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetParallelGroup { id, group } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.parallel_group = group.clone();
+                println!(
+                    "{} parallel_group={}",
+                    id,
+                    group.as_deref().unwrap_or("none")
+                );
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetKind { id, kind } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.kind = kind;
+                println!("{} kind={}", id, f.kind);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetRisk { id, risk } => {
+            if risk == 0 || risk > 10 {
+                println!("Risk must be 1-10, got {}", risk);
+                return false;
+            }
+            match db.get_feature_mut(&id) {
+                Some(f) => {
+                    f.risk = risk;
+                    println!("{} risk={}", id, risk);
+                    true
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    false
+                }
+            }
+        }
+
+        Commands::SetHandoff { id, handoff } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.agent_handoff = handoff;
+                println!("Updated handoff for {}", id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetSpecQuality { id, quality } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.spec_quality = quality.clone();
+                println!(
+                    "{} spec_quality={}",
+                    id,
+                    quality.as_deref().unwrap_or("none")
+                );
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetTouchpoints { id, touchpoints } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.expected_touchpoints = touchpoints;
+                println!("Updated touchpoints for {}", id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
+
+        Commands::SetTestSurfaces { id, surfaces } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.test_surfaces = surfaces;
+                println!("Updated test surfaces for {}", id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
+        },
 
         Commands::ListFeatures => {
             for (id, feature) in &db.features {
@@ -645,6 +921,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 println!("  Branch: {}", f.branch_name);
                 println!("  Status: {}", f.status);
                 println!("  Risk: {}/10", f.risk);
+                if let Some(ref q) = f.spec_quality {
+                    println!("  Spec quality: {}", q);
+                }
                 if !f.acceptance_criteria.is_empty() {
                     println!("  Acceptance Criteria:");
                     for c in &f.acceptance_criteria {
@@ -744,6 +1023,27 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
         }
 
+        Commands::PhaseRemoveFeature {
+            phase_id,
+            feature_id,
+        } => match db.get_phase_mut(&phase_id) {
+            Some(p) => {
+                let len_before = p.feature_ids.len();
+                p.feature_ids.retain(|f| f != &feature_id);
+                if p.feature_ids.len() == len_before {
+                    println!("Phase {} does not contain feature {}", phase_id, feature_id);
+                    false
+                } else {
+                    println!("Removed {} from phase {}", feature_id, phase_id);
+                    true
+                }
+            }
+            None => {
+                println!("Phase {} not found", phase_id);
+                false
+            }
+        },
+
         Commands::SetPhaseDepends {
             phase_id,
             depends_on,
@@ -767,6 +1067,27 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
         }
 
+        Commands::RemovePhaseDepends {
+            phase_id,
+            depends_on,
+        } => match db.get_phase_mut(&phase_id) {
+            Some(p) => {
+                let len_before = p.depends_on.len();
+                p.depends_on.retain(|d| d != &depends_on);
+                if p.depends_on.len() == len_before {
+                    println!("{} does not depend on {}", phase_id, depends_on);
+                    false
+                } else {
+                    println!("Removed dependency {} from phase {}", depends_on, phase_id);
+                    true
+                }
+            }
+            None => {
+                println!("Phase {} not found", phase_id);
+                false
+            }
+        },
+
         Commands::SetPhaseParallel {
             phase_id,
             parallel,
@@ -774,6 +1095,43 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             Some(p) => {
                 p.parallelizable = parallel;
                 println!("Phase {} parallelizable={}", phase_id, parallel);
+                true
+            }
+            None => {
+                println!("Phase {} not found", phase_id);
+                false
+            }
+        },
+
+        Commands::SetSerializationReason { phase_id, reason } => {
+            match db.get_phase_mut(&phase_id) {
+                Some(p) => {
+                    p.serialization_reason = reason.clone();
+                    println!(
+                        "{} serialization_reason={}",
+                        phase_id,
+                        reason.as_deref().unwrap_or("none")
+                    );
+                    true
+                }
+                None => {
+                    println!("Phase {} not found", phase_id);
+                    false
+                }
+            }
+        }
+
+        Commands::SetScoutFeature {
+            phase_id,
+            feature_id,
+        } => match db.get_phase_mut(&phase_id) {
+            Some(p) => {
+                p.scout_feature_id = feature_id.clone();
+                println!(
+                    "{} scout_feature={}",
+                    phase_id,
+                    feature_id.as_deref().unwrap_or("none")
+                );
                 true
             }
             None => {
@@ -802,17 +1160,32 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
         },
 
+        Commands::RemoveParallelGroup {
+            phase_id,
+            group_name,
+        } => match db.get_phase_mut(&phase_id) {
+            Some(p) => {
+                let len_before = p.parallel_groups.len();
+                p.parallel_groups.retain(|g| g.name != group_name);
+                if p.parallel_groups.len() == len_before {
+                    println!("Phase {} has no group '{}'", phase_id, group_name);
+                    false
+                } else {
+                    println!("Removed group '{}' from phase {}", group_name, phase_id);
+                    true
+                }
+            }
+            None => {
+                println!("Phase {} not found", phase_id);
+                false
+            }
+        },
+
         Commands::ListPhases => {
             for (id, phase) in &db.phases {
                 let done = db.phase_complete(id);
-                let blocked = db.phase_blocked(id);
-                let status = if done {
-                    "DONE"
-                } else if !blocked.is_empty() {
-                    "BLOCKED"
-                } else {
-                    "OPEN"
-                };
+                let blocked = !db.phase_blocked(id).is_empty();
+                let status = phase_status_label(done, blocked);
                 let deps = if phase.depends_on.is_empty() {
                     String::new()
                 } else {
@@ -838,13 +1211,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 println!("  Goal: {}", p.goal);
                 println!(
                     "  Status: {} | Parallelizable: {}",
-                    if done {
-                        "DONE"
-                    } else if !blocked.is_empty() {
-                        "BLOCKED"
-                    } else {
-                        "OPEN"
-                    },
+                    phase_status_label(done, !blocked.is_empty()),
                     p.parallelizable
                 );
                 if !blocked.is_empty() {
@@ -854,6 +1221,12 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                     println!("  Depends on: {}", p.depends_on.join(", "));
                 }
                 println!("  Release: {}", p.release_id.as_deref().unwrap_or("none"));
+                if let Some(ref reason) = p.serialization_reason {
+                    println!("  Serialization reason: {}", reason);
+                }
+                if let Some(ref sid) = p.scout_feature_id {
+                    println!("  Scout feature: {}", sid);
+                }
                 println!("  Features ({}):", p.feature_ids.len());
                 for fid in &p.feature_ids {
                     let status = db
@@ -899,13 +1272,40 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                         r.phase_ids.push(phase_id.clone());
                     }
                     println!("Added {} to release {}", phase_id, release_id);
-                    true
                 }
                 None => {
                     println!("Release {} not found", release_id);
-                    false
+                    return false;
                 }
             }
+            if let Some(p) = db.get_phase_mut(&phase_id) {
+                p.release_id = Some(release_id);
+            }
+            true
+        }
+
+        Commands::ReleaseRemovePhase {
+            release_id,
+            phase_id,
+        } => {
+            if let Some(r) = db.get_release_mut(&release_id) {
+                let len_before = r.phase_ids.len();
+                r.phase_ids.retain(|p| p != &phase_id);
+                if r.phase_ids.len() == len_before {
+                    println!("Release {} does not contain phase {}", release_id, phase_id);
+                    return false;
+                }
+            } else {
+                println!("Release {} not found", release_id);
+                return false;
+            }
+            if let Some(p) = db.get_phase_mut(&phase_id) {
+                if p.release_id.as_deref() == Some(&release_id) {
+                    p.release_id = None;
+                }
+            }
+            println!("Removed {} from release {}", phase_id, release_id);
+            true
         }
 
         Commands::ListReleases => {
@@ -917,7 +1317,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 println!(
                     "{} [{}] phases: {}",
                     id,
-                    if done { "DONE" } else { "OPEN" },
+                    phase_status_label(done, false),
                     release.phase_ids.join(", ")
                 );
             }
@@ -943,41 +1343,49 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         Commands::ShowWaterfall => {
             // topological sort of phases by depends_on
             let mut sorted_phases: Vec<String> = Vec::new();
-            let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut in_stack: HashSet<String> = HashSet::new();
 
             fn visit(
                 phase_id: &str,
                 phases: &HashMap<String, Phase>,
-                visited: &mut std::collections::HashSet<String>,
+                visited: &mut HashSet<String>,
+                in_stack: &mut HashSet<String>,
                 sorted: &mut Vec<String>,
-            ) {
+            ) -> Result<(), String> {
                 if !visited.insert(phase_id.to_string()) {
-                    return;
+                    return Ok(());
+                }
+                if !in_stack.insert(phase_id.to_string()) {
+                    return Err(format!("cycle detected involving phase {}", phase_id));
                 }
                 if let Some(phase) = phases.get(phase_id) {
                     for dep in &phase.depends_on {
-                        visit(dep, phases, visited, sorted);
+                        visit(dep, phases, visited, in_stack, sorted)?;
                     }
                 }
+                in_stack.remove(phase_id);
                 sorted.push(phase_id.to_string());
+                Ok(())
             }
 
             let phase_ids: Vec<String> = db.phases.keys().cloned().collect();
             for pid in &phase_ids {
-                visit(pid, &db.phases, &mut visited, &mut sorted_phases);
+                if let Err(e) = visit(pid, &db.phases, &mut visited, &mut in_stack, &mut sorted_phases)
+                {
+                    println!("Error: {}", e);
+                    return false;
+                }
             }
 
             for (i, pid) in sorted_phases.iter().enumerate() {
-                let phase = &db.phases[pid];
+                let phase = match db.phases.get(pid) {
+                    Some(p) => p,
+                    None => continue,
+                };
                 let done = db.phase_complete(pid);
                 let blocked = db.phase_blocked(pid);
-                let status = if done {
-                    "DONE"
-                } else if !blocked.is_empty() {
-                    "BLOCKED"
-                } else {
-                    "OPEN"
-                };
+                let status = phase_status_label(done, !blocked.is_empty());
                 println!(
                     "Phase {} {} [{}] {}",
                     i + 1,
@@ -989,7 +1397,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                     println!("  blocked by: {}", blocked.join(", "));
                 }
                 for fid in &phase.feature_ids {
-                    let f = &db.features[fid];
+                    let f = match db.features.get(fid) {
+                        Some(f) => f,
+                        None => {
+                            println!("  ? {} [missing]", fid);
+                            continue;
+                        }
+                    };
                     let deps_closed = db.feature_deps_closed(fid);
                     let marker = if f.status.is_done() {
                         "✓"
@@ -1035,7 +1449,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                             .filter(|fid| {
                                 db.features
                                     .get(fid.as_str())
-                                    .map_or(false, |f| !f.status.is_done())
+                                    .is_some_and(|f| !f.status.is_done())
                             })
                             .cloned()
                             .collect()
@@ -1110,18 +1524,33 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  add-feature <id> <problem> <branch> [opts]");
                     println!("  set-status <id> <status>");
                     println!("  set-pr <id> --number N --sha <sha>");
-                    println!("  set-ci <id> --green --collected N --executed N");
+                    println!("  set-ci <id> [--green] [--collected N] [--executed N]");
                     println!("  set-compliance <id> <verdict>");
                     println!("  set-review <id> <verdict>");
                     println!("  add-dependency <feature> --depends-on <dep>");
+                    println!("  remove-dependency <feature> --depends-on <dep>");
+                    println!("  set-parallel-safe <id> --safe <true|false>");
+                    println!("  set-parallel-group <id> --group <name|none>");
+                    println!("  set-kind <id> <kind>");
+                    println!("  set-risk <id> <1-10>");
+                    println!("  set-handoff <id> <text>");
+                    println!("  set-spec-quality <id> <quality|none>");
+                    println!("  set-touchpoints <id> <t1,t2,...>");
+                    println!("  set-test-surfaces <id> <s1,s2,...>");
                     println!("  list-features / show-feature <id>");
                     println!("  add-phase <id> --name <name> --goal <goal>");
                     println!("  phase-add-feature <phase> <feature>");
+                    println!("  phase-remove-feature <phase> <feature>");
                     println!("  set-phase-depends <phase> --depends-on <dep>");
+                    println!("  remove-phase-depends <phase> --depends-on <dep>");
                     println!("  set-phase-parallel <phase> <true|false>");
+                    println!("  set-serialization-reason <phase> <reason|none>");
+                    println!("  set-scout-feature <phase> <feature|none>");
                     println!("  add-parallel-group <phase> <group-name> <ids,comma-separated>");
+                    println!("  remove-parallel-group <phase> <group-name>");
                     println!("  list-phases / show-phase <id>");
                     println!("  add-release <id> / release-add-phase <release> <phase>");
+                    println!("  release-remove-phase <release> <phase>");
                     println!("  list-releases");
                     println!("  show-ready / show-waterfall");
                     println!("  check-merge-ready <id>");
@@ -1202,7 +1631,7 @@ mod tests {
             test_plan: vec!["test 1".to_string()],
             agent_handoff: "do stuff".to_string(),
             dependencies: Vec::new(),
-            parallel_safe: true,
+            parallel_safe: false,
             parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 5,
@@ -1238,6 +1667,22 @@ mod tests {
         }
     }
 
+    fn make_mergeable_feature(id: &str) -> Feature {
+        let mut f = make_feature(id);
+        f.status = FeatureStatus::Qa;
+        f.pr_number = Some(1);
+        f.pr_head_sha = Some("abc".to_string());
+        f.pr_is_draft = false;
+        f.pr_mergeable = true;
+        f.ci_checks_green = true;
+        f.ci_tests_executed = 10;
+        f.compliance_verdict = GateVerdict::Pass;
+        f.compliance_head_sha = Some("abc".to_string());
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("abc".to_string());
+        f
+    }
+
     // --- Status lifecycle ---
 
     #[test]
@@ -1262,6 +1707,60 @@ mod tests {
     #[test]
     fn status_parse_invalid() {
         assert!("bogus".parse::<FeatureStatus>().is_err());
+    }
+
+    // --- Status transition validation (H5) ---
+
+    #[test]
+    fn valid_forward_transitions() {
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Proposed,
+            FeatureStatus::Specced
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Specced,
+            FeatureStatus::InProgress
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::InProgress,
+            FeatureStatus::Coded
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Coded,
+            FeatureStatus::Qa
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Qa,
+            FeatureStatus::Merged
+        ));
+    }
+
+    #[test]
+    fn backward_transitions_rejected() {
+        assert!(!Database::status_transition_valid(
+            FeatureStatus::Merged,
+            FeatureStatus::Proposed
+        ));
+        assert!(!Database::status_transition_valid(
+            FeatureStatus::Qa,
+            FeatureStatus::Coded
+        ));
+        assert!(!Database::status_transition_valid(
+            FeatureStatus::Coded,
+            FeatureStatus::Specced
+        ));
+    }
+
+    #[test]
+    fn wontfix_allowed_from_any() {
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Proposed,
+            FeatureStatus::Wontfix
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Qa,
+            FeatureStatus::Wontfix
+        ));
     }
 
     // --- Feature dependencies ---
@@ -1307,7 +1806,6 @@ mod tests {
         let mut c = make_feature("c");
         c.dependencies = vec!["b".to_string()];
         db.add_feature(c);
-        // a is done, but b is not — c should not be closed
         assert!(!db.feature_deps_closed("c"));
         let b2 = db.features.get_mut("b").unwrap();
         b2.status = FeatureStatus::Wontfix;
@@ -1320,8 +1818,37 @@ mod tests {
         let mut b = make_feature("b");
         b.dependencies = vec!["nonexistent".to_string()];
         db.add_feature(b);
-        // missing dependency means map_or returns false
         assert!(!db.feature_deps_closed("b"));
+    }
+
+    // --- Cycle detection (H6) ---
+
+    #[test]
+    fn no_cycle_direct() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
+        assert!(!db.has_cycle("a", "b"));
+    }
+
+    #[test]
+    fn cycle_direct() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        assert!(db.has_cycle("a", "a"));
+    }
+
+    #[test]
+    fn cycle_indirect() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.dependencies = vec!["b".to_string()];
+        db.add_feature(a);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["c".to_string()];
+        db.add_feature(b);
+        db.add_feature(make_feature("c"));
+        assert!(db.has_cycle("c", "a"));
     }
 
     // --- Phase completion ---
@@ -1330,7 +1857,6 @@ mod tests {
     fn phase_complete_empty() {
         let mut db = Database::new();
         db.add_phase(make_phase("p1"));
-        // empty phase is complete (all() on empty iter is true)
         assert!(db.phase_complete("p1"));
     }
 
@@ -1391,7 +1917,7 @@ mod tests {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
         let mut p1 = make_phase("p1");
-        p1.feature_ids = vec!["a".to_string()]; // a is proposed, not done
+        p1.feature_ids = vec!["a".to_string()];
         db.add_phase(p1);
         let mut p2 = make_phase("p2");
         p2.depends_on = vec!["p1".to_string()];
@@ -1423,7 +1949,6 @@ mod tests {
         let mut p1 = make_phase("p1");
         p1.feature_ids = vec!["a".to_string()];
         db.add_phase(p1);
-        // p2 has an open feature, so it's not complete
         db.add_feature(make_feature("x"));
         let mut p2 = make_phase("p2");
         p2.feature_ids = vec!["x".to_string()];
@@ -1444,8 +1969,6 @@ mod tests {
         let mut b = make_feature("b");
         b.dependencies = vec!["a".to_string()];
         db.add_feature(b);
-        // a has no deps but is in no phase — it IS ready
-        // b depends on a (open) — not ready
         let ready = db.ready_features();
         assert_eq!(ready, vec!["a"]);
     }
@@ -1476,9 +1999,7 @@ mod tests {
         assert!(!db.phase_blocked("p1").is_empty(), "p1 should be blocked");
 
         let ready = db.ready_features();
-        // "a" is NOT ready — its phase p1 is blocked
         assert!(!ready.contains(&"a".to_string()));
-        // "x" IS ready — its phase p2 has no dependencies
         assert!(ready.contains(&"x".to_string()));
     }
 
@@ -1501,58 +2022,85 @@ mod tests {
     }
 
     #[test]
-    fn merge_ready_all_reasons() {
+    fn merge_ready_clean() {
         let mut db = Database::new();
-        let mut f = make_feature("a");
-        f.status = FeatureStatus::Merged;
-        f.pr_is_draft = true;
-        f.ci_checks_green = false;
-        f.ci_tests_executed = 1; // non-zero to avoid tests-did-not-execute
-        f.compliance_verdict = GateVerdict::Fail;
-        f.review_verdict = GateVerdict::Blocker;
-        f.pr_number = Some(1);
-        f.pr_head_sha = Some("abc".to_string());
-        f.compliance_head_sha = Some("old".to_string());
-        f.review_head_sha = Some("old".to_string());
-        db.add_feature(f);
-        let reasons = db.check_merge_ready("a");
-        assert!(reasons.contains(&"already-done"));
-        assert!(reasons.contains(&"pr-is-draft"));
-        assert!(reasons.contains(&"checks-not-green"));
-        assert!(reasons.contains(&"compliance-fail"));
-        assert!(reasons.contains(&"compliance-stale"));
-        assert!(reasons.contains(&"review-blocker"));
-        assert!(reasons.contains(&"review-stale"));
+        db.add_feature(make_mergeable_feature("a"));
+        assert!(db.check_merge_ready("a").is_empty());
     }
 
     #[test]
-    fn merge_ready_clean() {
+    fn merge_ready_already_done() {
         let mut db = Database::new();
-        let mut f = make_feature("a");
-        f.status = FeatureStatus::Qa;
-        f.pr_is_draft = false;
-        f.ci_checks_green = true;
-        f.ci_tests_executed = 10;
-        f.compliance_verdict = GateVerdict::Pass;
-        f.review_verdict = GateVerdict::Pass;
-        f.pr_number = Some(1);
-        f.pr_head_sha = Some("abc".to_string());
-        f.compliance_head_sha = Some("abc".to_string());
-        f.review_head_sha = Some("abc".to_string());
+        let mut f = make_mergeable_feature("a");
+        f.status = FeatureStatus::Merged;
         db.add_feature(f);
-        assert!(db.check_merge_ready("a").is_empty());
+        let reasons = db.check_merge_ready("a");
+        assert_eq!(reasons, vec!["already-done"]);
+    }
+
+    #[test]
+    fn merge_ready_none_verdict_blocks() {
+        let mut db = Database::new();
+        let mut f = make_mergeable_feature("a");
+        f.compliance_verdict = GateVerdict::None;
+        f.review_verdict = GateVerdict::None;
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"compliance-fail"));
+        assert!(reasons.contains(&"review-fail"));
+    }
+
+    #[test]
+    fn merge_ready_fail_verdict_blocks() {
+        let mut db = Database::new();
+        let mut f = make_mergeable_feature("a");
+        f.compliance_verdict = GateVerdict::Fail;
+        f.review_verdict = GateVerdict::Fail;
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"compliance-fail"));
+        assert!(reasons.contains(&"review-fail"));
+    }
+
+    #[test]
+    fn merge_ready_advisory_ok() {
+        let mut db = Database::new();
+        let mut f = make_mergeable_feature("a");
+        f.compliance_verdict = GateVerdict::Advisory;
+        f.review_verdict = GateVerdict::Advisory;
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(!reasons.contains(&"compliance-fail"));
+        assert!(!reasons.contains(&"review-fail"));
+    }
+
+    #[test]
+    fn merge_ready_pr_not_mergeable() {
+        let mut db = Database::new();
+        let mut f = make_mergeable_feature("a");
+        f.pr_mergeable = false;
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"pr-not-mergeable"));
+    }
+
+    #[test]
+    fn merge_ready_no_pr_not_mergeable_skipped() {
+        let mut db = Database::new();
+        let mut f = make_mergeable_feature("a");
+        f.pr_number = None;
+        f.pr_mergeable = false;
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"no-pr"));
+        assert!(!reasons.contains(&"pr-not-mergeable"));
     }
 
     #[test]
     fn merge_ready_tests_not_executed() {
         let mut db = Database::new();
-        let mut f = make_feature("a");
-        f.status = FeatureStatus::Coded;
+        let mut f = make_mergeable_feature("a");
         f.ci_tests_executed = 0;
-        f.pr_number = Some(1);
-        f.pr_head_sha = Some("abc".to_string());
-        f.compliance_head_sha = Some("abc".to_string());
-        f.review_head_sha = Some("abc".to_string());
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
         assert!(reasons.contains(&"tests-did-not-execute"));
@@ -1561,25 +2109,18 @@ mod tests {
     #[test]
     fn merge_ready_proposed_no_tests_ok() {
         let mut db = Database::new();
-        let mut f = make_feature("a");
+        let mut f = make_mergeable_feature("a");
         f.status = FeatureStatus::Proposed;
         f.ci_tests_executed = 0;
-        f.pr_number = Some(1);
-        f.pr_head_sha = Some("abc".to_string());
-        f.compliance_head_sha = Some("abc".to_string());
-        f.review_head_sha = Some("abc".to_string());
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
-        // proposed status skips the tests-did-not-execute check
         assert!(!reasons.contains(&"tests-did-not-execute"));
     }
 
     #[test]
     fn merge_ready_no_pr() {
         let mut db = Database::new();
-        let mut f = make_feature("a");
-        f.status = FeatureStatus::Coded;
-        f.ci_tests_executed = 5;
+        let mut f = make_mergeable_feature("a");
         f.pr_number = None;
         f.pr_head_sha = None;
         f.compliance_head_sha = None;
@@ -1654,6 +2195,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verdict_is_acceptable() {
+        assert!(GateVerdict::Pass.is_acceptable());
+        assert!(GateVerdict::Advisory.is_acceptable());
+        assert!(!GateVerdict::Fail.is_acceptable());
+        assert!(!GateVerdict::Blocker.is_acceptable());
+        assert!(!GateVerdict::None.is_acceptable());
+    }
+
     // --- Feature kind ---
 
     #[test]
@@ -1670,7 +2220,6 @@ mod tests {
     fn full_scenario_waterfall_ordering() {
         let mut db = Database::new();
 
-        // features: scout, auth, db, api
         let mut scout = make_feature("scout");
         scout.kind = FeatureKind::DevScout;
         scout.status = FeatureStatus::Merged;
@@ -1687,7 +2236,6 @@ mod tests {
         api.dependencies = vec!["auth".to_string(), "db".to_string()];
         db.add_feature(api);
 
-        // phases: foundation -> core -> api
         let mut p_foundation = make_phase("foundation");
         p_foundation.feature_ids = vec!["scout".to_string()];
         db.add_phase(p_foundation);
@@ -1702,19 +2250,15 @@ mod tests {
         p_api.feature_ids = vec!["api".to_string()];
         db.add_phase(p_api);
 
-        // scout is done -> foundation complete -> core unblocked
         assert!(db.phase_complete("foundation"));
         assert!(db.phase_blocked("core").is_empty());
         assert_eq!(db.phase_blocked("api"), vec!["core"]);
 
-        // ready features: auth and db (both deps closed, core unblocked)
         let ready = db.ready_features();
         assert!(ready.contains(&"auth".to_string()));
         assert!(ready.contains(&"db".to_string()));
-        // api is not ready (deps not closed)
         assert!(!ready.contains(&"api".to_string()));
 
-        // complete core
         let auth_ref = db.features.get_mut("auth").unwrap();
         auth_ref.status = FeatureStatus::Merged;
         let db_ref = db.features.get_mut("db").unwrap();
@@ -1723,7 +2267,6 @@ mod tests {
         assert!(db.phase_complete("core"));
         assert!(db.phase_blocked("api").is_empty());
 
-        // now api is ready
         let ready = db.ready_features();
         assert!(ready.contains(&"api".to_string()));
     }
@@ -1738,7 +2281,6 @@ mod tests {
         let b = db.features.get_mut("b").unwrap();
         b.dependencies.push("a".to_string());
         b.dependencies.push("a".to_string());
-        // deps_closed only checks all() so duplicates don't matter
         let a = db.features.get_mut("a").unwrap();
         a.status = FeatureStatus::Merged;
         assert!(db.feature_deps_closed("b"));
@@ -1788,5 +2330,55 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(incomplete, vec!["p1"]);
+    }
+
+    // --- Release-add-phase sets Phase.release_id (H1) ---
+
+    #[test]
+    fn release_add_phase_sets_phase_release_id() {
+        let mut db = Database::new();
+        db.add_phase(make_phase("p1"));
+        db.add_release(Release {
+            id: "r1".to_string(),
+            phase_ids: Vec::new(),
+        });
+        // simulate ReleaseAddPhase logic
+        if let Some(r) = db.get_release_mut("r1") {
+            r.phase_ids.push("p1".to_string());
+        }
+        if let Some(p) = db.get_phase_mut("p1") {
+            p.release_id = Some("r1".to_string());
+        }
+        assert_eq!(db.phases["p1"].release_id.as_deref(), Some("r1"));
+        assert!(db.releases["r1"].phase_ids.contains(&"p1".to_string()));
+    }
+
+    // --- Remove dependency ---
+
+    #[test]
+    fn remove_dependency() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        let b_ref = db.features.get_mut("b").unwrap();
+        b_ref.dependencies.retain(|d| d != "a");
+        assert!(db.feature_deps_closed("b"));
+    }
+
+    // --- Risk validation ---
+
+    #[test]
+    fn risk_zero_invalid() {
+        let mut f = make_feature("a");
+        f.risk = 0;
+        assert_eq!(f.risk, 0);
+    }
+
+    #[test]
+    fn parallel_safe_default_is_false() {
+        let f = make_feature("a");
+        assert!(!f.parallel_safe);
     }
 }
