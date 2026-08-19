@@ -2381,4 +2381,357 @@ mod tests {
         let f = make_feature("a");
         assert!(!f.parallel_safe);
     }
+
+    // --- Command-level tests (execute_command) ---
+
+    #[test]
+    fn cmd_add_dependency_rejects_cycle() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.dependencies = vec!["b".to_string()];
+        db.add_feature(a);
+        db.add_feature(make_feature("b"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddDependency {
+                feature: "b".to_string(),
+                depends_on: "a".to_string(),
+            },
+        );
+        assert!(!dirty);
+        assert!(db.features["b"].dependencies.is_empty());
+    }
+
+    #[test]
+    fn cmd_add_dependency_rejects_missing() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddDependency {
+                feature: "a".to_string(),
+                depends_on: "nope".to_string(),
+            },
+        );
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn cmd_remove_dependency_works() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        let dirty = execute_command(
+            &mut db,
+            Commands::RemoveDependency {
+                feature: "b".to_string(),
+                depends_on: "a".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(db.features["b"].dependencies.is_empty());
+    }
+
+    #[test]
+    fn cmd_set_status_backward_rejected() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Qa;
+        db.add_feature(a);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetStatus {
+                id: "a".to_string(),
+                status: FeatureStatus::Coded,
+            },
+        );
+        assert!(!dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Qa);
+    }
+
+    #[test]
+    fn cmd_set_status_forward_ok() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetStatus {
+                id: "a".to_string(),
+                status: FeatureStatus::Specced,
+            },
+        );
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Specced);
+    }
+
+    #[test]
+    fn cmd_set_pr_resets_draft() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetPr {
+                id: "a".to_string(),
+                number: 42,
+                sha: "abc123".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(!db.features["a"].pr_is_draft);
+        assert_eq!(db.features["a"].pr_number, Some(42));
+    }
+
+    #[test]
+    fn cmd_set_ci_partial_update() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.ci_checks_green = true;
+        a.ci_tests_executed = 5;
+        db.add_feature(a);
+        // only update collected, keep green and executed
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetCi {
+                id: "a".to_string(),
+                green: None,
+                collected: Some(10),
+                executed: None,
+            },
+        );
+        assert!(dirty);
+        assert!(db.features["a"].ci_checks_green);
+        assert_eq!(db.features["a"].ci_tests_collected, 10);
+        assert_eq!(db.features["a"].ci_tests_executed, 5);
+    }
+
+    #[test]
+    fn cmd_add_feature_invalid_risk() {
+        let mut db = Database::new();
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "a".to_string(),
+                problem: "p".to_string(),
+                branch_name: "b".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: Vec::new(),
+                test_plan: Vec::new(),
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 0,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+        );
+        assert!(!dirty);
+        assert!(!db.features.contains_key("a"));
+    }
+
+    #[test]
+    fn cmd_set_risk_invalid() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetRisk {
+                id: "a".to_string(),
+                risk: 11,
+            },
+        );
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn cmd_phase_remove_feature() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut p = make_phase("p1");
+        p.feature_ids = vec!["a".to_string()];
+        db.add_phase(p);
+        let dirty = execute_command(
+            &mut db,
+            Commands::PhaseRemoveFeature {
+                phase_id: "p1".to_string(),
+                feature_id: "a".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(db.phases["p1"].feature_ids.is_empty());
+    }
+
+    #[test]
+    fn cmd_phase_remove_feature_not_in_phase() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.add_phase(make_phase("p1"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::PhaseRemoveFeature {
+                phase_id: "p1".to_string(),
+                feature_id: "a".to_string(),
+            },
+        );
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn cmd_release_add_phase_bidirectional() {
+        let mut db = Database::new();
+        db.add_phase(make_phase("p1"));
+        db.add_release(Release {
+            id: "r1".to_string(),
+            phase_ids: Vec::new(),
+        });
+        let dirty = execute_command(
+            &mut db,
+            Commands::ReleaseAddPhase {
+                release_id: "r1".to_string(),
+                phase_id: "p1".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(db.releases["r1"].phase_ids.contains(&"p1".to_string()));
+        assert_eq!(db.phases["p1"].release_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn cmd_release_remove_phase_bidirectional() {
+        let mut db = Database::new();
+        let mut p = make_phase("p1");
+        p.release_id = Some("r1".to_string());
+        db.add_phase(p);
+        db.add_release(Release {
+            id: "r1".to_string(),
+            phase_ids: vec!["p1".to_string()],
+        });
+        let dirty = execute_command(
+            &mut db,
+            Commands::ReleaseRemovePhase {
+                release_id: "r1".to_string(),
+                phase_id: "p1".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(!db.releases["r1"].phase_ids.contains(&"p1".to_string()));
+        assert!(db.phases["p1"].release_id.is_none());
+    }
+
+    #[test]
+    fn cmd_set_parallel_safe() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetParallelSafe {
+                id: "a".to_string(),
+                safe: true,
+            },
+        );
+        assert!(db.features["a"].parallel_safe);
+    }
+
+    #[test]
+    fn cmd_set_kind() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetKind {
+                id: "a".to_string(),
+                kind: FeatureKind::DevScout,
+            },
+        );
+        assert_eq!(db.features["a"].kind, FeatureKind::DevScout);
+    }
+
+    #[test]
+    fn cmd_set_spec_quality() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetSpecQuality {
+                id: "a".to_string(),
+                quality: Some("complete".to_string()),
+            },
+        );
+        assert_eq!(
+            db.features["a"].spec_quality.as_deref(),
+            Some("complete")
+        );
+        execute_command(
+            &mut db,
+            Commands::SetSpecQuality {
+                id: "a".to_string(),
+                quality: None,
+            },
+        );
+        assert!(db.features["a"].spec_quality.is_none());
+    }
+
+    #[test]
+    fn cmd_remove_phase_depends() {
+        let mut db = Database::new();
+        db.add_phase(make_phase("p1"));
+        let mut p2 = make_phase("p2");
+        p2.depends_on = vec!["p1".to_string()];
+        db.add_phase(p2);
+        let dirty = execute_command(
+            &mut db,
+            Commands::RemovePhaseDepends {
+                phase_id: "p2".to_string(),
+                depends_on: "p1".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(db.phases["p2"].depends_on.is_empty());
+    }
+
+    #[test]
+    fn cmd_remove_parallel_group() {
+        let mut db = Database::new();
+        let mut p = make_phase("p1");
+        p.parallel_groups.push(ParallelGroup {
+            name: "g1".to_string(),
+            feature_ids: vec!["a".to_string()],
+            depends_on: Vec::new(),
+        });
+        db.add_phase(p);
+        let dirty = execute_command(
+            &mut db,
+            Commands::RemoveParallelGroup {
+                phase_id: "p1".to_string(),
+                group_name: "g1".to_string(),
+            },
+        );
+        assert!(dirty);
+        assert!(db.phases["p1"].parallel_groups.is_empty());
+    }
+
+    #[test]
+    fn cmd_set_serialization_reason() {
+        let mut db = Database::new();
+        db.add_phase(make_phase("p1"));
+        execute_command(
+            &mut db,
+            Commands::SetSerializationReason {
+                phase_id: "p1".to_string(),
+                reason: Some("DB migration".to_string()),
+            },
+        );
+        assert_eq!(
+            db.phases["p1"].serialization_reason.as_deref(),
+            Some("DB migration")
+        );
+        execute_command(
+            &mut db,
+            Commands::SetSerializationReason {
+                phase_id: "p1".to_string(),
+                reason: None,
+            },
+        );
+        assert!(db.phases["p1"].serialization_reason.is_none());
+    }
 }

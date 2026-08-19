@@ -8,13 +8,11 @@
 
 ```
 FeatureStatus
-  proposed | specced | wontfix | in-progress | coded | qa | merged
+  proposed -> specced -> in-progress -> coded -> qa -> merged
+                                                  \-> wontfix
 
-ComplianceVerdict
-  pass | advisory | fail | none
-
-ReviewVerdict
-  pass | advisory | blocker | none
+GateVerdict
+  pass | advisory | fail | blocker | none
 
 FeatureKind
   feature | dev-scout | chore
@@ -30,7 +28,7 @@ Feature
 
   -- dependency graph --
   dependencies:          Vec<String>     // feature IDs this depends on
-  parallel_safe:         bool            // eligible for speculative development
+  parallel_safe:         bool            // eligible for speculative development (default: false)
   parallel_group:        Option<String>  // named group within its phase
   kind:                  FeatureKind
   risk:                  u8              // 1-10
@@ -49,18 +47,18 @@ Feature
   ci_tests_executed:     u32
 
   -- review/gate state --
-  compliance_verdict:    ComplianceVerdict
+  compliance_verdict:    GateVerdict
   compliance_head_sha:   Option<String>  // stale if != pr_head_sha
-  review_verdict:        ReviewVerdict
+  review_verdict:        GateVerdict
   review_head_sha:       Option<String>  // stale if != pr_head_sha
-  spec_quality:          Option<String>  // "complete" | "incomplete"
+  spec_quality:          Option<String>
 
 Phase
   id:                    String
   name:                  String          // human-readable (e.g. "Identity foundation")
   goal:                  String          // what this phase achieves
   feature_ids:           Vec<String>
-  release_id:            Option<String>  // which release bucket
+  release_id:            Option<String>  // which release bucket (set bidirectionally)
   depends_on:            Vec<String>     // phase IDs this phase waits on
   parallelizable:        bool            // can features within run concurrently?
   serialization_reason:  Option<String>  // why not parallelizable
@@ -108,14 +106,22 @@ Phases follow a parallel-change pattern across boundaries:
 
 ```
 proposed -> specced -> in-progress -> coded -> qa -> merged
-                                          \-> wontfix
+                                           \-> wontfix
 ```
 
-A feature is "done" when status is `merged` or `wontfix`. A phase is complete when all its features are done. A release is complete when all its phases are done.
+Transitions only move forward (validated). `wontfix` and `merged` are terminal and reachable from any state. A feature is "done" when status is `merged` or `wontfix`. A phase is complete when all its features are done. A release is complete when all its phases are done.
+
+### Dependency cycles
+
+Adding a dependency that would create a cycle is rejected. Cycle detection does a DFS from the dependent feature through its transitive dependency graph.
+
+### Bidirectional release-phase link
+
+`release-add-phase` and `release-remove-phase` maintain both sides: `Release.phase_ids` and `Phase.release_id` stay in sync.
 
 ## Persistence
 
-- **Format**: Bincode (binary, not human-readable).
+- **Format**: Bincode (binary, not human-readable), pinned to `=1.3.3`.
 - **File**: Single file, default `.project-status.db`, configurable via `--db <path>`.
 - **Write strategy**: Every mutating command saves immediately after execution.
 - **Atomicity**: Writes go to a temp file (`<db>.tmp`), then `fsync`, then `rename` over the target. A crash mid-write leaves the old file intact.
@@ -151,40 +157,83 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 ## Commands
 
+### Feature commands
+
 | Command | Mutates | Description |
 |---|---|---|
-| `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature |
-| `set-status <id> <status>` | yes | Update feature status |
-| `set-pr <id> --number N --sha <sha>` | yes | Link a PR to a feature |
-| `set-ci <id> --green --collected N --executed N` | yes | Update CI state |
+| `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated) |
+| `set-status <id> <status>` | yes | Update feature status (forward-only transitions) |
+| `set-pr <id> --number N --sha <sha>` | yes | Link a PR (resets `pr_is_draft` to false) |
+| `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
 | `set-compliance <id> <verdict>` | yes | Record compliance gate result |
 | `set-review <id> <verdict>` | yes | Record review gate result |
-| `add-dependency <feature> <depends-on>` | yes | Declare feature dependency |
+| `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
+| `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
+| `set-parallel-safe <id> --safe <true|false>` | yes | Set parallel_safe flag (default: false) |
+| `set-parallel-group <id> --group <name|none>` | yes | Set parallel group membership |
+| `set-kind <id> <kind>` | yes | Change feature kind |
+| `set-risk <id> <1-10>` | yes | Set risk level |
+| `set-handoff <id> <text>` | yes | Update agent handoff text |
+| `set-spec-quality <id> <quality|none>` | yes | Set spec quality rating |
+| `set-touchpoints <id> <t1,t2,...>` | yes | Set expected touchpoints |
+| `set-test-surfaces <id> <s1,s2,...>` | yes | Set test surfaces |
 | `list-features` | no | List all features with status |
 | `show-feature <id>` | no | Show full feature details |
+
+### Phase commands
+
+| Command | Mutates | Description |
+|---|---|---|
 | `add-phase <id> --name <name> --goal <goal>` | yes | Create a phase |
 | `phase-add-feature <phase> <feature>` | yes | Add feature to phase |
-| `set-phase-depends <phase> <depends-on-phase>` | yes | Declare phase dependency |
+| `phase-remove-feature <phase> <feature>` | yes | Remove feature from phase |
+| `set-phase-depends <phase> --depends-on <dep>` | yes | Declare phase dependency |
+| `remove-phase-depends <phase> --depends-on <dep>` | yes | Remove a phase dependency |
 | `set-phase-parallel <phase> <true|false>` | yes | Toggle phase parallelizability |
+| `set-serialization-reason <phase> <reason|none>` | yes | Set why phase is serialized |
+| `set-scout-feature <phase> <feature|none>` | yes | Set scout feature for phase |
 | `add-parallel-group <phase> <group-name> <feature-ids>` | yes | Add a parallel group |
+| `remove-parallel-group <phase> <group-name>` | yes | Remove a parallel group |
 | `list-phases` | no | List phases and their features |
 | `show-phase <id>` | no | Show phase with dependency info |
+
+### Release commands
+
+| Command | Mutates | Description |
+|---|---|---|
 | `add-release <id>` | yes | Create a release |
-| `release-add-phase <release> <phase>` | yes | Add phase to release |
+| `release-add-phase <release> <phase>` | yes | Add phase to release (sets `Phase.release_id`) |
+| `release-remove-phase <release> <phase>` | yes | Remove phase from release |
 | `list-releases` | no | List releases and their phases |
-| `show-ready` | no | Show features ready to develop (deps closed) |
-| `show-waterfall` | no | Show phases in dependency order with feature readiness |
+
+### Query commands
+
+| Command | Mutates | Description |
+|---|---|---|
+| `show-ready` | no | Show features ready to develop (deps closed, phase unblocked) |
+| `show-waterfall` | no | Show phases in topological order with feature readiness |
+| `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
+| `check-phase-complete <id>` | no | Check if all features in a phase are done |
+| `check-release-ready <id>` | no | Check if all phases in a release are done |
 | `export` | no | Dump full DB as JSON to stdout |
 | `shell` | n/a | Enter interactive mode |
 
-### Check commands (deterministic gate evaluation)
+### Merge readiness checks
 
-| Command | Description |
-|---|---|
-| `check-merge-ready <id>` | Evaluate if a feature is mergeable (all gate checks) |
-| `check-phase-complete <id>` | Check if all features in a phase are done |
-| `check-release-ready <id>` | Check if all phases in a release are done |
-| `check-ci-invariants` | Check test coverage invariants across all features |
+`check-merge-ready` evaluates these reason codes:
+
+| Reason code | Meaning |
+|-------------|---------|
+| `already-done` | Status is `merged` or `wontfix` (short-circuits) |
+| `pr-is-draft` | `pr_is_draft == true` |
+| `checks-not-green` | `ci_checks_green == false` |
+| `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
+| `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` |
+| `compliance-stale` | `compliance_head_sha != pr_head_sha` |
+| `review-fail` | `review_verdict` is not `pass` or `advisory` |
+| `review-stale` | `review_head_sha != pr_head_sha` |
+| `no-pr` | `pr_number` is None |
+| `pr-not-mergeable` | `pr_mergeable == false` (only when PR is linked) |
 
 ## Dependencies
 
@@ -192,7 +241,7 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 |---|---|
 | clap (4) | CLI argument parsing, derive-based |
 | serde (1) | Serialization framework |
-| bincode (1) | Binary serialization of the database |
+| bincode (=1.3.3) | Binary serialization of the database |
 | serde_json (1) | JSON export |
 | shlex (1) | Shell-style quoting for interactive input |
 

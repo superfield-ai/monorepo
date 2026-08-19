@@ -60,26 +60,29 @@ merged into Feature because 1 feature = 1 PR.
 
 | # | Check | Verdict | Feature field(s) |
 |---|-------|---------|-------------------|
-| G1 | Compliance verdict is pass or advisory | pass/fail | `compliance_verdict` |
+| G1 | Compliance verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `compliance_verdict` |
 | G2 | Compliance marker SHA is fresh (matches `pr_head_sha`) | pass/fail | `compliance_head_sha` vs `pr_head_sha` |
-| G3 | Review verdict is pass or advisory (not blocker) | pass/fail | `review_verdict` |
+| G3 | Review verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `review_verdict` |
 | G4 | Review marker SHA is fresh (matches `pr_head_sha`) | pass/fail | `review_head_sha` vs `pr_head_sha` |
 
 ### 1g. Merge Readiness (composite check on Feature)
 
-`check-merge-ready` evaluates all of the above as a single verdict:
+`check-merge-ready` evaluates all of the above as a single verdict.
+Short-circuits with `already-done` if status is terminal. Only `pass` or
+`advisory` are acceptable gate verdicts (including `none` = not yet assessed).
 
 | Reason code | Meaning |
 |-------------|---------|
-| `already-done` | Status is `merged` or `wontfix` |
+| `already-done` | Status is `merged` or `wontfix` (short-circuits, no other reasons) |
 | `pr-is-draft` | `pr_is_draft == true` |
 | `checks-not-green` | `ci_checks_green == false` |
-| `tests-did-not-execute` | `ci_tests_executed == 0` |
-| `compliance-fail` | `compliance_verdict` is `fail` or `blocker` |
+| `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
+| `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` (includes `none`, `fail`, `blocker`) |
 | `compliance-stale` | `compliance_head_sha != pr_head_sha` |
-| `review-blocker` | `review_verdict == blocker` |
+| `review-fail` | `review_verdict` is not `pass` or `advisory` (includes `none`, `fail`, `blocker`) |
 | `review-stale` | `review_head_sha != pr_head_sha` |
 | `no-pr` | `pr_number` is None |
+| `pr-not-mergeable` | `pr_mergeable == false` (only checked when PR is linked) |
 
 A feature is merge-ready when the reason list is empty.
 
