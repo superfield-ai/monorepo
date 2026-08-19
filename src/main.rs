@@ -1185,3 +1185,608 @@ fn main() {
         }
     }
 }
+
+// --- Tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_feature(id: &str) -> Feature {
+        Feature {
+            id: id.to_string(),
+            problem: format!("problem {}", id),
+            branch_name: format!("feature/{}", id),
+            status: FeatureStatus::Proposed,
+            acceptance_criteria: vec!["crit 1".to_string()],
+            test_plan: vec!["test 1".to_string()],
+            agent_handoff: "do stuff".to_string(),
+            dependencies: Vec::new(),
+            parallel_safe: true,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 5,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            pr_number: None,
+            pr_head_sha: None,
+            pr_is_draft: true,
+            pr_mergeable: false,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            compliance_verdict: GateVerdict::None,
+            compliance_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+        }
+    }
+
+    fn make_phase(id: &str) -> Phase {
+        Phase {
+            id: id.to_string(),
+            name: format!("Phase {}", id),
+            goal: format!("goal {}", id),
+            feature_ids: Vec::new(),
+            release_id: None,
+            depends_on: Vec::new(),
+            parallelizable: true,
+            serialization_reason: None,
+            parallel_groups: Vec::new(),
+            scout_feature_id: None,
+        }
+    }
+
+    // --- Status lifecycle ---
+
+    #[test]
+    fn is_done_only_for_merged_and_wontfix() {
+        assert!(!FeatureStatus::Proposed.is_done());
+        assert!(!FeatureStatus::Specced.is_done());
+        assert!(!FeatureStatus::InProgress.is_done());
+        assert!(!FeatureStatus::Coded.is_done());
+        assert!(!FeatureStatus::Qa.is_done());
+        assert!(FeatureStatus::Merged.is_done());
+        assert!(FeatureStatus::Wontfix.is_done());
+    }
+
+    #[test]
+    fn status_parse_roundtrip() {
+        for s in &["proposed", "specced", "wontfix", "in-progress", "coded", "qa", "merged"] {
+            let parsed: FeatureStatus = s.parse().unwrap();
+            assert_eq!(parsed.to_string(), *s);
+        }
+    }
+
+    #[test]
+    fn status_parse_invalid() {
+        assert!("bogus".parse::<FeatureStatus>().is_err());
+    }
+
+    // --- Feature dependencies ---
+
+    #[test]
+    fn feature_deps_closed_no_deps() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        assert!(db.feature_deps_closed("a"));
+    }
+
+    #[test]
+    fn feature_deps_closed_all_done() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        assert!(db.feature_deps_closed("b"));
+    }
+
+    #[test]
+    fn feature_deps_closed_one_open() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        assert!(!db.feature_deps_closed("b"));
+    }
+
+    #[test]
+    fn feature_deps_closed_transitive() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        let mut c = make_feature("c");
+        c.dependencies = vec!["b".to_string()];
+        db.add_feature(c);
+        // a is done, but b is not — c should not be closed
+        assert!(!db.feature_deps_closed("c"));
+        let b2 = db.features.get_mut("b").unwrap();
+        b2.status = FeatureStatus::Wontfix;
+        assert!(db.feature_deps_closed("c"));
+    }
+
+    #[test]
+    fn feature_deps_closed_missing_dep() {
+        let mut db = Database::new();
+        let mut b = make_feature("b");
+        b.dependencies = vec!["nonexistent".to_string()];
+        db.add_feature(b);
+        // missing dependency means map_or returns false
+        assert!(!db.feature_deps_closed("b"));
+    }
+
+    // --- Phase completion ---
+
+    #[test]
+    fn phase_complete_empty() {
+        let mut db = Database::new();
+        db.add_phase(make_phase("p1"));
+        // empty phase is complete (all() on empty iter is true)
+        assert!(db.phase_complete("p1"));
+    }
+
+    #[test]
+    fn phase_complete_all_done() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p = make_phase("p1");
+        p.feature_ids = vec!["a".to_string()];
+        db.add_phase(p);
+        assert!(db.phase_complete("p1"));
+    }
+
+    #[test]
+    fn phase_complete_one_open() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        db.add_feature(make_feature("b"));
+        let mut p = make_phase("p1");
+        p.feature_ids = vec!["a".to_string(), "b".to_string()];
+        db.add_phase(p);
+        assert!(!db.phase_complete("p1"));
+    }
+
+    #[test]
+    fn phase_complete_wontfix_counts() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Wontfix;
+        db.add_feature(a);
+        let mut p = make_phase("p1");
+        p.feature_ids = vec!["a".to_string()];
+        db.add_phase(p);
+        assert!(db.phase_complete("p1"));
+    }
+
+    #[test]
+    fn phase_complete_nonexistent() {
+        let db = Database::new();
+        assert!(!db.phase_complete("nope"));
+    }
+
+    // --- Phase blocking ---
+
+    #[test]
+    fn phase_blocked_no_deps() {
+        let mut db = Database::new();
+        db.add_phase(make_phase("p1"));
+        assert!(db.phase_blocked("p1").is_empty());
+    }
+
+    #[test]
+    fn phase_blocked_dep_not_complete() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut p1 = make_phase("p1");
+        p1.feature_ids = vec!["a".to_string()]; // a is proposed, not done
+        db.add_phase(p1);
+        let mut p2 = make_phase("p2");
+        p2.depends_on = vec!["p1".to_string()];
+        db.add_phase(p2);
+        assert_eq!(db.phase_blocked("p2"), vec!["p1"]);
+    }
+
+    #[test]
+    fn phase_blocked_dep_complete() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p1 = make_phase("p1");
+        p1.feature_ids = vec!["a".to_string()];
+        db.add_phase(p1);
+        let mut p2 = make_phase("p2");
+        p2.depends_on = vec!["p1".to_string()];
+        db.add_phase(p2);
+        assert!(db.phase_blocked("p2").is_empty());
+    }
+
+    #[test]
+    fn phase_blocked_multiple_deps() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p1 = make_phase("p1");
+        p1.feature_ids = vec!["a".to_string()];
+        db.add_phase(p1);
+        // p2 has an open feature, so it's not complete
+        db.add_feature(make_feature("x"));
+        let mut p2 = make_phase("p2");
+        p2.feature_ids = vec!["x".to_string()];
+        db.add_phase(p2);
+        let mut p3 = make_phase("p3");
+        p3.depends_on = vec!["p1".to_string(), "p2".to_string()];
+        db.add_phase(p3);
+        let blockers = db.phase_blocked("p3");
+        assert_eq!(blockers, vec!["p2"]);
+    }
+
+    // --- Ready features ---
+
+    #[test]
+    fn ready_features_none_when_deps_open() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        // a has no deps but is in no phase — it IS ready
+        // b depends on a (open) — not ready
+        let ready = db.ready_features();
+        assert_eq!(ready, vec!["a"]);
+    }
+
+    #[test]
+    fn ready_features_excludes_done() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        assert!(db.ready_features().is_empty());
+    }
+
+    #[test]
+    fn ready_features_respects_phase_blocking() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("x"));
+        let mut p2 = make_phase("p2");
+        p2.feature_ids = vec!["x".to_string()];
+        db.add_phase(p2);
+        let mut p1 = make_phase("p1");
+        p1.depends_on = vec!["p2".to_string()];
+        p1.feature_ids = vec!["a".to_string()];
+        db.add_phase(p1);
+
+        assert!(!db.phase_complete("p2"), "p2 should not be complete");
+        assert!(!db.phase_blocked("p1").is_empty(), "p1 should be blocked");
+
+        let ready = db.ready_features();
+        // "a" is NOT ready — its phase p1 is blocked
+        assert!(!ready.contains(&"a".to_string()));
+        // "x" IS ready — its phase p2 has no dependencies
+        assert!(ready.contains(&"x".to_string()));
+    }
+
+    #[test]
+    fn ready_features_includes_eligible() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
+        let ready = db.ready_features();
+        assert!(ready.contains(&"a".to_string()));
+        assert!(ready.contains(&"b".to_string()));
+    }
+
+    // --- Merge readiness ---
+
+    #[test]
+    fn merge_ready_not_found() {
+        let db = Database::new();
+        assert_eq!(db.check_merge_ready("nope"), vec!["feature-not-found"]);
+    }
+
+    #[test]
+    fn merge_ready_all_reasons() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Merged;
+        f.pr_is_draft = true;
+        f.ci_checks_green = false;
+        f.ci_tests_executed = 1; // non-zero to avoid tests-did-not-execute
+        f.compliance_verdict = GateVerdict::Fail;
+        f.review_verdict = GateVerdict::Blocker;
+        f.pr_number = Some(1);
+        f.pr_head_sha = Some("abc".to_string());
+        f.compliance_head_sha = Some("old".to_string());
+        f.review_head_sha = Some("old".to_string());
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"already-done"));
+        assert!(reasons.contains(&"pr-is-draft"));
+        assert!(reasons.contains(&"checks-not-green"));
+        assert!(reasons.contains(&"compliance-fail"));
+        assert!(reasons.contains(&"compliance-stale"));
+        assert!(reasons.contains(&"review-blocker"));
+        assert!(reasons.contains(&"review-stale"));
+    }
+
+    #[test]
+    fn merge_ready_clean() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Qa;
+        f.pr_is_draft = false;
+        f.ci_checks_green = true;
+        f.ci_tests_executed = 10;
+        f.compliance_verdict = GateVerdict::Pass;
+        f.review_verdict = GateVerdict::Pass;
+        f.pr_number = Some(1);
+        f.pr_head_sha = Some("abc".to_string());
+        f.compliance_head_sha = Some("abc".to_string());
+        f.review_head_sha = Some("abc".to_string());
+        db.add_feature(f);
+        assert!(db.check_merge_ready("a").is_empty());
+    }
+
+    #[test]
+    fn merge_ready_tests_not_executed() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Coded;
+        f.ci_tests_executed = 0;
+        f.pr_number = Some(1);
+        f.pr_head_sha = Some("abc".to_string());
+        f.compliance_head_sha = Some("abc".to_string());
+        f.review_head_sha = Some("abc".to_string());
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"tests-did-not-execute"));
+    }
+
+    #[test]
+    fn merge_ready_proposed_no_tests_ok() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Proposed;
+        f.ci_tests_executed = 0;
+        f.pr_number = Some(1);
+        f.pr_head_sha = Some("abc".to_string());
+        f.compliance_head_sha = Some("abc".to_string());
+        f.review_head_sha = Some("abc".to_string());
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        // proposed status skips the tests-did-not-execute check
+        assert!(!reasons.contains(&"tests-did-not-execute"));
+    }
+
+    #[test]
+    fn merge_ready_no_pr() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Coded;
+        f.ci_tests_executed = 5;
+        f.pr_number = None;
+        f.pr_head_sha = None;
+        f.compliance_head_sha = None;
+        f.review_head_sha = None;
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(reasons.contains(&"no-pr"));
+    }
+
+    // --- Persistence round-trip ---
+
+    #[test]
+    fn persistence_roundtrip() {
+        let dir = std::env::temp_dir().join("project-status-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let mut db = Database::new();
+        let mut f = make_feature("auth");
+        f.status = FeatureStatus::Coded;
+        f.dependencies = vec!["scout".to_string()];
+        f.pr_number = Some(42);
+        f.ci_checks_green = true;
+        f.compliance_verdict = GateVerdict::Pass;
+        db.add_feature(f);
+        let mut p = make_phase("foundation");
+        p.feature_ids = vec!["auth".to_string()];
+        p.depends_on = vec!["setup".to_string()];
+        db.add_phase(p);
+        db.add_release(Release {
+            id: "0.1.0".to_string(),
+            phase_ids: vec!["foundation".to_string()],
+        });
+
+        db.save(&db_path).unwrap();
+        let loaded = Database::load(&db_path).unwrap();
+
+        assert_eq!(loaded.features.len(), 1);
+        let lf = &loaded.features["auth"];
+        assert_eq!(lf.status, FeatureStatus::Coded);
+        assert_eq!(lf.dependencies, vec!["scout"]);
+        assert_eq!(lf.pr_number, Some(42));
+        assert!(lf.ci_checks_green);
+        assert_eq!(lf.compliance_verdict, GateVerdict::Pass);
+
+        assert_eq!(loaded.phases.len(), 1);
+        let lp = &loaded.phases["foundation"];
+        assert_eq!(lp.feature_ids, vec!["auth"]);
+        assert_eq!(lp.depends_on, vec!["setup"]);
+
+        assert_eq!(loaded.releases.len(), 1);
+        assert_eq!(loaded.releases["0.1.0"].phase_ids, vec!["foundation"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_load_missing_file() {
+        let db = Database::load(Path::new("/tmp/nonexistent-project-status-test.db")).unwrap();
+        assert!(db.features.is_empty());
+        assert!(db.phases.is_empty());
+        assert!(db.releases.is_empty());
+    }
+
+    // --- Gate verdict ---
+
+    #[test]
+    fn verdict_parse_roundtrip() {
+        for s in &["pass", "advisory", "fail", "blocker", "none"] {
+            let parsed: GateVerdict = s.parse().unwrap();
+            assert_eq!(parsed.to_string(), *s);
+        }
+    }
+
+    // --- Feature kind ---
+
+    #[test]
+    fn kind_parse_roundtrip() {
+        for s in &["feature", "dev-scout", "chore"] {
+            let parsed: FeatureKind = s.parse().unwrap();
+            assert_eq!(parsed.to_string(), *s);
+        }
+    }
+
+    // --- Full scenario: scout -> features -> phases -> release ---
+
+    #[test]
+    fn full_scenario_waterfall_ordering() {
+        let mut db = Database::new();
+
+        // features: scout, auth, db, api
+        let mut scout = make_feature("scout");
+        scout.kind = FeatureKind::DevScout;
+        scout.status = FeatureStatus::Merged;
+        db.add_feature(scout);
+
+        let mut auth = make_feature("auth");
+        auth.dependencies = vec!["scout".to_string()];
+        db.add_feature(auth);
+
+        let db_feat = make_feature("db");
+        db.add_feature(db_feat);
+
+        let mut api = make_feature("api");
+        api.dependencies = vec!["auth".to_string(), "db".to_string()];
+        db.add_feature(api);
+
+        // phases: foundation -> core -> api
+        let mut p_foundation = make_phase("foundation");
+        p_foundation.feature_ids = vec!["scout".to_string()];
+        db.add_phase(p_foundation);
+
+        let mut p_core = make_phase("core");
+        p_core.depends_on = vec!["foundation".to_string()];
+        p_core.feature_ids = vec!["auth".to_string(), "db".to_string()];
+        db.add_phase(p_core);
+
+        let mut p_api = make_phase("api");
+        p_api.depends_on = vec!["core".to_string()];
+        p_api.feature_ids = vec!["api".to_string()];
+        db.add_phase(p_api);
+
+        // scout is done -> foundation complete -> core unblocked
+        assert!(db.phase_complete("foundation"));
+        assert!(db.phase_blocked("core").is_empty());
+        assert_eq!(db.phase_blocked("api"), vec!["core"]);
+
+        // ready features: auth and db (both deps closed, core unblocked)
+        let ready = db.ready_features();
+        assert!(ready.contains(&"auth".to_string()));
+        assert!(ready.contains(&"db".to_string()));
+        // api is not ready (deps not closed)
+        assert!(!ready.contains(&"api".to_string()));
+
+        // complete core
+        let auth_ref = db.features.get_mut("auth").unwrap();
+        auth_ref.status = FeatureStatus::Merged;
+        let db_ref = db.features.get_mut("db").unwrap();
+        db_ref.status = FeatureStatus::Merged;
+
+        assert!(db.phase_complete("core"));
+        assert!(db.phase_blocked("api").is_empty());
+
+        // now api is ready
+        let ready = db.ready_features();
+        assert!(ready.contains(&"api".to_string()));
+    }
+
+    // --- Duplicate dependency idempotent ---
+
+    #[test]
+    fn add_duplicate_dep_idempotent() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
+        let b = db.features.get_mut("b").unwrap();
+        b.dependencies.push("a".to_string());
+        b.dependencies.push("a".to_string());
+        // deps_closed only checks all() so duplicates don't matter
+        let a = db.features.get_mut("a").unwrap();
+        a.status = FeatureStatus::Merged;
+        assert!(db.feature_deps_closed("b"));
+    }
+
+    // --- Release readiness ---
+
+    #[test]
+    fn release_ready_all_phases_complete() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p = make_phase("p1");
+        p.feature_ids = vec!["a".to_string()];
+        db.add_phase(p);
+        let r = Release {
+            id: "r1".to_string(),
+            phase_ids: vec!["p1".to_string()],
+        };
+        db.add_release(r);
+        let incomplete: Vec<String> = db.releases["r1"]
+            .phase_ids
+            .iter()
+            .filter(|pid| !db.phase_complete(pid))
+            .cloned()
+            .collect();
+        assert!(incomplete.is_empty());
+    }
+
+    #[test]
+    fn release_not_ready() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let mut p = make_phase("p1");
+        p.feature_ids = vec!["a".to_string()];
+        db.add_phase(p);
+        let r = Release {
+            id: "r1".to_string(),
+            phase_ids: vec!["p1".to_string()],
+        };
+        db.add_release(r);
+        let incomplete: Vec<String> = db.releases["r1"]
+            .phase_ids
+            .iter()
+            .filter(|pid| !db.phase_complete(pid))
+            .cloned()
+            .collect();
+        assert_eq!(incomplete, vec!["p1"]);
+    }
+}
