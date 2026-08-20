@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use forge_core::{Database, Feature, FlowBranch, FlowExpect, FlowStep, PromptDelivery, RegisteredFlow, VendorOutput};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,9 +52,14 @@ enum Commands {
         /// After the agent finishes, have the forge observe git/CI reality
         #[arg(long)]
         sync: bool,
-        /// Forge binary used for --sync
+        /// Forge binary used for --sync and --worktree
         #[arg(long, default_value = "forgectl")]
         forge: String,
+        /// Run the agent in the current directory instead of the feature's worktree.
+        /// The forge looks for the feature's branch, so work done elsewhere is
+        /// invisible to it — only use this if that branch is already checked out.
+        #[arg(long)]
+        no_worktree: bool,
         #[arg(long, default_value = "25")]
         max_steps: u32,
         #[arg(long, default_value = "300")]
@@ -64,6 +69,30 @@ enum Commands {
         /// Show the selection and the resolved prompt without running the agent
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Work the plan autonomously: select, run an agent, sync, repeat
+    Loop {
+        #[arg(long)]
+        vendor: String,
+        #[arg(long)]
+        flow: String,
+        #[arg(long, default_value = "forgectl")]
+        forge: String,
+        /// Stop after N iterations (0 runs until the forge is idle)
+        #[arg(long, default_value = "10")]
+        max_iterations: u32,
+        /// Run agents in the current directory instead of per-feature worktrees
+        #[arg(long)]
+        no_worktree: bool,
+        /// Give up on a feature after this many iterations with no observable progress
+        #[arg(long, default_value = "2")]
+        max_stalls: u32,
+        #[arg(long, default_value = "25")]
+        max_steps: u32,
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+        #[arg(long)]
+        verbose: bool,
     },
     /// Start the supervised auto-loop over the forge
     Run {
@@ -226,9 +255,16 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
-        Commands::Work { vendor, flow, feature, sync, forge, max_steps, timeout, verbose, dry_run } => {
+        Commands::Work { vendor, flow, feature, sync, forge, no_worktree, max_steps, timeout, verbose, dry_run } => {
             run_work(db, db_path, WorkArgs {
-                vendor, flow, feature, sync, forge, max_steps, timeout, verbose, dry_run,
+                vendor, flow, feature, sync, forge, worktree: !no_worktree,
+                max_steps, timeout, verbose, dry_run,
+            })
+        }
+        Commands::Loop { vendor, flow, forge, max_iterations, no_worktree, max_stalls, max_steps, timeout, verbose } => {
+            run_loop(db, db_path, LoopArgs {
+                vendor, flow, forge, max_iterations, worktree: !no_worktree,
+                max_stalls, max_steps, timeout, verbose,
             })
         }
         Commands::Run { max_restarts, initial_backoff, tick_timeout, vendor, max_ticks, dry_run } => {
@@ -405,7 +441,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 return false;
             };
             println!("Invoking {} ...", vendor.binary);
-            match forge_agent::invoke(vendor, &prompt, Duration::from_secs(timeout)) {
+            match forge_agent::invoke(vendor, &prompt, &forge_agent::InvokeOptions::with_timeout(Duration::from_secs(timeout))) {
                 Ok(run) if run.timed_out => {
                     println!("Timed out after {}s — vendor killed.", timeout);
                 }
@@ -530,7 +566,9 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
         }
 
         FlowCommands::Auto { id, vendor, max_steps, timeout, verbose } => {
-            run_flow_auto(db, db_path, &id, &vendor, max_steps, timeout, verbose, None)
+            run_flow_auto(db, db_path, &id, &AutoOptions {
+                max_steps, timeout, verbose, ..AutoOptions::new(&vendor)
+            })
         }
     }
 }
@@ -540,17 +578,29 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
 ///
 /// The DB is saved after every step, so an interrupted run leaves a resumable
 /// execution rather than losing progress.
-#[allow(clippy::too_many_arguments)]
-fn run_flow_auto(
-    db: &mut Database,
-    db_path: &Path,
-    id: &str,
-    vendor_id: &str,
+/// Settings for one automatic flow run.
+struct AutoOptions<'a> {
+    vendor_id: &'a str,
     max_steps: u32,
     timeout: u64,
     verbose: bool,
-    feature: Option<&Feature>,
-) -> bool {
+    /// Feature whose context is bound into prompts, if any.
+    feature: Option<&'a Feature>,
+    /// Directory the agent runs in — the feature's worktree, when there is one.
+    cwd: Option<PathBuf>,
+}
+
+impl<'a> AutoOptions<'a> {
+    fn new(vendor_id: &'a str) -> Self {
+        Self { vendor_id, max_steps: 25, timeout: 300, verbose: false, feature: None, cwd: None }
+    }
+}
+
+fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions) -> bool {
+    let vendor_id = opts.vendor_id;
+    let max_steps = opts.max_steps;
+    let verbose = opts.verbose;
+    let feature = opts.feature;
     if db.vendor_get(vendor_id).is_none() {
         println!("Vendor not found: {}. Run `workctl vendor list`.", vendor_id);
         return false;
@@ -567,7 +617,10 @@ fn run_flow_auto(
         }
     };
 
-    let timeout = Duration::from_secs(timeout);
+    let invoke_opts = forge_agent::InvokeOptions {
+        timeout: Duration::from_secs(opts.timeout),
+        cwd: opts.cwd.clone(),
+    };
     let mut steps = 0;
 
     loop {
@@ -602,7 +655,7 @@ fn run_flow_auto(
 
         // Cloned because `invoke` borrows the vendor while `db` is mutated below.
         let vendor = db.vendor_get(vendor_id).expect("vendor presence checked above").clone();
-        let run = match forge_agent::invoke(&vendor, &prompt, timeout) {
+        let run = match forge_agent::invoke(&vendor, &prompt, &invoke_opts) {
             Ok(run) => run,
             Err(e) => {
                 println!("Vendor error: {}", e);
@@ -612,7 +665,7 @@ fn run_flow_auto(
             }
         };
         if run.timed_out {
-            println!("Vendor timed out after {}s and was killed.", timeout.as_secs());
+            println!("Vendor timed out after {}s and was killed.", opts.timeout);
             println!("Resume with: workctl flow auto {} --vendor {}", exec_id, vendor_id);
             return true;
         }
@@ -663,10 +716,47 @@ struct WorkArgs {
     feature: Option<String>,
     sync: bool,
     forge: String,
+    worktree: bool,
     max_steps: u32,
     timeout: u64,
     verbose: bool,
     dry_run: bool,
+}
+
+/// Ask the forge to create the feature's worktree if needed, and report its path.
+///
+/// Shelling out keeps `workctl` free of `forge-git`: worktree layout is the
+/// forge's business, and the harness only needs the resulting directory.
+fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<PathBuf, String> {
+    let ensure = std::process::Command::new(forge)
+        .args(["ensure-worktree", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    if !ensure.status.success() {
+        return Err(format!(
+            "forge ensure-worktree failed: {}",
+            String::from_utf8_lossy(&ensure.stderr).trim()
+        ));
+    }
+
+    let find = std::process::Command::new(forge)
+        .args(["find-worktree", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    let out = String::from_utf8_lossy(&find.stdout);
+    // `find-worktree` prints "<id>: <path>" or "<id>: no worktree found".
+    let path = out.split_once(':')
+        .map(|(_, p)| p.trim())
+        .filter(|p| !p.is_empty() && *p != "no worktree found")
+        .ok_or_else(|| format!("no worktree for {} after ensure ({})", feature_id, out.trim()))?;
+
+    let path = PathBuf::from(path);
+    if !path.is_dir() {
+        return Err(format!("forge reported worktree {} but it is not a directory", path.display()));
+    }
+    Ok(path)
 }
 
 /// Ask the forge what to work on, run an agent through a flow against it, then
@@ -730,11 +820,29 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
         return false;
     }
 
-    let completed = run_flow_auto(
-        db, db_path, &args.flow, &args.vendor,
-        args.max_steps, args.timeout, args.verbose,
-        Some(&feature),
-    );
+    // Feature work belongs in the feature's own checkout, not wherever the
+    // harness was invoked. Without this, parallel features would trample one
+    // working tree.
+    let worktree = if args.worktree {
+        match ensure_worktree(&args.forge, db_path, &feature.id) {
+            Ok(path) => { println!("worktree: {}", path.display()); Some(path) }
+            Err(e) => {
+                println!("Could not prepare a worktree for {}: {}", feature.id, e);
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+
+    let completed = run_flow_auto(db, db_path, &args.flow, &AutoOptions {
+        max_steps: args.max_steps,
+        timeout: args.timeout,
+        verbose: args.verbose,
+        feature: Some(&feature),
+        cwd: worktree.clone(),
+        ..AutoOptions::new(&args.vendor)
+    });
 
     if args.sync {
         println!("\n=== forge sync: observing git and CI ===");
@@ -767,6 +875,124 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     }
 
     completed
+}
+
+// --- The autonomous loop ---
+
+struct LoopArgs {
+    vendor: String,
+    flow: String,
+    forge: String,
+    max_iterations: u32,
+    worktree: bool,
+    max_steps: u32,
+    timeout: u64,
+    verbose: bool,
+    /// Consecutive no-progress iterations on one feature before giving up on it.
+    max_stalls: u32,
+}
+
+/// A feature's observable state, used to tell progress from spinning.
+///
+/// Deliberately built from what the *forge* records — branch SHA and gate
+/// verdicts — not from anything the agent said about itself.
+#[derive(PartialEq, Eq)]
+struct Progress {
+    status: String,
+    branch_sha: Option<String>,
+    ci_green: bool,
+    compliance: String,
+    review: String,
+}
+
+fn progress_of(db: &Database, id: &str) -> Option<Progress> {
+    let f = db.features.get(id)?;
+    Some(Progress {
+        status: f.status.to_string(),
+        branch_sha: f.branch_sha.clone(),
+        ci_green: f.ci_checks_green,
+        compliance: f.compliance_verdict.to_string(),
+        review: f.review_verdict.to_string(),
+    })
+}
+
+/// Repeatedly ask the forge for work and drive an agent through it.
+///
+/// Stops when the forge has nothing ready, the iteration budget is spent, or a
+/// feature stalls: selected again and again with nothing the forge can observe
+/// having changed. Without that last check the loop would happily burn tokens
+/// re-attempting an impossible feature forever.
+fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
+    if db.vendor_get(&args.vendor).is_none() {
+        println!("Vendor not found: {}. Run `workctl vendor list`.", args.vendor);
+        return false;
+    }
+    if db.flow_get(&args.flow).is_none() {
+        println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
+        return false;
+    }
+
+    let mut stalls: HashMap<String, u32> = HashMap::new();
+    let mut skip: HashSet<String> = HashSet::new();
+    let mut iteration = 0;
+
+    loop {
+        if args.max_iterations > 0 && iteration >= args.max_iterations {
+            println!("\n=== stopped: reached --max-iterations {} ===", args.max_iterations);
+            break;
+        }
+        iteration += 1;
+
+        // Ask the forge what to do, skipping anything already given up on.
+        let candidate = db.select_next().filter(|id| !skip.contains(id))
+            .or_else(|| db.select_batch(4).into_iter().find(|id| !skip.contains(id)));
+        let Some(feature_id) = candidate else {
+            if skip.is_empty() {
+                println!("\n=== idle: the forge has nothing ready ===");
+            } else {
+                println!("\n=== idle: nothing ready except {} stalled feature(s) ===", skip.len());
+            }
+            break;
+        };
+
+        println!("\n########## iteration {} : {} ##########", iteration, feature_id);
+        let before = progress_of(db, &feature_id);
+
+        let completed = run_work(db, db_path, WorkArgs {
+            vendor: args.vendor.clone(),
+            flow: args.flow.clone(),
+            feature: Some(feature_id.clone()),
+            sync: true, // the loop always re-observes reality
+            forge: args.forge.clone(),
+            worktree: args.worktree,
+            max_steps: args.max_steps,
+            timeout: args.timeout,
+            verbose: args.verbose,
+            dry_run: false,
+        });
+        let _ = completed;
+
+        // Did anything the forge can see actually change?
+        let after = progress_of(db, &feature_id);
+        if before == after {
+            let count = stalls.entry(feature_id.clone()).or_insert(0);
+            *count += 1;
+            println!("[loop] no observable progress on {} ({}/{})", feature_id, count, args.max_stalls);
+            if *count >= args.max_stalls {
+                println!("[loop] giving up on {} after {} stalled attempts", feature_id, count);
+                skip.insert(feature_id.clone());
+            }
+        } else {
+            stalls.remove(&feature_id);
+            println!("[loop] {} advanced", feature_id);
+        }
+    }
+
+    if !skip.is_empty() {
+        println!("\nStalled features (skipped): {}", skip.iter().cloned().collect::<Vec<_>>().join(", "));
+        println!("Inspect with: forgectl check-merge-ready <id>");
+    }
+    false
 }
 
 // --- Feature context interpolation ---
@@ -1275,7 +1501,7 @@ steps:
     fn flow_auto_rejects_an_unknown_vendor() {
         let mut db = Database::new();
         register_test_flow(&mut db);
-        let dirty = run_flow_auto(&mut db, Path::new("unused.db"), "test-flow", "nope", 5, 10, false, None);
+        let dirty = run_flow_auto(&mut db, Path::new("unused.db"), "test-flow", &AutoOptions { max_steps: 5, timeout: 10, ..AutoOptions::new("nope") });
         assert!(!dirty);
         assert!(db.flow_executions.is_empty(), "should not start an execution it cannot drive");
     }
@@ -1293,7 +1519,7 @@ steps:
         // deep-research, whose text reply then ends the flow.
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
-        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 10, 30, false, None);
+        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", &AutoOptions { max_steps: 10, timeout: 30, ..AutoOptions::new("fake") });
         assert!(dirty);
 
         let exec = db.flow_executions.values().next().unwrap();
@@ -1320,7 +1546,7 @@ steps:
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
         // One step only: the flow needs two, so it must stop unfinished.
-        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false, None);
+        run_flow_auto(&mut db, &db_path, "test-flow", &AutoOptions { max_steps: 1, timeout: 30, ..AutoOptions::new("fake") });
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done, "should have stopped before completing");
         assert_eq!(exec.state.executed.len(), 1);
@@ -1339,12 +1565,12 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
-        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false, None);
+        run_flow_auto(&mut db, &db_path, "test-flow", &AutoOptions { max_steps: 1, timeout: 30, ..AutoOptions::new("fake") });
         let exec_id = db.flow_executions.keys().next().unwrap().clone();
         assert!(!db.flow_executions[&exec_id].state.done);
 
         // Resume by execution id rather than flow id — no second execution.
-        run_flow_auto(&mut db, &db_path, &exec_id, "fake", 10, 30, false, None);
+        run_flow_auto(&mut db, &db_path, &exec_id, &AutoOptions { max_steps: 10, timeout: 30, ..AutoOptions::new("fake") });
         assert_eq!(db.flow_executions.len(), 1, "resuming must not start a new execution");
         assert!(db.flow_executions[&exec_id].state.done);
 
@@ -1363,7 +1589,7 @@ steps:
         // First step expects JSON; this vendor returns prose.
         echo_vendor(&mut db, "fake", "I am not JSON");
 
-        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 5, 30, false, None);
+        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", &AutoOptions { max_steps: 5, timeout: 30, ..AutoOptions::new("fake") });
         assert!(!dirty, "a reply the step cannot parse is a failure");
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done);
@@ -1383,7 +1609,7 @@ steps:
         db.vendor_register("broken", "sh", vec!["-c".into(), "exit 7".into()], PromptDelivery::Stdin, VendorOutput::Text, None)
             .unwrap();
 
-        run_flow_auto(&mut db, &db_path, "test-flow", "broken", 5, 30, false, None);
+        run_flow_auto(&mut db, &db_path, "test-flow", &AutoOptions { max_steps: 5, timeout: 30, ..AutoOptions::new("broken") });
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done, "a failing vendor must not complete the flow");
         assert!(exec.state.executed.is_empty());
@@ -1483,7 +1709,8 @@ steps:
 
         let base = || WorkArgs {
             vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
-            forge: "forgectl".into(), max_steps: 5, timeout: 10, verbose: false, dry_run: false,
+            forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 10,
+            verbose: false, dry_run: false,
         };
         let p = Path::new("unused.db");
 
@@ -1501,7 +1728,8 @@ steps:
         // No features at all, so select_next finds nothing.
         let dirty = run_work(&mut db, Path::new("unused.db"), WorkArgs {
             vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
-            forge: "forgectl".into(), max_steps: 5, timeout: 10, verbose: false, dry_run: false,
+            forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 10,
+            verbose: false, dry_run: false,
         });
         assert!(!dirty);
         assert!(db.flow_executions.is_empty());
@@ -1540,7 +1768,7 @@ steps:
 
         let dirty = run_work(&mut db, &db_path, WorkArgs {
             vendor: "echoer".into(), flow: "workflow".into(), feature: Some("auth".into()),
-            sync: false, forge: "forgectl".into(), max_steps: 5, timeout: 30,
+            sync: false, forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 30,
             verbose: false, dry_run: false,
         });
         assert!(dirty);
@@ -1573,7 +1801,8 @@ steps:
 
         let dirty = run_work(&mut db, &db_path, WorkArgs {
             vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
-            forge: "forgectl".into(), max_steps: 5, timeout: 30, verbose: false, dry_run: false,
+            forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 30,
+            verbose: false, dry_run: false,
         });
         assert!(dirty);
         assert!(db.flow_executions.values().next().unwrap().state.done);
@@ -1592,11 +1821,137 @@ steps:
 
         let dirty = run_work(&mut db, Path::new("unused.db"), WorkArgs {
             vendor: "boom".into(), flow: "test-flow".into(), feature: Some("auth".into()),
-            sync: false, forge: "forgectl".into(), max_steps: 5, timeout: 10,
+            sync: false, forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 10,
             verbose: false, dry_run: true,
         });
         assert!(!dirty);
         assert!(db.flow_executions.is_empty(), "dry run must not start an execution");
+    }
+
+    // --- The autonomous loop ---
+
+    fn loop_args(vendor: &str, flow: &str) -> LoopArgs {
+        LoopArgs {
+            vendor: vendor.into(),
+            flow: flow.into(),
+            // A forge that does nothing, so --sync inside the loop is inert and
+            // these tests never shell out to a real binary.
+            forge: "true".into(),
+            max_iterations: 3,
+            worktree: false,
+            max_steps: 5,
+            timeout: 30,
+            verbose: false,
+            max_stalls: 2,
+        }
+    }
+
+    #[test]
+    fn loop_rejects_an_unknown_vendor_or_flow() {
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", "hi");
+        let p = Path::new("unused.db");
+
+        run_loop(&mut db, p, LoopArgs { vendor: "nope".into(), ..loop_args("v", "test-flow") });
+        run_loop(&mut db, p, LoopArgs { flow: "nope".into(), ..loop_args("v", "test-flow") });
+        assert!(db.flow_executions.is_empty(), "nothing should run on a bad reference");
+    }
+
+    #[test]
+    fn loop_exits_immediately_when_the_forge_is_idle() {
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", "hi");
+        // No features at all, so there is nothing to select.
+        run_loop(&mut db, Path::new("unused.db"), loop_args("v", "test-flow"));
+        assert!(db.flow_executions.is_empty());
+    }
+
+    /// The important safety property: a feature the agent cannot move must not
+    /// be retried forever. `--forge true` means no sync ever changes anything,
+    /// so every iteration is a stall by construction.
+    #[test]
+    fn loop_gives_up_on_a_feature_that_never_progresses() {
+        let dir = std::env::temp_dir().join("workctl-loop-stall-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("stall.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear();
+        db.add_feature(f);
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        // Budget of 10 iterations, but it should stop after 2 stalls.
+        run_loop(&mut db, &db_path, LoopArgs {
+            max_iterations: 10,
+            max_stalls: 2,
+            ..loop_args("v", "test-flow")
+        });
+
+        // Two attempts, then the feature is skipped and the loop goes idle.
+        assert_eq!(db.flow_executions.len(), 2,
+            "should have stopped after max_stalls attempts, not run all 10");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loop_respects_the_iteration_budget() {
+        let dir = std::env::temp_dir().join("workctl-loop-budget-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("budget.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear();
+        db.add_feature(f);
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        // A stall budget above the iteration budget, so iterations bind first.
+        run_loop(&mut db, &db_path, LoopArgs {
+            max_iterations: 1,
+            max_stalls: 99,
+            ..loop_args("v", "test-flow")
+        });
+        assert_eq!(db.flow_executions.len(), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Progress is judged from what the forge records, never from the agent.
+    #[test]
+    fn progress_tracks_forge_observable_state_only() {
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        let before = progress_of(&db, "auth").unwrap();
+
+        // A CI result the forge observed is progress.
+        db.features.get_mut("auth").unwrap().ci_checks_green = true;
+        assert!(before != progress_of(&db, "auth").unwrap());
+
+        // A field the forge does not gate on is not.
+        let mid = progress_of(&db, "auth").unwrap();
+        db.features.get_mut("auth").unwrap().problem = "reworded by a human".to_string();
+        assert!(mid == progress_of(&db, "auth").unwrap());
+
+        assert!(progress_of(&db, "no-such-feature").is_none());
+    }
+
+    #[test]
+    fn ensure_worktree_reports_a_forge_that_cannot_run() {
+        let err = ensure_worktree("forge-no-such-binary-xyz", Path::new("x.db"), "feat").unwrap_err();
+        assert!(err.contains("could not run"), "got: {}", err);
+    }
+
+    #[test]
+    fn ensure_worktree_reports_when_no_worktree_appears() {
+        // `true` exits 0 but prints nothing, so no path can be parsed.
+        let err = ensure_worktree("true", Path::new("x.db"), "feat").unwrap_err();
+        assert!(err.contains("no worktree"), "got: {}", err);
     }
 
     #[test]
