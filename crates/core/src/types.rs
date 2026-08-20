@@ -166,8 +166,16 @@ pub struct SandboxConfig {
     /// sandbox is configured.
     pub image: String,
     /// Extra flags for `docker run`, inserted before the image. Use for
-    /// resource limits, `--network none`, credential mounts, and the like.
+    /// resource limits, `--network none`, and the like.
     pub docker_args: Vec<String>,
+    /// Environment variable **names** forwarded from the host into the
+    /// container — how an agent receives its credentials.
+    ///
+    /// Names only, never values: `docker run -e NAME` passes the host's value
+    /// at run time, so the secret is read from the caller's environment and
+    /// never written into the database.
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 impl SandboxConfig {

@@ -269,6 +269,11 @@ enum SandboxCommands {
         /// Extra `docker run` flag, repeatable (e.g. --arg=--network=none)
         #[arg(long = "arg", allow_hyphen_values = true)]
         docker_args: Vec<String>,
+        /// Environment variable NAME to forward from the host, repeatable.
+        /// Names only — the value is read from your environment at run time and
+        /// never stored (e.g. --env ANTHROPIC_API_KEY)
+        #[arg(long = "env")]
+        env: Vec<String>,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {
@@ -480,6 +485,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 println!("Vendor not found: {}", id);
                 return false;
             };
+            let redact_names = db.sandbox.env.clone();
             println!("Invoking {} ...", vendor.binary);
             match forge_agent::invoke(vendor, &prompt, &forge_agent::InvokeOptions::with_timeout(Duration::from_secs(timeout))) {
                 Ok(run) if run.timed_out => {
@@ -487,7 +493,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 }
                 Ok(run) => {
                     println!("--- reply ({:.1}s) ---", run.duration.as_secs_f64());
-                    println!("{}", run.reply);
+                    println!("{}", redact_secrets(&run.reply, &redact_names));
                     if !run.stderr.trim().is_empty() {
                         println!("--- stderr ---\n{}", run.stderr.trim());
                     }
@@ -664,6 +670,7 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
         cwd: opts.cwd.clone(),
         sandbox: opts.sandbox.clone(),
     };
+    let redact_names = db.sandbox.env.clone();
     let mut steps = 0;
 
     loop {
@@ -713,13 +720,16 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
             return true;
         }
 
+        // Redact before printing or persisting: the execution log keeps replies
+        // verbatim, so an echoed credential would be stored in plaintext.
+        let reply = redact_secrets(&run.reply, &redact_names);
         if verbose {
-            println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), run.reply);
+            println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), reply);
         } else {
-            println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), first_line(&run.reply, 100));
+            println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), first_line(&reply, 100));
         }
 
-        match db.flow_advance(&exec_id, &run.reply) {
+        match db.flow_advance(&exec_id, &reply) {
             Ok(Some(next)) => println!("-> {}", next),
             Ok(None) => println!("-> done"),
             Err(e) => {
@@ -801,6 +811,12 @@ fn docker_wrapper(
         "-v".into(), format!("{}:{}", gitdir, gitdir),
         "-w".into(), workdir,
     ];
+    // `-e NAME` with no value forwards the host's value at run time, so
+    // credentials stay in the caller's environment rather than the database.
+    for name in &config.env {
+        argv.push("-e".into());
+        argv.push(name.clone());
+    }
     argv.extend(config.docker_args.iter().cloned());
     argv.push(config.image.clone());
     argv.push(forge_agent::CMD_PLACEHOLDER.to_string());
@@ -823,6 +839,46 @@ fn git_common_dir(workdir: &str) -> Result<String, String> {
         return Err(format!("no git directory found for {}", workdir));
     }
     Ok(dir)
+}
+
+/// Values shorter than this are not redacted: replacing a one- or two-character
+/// value would mangle ordinary text far more often than it would hide a secret.
+const MIN_REDACTABLE_SECRET: usize = 8;
+
+/// Replace forwarded credential values with a placeholder.
+///
+/// Flow executions persist agent replies verbatim, so an agent that echoes a
+/// credential — deliberately, in a stack trace, or by dumping its environment —
+/// writes it into the database in plaintext. The values are known here, so they
+/// can be removed before anything is stored.
+fn redact_secrets(text: &str, env_names: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in env_names {
+        let Some(value) = std::env::var_os(name.as_str()) else { continue };
+        let Some(value) = value.to_str() else { continue };
+        if value.len() < MIN_REDACTABLE_SECRET {
+            continue;
+        }
+        if out.contains(value) {
+            out = out.replace(value, &format!("[redacted:{}]", name));
+        }
+    }
+    out
+}
+
+/// Warn about forwarded variables that are unset on the host.
+///
+/// `docker run -e NAME` for an unset variable silently passes nothing, and the
+/// agent then fails inside the container with an authentication error that says
+/// nothing about the real cause.
+fn report_unset_env(names: &[String]) {
+    let missing: Vec<&String> = names.iter()
+        .filter(|n| std::env::var_os(n.as_str()).is_none())
+        .collect();
+    if !missing.is_empty() {
+        println!("  Warning: unset in this environment, so nothing will be forwarded: {}",
+            missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+    }
 }
 
 /// Decide the sandbox for a run, refusing to proceed unconfined by default.
@@ -849,6 +905,7 @@ fn sandbox_for(
     let Some(workdir) = workdir else {
         return Err("a sandbox needs a working directory; --no-worktree cannot be sandboxed".to_string());
     };
+    report_unset_env(&db.sandbox.env);
     docker_wrapper(&db.sandbox, workdir).map(Some)
 }
 
@@ -912,6 +969,7 @@ fn run_batch(
     if items.is_empty() {
         return Vec::new();
     }
+    let redact_names = db.sandbox.env.clone();
     if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
 
     println!("[batch] {} feature(s) in flight: {}", items.len(),
@@ -983,12 +1041,13 @@ fn run_batch(
                     continue;
                 }
             };
+            let reply = redact_secrets(&run.reply, &redact_names);
             if args.verbose {
-                println!("[batch] --- reply from {} ({:.1}s) ---\n{}", id, run.duration.as_secs_f64(), run.reply);
+                println!("[batch] --- reply from {} ({:.1}s) ---\n{}", id, run.duration.as_secs_f64(), reply);
             } else {
-                println!("[batch] {} ({:.1}s): {}", id, run.duration.as_secs_f64(), first_line(&run.reply, 80));
+                println!("[batch] {} ({:.1}s): {}", id, run.duration.as_secs_f64(), first_line(&reply, 80));
             }
-            match db.flow_advance(&exec_id, &run.reply) {
+            match db.flow_advance(&exec_id, &reply) {
                 Ok(Some(next)) => println!("[batch] {} -> {}", id, next),
                 Ok(None) => { println!("[batch] {} -> done", id); items[idx].finished = true; }
                 Err(e) => {
@@ -1565,14 +1624,26 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
 
 fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
     match command {
-        SandboxCommands::Set { image, docker_args } => {
-            db.sandbox = forge_core::SandboxConfig { image, docker_args };
+        SandboxCommands::Set { image, docker_args, env } => {
+            // Storing a secret in the database would persist it in plaintext and
+            // leak it to anyone who can read the file. Names only.
+            if let Some(bad) = env.iter().find(|e| e.contains('=')) {
+                println!("Error: --env takes a NAME, not NAME=value (got {:?}).", bad);
+                println!("The host's value is forwarded at run time, so the secret is never stored.");
+                println!("To set a literal value anyway: --arg=-e --arg={}", bad);
+                return false;
+            }
+            db.sandbox = forge_core::SandboxConfig { image, docker_args, env };
             println!("Sandbox image: {}", db.sandbox.image);
             if !db.sandbox.docker_args.is_empty() {
                 println!("Extra flags:   {}", db.sandbox.docker_args.join(" "));
             }
-            println!("\nThe image must contain the agent CLI — a host-installed binary");
-            println!("will not run inside a stock image.");
+            if !db.sandbox.env.is_empty() {
+                println!("Forwarded env: {}", db.sandbox.env.join(", "));
+                report_unset_env(&db.sandbox.env);
+            }
+            println!("\nThe image must contain the agent CLI. See docker/agent.Dockerfile");
+            println!("for a reference image; you are expected to supply your own.");
             true
         }
 
@@ -1585,6 +1656,10 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
             println!("Image:       {}", db.sandbox.image);
             if !db.sandbox.docker_args.is_empty() {
                 println!("Extra flags: {}", db.sandbox.docker_args.join(" "));
+            }
+            if !db.sandbox.env.is_empty() {
+                println!("Forwarded env: {}", db.sandbox.env.join(", "));
+                report_unset_env(&db.sandbox.env);
             }
             if let Some(dir) = workdir {
                 match docker_wrapper(&db.sandbox, &dir) {
@@ -2479,7 +2554,11 @@ steps:
     // --- Sandbox enforcement ---
 
     fn docker_sandbox(image: &str) -> forge_core::SandboxConfig {
-        forge_core::SandboxConfig { image: image.into(), docker_args: Vec::new() }
+        forge_core::SandboxConfig {
+            image: image.into(),
+            docker_args: Vec::new(),
+            env: Vec::new(),
+        }
     }
 
     /// The core guarantee: with no image configured, an agent does not run.
@@ -2548,6 +2627,7 @@ steps:
         let config = forge_core::SandboxConfig {
             image: "agent:1".into(),
             docker_args: vec!["--network".into(), "none".into()],
+            env: Vec::new(),
         };
         let argv = docker_wrapper(&config, &wt).unwrap();
         let image_at = argv.iter().position(|a| a == "agent:1").unwrap();
@@ -2569,11 +2649,82 @@ steps:
         assert!(docker_wrapper(&docker_sandbox("agent:1"), Path::new("/no/such/dir/xyz")).is_err());
     }
 
+    /// Credentials reach the agent as forwarded names, so `docker run -e NAME`
+    /// picks up the host's value and the secret is never stored.
+    #[test]
+    fn forwarded_env_names_appear_as_bare_e_flags() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-env-test");
+        let config = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            docker_args: Vec::new(),
+            env: vec!["ANTHROPIC_API_KEY".into(), "OPENAI_API_KEY".into()],
+        };
+        let argv = docker_wrapper(&config, &wt).unwrap();
+
+        for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+            let at = argv.iter().position(|a| a == name)
+                .unwrap_or_else(|| panic!("{} not forwarded: {:?}", name, argv));
+            assert_eq!(argv[at - 1], "-e", "{} must follow a -e flag", name);
+            // A bare name, never NAME=value: no secret in the command line.
+            assert!(!argv[at].contains('='), "a value leaked into the argv: {}", argv[at]);
+        }
+        let image_at = argv.iter().position(|a| a == "agent:1").unwrap();
+        let env_at = argv.iter().position(|a| a == "ANTHROPIC_API_KEY").unwrap();
+        assert!(env_at < image_at, "env flags must precede the image: {:?}", argv);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Flow executions persist replies verbatim, so an echoed credential would
+    /// otherwise be written to the database in plaintext.
+    #[test]
+    fn an_echoed_credential_is_redacted_before_it_is_stored() {
+        // SAFETY: single-threaded within this test; the value is not a real secret.
+        unsafe { std::env::set_var("WORKCTL_TEST_SECRET", "sk-not-a-real-secret-1234") };
+        let names = vec!["WORKCTL_TEST_SECRET".to_string()];
+
+        let reply = "auth ok using sk-not-a-real-secret-1234 for the call";
+        let out = redact_secrets(reply, &names);
+        assert!(!out.contains("sk-not-a-real-secret-1234"), "secret survived: {}", out);
+        assert!(out.contains("[redacted:WORKCTL_TEST_SECRET]"), "got: {}", out);
+
+        unsafe { std::env::remove_var("WORKCTL_TEST_SECRET") };
+    }
+
+    #[test]
+    fn redaction_leaves_ordinary_text_alone() {
+        assert_eq!(redact_secrets("nothing to hide", &["NOT_SET_ANYWHERE".into()]), "nothing to hide");
+        assert_eq!(redact_secrets("plain", &[]), "plain");
+    }
+
+    /// A very short value would match ordinary text constantly, mangling replies
+    /// far more often than it would hide anything.
+    #[test]
+    fn redaction_skips_values_too_short_to_be_secrets() {
+        unsafe { std::env::set_var("WORKCTL_TEST_SHORT", "ab") };
+        let out = redact_secrets("a table about absolutes", &["WORKCTL_TEST_SHORT".into()]);
+        assert_eq!(out, "a table about absolutes");
+        unsafe { std::env::remove_var("WORKCTL_TEST_SHORT") };
+    }
+
+    /// A value passed to --env would be written to the database in plaintext.
+    #[test]
+    fn set_refuses_an_env_value_and_points_at_the_alternative() {
+        let mut db = Database::new();
+        let dirty = execute_sandbox(&mut db, SandboxCommands::Set {
+            image: "agent:1".into(),
+            docker_args: Vec::new(),
+            env: vec!["ANTHROPIC_API_KEY=sk-secret".into()],
+        });
+        assert!(!dirty, "a secret must not be stored");
+        assert!(!db.sandbox.is_configured());
+    }
+
     #[test]
     fn set_then_clear_round_trips() {
         let mut db = Database::new();
         assert!(execute_sandbox(&mut db, SandboxCommands::Set {
-            image: "agent:1".into(), docker_args: vec!["--network".into()],
+            image: "agent:1".into(), docker_args: vec!["--network".into()], env: Vec::new(),
         }));
         assert!(db.sandbox.is_configured());
         assert!(execute_sandbox(&mut db, SandboxCommands::Clear));
@@ -2591,12 +2742,14 @@ steps:
         db.sandbox = forge_core::SandboxConfig {
             image: "agent:1".into(),
             docker_args: vec!["--memory".into(), "2g".into()],
+            env: vec!["ANTHROPIC_API_KEY".into()],
         };
         db.save(&db_path).unwrap();
 
         let loaded = Database::load(&db_path).unwrap();
         assert_eq!(loaded.sandbox.image, "agent:1");
         assert_eq!(loaded.sandbox.docker_args, vec!["--memory", "2g"]);
+        assert_eq!(loaded.sandbox.env, vec!["ANTHROPIC_API_KEY"]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

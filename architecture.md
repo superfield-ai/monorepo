@@ -726,6 +726,28 @@ Only the worktree and the shared git directory are mounted; nothing else of the 
 
 Network is left intact by default — agents call model APIs. Add `--arg=--network=none` for flows that do not need it.
 
+### Credentials
+
+Agents receive credentials as forwarded environment **variable names**:
+
+```
+workctl sandbox set --image my-agent --env ANTHROPIC_API_KEY
+```
+
+`docker run -e NAME` with no value passes the host's value at run time, so the secret is read from the caller's environment and **never written into the database or baked into the image**. Passing `--env NAME=value` is refused for that reason, with a pointer to `--arg=-e --arg=NAME=value` for anyone who genuinely wants a literal.
+
+A forwarded name that is unset on the host is reported before the run. Docker silently forwards nothing in that case, and the agent then fails inside the container with an authentication error that says nothing about the real cause.
+
+**Replies are redacted before they are stored.** Flow executions persist agent output verbatim, so an agent that echoes a credential — deliberately, in a stack trace, or by dumping its environment — would write it into the database in plaintext. Known credential values are replaced with `[redacted:NAME]` first. Values shorter than 8 characters are skipped, since replacing those would mangle ordinary text more often than it would hide anything.
+
+### The image
+
+`docker/agent.Dockerfile` is a **reference, not the image to run**. The container is where the project's work happens, so it needs that project's toolchain — compilers, package managers, test runners — which a shared file cannot know. Copy it, add what the build needs, and point the sandbox at the result.
+
+The same image can serve the forge's CI and compliance commands, which keeps one definition of "the environment work happens in".
+
+Two details the reference file handles that are easy to miss: `git config --system --add safe.directory '*'`, because git refuses to operate on a repository owned by another user and that is exactly what a bind-mounted worktree looks like from inside a container; and a note that running as root means files written to the worktree are owned by root on the host, with `--arg=--user=…` as the fix.
+
 ### Verified containment
 
 A hostile vendor writing to an absolute path in the main checkout:

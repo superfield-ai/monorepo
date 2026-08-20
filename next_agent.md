@@ -183,10 +183,20 @@ That third result is the point: containment does not depend on the agent coopera
 
 **Current totals**: 181 tests, clippy warning-free. SCHEMA_VERSION is now 3.
 
+## Tenth session: the agent image and credentials
+
+36. **`docker/agent.Dockerfile` ships as a reference, not the image to run.** It carries node, git, and a pinned Claude Code, and says plainly that users are expected to copy it and add their project's toolchain. Two easy-to-miss details are handled: `git config --system --add safe.directory '*'` (git refuses to operate on a repo owned by another user, which is what a bind-mounted worktree looks like from inside a container), and a note that running as root makes worktree files root-owned on the host.
+
+37. **Credentials are forwarded environment variable NAMES**, never values: `workctl sandbox set --image X --env ANTHROPIC_API_KEY` emits `docker run -e ANTHROPIC_API_KEY`, so the host's value is read at run time and the secret never enters the database or the image. `--env NAME=value` is refused, pointing at `--arg` for anyone who really wants a literal. An unset name is reported before the run — Docker forwards nothing silently, and the agent then fails with an auth error that explains nothing.
+
+38. **Found and fixed a leak while verifying the above.** The sandbox config stores only the name, but *flow executions persist agent replies verbatim* — so a probe agent that echoed its credential wrote it straight into the database in plaintext. Replies are now redacted against known credential values before being printed or stored. Verified: the raw secret no longer appears anywhere in the DB, only `[redacted:NAME]`.
+
+**Current totals**: 187 tests, clippy warning-free. SCHEMA_VERSION is now 4.
+
 ## Known remaining work
 
-- **No agent image exists.** This is now the blocker for using a real agent under confinement: a host-installed `claude`/`opencode` will not run in a stock image, so someone must build one (agent CLI + its runtime + git + credential handling) and document it. The containment proofs above used `alpine` with a shell standing in for an agent. Note the same image could serve both the sandbox and the CI/compliance commands.
-- **Credentials are not passed into the container.** A real agent needs its API key or OAuth token. Decide whether that is an env var, a mounted config directory, or a credential helper — and remember anything mounted is reachable by the agent.
+- **The reference image has never run a real agent.** Containment and env forwarding were proved with `alpine` and a shell standing in for an agent. Nobody has built `docker/agent.Dockerfile` and driven a genuine `claude` run through it end to end — that is the obvious next check.
+- **Redaction only covers values the harness knows.** A secret the agent reads from a mounted file, or derives, is still stored verbatim in the execution log.
 
 ## Important constraints
 
