@@ -206,6 +206,10 @@ enum Commands {
     SetComplianceCommand { command: String },
     /// Show the current compliance command
     ShowComplianceCommand,
+    /// Set the trunk branch (default: main) worktrees/merge/sync target
+    SetDefaultBranch { branch: String },
+    /// Show the effective trunk branch (main if unset)
+    ShowDefaultBranch,
 }
 
 // --- Command execution ---
@@ -785,13 +789,14 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 println!("{}: worktree already exists for branch '{}'", id, f.branch_name);
                 return false;
             }
+            let trunk = db.effective_default_branch();
             if forge_git::git_branch_exists(&f.branch_name) {
-                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, "main") {
+                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
                     println!("{}: failed to create worktree", id);
                     return false;
                 }
             } else {
-                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, "main") {
+                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
                     println!("{}: failed to create worktree + branch", id);
                     return false;
                 }
@@ -927,22 +932,23 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 Some(f) => f.branch_name.clone(),
                 None => { println!("Feature {} not found", id); return false; }
             };
+            let trunk = db.effective_default_branch().to_string();
             let current = forge_git::git_current_branch().unwrap_or_default();
-            if current != "main" {
-                let r = forge_git::run("git", &["checkout", "main"]);
-                if !r.exit_ok { println!("Failed to checkout main: {}", r.stderr); return false; }
+            if current != trunk {
+                let r = forge_git::run("git", &["checkout", &trunk]);
+                if !r.exit_ok { println!("Failed to checkout {}: {}", trunk, r.stderr); return false; }
             }
             let r = forge_git::run("git", &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)]);
             if !r.exit_ok {
                 println!("Merge failed: {}", r.stderr);
-                if current != "main" { let _ = forge_git::run("git", &["checkout", &current]); }
+                if current != trunk { let _ = forge_git::run("git", &["checkout", &current]); }
                 return false;
             }
             if let Some(f) = db.features.get_mut(&id) {
                 f.status = FeatureStatus::Merged;
             }
             let _ = forge_git::run("git", &["branch", "-d", &branch]);
-            println!("Merged {} ({}) into main. Branch deleted.", id, branch);
+            println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
             true
         }
 
@@ -1143,11 +1149,12 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                         println!("  attempting rebase...");
                         let f = match db.features.get(&id) { Some(f) => f, None => continue };
                         let branch = f.branch_name.clone();
+                        let trunk = db.effective_default_branch().to_string();
                         let r = forge_git::run("git", &["checkout", &branch]);
                         if r.exit_ok {
-                            let r2 = forge_git::run("git", &["rebase", "main"]);
+                            let r2 = forge_git::run("git", &["rebase", &trunk]);
                             if !r2.exit_ok { let _ = forge_git::run("git", &["rebase", "--abort"]); }
-                            let _ = forge_git::run("git", &["checkout", "main"]);
+                            let _ = forge_git::run("git", &["checkout", &trunk]);
                         }
                     }
                     _ => println!("  no auto-remediation for: {}", reason),
@@ -1243,6 +1250,15 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             } else {
                 println!("{}", db.compliance_command);
             }
+            false
+        }
+        Commands::SetDefaultBranch { branch } => {
+            db.default_branch = branch;
+            println!("Default branch set to {}.", db.effective_default_branch());
+            true
+        }
+        Commands::ShowDefaultBranch => {
+            println!("{}", db.effective_default_branch());
             false
         }
     }
@@ -1576,6 +1592,15 @@ mod tests {
         assert!(db.compliance_command.is_empty());
         execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() });
         assert_eq!(db.compliance_command, "make lint");
+    }
+
+    #[test]
+    fn cmd_set_default_branch() {
+        let mut db = Database::new();
+        assert_eq!(db.effective_default_branch(), "main");
+        let dirty = execute_command(&mut db, Commands::SetDefaultBranch { branch: "master".to_string() });
+        assert!(dirty);
+        assert_eq!(db.effective_default_branch(), "master");
     }
 
     #[test]

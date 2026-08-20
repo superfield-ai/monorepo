@@ -16,9 +16,10 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     }
 
     let sha = forge_git::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
-    let merged = forge_git::git_is_ancestor(&branch, "main");
-    let ahead = forge_git::git_branch_ahead(&branch, "main");
-    let behind = forge_git::git_branch_behind(&branch, "main") > 0;
+    let trunk = db.effective_default_branch().to_string();
+    let merged = forge_git::git_is_ancestor(&branch, &trunk);
+    let ahead = forge_git::git_branch_ahead(&branch, &trunk);
+    let behind = forge_git::git_branch_behind(&branch, &trunk) > 0;
     let mergeable = if merged {
         true
     } else {
@@ -56,6 +57,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         .get(feature_id)
         .ok_or_else(|| format!("feature {} not found", feature_id))?;
     let branch = f.branch_name.clone();
+    let trunk = db.effective_default_branch().to_string();
 
     if !forge_git::git_branch_exists(&branch) {
         return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
@@ -73,7 +75,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 return Err(format!("failed to checkout {}", branch));
             }
             let ci = forge_ci::run_ci_script(&ci_command);
-            let _ = forge_git::git_checkout("main");
+            let _ = forge_git::git_checkout(&trunk);
             ci
         }
     };
