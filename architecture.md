@@ -501,7 +501,7 @@ Vendors are **user-registered configs, not hardcoded integrations** — the same
 |---|---|---|
 | `workctl vendor preset` | no | List built-in presets |
 | `workctl vendor preset <id> [--as-id <id>]` | yes | Register from a preset |
-| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>]` | yes | Register manually |
+| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>] [--error-field <f>]` | yes | Register manually |
 | `workctl vendor list` / `show <id>` | no | Inspect registrations |
 | `workctl vendor delete <id>` | yes | Remove a vendor |
 | `workctl vendor invoke <id> --prompt <p> [--timeout <s>]` | no | One-off call, to check a registration |
@@ -525,11 +525,28 @@ A non-zero exit is treated as an error rather than a reply — agent CLIs report
 
 | Preset | Command | Confidence |
 |---|---|---|
-| `claude` | `claude --bare -p {prompt} --output-format json` → `.result` | Verified against Claude Code docs |
-| `codex` | `codex exec {prompt}` → text | **Unverified** — confirm against your installed CLI |
-| `opencode` | `opencode run {prompt}` → text | **Unverified** — confirm against your installed CLI |
+| `claude` | `claude -p {prompt} --output-format json` → `.result`, error `.is_error` | **Verified** — ran a real flow end to end |
+| `opencode` | `opencode run --auto {prompt}` → text | **Verified** — ran a real flow end to end |
+| `codex` | `codex exec --skip-git-repo-check {prompt}` → text | **Partly verified** — see below |
 
-Unverified presets are best-effort defaults, flagged as such when installed. Flags drift between versions; a wrong one surfaces as a spawn failure or an empty reply. Check with `workctl vendor invoke <id> --prompt 'say hello'`, then re-register if they differ.
+Confidence is recorded per preset and shown when listing or installing one:
+
+- **Verified** — run against the real CLI, reply extracted correctly end to end.
+- **Partly verified** — subcommand and output plumbing checked, but a successful reply was not observed (e.g. the account was out of credits).
+- **Unverified** — best-effort defaults, never run.
+
+Notes from verifying these against the installed CLIs:
+
+- The `claude` preset deliberately omits `--bare`. It skips hook/plugin/MCP discovery, which is desirable unattended, but requires `ANTHROPIC_API_KEY` and so breaks the common OAuth login. Add it yourself for API-key setups.
+- `opencode run` needs `--auto` to approve permissions unattended, or a run can block.
+- `codex exec` sends its banner, model info, and logs to **stderr**, leaving stdout as the final message. Failures (including usage limits) exit non-zero, so the exit-code check catches them.
+- **Both `codex --json` and `opencode --format json` emit JSONL event streams, not a single object.** Do not point `--output json` at them; use text.
+
+Antigravity has no preset — its headless invocation was not confirmed, and guessing flags would produce a spawn failure rather than a useful default. `vendor register` covers it.
+
+### In-band failures
+
+Some agent CLIs report failure inside their output while still exiting 0. A vendor may declare `--error-field <name>`: if that top-level JSON field is truthy, the run is an error even on a clean exit. The `claude` preset sets it to `is_error`. Without this, an error message would be fed into a flow as though it were a model reply — the failure mode that makes an autonomous loop untrustworthy.
 
 ### Running a flow autonomously
 
@@ -543,6 +560,38 @@ This closes the loop: build the current step's prompt (with skills injected) →
 - Passing an execution id instead of a flow id resumes that execution rather than starting a new one.
 - `--max-steps` is a runaway guard; hitting it stops the run and prints the resume command.
 - A vendor failure, a timeout, or a reply the step cannot use (e.g. prose for an `expect: json` step) stops the run and reports why. The failed step is **not** recorded as executed.
+
+## The forge/harness bridge: `workctl work`
+
+`flow auto` drives an agent, and the forge decides what to work on — `work` joins them.
+
+```
+workctl work --vendor <id> --flow <id> [--feature <id>] [--sync] [--dry-run]
+```
+
+1. **Select** — asks the forge via `select_next()`, or takes `--feature <id>`.
+2. **Bind** — substitutes `{{feature.*}}` placeholders in each step's prompt, so the agent receives the forge's decision as real context.
+3. **Run** — drives the flow through the vendor, exactly as `flow auto` does.
+4. **Observe** (`--sync`) — shells out to `forgectl sync-all <id>`, then reloads the DB.
+
+### Prompt placeholders
+
+| Placeholder | Value |
+|---|---|
+| `{{feature.id}}` `{{feature.problem}}` `{{feature.branch}}` | Identity |
+| `{{feature.status}}` `{{feature.kind}}` `{{feature.risk}}` | Classification |
+| `{{feature.handoff}}` | The agent handoff note |
+| `{{feature.criteria}}` `{{feature.test_plan}}` `{{feature.touchpoints}}` `{{feature.test_surfaces}}` `{{feature.dependencies}}` | Rendered as bullet lists; empty ones render `(none)` |
+
+An unknown placeholder, or any placeholder with no feature bound, is a **hard error before the agent is spawned**. A literal `{{feature.problem}}` reaching an agent would silently produce nonsense work.
+
+### Why the agent cannot report its own success
+
+`work` never writes feature status from the agent's reply. The forge derives state from **git and CI** — deterministic checks — so a model asserting "done" cannot move a feature. `--sync` asks the forge to re-observe reality instead.
+
+This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than calling `forge-git`/`forge-ci` directly — the harness stays free of those dependencies, and the forge remains the only thing that decides what is true.
+
+Because `forgectl sync-all` rewrites the DB file, `work --sync` reloads it afterwards and does **not** save its own in-memory copy, which would otherwise undo what the forge just wrote.
 
 ## Supervisor
 

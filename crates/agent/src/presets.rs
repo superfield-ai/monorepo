@@ -3,18 +3,34 @@
 //! Presets are a convenience, not a required path — every preset is just a
 //! `vendor register` the user could type themselves, and any field can be
 //! overridden by registering the vendor manually.
+//!
+//! Each preset records how thoroughly its invocation was actually checked; see
+//! [`Confidence`]. Flags drift between CLI versions, so a preset is a starting
+//! point, not a guarantee.
 
 use forge_core::{PromptDelivery, VendorOutput};
 
-/// How much we actually know about a preset's invocation.
+/// How thoroughly a preset's invocation has been checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confidence {
-    /// Flags confirmed against the vendor's own documentation.
+    /// Run against the real CLI: the reply was extracted correctly end to end.
     Verified,
-    /// Best-effort defaults. Likely close, but confirm against the installed
-    /// CLI — flags drift between versions, and a wrong flag surfaces as a
-    /// spawn failure or an empty reply.
+    /// The subcommand and output plumbing were checked against the real CLI,
+    /// but a successful reply could not be observed (e.g. the account was out
+    /// of credits). The shape is right; confirm on your own setup.
+    PartiallyVerified,
+    /// Best-effort defaults, never run. Confirm against your installed CLI.
     Unverified,
+}
+
+impl Confidence {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Confidence::Verified => "verified",
+            Confidence::PartiallyVerified => "partly verified",
+            Confidence::Unverified => "UNVERIFIED",
+        }
+    }
 }
 
 pub struct Preset {
@@ -24,6 +40,9 @@ pub struct Preset {
     pub prompt_delivery: PromptDelivery,
     /// `None` means plain text on stdout.
     pub json_field: Option<&'static str>,
+    /// Top-level JSON boolean that means "this run failed", checked in addition
+    /// to the exit code.
+    pub error_field: Option<&'static str>,
     pub confidence: Confidence,
     pub note: &'static str,
 }
@@ -39,40 +58,54 @@ impl Preset {
             None => VendorOutput::Text,
         }
     }
+
+    pub fn error_field(&self) -> Option<String> {
+        self.error_field.map(|f| f.to_string())
+    }
 }
 
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "claude",
         binary: "claude",
-        // `--bare` skips hook/skill/plugin/MCP auto-discovery, which is what you
-        // want for unattended runs. `-p` is print (headless) mode.
-        args: &["--bare", "-p", "{prompt}", "--output-format", "json"],
+        // `-p` is print (headless) mode. Deliberately no `--bare`: that skips
+        // hook/skill/plugin/MCP discovery but requires ANTHROPIC_API_KEY, so it
+        // breaks the common OAuth login. Add it yourself for API-key setups.
+        args: &["-p", "{prompt}", "--output-format", "json"],
         prompt_delivery: PromptDelivery::Arg,
         json_field: Some("result"),
+        error_field: Some("is_error"),
         confidence: Confidence::Verified,
-        note: "Claude Code. Needs ANTHROPIC_API_KEY under --bare. \
-               Add --model/--allowedTools/--permission-mode as your setup requires.",
+        note: "Claude Code. Add --model/--allowedTools/--permission-mode as your setup needs, \
+               or --bare (needs ANTHROPIC_API_KEY) to skip hook/plugin/MCP discovery.",
     },
     Preset {
         id: "codex",
         binary: "codex",
-        args: &["exec", "{prompt}"],
+        // `--skip-git-repo-check` keeps it usable outside a git repo. All the
+        // session chrome goes to stderr, so stdout is just the final message.
+        args: &["exec", "--skip-git-repo-check", "{prompt}"],
         prompt_delivery: PromptDelivery::Arg,
         json_field: None,
-        confidence: Confidence::Unverified,
-        note: "OpenAI Codex CLI. `codex exec` is the non-interactive subcommand; \
-               confirm against your installed version.",
+        error_field: None,
+        confidence: Confidence::PartiallyVerified,
+        note: "OpenAI Codex CLI. Confirmed: `exec` is non-interactive, banner/logs go to stderr, \
+               and failures exit non-zero. A successful reply was not observed (usage limit), so \
+               confirm stdout carries only the final message. Note --json emits JSONL events, not \
+               one object — do not point --output json at it. Add -s/--sandbox as your policy needs.",
     },
     Preset {
         id: "opencode",
         binary: "opencode",
-        args: &["run", "{prompt}"],
+        // `--auto` approves permissions unattended; without it a run can block.
+        args: &["run", "--auto", "{prompt}"],
         prompt_delivery: PromptDelivery::Arg,
         json_field: None,
-        confidence: Confidence::Unverified,
-        note: "OpenCode. `opencode run` is the non-interactive subcommand; \
-               confirm against your installed version.",
+        error_field: None,
+        confidence: Confidence::Verified,
+        note: "OpenCode. Verified: stdout is exactly the reply, logs go to stderr. \
+               --auto auto-approves permissions (dangerous but needed unattended); \
+               drop it if you want approval prompts. --format json emits JSONL events, not one object.",
     },
 ];
 
@@ -104,14 +137,44 @@ mod tests {
         }
     }
 
+    /// An error field only makes sense when the output is JSON to read it from.
     #[test]
-    fn claude_preset_matches_the_documented_headless_form() {
+    fn error_fields_only_appear_on_json_presets() {
+        for p in PRESETS {
+            if p.error_field.is_some() {
+                assert!(
+                    p.json_field.is_some(),
+                    "preset {} declares an error field but returns plain text",
+                    p.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_preset_matches_the_verified_headless_form() {
         let p = find("claude").unwrap();
         assert_eq!(p.binary, "claude");
         assert!(p.args.contains(&"-p"), "print mode is what makes it headless");
-        assert!(p.args.contains(&"--output-format"));
         assert_eq!(p.output(), VendorOutput::JsonField("result".to_string()));
-        assert_eq!(p.confidence, Confidence::Verified);
+        assert_eq!(p.error_field(), Some("is_error".to_string()));
+        // --bare would break OAuth logins; it is documented, not defaulted.
+        assert!(!p.args.contains(&"--bare"));
+    }
+
+    #[test]
+    fn opencode_preset_auto_approves_for_unattended_runs() {
+        let p = find("opencode").unwrap();
+        assert_eq!(p.args, &["run", "--auto", "{prompt}"]);
+        assert_eq!(p.output(), VendorOutput::Text);
+    }
+
+    #[test]
+    fn codex_preset_uses_the_exec_subcommand() {
+        let p = find("codex").unwrap();
+        assert_eq!(p.args[0], "exec");
+        // --json is JSONL, so text is the correct reading of stdout.
+        assert_eq!(p.output(), VendorOutput::Text);
     }
 
     #[test]

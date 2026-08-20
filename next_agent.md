@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 131 tests across all crates, 0 failures.
+- `cargo test --workspace` — 147 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -92,10 +92,32 @@ Verified end-to-end with a fake CLI mimicking Claude Code's JSON envelope: a two
 
 **Current totals**: 131 tests (64 core + 21 forgectl + 22 workctl + 18 agent + 6 supervisor), clippy warning-free.
 
+## Fourth session: presets verified live, and the forge/harness bridge
+
+16. **Verified the presets against the real CLIs** (they are installed on this machine), which changed all three:
+    - `opencode` — **verified**. Needs `--auto` or an unattended run can block on a permission prompt. stdout is exactly the reply.
+    - `codex` — **partly verified**. `exec` confirmed non-interactive; banner/logs go to stderr leaving stdout as the final message; failures exit non-zero. A successful reply could not be observed (account out of credits), hence a new `PartiallyVerified` confidence rather than overclaiming.
+    - `claude` — **verified**, and `--bare` was **removed** from the preset: it requires `ANTHROPIC_API_KEY` and breaks the common OAuth login. Documented as opt-in.
+    - Both `codex --json` and `opencode --format json` emit **JSONL event streams, not one object** — do not point `--output json` at them.
+
+17. **Caught an in-band failure mode.** Claude's JSON carries `is_error` independent of the reply. An agent reporting failure in-band while exiting 0 would have had its error text fed into a flow as a model reply. Vendors can now declare `--error-field`; a truthy value fails the run even on a clean exit. The `claude` preset sets it to `is_error`.
+
+18. **Built the bridge: `workctl work`.** Select (via the forge's `select_next`, or `--feature`) → bind `{{feature.*}}` placeholders into the prompt → run the flow through the vendor → optionally `--sync` to shell out to `forgectl sync-all` and reload.
+    - An unknown or unbound placeholder is a **hard error before spawning** — a literal `{{feature.problem}}` reaching an agent would produce nonsense work.
+    - **`work` never writes feature status from the agent's reply.** The forge derives state from git and CI, so a model claiming "done" cannot move a feature. This is the layering that makes the split worth having.
+    - `work --sync` does not save its own DB copy afterwards, since `forgectl` just rewrote the file.
+
+Verified live end to end in a throwaway git repo: the forge selected a `greet` feature, opencode received the bound context and **actually wrote a working `greet.py`**, and `forgectl sync-all` then independently confirmed it by running the real pytest suite (`ci=PASS`). Both binaries' tables survived the round trip.
+
+**Current totals**: 147 tests, clippy warning-free.
+
 ## Known remaining work
 
-- **Nothing connects `flow auto` to the forge plan yet.** `workctl run` supervises `forgectl auto-loop`, and `flow auto` drives an agent through a flow, but no flow yet consumes `forgectl select-next` output or writes results back as feature status changes. The obvious next step: a flow whose prompt embeds the selected feature's handoff, and a step that applies the agent's reply via `forgectl set-status` / `sync-all`. That is the last gap between "two working halves" and "an autonomous loop".
-- **`codex` and `opencode` presets are unverified.** Someone with those CLIs installed should confirm the flags and update `crates/agent/src/presets.rs`. Antigravity has no preset at all.
+- **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
+- **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
+- **`work` handles one feature at a time.** `forgectl select-batch` returns a primary plus speculative features, but `work` ignores that; there is no parallel worktree dispatch.
+- **Nothing yet closes the loop automatically.** `workctl run` supervises `forgectl auto-loop` (the forge's own tick), but no supervised loop calls `workctl work` repeatedly. Wiring `run` to alternate work/sync would make the system genuinely autonomous.
+- **`forgectl --acceptance-criteria` splits on commas**, so a criterion containing a comma is silently split into two. Seen while testing the bridge; it is a pre-existing `value_delimiter = ','` quirk in the forge CLI, not the harness.
 - **No streaming.** `flow auto` blocks until a vendor exits, so a long agent run shows nothing until it finishes. Claude Code's `--output-format stream-json` would allow live progress.
 - **No signal handler in the supervisor.** Relies on process-group sharing for Ctrl+C; a SIGKILL'd supervisor orphans its child. A real handler needs a signal crate, which conflicts with the no-system-dependencies constraint — worth revisiting if that constraint softens.
 - **`memory_limit_bytes` is not enforced.** Needs `setrlimit`/cgroups, i.e. `libc`. The field round-trips but does nothing.
