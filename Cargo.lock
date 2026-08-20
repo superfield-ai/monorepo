@@ -378,6 +378,7 @@ dependencies = [
  "forge-core",
  "forge-flow",
  "forge-supervisor",
+ "serde_json",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ The codebase ships **two binaries** with a deliberate split of concerns:
 | Binary | Role | Answers |
 |---|---|---|
 | `forgectl` (the **forge**) | Manages the plan: features, phases, releases, dependencies, selection, gates, worktree lifecycle. **Inference-agnostic** — it knows nothing about agents or models. | "What should be worked on next?" "Is this feature merge-ready?" |
-| `workctl` (the **harness**) | Drives the inference agent by spawning headless agent CLIs as subprocesses. Owns skills, flows, vendors, prompt injection, and supervision. | "What prompt do I send the agent now?" "What do I do with its response?" |
+| `workctl` (the **harness**) | Drives the inference agent by spawning headless agent CLIs as subprocesses. Owns flows, vendors, prompt injection, and supervision. A "skill" is just a flow, referenced by convention — see [Skills are flows](#skills-are-flows). | "What prompt do I send the agent now?" "What do I do with its response?" |
 
 `forgectl` tracks features, phases, and releases — modeling the Superfield planning and execution contract where 1 feature = 1 PR, phases are semantic human-readable groupings, and parallelization is derived from the dependency DAG.
 
@@ -27,7 +27,7 @@ Because the forge is inference-agnostic, it can be adopted at two independent le
 
 If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
 
-- **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl skill (a DB-stored prompt module injected into a flow) — see [Skills](#skills) below.
+- **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl "skill" (a registered flow, run — not spliced as text — wherever another flow references it) — see [Skills are flows](#skills-are-flows) below.
 - **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
 - **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
 
@@ -37,7 +37,7 @@ If the goal is unattended, end-to-end automation — a loop that selects work, d
 
 Adopting workctl is a different integration shape than standalone forgectl, and it comes with prep work the standalone modes above don't need:
 
-- **Skills are written as flow steps, not files.** workctl's skill system stores prompt modules in the DB and injects them into a flow's steps with `@skill:<id>` (see [Flow control](#flow-control) and [Skills](#skills) below) — it is not the same mechanism as a Claude Code skill directory. Bringing existing Claude Code skills into a workctl loop means porting their content into workctl skills, and porting the surrounding procedure into a flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
+- **A skill is a registered flow, not a file.** There's no separate skill type or directory — `@skill:<id>` in a step's prompt runs the flow registered under `<id>` to completion and splices in its output (see [Flow control](#flow-control) and [Skills are flows](#skills-are-flows) below). Bringing existing Claude Code skills into a workctl loop means porting their content into a registered flow (a single-step one, typically) and porting the surrounding procedure into flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
 - **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). None of the standalone modes above need this, since a human-supervised session isn't being run unattended.
 
 The earlier table maps onto this directly: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into; workctl is one specific harness, purpose-built to close that loop without a human, and it's the one that depends on forgectl's data model (`forge-core`) directly rather than shelling out.
@@ -56,7 +56,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-supervisor` | `crates/supervisor` | Supervises the auto-loop: spawn, backoff restart, tick timeout |
 | `forge-agent` | `crates/agent` | Spawns headless agent CLIs (Claude Code, Codex, …) and extracts replies |
 | `forgectl` | `src/lib.rs` | Forge CLI: features, phases, releases, CI, selection, worktrees, tick |
-| `workctl` | `workctl/src/main.rs` | Harness CLI: skills, flows, vendors, supervisor |
+| `workctl` | `workctl/src/main.rs` | Harness CLI: flows (skills included — see [Flow control](#flow-control)), vendors, supervisor |
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with two thin binaries over it: `forgectl` (`src/main.rs`) and its short alias `fctl` (`src/bin/fctl.rs`). Pointing two `[[bin]]` targets at the same `main.rs` would make cargo warn on every build and compile the test suite twice.
 
@@ -64,7 +64,13 @@ The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with two t
 
 ### Data flow between the binaries
 
-Both binaries read and write the **same database file** (`.forgectl.db` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `skills`, `vendors`, `flows`, and `flow_executions` tables. Because each process loads, mutates, and saves the whole DB, the two are not meant to run concurrently against one file.
+### Concurrent writers
+
+Every save rewrites the whole file, so a process that loaded a database, worked for a while, and then saved would silently discard anything another process wrote in between — and `workctl loop` holds one open for minutes.
+
+`load` records the file's (mtime, length); `save` refuses if that has changed, naming the reason. Readers are not blocked and no lock is held: the check turns a silent lost update into an error, which is what the "not meant to run concurrently" note previously left to good behaviour. A database that was never loaded, and a process saving repeatedly over its own writes, are both unaffected.
+
+Both binaries read and write the **same database file** (`.forgectl.db` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `vendors`, `flows`, and `flow_executions` tables (there is no separate `skills` table — a skill is just a flow, see [Skills are flows](#skills-are-flows)). Because each process loads, mutates, and saves the whole DB, the two are not meant to run concurrently against one file.
 
 ```
         ┌──────────┐   plan state    ┌──────────┐
@@ -75,7 +81,7 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
         ┌──────────┐                 │(forge-   │
         │ workctl  │ ───────────────▶│  core)   │
         │(harness) │◀─────────────── │          │
-        └──────────┘  skills, flows, └──────────┘
+        └──────────┘  flows,         └──────────┘
              │        vendors, executions
              ▼
    spawns headless agent CLIs
@@ -84,7 +90,7 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
 
 `forge-core` contains four modules:
 - `model` — enums: `FeatureStatus`, `GateVerdict`, `FeatureKind`
-- `types` — structs: `Feature`, `Phase`, `Release`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, etc.), skill types
+- `types` — structs: `Feature`, `Phase`, `Release`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, `RegisteredFlow`, `FlowVersion`, `FlowExecution`), governance types (`Budget`, `Spend`, `SpinCheckConfig`, `HaltReason`), `HumanFeedback`
 - `db` — `Database` struct, CRUD methods, persistence (bincode), sync bridge methods
 - `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
 - `conditions` — deterministic condition evaluation for flow branching
@@ -173,8 +179,8 @@ Database
   select_history:        Vec<SelectRecord>   // last N selections for spin detection
    remediation_attempts:  HashMap<String, u32>  // per-feature attempt counter
    vendors:               HashMap<String, RegisteredVendor> // headless agent CLIs
-   flows:                 HashMap<String, RegisteredFlow>  // YAML flow definitions
-   flow_executions:       HashMap<String, FlowExecution>   // running flow state
+   flows:                 HashMap<String, RegisteredFlow>  // flow definitions — a skill is just a flow, see Flow control
+   flow_executions:       HashMap<String, FlowExecution>   // running flow state — budget/spend/feedback live here too
    ci_command:            String              // shell command run for CI
   compliance_command:    String              // shell command for compliance gate
 ```
@@ -397,16 +403,27 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 `forge-flow` provides YAML-based control flow for stochastic/inference steps. The user defines a flow as YAML; `workctl` handles routing between steps; the inference agent simply responds to prompts. These commands live in `workctl`, not `forgectl`.
 
+A skill is just a flow, referenced by convention — see [Skills are flows](#skills-are-flows) below. There is no separate skill type, table, or command tree.
+
 ### Flow commands
 
 | Command | Mutates | Description |
 |---|---|---|
-| `workctl flow register <id> --file <yaml>` | yes | Register a flow from a YAML file |
+| `workctl flow register <id> --file <yaml>` | yes | Register a flow from a YAML file, as a new live version |
 | `workctl flow list` | no | List all registered flows |
 | `workctl flow show <id>` | no | Show a flow definition |
-| `workctl flow prompt <id>` | no | Print the current prompt for an execution, skills injected |
-| `workctl flow start <id>` | yes | Start or resume a flow execution, prints first prompt |
-| `workctl flow advance <id> --response <resp>` | yes | Feed agent response, evaluate conditions, route to next step |
+| `workctl flow prompt <id> [--vendor <v>]` | no | Print the current prompt for an execution; `@skill:` references are resolved (run to completion) only if `--vendor` is given |
+| `workctl flow start <id> [--vendor <v>] [start flags]` | yes | Start or resume a flow execution, prints first prompt |
+| `workctl flow advance <id> --response <resp> [--vendor <v>]` | yes | Feed agent response, evaluate conditions, route to next step |
+| `workctl flow auto <id> --vendor <v> [start flags]` | yes | Run a flow end to end automatically — see [Running a flow autonomously](#running-a-flow-autonomously) |
+| `workctl flow feedback <execution-id> --outcome ok\|bad [--note] [--by]` | yes | Record a human verdict on whether an execution succeeded — see [Human feedback](#human-feedback) |
+| `workctl flow versions <id>` | no | List a flow's versions (status, origin, note) — see [Versioning](#versioning) |
+| `workctl flow approve <id> --version <n>` | yes | Promote a pending draft version to live |
+| `workctl flow rollback <id> --version <n>` | yes | Reactivate a previously-live version |
+
+**Why `flow prompt`/`start`/`advance` only resolve `@skill:` references when `--vendor` is given.** Resolving a reference now means *running* the referenced flow to completion (see [Nested flow execution](#nested-flow-execution) below), not splicing in static text — that spends real time and, potentially, real money. These manual, single-step commands leave references as literal, unresolved `@skill:<id>` tokens unless a vendor is explicitly supplied to actually run them.
+
+"start flags" are the governance/rewrite flags shared by `flow start` and `flow auto` — `--budget-tokens`/`--budget-usd`, `--spin-check-vendor`/`--spin-check-every`, `--apply-to`/`--apply-var`/`--draft` — covered in [Governance](#governance) and [Agent-driven rewriting](#agent-driven-rewriting---apply-to).
 
 ### Flow YAML schema
 
@@ -443,19 +460,76 @@ Evaluated on the JSON response of the previous step:
 - `cond1 || cond2` — either true
 - `default:` — fallback when no branch matches
 
+### Skills are flows
+
+A skill used to be a separate type: an inert prompt fragment, stored in its own DB table, spliced verbatim into a flow step's prompt wherever `@skill:<id>` appeared. That distinction is gone. **A skill is just a flow, referenced by convention** — any registered flow can be pointed at with `@skill:<id>` from another flow's step. There is no separate `RegisteredSkill` type, no `skills` table, and no `workctl skill` command tree; `workctl flow register`/`list`/`show` is the only registration surface.
+
+The consequence that makes this more than a rename: referencing a flow now means *running* it, and running means spawning a vendor (I/O). `forge-core` is deliberately zero-I/O (see [Overview](#overview)), so this can't be the pure DB-layer string substitution the old skill injection was — it's a real recursive execution engine, living in `workctl` (`flow_engine.rs`), not `forge-core`. See [Nested flow execution](#nested-flow-execution) below.
+
+A `RegisteredFlow` gained `description`/`tags` (migrated from the old skill type, for discoverability) and an optional `vendor` field — a flow can name its own default vendor for when it's nest-run as a reference, overriding whatever vendor the referencing execution is using. Left unset, it inherits the caller's vendor.
+
+### Nested flow execution
+
+When a step's prompt contains `@skill:<id>`, `workctl` starts a fresh execution of flow `<id>`, drives it to completion (its own steps, its own branching, its own vendor calls), and splices its final output into the parent prompt at that position — the last executed step's `output` variable if it named one, otherwise its raw response. This is recursive: the nested flow's own steps go through the same resolution, so `A` referencing `B` referencing `A` is not a special case, just execution.
+
+**Self-reference and cycles are allowed on purpose.** There is no cycle detection and no depth limit as a product feature — an intentionally repeating flow (a loop that runs until some condition inside it says stop) is a supported shape, not a bug to guard against. What actually bounds such a flow is a budget, not structure — see [Governance](#governance) below.
+
+One narrow exception exists for stack safety, not as a cycle limit: resolving `@skill:` references happens on the Rust call stack, and a flow whose entire prompt is just a reference to itself can recurse without ever completing a vendor call — meaning no spend ever accumulates for the budget check to catch, before the process stack-overflows. A hard-coded depth valve (`MAX_RESOLVE_DEPTH = 200` in `flow_engine.rs`), far above any legitimate nesting, catches only this specific degenerate case. A flow that loops via its own branches within one execution — the realistic "loop that doesn't end" — is untouched by this and governed entirely by budget.
+
+A nested execution that ends **halted** (budget exhausted or judged stalled — see [Governance](#governance)) is not treated as a successful reference: its half-finished output is never spliced into the parent prompt. The whole containing run aborts instead, the same way a vendor error already aborts `flow auto` today.
+
+### Governance
+
+Two independent mechanisms bound a flow execution and everything it nest-runs — one hard, one soft.
+
+**Budget — the hard backstop.** Set once, on `flow start`/`flow auto`, with `--budget-tokens <n>` and/or `--budget-usd <f>`. Persisted on the *root* execution; every nested execution it triggers via `@skill:` shares that same wallet rather than getting its own, so a deeply nested loop can't dodge its parent's ceiling. Checked before every vendor call (`Database::flow_check_budget`); once exceeded, the execution halts with `BudgetExhausted` rather than making another call. Spend accumulates (`flow_record_spend`) after any vendor call that reports usage, via a vendor's optional `usage_tokens_field`/`usage_cost_field` (extracted from JSON output the same way `error_field` already is — see [Agent vendors](#agent-vendors)), set with `--usage-tokens-field`/`--usage-cost-field` on `vendor register`. The `claude` preset sets `usage_cost_field` to `total_cost_usd` automatically, since that CLI's `-p --output-format json` envelope exposes it at the top level; `codex`/`opencode` don't report a top-level cost or token count today, so budgets against those vendors need a manually registered field or stay enforced on wall-clock/step limits alone.
+
+**Spin-check — a soft, model-judged signal.** Set with `--spin-check-vendor <id>` (and optionally `--spin-check-every <n>`, default 5). Every `n` steps, the named vendor is asked to judge a transcript of the execution's last few steps — *"is this making progress, or stuck/repeating without progress?"* — and the execution halts with `JudgedStalled` if the answer is no. This deliberately reuses the ordinary vendor mechanism rather than being bespoke ML plumbing: the judge can be an LLM, a cheap classifier, or any other registered vendor — swapping one in is a registration, not a code change. A broken or unreachable judge logs a warning and the run continues; a spin-check must not be able to kill otherwise-healthy work. Unlike budget, spin-check is per-execution, not root-scoped: a nested loop that's genuinely stuck is a fact about that loop, judged on its own transcript, whether or not the outer flow is fine.
+
+### Human feedback
+
+`workctl flow feedback <execution-id> --outcome ok|bad [--note "..."] [--by "..."]` records a human's verdict on whether that execution succeeded — one current verdict per execution (recording again overwrites it; it's not an append-only log), and not gated on the execution having finished, since a human watching the real world can flag a stalled or still-running execution too. `workctl flow feedback` is deliberately out-of-band from `flow auto`/`work`/`loop`, which stay fully unattended — a human reviews at their own pace, separately, rather than the loop pausing for one.
+
+`flow_feedback_for(flow_id)` — used when assembling a rewrite prompt, see below — returns every execution of that flow with recorded feedback, oldest first.
+
+### Versioning
+
+A `RegisteredFlow` keeps its full edit history as `versions: Vec<FlowVersion>`, each tagged `Live`, `Pending`, or `Superseded`. Exactly one version is `Live` at a time; that's the only one `flow_start`/`flow_current_prompt`/`flow_advance` and nested `@skill:` resolution ever see. A `Pending` version — a draft, not yet approved — never touches the flow's live content; this is what makes "a draft can never be served" true by construction rather than by an added check.
+
+`flow approve`/`flow rollback` (table above) both flip status on the existing version entry in place — they don't create a new version number or duplicate content. `approve` requires the target be `Pending`; `rollback` requires `Live` or `Superseded` (rejecting `Pending`, pointing at `approve` instead) and treats "already live" as a harmless no-op.
+
+Every version records its `origin`: `Human` (registered/edited directly) or `Rewrite { vendor_id }` (proposed by an agent — see below).
+
+### Agent-driven rewriting: `--apply-to`
+
+There is no separate "rewrite" command. `--apply-to <flow-id>` (plus `--apply-var <name>`, default `revised_yaml`, and `--draft`) on `flow start`/`flow auto` is what turns "run a flow" into "run a flow as a proposed rewrite of another flow" — the entire feature is those three flags plus the versioning and feedback machinery above, not bespoke code.
+
+When such a run finishes cleanly (not halted), `workctl` reads the named output variable, validates it with `forge_flow::parse_flow_yaml` (in `workctl`, not `forge-core` — see [Dependencies](#dependencies) below), and on success calls `flow_apply_version` on the target: `Live` by default, `Pending` if `--draft` was passed. A parse failure aborts with nothing written, the same contract `flow register` already has.
+
+Whenever `--apply-to` is set, `{{target.id}}`, `{{target.raw_yaml}}`, and `{{target.feedback}}` (a rendered bullet list of that flow's recorded feedback, or `(none)`) are available in every prompt this execution builds — the rewrite-only counterpart of `{{feature.*}}` in `workctl work` (see below). An unbound `{{target.*}}` reference is a hard error before the agent is spawned, the same rule feature placeholders already follow.
+
+`flows/meta-improve.yaml` is a shipped reference flow — a minimal, single-step illustration of the pattern (the same "reference, not the thing you run as-is" status as `docker/agent.Dockerfile`):
+
+```
+workctl flow register meta-improve --file flows/meta-improve.yaml
+workctl flow auto meta-improve --vendor claude --apply-to my-flow --apply-var revised_yaml [--draft]
+```
+
 ### Architecture
 
 ```
 YAML file → parse_flow_yaml → Flow { steps[] }
                     ↓
-              FlowExecutor
+        flow_start / flow_current_prompt
+                    ↓
+   flow_engine::resolve_flow_references (nested @skill: runs)
                     ↓
               build_prompt() → agent
                     ↓
               flow_advance(response) → evaluate conditions → route
 ```
 
-`workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt.
+`workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt. (`crates/flow::FlowExecutor` implements the same step/prompt/advance cycle as a standalone type, but nothing in `forgectl` or `workctl` currently drives it — the production path is `forge_core::Database`'s `flow_*` methods plus `workctl`'s `flow_engine`, described above.)
 
 ## Dependencies
 
@@ -471,7 +545,7 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 | `forge-supervisor` | `serde`, `serde_yaml` |
 | `forge-agent` | `forge-core`, `serde_json` |
 | `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` |
-| `workctl` | `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent` |
+| `workctl` | `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent`, `serde_json` |
 
 ### External crates
 
@@ -480,7 +554,7 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 | clap (4) | `forgectl`, `workctl` | CLI argument parsing, derive-based |
 | serde (1) | `forge-core`, `forge-flow`, `forge-supervisor` | Serialization framework |
 | bincode (=1.3.3) | `forge-core` | Binary serialization of the database |
-| serde_json (1) | `forge-git`, `forge-ci`, `forge-core` | JSON parsing |
+| serde_json (1) | `forge-git`, `forge-ci`, `forge-core`, `workctl` | JSON parsing (workctl: parsing a spin-check judge's verdict) |
 | serde_yaml (0.9) | `forge-flow`, `forge-supervisor` | YAML parsing for flow definitions |
 | shlex (1) | `forgectl` | Shell-style quoting for interactive input |
 
@@ -517,24 +591,6 @@ forgectl set-ci-command "docker run --rm -v /var/run/docker.sock:/var/run/docker
 forgectl set-compliance-command "docker run --rm -v $(pwd):/w -w /w myimage ./compliance.sh"
 ```
 
-## Skills
-
-Skills are stored prompt modules — markdown content that gets injected into prompts at runtime. They are stored in the DB, not as files, and are managed by `workctl` (they are an inference concern, so `forgectl` has no skill commands).
-
-### Skill commands
-
-| Command | Mutates | Description |
-|---|---|---|
-| `workctl skill register <id> --name <n> --description <d> --file <f> --tags <t1,t2>` | yes | Register a skill from a file |
-| `workctl skill update <id> [--name <n>] [--description <d>] [--file <f>] [--tags <t1,t2>]` | yes | Update skill fields (all optional) |
-| `workctl skill list` | no | List all skills with tags |
-| `workctl skill show <id>` | no | Show a skill's full body |
-| `workctl skill delete <id>` | yes | Delete a skill |
-
-### Skill injection
-
-Flows (and any prompt) can reference skills using `@skill:<id>` in the prompt text. The `inject_skills_from_prompt` method replaces these placeholders with the skill's body content.
-
 ## Agent vendors
 
 A **vendor** is a headless agent CLI the harness spawns as a subprocess: give it a prompt, get back text. `workctl` drives Claude Code, Codex, OpenCode, and anything else with a non-interactive mode this way.
@@ -547,7 +603,7 @@ Vendors are **user-registered configs, not hardcoded integrations** — the same
 |---|---|---|
 | `workctl vendor preset` | no | List built-in presets |
 | `workctl vendor preset <id> [--as-id <id>]` | yes | Register from a preset |
-| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>] [--error-field <f>]` | yes | Register manually |
+| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>] [--error-field <f>] [--usage-tokens-field <f>] [--usage-cost-field <f>]` | yes | Register manually |
 | `workctl vendor list` / `show <id>` | no | Inspect registrations |
 | `workctl vendor delete <id>` | yes | Remove a vendor |
 | `workctl vendor invoke <id> --prompt <p> [--timeout <s>]` | no | One-off call, to check a registration |
@@ -596,13 +652,17 @@ Antigravity has no preset — its headless invocation was not confirmed, and gue
 
 Some agent CLIs report failure inside their output while still exiting 0. A vendor may declare `--error-field <name>`: if that top-level JSON field is truthy, the run is an error even on a clean exit. The `claude` preset sets it to `is_error`. Without this, an error message would be fed into a flow as though it were a model reply — the failure mode that makes an autonomous loop untrustworthy.
 
+### Usage tracking
+
+`RegisteredVendor` also carries optional `usage_tokens_field`/`usage_cost_field`, set with `--usage-tokens-field <name>`/`--usage-cost-field <name>` on `vendor register` and extracted from JSON output the same way `error_field` is. These feed the budget mechanism in [Governance](#governance). `workctl vendor preset claude` sets `usage_cost_field` automatically; other presets and manually registered vendors need it set explicitly if their CLI reports usage.
+
 ### Running a flow autonomously
 
 ```
 workctl flow auto <flow-id|execution-id> --vendor <id> [--max-steps 25] [--timeout 300] [--verbose]
 ```
 
-This closes the loop: build the current step's prompt (with skills injected) → spawn the vendor → feed its reply back through `flow_advance` → evaluate branch conditions → repeat until the flow completes.
+This closes the loop: build the current step's prompt (with `@skill:` references resolved by nest-running them — see [Nested flow execution](#nested-flow-execution)) → spawn the vendor → feed its reply back through `flow_advance` → evaluate branch conditions → repeat until the flow completes or halts.
 
 - The DB is saved **after every step**, so an interrupted run leaves a resumable execution rather than losing progress.
 - Passing an execution id instead of a flow id resumes that execution rather than starting a new one.
@@ -669,6 +729,8 @@ workctl loop --vendor <id> --flow <id> [--max-iterations 10] [--worktree] [--max
 Each iteration: ask the forge to select → run the agent through the flow → sync so the forge re-observes git and CI → decide whether anything actually moved.
 
 It stops when the forge has nothing ready, the iteration budget is spent, or every remaining feature has stalled.
+
+**Features the forge already considers ready are not re-worked.** Selection scores by phase and risk, not by merge readiness, so a finished feature stays selectable — and without a guard the loop pays an agent to redo work that is already done. With `--merge` such features are merged and the loop moves on; without it they are reported once and the loop goes idle rather than spinning on them.
 
 ### Parallel dispatch
 

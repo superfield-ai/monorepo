@@ -7,8 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{FeatureStatus, FeatureKind, GateVerdict};
 use crate::types::{
-    Feature, Phase, Release, SelectRecord,     RegisteredFlow, FlowExecution,
-    RegisteredSkill, RegisteredVendor, PromptDelivery, VendorOutput, SandboxConfig,
+    Feature, Phase, Release, SelectRecord, RegisteredFlow, FlowExecution, FlowStep,
+    FlowVersion, VersionStatus, VersionOrigin, FeedbackOutcome, HumanFeedback,
+    Budget, Spend, HaltReason, SpinCheckConfig,
+    RegisteredVendor, PromptDelivery, VendorOutput, SandboxConfig,
 };
 use crate::dag;
 
@@ -20,7 +22,21 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
+
+/// Identity of a database file at a point in time: (modified, length).
+///
+/// Cheap to take and enough to notice that someone else rewrote the file. Not a
+/// hash — the point is to catch a concurrent writer, not to detect corruption.
+type FileStamp = (u128, u64);
+
+fn stamp_of(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok()?
+        .as_nanos();
+    Some((modified, meta.len()))
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Database {
@@ -40,12 +56,38 @@ pub struct Database {
     #[serde(default)]
     pub flow_executions: HashMap<String, FlowExecution>,
     #[serde(default)]
-    pub skills: HashMap<String, RegisteredSkill>,
-    #[serde(default)]
     pub vendors: HashMap<String, RegisteredVendor>,
     #[serde(default)]
     pub sandbox: SandboxConfig,
-}impl Database {
+
+    /// What the file looked like when this database was loaded.
+    ///
+    /// Every save rewrites the whole file, so a process that loaded, worked for
+    /// a while, and then saved would silently discard anything another process
+    /// wrote in between — and `workctl loop` holds a database open for minutes.
+    /// Comparing against this on save turns that lost update into an error.
+    #[serde(skip)]
+    loaded_stamp: std::cell::Cell<Option<FileStamp>>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// Governance/rewrite-target settings for a new flow execution. All optional —
+/// `flow_start` is the zero-config default; the CLI's `--budget-*`/
+/// `--spin-check-*`/`--apply-to` flags are what actually populate this.
+#[derive(Debug, Default, Clone)]
+pub struct StartOptions {
+    pub budget: Option<Budget>,
+    pub spin_check: Option<SpinCheckConfig>,
+    pub apply_to: Option<String>,
+    pub apply_var: Option<String>,
+    pub apply_draft: bool,
+}
+
+impl Database {
     pub fn new() -> Self {
         Self::default()
     }
@@ -117,8 +159,10 @@ pub struct Database {
         let bytes =
             std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
         let payload = Self::check_header(&bytes, path)?;
-        bincode::deserialize(payload)
-            .map_err(|e| format!("failed to decode {}: {}", path.display(), e))
+        let db: Self = bincode::deserialize(payload)
+            .map_err(|e| format!("failed to decode {}: {}", path.display(), e))?;
+        db.loaded_stamp.set(stamp_of(path));
+        Ok(db)
     }
 
     /// Validate the header and return the bincode payload after it.
@@ -155,7 +199,24 @@ pub struct Database {
         }
     }
 
+    /// Write the database out, refusing to clobber a concurrent writer.
+    ///
+    /// Only checked when this database was actually loaded from the file it is
+    /// being written back to: a fresh `Database::new()` has nothing to conflict
+    /// with.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(loaded) = self.loaded_stamp.get() {
+            if let Some(current) = stamp_of(path) {
+                if current != loaded {
+                    return Err(format!(
+                        "{} changed on disk since it was loaded — another forgectl or \
+                         workctl process has written to it. Refusing to save, because \
+                         doing so would discard that work. Re-run this command.",
+                        path.display()
+                    ));
+                }
+            }
+        }
         let dir = path.parent().unwrap_or(Path::new("."));
         let tmp = dir.join(".forgectl.db.tmp");
         let mut bytes = Vec::new();
@@ -179,7 +240,10 @@ pub struct Database {
                 path.display(),
                 e
             )
-        })
+        })?;
+        // Our own write is not a conflict for the next save.
+        self.loaded_stamp.set(stamp_of(path));
+        Ok(())
     }
 
     // --- DAG queries ---
@@ -426,11 +490,140 @@ pub struct Database {
 
     // --- Flow control ---
 
-    pub fn register_flow(&mut self, flow: crate::types::RegisteredFlow) {
-        self.flows.insert(flow.id.clone(), flow);
+    /// Register a flow, always as a new `Live` version.
+    ///
+    /// `vendor` is the flow's own default vendor override (used when another
+    /// flow nest-runs this one via `@skill:<id>`); `None` means "inherit
+    /// whatever vendor the referencing execution is already using".
+    pub fn register_flow(&mut self, id: &str, name: &str, vendor: Option<String>, raw_yaml: &str, steps: Vec<FlowStep>) -> u32 {
+        let version = self.flow_apply_version(id, name, raw_yaml, steps, VersionStatus::Live, VersionOrigin::Human, None)
+            .expect("registering a flow can never fail the way a rewrite proposal can");
+        if let Some(flow) = self.flows.get_mut(id) {
+            flow.vendor = vendor;
+        }
+        version
+    }
+
+    /// Store a new version of flow `id`. Only when `status` is `Live` does it
+    /// overwrite the flow's denormalized `steps`/`raw_yaml`/`live_version` (and
+    /// flip any prior `Live` version to `Superseded`) — a `Pending` draft is
+    /// stored but never touches what `flow_start`/`flow_current_prompt`/
+    /// `flow_advance` serve. This is the single mechanism behind both
+    /// `register_flow` (always Live) and a proposed rewrite (Live by default,
+    /// Pending with `--draft`).
+    ///
+    /// A `Pending` version for an id that doesn't exist yet is rejected — a
+    /// rewrite can only revise a flow that's already registered, never invent
+    /// one.
+    pub fn flow_apply_version(&mut self, id: &str, name: &str, raw_yaml: &str,
+        steps: Vec<FlowStep>, status: VersionStatus, origin: VersionOrigin,
+        note: Option<String>) -> Result<u32, String> {
+        if status != VersionStatus::Live && !self.flows.contains_key(id) {
+            return Err(format!("flow {} not found; a draft can only revise an existing flow", id));
+        }
+        let now = now_secs();
+        let flow = self.flows.entry(id.to_string()).or_insert_with(|| RegisteredFlow {
+            id: id.to_string(),
+            name: name.to_string(),
+            steps: Vec::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            vendor: None,
+            raw_yaml: String::new(),
+            live_version: 0,
+            versions: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        });
+        let version = flow.versions.iter().map(|v| v.version).max().unwrap_or(0) + 1;
+        flow.versions.push(FlowVersion {
+            version,
+            raw_yaml: raw_yaml.to_string(),
+            steps,
+            status,
+            created_at: now,
+            origin,
+            note,
+        });
+        if status == VersionStatus::Live {
+            // Reuse flow_set_live's flip-old-Live-to-Superseded-and-refresh
+            // logic rather than duplicating it here — it's safe to call even
+            // though `version` was just pushed as Live: the flip loop there
+            // supersedes every Live version unconditionally (this one
+            // included) and then explicitly re-sets the target back to Live,
+            // so a target that's already Live is a net no-op.
+            self.flow_set_live(id, version)?;
+            if let Some(flow) = self.flows.get_mut(id) {
+                flow.name = name.to_string();
+            }
+        }
+        Ok(version)
+    }
+
+    /// Flip version `version` of flow `id` to `Live`, refreshing the flow's
+    /// denormalized fields from it. Shared primitive behind promote/rollback —
+    /// they differ only in which source status they accept.
+    fn flow_set_live(&mut self, id: &str, version: u32) -> Result<String, String> {
+        let flow = self.flows.get_mut(id).ok_or_else(|| format!("flow {} not found", id))?;
+        let Some(target) = flow.versions.iter().find(|v| v.version == version).cloned() else {
+            return Err(format!("flow {} has no version {}", id, version));
+        };
+        for v in flow.versions.iter_mut() {
+            if v.status == VersionStatus::Live {
+                v.status = VersionStatus::Superseded;
+            }
+        }
+        if let Some(v) = flow.versions.iter_mut().find(|v| v.version == version) {
+            v.status = VersionStatus::Live;
+        }
+        // Name isn't versioned — only content is. Promote/rollback change which
+        // version's steps/YAML are served; the flow's display name is unaffected.
+        flow.steps = target.steps;
+        flow.raw_yaml = target.raw_yaml;
+        flow.live_version = version;
+        flow.updated_at = now_secs();
+        Ok(format!("flow {} version {} is now live", id, version))
+    }
+
+    /// Promote a pending draft to live. Rejects anything not currently
+    /// `Pending` so an already-live or superseded version can't be
+    /// "re-approved" by mistake.
+    pub fn flow_promote(&mut self, id: &str, version: u32) -> Result<String, String> {
+        let flow = self.flows.get(id).ok_or_else(|| format!("flow {} not found", id))?;
+        let Some(target) = flow.versions.iter().find(|v| v.version == version) else {
+            return Err(format!("flow {} has no version {}", id, version));
+        };
+        if target.status != VersionStatus::Pending {
+            return Err(format!("flow {} version {} is not pending (status: {:?})", id, version, target.status));
+        }
+        self.flow_set_live(id, version)
+    }
+
+    /// Reactivate a previously-live version. Rejects `Pending` (point at
+    /// `flow_promote` instead); rolling back to the version that's already
+    /// live is a harmless no-op.
+    pub fn flow_rollback(&mut self, id: &str, version: u32) -> Result<String, String> {
+        let flow = self.flows.get(id).ok_or_else(|| format!("flow {} not found", id))?;
+        let Some(target) = flow.versions.iter().find(|v| v.version == version) else {
+            return Err(format!("flow {} has no version {}", id, version));
+        };
+        match target.status {
+            VersionStatus::Pending => Err(format!(
+                "flow {} version {} is pending, not previously live — use `flow approve` instead", id, version)),
+            VersionStatus::Live => Ok(format!("flow {} version {} is already live", id, version)),
+            VersionStatus::Superseded => self.flow_set_live(id, version),
+        }
+    }
+
+    pub fn flow_versions_list(&self, id: &str) -> Option<&[FlowVersion]> {
+        self.flows.get(id).map(|f| f.versions.as_slice())
     }
 
     pub fn flow_start(&mut self, flow_id: &str) -> Result<String, String> {
+        self.flow_start_with_options(flow_id, StartOptions::default())
+    }
+
+    pub fn flow_start_with_options(&mut self, flow_id: &str, opts: StartOptions) -> Result<String, String> {
         let flow = self.flows.get(flow_id)
             .ok_or_else(|| format!("flow {} not found", flow_id))?;
         let start_step = flow.steps.first()
@@ -455,8 +648,75 @@ pub struct Database {
                 executed: Vec::new(),
                 done: false,
             },
+            feedback: None,
+            budget: opts.budget,
+            spend: Spend::default(),
+            spin_check: opts.spin_check,
+            halted: None,
+            apply_to: opts.apply_to,
+            apply_var: opts.apply_var,
+            apply_draft: opts.apply_draft,
         });
         Ok(exec_id)
+    }
+
+    /// Record (overwriting any prior verdict) whether a human judges this
+    /// execution to have succeeded. Deliberately not gated on `state.done` — a
+    /// human watching the real world can flag a stalled or incomplete run too.
+    pub fn flow_record_feedback(&mut self, exec_id: &str, outcome: FeedbackOutcome, note: &str, recorded_by: Option<&str>) -> Result<String, String> {
+        let exec = self.flow_executions.get_mut(exec_id)
+            .ok_or_else(|| format!("execution {} not found", exec_id))?;
+        exec.feedback = Some(HumanFeedback {
+            outcome,
+            note: note.to_string(),
+            recorded_at: now_secs(),
+            recorded_by: recorded_by.map(|s| s.to_string()),
+        });
+        Ok(format!("feedback recorded for {}", exec_id))
+    }
+
+    /// Executions of `flow_id` that carry feedback, oldest first.
+    pub fn flow_feedback_for(&self, flow_id: &str) -> Vec<(&String, &FlowExecution)> {
+        let mut v: Vec<(&String, &FlowExecution)> = self.flow_executions.iter()
+            .filter(|(_, e)| e.flow_id == flow_id && e.feedback.is_some())
+            .collect();
+        v.sort_by_key(|(_, e)| e.feedback.as_ref().map(|f| f.recorded_at).unwrap_or(0));
+        v
+    }
+
+    /// Whether the root execution's budget (if any) still has headroom.
+    /// Nested executions are charged against their root, so this is always
+    /// checked against `root_exec_id`, never the (possibly nested) execution
+    /// actually about to make a vendor call.
+    pub fn flow_check_budget(&self, root_exec_id: &str) -> Result<(), String> {
+        let Some(exec) = self.flow_executions.get(root_exec_id) else {
+            return Err(format!("execution {} not found", root_exec_id));
+        };
+        let Some(budget) = exec.budget else { return Ok(()) };
+        if let Some(max_tokens) = budget.max_tokens {
+            if exec.spend.tokens >= max_tokens {
+                return Err(format!("budget exhausted: {} of {} tokens used", exec.spend.tokens, max_tokens));
+            }
+        }
+        if let Some(max_usd) = budget.max_usd {
+            if exec.spend.usd >= max_usd {
+                return Err(format!("budget exhausted: ${:.4} of ${:.4} used", exec.spend.usd, max_usd));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn flow_record_spend(&mut self, root_exec_id: &str, delta: Spend) {
+        if let Some(exec) = self.flow_executions.get_mut(root_exec_id) {
+            exec.spend.tokens += delta.tokens;
+            exec.spend.usd += delta.usd;
+        }
+    }
+
+    pub fn flow_set_halted(&mut self, exec_id: &str, reason: HaltReason) {
+        if let Some(exec) = self.flow_executions.get_mut(exec_id) {
+            exec.halted = Some(reason);
+        }
     }
 
     pub fn flow_current_prompt(&self, exec_id: &str) -> Result<String, String> {
@@ -481,6 +741,13 @@ pub struct Database {
             .ok_or_else(|| format!("execution {} not found", exec_id))?;
         if exec.state.done {
             return Err("flow already done".to_string());
+        }
+        // Without this, a manual `workctl flow advance` bypasses a halt
+        // entirely: the automated flow_engine loop checks `halted` before
+        // continuing, but nothing stopped a human or script from feeding a
+        // response straight into an over-budget or judged-stalled execution.
+        if let Some(reason) = &exec.halted {
+            return Err(format!("flow halted ({:?}); cannot advance", reason));
         }
 
         let flow = self.flows.get(&exec.flow_id)
@@ -555,7 +822,36 @@ pub struct Database {
         self.flows.get(flow_id)
     }
 
-    // --- Skills ---
+    /// Registered flow ids referenced via `@skill:<id>` anywhere in `prompt`.
+    ///
+    /// Pure lookup only — actually running a referenced flow means spawning a
+    /// vendor, which is I/O and so lives in `workctl`'s flow_engine, not here
+    /// (forge-core stays zero-I/O). This just tells the caller which ids to
+    /// resolve.
+    ///
+    /// Tokenizes the text after each `@skill:` (taking the maximal run of
+    /// alphanumeric/`-`/`_` characters as the id) rather than checking
+    /// `prompt.contains("@skill:<id>")` per registered id — the substring
+    /// form is a real bug for ids sharing a prefix (`review` vs
+    /// `review-v2`): `@skill:review-v2` also contains `@skill:review`, so
+    /// both would match and the shorter id's output would get spliced into
+    /// the middle of the longer id's token.
+    pub fn referenced_flow_ids(&self, prompt: &str) -> Vec<String> {
+        const PREFIX: &str = "@skill:";
+        let mut ids = Vec::new();
+        let mut rest = prompt;
+        while let Some(pos) = rest.find(PREFIX) {
+            let after = &rest[pos + PREFIX.len()..];
+            let end = after.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(after.len());
+            let id = &after[..end];
+            if !id.is_empty() && self.flows.contains_key(id) && !ids.iter().any(|i: &String| i == id) {
+                ids.push(id.to_string());
+            }
+            rest = &after[end..];
+        }
+        ids
+    }
 
     // --- Agent vendors ---
 
@@ -579,8 +875,7 @@ pub struct Database {
                     .to_string(),
             );
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let now = now_secs();
         self.vendors.insert(id.to_string(), RegisteredVendor {
             id: id.to_string(),
             binary: binary.to_string(),
@@ -588,10 +883,24 @@ pub struct Database {
             prompt_delivery,
             output,
             error_field,
+            usage_tokens_field: None,
+            usage_cost_field: None,
             created_at: now,
             updated_at: now,
         });
         Ok(format!("vendor {} registered", id))
+    }
+
+    /// Set which top-level JSON fields (if any) report token/cost usage, so
+    /// `flow_check_budget`/`flow_record_spend` can track spend for this
+    /// vendor. Separate from `vendor_register` so existing registrations
+    /// (including every built-in preset) don't need to change shape.
+    pub fn vendor_set_usage_fields(&mut self, id: &str, tokens_field: Option<String>, cost_field: Option<String>) -> Result<String, String> {
+        let vendor = self.vendors.get_mut(id).ok_or_else(|| format!("vendor {} not found", id))?;
+        vendor.usage_tokens_field = tokens_field;
+        vendor.usage_cost_field = cost_field;
+        vendor.updated_at = now_secs();
+        Ok(format!("vendor {} usage fields updated", id))
     }
 
     pub fn vendor_get(&self, id: &str) -> Option<&RegisteredVendor> {
@@ -612,85 +921,6 @@ pub struct Database {
         }
     }
 
-    pub fn skill_register(&mut self, id: &str, name: &str, description: &str, body: &str, tags: Vec<String>) -> Result<String, String> {
-        if self.skills.contains_key(id) {
-            return Err(format!("skill {} already exists", id));
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        self.skills.insert(id.to_string(), RegisteredSkill {
-            id: id.to_string(),
-            name: name.to_string(),
-            description: description.to_string(),
-            body: body.to_string(),
-            tags,
-            created_at: now,
-            updated_at: now,
-        });
-        Ok(format!("skill {} registered", id))
-    }
-
-    pub fn skill_update(&mut self, id: &str, name: Option<&str>, description: Option<&str>, body: Option<&str>, tags: Option<Vec<String>>) -> Result<String, String> {
-        let skill = self.skills.get_mut(id)
-            .ok_or_else(|| format!("skill {} not found", id))?;
-        if let Some(n) = name { skill.name = n.to_string(); }
-        if let Some(d) = description { skill.description = d.to_string(); }
-        if let Some(b) = body { skill.body = b.to_string(); }
-        if let Some(t) = tags { skill.tags = t; }
-        skill.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        Ok(format!("skill {} updated", id))
-    }
-
-    pub fn skill_get(&self, id: &str) -> Option<&RegisteredSkill> {
-        self.skills.get(id)
-    }
-
-    pub fn skill_list(&self) -> Vec<&RegisteredSkill> {
-        self.skills.values().collect()
-    }
-
-    pub fn skill_delete(&mut self, id: &str) -> Result<String, String> {
-        if self.skills.remove(id).is_some() {
-            Ok(format!("skill {} deleted", id))
-        } else {
-            Err(format!("skill {} not found", id))
-        }
-    }
-
-    pub fn skill_match(&self, tag: &str) -> Vec<&RegisteredSkill> {
-        self.skills.values()
-            .filter(|s| s.tags.iter().any(|t| t == tag))
-            .collect()
-    }
-
-    pub fn skill_inject(&self, body: &str, skill_id: &str) -> Result<String, String> {
-        let skill = self.skills.get(skill_id)
-            .ok_or_else(|| format!("skill {} not found", skill_id))?;
-        Ok(format!("{}\n\n---\n\n**Skill: {}**\n\n{}", body, skill.name, skill.body))
-    }
-
-    /// Build the full prompt for a flow step, injecting any `@skill:<id>` references.
-    /// Also substitutes variables from the execution state.
-    pub fn flow_build_prompt_with_skills(&self, exec_id: &str) -> Result<String, String> {
-        let prompt = self.flow_current_prompt(exec_id)?;
-        let injected = self.inject_skills_from_prompt(&prompt)?;
-        Ok(injected)
-    }
-
-    /// Scan a prompt for `@skill:<id>` tokens and inject skill bodies.
-    pub fn inject_skills_from_prompt(&self, prompt: &str) -> Result<String, String> {
-        let mut result = prompt.to_string();
-        for (id, skill) in &self.skills {
-            let placeholder = format!("@skill:{}", id);
-            if result.contains(&placeholder) {
-                result = result.replace(&placeholder, &format!(
-                    "\n\n---\n\n**Skill: {}**\n\n{}\n\n---\n\n", skill.name, skill.body
-                ));
-            }
-        }
-        Ok(result)
-    }
 
     // --- Audit (pure, no I/O) ---
 
@@ -1393,18 +1623,14 @@ mod tests {
     #[test]
     fn flow_start_gives_every_execution_a_distinct_id() {
         let mut db = Database::new();
-        db.register_flow(crate::types::RegisteredFlow {
-            id: "f".to_string(),
-            name: "f".to_string(),
-            steps: vec![crate::types::FlowStep {
-                id: "only".to_string(),
-                prompt: "go".to_string(),
-                expect: crate::types::FlowExpect::Text,
-                branches: Vec::new(),
-                default: None,
-                output: None,
-            }],
-        });
+        db.register_flow("f", "f", None, "name: f\nsteps: []", vec![crate::types::FlowStep {
+            id: "only".to_string(),
+            prompt: "go".to_string(),
+            expect: crate::types::FlowExpect::Text,
+            branches: Vec::new(),
+            default: None,
+            output: None,
+        }]);
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
         let mut unique = ids.clone();
         unique.sort();
@@ -1421,31 +1647,27 @@ mod tests {
         let db_path = dir.join("test.db");
 
         let mut db = Database::new();
-        db.register_flow(crate::types::RegisteredFlow {
-            id: "triage".to_string(),
-            name: "triage".to_string(),
-            steps: vec![
-                crate::types::FlowStep {
-                    id: "classify".to_string(),
-                    prompt: "Classify.".to_string(),
-                    expect: crate::types::FlowExpect::Json,
-                    branches: vec![crate::types::FlowBranch {
-                        condition: ".novel == true".to_string(),
-                        goto: "research".to_string(),
-                    }],
-                    default: None,
-                    output: Some("verdict".to_string()),
-                },
-                crate::types::FlowStep {
-                    id: "research".to_string(),
-                    prompt: "Research.".to_string(),
-                    expect: crate::types::FlowExpect::Text,
-                    branches: Vec::new(),
-                    default: None,
-                    output: None,
-                },
-            ],
-        });
+        db.register_flow("triage", "triage", None, "name: triage\nsteps: []", vec![
+            crate::types::FlowStep {
+                id: "classify".to_string(),
+                prompt: "Classify.".to_string(),
+                expect: crate::types::FlowExpect::Json,
+                branches: vec![crate::types::FlowBranch {
+                    condition: ".novel == true".to_string(),
+                    goto: "research".to_string(),
+                }],
+                default: None,
+                output: Some("verdict".to_string()),
+            },
+            crate::types::FlowStep {
+                id: "research".to_string(),
+                prompt: "Research.".to_string(),
+                expect: crate::types::FlowExpect::Text,
+                branches: Vec::new(),
+                default: None,
+                output: None,
+            },
+        ]);
         let exec_id = db.flow_start("triage").unwrap();
         let next = db.flow_advance(&exec_id, r#"{"novel": true}"#).unwrap();
         assert_eq!(next, Some("research".to_string()));
@@ -1456,6 +1678,270 @@ mod tests {
         assert_eq!(exec.state.current_step, "research");
         assert_eq!(exec.state.executed.len(), 1);
         assert!(exec.state.executed[0].parsed.as_ref().unwrap().contains("novel"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- Flow versioning, feedback, and budget ---
+
+    fn simple_step(id: &str) -> crate::types::FlowStep {
+        crate::types::FlowStep {
+            id: id.to_string(),
+            prompt: format!("step {}", id),
+            expect: crate::types::FlowExpect::Text,
+            branches: Vec::new(),
+            default: None,
+            output: None,
+        }
+    }
+
+    #[test]
+    fn flow_register_creates_version_one_live() {
+        let mut db = Database::new();
+        let v = db.register_flow("f", "F", None, "name: F\nsteps: []", vec![simple_step("a")]);
+        assert_eq!(v, 1);
+        let flow = db.flow_get("f").unwrap();
+        assert_eq!(flow.live_version, 1);
+        assert_eq!(flow.versions.len(), 1);
+        assert_eq!(flow.versions[0].status, VersionStatus::Live);
+        assert_eq!(flow.raw_yaml, "name: F\nsteps: []");
+    }
+
+    #[test]
+    fn flow_register_again_supersedes_previous_live() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        db.register_flow("f", "F", None, "v2", vec![simple_step("b")]);
+        let flow = db.flow_get("f").unwrap();
+        assert_eq!(flow.live_version, 2);
+        assert_eq!(flow.raw_yaml, "v2");
+        assert_eq!(flow.versions[0].status, VersionStatus::Superseded);
+        assert_eq!(flow.versions[1].status, VersionStatus::Live);
+    }
+
+    #[test]
+    fn flow_apply_version_pending_does_not_change_live_fields() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let pending = db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
+            VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+        assert_eq!(pending, 2);
+        let flow = db.flow_get("f").unwrap();
+        assert_eq!(flow.live_version, 1, "a pending draft must not become live");
+        assert_eq!(flow.raw_yaml, "v1");
+        let exec_id = db.flow_start("f").unwrap();
+        assert_eq!(db.flow_current_prompt(&exec_id).unwrap(), "step a",
+            "flow_start/current_prompt must still serve the live version, not the draft");
+    }
+
+    #[test]
+    fn flow_apply_version_pending_for_unknown_flow_is_rejected() {
+        let mut db = Database::new();
+        let err = db.flow_apply_version("ghost", "F", "v1", vec![simple_step("a")],
+            VersionStatus::Pending, VersionOrigin::Human, None).unwrap_err();
+        assert!(err.contains("not found"), "got: {}", err);
+    }
+
+    #[test]
+    fn flow_promote_moves_pending_to_live_and_supersedes_old_live() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
+            VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+        db.flow_promote("f", 2).unwrap();
+        let flow = db.flow_get("f").unwrap();
+        assert_eq!(flow.live_version, 2);
+        assert_eq!(flow.raw_yaml, "v2-draft");
+        assert_eq!(flow.versions[0].status, VersionStatus::Superseded);
+        assert_eq!(flow.versions[1].status, VersionStatus::Live);
+    }
+
+    #[test]
+    fn flow_promote_rejects_non_pending() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let err = db.flow_promote("f", 1).unwrap_err();
+        assert!(err.contains("not pending"), "got: {}", err);
+    }
+
+    #[test]
+    fn flow_rollback_reactivates_a_superseded_version() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        db.register_flow("f", "F", None, "v2", vec![simple_step("b")]);
+        db.flow_rollback("f", 1).unwrap();
+        let flow = db.flow_get("f").unwrap();
+        assert_eq!(flow.live_version, 1);
+        assert_eq!(flow.raw_yaml, "v1");
+        let exec_id = db.flow_start("f").unwrap();
+        assert_eq!(db.flow_current_prompt(&exec_id).unwrap(), "step a");
+    }
+
+    #[test]
+    fn flow_rollback_rejects_pending() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
+            VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+        let err = db.flow_rollback("f", 2).unwrap_err();
+        assert!(err.contains("approve"), "got: {}", err);
+    }
+
+    #[test]
+    fn flow_rollback_to_live_is_a_noop() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let msg = db.flow_rollback("f", 1).unwrap();
+        assert!(msg.contains("already live"), "got: {}", msg);
+    }
+
+    #[test]
+    fn flow_record_feedback_round_trips_through_persistence() {
+        let dir = std::env::temp_dir().join("forgectl-test-feedback-roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let exec_id = db.flow_start("f").unwrap();
+        db.flow_record_feedback(&exec_id, FeedbackOutcome::Success, "worked great", Some("lucas")).unwrap();
+        db.save(&db_path).unwrap();
+
+        let loaded = Database::load(&db_path).unwrap();
+        let fb = loaded.flow_executions[&exec_id].feedback.as_ref().unwrap();
+        assert_eq!(fb.outcome, FeedbackOutcome::Success);
+        assert_eq!(fb.note, "worked great");
+        assert_eq!(fb.recorded_by.as_deref(), Some("lucas"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flow_record_feedback_overwrites_prior_feedback() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let exec_id = db.flow_start("f").unwrap();
+        db.flow_record_feedback(&exec_id, FeedbackOutcome::Success, "first", None).unwrap();
+        db.flow_record_feedback(&exec_id, FeedbackOutcome::Failure, "actually no", None).unwrap();
+        let fb = db.flow_executions[&exec_id].feedback.as_ref().unwrap();
+        assert_eq!(fb.outcome, FeedbackOutcome::Failure);
+        assert_eq!(fb.note, "actually no");
+    }
+
+    #[test]
+    fn flow_record_feedback_unknown_execution_errors() {
+        let mut db = Database::new();
+        let err = db.flow_record_feedback("ghost", FeedbackOutcome::Success, "", None).unwrap_err();
+        assert!(err.contains("not found"), "got: {}", err);
+    }
+
+    #[test]
+    fn flow_record_feedback_does_not_require_done() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a"), simple_step("b")]);
+        let exec_id = db.flow_start("f").unwrap();
+        assert!(!db.flow_executions[&exec_id].state.done);
+        assert!(db.flow_record_feedback(&exec_id, FeedbackOutcome::Failure, "stalled", None).is_ok());
+    }
+
+    #[test]
+    fn flow_feedback_for_filters_and_sorts_ascending() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        db.register_flow("g", "G", None, "v1", vec![simple_step("a")]);
+        let e1 = db.flow_start("f").unwrap();
+        let e2 = db.flow_start("f").unwrap();
+        let e3 = db.flow_start("g").unwrap();
+        // Recorded out of order; flow_feedback_for must sort by recorded_at.
+        db.flow_executions.get_mut(&e2).unwrap().feedback = Some(HumanFeedback {
+            outcome: FeedbackOutcome::Success, note: "second".into(), recorded_at: 200, recorded_by: None,
+        });
+        db.flow_executions.get_mut(&e1).unwrap().feedback = Some(HumanFeedback {
+            outcome: FeedbackOutcome::Success, note: "first".into(), recorded_at: 100, recorded_by: None,
+        });
+        db.flow_record_feedback(&e3, FeedbackOutcome::Success, "other flow", None).unwrap();
+
+        let fb = db.flow_feedback_for("f");
+        assert_eq!(fb.len(), 2);
+        assert_eq!(fb[0].1.feedback.as_ref().unwrap().note, "first");
+        assert_eq!(fb[1].1.feedback.as_ref().unwrap().note, "second");
+    }
+
+    #[test]
+    fn flow_check_budget_rejects_once_spend_exceeds_max() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let exec_id = db.flow_start_with_options("f", StartOptions {
+            budget: Some(Budget { max_tokens: Some(100), max_usd: None }),
+            ..Default::default()
+        }).unwrap();
+        assert!(db.flow_check_budget(&exec_id).is_ok());
+        db.flow_record_spend(&exec_id, Spend { tokens: 100, usd: 0.0 });
+        let err = db.flow_check_budget(&exec_id).unwrap_err();
+        assert!(err.contains("budget exhausted"), "got: {}", err);
+    }
+
+    #[test]
+    fn flow_record_spend_accumulates() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let exec_id = db.flow_start("f").unwrap();
+        db.flow_record_spend(&exec_id, Spend { tokens: 10, usd: 0.5 });
+        db.flow_record_spend(&exec_id, Spend { tokens: 5, usd: 0.25 });
+        let exec = &db.flow_executions[&exec_id];
+        assert_eq!(exec.spend.tokens, 15);
+        assert_eq!(exec.spend.usd, 0.75);
+    }
+
+    #[test]
+    fn flow_advance_rejects_a_halted_execution() {
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        let exec_id = db.flow_start("f").unwrap();
+        db.flow_set_halted(&exec_id, HaltReason::BudgetExhausted);
+        let err = db.flow_advance(&exec_id, "reply").unwrap_err();
+        assert!(err.contains("halted"), "got: {}", err);
+    }
+
+    #[test]
+    fn referenced_flow_ids_does_not_prefix_match_a_shorter_id() {
+        let mut db = Database::new();
+        db.register_flow("review", "Review", None, "v1", vec![simple_step("a")]);
+        db.register_flow("review-v2", "Review v2", None, "v1", vec![simple_step("a")]);
+
+        // Only "review-v2" appears in the prompt; "review" must not be
+        // detected too just because "@skill:review" is a substring of
+        // "@skill:review-v2".
+        let ids = db.referenced_flow_ids("use @skill:review-v2 here");
+        assert_eq!(ids, vec!["review-v2".to_string()], "got: {:?}", ids);
+
+        let ids = db.referenced_flow_ids("use @skill:review here");
+        assert_eq!(ids, vec!["review".to_string()], "got: {:?}", ids);
+
+        let ids = db.referenced_flow_ids("use both: @skill:review and @skill:review-v2");
+        assert_eq!(ids.len(), 2, "got: {:?}", ids);
+        assert!(ids.contains(&"review".to_string()));
+        assert!(ids.contains(&"review-v2".to_string()));
+    }
+
+    #[test]
+    fn persistence_roundtrip_with_a_pending_draft_alongside_a_live_version() {
+        let dir = std::env::temp_dir().join("forgectl-test-draft-roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let mut db = Database::new();
+        db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
+        db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
+            VersionStatus::Pending, VersionOrigin::Rewrite { vendor_id: "claude".into() }, Some("try this".into())).unwrap();
+        db.save(&db_path).unwrap();
+
+        let loaded = Database::load(&db_path).unwrap();
+        let flow = loaded.flow_get("f").unwrap();
+        assert_eq!(flow.versions.len(), 2);
+        assert_eq!(flow.versions[0].status, VersionStatus::Live);
+        assert_eq!(flow.versions[1].status, VersionStatus::Pending);
+        assert_eq!(flow.live_version, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1542,6 +2028,74 @@ mod tests {
 
         let err = Database::load(&path).unwrap_err();
         assert!(err.contains("truncated"), "got: {}", err);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- Concurrent writers ---
+
+    /// Every save rewrites the whole file, so a process that loaded, worked, and
+    /// then saved would silently discard whatever another process wrote in
+    /// between. `workctl loop` holds a database open for minutes.
+    #[test]
+    fn saving_over_a_concurrent_write_is_refused() {
+        let dir = std::env::temp_dir().join("forgectl-concurrent-write-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.db");
+
+        let mut first = Database::new();
+        first.add_feature(make_feature("a"));
+        first.save(&path).unwrap();
+
+        // Two processes load the same database.
+        let long_running = Database::load(&path).unwrap();
+        let mut other = Database::load(&path).unwrap();
+
+        // The second one writes something the user cares about.
+        other.get_feature_mut("a").unwrap().status = FeatureStatus::Coded;
+        other.save(&path).unwrap();
+
+        // The first must not quietly undo it.
+        let err = long_running.save(&path).unwrap_err();
+        assert!(err.contains("changed on disk"), "got: {}", err);
+
+        let on_disk = Database::load(&path).unwrap();
+        assert_eq!(on_disk.features["a"].status, FeatureStatus::Coded,
+            "the concurrent write must survive");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Saving repeatedly from one process is normal — `run_flow_auto` saves
+    /// after every step — and must not trip the check on its own writes.
+    #[test]
+    fn repeated_saves_from_one_process_are_fine() {
+        let dir = std::env::temp_dir().join("forgectl-repeat-save-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.db");
+
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.save(&path).unwrap();
+        let mut db = Database::load(&path).unwrap();
+        for status in [FeatureStatus::Specced, FeatureStatus::Coded, FeatureStatus::Qa] {
+            db.get_feature_mut("a").unwrap().status = status;
+            db.save(&path).expect("a process must be able to save its own work repeatedly");
+        }
+        assert_eq!(Database::load(&path).unwrap().features["a"].status, FeatureStatus::Qa);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database that was never loaded has nothing to conflict with.
+    #[test]
+    fn a_fresh_database_saves_without_a_conflict_check() {
+        let dir = std::env::temp_dir().join("forgectl-fresh-save-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.db");
+        Database::new().save(&path).expect("a fresh database should save");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

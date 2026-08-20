@@ -142,17 +142,169 @@ pub struct FlowState {
     pub done: bool,
 }
 
+/// A skill is just a flow, referenced by convention: any registered flow can
+/// be pointed at from another flow's step via `@skill:<id>`, which nest-runs
+/// it and splices in its final output (see `workctl`'s flow_engine). There is
+/// no separate skill type or table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisteredFlow {
     pub id: String,
     pub name: String,
+    /// Always the *live* version's steps — kept in sync by `flow_apply_version`
+    /// whenever a version becomes `Live`. A `Pending` draft never touches this,
+    /// which is what makes "the run path only ever sees the live version" true
+    /// by construction rather than by an added check.
     pub steps: Vec<FlowStep>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Default vendor for this flow when nest-run via `@skill:<id>`. `None`
+    /// inherits whatever vendor the referencing execution is already using.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// Raw YAML source of the live version, verbatim. Retained so a flow can be
+    /// viewed and re-registered byte-for-byte — the parsed `steps` above lose
+    /// comments, formatting, and anything the schema doesn't model.
+    #[serde(default)]
+    pub raw_yaml: String,
+    #[serde(default)]
+    pub live_version: u32,
+    #[serde(default)]
+    pub versions: Vec<FlowVersion>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VersionStatus {
+    /// Served by the run path (flow_start/current_prompt/advance, and by
+    /// anything nest-running this flow as a skill reference).
+    Live,
+    /// Proposed, not yet approved. Never served by the run path.
+    Pending,
+    /// Was Live once; replaced by a later Live version. Kept for rollback.
+    Superseded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum VersionOrigin {
+    Human,
+    Rewrite { vendor_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowVersion {
+    pub version: u32,
+    pub raw_yaml: String,
+    /// Parsed cache of `raw_yaml`, so reads don't need to re-parse YAML.
+    pub steps: Vec<FlowStep>,
+    pub status: VersionStatus,
+    pub created_at: u64,
+    pub origin: VersionOrigin,
+    pub note: Option<String>,
+}
+
+/// A human's verdict on whether a flow execution succeeded.
+///
+/// One current verdict per execution, not an append-only log: recording
+/// feedback again overwrites the prior one, matching "record whether this run
+/// succeeded" rather than "record every opinion anyone ever had about it".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedbackOutcome {
+    Success,
+    Failure,
+}
+
+impl std::fmt::Display for FeedbackOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", match self {
+            FeedbackOutcome::Success => "ok",
+            FeedbackOutcome::Failure => "bad",
+        })
+    }
+}
+
+impl std::str::FromStr for FeedbackOutcome {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ok" | "success" => Ok(FeedbackOutcome::Success),
+            "bad" | "failure" | "fail" => Ok(FeedbackOutcome::Failure),
+            _ => Err(format!("unknown outcome: {} (expected ok|bad)", s)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanFeedback {
+    pub outcome: FeedbackOutcome,
+    pub note: String,
+    pub recorded_at: u64,
+    pub recorded_by: Option<String>,
+}
+
+/// A ceiling on what a flow execution (and everything it nest-runs) may
+/// spend. This, not a depth or cycle limit, is what makes an intentionally
+/// self-referential flow terminate: recursion itself is allowed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Budget {
+    pub max_tokens: Option<u64>,
+    pub max_usd: Option<f64>,
+}
+
+/// Cumulative spend charged against a *root* execution — nested executions
+/// triggered via `@skill:<id>` share their root's wallet rather than getting
+/// their own, so a nested loop can't dodge its parent's ceiling.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Spend {
+    pub tokens: u64,
+    pub usd: f64,
+}
+
+/// Periodically asks a vendor to judge whether an execution is still making
+/// progress. Deliberately reuses the ordinary vendor mechanism rather than
+/// being bespoke ML plumbing — the judge can be an LLM, a cheap classifier, or
+/// any other registered vendor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpinCheckConfig {
+    pub vendor_id: String,
+    pub every_n_steps: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HaltReason {
+    BudgetExhausted,
+    JudgedStalled { reason: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowExecution {
     pub flow_id: String,
     pub state: FlowState,
+    #[serde(default)]
+    pub feedback: Option<HumanFeedback>,
+    /// Set once at `flow_start`; `None` on nested executions, which share
+    /// their root's budget/spend instead of carrying their own.
+    #[serde(default)]
+    pub budget: Option<Budget>,
+    #[serde(default)]
+    pub spend: Spend,
+    #[serde(default)]
+    pub spin_check: Option<SpinCheckConfig>,
+    #[serde(default)]
+    pub halted: Option<HaltReason>,
+    /// Target flow this execution's output should be applied to as a new
+    /// version, if any — what turns "run a flow" into "run a flow as a
+    /// rewrite of another flow".
+    #[serde(default)]
+    pub apply_to: Option<String>,
+    #[serde(default)]
+    pub apply_var: Option<String>,
+    #[serde(default)]
+    pub apply_draft: bool,
 }
 
 // --- Sandbox types ---
@@ -233,37 +385,16 @@ pub struct RegisteredVendor {
     /// it were a model reply.
     #[serde(default)]
     pub error_field: Option<String>,
+    /// Top-level JSON field reporting tokens used, if the vendor's output is
+    /// JSON. Optional: budgets remain useful with cost-only or no usage
+    /// tracking at all.
+    #[serde(default)]
+    pub usage_tokens_field: Option<String>,
+    /// Top-level JSON field reporting cost in USD, if the vendor's output is
+    /// JSON (e.g. Claude's `-p --output-format json` exposes a top-level
+    /// `total_cost_usd`).
+    #[serde(default)]
+    pub usage_cost_field: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
-}
-
-// --- Skill types ---
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Skill {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub body: String,
-    pub tags: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisteredSkill {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub body: String,
-    pub tags: Vec<String>,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-
-/// A skill referenced from a flow step prompt.
-/// When a flow step's prompt contains `@skill:<id>`, the skill body
-/// is injected at that position.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillReference {
-    pub id: String,
-    pub description: String,
 }

@@ -7,6 +7,8 @@ pub struct FlowYaml {
     pub name: String,
     #[serde(default)]
     pub steps: Vec<StepYaml>,
+    #[serde(default)]
+    pub vendor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +55,7 @@ impl TryFrom<FlowYaml> for Flow {
             })
             .collect();
 
-        Ok(Flow { name: yaml.name, steps: steps? })
+        Ok(Flow { name: yaml.name, steps: steps?, vendor: yaml.vendor })
     }
 }
 

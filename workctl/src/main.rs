@@ -1,8 +1,14 @@
 use clap::{Parser, Subcommand};
-use forge_core::{Database, Feature, FlowBranch, FlowExpect, FlowStep, PromptDelivery, RegisteredFlow, VendorOutput};
+use forge_core::{
+    Database, Feature, FlowBranch, FlowExpect, FlowStep, PromptDelivery, VendorOutput,
+    Budget, SpinCheckConfig, VersionStatus, VersionOrigin, FeedbackOutcome, StartOptions,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod flow_engine;
+use flow_engine::RunConfig;
 
 // --- CLI ---
 
@@ -19,12 +25,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Manage reusable skills injected into agent prompts
-    Skill {
-        #[command(subcommand)]
-        command: SkillCommands,
-    },
     /// Register and drive YAML-defined agent flows
+    ///
+    /// There is no separate "skill" concept — a skill is just a flow,
+    /// referenced by convention via `@skill:<id>` from another flow's step.
     Flow {
         #[command(subcommand)]
         command: FlowCommands,
@@ -133,37 +137,6 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
-enum SkillCommands {
-    /// Register a new skill from a markdown file
-    Register {
-        id: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        description: String,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long, value_delimiter = ',')]
-        tags: Vec<String>,
-    },
-    /// Update fields of an existing skill
-    Update {
-        id: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',')]
-        tags: Vec<String>,
-    },
-    List,
-    Show { id: String },
-    Delete { id: String },
-}
-
-#[derive(Subcommand)]
 enum FlowCommands {
     /// Register a flow from a YAML definition
     Register {
@@ -173,15 +146,29 @@ enum FlowCommands {
     },
     List,
     Show { id: String },
-    /// Print the current prompt for an execution, with skills injected
-    Prompt { id: String },
+    /// Print the current prompt for an execution, with @skill: references
+    /// resolved if --vendor is given (resolving means running the referenced
+    /// flow, so it's skipped, not just left unresolved, without a vendor)
+    Prompt {
+        id: String,
+        #[arg(long)]
+        vendor: Option<String>,
+    },
     /// Begin a new execution of a registered flow
-    Start { id: String },
+    Start {
+        id: String,
+        #[arg(long)]
+        vendor: Option<String>,
+        #[command(flatten)]
+        start: StartArgs,
+    },
     /// Feed an agent response to an execution and advance
     Advance {
         id: String,
         #[arg(long)]
         response: String,
+        #[arg(long)]
+        vendor: Option<String>,
     },
     /// Run a flow end to end, sending each prompt to a vendor automatically
     Auto {
@@ -198,7 +185,110 @@ enum FlowCommands {
         /// Print each prompt and reply in full
         #[arg(long)]
         verbose: bool,
+        #[command(flatten)]
+        start: StartArgs,
     },
+    /// Record a human verdict on whether a flow execution succeeded
+    Feedback {
+        /// Execution id
+        id: String,
+        #[arg(long)]
+        outcome: OutcomeArg,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        by: Option<String>,
+    },
+    /// List a flow's versions (status, origin, note)
+    Versions { id: String },
+    /// Promote a pending draft version to live
+    Approve {
+        id: String,
+        #[arg(long)]
+        version: u32,
+    },
+    /// Reactivate a previously-live version
+    Rollback {
+        id: String,
+        #[arg(long)]
+        version: u32,
+    },
+}
+
+/// Governance and rewrite-target settings shared by `flow start` and
+/// `flow auto`, which both may begin a new execution.
+#[derive(clap::Args)]
+struct StartArgs {
+    /// Refuse once this many tokens have been spent (shared across everything
+    /// this execution nest-runs via @skill:)
+    #[arg(long)]
+    budget_tokens: Option<u64>,
+    /// Refuse once this many dollars have been spent
+    #[arg(long)]
+    budget_usd: Option<f64>,
+    /// Vendor consulted periodically to judge whether the run is still making
+    /// progress. A soft, model-judged signal — not a structural cycle check.
+    #[arg(long)]
+    spin_check_vendor: Option<String>,
+    #[arg(long, default_value = "5")]
+    spin_check_every: u32,
+    /// Target flow this execution's output should be applied to as a new
+    /// version once it completes — this is what turns "run a flow" into
+    /// "run a flow as a rewrite of another flow"
+    #[arg(long)]
+    apply_to: Option<String>,
+    #[arg(long, default_value = "revised_yaml")]
+    apply_var: String,
+    /// Land the applied version as Pending instead of auto-applying it Live
+    #[arg(long)]
+    draft: bool,
+}
+
+impl StartArgs {
+    /// The same defaults `flag`-parsed args get when no `--budget-*`/
+    /// `--spin-check-*`/`--apply-to` flag is passed. Useful for constructing
+    /// this struct outside clap parsing (tests, other call sites).
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            budget_tokens: None, budget_usd: None,
+            spin_check_vendor: None, spin_check_every: 5,
+            apply_to: None, apply_var: "revised_yaml".to_string(), draft: false,
+        }
+    }
+
+    fn into_options(self) -> StartOptions {
+        let budget = if self.budget_tokens.is_some() || self.budget_usd.is_some() {
+            Some(Budget { max_tokens: self.budget_tokens, max_usd: self.budget_usd })
+        } else {
+            None
+        };
+        let spin_check = self.spin_check_vendor.map(|vendor_id| SpinCheckConfig {
+            vendor_id, every_n_steps: self.spin_check_every,
+        });
+        StartOptions {
+            budget,
+            spin_check,
+            apply_to: self.apply_to,
+            apply_var: Some(self.apply_var),
+            apply_draft: self.draft,
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OutcomeArg {
+    Ok,
+    Bad,
+}
+
+impl From<OutcomeArg> for FeedbackOutcome {
+    fn from(o: OutcomeArg) -> Self {
+        match o {
+            OutcomeArg::Ok => FeedbackOutcome::Success,
+            OutcomeArg::Bad => FeedbackOutcome::Failure,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -224,6 +314,14 @@ enum VendorCommands {
         /// Top-level JSON boolean meaning the run failed (with --output json)
         #[arg(long)]
         error_field: Option<String>,
+        /// Top-level JSON field reporting tokens spent (with --output json) —
+        /// feeds a flow's --budget-tokens
+        #[arg(long)]
+        usage_tokens_field: Option<String>,
+        /// Top-level JSON field reporting cost in USD (with --output json) —
+        /// feeds a flow's --budget-usd
+        #[arg(long)]
+        usage_cost_field: Option<String>,
     },
     /// Register a vendor from a built-in preset
     Preset {
@@ -294,7 +392,6 @@ enum SupervisorCommands {
 
 fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool {
     match command {
-        Commands::Skill { command } => execute_skill(db, command),
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
@@ -331,66 +428,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
     }
 }
 
-fn execute_skill(db: &mut Database, command: SkillCommands) -> bool {
-    match command {
-        SkillCommands::Register { id, name, description, file, tags } => {
-            let body = match std::fs::read_to_string(&file) {
-                Ok(content) => content,
-                Err(e) => { println!("Error reading {}: {}", file.display(), e); return false; }
-            };
-            match db.skill_register(&id, &name, &description, &body, tags) {
-                Ok(msg) => { println!("{}", msg); true }
-                Err(e) => { println!("Error: {}", e); false }
-            }
-        }
-
-        SkillCommands::Update { id, name, description, file, tags } => {
-            let body = if let Some(ref f) = file {
-                match std::fs::read_to_string(f) {
-                    Ok(content) => Some(content),
-                    Err(e) => { println!("Error reading {}: {}", f.display(), e); return false; }
-                }
-            } else { None };
-            let tags_opt = if tags.is_empty() { None } else { Some(tags) };
-            match db.skill_update(&id, name.as_deref(), description.as_deref(), body.as_deref(), tags_opt) {
-                Ok(msg) => { println!("{}", msg); true }
-                Err(e) => { println!("Error: {}", e); false }
-            }
-        }
-
-        SkillCommands::List => {
-            if db.skills.is_empty() {
-                println!("No skills registered.");
-            } else {
-                for skill in db.skill_list() {
-                    let tags = skill.tags.join(", ");
-                    println!("{} [{}] {} (tags: {})", skill.id, skill.name, skill.description, tags);
-                }
-            }
-            false
-        }
-
-        SkillCommands::Show { id } => match db.skill_get(&id) {
-            Some(skill) => {
-                println!("Skill: {} ({})", skill.id, skill.name);
-                println!("Description: {}", skill.description);
-                println!("Tags: {}", skill.tags.join(", "));
-                println!("\n---\n{}\n---", skill.body);
-                false
-            }
-            None => { println!("Skill not found: {}", id); false }
-        },
-
-        SkillCommands::Delete { id } => match db.skill_delete(&id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
-        },
-    }
-}
 
 fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
     match command {
-        VendorCommands::Register { id, binary, args, prompt_via, output, json_field, error_field } => {
+        VendorCommands::Register { id, binary, args, prompt_via, output, json_field, error_field, usage_tokens_field, usage_cost_field } => {
             let delivery = match prompt_via {
                 PromptVia::Arg => PromptDelivery::Arg,
                 PromptVia::Stdin => PromptDelivery::Stdin,
@@ -400,7 +441,15 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 OutputMode::Json => VendorOutput::JsonField(json_field),
             };
             match db.vendor_register(&id, &binary, args, delivery, out, error_field) {
-                Ok(msg) => { println!("{}", msg); true }
+                Ok(msg) => {
+                    println!("{}", msg);
+                    if usage_tokens_field.is_some() || usage_cost_field.is_some() {
+                        // Registration always succeeds for an id vendor_register just
+                        // accepted, so this can't fail on "vendor not found".
+                        db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field).unwrap();
+                    }
+                    true
+                }
                 Err(e) => { println!("Error: {}", e); false }
             }
         }
@@ -430,6 +479,11 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
             ) {
                 Ok(msg) => {
                     println!("{}", msg);
+                    if preset.usage_cost_field().is_some() {
+                        // Same as above: registration for `target` just
+                        // succeeded, so this can't fail on "vendor not found".
+                        db.vendor_set_usage_fields(&target, None, preset.usage_cost_field()).unwrap();
+                    }
                     println!("  {} {}", preset.binary, preset.args.join(" "));
                     println!("  {}", preset.note);
                     if preset.confidence != forge_agent::presets::Confidence::Verified {
@@ -505,6 +559,90 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
     }
 }
 
+/// A prompt preview's `@skill:<id>` references are only resolved when a
+/// vendor is given — resolving means actually *running* the referenced flow
+/// now (not a static text splice), so without a vendor the tokens are shown
+/// unresolved rather than silently spending nothing and lying about it.
+fn preview_config(vendor: &str) -> RunConfig {
+    RunConfig { vendor_id: vendor.to_string(), sandbox: None, timeout: 300, verbose: false, max_steps: 25, cwd: None, target: None }
+}
+
+fn resolve_for_display(db: &mut Database, db_path: &Path, exec_id: &str, prompt: String, vendor: Option<&str>) -> String {
+    match vendor {
+        Some(v) => match flow_engine::resolve_flow_references(db, db_path, &prompt, exec_id, &preview_config(v)) {
+            Ok(resolved) => resolved,
+            Err(e) => { println!("(could not resolve @skill: references: {})", e); prompt }
+        },
+        None => {
+            if db.referenced_flow_ids(&prompt).is_empty() { prompt } else {
+                println!("(unresolved @skill: references below — pass --vendor to run them)");
+                prompt
+            }
+        }
+    }
+}
+
+/// Bind `{{target.*}}` placeholders for a rewrite run, mirroring how
+/// `PromptContext::new` binds `{{feature.*}}` for `workctl work`.
+fn build_target_context(db: &Database, target_id: &str) -> flow_engine::TargetContext {
+    let raw_yaml = db.flow_get(target_id).map(|f| f.raw_yaml.clone()).unwrap_or_default();
+    let feedback = db.flow_feedback_for(target_id);
+    let feedback_text = if feedback.is_empty() {
+        "(none)".to_string()
+    } else {
+        feedback.iter().map(|(exec_id, exec)| {
+            let fb = exec.feedback.as_ref().expect("flow_feedback_for only returns executions with feedback");
+            format!("- execution {} — outcome: {} — {}{}", exec_id, fb.outcome, fb.note,
+                fb.recorded_by.as_deref().map(|by| format!(" (by {})", by)).unwrap_or_default())
+        }).collect::<Vec<_>>().join("\n")
+    };
+    flow_engine::TargetContext { id: target_id.to_string(), raw_yaml, feedback: feedback_text }
+}
+
+/// If this execution names a target flow to apply its output to (see
+/// `StartArgs::apply_to`) and has finished cleanly, validate the designated
+/// output variable as flow YAML and write it back as a new version —
+/// `Live` by default, `Pending` if the execution was started with `--draft`.
+/// A parse failure aborts with nothing written, same contract `flow register`
+/// already has. Never applies a halted (budget-exhausted/judged-stalled)
+/// execution's output — that's half-finished, not a real answer.
+fn apply_rewrite_if_configured(db: &mut Database, db_path: &Path, exec_id: &str, origin: VersionOrigin) {
+    let Some(exec) = db.flow_executions.get(exec_id) else { return };
+    let Some(target) = exec.apply_to.clone() else { return };
+    if !exec.state.done {
+        return;
+    }
+    if let Some(reason) = &exec.halted {
+        println!("Execution {} halted ({:?}); not applying to {} — nothing written.", exec_id, reason, target);
+        return;
+    }
+    let var_name = exec.apply_var.clone().unwrap_or_else(|| "revised_yaml".to_string());
+    let draft = exec.apply_draft;
+    let Some(raw) = exec.state.variables.get(&var_name).cloned() else {
+        println!("Execution {} finished but variable '{}' was never set; not applying to {}.", exec_id, var_name, target);
+        return;
+    };
+    match forge_flow::parse_flow_yaml(&raw) {
+        Ok(parsed) => {
+            let steps: Vec<FlowStep> = parsed.steps.into_iter().map(convert_step).collect();
+            let status = if draft { VersionStatus::Pending } else { VersionStatus::Live };
+            match db.flow_apply_version(&target, &parsed.name, &raw, steps, status, origin, None) {
+                Ok(v) => {
+                    if draft {
+                        println!("Applied to flow {} as version {} (pending — approve with:", target, v);
+                        println!("  workctl flow approve {} --version {}", target, v);
+                    } else {
+                        println!("Applied to flow {} as version {} (live).", target, v);
+                    }
+                    let _ = db.save(db_path);
+                }
+                Err(e) => println!("Error applying to {}: {}", target, e),
+            }
+        }
+        Err(e) => println!("Execution {} output for '{}' is not valid flow YAML, nothing applied: {}", exec_id, var_name, e),
+    }
+}
+
 fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> bool {
     match command {
         FlowCommands::Register { id, file } => {
@@ -514,12 +652,8 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
             };
             match forge_flow::parse_flow_yaml(&yaml) {
                 Ok(flow) => {
-                    let reg = RegisteredFlow {
-                        id: id.clone(),
-                        name: flow.name,
-                        steps: flow.steps.into_iter().map(convert_step).collect(),
-                    };
-                    db.register_flow(reg);
+                    let steps = flow.steps.into_iter().map(convert_step).collect();
+                    db.register_flow(&id, &flow.name, flow.vendor, &yaml, steps);
                     println!("Registered flow: {}", id);
                     true
                 }
@@ -532,7 +666,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                 println!("No flows registered.");
             } else {
                 for (id, flow) in &db.flows {
-                    println!("{}: {} ({} steps)", id, flow.name, flow.steps.len());
+                    println!("{}: {} ({} steps, v{})", id, flow.name, flow.steps.len(), flow.live_version);
                 }
             }
             false
@@ -541,7 +675,10 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
         FlowCommands::Show { id } => {
             match db.flow_get(&id) {
                 Some(flow) => {
-                    println!("Flow: {} ({})", flow.id, flow.name);
+                    println!("Flow: {} ({}) — live v{}", flow.id, flow.name, flow.live_version);
+                    if let Some(v) = &flow.vendor {
+                        println!("Default vendor (when nest-run): {}", v);
+                    }
                     for step in &flow.steps {
                         println!("\n  Step: {}", step.id);
                         println!("    expect: {:?}", step.expect);
@@ -561,38 +698,40 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
             false
         }
 
-        FlowCommands::Prompt { id } => {
+        FlowCommands::Prompt { id, vendor } => {
             match db.flow_current_prompt(&id) {
                 Ok(p) => {
-                    let with_skills = db.inject_skills_from_prompt(&p).unwrap_or(p);
-                    println!("{}", with_skills);
+                    let resolved = resolve_for_display(db, db_path, &id, p, vendor.as_deref());
+                    println!("{}", resolved);
                 }
                 Err(e) => println!("Error: {}", e),
             }
             false
         }
 
-        FlowCommands::Start { id } => match db.flow_start(&id) {
-            Ok(exec_id) => {
-                let prompt = db.flow_current_prompt(&exec_id).unwrap_or_default();
-                let prompt = db.inject_skills_from_prompt(&prompt).unwrap_or(prompt);
-                let step = db.flow_executions.get(&exec_id)
-                    .map(|e| e.state.current_step.as_str())
-                    .unwrap_or("unknown");
-                println!("=== Execution: {} ===", exec_id);
-                println!("=== Step: {} ===", step);
-                println!("{}", prompt);
-                println!("\n(Agent: reply with the response to advance)");
-                true
+        FlowCommands::Start { id, vendor, start } => {
+            match db.flow_start_with_options(&id, start.into_options()) {
+                Ok(exec_id) => {
+                    let prompt = db.flow_current_prompt(&exec_id).unwrap_or_default();
+                    let prompt = resolve_for_display(db, db_path, &exec_id, prompt, vendor.as_deref());
+                    let step = db.flow_executions.get(&exec_id)
+                        .map(|e| e.state.current_step.as_str())
+                        .unwrap_or("unknown");
+                    println!("=== Execution: {} ===", exec_id);
+                    println!("=== Step: {} ===", step);
+                    println!("{}", prompt);
+                    println!("\n(Agent: reply with the response to advance)");
+                    true
+                }
+                Err(e) => { println!("Error: {}", e); false }
             }
-            Err(e) => { println!("Error: {}", e); false }
-        },
+        }
 
-        FlowCommands::Advance { id, response } => {
+        FlowCommands::Advance { id, response, vendor } => {
             match db.flow_advance(&id, &response) {
                 Ok(Some(next)) => {
                     let prompt = db.flow_current_prompt(&id).unwrap_or_default();
-                    let prompt = db.inject_skills_from_prompt(&prompt).unwrap_or(prompt);
+                    let prompt = resolve_for_display(db, db_path, &id, prompt, vendor.as_deref());
                     println!("=== Next step: {} ===", next);
                     println!("{}", prompt);
                     println!("\n(Agent: reply with the response to advance)");
@@ -605,17 +744,48 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                     for (k, v) in vars {
                         println!("  {}={}", k, v);
                     }
+                    apply_rewrite_if_configured(db, db_path, &id, VersionOrigin::Human);
                     true
                 }
                 Err(e) => { println!("Error: {}", e); false }
             }
         }
 
-        FlowCommands::Auto { id, vendor, max_steps, timeout, verbose } => {
+        FlowCommands::Auto { id, vendor, max_steps, timeout, verbose, start } => {
             run_flow_auto(db, db_path, &id, &AutoOptions {
-                max_steps, timeout, verbose, ..AutoOptions::new(&vendor)
+                max_steps, timeout, verbose, start: Some(start.into_options()), ..AutoOptions::new(&vendor)
             })
         }
+
+        FlowCommands::Feedback { id, outcome, note, by } => {
+            match db.flow_record_feedback(&id, outcome.into(), &note, by.as_deref()) {
+                Ok(msg) => { println!("{}", msg); true }
+                Err(e) => { println!("Error: {}", e); false }
+            }
+        }
+
+        FlowCommands::Versions { id } => {
+            match db.flow_versions_list(&id) {
+                Some(versions) => {
+                    for v in versions {
+                        println!("v{} [{:?}] {:?}{}", v.version, v.status, v.origin,
+                            v.note.as_deref().map(|n| format!(" — {}", n)).unwrap_or_default());
+                    }
+                }
+                None => println!("Flow not found: {}", id),
+            }
+            false
+        }
+
+        FlowCommands::Approve { id, version } => match db.flow_promote(&id, version) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
+
+        FlowCommands::Rollback { id, version } => match db.flow_rollback(&id, version) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
     }
 }
 
@@ -636,20 +806,44 @@ struct AutoOptions<'a> {
     feature: Option<&'a Feature>,
     /// Directory the agent runs in — the feature's worktree, when there is one.
     cwd: Option<PathBuf>,
+    /// Governance/rewrite-target settings applied when a *new* execution is
+    /// started (ignored when resuming one, since those are already set).
+    /// `None` for feature-bound runs (`work`/`loop`) — those flags are only
+    /// exposed on the plain `flow start`/`flow auto` CLI paths.
+    start: Option<StartOptions>,
 }
 
 impl<'a> AutoOptions<'a> {
     fn new(vendor_id: &'a str) -> Self {
         Self { vendor_id, sandbox: None, max_steps: 25, timeout: 300, verbose: false,
-               feature: None, cwd: None }
+               feature: None, cwd: None, start: None }
+    }
+}
+
+fn print_completion(db: &Database, exec_id: &str) {
+    let Some(exec) = db.flow_executions.get(exec_id) else { return };
+    if let Some(reason) = &exec.halted {
+        println!("\nExecution {} halted: {:?}", exec_id, reason);
+        return;
+    }
+    if !exec.state.done {
+        return;
+    }
+    // The execution's own recorded transcript, not the caller's --max-steps
+    // limit — those are unrelated numbers, and printing the limit as if it
+    // were the step count is misleading (a flow that finishes in 1 step
+    // would otherwise report "complete after 25 steps").
+    println!("\nFlow complete after {} step(s). Variables:", exec.state.executed.len());
+    if exec.state.variables.is_empty() {
+        println!("  (none)");
+    }
+    for (k, v) in &exec.state.variables {
+        println!("  {}={}", k, first_line(v, 200));
     }
 }
 
 fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions) -> bool {
     let vendor_id = opts.vendor_id;
-    let max_steps = opts.max_steps;
-    let verbose = opts.verbose;
-    let feature = opts.feature;
     if db.vendor_get(vendor_id).is_none() {
         println!("Vendor not found: {}. Run `workctl vendor list`.", vendor_id);
         return false;
@@ -660,10 +854,58 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
         println!("Resuming execution {}", id);
         id.to_string()
     } else {
-        match db.flow_start(id) {
+        let start_opts = opts.start.clone().unwrap_or_default();
+        match db.flow_start_with_options(id, start_opts) {
             Ok(exec_id) => { println!("Started execution {}", exec_id); exec_id }
             Err(e) => { println!("Error: {}", e); return false; }
         }
+    };
+
+    if let Some(feature) = opts.feature {
+        return run_flow_auto_with_feature(db, db_path, &exec_id, opts, feature);
+    }
+
+    let target = db.flow_executions.get(&exec_id).and_then(|e| e.apply_to.clone())
+        .map(|target_id| build_target_context(db, &target_id));
+    let cfg = RunConfig {
+        vendor_id: vendor_id.to_string(),
+        sandbox: opts.sandbox.clone(),
+        timeout: opts.timeout,
+        verbose: opts.verbose,
+        max_steps: opts.max_steps,
+        cwd: opts.cwd.clone(),
+        target,
+    };
+    match flow_engine::run_flow_to_completion(db, db_path, &exec_id, &exec_id, &cfg) {
+        Ok(()) => {
+            print_completion(db, &exec_id);
+            apply_rewrite_if_configured(db, db_path, &exec_id, VersionOrigin::Rewrite { vendor_id: vendor_id.to_string() });
+            true
+        }
+        // A reply the step can't use (bad JSON, etc.) is reported but not
+        // treated as a run that made it anywhere — matches the pre-refactor
+        // contract of `run_flow_auto`, which is what this dispatches to now.
+        Err(flow_engine::RunError::CouldNotAdvance(msg)) => { println!("{}", msg); false }
+        Err(flow_engine::RunError::Other(msg)) => { println!("{}", msg); true }
+    }
+}
+
+/// The feature-bound path used by `workctl work`/`loop`: binds `{{feature.*}}`
+/// placeholders into every prompt (see `interpolate_feature`) on top of the
+/// ordinary `@skill:` resolution. Governance flags (budget/spin-check/apply-to)
+/// aren't exposed here — those are `flow start`/`flow auto`-only for now.
+fn run_flow_auto_with_feature(db: &mut Database, db_path: &Path, exec_id: &str, opts: &AutoOptions, feature: &Feature) -> bool {
+    let vendor_id = opts.vendor_id;
+    let max_steps = opts.max_steps;
+    let verbose = opts.verbose;
+    let cfg = RunConfig {
+        vendor_id: vendor_id.to_string(),
+        sandbox: opts.sandbox.clone(),
+        timeout: opts.timeout,
+        verbose,
+        max_steps,
+        cwd: opts.cwd.clone(),
+        target: None,
     };
 
     let invoke_opts = forge_agent::InvokeOptions {
@@ -675,7 +917,7 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
     let mut steps = 0;
 
     loop {
-        if db.flow_executions.get(&exec_id).map(|e| e.state.done).unwrap_or(true) {
+        if db.flow_executions.get(exec_id).map(|e| e.state.done).unwrap_or(true) {
             break;
         }
         if steps >= max_steps {
@@ -685,19 +927,22 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
         }
         steps += 1;
 
-        let step_name = db.flow_executions.get(&exec_id)
+        let step_name = db.flow_executions.get(exec_id)
             .map(|e| e.state.current_step.clone())
             .unwrap_or_default();
 
-        let prompt = match db.flow_current_prompt(&exec_id) {
-            Ok(p) => db.inject_skills_from_prompt(&p).unwrap_or(p),
+        let prompt = match db.flow_current_prompt(exec_id) {
+            Ok(p) => match flow_engine::resolve_flow_references(db, db_path, &p, exec_id, &cfg) {
+                Ok(resolved) => resolved,
+                Err(e) => { println!("Error: {}", e); return true; }
+            },
             Err(e) => { println!("Error: {}", e); return true; }
         };
         // Bind the forge's decision into the prompt before the agent sees it.
         // The context is rebuilt per step, so a repair step sees the blockers
         // and CI output as they stand now, not as they were when the run began.
-        let ctx = feature.map(|f| PromptContext::new(db, f));
-        let prompt = match interpolate_feature(&prompt, ctx.as_ref()) {
+        let ctx = PromptContext::new(db, feature);
+        let prompt = match interpolate_feature(&prompt, Some(&ctx)) {
             Ok(p) => p,
             Err(e) => { println!("Error: {}", e); return false; }
         };
@@ -733,7 +978,7 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
             println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), first_line(&reply, 100));
         }
 
-        match db.flow_advance(&exec_id, &reply) {
+        match db.flow_advance(exec_id, &reply) {
             Ok(Some(next)) => println!("-> {}", next),
             Ok(None) => println!("-> done"),
             Err(e) => {
@@ -751,17 +996,7 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
         }
     }
 
-    if db.flow_executions.get(&exec_id).map(|e| e.state.done).unwrap_or(false) {
-        println!("\nFlow complete after {} step(s). Variables:", steps);
-        let empty = HashMap::new();
-        let vars = db.flow_executions.get(&exec_id).map(|e| &e.state.variables).unwrap_or(&empty);
-        if vars.is_empty() {
-            println!("  (none)");
-        }
-        for (k, v) in vars {
-            println!("  {}={}", k, first_line(v, 200));
-        }
-    }
+    print_completion(db, exec_id);
     true
 }
 
@@ -1031,7 +1266,17 @@ fn run_batch(
                 continue;
             }
             let prompt = match db.flow_current_prompt(&item.exec_id) {
-                Ok(p) => db.inject_skills_from_prompt(&p).unwrap_or(p),
+                Ok(p) => {
+                    let cfg = RunConfig {
+                        vendor_id: args.vendor.clone(), sandbox: item.sandbox.clone(),
+                        timeout: args.timeout, verbose: args.verbose, max_steps: args.max_steps,
+                        cwd: item.cwd.clone(), target: None,
+                    };
+                    match flow_engine::resolve_flow_references(db, db_path, &p, &item.exec_id, &cfg) {
+                        Ok(resolved) => resolved,
+                        Err(e) => { println!("[batch] {}: {}", item.feature.id, e); item.finished = true; continue; }
+                    }
+                }
                 Err(e) => { println!("[batch] {}: {}", item.feature.id, e); item.finished = true; continue; }
             };
             let ctx = PromptContext::new(db, &item.feature);
@@ -1102,6 +1347,37 @@ fn run_batch(
     }
 
     items.into_iter().map(|i| i.feature.id).collect()
+}
+
+/// Merge a feature if the forge says every gate passed, reporting either way.
+///
+/// The harness never decides readiness — it asks, and `forgectl merge-feature`
+/// re-checks for itself, so neither a harness bug nor an agent's claims can
+/// produce a merge the forge would refuse.
+/// Returns false if the merge was attempted and failed, so the caller can stop
+/// retrying: a feature the forge calls ready stays ready, and a merge that keeps
+/// failing would otherwise be attempted every iteration.
+fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> bool {
+    let blockers = db.check_merge_ready(id);
+    if !blockers.is_empty() {
+        println!("[loop] {} not merge-ready: {}", id, blockers.join(", "));
+        return true;
+    }
+    println!("[loop] {} is merge-ready", id);
+    match merge_feature(forge, db_path, id) {
+        Ok(msg) => {
+            println!("[loop] {}", msg.trim());
+            match Database::load(db_path) {
+                Ok(fresh) => *db = fresh,
+                Err(e) => eprintln!("Warning: could not reload after merge: {}", e),
+            }
+            true
+        }
+        Err(e) => {
+            println!("[loop] merge failed for {}: {}", id, e);
+            false
+        }
+    }
 }
 
 /// Ask the forge to merge a feature, and to clean up its now-dead worktree.
@@ -1208,13 +1484,13 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     println!("flow:    {}   vendor: {}", args.flow, args.vendor);
 
     if args.dry_run {
-        println!("\n--- resolved first prompt (dry run) ---");
+        // @skill: references are left unresolved here rather than actually run —
+        // resolving means spawning a vendor for real, which a dry run must not do.
+        println!("\n--- resolved first prompt (dry run; @skill: references not run) ---");
         match db.flow_get(&args.flow).and_then(|f| f.steps.first()) {
             Some(step) => {
-                let with_skills = db.inject_skills_from_prompt(&step.prompt)
-                    .unwrap_or_else(|_| step.prompt.clone());
                 let ctx = PromptContext::new(db, &feature);
-                match interpolate_feature(&with_skills, Some(&ctx)) {
+                match interpolate_feature(&step.prompt, Some(&ctx)) {
                     Ok(p) => println!("{}", p),
                     Err(e) => { println!("Error: {}", e); return false; }
                 }
@@ -1360,6 +1636,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
 
     let mut stalls: HashMap<String, u32> = HashMap::new();
     let mut skip: HashSet<String> = HashSet::new();
+    let mut reported_ready: HashSet<String> = HashSet::new();
     let mut iteration = 0;
 
     loop {
@@ -1374,20 +1651,56 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
         // select_next picks the primary; select_batch tops up with speculative
         // work. Both are needed: select_batch only considers features assigned
         // to a phase, so on its own it never picks up unphased work.
+        // A feature the forge already considers ready has nothing left for an
+        // agent to do. Selection does not know that — `select_next` scores by
+        // phase and risk, not by merge readiness — so without this check a
+        // finished feature stays selectable and the loop pays an agent to
+        // redo work that is already done.
+        let done_here = |db: &Database, id: &String| -> bool {
+            !skip.contains(id) && db.check_merge_ready(id).is_empty()
+        };
+
         let mut batch: Vec<String> = Vec::new();
+        let mut finished: Vec<String> = Vec::new();
         if let Some(primary) = db.select_next().filter(|id| !skip.contains(id)) {
-            batch.push(primary);
+            if done_here(db, &primary) { finished.push(primary); } else { batch.push(primary); }
         }
         if args.parallel > 1 {
             for id in db.select_batch(args.parallel - 1) {
                 if batch.len() >= args.parallel { break; }
-                if !skip.contains(&id) && !batch.contains(&id) {
-                    batch.push(id);
+                if skip.contains(&id) || batch.contains(&id) || finished.contains(&id) {
+                    continue;
                 }
+                if done_here(db, &id) { finished.push(id); } else { batch.push(id); }
             }
         }
+
+        // Report them once rather than every iteration: with --merge they are
+        // about to be merged anyway, and without it the user needs to know why
+        // the loop is idle while features still look outstanding.
+        for id in &finished {
+            if !reported_ready.contains(id) {
+                println!("[loop] {} is already ready; no agent work needed", id);
+                reported_ready.insert(id.clone());
+            }
+        }
+
+        // Merge anything that became ready without needing this round's work.
+        if args.merge && !finished.is_empty() {
+            for id in &finished {
+                if !merge_if_ready(db, db_path, &args.forge, id) {
+                    println!("[loop] giving up on {}: it is ready but will not merge", id);
+                    skip.insert(id.clone());
+                }
+            }
+            continue;
+        }
+
         if batch.is_empty() {
-            if skip.is_empty() {
+            if !finished.is_empty() {
+                println!("\n=== idle: {} feature(s) ready to merge, but --merge is off ===", finished.len());
+                println!("Merge them with: forgectl merge-feature <id>");
+            } else if skip.is_empty() {
                 println!("\n=== idle: the forge has nothing ready ===");
             } else {
                 println!("\n=== idle: nothing ready except {} stalled feature(s) ===", skip.len());
@@ -1409,21 +1722,9 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
         // that verdict, and never merges on the agent's say-so.
         if args.merge {
             for id in &batch {
-                let blockers = db.check_merge_ready(id);
-                if blockers.is_empty() {
-                    println!("[loop] {} is merge-ready", id);
-                    match merge_feature(&args.forge, db_path, id) {
-                        Ok(msg) => {
-                            println!("[loop] {}", msg.trim());
-                            match Database::load(db_path) {
-                                Ok(fresh) => *db = fresh,
-                                Err(e) => eprintln!("Warning: could not reload after merge: {}", e),
-                            }
-                        }
-                        Err(e) => println!("[loop] merge failed for {}: {}", id, e),
-                    }
-                } else {
-                    println!("[loop] {} not merge-ready: {}", id, blockers.join(", "));
+                if !merge_if_ready(db, db_path, &args.forge, id) {
+                    println!("[loop] giving up on {}: it is ready but will not merge", id);
+                    skip.insert(id.clone());
                 }
             }
         }
@@ -1875,40 +2176,8 @@ steps:
 
     fn register_test_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(TEST_FLOW_YAML).unwrap();
-        db.register_flow(RegisteredFlow {
-            id: "test-flow".to_string(),
-            name: flow.name,
-            steps: flow.steps.into_iter().map(convert_step).collect(),
-        });
-    }
-
-    #[test]
-    fn cmd_skills_register_and_show() {
-        let mut db = Database::new();
-        let result = db.skill_register("test-skill", "Test", "A test skill", "# Hello", vec!["test".to_string()]);
-        assert!(result.is_ok());
-
-        let skill = db.skill_get("test-skill");
-        assert!(skill.is_some());
-        assert_eq!(skill.unwrap().body, "# Hello");
-
-        let skills = db.skill_list();
-        assert_eq!(skills.len(), 1);
-
-        let matched = db.skill_match("test");
-        assert_eq!(matched.len(), 1);
-
-        db.skill_delete("test-skill").unwrap();
-        assert!(db.skill_get("test-skill").is_none());
-    }
-
-    #[test]
-    fn cmd_skills_inject() {
-        let mut db = Database::new();
-        db.skill_register("inject-test", "Inject", "Test injection", "You are a helper.", vec!["util".to_string()]).unwrap();
-        let injected = db.skill_inject("Analyze this code.", "inject-test").unwrap();
-        assert!(injected.contains("You are a helper."));
-        assert!(injected.contains("Analyze this code."));
+        let steps = flow.steps.into_iter().map(convert_step).collect();
+        db.register_flow("test-flow", &flow.name, None, TEST_FLOW_YAML, steps);
     }
 
     #[test]
@@ -1949,7 +2218,7 @@ steps:
         let mut db = Database::load(&db_path).unwrap();
         assert!(db.flow_get("test-flow").is_some());
         let dirty = execute_command(&mut db, &db_path, Commands::Flow {
-            command: FlowCommands::Start { id: "test-flow".to_string() },
+            command: FlowCommands::Start { id: "test-flow".to_string(), vendor: None, start: StartArgs::none() },
         });
         assert!(dirty);
         db.save(&db_path).unwrap();
@@ -1961,28 +2230,13 @@ steps:
             command: FlowCommands::Advance {
                 id: exec_id.clone(),
                 response: r#"{"novel": true}"#.to_string(),
+                vendor: None,
             },
         });
         assert!(dirty);
         assert_eq!(db.flow_executions[&exec_id].state.current_step, "deep-research");
 
         let _ = std::fs::remove_file(&db_path);
-    }
-
-    #[test]
-    fn skill_register_reports_missing_file() {
-        let mut db = Database::new();
-        let dirty = execute_command(&mut db, Path::new("unused.db"), Commands::Skill {
-            command: SkillCommands::Register {
-                id: "missing".to_string(),
-                name: "Missing".to_string(),
-                description: "no such file".to_string(),
-                file: PathBuf::from("/nonexistent/skill.md"),
-                tags: Vec::new(),
-            },
-        });
-        assert!(!dirty);
-        assert!(db.skill_get("missing").is_none());
     }
 
     // --- Vendors and automatic flow execution ---
@@ -2026,6 +2280,37 @@ steps:
             );
             assert!(result.is_ok(), "preset {} failed to register: {:?}", preset.id, result);
         }
+    }
+
+    /// `--usage-tokens-field`/`--usage-cost-field` are what let `vendor
+    /// register` actually feed a flow's budget (see flow_engine's
+    /// Database::flow_check_budget/flow_record_spend) — before this, only
+    /// `Database::vendor_set_usage_fields` reached them, and no CLI command
+    /// called it, so a configured budget was enforced but never actually
+    /// tripped for any vendor registered through the CLI.
+    #[test]
+    fn vendor_register_cli_wires_usage_fields() {
+        let mut db = Database::new();
+        let dirty = execute_vendor(&mut db, VendorCommands::Register {
+            id: "v".to_string(), binary: "echo".to_string(), args: vec!["hi".into()],
+            prompt_via: PromptVia::Stdin, output: OutputMode::Json, json_field: "result".to_string(),
+            error_field: None,
+            usage_tokens_field: Some("tokens".to_string()),
+            usage_cost_field: Some("cost_usd".to_string()),
+        });
+        assert!(dirty);
+        let v = db.vendor_get("v").unwrap();
+        assert_eq!(v.usage_tokens_field, Some("tokens".to_string()));
+        assert_eq!(v.usage_cost_field, Some("cost_usd".to_string()));
+    }
+
+    #[test]
+    fn vendor_preset_install_wires_claudes_cost_field() {
+        let mut db = Database::new();
+        execute_vendor(&mut db, VendorCommands::Preset { id: Some("claude".to_string()), as_id: None });
+        let v = db.vendor_get("claude").unwrap();
+        assert_eq!(v.usage_cost_field, Some("total_cost_usd".to_string()),
+            "the claude preset's -p --output-format json envelope exposes a top-level total_cost_usd");
     }
 
     #[test]
@@ -2157,6 +2442,322 @@ steps:
         assert!(exec.state.executed.is_empty(), "the bad step must not be recorded as executed");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- Skills are just flows: @skill: nesting, budget, and rewriting ---
+
+    fn single_step_flow(db: &mut Database, id: &str, prompt: &str, output: &str, vendor: Option<&str>) {
+        let vendor_line = vendor.map(|v| format!("vendor: {}\n", v)).unwrap_or_default();
+        let yaml = format!(
+            "name: {id}\n{vendor_line}steps:\n  - id: only\n    prompt: \"{prompt}\"\n    expect: text\n    output: {output}\n",
+            id = id, vendor_line = vendor_line, prompt = prompt, output = output,
+        );
+        let flow = forge_flow::parse_flow_yaml(&yaml).unwrap();
+        let steps = flow.steps.into_iter().map(convert_step).collect();
+        db.register_flow(id, &flow.name, flow.vendor, &yaml, steps);
+    }
+
+    fn test_run_config(vendor: &str) -> RunConfig {
+        RunConfig { vendor_id: vendor.to_string(), sandbox: None, timeout: 30, verbose: false, max_steps: 10, cwd: None, target: None }
+    }
+
+    #[test]
+    fn nested_skill_reference_runs_the_referenced_flow_and_splices_its_output() {
+        let dir = std::env::temp_dir().join("workctl-nested-skill-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("nested.db");
+
+        let mut db = Database::new();
+        // "inner" is referenced as @skill:inner from "outer"'s only step.
+        single_step_flow(&mut db, "inner", "give me a fact", "fact", None);
+        single_step_flow(&mut db, "outer", "Use this: @skill:inner", "report", None);
+        echo_vendor(&mut db, "fake", "the sky is blue");
+
+        let exec_id = db.flow_start("outer").unwrap();
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &test_run_config("fake")).unwrap();
+
+        assert!(db.flow_executions[&exec_id].state.done);
+        assert_eq!(db.flow_executions.len(), 2, "the nested flow gets its own execution");
+        let inner_exec = db.flow_executions.iter().find(|(id, _)| *id != &exec_id).unwrap().1;
+        assert_eq!(inner_exec.flow_id, "inner");
+        assert!(inner_exec.state.done);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The explicit proof of the "no cycle limit" decision: an execution's own
+    /// steps can branch back to an earlier step indefinitely — nothing about
+    /// the step graph itself is refused for looping — and it terminates via
+    /// the budget, not a structural cap on iterations.
+    #[test]
+    fn branch_loop_within_one_execution_runs_until_budget_exhausted() {
+        let dir = std::env::temp_dir().join("workctl-branch-loop-budget-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("branchloop.db");
+
+        let mut db = Database::new();
+        let yaml = "name: loop\nsteps:\n  - id: iterate\n    prompt: \"go\"\n    expect: json\n    branches:\n      - condition: \".again == true\"\n        goto: iterate\n    output: last\n";
+        let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
+        let steps = flow.steps.into_iter().map(convert_step).collect();
+        db.register_flow("loop", &flow.name, None, yaml, steps);
+        // Always routes back to "iterate" and reports 5 tokens spent per call.
+        db.vendor_register("fake", "echo", vec![r#"{"again": true, "tokens": 5}"#.to_string()],
+            PromptDelivery::Stdin, VendorOutput::Text, None).unwrap();
+        db.vendor_set_usage_fields("fake", Some("tokens".to_string()), None).unwrap();
+
+        let exec_id = db.flow_start_with_options("loop", StartOptions {
+            budget: Some(Budget { max_tokens: Some(12), max_usd: None }),
+            ..Default::default()
+        }).unwrap();
+
+        let result = flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &test_run_config("fake"));
+        assert!(result.is_ok(), "a budget halt is not an Err: {:?}", result.err());
+        let exec = &db.flow_executions[&exec_id];
+        assert!(matches!(exec.halted, Some(forge_core::HaltReason::BudgetExhausted)),
+            "expected BudgetExhausted, got {:?}", exec.halted);
+        assert!(exec.state.executed.len() > 1, "must have actually iterated before halting, not stopped on step one");
+        assert!(exec.spend.tokens >= 12);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `@skill:` nesting has no product-level cycle/depth limit either, but
+    /// unlike a within-execution branch loop, a flow whose *entire* prompt is
+    /// a self-reference can never complete a vendor call at any depth before
+    /// resolving deeper — so budget (which only accrues from completed vendor
+    /// calls) cannot be what stops it. The purely technical depth
+    /// safety-valve (MAX_RESOLVE_DEPTH) is what prevents a stack overflow in
+    /// that specific degenerate shape; this is a documented limitation, not a
+    /// silent hang.
+    #[test]
+    fn skill_self_reference_with_no_preceding_vendor_call_is_bounded_by_the_depth_safety_valve() {
+        let dir = std::env::temp_dir().join("workctl-skill-self-ref-depth-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("depthvalve.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "loopy", "@skill:loopy", "out", None);
+        echo_vendor(&mut db, "fake", "ok");
+
+        let exec_id = db.flow_start("loopy").unwrap();
+        let result = flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &test_run_config("fake"));
+        let err = result.unwrap_err();
+        assert!(matches!(err, flow_engine::RunError::Other(_)));
+        assert!(err.to_string().contains("nesting exceeded"), "got: {}", err);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A plain `str::replace("@skill:review", output)` would also corrupt
+    /// `@skill:review-v2` (which contains `@skill:review` as a substring) —
+    /// this proves detection and substitution both operate on whole tokens.
+    #[test]
+    fn nested_skill_reference_does_not_corrupt_a_longer_sibling_id() {
+        let dir = std::env::temp_dir().join("workctl-skill-prefix-collision-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("prefix.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "review", "give a fact", "out", Some("v-review"));
+        single_step_flow(&mut db, "review-v2", "give a newer fact", "out", Some("v-review-v2"));
+        echo_vendor(&mut db, "v-review", "REVIEW-OUTPUT");
+        echo_vendor(&mut db, "v-review-v2", "REVIEWV2-OUTPUT");
+        single_step_flow(&mut db, "root", "unused", "x", None);
+        let root_exec = db.flow_start("root").unwrap();
+
+        let resolved = flow_engine::resolve_flow_references(
+            &mut db, &db_path, "use @skill:review-v2 here", &root_exec, &test_run_config("v-review-v2"),
+        ).unwrap();
+        assert_eq!(resolved, "use REVIEWV2-OUTPUT here", "got: {}", resolved);
+
+        let resolved = flow_engine::resolve_flow_references(
+            &mut db, &db_path, "both: @skill:review and @skill:review-v2", &root_exec, &test_run_config("v-review"),
+        ).unwrap();
+        assert_eq!(resolved, "both: REVIEW-OUTPUT and REVIEWV2-OUTPUT", "got: {}", resolved);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A spin-check consulted right after the step that finishes a flow would
+    /// be judging a now-static, completed transcript — a plausible "not
+    /// progressing" verdict on a run that actually succeeded. It must not run
+    /// on that step at all.
+    #[test]
+    fn spin_check_does_not_run_after_the_completing_step() {
+        let dir = std::env::temp_dir().join("workctl-spin-check-completion-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("spincheck.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "f", "do it", "out", None);
+        echo_vendor(&mut db, "fake", "done");
+        // Would report "not progressing" if ever consulted — proving it isn't.
+        echo_vendor(&mut db, "judge", r#"{"progressing": false, "reason": "looks finished, therefore stuck"}"#);
+
+        let exec_id = db.flow_start_with_options("f", StartOptions {
+            spin_check: Some(SpinCheckConfig { vendor_id: "judge".to_string(), every_n_steps: 1 }),
+            ..Default::default()
+        }).unwrap();
+
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &test_run_config("fake")).unwrap();
+
+        let exec = &db.flow_executions[&exec_id];
+        assert!(exec.state.done, "the single step should have completed the flow");
+        assert!(exec.halted.is_none(),
+            "a spin-check after the completing step must not retroactively halt a successful run: {:?}", exec.halted);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Mirrors the "unknown {{feature.*}} placeholder is a hard error" rule
+    /// (`resolve_feature_key`) — an unrecognized `{{target.*}}` key must abort
+    /// before the agent is spawned and before anything is applied, not ship
+    /// the literal placeholder text as a prompt.
+    #[test]
+    fn interpolate_target_rejects_an_unknown_placeholder() {
+        let dir = std::env::temp_dir().join("workctl-target-placeholder-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("targetkey.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "target", "original", "x", None);
+        echo_vendor(&mut db, "fake", "irrelevant");
+        single_step_flow(&mut db, "meta", "Rewrite based on {{target.bogus}}", "revised_yaml", None);
+
+        run_flow_auto(&mut db, &db_path, "meta", &AutoOptions {
+            max_steps: 5, timeout: 30,
+            start: Some(StartOptions { apply_to: Some("target".into()), apply_var: Some("revised_yaml".into()), ..Default::default() }),
+            ..AutoOptions::new("fake")
+        });
+
+        let target = db.flow_get("target").unwrap();
+        assert_eq!(target.versions.len(), 1,
+            "an unknown {{target.*}} placeholder must abort before anything is applied");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_to_writes_a_live_version_by_default() {
+        let dir = std::env::temp_dir().join("workctl-apply-live-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("apply.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "target", "original", "x", None);
+        let revised_yaml = "name: target\nsteps:\n  - id: only\n    prompt: \"revised\"\n    expect: text\n";
+        echo_vendor(&mut db, "fake", revised_yaml);
+        single_step_flow(&mut db, "meta", "propose a rewrite", "revised_yaml", None);
+
+        let dirty = run_flow_auto(&mut db, &db_path, "meta", &AutoOptions {
+            max_steps: 5, timeout: 30,
+            start: Some(StartOptions { apply_to: Some("target".into()), apply_var: Some("revised_yaml".into()), ..Default::default() }),
+            ..AutoOptions::new("fake")
+        });
+        assert!(dirty);
+
+        let target = db.flow_get("target").unwrap();
+        assert_eq!(target.live_version, 2, "the rewrite must land as a new live version");
+        assert!(target.raw_yaml.contains("revised"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_to_with_draft_lands_pending_not_live() {
+        let dir = std::env::temp_dir().join("workctl-apply-draft-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("apply-draft.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "target", "original", "x", None);
+        let revised_yaml = "name: target\nsteps:\n  - id: only\n    prompt: \"revised\"\n    expect: text\n";
+        echo_vendor(&mut db, "fake", revised_yaml);
+        single_step_flow(&mut db, "meta", "propose a rewrite", "revised_yaml", None);
+
+        run_flow_auto(&mut db, &db_path, "meta", &AutoOptions {
+            max_steps: 5, timeout: 30,
+            start: Some(StartOptions {
+                apply_to: Some("target".into()), apply_var: Some("revised_yaml".into()), apply_draft: true, ..Default::default()
+            }),
+            ..AutoOptions::new("fake")
+        });
+
+        let target = db.flow_get("target").unwrap();
+        assert_eq!(target.live_version, 1, "a draft must not become live");
+        assert_eq!(target.versions.len(), 2);
+        assert_eq!(target.versions[1].status, forge_core::VersionStatus::Pending);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_to_rejects_and_writes_nothing_on_invalid_yaml_output() {
+        let dir = std::env::temp_dir().join("workctl-apply-invalid-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("apply-invalid.db");
+
+        let mut db = Database::new();
+        single_step_flow(&mut db, "target", "original", "x", None);
+        echo_vendor(&mut db, "fake", "not valid flow yaml at all: [[[");
+        single_step_flow(&mut db, "meta", "propose a rewrite", "revised_yaml", None);
+
+        run_flow_auto(&mut db, &db_path, "meta", &AutoOptions {
+            max_steps: 5, timeout: 30,
+            start: Some(StartOptions { apply_to: Some("target".into()), apply_var: Some("revised_yaml".into()), ..Default::default() }),
+            ..AutoOptions::new("fake")
+        });
+
+        let target = db.flow_get("target").unwrap();
+        assert_eq!(target.live_version, 1, "nothing should be written on a parse failure");
+        assert_eq!(target.versions.len(), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flow_feedback_cli_records_outcome_and_note() {
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        let exec_id = db.flow_start("test-flow").unwrap();
+
+        let dirty = execute_command(&mut db, Path::new("unused.db"), Commands::Flow {
+            command: FlowCommands::Feedback {
+                id: exec_id.clone(), outcome: OutcomeArg::Bad, note: "did not work".to_string(), by: Some("lucas".to_string()),
+            },
+        });
+        assert!(dirty);
+        let fb = db.flow_executions[&exec_id].feedback.as_ref().unwrap();
+        assert_eq!(fb.outcome, FeedbackOutcome::Failure);
+        assert_eq!(fb.note, "did not work");
+    }
+
+    #[test]
+    fn flow_approve_and_rollback_cli() {
+        let mut db = Database::new();
+        single_step_flow(&mut db, "f", "v1", "x", None);
+        db.flow_apply_version("f", "F", "v2-draft", vec![], VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+
+        let dirty = execute_command(&mut db, Path::new("unused.db"), Commands::Flow {
+            command: FlowCommands::Approve { id: "f".to_string(), version: 2 },
+        });
+        assert!(dirty);
+        assert_eq!(db.flow_get("f").unwrap().live_version, 2);
+
+        let dirty = execute_command(&mut db, Path::new("unused.db"), Commands::Flow {
+            command: FlowCommands::Rollback { id: "f".to_string(), version: 1 },
+        });
+        assert!(dirty);
+        assert_eq!(db.flow_get("f").unwrap().live_version, 1);
     }
 
     #[test]
@@ -2368,11 +2969,8 @@ steps:
     output: report
 ";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        db.register_flow(RegisteredFlow {
-            id: "workflow".to_string(),
-            name: flow.name,
-            steps: flow.steps.into_iter().map(convert_step).collect(),
-        });
+        let steps = flow.steps.into_iter().map(convert_step).collect();
+        db.register_flow("workflow", &flow.name, None, yaml, steps);
         // `cat` echoes stdin, so the reply is exactly the resolved prompt.
         db.vendor_register("echoer", "cat", vec![], PromptDelivery::Stdin, VendorOutput::Text, None)
             .unwrap();
@@ -2558,14 +3156,10 @@ steps:
             db.add_feature(f);
         }
         // A single-step flow, so one round covers every feature.
-        let flow = forge_flow::parse_flow_yaml(
-            "name: one\nsteps:\n  - id: only\n    prompt: \"go\"\n    expect: text\n    output: r\n",
-        ).unwrap();
-        db.register_flow(RegisteredFlow {
-            id: "one".to_string(),
-            name: flow.name,
-            steps: flow.steps.into_iter().map(convert_step).collect(),
-        });
+        let yaml = "name: one\nsteps:\n  - id: only\n    prompt: \"go\"\n    expect: text\n    output: r\n";
+        let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
+        let steps = flow.steps.into_iter().map(convert_step).collect();
+        db.register_flow("one", &flow.name, None, yaml, steps);
         db.vendor_register("slow", "sh", vec!["-c".into(), "sleep 0.4; echo done".into()],
             PromptDelivery::Stdin, VendorOutput::Text, None).unwrap();
 
@@ -2614,6 +3208,67 @@ steps:
         let worked = run_batch(&mut db, &db_path, &args,
             &["ghost".to_string(), "auth".to_string()]);
         assert_eq!(worked, vec!["auth".to_string()]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Selection scores by phase and risk, not by merge readiness, so a
+    /// finished feature stays selectable. Without the guard the loop pays an
+    /// agent to redo work that is already done — 66s of wasted model time in
+    /// the run that surfaced this.
+    #[test]
+    fn loop_does_not_rework_a_feature_that_is_already_ready() {
+        let dir = std::env::temp_dir().join("workctl-loop-norework-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ready.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear();
+        // Everything the merge gate wants, so check_merge_ready is empty.
+        f.draft = false;
+        f.branch_behind = false;
+        f.mergeable = true;
+        f.ci_checks_green = true;
+        f.branch_sha = Some("abc123".to_string());
+        f.review_verdict = forge_core::GateVerdict::Pass;
+        f.review_head_sha = Some("abc123".to_string());
+        db.add_feature(f);
+        assert!(db.check_merge_ready("auth").is_empty(),
+            "precondition: {:?}", db.check_merge_ready("auth"));
+
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        // --merge is off, so it cannot be taken off the queue by merging.
+        run_loop(&mut db, &db_path, LoopArgs { max_iterations: 5, ..loop_args("v", "test-flow") });
+        assert!(db.flow_executions.is_empty(),
+            "no agent should have been run against an already-ready feature");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unfinished feature must still be worked — the guard skips only what
+    /// the forge already considers done.
+    #[test]
+    fn loop_still_works_a_feature_with_blockers() {
+        let dir = std::env::temp_dir().join("workctl-loop-blocked-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("blocked.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear();
+        db.add_feature(f);
+        assert!(!db.check_merge_ready("auth").is_empty(), "precondition: it has blockers");
+
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        run_loop(&mut db, &db_path, LoopArgs { max_iterations: 1, ..loop_args("v", "test-flow") });
+        assert_eq!(db.flow_executions.len(), 1, "an unfinished feature should be worked");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

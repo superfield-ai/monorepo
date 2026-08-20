@@ -232,9 +232,13 @@ That third result is the point: containment does not depend on the agent coopera
 
 **Current totals**: 199 unit tests + 4 e2e, clippy warning-free.
 
-## Known remaining work
+## Fourteenth session: stop wasting work, and stop losing it
 
-- **The loop re-works features that are already passing.** Without `--merge` a green feature stays selectable, so iteration 3 of the demo above spent 66s redoing finished work. The loop should skip features with no blockers when it cannot merge them.
+51. **The loop no longer re-works finished features.** Selection scores by phase and risk, not merge readiness, so a feature with every gate passed stayed selectable — 66s of wasted model time in the run that surfaced it. Such features are now merged (with `--merge`) or reported once and skipped. A merge that keeps failing also gives up rather than retrying every iteration.
+
+52. **Concurrent writes are no longer lost silently.** Demonstrated first: a second process set a feature to `specced`, and a long-running process saving its stale copy reverted it to `proposed` with no error. `load` now records the file's (mtime, length) and `save` refuses when that changed. Readers are not blocked and no lock is held. Verified against the real binaries — the concurrent write survives and the loop reports why it could not save.
+
+## Known remaining work
 - **Paid vendors are untried.** Claude, Codex, and Antigravity need only an image and a vendor registration — nothing in the harness is OpenCode-specific — but none has been run. Codex was out of credits when checked.
 - **Live-model flakiness is unmeasured.** The suite passed twice in a row, not fifty times. The tasks are deliberately small and assertions are on filesystem and forge state rather than model prose, but a weak free model could still fail to follow the commit instruction.
 - **Redaction only covers values the harness knows.** A secret the agent reads from a mounted file, or derives, is still stored verbatim in the execution log.

@@ -43,6 +43,11 @@ pub struct Preset {
     /// Top-level JSON boolean that means "this run failed", checked in addition
     /// to the exit code.
     pub error_field: Option<&'static str>,
+    /// Top-level JSON field reporting cost in USD, if this vendor's CLI
+    /// reports one — feeds a flow's `--budget-usd`. `None` when unknown or
+    /// unsupported; a budget stays enforceable on tokens/dollars set by other
+    /// means, it just won't self-populate spend for this vendor.
+    pub usage_cost_field: Option<&'static str>,
     pub confidence: Confidence,
     pub note: &'static str,
 }
@@ -62,6 +67,10 @@ impl Preset {
     pub fn error_field(&self) -> Option<String> {
         self.error_field.map(|f| f.to_string())
     }
+
+    pub fn usage_cost_field(&self) -> Option<String> {
+        self.usage_cost_field.map(|f| f.to_string())
+    }
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -75,6 +84,9 @@ pub const PRESETS: &[Preset] = &[
         prompt_delivery: PromptDelivery::Arg,
         json_field: Some("result"),
         error_field: Some("is_error"),
+        // Claude Code's `-p --output-format json` envelope exposes a
+        // top-level `total_cost_usd` alongside the reply.
+        usage_cost_field: Some("total_cost_usd"),
         confidence: Confidence::Verified,
         note: "Claude Code. BILLS YOUR ACCOUNT — there is no free tier; pin --model to control cost. \
                Add --allowedTools/--permission-mode as your setup needs, or --bare \
@@ -89,6 +101,7 @@ pub const PRESETS: &[Preset] = &[
         prompt_delivery: PromptDelivery::Arg,
         json_field: None,
         error_field: None,
+        usage_cost_field: None,
         confidence: Confidence::PartiallyVerified,
         note: "OpenAI Codex CLI. BILLS YOUR ACCOUNT. Confirmed: `exec` is non-interactive, banner/logs go to stderr, \
                and failures exit non-zero. A successful reply was not observed (usage limit), so \
@@ -113,6 +126,7 @@ pub const PRESETS: &[Preset] = &[
         prompt_delivery: PromptDelivery::Arg,
         json_field: None,
         error_field: None,
+        usage_cost_field: None,
         confidence: Confidence::Verified,
         note: "OpenCode, pinned to a free model. No API key needed for free models. \
                --auto auto-approves permissions (dangerous but needed unattended); \
@@ -169,6 +183,7 @@ mod tests {
         assert!(p.args.contains(&"-p"), "print mode is what makes it headless");
         assert_eq!(p.output(), VendorOutput::JsonField("result".to_string()));
         assert_eq!(p.error_field(), Some("is_error".to_string()));
+        assert_eq!(p.usage_cost_field(), Some("total_cost_usd".to_string()));
         // --bare would break OAuth logins; it is documented, not defaulted.
         assert!(!p.args.contains(&"--bare"));
     }

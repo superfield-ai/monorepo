@@ -35,6 +35,10 @@ pub struct AgentRun {
     pub exit_code: Option<i32>,
     pub duration: Duration,
     pub timed_out: bool,
+    /// Tokens used, if the vendor reports it via `usage_tokens_field`.
+    pub tokens_used: Option<u64>,
+    /// Cost in USD, if the vendor reports it via `usage_cost_field`.
+    pub cost_usd: Option<f64>,
 }
 
 /// Splice a vendor command into a sandbox wrapper at its `{cmd}` token.
@@ -224,6 +228,8 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
             exit_code: None,
             duration,
             timed_out: true,
+            tokens_used: None,
+            cost_usd: None,
         });
     }
 
@@ -246,6 +252,11 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
     }
 
     let reply = extract_reply(&vendor.output, &stdout)?;
+    let tokens_used = vendor.usage_tokens_field.as_deref()
+        .and_then(|field| extract_numeric_field(&stdout, field))
+        .map(|n| n as u64);
+    let cost_usd = vendor.usage_cost_field.as_deref()
+        .and_then(|field| extract_numeric_field(&stdout, field));
     Ok(AgentRun {
         reply,
         stdout,
@@ -253,6 +264,8 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
         exit_code: status.code(),
         duration,
         timed_out: false,
+        tokens_used,
+        cost_usd,
     })
 }
 
@@ -279,6 +292,15 @@ fn in_band_error(stdout: &str, field: &str) -> Option<String> {
     Some(detail)
 }
 
+/// Read a top-level numeric JSON field from a vendor's stdout, for usage/cost
+/// tracking. Only top-level fields are supported — a preset reporting usage
+/// nested (e.g. under a `usage` object) needs a dotted-path follow-up; this is
+/// a known, documented gap, not solved here.
+fn extract_numeric_field(stdout: &str, field: &str) -> Option<f64> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    value.get(field)?.as_f64()
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -300,6 +322,8 @@ mod tests {
             prompt_delivery: delivery,
             output,
             error_field: None,
+            usage_tokens_field: None,
+            usage_cost_field: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -355,6 +379,29 @@ mod tests {
         };
         let err = invoke(&v, "", &opts).unwrap_err();
         assert!(err.contains("no-such-sandbox-xyz"), "got: {}", err);
+    }
+
+    #[test]
+    fn usage_fields_are_extracted_from_json_stdout_alongside_a_text_reply() {
+        let mut v = vendor(
+            "echo",
+            &[r#"{"result": "hi", "total_cost_usd": 0.0042, "tokens": 137}"#],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        v.usage_cost_field = Some("total_cost_usd".to_string());
+        v.usage_tokens_field = Some("tokens".to_string());
+        let run = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        assert_eq!(run.cost_usd, Some(0.0042));
+        assert_eq!(run.tokens_used, Some(137));
+    }
+
+    #[test]
+    fn usage_fields_are_none_when_not_configured() {
+        let v = vendor("echo", &["plain text"], PromptDelivery::Stdin, VendorOutput::Text);
+        let run = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        assert_eq!(run.cost_usd, None);
+        assert_eq!(run.tokens_used, None);
     }
 
     /// An agent that exits 0 but flags failure in-band must not yield a reply.

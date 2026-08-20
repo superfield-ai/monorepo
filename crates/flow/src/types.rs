@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 pub struct Flow {
     pub name: String,
     pub steps: Vec<FlowStep>,
+    /// Default vendor for this flow when it's nest-run as `@skill:<id>` from
+    /// another flow's step. `None` inherits the referencing execution's vendor.
+    #[serde(default)]
+    pub vendor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
