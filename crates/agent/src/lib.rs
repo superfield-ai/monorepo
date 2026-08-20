@@ -1,0 +1,304 @@
+//! Spawns headless agent CLIs (Claude Code, Codex, OpenCode, …) as subprocesses
+//! and recovers the model's reply from their output.
+//!
+//! The harness treats every agent vendor as an opaque non-interactive command:
+//! give it a prompt, get back text. Vendors are user-registered configs rather
+//! than hardcoded integrations, so supporting a new CLI is a registration, not a
+//! code change.
+//!
+//! Commands are spawned with `execve` directly — never through a shell — so
+//! prompt text containing quotes, newlines, or shell metacharacters needs no
+//! escaping and cannot cause injection.
+
+use forge_core::{PromptDelivery, RegisteredVendor, VendorOutput};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub mod presets;
+
+/// Placeholder replaced by the prompt under [`PromptDelivery::Arg`].
+pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
+
+/// How often a running vendor is polled for exit.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The result of one vendor invocation.
+#[derive(Debug, Clone)]
+pub struct AgentRun {
+    /// The extracted reply — what to feed back into a flow.
+    pub reply: String,
+    pub stdout: String,
+    pub stderr: String,
+    /// `None` if the vendor was killed by a signal or the timeout.
+    pub exit_code: Option<i32>,
+    pub duration: Duration,
+    pub timed_out: bool,
+}
+
+/// Build the argument list for a vendor, substituting the prompt where asked.
+pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
+    match vendor.prompt_delivery {
+        PromptDelivery::Arg => vendor.args.iter()
+            .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
+            .collect(),
+        PromptDelivery::Stdin => vendor.args.clone(),
+    }
+}
+
+/// Pull the reply out of a vendor's stdout according to its output mode.
+pub fn extract_reply(output: &VendorOutput, stdout: &str) -> Result<String, String> {
+    match output {
+        VendorOutput::Text => Ok(stdout.trim().to_string()),
+        VendorOutput::JsonField(field) => {
+            let value: serde_json::Value = serde_json::from_str(stdout.trim())
+                .map_err(|e| format!("vendor output was not valid JSON: {}", e))?;
+            let found = value.get(field)
+                .ok_or_else(|| format!("vendor JSON has no field {:?}", field))?;
+            match found {
+                serde_json::Value::String(s) => Ok(s.clone()),
+                other => Ok(other.to_string()),
+            }
+        }
+    }
+}
+
+/// Run a vendor CLI against a prompt and return its reply.
+///
+/// `timeout` of zero waits indefinitely. On timeout the child is killed and the
+/// run is reported with `timed_out: true` rather than as an error, so callers
+/// can decide whether to retry.
+///
+/// A non-zero exit is an error: agent CLIs report real failures that way, and
+/// silently feeding a diagnostic back into a flow as if it were a reply would
+/// corrupt the run.
+pub fn invoke(vendor: &RegisteredVendor, prompt: &str, timeout: Duration) -> Result<AgentRun, String> {
+    let started = Instant::now();
+    let args = render_args(vendor, prompt);
+
+    let mut child = Command::new(&vendor.binary)
+        .args(&args)
+        .stdin(match vendor.prompt_delivery {
+            PromptDelivery::Stdin => Stdio::piped(),
+            PromptDelivery::Arg => Stdio::null(),
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {}", vendor.binary, e))?;
+
+    if vendor.prompt_delivery == PromptDelivery::Stdin {
+        let mut stdin = child.stdin.take()
+            .ok_or_else(|| "failed to open vendor stdin".to_string())?;
+        stdin.write_all(prompt.as_bytes())
+            .map_err(|e| format!("failed to write prompt to vendor stdin: {}", e))?;
+        // Dropping closes the pipe, signalling end-of-prompt.
+    }
+
+    // Drain both pipes on their own threads. A vendor that writes more than a
+    // pipe buffer would deadlock if we polled for exit without reading.
+    let mut out = child.stdout.take().ok_or_else(|| "failed to open vendor stdout".to_string())?;
+    let mut err = child.stderr.take().ok_or_else(|| "failed to open vendor stderr".to_string())?;
+    let out_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+
+    let deadline = if timeout.is_zero() { None } else { Some(started + timeout) };
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("failed to poll vendor: {}", e))? {
+            Some(status) => break status,
+            None => {
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        timed_out = true;
+                        break child.wait().map_err(|e| format!("failed to reap vendor: {}", e))?;
+                    }
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let duration = started.elapsed();
+
+    if timed_out {
+        return Ok(AgentRun {
+            reply: String::new(),
+            stdout, stderr,
+            exit_code: None,
+            duration,
+            timed_out: true,
+        });
+    }
+
+    if !status.success() {
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        return Err(format!(
+            "vendor {} exited with {}: {}",
+            vendor.id,
+            status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string()),
+            truncate(detail, 500),
+        ));
+    }
+
+    let reply = extract_reply(&vendor.output, &stdout)?;
+    Ok(AgentRun {
+        reply,
+        stdout,
+        stderr,
+        exit_code: status.code(),
+        duration,
+        timed_out: false,
+    })
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max).collect();
+    format!("{}… ({} chars total)", kept, s.chars().count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_core::RegisteredVendor;
+
+    fn vendor(binary: &str, args: &[&str], delivery: PromptDelivery, output: VendorOutput) -> RegisteredVendor {
+        RegisteredVendor {
+            id: "test".to_string(),
+            binary: binary.to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            prompt_delivery: delivery,
+            output,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn arg_delivery_substitutes_every_placeholder() {
+        let v = vendor("echo", &["-n", "{prompt}", "--flag", "{prompt}"], PromptDelivery::Arg, VendorOutput::Text);
+        assert_eq!(render_args(&v, "hi"), vec!["-n", "hi", "--flag", "hi"]);
+    }
+
+    #[test]
+    fn stdin_delivery_leaves_args_alone() {
+        let v = vendor("cat", &["-"], PromptDelivery::Stdin, VendorOutput::Text);
+        assert_eq!(render_args(&v, "hi"), vec!["-"]);
+    }
+
+    #[test]
+    fn text_output_is_trimmed_stdout() {
+        assert_eq!(extract_reply(&VendorOutput::Text, "  hello \n").unwrap(), "hello");
+    }
+
+    #[test]
+    fn json_output_reads_the_named_field() {
+        let out = VendorOutput::JsonField("result".to_string());
+        let reply = extract_reply(&out, r#"{"result": "the answer", "cost": 0.01}"#).unwrap();
+        assert_eq!(reply, "the answer");
+    }
+
+    #[test]
+    fn json_output_renders_non_string_fields_as_json() {
+        let out = VendorOutput::JsonField("result".to_string());
+        let reply = extract_reply(&out, r#"{"result": {"novel": true}}"#).unwrap();
+        assert_eq!(reply, r#"{"novel":true}"#);
+    }
+
+    #[test]
+    fn json_output_reports_bad_json_and_missing_fields() {
+        let out = VendorOutput::JsonField("result".to_string());
+        assert!(extract_reply(&out, "not json").unwrap_err().contains("not valid JSON"));
+        assert!(extract_reply(&out, r#"{"other": 1}"#).unwrap_err().contains("no field"));
+    }
+
+    #[test]
+    fn invoke_captures_a_text_reply_via_argv() {
+        let v = vendor("echo", &["{prompt}"], PromptDelivery::Arg, VendorOutput::Text);
+        let run = invoke(&v, "hello world", Duration::ZERO).unwrap();
+        assert_eq!(run.reply, "hello world");
+        assert_eq!(run.exit_code, Some(0));
+        assert!(!run.timed_out);
+    }
+
+    #[test]
+    fn invoke_passes_the_prompt_through_stdin() {
+        let v = vendor("cat", &[], PromptDelivery::Stdin, VendorOutput::Text);
+        let run = invoke(&v, "prompt via stdin", Duration::ZERO).unwrap();
+        assert_eq!(run.reply, "prompt via stdin");
+    }
+
+    /// Prompts go through execve, not a shell, so metacharacters are inert.
+    #[test]
+    fn prompt_metacharacters_are_not_interpreted() {
+        let nasty = "$(touch /tmp/forge-agent-pwned); `whoami`; \"quoted\" 'single'\nnewline";
+        let v = vendor("cat", &[], PromptDelivery::Stdin, VendorOutput::Text);
+        let run = invoke(&v, nasty, Duration::ZERO).unwrap();
+        assert_eq!(run.reply, nasty.trim());
+        assert!(!std::path::Path::new("/tmp/forge-agent-pwned").exists());
+    }
+
+    #[test]
+    fn invoke_extracts_a_json_reply() {
+        let v = vendor(
+            "echo",
+            &[r#"{"result": "json reply", "session_id": "abc"}"#],
+            PromptDelivery::Arg,
+            VendorOutput::JsonField("result".to_string()),
+        );
+        let run = invoke(&v, "ignored", Duration::ZERO).unwrap();
+        assert_eq!(run.reply, "json reply");
+    }
+
+    #[test]
+    fn non_zero_exit_is_an_error_not_a_reply() {
+        let v = vendor("sh", &["-c", "echo 'boom' >&2; exit 4"], PromptDelivery::Stdin, VendorOutput::Text);
+        let err = invoke(&v, "", Duration::ZERO).unwrap_err();
+        assert!(err.contains("exited with 4"), "got: {}", err);
+        assert!(err.contains("boom"), "stderr should be surfaced, got: {}", err);
+    }
+
+    #[test]
+    fn a_hanging_vendor_is_killed_at_the_timeout() {
+        let v = vendor("sleep", &["30"], PromptDelivery::Stdin, VendorOutput::Text);
+        let started = Instant::now();
+        let run = invoke(&v, "", Duration::from_secs(1)).unwrap();
+        assert!(run.timed_out);
+        assert_eq!(run.exit_code, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Output larger than a pipe buffer must not deadlock the poll loop.
+    #[test]
+    fn large_output_does_not_deadlock() {
+        let v = vendor(
+            "sh",
+            &["-c", "for i in $(seq 1 20000); do echo 'padding line for pipe buffer'; done"],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        let run = invoke(&v, "", Duration::from_secs(30)).unwrap();
+        assert!(!run.timed_out, "should have completed, not timed out");
+        assert!(run.stdout.len() > 65_536, "expected output past a pipe buffer, got {}", run.stdout.len());
+    }
+
+    #[test]
+    fn missing_binary_is_a_clear_error() {
+        let v = vendor("forge-no-such-agent-xyz", &[], PromptDelivery::Stdin, VendorOutput::Text);
+        assert!(invoke(&v, "", Duration::ZERO).unwrap_err().contains("failed to spawn"));
+    }
+}

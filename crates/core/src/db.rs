@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::model::{FeatureStatus, FeatureKind, GateVerdict};
 use crate::types::{
     Feature, Phase, Release, SelectRecord,     RegisteredFlow, FlowExecution,
-    RegisteredSkill,
+    RegisteredSkill, RegisteredVendor, PromptDelivery, VendorOutput,
 };
 use crate::dag;
 
@@ -31,6 +31,8 @@ pub struct Database {
     pub flow_executions: HashMap<String, FlowExecution>,
     #[serde(default)]
     pub skills: HashMap<String, RegisteredSkill>,
+    #[serde(default)]
+    pub vendors: HashMap<String, RegisteredVendor>,
 }impl Database {
     pub fn new() -> Self {
         Self::default()
@@ -487,6 +489,59 @@ pub struct Database {
     }
 
     // --- Skills ---
+
+    // --- Agent vendors ---
+
+    pub fn vendor_register(
+        &mut self,
+        id: &str,
+        binary: &str,
+        args: Vec<String>,
+        prompt_delivery: PromptDelivery,
+        output: VendorOutput,
+    ) -> Result<String, String> {
+        if self.vendors.contains_key(id) {
+            return Err(format!("vendor {} already exists", id));
+        }
+        if prompt_delivery == PromptDelivery::Arg
+            && !args.iter().any(|a| a.contains("{prompt}"))
+        {
+            return Err(
+                "arg delivery needs a {prompt} placeholder in --args (or use --prompt-via stdin)"
+                    .to_string(),
+            );
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        self.vendors.insert(id.to_string(), RegisteredVendor {
+            id: id.to_string(),
+            binary: binary.to_string(),
+            args,
+            prompt_delivery,
+            output,
+            created_at: now,
+            updated_at: now,
+        });
+        Ok(format!("vendor {} registered", id))
+    }
+
+    pub fn vendor_get(&self, id: &str) -> Option<&RegisteredVendor> {
+        self.vendors.get(id)
+    }
+
+    pub fn vendor_list(&self) -> Vec<&RegisteredVendor> {
+        let mut v: Vec<&RegisteredVendor> = self.vendors.values().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    pub fn vendor_delete(&mut self, id: &str) -> Result<String, String> {
+        if self.vendors.remove(id).is_some() {
+            Ok(format!("vendor {} deleted", id))
+        } else {
+            Err(format!("vendor {} not found", id))
+        }
+    }
 
     pub fn skill_register(&mut self, id: &str, name: &str, description: &str, body: &str, tags: Vec<String>) -> Result<String, String> {
         if self.skills.contains_key(id) {

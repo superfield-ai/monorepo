@@ -12,8 +12,9 @@ The project is `forgectl`, a Rust CLI tool for local engineering project coordin
 | `forge-workflow` | `crates/workflow` | Orchestration: sync feature state from git + CI into DB |
 | `forge-flow` | `crates/flow` | YAML-based control flow |
 | `forge-supervisor` | `crates/supervisor` | Auto-loop supervision: spawn, backoff restart, tick timeout |
+| `forge-agent` | `crates/agent` | Spawns headless agent CLIs and extracts their replies |
 | `forgectl` | `src/lib.rs` + `src/main.rs`, `src/bin/fctl.rs` | **Forge** CLI: features, phases, releases, CI, selection, worktrees, tick |
-| `workctl` | `workctl/src/main.rs` | **Harness** CLI: skills, flows, supervisor |
+| `workctl` | `workctl/src/main.rs` | **Harness** CLI: skills, flows, vendors, supervisor |
 
 ## The architectural decision — RESOLVED and implemented
 
@@ -46,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 102 tests across all crates, 0 failures.
+- `cargo test --workspace` — 131 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -72,9 +73,30 @@ Verified end-to-end against the real binaries: supervised 2 forge ticks to a cle
 
 **Current totals**: 102 tests (64 core + 21 forgectl + 11 workctl + 6 supervisor), clippy warning-free.
 
+## Third session: agent vendors — workctl now drives real agents
+
+12. **Added `forge-agent`** (`crates/agent`), which spawns headless agent CLIs as subprocesses and extracts their replies. Key decisions:
+    - **Vendors are user-registered configs, not hardcoded integrations** — the same choice already made for the CI command. A new agent CLI is a registration, not a code change.
+    - Spawned via `execve` directly, **never a shell**, so prompt text with quotes, newlines, `$(...)`, or backticks is inert. There is a test asserting a command-injection payload stays inert.
+    - Stdout/stderr drained on separate threads, so a vendor emitting more than a pipe buffer cannot deadlock the poll loop (tested with >64KB of output).
+    - A non-zero exit is an **error, not a reply** — feeding a diagnostic back into a flow as model output would corrupt the run.
+    - Prompt delivery is `arg` (a `{prompt}` placeholder, validated at registration) or `stdin`. Output is plain text or a named top-level JSON field.
+
+13. **Built-in presets** with honest confidence labels. `claude` is verified against Claude Code's docs (`--bare -p {prompt} --output-format json`, reply in `.result`). `codex` and `opencode` are shipped as **UNVERIFIED** best-effort defaults, flagged as such in `vendor preset` output and when installed — flags drift between versions. Antigravity was deliberately **omitted** rather than guessed at; `vendor register` covers it once someone confirms its headless invocation.
+
+14. **`workctl vendor` commands**: `preset` (list/install), `register`, `list`, `show`, `delete`, `invoke` (one-off, for checking a registration).
+
+15. **`workctl flow auto <flow|execution> --vendor <id>`** — the payoff. Builds each step's prompt (skills injected) → spawns the vendor → feeds the reply back through `flow_advance` → evaluates branch conditions → repeats until done. Saves after every step so an interrupted run stays resumable; passing an execution id resumes instead of starting fresh. `--max-steps` guards runaways.
+
+Verified end-to-end with a fake CLI mimicking Claude Code's JSON envelope: a two-step branching flow ran to completion unattended, the `result` field was correctly unwrapped, skill injection reached the spawned process, a failing vendor stopped the run with a resume hint, and `--max-steps` + resume worked across invocations.
+
+**Current totals**: 131 tests (64 core + 21 forgectl + 22 workctl + 18 agent + 6 supervisor), clippy warning-free.
+
 ## Known remaining work
 
-- **`workctl` still does not drive the agent.** `workctl run` supervises `forgectl auto-loop`, but nothing connects flows/skills to an actual inference call. There is no adapter that takes `flow prompt` output, sends it to a model, and feeds the reply back through `flow advance`. That is the next substantial feature, and the reason `workctl` exists.
+- **Nothing connects `flow auto` to the forge plan yet.** `workctl run` supervises `forgectl auto-loop`, and `flow auto` drives an agent through a flow, but no flow yet consumes `forgectl select-next` output or writes results back as feature status changes. The obvious next step: a flow whose prompt embeds the selected feature's handoff, and a step that applies the agent's reply via `forgectl set-status` / `sync-all`. That is the last gap between "two working halves" and "an autonomous loop".
+- **`codex` and `opencode` presets are unverified.** Someone with those CLIs installed should confirm the flags and update `crates/agent/src/presets.rs`. Antigravity has no preset at all.
+- **No streaming.** `flow auto` blocks until a vendor exits, so a long agent run shows nothing until it finishes. Claude Code's `--output-format stream-json` would allow live progress.
 - **No signal handler in the supervisor.** Relies on process-group sharing for Ctrl+C; a SIGKILL'd supervisor orphans its child. A real handler needs a signal crate, which conflicts with the no-system-dependencies constraint — worth revisiting if that constraint softens.
 - **`memory_limit_bytes` is not enforced.** Needs `setrlimit`/cgroups, i.e. `libc`. The field round-trips but does nothing.
 - **No schema versioning.** Bincode has no migration story; the `parsed` field change was a silent breaking change to any pre-existing `.forgectl.db`. A version byte prefix is under "Future considerations" in `architecture.md` and is looking overdue.

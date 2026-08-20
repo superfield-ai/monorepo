@@ -11,4 +11,5 @@ path = "src/main.rs"
 forge-core = { path = "../crates/core" }
 forge-flow = { path = "../crates/flow" }
 forge-supervisor = { path = "../crates/supervisor" }
+forge-agent = { path = "../crates/agent" }
 clap = { version = "4", features = ["derive"] }

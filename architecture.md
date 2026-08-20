@@ -7,7 +7,7 @@ The codebase ships **two binaries** with a deliberate split of concerns:
 | Binary | Role | Answers |
 |---|---|---|
 | `forgectl` (the **forge**) | Manages the plan: features, phases, releases, dependencies, selection, gates, worktree lifecycle. **Inference-agnostic** — it knows nothing about agents or models. | "What should be worked on next?" "Is this feature merge-ready?" |
-| `workctl` (the **harness**) | Drives the inference agent. Owns skills, flows, prompt injection, and supervision. | "What prompt do I send the agent now?" "What do I do with its response?" |
+| `workctl` (the **harness**) | Drives the inference agent by spawning headless agent CLIs as subprocesses. Owns skills, flows, vendors, prompt injection, and supervision. | "What prompt do I send the agent now?" "What do I do with its response?" |
 
 `forgectl` tracks features, phases, and releases — modeling the Superfield planning and execution contract where 1 feature = 1 PR, phases are semantic human-readable groupings, and parallelization is derived from the dependency DAG.
 
@@ -24,17 +24,18 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-ci` | `crates/ci` | CI suite, compliance checks, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
 | `forge-flow` | `crates/flow` | YAML flow definitions, condition evaluation, step execution (control plane) |
-| `forge-supervisor` | `crates/supervisor` | Supervised daemon for the auto-loop (stubbed) |
+| `forge-supervisor` | `crates/supervisor` | Supervises the auto-loop: spawn, backoff restart, tick timeout |
+| `forge-agent` | `crates/agent` | Spawns headless agent CLIs (Claude Code, Codex, …) and extracts replies |
 | `forgectl` | `src/lib.rs` | Forge CLI: features, phases, releases, CI, selection, worktrees, tick |
-| `workctl` | `workctl/src/main.rs` | Harness CLI: skills, flows, supervisor |
+| `workctl` | `workctl/src/main.rs` | Harness CLI: skills, flows, vendors, supervisor |
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with two thin binaries over it: `forgectl` (`src/main.rs`) and its short alias `fctl` (`src/bin/fctl.rs`). Pointing two `[[bin]]` targets at the same `main.rs` would make cargo warn on every build and compile the test suite twice.
 
-**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`. `core ← flow ← workctl`, `core ← supervisor ← workctl`. No circular dependencies. Notably `forgectl` does **not** depend on `forge-flow` or `forge-supervisor`, and `workctl` does not depend on `forge-git`, `forge-ci`, or `forge-workflow`.
+**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`. `core ← flow ← workctl`, `core ← agent ← workctl`, `core ← supervisor ← workctl`. No circular dependencies. Notably `forgectl` does **not** depend on `forge-flow` or `forge-supervisor`, and `workctl` does not depend on `forge-git`, `forge-ci`, or `forge-workflow`.
 
 ### Data flow between the binaries
 
-Both binaries read and write the **same database file** (`.forgectl.db` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `skills`, `flows`, and `flow_executions` tables. Because each process loads, mutates, and saves the whole DB, the two are not meant to run concurrently against one file.
+Both binaries read and write the **same database file** (`.forgectl.db` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `skills`, `vendors`, `flows`, and `flow_executions` tables. Because each process loads, mutates, and saves the whole DB, the two are not meant to run concurrently against one file.
 
 ```
         ┌──────────┐   plan state    ┌──────────┐
@@ -46,9 +47,10 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
         │ workctl  │ ───────────────▶│  core)   │
         │(harness) │◀─────────────── │          │
         └──────────┘  skills, flows, └──────────┘
-             │        executions
+             │        vendors, executions
              ▼
-      inference agent
+   spawns headless agent CLIs
+   (claude / codex / opencode)
 ```
 
 `forge-core` contains four modules:
@@ -141,6 +143,7 @@ Database
   releases:              HashMap<String, Release>
   select_history:        Vec<SelectRecord>   // last N selections for spin detection
    remediation_attempts:  HashMap<String, u32>  // per-feature attempt counter
+   vendors:               HashMap<String, RegisteredVendor> // headless agent CLIs
    flows:                 HashMap<String, RegisteredFlow>  // YAML flow definitions
    flow_executions:       HashMap<String, FlowExecution>   // running flow state
    ci_command:            String              // shell command run for CI
@@ -420,8 +423,9 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 | `forge-workflow` | `forge-core`, `forge-git`, `forge-ci` |
 | `forge-flow` | `forge-core`, `serde_yaml` |
 | `forge-supervisor` | `serde`, `serde_yaml` |
+| `forge-agent` | `forge-core`, `serde_json` |
 | `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` |
-| `workctl` | `forge-core`, `forge-flow`, `forge-supervisor` |
+| `workctl` | `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent` |
 
 ### External crates
 
@@ -484,6 +488,61 @@ Skills are stored prompt modules — markdown content that gets injected into pr
 ### Skill injection
 
 Flows (and any prompt) can reference skills using `@skill:<id>` in the prompt text. The `inject_skills_from_prompt` method replaces these placeholders with the skill's body content.
+
+## Agent vendors
+
+A **vendor** is a headless agent CLI the harness spawns as a subprocess: give it a prompt, get back text. `workctl` drives Claude Code, Codex, OpenCode, and anything else with a non-interactive mode this way.
+
+Vendors are **user-registered configs, not hardcoded integrations** — the same choice made for the CI command. Supporting a new agent CLI is a registration, not a code change.
+
+### Vendor commands
+
+| Command | Mutates | Description |
+|---|---|---|
+| `workctl vendor preset` | no | List built-in presets |
+| `workctl vendor preset <id> [--as-id <id>]` | yes | Register from a preset |
+| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>]` | yes | Register manually |
+| `workctl vendor list` / `show <id>` | no | Inspect registrations |
+| `workctl vendor delete <id>` | yes | Remove a vendor |
+| `workctl vendor invoke <id> --prompt <p> [--timeout <s>]` | no | One-off call, to check a registration |
+
+Pass `--args` as `--args=--bare,-p,{prompt}` — the values start with hyphens, so the `=` form is required.
+
+### Prompt delivery and output
+
+| Setting | Meaning |
+|---|---|
+| `--prompt-via arg` | The literal `{prompt}` in `--args` is replaced with the prompt. Registration is rejected if no placeholder is present. |
+| `--prompt-via stdin` | The prompt is written to the process's stdin, which is then closed. |
+| `--output text` | Stdout, trimmed, is the reply. |
+| `--output json --json-field result` | Stdout is parsed as JSON and this top-level field is the reply. |
+
+Vendors are spawned with `execve` directly, **never through a shell**, so prompt text containing quotes, newlines, `$(...)`, or backticks is inert and needs no escaping.
+
+A non-zero exit is treated as an error rather than a reply — agent CLIs report real failures that way, and feeding a diagnostic back into a flow as if it were model output would corrupt the run. Stdout and stderr are drained on separate threads, so a vendor emitting more than a pipe buffer cannot deadlock the poll loop.
+
+### Built-in presets
+
+| Preset | Command | Confidence |
+|---|---|---|
+| `claude` | `claude --bare -p {prompt} --output-format json` → `.result` | Verified against Claude Code docs |
+| `codex` | `codex exec {prompt}` → text | **Unverified** — confirm against your installed CLI |
+| `opencode` | `opencode run {prompt}` → text | **Unverified** — confirm against your installed CLI |
+
+Unverified presets are best-effort defaults, flagged as such when installed. Flags drift between versions; a wrong one surfaces as a spawn failure or an empty reply. Check with `workctl vendor invoke <id> --prompt 'say hello'`, then re-register if they differ.
+
+### Running a flow autonomously
+
+```
+workctl flow auto <flow-id|execution-id> --vendor <id> [--max-steps 25] [--timeout 300] [--verbose]
+```
+
+This closes the loop: build the current step's prompt (with skills injected) → spawn the vendor → feed its reply back through `flow_advance` → evaluate branch conditions → repeat until the flow completes.
+
+- The DB is saved **after every step**, so an interrupted run leaves a resumable execution rather than losing progress.
+- Passing an execution id instead of a flow id resumes that execution rather than starting a new one.
+- `--max-steps` is a runaway guard; hitting it stops the run and prints the resume command.
+- A vendor failure, a timeout, or a reply the step cannot use (e.g. prose for an `expect: json` step) stops the run and reports why. The failed step is **not** recorded as executed.
 
 ## Supervisor
 
