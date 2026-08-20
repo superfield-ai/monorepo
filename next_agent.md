@@ -220,6 +220,16 @@ That third result is the point: containment does not depend on the agent coopera
 
 **Current totals**: 196 unit tests + 4 e2e, clippy warning-free. SCHEMA_VERSION is now 5.
 
+## Thirteenth session: pin the model, drop the key requirement
+
+47. **The `opencode` preset now pins a model, and a free one.** It previously omitted `-m`, so it used whatever the account default was — a default that *rotates and has been a paid model*. Adopting the preset could bill someone who never chose a model; some of this project's own exploratory runs went to `opencode/kimi-k2.7-code` that way. Free models exist only on the `opencode/` (Zen) provider — nothing under `opencode-go/` is free. A test enforces both properties so the pin cannot drift.
+
+48. **`claude` and `codex` presets are marked BILLS YOUR ACCOUNT**, since neither has a free tier and pinning cannot make them free.
+
+49. **The e2e suite needs no API key.** OpenCode serves free models keyless, verified with an empty HOME and the variable unset. The key is forwarded only when the caller has one — listing an unset name would warn on every run about a credential the free models do not need. Whole suite: 4/4 in 30s with no key, and the free model's cost stayed at $0.0000.
+
+**Current totals**: 197 unit tests + 4 e2e, clippy warning-free.
+
 ## Known remaining work
 
 - **The loop re-works features that are already passing.** Without `--merge` a green feature stays selectable, so iteration 3 of the demo above spent 66s redoing finished work. The loop should skip features with no blockers when it cannot merge them.

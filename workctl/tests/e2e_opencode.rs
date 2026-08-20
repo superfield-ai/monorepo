@@ -15,8 +15,12 @@
 //!
 //! or directly:
 //!
-//!     OPENCODE_API_KEY=... cargo test -p workctl --test e2e_opencode \
-//!         -- --ignored --test-threads=1
+//!     cargo test -p workctl --test e2e_opencode -- --ignored --test-threads=1
+//!
+//! No API key is required: the default model is free and OpenCode serves free
+//! models without credentials. `OPENCODE_API_KEY` is forwarded into the
+//! container when set, which only matters if you point `FORGE_E2E_MODEL` at a
+//! paid model.
 //!
 //! Once running, a missing prerequisite is a **failure**, not a skip: a suite
 //! that quietly does nothing is worse than one that says why it cannot run.
@@ -27,8 +31,10 @@ use std::process::Command;
 /// Image built by `docker/opencode.Dockerfile`.
 const IMAGE: &str = "forge-agent-opencode";
 
-/// A free model, so the suite costs nothing to run. Override with
-/// `FORGE_E2E_MODEL` to try a paid vendor's model.
+/// A free model on the `opencode/` (Zen) provider, so the suite costs nothing
+/// and needs no credentials. Nothing under `opencode-go/` is free.
+///
+/// Override with `FORGE_E2E_MODEL` to try a paid model — which will bill.
 const DEFAULT_MODEL: &str = "opencode/nemotron-3.5-lightning-free";
 
 /// Live models are slow and variable; give them room rather than chasing flakes.
@@ -41,11 +47,9 @@ const AGENT_TIMEOUT_SECS: u64 = 300;
 /// Called once a test is already running, so by definition the suite was asked
 /// for; refusing to say why it cannot proceed would be worse than failing.
 fn require_prerequisites() {
-    assert!(
-        std::env::var("OPENCODE_API_KEY").is_ok(),
-        "OPENCODE_API_KEY is unset — the agent cannot authenticate. \
-         See ./scripts/e2e.sh for how to export it."
-    );
+    // Deliberately no API key check: OpenCode serves free models without
+    // credentials, which is the whole point of running the suite on one. A key
+    // is forwarded when present, and simply not needed when absent.
     let docker = Command::new("docker").arg("--version").output();
     assert!(
         docker.map(|o| o.status.success()).unwrap_or(false),
@@ -140,8 +144,14 @@ impl Fixture {
             "--prompt-via", "arg",
             "--output", "text",
         ]);
-        // Credentials arrive as a forwarded name, never a stored value.
-        fx.workctl(&["sandbox", "set", "--image", IMAGE, "--env", "OPENCODE_API_KEY"]);
+        // Forward the key only when the caller actually has one. Listing a name
+        // that is unset would warn on every run about a credential the free
+        // models do not need.
+        if std::env::var("OPENCODE_API_KEY").is_ok() {
+            fx.workctl(&["sandbox", "set", "--image", IMAGE, "--env", "OPENCODE_API_KEY"]);
+        } else {
+            fx.workctl(&["sandbox", "set", "--image", IMAGE]);
+        }
         fx
     }
 

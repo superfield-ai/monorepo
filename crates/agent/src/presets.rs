@@ -76,8 +76,9 @@ pub const PRESETS: &[Preset] = &[
         json_field: Some("result"),
         error_field: Some("is_error"),
         confidence: Confidence::Verified,
-        note: "Claude Code. Add --model/--allowedTools/--permission-mode as your setup needs, \
-               or --bare (needs ANTHROPIC_API_KEY) to skip hook/plugin/MCP discovery.",
+        note: "Claude Code. BILLS YOUR ACCOUNT — there is no free tier; pin --model to control cost. \
+               Add --allowedTools/--permission-mode as your setup needs, or --bare \
+               (needs ANTHROPIC_API_KEY) to skip hook/plugin/MCP discovery.",
     },
     Preset {
         id: "codex",
@@ -89,21 +90,31 @@ pub const PRESETS: &[Preset] = &[
         json_field: None,
         error_field: None,
         confidence: Confidence::PartiallyVerified,
-        note: "OpenAI Codex CLI. Confirmed: `exec` is non-interactive, banner/logs go to stderr, \
+        note: "OpenAI Codex CLI. BILLS YOUR ACCOUNT. Confirmed: `exec` is non-interactive, banner/logs go to stderr, \
                and failures exit non-zero. A successful reply was not observed (usage limit), so \
                confirm stdout carries only the final message. Note --json emits JSONL events, not \
                one object — do not point --output json at it. Add -s/--sandbox as your policy needs.",
     },
     Preset {
         id: "opencode",
+        // The model is pinned, and pinned to a free one on the `opencode/`
+        // (Zen) provider. Two separate reasons:
+        //
+        //  - Leaving the model out used whatever the account default happened
+        //    to be. That default rotates and has been a paid model, so adopting
+        //    this preset could bill you without your having chosen anything.
+        //  - Every free model lives under `opencode/`; nothing under
+        //    `opencode-go/` is free, and a Go model is billed.
+        //
+        // Keep any replacement on `opencode/` and `-free`. Override with
+        // `vendor register` if you deliberately want a paid model.
+        args: &["run", "--auto", "-m", "opencode/nemotron-3.5-lightning-free", "{prompt}"],
         binary: "opencode",
-        // `--auto` approves permissions unattended; without it a run can block.
-        args: &["run", "--auto", "{prompt}"],
         prompt_delivery: PromptDelivery::Arg,
         json_field: None,
         error_field: None,
         confidence: Confidence::Verified,
-        note: "OpenCode. Verified: stdout is exactly the reply, logs go to stderr. \
+        note: "OpenCode, pinned to a free model. No API key needed for free models. \
                --auto auto-approves permissions (dangerous but needed unattended); \
                drop it if you want approval prompts. --format json emits JSONL events, not one object.",
     },
@@ -165,8 +176,23 @@ mod tests {
     #[test]
     fn opencode_preset_auto_approves_for_unattended_runs() {
         let p = find("opencode").unwrap();
-        assert_eq!(p.args, &["run", "--auto", "{prompt}"]);
+        assert!(p.args.contains(&"--auto"), "unattended runs must not block on approval");
         assert_eq!(p.output(), VendorOutput::Text);
+    }
+
+    /// An unpinned model meant "whatever the account default is" — a default
+    /// that rotates and has been a paid model, so the preset could bill someone
+    /// who never chose a model. Free models exist only on the `opencode/` (Zen)
+    /// provider; nothing under `opencode-go/` is free.
+    #[test]
+    fn opencode_preset_pins_a_free_zen_model() {
+        let p = find("opencode").unwrap();
+        let at = p.args.iter().position(|a| *a == "-m")
+            .expect("the model must be pinned, not left to the account default");
+        let model = p.args[at + 1];
+        assert!(model.starts_with("opencode/"),
+            "must be a Zen model; `opencode-go/` has no free models: {}", model);
+        assert!(model.ends_with("-free"), "must be a free model: {}", model);
     }
 
     #[test]

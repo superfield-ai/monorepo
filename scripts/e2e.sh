@@ -9,8 +9,10 @@
 #     ./scripts/e2e.sh --rebuild          # force a rebuild first
 #     FORGE_E2E_MODEL=... ./scripts/e2e.sh
 #
-# OPENCODE_API_KEY must be set. It is forwarded into the container at run time
-# and never stored.
+# No API key is needed: the suite runs a free model, and OpenCode serves those
+# without credentials. If OPENCODE_API_KEY is set it is forwarded into the
+# container at run time and never stored — which only matters if you point
+# FORGE_E2E_MODEL at a paid model.
 
 set -euo pipefail
 
@@ -27,11 +29,7 @@ else
 fi
 
 if [[ -z "${OPENCODE_API_KEY:-}" ]]; then
-    echo "OPENCODE_API_KEY is not set." >&2
-    echo >&2
-    echo "OpenCode stores its key at ~/.local/share/opencode/auth.json; export it with:" >&2
-    echo "  export OPENCODE_API_KEY=\$(python3 -c \"import json;print(json.load(open('\$HOME/.local/share/opencode/auth.json'))['opencode']['key'])\")" >&2
-    exit 1
+    echo "==> no OPENCODE_API_KEY set; running keyless against a free model"
 fi
 
 if ! docker --version >/dev/null 2>&1; then
