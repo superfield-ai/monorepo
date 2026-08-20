@@ -13,6 +13,12 @@ The codebase ships **two binaries** with a deliberate split of concerns:
 
 The boundary matters: anything that assumes an LLM is in the loop belongs in `workctl`. Keeping the forge inference-agnostic means the plan model stays usable by a human, a script, or a different harness entirely.
 
+## Motivation
+
+**Why forgectl instead of `gh`?** Coordinating work through `gh` — issues, PRs, labels, status checks — means every read and write goes through GitHub's API, and in an agent loop it often means an LLM call just to answer something mechanical: is this ready to merge, what's next in the queue. That's slow, and it spends inference on questions that have a deterministic answer. What agent-driven development actually needs from a forge, at this point, is narrower than what `gh` provides: **worker lanes** (what can run in parallel right now), **a ledger** of what's planned and what's done, and **CI gates**. All three are computable locally and deterministically from git and a small dependency DAG — no server round trip, no model call to find out what's ready. forgectl is that minimum coordination layer, running against a local file instead of a hosted API.
+
+**Why workctl on top of forgectl?** forgectl deliberately doesn't know an LLM exists. Everything that follows from actually running an agent against the plan it derives needs its own layer: **scripted skills**, so a procedure runs the same way every time instead of the agent improvising it — this is what makes evaluation less stochastic; **isolation stronger than a worktree**, since a worktree scopes where an agent *starts*, not what it can touch (see [Sandboxing](#sandboxing) below) — containers are the actual boundary; **multi-model routing and failover**, since one hardcoded vendor means one bad model or one outage stalls the whole loop; and **integration with the local, offline forge** itself, rather than re-deriving readiness and dependency logic inside the harness. workctl is that layer.
+
 ## Usage modes
 
 Because the forge is inference-agnostic, it can be adopted at two independent levels: **forgectl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, or whether you want an unattended loop that owns the whole cycle.
