@@ -25,8 +25,10 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
 | `forge-flow` | `crates/flow` | YAML flow definitions, condition evaluation, step execution (control plane) |
 | `forge-supervisor` | `crates/supervisor` | Supervised daemon for the auto-loop (stubbed) |
-| `forgectl` | `src/main.rs` | Forge CLI: features, phases, releases, CI, selection, worktrees, tick |
+| `forgectl` | `src/lib.rs` | Forge CLI: features, phases, releases, CI, selection, worktrees, tick |
 | `workctl` | `workctl/src/main.rs` | Harness CLI: skills, flows, supervisor |
+
+The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with two thin binaries over it: `forgectl` (`src/main.rs`) and its short alias `fctl` (`src/bin/fctl.rs`). Pointing two `[[bin]]` targets at the same `main.rs` would make cargo warn on every build and compile the test suite twice.
 
 **Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`. `core ← flow ← workctl`, `core ← supervisor ← workctl`. No circular dependencies. Notably `forgectl` does **not** depend on `forge-flow` or `forge-supervisor`, and `workctl` does not depend on `forge-git`, `forge-ci`, or `forge-workflow`.
 
@@ -485,15 +487,41 @@ Flows (and any prompt) can reference skills using `@skill:<id>` in the prompt te
 
 ## Supervisor
 
-The `forge-supervisor` crate provides daemon-style process management for the auto-loop. It spawns `forgectl auto-loop` as a subprocess, monitors for crashes with exponential backoff, enforces resource quotas, and handles clean shutdown. `workctl` owns this surface, since supervising an agent loop is a harness concern.
+The `forge-supervisor` crate provides process management for the auto-loop. It spawns the vendor binary (`forgectl auto-loop` by default), restarts it on crash with exponential backoff up to a cap, and kills any run that exceeds the tick timeout. `workctl` owns this surface, since supervising an agent loop is a harness concern.
 
 ```
 workctl run --max-restarts 5 --initial-backoff 2 --tick-timeout 600
+workctl run --dry-run                 # print the command that would be supervised
+workctl run --vendor ./target/debug/forgectl --max-ticks 3
 workctl supervisor status
 workctl supervisor stop
 ```
 
-This is currently stubbed — the supervisor config and status types are defined, and the CLI reports the config it would use, but process management is not yet implemented.
+`workctl run` appends `--db <path>` to the vendor args, so the supervised forge always targets the same database as the harness.
+
+### Restart policy
+
+| Event | Behavior |
+|---|---|
+| Vendor exits 0 | Supervisor stops — `Completed` |
+| Vendor exits non-zero | Restart after backoff |
+| Vendor exceeds `tick_timeout_secs` | Killed, counted as a crash, restart after backoff |
+| Restart budget exhausted | Supervisor stops — `RestartsExhausted` |
+
+Backoff starts at `initial_backoff_secs` and doubles per restart, capped at `max_backoff_secs`. A `tick_timeout_secs` of 0 disables the timeout. The supervisor reports progress through a `SupervisorEvent` callback rather than printing, so `workctl` owns all output.
+
+### Process tracking
+
+`workctl run` runs in the foreground, so `status` and `stop` in another terminal read a PID file written beside the DB (`<db>.supervisor.pid`). It holds the supervisor's PID on line 1 and the current vendor child's PID on line 2, rewritten on each restart.
+
+`stop` terminates the vendor **before** the supervisor, so killing the supervisor cannot orphan a forge process. Liveness checks and signals shell out to `kill`, which avoids a `libc` dependency and matches how `forge-git` and `forge-ci` already invoke external tools.
+
+Because SIGTERM kills the supervisor without unwinding, a stopped supervisor leaves its PID file behind. `status` detects that the recorded PID is gone and removes the stale file.
+
+### Known limits
+
+- **No signal handler.** With no signal crate available, the supervisor relies on sharing a process group, so an interactive Ctrl+C reaches both it and its child. A supervisor killed outright (SIGKILL) leaves its current child running.
+- **`memory_limit_bytes` is not enforced.** Capping RSS needs `setrlimit` or cgroups, which would mean a `libc` dependency. The field round-trips but does nothing.
 
 ## Future considerations
 

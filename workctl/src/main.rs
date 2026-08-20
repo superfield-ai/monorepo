@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use forge_core::{Database, FlowBranch, FlowExpect, FlowStep, RegisteredFlow};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // --- CLI ---
 
@@ -41,6 +41,15 @@ enum Commands {
         initial_backoff: u64,
         #[arg(long, default_value = "600")]
         tick_timeout: u64,
+        /// The forge binary to supervise
+        #[arg(long, default_value = "forgectl")]
+        vendor: String,
+        /// Stop after N forge ticks instead of running until interrupted
+        #[arg(long, default_value = "0")]
+        max_ticks: u32,
+        /// Print the command that would be supervised, then exit
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -105,31 +114,25 @@ enum SupervisorCommands {
 
 // --- Command execution ---
 
-fn execute_command(db: &mut Database, command: Commands) -> bool {
+fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool {
     match command {
         Commands::Skill { command } => execute_skill(db, command),
         Commands::Flow { command } => execute_flow(db, command),
-        Commands::Supervisor { command } => execute_supervisor(command),
-        Commands::Run { max_restarts, initial_backoff, tick_timeout } => {
+        Commands::Supervisor { command } => execute_supervisor(db_path, command),
+        Commands::Run { max_restarts, initial_backoff, tick_timeout, vendor, max_ticks, dry_run } => {
             let config = forge_supervisor::SupervisorConfig {
                 max_restarts,
                 initial_backoff_secs: initial_backoff,
                 tick_timeout_secs: tick_timeout,
+                vendor_binary: vendor,
+                vendor_args: vec![
+                    "auto-loop".to_string(),
+                    "--max".to_string(),
+                    max_ticks.to_string(),
+                ],
                 ..Default::default()
             };
-            println!("=== workctl supervised run ===");
-            println!("Vendor binary: {}", config.vendor_binary);
-            println!("Args: {}", config.vendor_args.join(" "));
-            println!("Max restarts: {}", config.max_restarts);
-            println!("Initial backoff: {}s", config.initial_backoff_secs);
-            println!("Tick timeout: {}s", config.tick_timeout_secs);
-            println!();
-            println!("[stub] Supervisor not yet implemented.");
-            println!("This would spawn and monitor the vendor binary with:");
-            println!("  - exponential backoff restart on crash");
-            println!("  - resource quota enforcement");
-            println!("  - clean shutdown on SIGINT/SIGTERM");
-            println!("  - vendor binary swap support");
+            run_supervised(config, db_path, dry_run);
             false
         }
     }
@@ -300,14 +303,186 @@ fn execute_flow(db: &mut Database, command: FlowCommands) -> bool {
     }
 }
 
-fn execute_supervisor(command: SupervisorCommands) -> bool {
+// --- Supervisor process tracking ---
+//
+// The supervisor runs in the foreground, so `status` and `stop` in another
+// terminal need somewhere to look. We record the supervisor's own PID and its
+// current vendor child's PID beside the DB file. The child PID is rewritten on
+// every restart, so `stop` can take down both rather than orphaning the forge.
+
+/// Path of the PID file for a given DB, e.g. `.forgectl.db.supervisor.pid`.
+fn pid_file_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(".supervisor.pid");
+    PathBuf::from(name)
+}
+
+/// PIDs recorded for a running supervisor.
+struct SupervisorPids {
+    supervisor: u32,
+    vendor: Option<u32>,
+}
+
+fn write_pid_file(path: &Path, pids: &SupervisorPids) {
+    let contents = match pids.vendor {
+        Some(vendor) => format!("{}\n{}\n", pids.supervisor, vendor),
+        None => format!("{}\n", pids.supervisor),
+    };
+    if let Err(e) = std::fs::write(path, contents) {
+        eprintln!("Warning: could not write {}: {}", path.display(), e);
+    }
+}
+
+fn read_pid_file(path: &Path) -> Option<SupervisorPids> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut lines = contents.lines();
+    let supervisor = lines.next()?.trim().parse().ok()?;
+    let vendor = lines.next().and_then(|l| l.trim().parse().ok());
+    Some(SupervisorPids { supervisor, vendor })
+}
+
+/// Whether a PID is alive, via `kill -0` (no signal sent).
+///
+/// Shelling out avoids a `libc` dependency, consistent with how `forge-git` and
+/// `forge-ci` already invoke external tools.
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Send SIGTERM to a PID. Returns whether the signal was delivered.
+fn terminate(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Supervise the forge auto-loop, pointing it at the same DB file workctl uses.
+fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path, dry_run: bool) {
+    config.vendor_args.push("--db".to_string());
+    config.vendor_args.push(db_path.display().to_string());
+
+    let command_line = format!("{} {}", config.vendor_binary, config.vendor_args.join(" "));
+    println!("=== workctl supervised run ===");
+    println!("Command:        {}", command_line);
+    println!("Max restarts:   {}", config.max_restarts);
+    println!("Initial backoff: {}s (cap {}s)", config.initial_backoff_secs, config.max_backoff_secs);
+    if config.tick_timeout_secs == 0 {
+        println!("Tick timeout:   disabled");
+    } else {
+        println!("Tick timeout:   {}s", config.tick_timeout_secs);
+    }
+    println!();
+
+    if dry_run {
+        println!("(dry run — not spawning)");
+        return;
+    }
+
+    let pid_path = pid_file_path(db_path);
+    let own_pid = std::process::id();
+    write_pid_file(&pid_path, &SupervisorPids { supervisor: own_pid, vendor: None });
+
+    let mut supervisor = forge_supervisor::Supervisor::new(config);
+    let result = supervisor.run(|event| match event {
+        forge_supervisor::SupervisorEvent::Started { attempt, pid } => {
+            write_pid_file(&pid_path, &SupervisorPids { supervisor: own_pid, vendor: Some(pid) });
+            if attempt == 0 {
+                println!("[supervisor] starting forge (pid {})", pid);
+            } else {
+                println!("[supervisor] starting forge (restart {}, pid {})", attempt, pid);
+            }
+        }
+        forge_supervisor::SupervisorEvent::Exited { outcome, ran_for } => {
+            let secs = ran_for.as_secs_f64();
+            match outcome {
+                forge_supervisor::RunOutcome::Success =>
+                    println!("[supervisor] forge exited cleanly after {:.1}s", secs),
+                forge_supervisor::RunOutcome::Failed { code } => {
+                    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+                    println!("[supervisor] forge exited with {} after {:.1}s", code, secs);
+                }
+                forge_supervisor::RunOutcome::TimedOut =>
+                    println!("[supervisor] forge exceeded tick timeout after {:.1}s — killed", secs),
+            }
+        }
+        forge_supervisor::SupervisorEvent::Restarting { attempt, backoff } => {
+            println!("[supervisor] restart {} in {}s", attempt, backoff.as_secs());
+        }
+        forge_supervisor::SupervisorEvent::GaveUp { restarts } => {
+            println!("[supervisor] giving up after {} restarts", restarts);
+        }
+    });
+
+    let _ = std::fs::remove_file(&pid_path);
+
+    match result {
+        Ok(forge_supervisor::SupervisorOutcome::Completed) =>
+            println!("\nForge run complete."),
+        Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) =>
+            println!("\nForge failed {} times in a row; supervisor stopped.", restarts + 1),
+        Err(e) => println!("\nSupervisor error: {}", e),
+    }
+}
+
+fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
+    let pid_path = pid_file_path(db_path);
+    let pids = read_pid_file(&pid_path);
+
     match command {
         SupervisorCommands::Status => {
-            println!("[stub] No supervisor running (process tracking not yet implemented).");
+            match pids {
+                None => println!("No supervisor running (no {}).", pid_path.display()),
+                Some(pids) if !process_alive(pids.supervisor) => {
+                    println!("No supervisor running.");
+                    println!("Stale PID file at {} (pid {} is gone) — removing.",
+                        pid_path.display(), pids.supervisor);
+                    let _ = std::fs::remove_file(&pid_path);
+                }
+                Some(pids) => {
+                    println!("Supervisor running (pid {}).", pids.supervisor);
+                    match pids.vendor {
+                        Some(vendor) if process_alive(vendor) =>
+                            println!("Forge running (pid {}).", vendor),
+                        Some(vendor) =>
+                            println!("Forge not running (pid {} exited; supervisor may be backing off).", vendor),
+                        None => println!("Forge not started yet."),
+                    }
+                }
+            }
             false
         }
+
         SupervisorCommands::Stop => {
-            println!("[stub] Nothing to stop (process tracking not yet implemented).");
+            let Some(pids) = pids else {
+                println!("No supervisor running (no {}).", pid_path.display());
+                return false;
+            };
+            if !process_alive(pids.supervisor) {
+                println!("No supervisor running; removing stale PID file.");
+                let _ = std::fs::remove_file(&pid_path);
+                return false;
+            }
+            // Stop the forge first so killing the supervisor cannot orphan it.
+            if let Some(vendor) = pids.vendor {
+                if process_alive(vendor) && terminate(vendor) {
+                    println!("Sent SIGTERM to forge (pid {}).", vendor);
+                }
+            }
+            if terminate(pids.supervisor) {
+                println!("Sent SIGTERM to supervisor (pid {}).", pids.supervisor);
+            } else {
+                println!("Failed to signal supervisor (pid {}).", pids.supervisor);
+            }
             false
         }
     }
@@ -337,7 +512,7 @@ fn main() {
         Database::new()
     });
 
-    let dirty = execute_command(&mut db, cli.command);
+    let dirty = execute_command(&mut db, &cli.db, cli.command);
     if dirty {
         if let Err(e) = db.save(&cli.db) { eprintln!("Failed to save: {}", e); }
     }
@@ -434,7 +609,7 @@ steps:
 
         // Register the flow and persist, as a first process would.
         let mut db = Database::new();
-        let dirty = execute_command(&mut db, Commands::Flow {
+        let dirty = execute_command(&mut db, &db_path, Commands::Flow {
             command: FlowCommands::Register { id: "test-flow".to_string(), file: yaml_path },
         });
         assert!(dirty);
@@ -443,7 +618,7 @@ steps:
         // A second invocation loads that DB from disk and starts the flow.
         let mut db = Database::load(&db_path).unwrap();
         assert!(db.flow_get("test-flow").is_some());
-        let dirty = execute_command(&mut db, Commands::Flow {
+        let dirty = execute_command(&mut db, &db_path, Commands::Flow {
             command: FlowCommands::Start { id: "test-flow".to_string() },
         });
         assert!(dirty);
@@ -452,7 +627,7 @@ steps:
         // A third invocation advances the execution to completion.
         let mut db = Database::load(&db_path).unwrap();
         let exec_id = db.flow_executions.keys().next().unwrap().clone();
-        let dirty = execute_command(&mut db, Commands::Flow {
+        let dirty = execute_command(&mut db, &db_path, Commands::Flow {
             command: FlowCommands::Advance {
                 id: exec_id.clone(),
                 response: r#"{"novel": true}"#.to_string(),
@@ -467,7 +642,7 @@ steps:
     #[test]
     fn skill_register_reports_missing_file() {
         let mut db = Database::new();
-        let dirty = execute_command(&mut db, Commands::Skill {
+        let dirty = execute_command(&mut db, Path::new("unused.db"), Commands::Skill {
             command: SkillCommands::Register {
                 id: "missing".to_string(),
                 name: "Missing".to_string(),
@@ -478,5 +653,101 @@ steps:
         });
         assert!(!dirty);
         assert!(db.skill_get("missing").is_none());
+    }
+
+    // --- Supervisor process tracking ---
+
+    #[test]
+    fn pid_file_sits_beside_the_db() {
+        let path = pid_file_path(Path::new("/tmp/foo/.forgectl.db"));
+        assert_eq!(path, PathBuf::from("/tmp/foo/.forgectl.db.supervisor.pid"));
+    }
+
+    #[test]
+    fn pid_file_roundtrips_with_and_without_a_vendor() {
+        let dir = std::env::temp_dir().join("workctl-pidfile-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pid");
+
+        write_pid_file(&path, &SupervisorPids { supervisor: 111, vendor: None });
+        let read = read_pid_file(&path).unwrap();
+        assert_eq!(read.supervisor, 111);
+        assert_eq!(read.vendor, None);
+
+        write_pid_file(&path, &SupervisorPids { supervisor: 111, vendor: Some(222) });
+        let read = read_pid_file(&path).unwrap();
+        assert_eq!(read.supervisor, 111);
+        assert_eq!(read.vendor, Some(222));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_pid_file_rejects_missing_and_malformed() {
+        let dir = std::env::temp_dir().join("workctl-pidfile-bad-test");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(read_pid_file(&dir.join("absent.pid")).is_none());
+
+        let garbage = dir.join("garbage.pid");
+        std::fs::write(&garbage, "not-a-pid\n").unwrap();
+        assert!(read_pid_file(&garbage).is_none());
+
+        // A valid supervisor PID with an unparseable vendor line still reads,
+        // with the vendor treated as absent.
+        let partial = dir.join("partial.pid");
+        std::fs::write(&partial, "42\nnonsense\n").unwrap();
+        let read = read_pid_file(&partial).unwrap();
+        assert_eq!(read.supervisor, 42);
+        assert_eq!(read.vendor, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn process_alive_tracks_a_real_process() {
+        // This test process is certainly alive.
+        assert!(process_alive(std::process::id()));
+
+        // A short-lived child is not, once reaped.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_alive(pid));
+    }
+
+    #[test]
+    fn status_removes_a_stale_pid_file() {
+        let dir = std::env::temp_dir().join("workctl-stale-pid-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("stale.db");
+        let pid_path = pid_file_path(&db_path);
+
+        // Record a PID that has certainly exited.
+        let mut child = std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        write_pid_file(&pid_path, &SupervisorPids { supervisor: dead_pid, vendor: None });
+        assert!(pid_path.exists());
+
+        execute_supervisor(&db_path, SupervisorCommands::Status);
+        assert!(!pid_path.exists(), "stale PID file should be cleaned up");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stop_reports_when_nothing_is_running() {
+        let dir = std::env::temp_dir().join("workctl-stop-nothing-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("none.db");
+        // No PID file at all — must not panic, and must not create one.
+        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop);
+        assert!(!dirty);
+        assert!(!pid_file_path(&db_path).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

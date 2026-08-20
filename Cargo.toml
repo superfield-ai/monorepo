@@ -6,13 +6,17 @@ name = "forgectl"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "forgectl"
+path = "src/lib.rs"
+
 [[bin]]
 name = "forgectl"
 path = "src/main.rs"
 
 [[bin]]
 name = "fctl"
-path = "src/main.rs"
+path = "src/bin/fctl.rs"
 
 [dependencies]
 forge-core = { path = "crates/core" }
