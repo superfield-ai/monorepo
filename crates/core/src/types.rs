@@ -37,6 +37,13 @@ pub struct Feature {
     pub review_verdict: GateVerdict,
     pub review_head_sha: Option<String>,
     pub spec_quality: Option<String>,
+    /// What the CI command last printed, truncated.
+    ///
+    /// Kept so a failure can be handed back to the agent that caused it.
+    /// Without this the loop re-prompts a stalled feature with byte-identical
+    /// text: the agent never learns that its last attempt failed, or why.
+    #[serde(default)]
+    pub ci_output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

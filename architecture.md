@@ -572,7 +572,7 @@ A non-zero exit is treated as an error rather than a reply — agent CLIs report
 | Preset | Command | Confidence |
 |---|---|---|
 | `claude` | `claude -p {prompt} --output-format json` → `.result`, error `.is_error` | **Verified** — ran a real flow end to end |
-| `opencode` | `opencode run --auto {prompt}` → text | **Verified** — ran a real flow end to end |
+| `opencode` | `opencode run --auto -m opencode/nemotron-3.5-lightning-free {prompt}` → text | **Verified** — ran a real flow end to end |
 | `codex` | `codex exec --skip-git-repo-check {prompt}` → text | **Partly verified** — see below |
 
 Confidence is recorded per preset and shown when listing or installing one:
@@ -580,6 +580,8 @@ Confidence is recorded per preset and shown when listing or installing one:
 - **Verified** — run against the real CLI, reply extracted correctly end to end.
 - **Partly verified** — subcommand and output plumbing checked, but a successful reply was not observed (e.g. the account was out of credits).
 - **Unverified** — best-effort defaults, never run.
+
+**Pin the model.** The `opencode` preset names a model explicitly, and a free one. Leaving it out used whatever the account default happened to be — a default that rotates and has been a paid model, so adopting the preset could bill someone who never chose a model. Free models exist only on the `opencode/` (Zen) provider; nothing under `opencode-go/` is free. The `claude` and `codex` presets are marked as billing your account, since neither has a free tier.
 
 Notes from verifying these against the installed CLIs:
 
@@ -629,7 +631,24 @@ workctl work --vendor <id> --flow <id> [--feature <id>] [--sync] [--dry-run]
 | `{{feature.handoff}}` | The agent handoff note |
 | `{{feature.criteria}}` `{{feature.test_plan}}` `{{feature.touchpoints}}` `{{feature.test_surfaces}}` `{{feature.dependencies}}` | Rendered as bullet lists; empty ones render `(none)` |
 
+| `{{feature.blockers}}` `{{feature.ci_status}}` `{{feature.ci_output}}` | The forge's current verdict — see below |
+
 An unknown placeholder, or any placeholder with no feature bound, is a **hard error before the agent is spawned**. A literal `{{feature.problem}}` reaching an agent would silently produce nonsense work.
+
+### The feedback loop
+
+The verdict placeholders are what let a retry differ from the first attempt. Without them the loop re-prompts a stalled feature with **byte-identical text**: the agent is asked to do the same thing again, with no indication that its last attempt failed or why, and the stall detector gives up two rounds later having taught it nothing.
+
+`{{feature.blockers}}` renders the current `check_merge_ready` reasons; `{{feature.ci_output}}` renders what the CI command actually printed, which `run_ci` now records on the feature (capped at 4000 characters, since it is persisted and pasted into prompts). The context is rebuilt before every step, so a repair prompt reflects the verdict as it stands now rather than when the run began.
+
+A flow that includes them turns the loop from grinding into converging. Demonstrated with a CI check whose failure message is the *only* place the required filename appears:
+
+| Iteration | What happened |
+|---|---|
+| 1 | The agent has only a vague handoff, flails, and times out. CI fails: `required file VERIFY_TOKEN_9f3.txt is missing` |
+| 2 | That output is now in the prompt. The agent creates the file, commits, and CI passes. |
+
+The agent could not have guessed the name; it came from the feedback.
 
 ### Why the agent cannot report its own success
 
@@ -799,7 +818,7 @@ Everything else in the test suite substitutes a scripted stand-in for the agent.
 ./scripts/e2e.sh --rebuild
 ```
 
-OpenCode was chosen because it offers **free models** (`opencode/nemotron-3.5-lightning-free` by default, overridable with `FORGE_E2E_MODEL`), so the full chain can be exercised on every run at no cost. Nothing in the harness is OpenCode-specific — the paid vendors are a later step, and only need a different image and vendor registration.
+OpenCode was chosen because it offers **free models** (`opencode/nemotron-3.5-lightning-free` by default, overridable with `FORGE_E2E_MODEL`), so the full chain can be exercised on every run at no cost — and **with no credentials**, since OpenCode serves free models keyless. `OPENCODE_API_KEY` is forwarded into the container when set, which only matters if you point `FORGE_E2E_MODEL` at a paid model. Nothing in the harness is OpenCode-specific — the paid vendors are a later step, and only need a different image and vendor registration.
 
 The tests are opt-in via `#[ignore]`, so a plain `cargo test` reports them as *ignored* rather than as a green tick for nothing. Once running, a missing prerequisite — no Docker, no image, no `OPENCODE_API_KEY` — is a **failure** with instructions, not a silent skip.
 

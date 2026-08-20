@@ -207,8 +207,34 @@ That third result is the point: containment does not depend on the agent coopera
 
 **Current totals**: 190 unit tests + 4 e2e, clippy warning-free.
 
+## Twelfth session: closing the feedback loop
+
+44. **The loop now tells the agent what went wrong.** Previously `run_ci` persisted only `ci_checks_green` and threw the actual test output away, and no placeholder exposed it — so a retry prompt was **byte-identical** to the first attempt. The agent never learned it had failed, and the stall detector gave up two rounds later.
+
+    - `Feature.ci_output` records what the CI command printed (capped at 4000 chars, since it is persisted and pasted into prompts).
+    - New placeholders `{{feature.blockers}}`, `{{feature.ci_status}}`, `{{feature.ci_output}}`, backed by a `PromptContext` rebuilt before every step, so a repair prompt shows the verdict as it stands now.
+
+45. **Proved it changes behaviour**, with a CI check whose failure message is the only place the required filename appears. Iteration 1: the agent flails and times out; CI reports the missing file. Iteration 2: that output is in the prompt, the agent creates the file, commits, `ci=PASS`. It could not have guessed the name.
+
+46. **Fixed a latent panic in `truncate`** (`crates/workflow`): it sliced bytes, so any multi-byte character landing on the cut would panic — and it is now handed arbitrary CI output. Counts characters instead.
+
+**Current totals**: 196 unit tests + 4 e2e, clippy warning-free. SCHEMA_VERSION is now 5.
+
+## Thirteenth session: pin the model, drop the key requirement
+
+47. **The `opencode` preset now pins a model, and a free one.** It previously omitted `-m`, so it used whatever the account default was — a default that *rotates and has been a paid model*. Adopting the preset could bill someone who never chose a model; some of this project's own exploratory runs went to `opencode/kimi-k2.7-code` that way. Free models exist only on the `opencode/` (Zen) provider — nothing under `opencode-go/` is free. A test enforces both properties so the pin cannot drift.
+
+48. **`claude` and `codex` presets are marked BILLS YOUR ACCOUNT**, since neither has a free tier and pinning cannot make them free.
+
+49. **The e2e suite needs no API key.** OpenCode serves free models keyless, verified with an empty HOME and the variable unset. The key is forwarded only when the caller has one — listing an unset name would warn on every run about a credential the free models do not need. Whole suite: 4/4 in 30s with no key, and the free model's cost stayed at $0.0000.
+
+50. **Fixed a real bug found through flakiness.** `flow_auto_drives_a_flow_to_completion` failed intermittently under `cargo test --workspace` but never alone: writing the prompt to a vendor's stdin failed with `Broken pipe`. A vendor is free to exit without reading its input — because it ignores stdin, or because it failed early — and under load the child won that race. EPIPE says nothing about whether the run succeeded, so it is now ignored and the exit status decides, exactly as a shell pipeline does for `yes | head`. Any vendor that does not drain stdin was affected, not just the test's `echo`. Verified with 8 consecutive clean workspace runs.
+
+**Current totals**: 199 unit tests + 4 e2e, clippy warning-free.
+
 ## Known remaining work
 
+- **The loop re-works features that are already passing.** Without `--merge` a green feature stays selectable, so iteration 3 of the demo above spent 66s redoing finished work. The loop should skip features with no blockers when it cannot merge them.
 - **Paid vendors are untried.** Claude, Codex, and Antigravity need only an image and a vendor registration — nothing in the harness is OpenCode-specific — but none has been run. Codex was out of credits when checked.
 - **Live-model flakiness is unmeasured.** The suite passed twice in a row, not fifty times. The tasks are deliberately small and assertions are on filesystem and forge state rather than model prose, but a weak free model could still fail to follow the commit instruction.
 - **Redaction only covers values the harness knows.** A secret the agent reads from a mounted file, or derives, is still stored verbatim in the execution log.

@@ -640,7 +640,8 @@ struct AutoOptions<'a> {
 
 impl<'a> AutoOptions<'a> {
     fn new(vendor_id: &'a str) -> Self {
-        Self { vendor_id, sandbox: None, max_steps: 25, timeout: 300, verbose: false, feature: None, cwd: None }
+        Self { vendor_id, sandbox: None, max_steps: 25, timeout: 300, verbose: false,
+               feature: None, cwd: None }
     }
 }
 
@@ -693,7 +694,10 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
             Err(e) => { println!("Error: {}", e); return true; }
         };
         // Bind the forge's decision into the prompt before the agent sees it.
-        let prompt = match interpolate_feature(&prompt, feature) {
+        // The context is rebuilt per step, so a repair step sees the blockers
+        // and CI output as they stand now, not as they were when the run began.
+        let ctx = feature.map(|f| PromptContext::new(db, f));
+        let prompt = match interpolate_feature(&prompt, ctx.as_ref()) {
             Ok(p) => p,
             Err(e) => { println!("Error: {}", e); return false; }
         };
@@ -1030,7 +1034,8 @@ fn run_batch(
                 Ok(p) => db.inject_skills_from_prompt(&p).unwrap_or(p),
                 Err(e) => { println!("[batch] {}: {}", item.feature.id, e); item.finished = true; continue; }
             };
-            match interpolate_feature(&prompt, Some(&item.feature)) {
+            let ctx = PromptContext::new(db, &item.feature);
+            match interpolate_feature(&prompt, Some(&ctx)) {
                 Ok(p) => {
                     if args.verbose {
                         println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
@@ -1208,7 +1213,8 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
             Some(step) => {
                 let with_skills = db.inject_skills_from_prompt(&step.prompt)
                     .unwrap_or_else(|_| step.prompt.clone());
-                match interpolate_feature(&with_skills, Some(&feature)) {
+                let ctx = PromptContext::new(db, &feature);
+                match interpolate_feature(&with_skills, Some(&ctx)) {
                     Ok(p) => println!("{}", p),
                     Err(e) => { println!("Error: {}", e); return false; }
                 }
@@ -1451,16 +1457,34 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
 // This is the bridge between the two halves: the forge decides *what* to work
 // on, and these placeholders carry that decision into the agent's prompt.
 
-/// Substitute `{{feature.*}}` placeholders in a prompt from a forge feature.
+/// What a prompt can be filled in from: the feature, plus the forge's current
+/// verdict on it.
+///
+/// The verdict is what turns a retry into a repair. Without it the loop
+/// re-prompts a stalled feature with byte-identical text, and the agent never
+/// learns that its last attempt failed or why.
+pub struct PromptContext<'a> {
+    pub feature: &'a Feature,
+    /// Why the feature cannot merge right now; empty means it can.
+    pub blockers: Vec<&'static str>,
+}
+
+impl<'a> PromptContext<'a> {
+    fn new(db: &Database, feature: &'a Feature) -> Self {
+        Self { blockers: db.check_merge_ready(&feature.id), feature }
+    }
+}
+
+/// Substitute `{{feature.*}}` placeholders in a prompt.
 ///
 /// Returns an error naming any placeholder it cannot resolve. Leaving a literal
 /// `{{feature.problem}}` in a prompt sent to an agent would silently produce
 /// nonsense work, so an unknown or unbound placeholder must fail loudly.
-fn interpolate_feature(prompt: &str, feature: Option<&Feature>) -> Result<String, String> {
+fn interpolate_feature(prompt: &str, ctx: Option<&PromptContext>) -> Result<String, String> {
     if !prompt.contains("{{") {
         return Ok(prompt.to_string());
     }
-    let Some(f) = feature else {
+    let Some(ctx) = ctx else {
         return Err("prompt uses {{feature.*}} but no feature is bound — \
                     pass --feature <id> or --select".to_string());
     };
@@ -1476,14 +1500,15 @@ fn interpolate_feature(prompt: &str, feature: Option<&Feature>) -> Result<String
             return Ok(out);
         };
         let key = after[..end].trim();
-        out.push_str(&resolve_feature_key(key, f)?);
+        out.push_str(&resolve_feature_key(key, ctx)?);
         rest = &after[end + 2..];
     }
     out.push_str(rest);
     Ok(out)
 }
 
-fn resolve_feature_key(key: &str, f: &Feature) -> Result<String, String> {
+fn resolve_feature_key(key: &str, ctx: &PromptContext) -> Result<String, String> {
+    let f = ctx.feature;
     let value = match key {
         "feature.id" => f.id.clone(),
         "feature.problem" => f.problem.clone(),
@@ -1497,10 +1522,24 @@ fn resolve_feature_key(key: &str, f: &Feature) -> Result<String, String> {
         "feature.touchpoints" => bullet_list(&f.expected_touchpoints),
         "feature.test_surfaces" => bullet_list(&f.test_surfaces),
         "feature.dependencies" => bullet_list(&f.dependencies),
+
+        // The forge's verdict. These are what let a retry differ from the first
+        // attempt: what is still wrong, and what the tests actually said.
+        "feature.blockers" => {
+            if ctx.blockers.is_empty() {
+                "(none — this feature is ready to merge)".to_string()
+            } else {
+                ctx.blockers.iter().map(|b| format!("- {}", b)).collect::<Vec<_>>().join("\n")
+            }
+        }
+        "feature.ci_status" => if f.ci_checks_green { "passing" } else { "failing" }.to_string(),
+        "feature.ci_output" => f.ci_output.clone()
+            .unwrap_or_else(|| "(CI has not run yet)".to_string()),
+
         other => return Err(format!(
             "unknown placeholder {{{{{}}}}}. Known: feature.id, .problem, .branch, .status, \
              .kind, .risk, .handoff, .criteria, .test_plan, .touchpoints, .test_surfaces, \
-             .dependencies",
+             .dependencies, .blockers, .ci_status, .ci_output",
             other
         )),
     };
@@ -2172,16 +2211,18 @@ steps:
             review_verdict: forge_core::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
+            ci_output: None,
         }
     }
 
     #[test]
     fn interpolation_binds_the_forge_decision_into_the_prompt() {
         let f = work_feature();
+        let ctx = PromptContext { feature: &f, blockers: Vec::new() };
         let out = interpolate_feature(
             "Work on {{feature.id}} (risk {{feature.risk}}) on branch {{feature.branch}}.\n\
              Problem: {{feature.problem}}\nHandoff: {{feature.handoff}}",
-            Some(&f),
+            Some(&ctx),
         ).unwrap();
         assert!(out.contains("Work on auth (risk 7) on branch feature/auth."));
         assert!(out.contains("Problem: users cannot log in"));
@@ -2189,13 +2230,57 @@ steps:
         assert!(!out.contains("{{"), "no placeholder should survive: {}", out);
     }
 
+    /// The point of the feedback loop: a retry prompt can say what is still
+    /// wrong and what the tests actually printed, so the agent repairs its work
+    /// instead of repeating it.
+    #[test]
+    fn interpolation_exposes_the_forge_verdict() {
+        let mut f = work_feature();
+        f.ci_checks_green = false;
+        f.ci_output = Some("FAILED test_login: expected 200, got 500".to_string());
+        let ctx = PromptContext {
+            feature: &f,
+            blockers: vec!["checks-not-green", "branch-behind"],
+        };
+
+        let out = interpolate_feature(
+            "CI is {{feature.ci_status}}.\nStill blocking:\n{{feature.blockers}}\n\nOutput:\n{{feature.ci_output}}",
+            Some(&ctx),
+        ).unwrap();
+
+        assert!(out.contains("CI is failing"));
+        assert!(out.contains("- checks-not-green"));
+        assert!(out.contains("- branch-behind"));
+        assert!(out.contains("expected 200, got 500"), "the agent must see what failed: {}", out);
+    }
+
+    #[test]
+    fn interpolation_says_so_when_nothing_is_blocking() {
+        let f = work_feature();
+        let ctx = PromptContext { feature: &f, blockers: Vec::new() };
+        let out = interpolate_feature("{{feature.blockers}}", Some(&ctx)).unwrap();
+        assert!(out.contains("ready to merge"), "got: {}", out);
+    }
+
+    /// Before CI has run there is nothing to report, and the prompt should say
+    /// that rather than render an empty gap the agent has to interpret.
+    #[test]
+    fn interpolation_reports_absent_ci_output_explicitly() {
+        let mut f = work_feature();
+        f.ci_output = None;
+        let ctx = PromptContext { feature: &f, blockers: Vec::new() };
+        let out = interpolate_feature("{{feature.ci_output}}", Some(&ctx)).unwrap();
+        assert_eq!(out, "(CI has not run yet)");
+    }
+
     #[test]
     fn interpolation_renders_list_fields_as_bullets() {
         let f = work_feature();
-        let out = interpolate_feature("{{feature.criteria}}", Some(&f)).unwrap();
+        let ctx = PromptContext { feature: &f, blockers: Vec::new() };
+        let out = interpolate_feature("{{feature.criteria}}", Some(&ctx)).unwrap();
         assert_eq!(out, "- login works\n- logout works");
         // Empty lists say so rather than vanishing.
-        assert_eq!(interpolate_feature("{{feature.test_surfaces}}", Some(&f)).unwrap(), "(none)");
+        assert_eq!(interpolate_feature("{{feature.test_surfaces}}", Some(&ctx)).unwrap(), "(none)");
     }
 
     /// A prompt with no placeholders needs no feature bound.
@@ -2212,7 +2297,8 @@ steps:
         assert!(err.contains("no feature is bound"), "got: {}", err);
 
         let f = work_feature();
-        let err = interpolate_feature("{{feature.nonsense}}", Some(&f)).unwrap_err();
+        let ctx = PromptContext { feature: &f, blockers: Vec::new() };
+        let err = interpolate_feature("{{feature.nonsense}}", Some(&ctx)).unwrap_err();
         assert!(err.contains("unknown placeholder"), "got: {}", err);
         assert!(err.contains(".problem"), "should list valid keys, got: {}", err);
     }
@@ -2220,7 +2306,8 @@ steps:
     #[test]
     fn interpolation_leaves_an_unclosed_brace_alone() {
         let f = work_feature();
-        let out = interpolate_feature("{{feature.id}} then {{unclosed", Some(&f)).unwrap();
+        let ctx = PromptContext { feature: &f, blockers: Vec::new() };
+        let out = interpolate_feature("{{feature.id}} then {{unclosed", Some(&ctx)).unwrap();
         assert_eq!(out, "auth then {{unclosed");
     }
 

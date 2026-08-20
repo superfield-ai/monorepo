@@ -1,5 +1,9 @@
 use forge_core::Database;
 
+/// How much CI output to keep on a feature. Enough for a failure to be
+/// diagnosable, bounded because it is persisted and pasted into prompts.
+const CI_OUTPUT_LIMIT: usize = 4000;
+
 pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
         .features
@@ -74,8 +78,22 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         }
     };
 
+    // Keep what CI said, so a failure can be handed back to the agent.
+    // Bounded: this lands in the database and in a prompt.
+    let mut combined = String::new();
+    if !ci.stdout.trim().is_empty() {
+        combined.push_str(ci.stdout.trim());
+    }
+    if !ci.stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(ci.stderr.trim());
+    }
+
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
+    f.ci_output = if combined.is_empty() { None } else { Some(truncate(&combined, CI_OUTPUT_LIMIT)) };
 
     let status_label = if ci.green { "PASS" } else { "FAIL" };
     let where_label = match &worktree {
@@ -154,12 +172,17 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     .collect()
 }
 
+/// Truncate to `max` characters.
+///
+/// Counted in characters, not bytes: CI output is arbitrary program output and
+/// slicing it at a byte offset would panic the moment a test printed a
+/// multi-byte character near the cut.
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max])
+    if s.chars().count() <= max {
+        return s.to_string();
     }
+    let kept: String = s.chars().take(max).collect();
+    format!("{}...", kept)
 }
 
 #[cfg(test)]
@@ -218,6 +241,7 @@ mod tests {
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
+            ci_output: None,
         }
     }
 
@@ -288,6 +312,41 @@ mod tests {
         assert!(!draft, "a branch with commits must not be marked draft");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// CI output is kept so a failure can be handed back to the agent that
+    /// caused it. Without it, a retry prompt is byte-identical to the first.
+    #[test]
+    fn ci_output_is_recorded_on_the_feature() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-output-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.ci_command = "echo 'FAILED test_login: expected 200'; exit 1".to_string();
+
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        let out = db.features["x"].ci_output.as_deref().unwrap_or("");
+        assert!(out.contains("expected 200"), "CI output was not kept: {:?}", out);
+        assert!(!db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Regression: `truncate` sliced bytes, so any multi-byte character landing
+    /// on the cut panicked. CI output is arbitrary program output.
+    #[test]
+    fn truncate_cuts_on_character_boundaries() {
+        let s = "é".repeat(100);
+        let out = truncate(&s, 10);
+        assert_eq!(out.chars().count(), 10 + 3, "10 chars plus the ellipsis");
+        assert!(out.starts_with("éé"));
+        // Short input is returned untouched.
+        assert_eq!(truncate("short", 100), "short");
     }
 
     /// Failures must appear in the output rather than being dropped.
