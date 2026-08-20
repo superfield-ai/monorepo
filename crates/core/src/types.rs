@@ -148,6 +148,31 @@ pub struct FlowExecution {
     pub state: FlowState,
 }
 
+// --- Sandbox types ---
+
+/// How agents are confined while they work.
+///
+/// A working directory says where an agent *starts*; it has a shell and can
+/// write anywhere it has permission to. Confinement has to come from the OS, so
+/// the vendor runs under a wrapper command. The wrapper is user-configured
+/// rather than hardcoded, matching how the CI command works — the right
+/// mechanism differs per host (bubblewrap, a container, something site-specific).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    /// Wrapper argv. Supports `{workdir}`, `{gitdir}`, and `{image}`
+    /// placeholders, and must contain exactly one `{cmd}` token, which is
+    /// replaced by the vendor command and its arguments.
+    pub wrapper: Vec<String>,
+    /// Container image, substituted for `{image}` in the wrapper.
+    pub image: String,
+}
+
+impl SandboxConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.wrapper.is_empty()
+    }
+}
+
 // --- Agent vendor types ---
 
 /// How a vendor CLI receives its prompt.

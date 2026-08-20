@@ -664,7 +664,7 @@ This is the default because the alternative silently does nothing useful: the ag
 
 The harness never computes worktree layout itself — that is the forge's business; it only needs the resulting directory to run the agent in.
 
-**A worktree scopes where the agent starts, not where it can act.** An agent has a shell and can commit anywhere in the repo. This was observed: a live agent working in `wt-greet` committed to `main` as well, and the forge correctly reported the resulting `branch-behind`. The gates catch the divergence, but real containment would need OS-level sandboxing, which the no-system-dependencies constraint rules out.
+**A worktree scopes where the agent starts, not where it can act** — on its own. An agent has a shell and can write anywhere it has permission to; a live agent working in `wt-greet` committed to `main` as well. Confinement therefore comes from the OS, via the sandbox below, and running without one is a deliberate opt-out rather than the default.
 
 ### Gates run inside the worktree
 
@@ -692,6 +692,42 @@ Three of these were previously unsatisfiable, so **no feature could ever merge**
 - **`branch-is-draft` was self-contradictory.** `draft` was `ahead > 0 && !merged`, so a branch earned "draft" precisely by having the commits that make it worth merging — and it was `sync_branch`, the call used to *verify* a feature, that set it. `draft` now means `ahead == 0`: no commits of its own, nothing to merge. (`merged` is deliberately not consulted — a fresh branch sitting on main's commit reports as merged, and is still a draft.) The reason is now named `branch-has-no-commits`.
 - **An unconfigured compliance gate blocked everything.** `is_acceptable()` is `Pass | Advisory`, so the `None` verdict left by a gate that never ran read as failure. Compliance is now only checked when a compliance command exists.
 - **`tests-did-not-execute` fired on absent counts.** The CI command is an arbitrary user shell command, so nothing populates `ci_tests_collected`/`executed` unless someone sets them with `set-ci`. Zero collected now means *unknown*, not *failed*; the gate only fires when tests were collected and none ran. Parsing counts out of arbitrary CI output would mean re-hardcoding pytest/cargo assumptions, which is what making CI a user command was meant to avoid.
+
+## Sandboxing
+
+Agents are given a shell and told to edit a repository, so they run under an OS-level wrapper. **Running unconfined requires an explicit `--no-sandbox`**; with no policy configured, `work` and `loop` refuse to start.
+
+```
+workctl sandbox preset                        # list policies, with availability
+workctl sandbox preset bubblewrap             # adopt one
+workctl sandbox preset docker --image my-agent
+workctl sandbox set --wrapper=<argv> [--image X]   # custom
+workctl sandbox show [--workdir <dir>]        # see what it expands to
+workctl sandbox clear
+```
+
+The wrapper is a user-configured argv, like the CI command — the right mechanism differs per host. It must contain exactly one `{cmd}`, where the vendor command and its arguments are spliced in; `{workdir}`, `{gitdir}`, and `{image}` are substituted per invocation.
+
+| Policy | Shape | Trade-off |
+|---|---|---|
+| `bubblewrap` | Host filesystem, read-only except the worktree and its git dir | Agent CLI stays on the host. Needs `bwrap`. |
+| `docker` | Container, worktree and git dir mounted | Stronger, but the image must contain the agent CLI — a host-installed binary will not run in a stock image. |
+
+`{gitdir}` matters: a worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there, so a sandbox binding only the worktree would let an agent edit files but never commit. It is resolved with `git rev-parse --git-common-dir`.
+
+Network is deliberately left intact — agents call model APIs.
+
+### Verified containment
+
+A hostile vendor that writes to an absolute path in the main checkout:
+
+| Run | Result |
+|---|---|
+| `--no-sandbox` | **Escaped** — the protected file was overwritten |
+| Under the `docker` policy | Host file **untouched**; the agent's write landed in the container's ephemeral layer, so it even reported success |
+| Under the `docker` policy, legitimate write | **Persisted** to the host worktree |
+
+That middle row is the important one: containment must not depend on the agent cooperating or noticing.
 
 ## Supervisor
 

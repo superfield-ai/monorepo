@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::model::{FeatureStatus, FeatureKind, GateVerdict};
 use crate::types::{
     Feature, Phase, Release, SelectRecord,     RegisteredFlow, FlowExecution,
-    RegisteredSkill, RegisteredVendor, PromptDelivery, VendorOutput,
+    RegisteredSkill, RegisteredVendor, PromptDelivery, VendorOutput, SandboxConfig,
 };
 use crate::dag;
 
@@ -20,7 +20,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Database {
@@ -43,6 +43,8 @@ pub struct Database {
     pub skills: HashMap<String, RegisteredSkill>,
     #[serde(default)]
     pub vendors: HashMap<String, RegisteredVendor>,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
 }impl Database {
     pub fn new() -> Self {
         Self::default()

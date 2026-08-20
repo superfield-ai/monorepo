@@ -34,6 +34,11 @@ enum Commands {
         #[command(subcommand)]
         command: VendorCommands,
     },
+    /// Configure how agents are confined while they work
+    Sandbox {
+        #[command(subcommand)]
+        command: SandboxCommands,
+    },
     /// Inspect and control the supervised auto-loop
     Supervisor {
         #[command(subcommand)]
@@ -60,6 +65,9 @@ enum Commands {
         /// invisible to it — only use this if that branch is already checked out.
         #[arg(long)]
         no_worktree: bool,
+        /// Run the agent with no confinement. It may write anywhere you can.
+        #[arg(long)]
+        no_sandbox: bool,
         #[arg(long, default_value = "25")]
         max_steps: u32,
         #[arg(long, default_value = "300")]
@@ -88,6 +96,9 @@ enum Commands {
         /// Run agents in the current directory instead of per-feature worktrees
         #[arg(long)]
         no_worktree: bool,
+        /// Run agents with no confinement. They may write anywhere you can.
+        #[arg(long)]
+        no_sandbox: bool,
         /// Give up on a feature after this many iterations with no observable progress
         #[arg(long, default_value = "2")]
         max_stalls: u32,
@@ -249,6 +260,32 @@ enum OutputMode {
 }
 
 #[derive(Subcommand)]
+enum SandboxCommands {
+    /// Adopt a built-in policy; omit the id to list them
+    Preset {
+        id: Option<String>,
+        /// Container image, for policies that need one
+        #[arg(long)]
+        image: Option<String>,
+    },
+    /// Set a custom wrapper. Must contain {cmd}; may use {workdir}/{gitdir}/{image}
+    Set {
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        wrapper: Vec<String>,
+        #[arg(long)]
+        image: Option<String>,
+    },
+    /// Show the current policy, and what it expands to for a directory
+    Show {
+        /// Expand placeholders against this directory
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+    },
+    /// Remove the policy. Agents then refuse to run without --no-sandbox
+    Clear,
+}
+
+#[derive(Subcommand)]
 enum SupervisorCommands {
     Status,
     Stop,
@@ -262,16 +299,18 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
-        Commands::Work { vendor, flow, feature, sync, forge, no_worktree, max_steps, timeout, verbose, dry_run } => {
+        Commands::Sandbox { command } => execute_sandbox(db, command),
+        Commands::Work { vendor, flow, feature, sync, forge, no_worktree, no_sandbox, max_steps, timeout, verbose, dry_run } => {
             run_work(db, db_path, WorkArgs {
                 vendor, flow, feature, sync, forge, worktree: !no_worktree,
-                max_steps, timeout, verbose, dry_run,
+                allow_unsandboxed: no_sandbox, max_steps, timeout, verbose, dry_run,
             })
         }
-        Commands::Loop { vendor, flow, forge, merge, max_iterations, no_worktree, max_stalls, parallel, max_steps, timeout, verbose } => {
+        Commands::Loop { vendor, flow, forge, merge, max_iterations, no_worktree, no_sandbox, max_stalls, parallel, max_steps, timeout, verbose } => {
             run_loop(db, db_path, LoopArgs {
                 vendor, flow, forge, merge, max_iterations, worktree: !no_worktree,
-                max_stalls, parallel: parallel.max(1), max_steps, timeout, verbose,
+                allow_unsandboxed: no_sandbox, max_stalls, parallel: parallel.max(1),
+                max_steps, timeout, verbose,
             })
         }
         Commands::Run { max_restarts, initial_backoff, tick_timeout, vendor, max_ticks, dry_run } => {
@@ -588,6 +627,8 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
 /// Settings for one automatic flow run.
 struct AutoOptions<'a> {
     vendor_id: &'a str,
+    /// Resolved sandbox wrapper, or None when explicitly unconfined.
+    sandbox: Option<Vec<String>>,
     max_steps: u32,
     timeout: u64,
     verbose: bool,
@@ -599,7 +640,7 @@ struct AutoOptions<'a> {
 
 impl<'a> AutoOptions<'a> {
     fn new(vendor_id: &'a str) -> Self {
-        Self { vendor_id, max_steps: 25, timeout: 300, verbose: false, feature: None, cwd: None }
+        Self { vendor_id, sandbox: None, max_steps: 25, timeout: 300, verbose: false, feature: None, cwd: None }
     }
 }
 
@@ -627,6 +668,7 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
     let invoke_opts = forge_agent::InvokeOptions {
         timeout: Duration::from_secs(opts.timeout),
         cwd: opts.cwd.clone(),
+        sandbox: opts.sandbox.clone(),
     };
     let mut steps = 0;
 
@@ -724,10 +766,131 @@ struct WorkArgs {
     sync: bool,
     forge: String,
     worktree: bool,
+    allow_unsandboxed: bool,
     max_steps: u32,
     timeout: u64,
     verbose: bool,
     dry_run: bool,
+}
+
+// --- Sandboxing ---
+
+/// Built-in sandbox policies. `{cmd}` is where the vendor command goes.
+///
+/// bubblewrap keeps the agent on the host filesystem — the right shape when the
+/// agent CLI is installed locally — while making everything but the worktree
+/// read-only. Docker gives stronger isolation but needs an image that already
+/// contains the agent CLI, since the host binary will not run inside it.
+const SANDBOX_PRESETS: &[(&str, &[&str], &str)] = &[
+    (
+        "bubblewrap",
+        &[
+            "bwrap",
+            "--ro-bind", "/", "/",
+            "--dev", "/dev",
+            "--proc", "/proc",
+            "--tmpfs", "/run",
+            "--bind", "/tmp", "/tmp",
+            // The worktree is the only part of the checkout that may change.
+            "--bind", "{workdir}", "{workdir}",
+            // A worktree's .git is a file pointing into the main repo, and git
+            // writes refs and objects there, so committing needs it writable.
+            "--bind", "{gitdir}", "{gitdir}",
+            "--chdir", "{workdir}",
+            "--", "{cmd}",
+        ],
+        "Host filesystem, read-only except the worktree and its git dir. \
+         Needs `bwrap` on PATH. Network is left intact — agents call model APIs.",
+    ),
+    (
+        "docker",
+        &[
+            "docker", "run", "--rm", "-i",
+            "-v", "{workdir}:{workdir}",
+            "-v", "{gitdir}:{gitdir}",
+            "-w", "{workdir}",
+            "{image}",
+            "{cmd}",
+        ],
+        "Container isolation. Requires --image with the agent CLI already \
+         installed; a host-installed binary will not run inside a stock image.",
+    ),
+];
+
+/// Fill in a sandbox wrapper's placeholders for one invocation.
+///
+/// `{cmd}` is deliberately left in place — `forge_agent::apply_sandbox` splices
+/// the vendor command there once the argument list is known.
+fn resolve_sandbox(
+    config: &forge_core::SandboxConfig,
+    workdir: &Path,
+) -> Result<Vec<String>, String> {
+    let workdir = workdir.canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?;
+    let workdir = workdir.display().to_string();
+
+    let needs_gitdir = config.wrapper.iter().any(|w| w.contains("{gitdir}"));
+    let gitdir = if needs_gitdir { git_common_dir(&workdir)? } else { String::new() };
+
+    if config.wrapper.iter().any(|w| w.contains("{image}")) && config.image.is_empty() {
+        return Err("this sandbox needs an image: workctl sandbox set ... --image <name>".to_string());
+    }
+
+    Ok(config.wrapper.iter()
+        .map(|part| part
+            .replace("{workdir}", &workdir)
+            .replace("{gitdir}", &gitdir)
+            .replace("{image}", &config.image))
+        .collect())
+}
+
+/// The shared git directory backing a worktree.
+///
+/// A worktree's `.git` is a file pointing into the main repo, so a sandbox that
+/// bound only the worktree would let the agent edit files but never commit.
+fn git_common_dir(workdir: &str) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(workdir)
+        .output()
+        .map_err(|e| format!("could not run git: {}", e))?;
+    if !out.status.success() {
+        return Err(format!("git rev-parse failed in {}: {}",
+            workdir, String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if dir.is_empty() {
+        return Err(format!("no git directory found for {}", workdir));
+    }
+    Ok(dir)
+}
+
+/// Decide the sandbox for a run, refusing to proceed unsandboxed by default.
+///
+/// Agents are given a shell and told to edit a repository. Running one with no
+/// confinement is a deliberate choice, not something to fall into because a
+/// config was missing.
+fn sandbox_for(
+    db: &Database,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+) -> Result<Option<Vec<String>>, String> {
+    if !db.sandbox.is_configured() {
+        if allow_unsandboxed {
+            return Ok(None);
+        }
+        return Err(
+            "no sandbox configured, and agents are not run unconfined by default.\n\
+             Set one up:   workctl sandbox preset bubblewrap\n\
+             See options:  workctl sandbox preset\n\
+             Override:     pass --no-sandbox (the agent may write anywhere you can)"
+                .to_string(),
+        );
+    }
+    let Some(workdir) = workdir else {
+        return Err("a sandbox needs a working directory; --no-worktree cannot be sandboxed".to_string());
+    };
+    resolve_sandbox(&db.sandbox, workdir).map(Some)
 }
 
 // --- Parallel batch execution ---
@@ -737,6 +900,7 @@ struct BatchItem {
     feature: Feature,
     exec_id: String,
     cwd: Option<PathBuf>,
+    sandbox: Option<Vec<String>>,
     steps: u32,
     /// Set when the flow finished, errored, or hit the step budget.
     finished: bool,
@@ -776,8 +940,13 @@ fn run_batch(
         } else {
             None
         };
+        // Resolved per feature: each agent is confined to its own worktree.
+        let sandbox = match sandbox_for(db, cwd.as_ref(), args.allow_unsandboxed) {
+            Ok(s) => s,
+            Err(e) => { println!("[batch] skipping {}: {}", id, e); continue; }
+        };
         match db.flow_start(&args.flow) {
-            Ok(exec_id) => items.push(BatchItem { feature, exec_id, cwd, steps: 0, finished: false }),
+            Ok(exec_id) => items.push(BatchItem { feature, exec_id, cwd, sandbox, steps: 0, finished: false }),
             Err(e) => println!("[batch] skipping {}: {}", id, e),
         }
     }
@@ -829,6 +998,7 @@ fn run_batch(
                 let opts = forge_agent::InvokeOptions {
                     timeout: Duration::from_secs(args.timeout),
                     cwd: items[*idx].cwd.clone(),
+                    sandbox: items[*idx].sandbox.clone(),
                 };
                 let idx = *idx;
                 let prompt = prompt.clone();
@@ -1008,7 +1178,17 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
         None
     };
 
+    let sandbox = match sandbox_for(db, worktree.as_ref(), args.allow_unsandboxed) {
+        Ok(s) => {
+            if let Some(ref w) = s { println!("sandbox: {}", w.first().cloned().unwrap_or_default()); }
+            else { println!("sandbox: NONE (--no-sandbox)"); }
+            s
+        }
+        Err(e) => { println!("Error: {}", e); return false; }
+    };
+
     let completed = run_flow_auto(db, db_path, &args.flow, &AutoOptions {
+        sandbox,
         max_steps: args.max_steps,
         timeout: args.timeout,
         verbose: args.verbose,
@@ -1072,6 +1252,8 @@ struct LoopArgs {
     max_stalls: u32,
     /// How many features to work at once.
     parallel: usize,
+    /// Run agents unconfined. Deliberate opt-out, never a fallback.
+    allow_unsandboxed: bool,
 }
 
 /// A feature's observable state, used to tell progress from spinning.
@@ -1419,6 +1601,80 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
         Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) =>
             println!("\nForge failed {} times in a row; supervisor stopped.", restarts + 1),
         Err(e) => println!("\nSupervisor error: {}", e),
+    }
+}
+
+fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
+    match command {
+        SandboxCommands::Preset { id, image } => {
+            let Some(id) = id else {
+                println!("Available sandbox policies:\n");
+                for (name, wrapper, note) in SANDBOX_PRESETS {
+                    let available = std::process::Command::new(wrapper[0])
+                        .arg("--version")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    println!("  {:<12} [{}] {}", name,
+                        if available { "available" } else { "NOT ON PATH" }, wrapper[0]);
+                    println!("               {}\n", note);
+                }
+                println!("Adopt one with: workctl sandbox preset <id> [--image <name>]");
+                return false;
+            };
+            let Some((_, wrapper, note)) = SANDBOX_PRESETS.iter().find(|(n, _, _)| *n == id) else {
+                println!("Unknown policy: {}. Run `workctl sandbox preset` to list them.", id);
+                return false;
+            };
+            db.sandbox = forge_core::SandboxConfig {
+                wrapper: wrapper.iter().map(|s| s.to_string()).collect(),
+                image: image.unwrap_or_default(),
+            };
+            println!("Sandbox policy set: {}", id);
+            println!("  {}", note);
+            if db.sandbox.wrapper.iter().any(|w| w.contains("{image}")) && db.sandbox.image.is_empty() {
+                println!("\n  This policy needs an image: workctl sandbox preset {} --image <name>", id);
+            }
+            true
+        }
+
+        SandboxCommands::Set { wrapper, image } => {
+            if !wrapper.iter().any(|w| w.contains(forge_agent::CMD_PLACEHOLDER)) {
+                println!("Error: the wrapper must contain {} — the point where the agent command goes.",
+                    forge_agent::CMD_PLACEHOLDER);
+                return false;
+            }
+            db.sandbox = forge_core::SandboxConfig { wrapper, image: image.unwrap_or_default() };
+            println!("Sandbox policy set: {}", db.sandbox.wrapper.join(" "));
+            true
+        }
+
+        SandboxCommands::Show { workdir } => {
+            if !db.sandbox.is_configured() {
+                println!("No sandbox configured. Agents will refuse to run without --no-sandbox.");
+                println!("Set one up: workctl sandbox preset");
+                return false;
+            }
+            println!("Wrapper: {}", db.sandbox.wrapper.join(" "));
+            if !db.sandbox.image.is_empty() {
+                println!("Image:   {}", db.sandbox.image);
+            }
+            if let Some(dir) = workdir {
+                match resolve_sandbox(&db.sandbox, &dir) {
+                    Ok(resolved) => println!("\nFor {}:\n  {}", dir.display(), resolved.join(" ")),
+                    Err(e) => println!("\nCannot expand for {}: {}", dir.display(), e),
+                }
+            }
+            false
+        }
+
+        SandboxCommands::Clear => {
+            db.sandbox = forge_core::SandboxConfig::default();
+            println!("Sandbox policy cleared. Agents now refuse to run without --no-sandbox.");
+            true
+        }
     }
 }
 
@@ -1939,7 +2195,7 @@ steps:
 
         let base = || WorkArgs {
             vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
-            forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 10,
+            forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 10,
             verbose: false, dry_run: false,
         };
         let p = Path::new("unused.db");
@@ -1958,7 +2214,7 @@ steps:
         // No features at all, so select_next finds nothing.
         let dirty = run_work(&mut db, Path::new("unused.db"), WorkArgs {
             vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
-            forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 10,
+            forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 10,
             verbose: false, dry_run: false,
         });
         assert!(!dirty);
@@ -1999,7 +2255,7 @@ steps:
 
         let dirty = run_work(&mut db, &db_path, WorkArgs {
             vendor: "echoer".into(), flow: "workflow".into(), feature: Some("auth".into()),
-            sync: false, forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 30,
+            sync: false, forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 30,
             verbose: false, dry_run: false,
         });
         assert!(dirty);
@@ -2033,7 +2289,7 @@ steps:
 
         let dirty = run_work(&mut db, &db_path, WorkArgs {
             vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
-            forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 30,
+            forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 30,
             verbose: false, dry_run: false,
         });
         assert!(dirty);
@@ -2053,7 +2309,7 @@ steps:
 
         let dirty = run_work(&mut db, Path::new("unused.db"), WorkArgs {
             vendor: "boom".into(), flow: "test-flow".into(), feature: Some("auth".into()),
-            sync: false, forge: "forgectl".into(), worktree: false, max_steps: 5, timeout: 10,
+            sync: false, forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 10,
             verbose: false, dry_run: true,
         });
         assert!(!dirty);
@@ -2077,6 +2333,8 @@ steps:
             verbose: false,
             max_stalls: 2,
             parallel: 1,
+            // These tests cover scheduling and agent behaviour, not confinement.
+            allow_unsandboxed: true,
         }
     }
 
@@ -2291,6 +2549,142 @@ steps:
         // `true` exits 0 but prints nothing, so no path can be parsed.
         let err = ensure_worktree("true", Path::new("x.db"), "feat").unwrap_err();
         assert!(err.contains("no worktree"), "got: {}", err);
+    }
+
+    // --- Sandbox enforcement ---
+
+    /// The core guarantee: with no policy configured, an agent does not run.
+    #[test]
+    fn agents_refuse_to_run_unconfined_by_default() {
+        let db = Database::new();
+        assert!(!db.sandbox.is_configured());
+        let err = sandbox_for(&db, Some(&PathBuf::from("/tmp")), false).unwrap_err();
+        assert!(err.contains("no sandbox configured"), "got: {}", err);
+        assert!(err.contains("--no-sandbox"), "the escape hatch must be discoverable: {}", err);
+    }
+
+    #[test]
+    fn unconfined_runs_require_an_explicit_opt_out() {
+        let db = Database::new();
+        assert_eq!(sandbox_for(&db, Some(&PathBuf::from("/tmp")), true).unwrap(), None);
+    }
+
+    /// A sandbox confines a directory, so there must be one to confine.
+    #[test]
+    fn a_configured_sandbox_needs_a_working_directory() {
+        let mut db = Database::new();
+        db.sandbox = forge_core::SandboxConfig {
+            wrapper: vec!["wrap".into(), "{cmd}".into()],
+            image: String::new(),
+        };
+        let err = sandbox_for(&db, None, false).unwrap_err();
+        assert!(err.contains("--no-worktree cannot be sandboxed"), "got: {}", err);
+    }
+
+    #[test]
+    fn resolve_substitutes_the_working_directory() {
+        let dir = std::env::temp_dir().join("workctl-sandbox-resolve-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config = forge_core::SandboxConfig {
+            wrapper: ["wrap", "--bind", "{workdir}", "--chdir", "{workdir}", "{cmd}"]
+                .iter().map(|s| s.to_string()).collect(),
+            image: String::new(),
+        };
+        let resolved = resolve_sandbox(&config, &dir).unwrap();
+        let canonical = dir.canonicalize().unwrap().display().to_string();
+        assert_eq!(resolved[2], canonical);
+        assert_eq!(resolved[4], canonical);
+        // {cmd} survives: forge_agent splices the vendor command there later.
+        assert!(resolved.contains(&"{cmd}".to_string()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_requires_an_image_when_the_policy_uses_one() {
+        let dir = std::env::temp_dir().join("workctl-sandbox-image-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut config = forge_core::SandboxConfig {
+            wrapper: ["run", "{image}", "{cmd}"].iter().map(|s| s.to_string()).collect(),
+            image: String::new(),
+        };
+        let err = resolve_sandbox(&config, &dir).unwrap_err();
+        assert!(err.contains("needs an image"), "got: {}", err);
+
+        config.image = "my-agent:1".to_string();
+        assert!(resolve_sandbox(&config, &dir).unwrap().contains(&"my-agent:1".to_string()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_reports_a_missing_working_directory() {
+        let config = forge_core::SandboxConfig {
+            wrapper: vec!["wrap".into(), "{cmd}".into()],
+            image: String::new(),
+        };
+        assert!(resolve_sandbox(&config, Path::new("/no/such/dir/xyz")).is_err());
+    }
+
+    /// Every built-in policy must be usable as written.
+    #[test]
+    fn sandbox_presets_are_well_formed() {
+        for (name, wrapper, _) in SANDBOX_PRESETS {
+            assert!(wrapper.contains(&forge_agent::CMD_PLACEHOLDER),
+                "preset {} has no {{cmd}}", name);
+            assert!(wrapper.iter().any(|w| w.contains("{workdir}")),
+                "preset {} never mentions the working directory", name);
+            assert!(!wrapper.is_empty() && !wrapper[0].contains('{'),
+                "preset {} must start with a concrete program", name);
+        }
+    }
+
+    /// A custom wrapper without {cmd} would run the sandbox and never the agent,
+    /// which looks like an empty run rather than a misconfiguration.
+    #[test]
+    fn set_rejects_a_wrapper_with_no_command_token() {
+        let mut db = Database::new();
+        let dirty = execute_sandbox(&mut db, SandboxCommands::Set {
+            wrapper: vec!["bwrap".into(), "--ro-bind".into()],
+            image: None,
+        });
+        assert!(!dirty);
+        assert!(!db.sandbox.is_configured());
+    }
+
+    #[test]
+    fn preset_then_clear_round_trips() {
+        let mut db = Database::new();
+        assert!(execute_sandbox(&mut db, SandboxCommands::Preset {
+            id: Some("bubblewrap".into()), image: None,
+        }));
+        assert!(db.sandbox.is_configured());
+        assert!(execute_sandbox(&mut db, SandboxCommands::Clear));
+        assert!(!db.sandbox.is_configured());
+    }
+
+    #[test]
+    fn sandbox_survives_a_save_load_cycle() {
+        let dir = std::env::temp_dir().join("workctl-sandbox-persist-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("s.db");
+
+        let mut db = Database::new();
+        execute_sandbox(&mut db, SandboxCommands::Preset {
+            id: Some("docker".into()), image: Some("agent:1".into()),
+        });
+        db.save(&db_path).unwrap();
+
+        let loaded = Database::load(&db_path).unwrap();
+        assert!(loaded.sandbox.is_configured());
+        assert_eq!(loaded.sandbox.image, "agent:1");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

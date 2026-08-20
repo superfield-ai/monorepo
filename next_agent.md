@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 174 tests across all crates, 0 failures.
+- `cargo test --workspace` — 179 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -165,9 +165,27 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 **Current totals**: 174 tests, clippy warning-free.
 
+## Ninth session: enforced sandboxing
+
+33. **Agents now run under an OS-level sandbox, and refuse to run without one.** `work` and `loop` stop with instructions unless a policy is configured or `--no-sandbox` is passed explicitly. Unconfined is an opt-out, never a fallback.
+
+34. **The wrapper is user-configured**, like the CI command — the right mechanism differs per host. It must contain one `{cmd}` (where the vendor command is spliced); `{workdir}`, `{gitdir}`, `{image}` are substituted per invocation. Built-ins: `bubblewrap` (host filesystem, read-only except the worktree — agent CLI stays local) and `docker` (stronger, but the image must contain the agent CLI). `workctl sandbox preset` reports which are actually on PATH.
+
+35. **`{gitdir}` is not optional.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there — a sandbox binding only the worktree lets an agent edit files but never commit. Resolved via `git rev-parse --git-common-dir`.
+
+**Containment verified against a hostile vendor** writing to an absolute path in the main checkout:
+- `--no-sandbox` → escaped, protected file overwritten
+- under `docker` → host file untouched; the write hit the container's ephemeral layer, so the agent even reported success
+- under `docker`, legitimate write → persisted to the host worktree
+
+That middle result is the point: containment does not depend on the agent cooperating or noticing.
+
+**Current totals**: 179 tests, clippy warning-free. SCHEMA_VERSION is now 2.
+
 ## Known remaining work
 
-- **Agents can escape their worktree.** A live agent working in `wt-greet` also committed to `main`. The forge caught the divergence (`branch-behind`), but a worktree scopes where an agent *starts*, not where it can act. Real containment needs OS-level sandboxing, which the no-system-dependencies constraint rules out. Worth deciding whether that constraint should hold.
+- **This machine has no `bwrap` and blocks user namespaces** (`uid_map: Operation not permitted`), so the bubblewrap policy is untested here — only its wrapper construction is. Docker was used for the live containment proof.
+- **The docker policy needs an image containing the agent CLI.** None is provided. Someone should build one (agent CLI + git + language runtime) and document it, or the policy is only usable by people who roll their own.
 - **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
 - **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
 - **`forgectl add-feature --acceptance-criteria` still splits on commas**, silently mangling any criterion containing one. `set-criteria` (added this session) avoids it with repeated `--criterion` flags; `add-feature` was left alone to avoid breaking its interface, but it remains a trap.
