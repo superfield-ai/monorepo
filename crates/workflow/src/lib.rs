@@ -23,7 +23,15 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.branch_sha = Some(sha.clone());
-    f.draft = ahead > 0 && !merged;
+    // A branch is a draft while it has no commits of its own — there is simply
+    // nothing to merge. This used to be `ahead > 0 && !merged`, which was
+    // self-contradictory: a branch earned "draft" precisely by having the
+    // commits that make it worth merging, so the merge gate could never pass,
+    // and it was this very sync that set it.
+    //
+    // `merged` is deliberately not consulted: a freshly created branch sitting
+    // on main's commit reports as merged, and that is still a draft.
+    f.draft = ahead == 0;
     f.mergeable = mergeable;
     f.branch_behind = behind;
 
@@ -249,6 +257,35 @@ mod tests {
         assert!(msg.contains("ci=PASS"), "CI should have run in the worktree, got: {}", msg);
         assert!(msg.contains("in="), "should report where it ran, got: {}", msg);
         assert!(db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Regression: `draft` used to be `ahead > 0 && !merged`, so a branch
+    /// earned "draft" precisely by having the commits that make it worth
+    /// merging — and it was this very sync that set it, so the merge gate could
+    /// never pass. A branch is a draft only while it has no work of its own.
+    #[test]
+    fn a_branch_with_commits_is_not_a_draft() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-draft-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+
+        // Fresh branch, no commits of its own yet.
+        sync_branch(&mut db, "x").unwrap();
+        assert!(db.features["x"].draft, "an empty branch is still a draft");
+
+        // The agent commits something.
+        sh(&repo.join("../wt-x"), "echo work > done.txt && git add -A && git commit -qm work");
+        sync_branch(&mut db, "x").unwrap();
+        let draft = db.features["x"].draft;
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(!draft, "a branch with commits must not be marked draft");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

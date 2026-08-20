@@ -71,6 +71,18 @@ enum Commands {
     SetSpecQuality { id: String, quality: Option<String> },
     SetTouchpoints { id: String, #[arg(value_delimiter = ',')] touchpoints: Vec<String> },
     SetTestSurfaces { id: String, #[arg(value_delimiter = ',')] surfaces: Vec<String> },
+    /// Set acceptance criteria (repeat --criterion for values containing commas)
+    SetCriteria {
+        id: String,
+        #[arg(long = "criterion")]
+        criteria: Vec<String>,
+    },
+    /// Set the test plan (repeat --step for values containing commas)
+    SetTestPlan {
+        id: String,
+        #[arg(long = "step")]
+        steps: Vec<String>,
+    },
     ListFeatures,
     ShowFeature { id: String },
 
@@ -360,6 +372,27 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         Commands::SetTestSurfaces { id, surfaces } => match db.get_feature_mut(&id) {
             Some(f) => { f.test_surfaces = surfaces; println!("Updated test surfaces for {}", id); true }
+            None => { println!("Feature {} not found", id); false }
+        },
+
+        // Criteria gate merges, so they must be settable after creation — not
+        // only via add-feature. Repeated flags rather than a comma-delimited
+        // list, since criteria routinely contain commas.
+        Commands::SetCriteria { id, criteria } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.acceptance_criteria = criteria;
+                println!("Updated acceptance criteria for {} ({} item(s))", id, f.acceptance_criteria.len());
+                true
+            }
+            None => { println!("Feature {} not found", id); false }
+        },
+
+        Commands::SetTestPlan { id, steps } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.test_plan = steps;
+                println!("Updated test plan for {} ({} step(s))", id, f.test_plan.len());
+                true
+            }
             None => { println!("Feature {} not found", id); false }
         },
 
@@ -1350,6 +1383,45 @@ mod tests {
             parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
             scout_feature_id: None,
         }
+    }
+
+    /// Criteria gate merges, so there must be a way to set them after the
+    /// feature exists. Repeated flags keep commas inside a criterion intact.
+    #[test]
+    fn cmd_set_criteria_updates_a_blocking_gate() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(&mut db, Commands::SetCriteria {
+            id: "a".to_string(),
+            criteria: vec![
+                "returns Hello, <name>!".to_string(),
+                "handles an empty name".to_string(),
+            ],
+        });
+        assert!(dirty);
+        assert_eq!(db.features["a"].acceptance_criteria.len(), 2);
+        assert_eq!(db.features["a"].acceptance_criteria[0], "returns Hello, <name>!",
+            "a comma inside a criterion must survive");
+    }
+
+    #[test]
+    fn cmd_set_criteria_reports_a_missing_feature() {
+        let mut db = Database::new();
+        let dirty = execute_command(&mut db, Commands::SetCriteria {
+            id: "nope".to_string(), criteria: vec!["x".to_string()],
+        });
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn cmd_set_test_plan_updates_the_feature() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(&mut db, Commands::SetTestPlan {
+            id: "a".to_string(), steps: vec!["unit, then integration".to_string()],
+        });
+        assert!(dirty);
+        assert_eq!(db.features["a"].test_plan, vec!["unit, then integration"]);
     }
 
     #[test]

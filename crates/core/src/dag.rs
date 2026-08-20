@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::model::FeatureStatus;
 use crate::types::{Feature, Phase, SelectRecord};
 
 pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &str) -> bool {
@@ -75,7 +74,17 @@ pub fn ready_features(features: &HashMap<String, Feature>, phases: &HashMap<Stri
     ready
 }
 
-pub fn check_merge_ready(features: &HashMap<String, Feature>, feature_id: &str) -> Vec<&'static str> {
+/// Why a feature is not ready to merge; empty means ready.
+///
+/// `compliance_configured` says whether a compliance command exists at all. An
+/// optional gate nobody turned on must not block a merge: its verdict sits at
+/// `None`, which `is_acceptable()` rejects, so without this every feature was
+/// permanently blocked by a check that never ran.
+pub fn check_merge_ready(
+    features: &HashMap<String, Feature>,
+    feature_id: &str,
+    compliance_configured: bool,
+) -> Vec<&'static str> {
     let f = match features.get(feature_id) {
         Some(f) => f,
         None => return vec!["feature-not-found"],
@@ -85,7 +94,7 @@ pub fn check_merge_ready(features: &HashMap<String, Feature>, feature_id: &str) 
     }
     let mut reasons = Vec::new();
     if f.draft {
-        reasons.push("branch-is-draft");
+        reasons.push("branch-has-no-commits");
     }
     if f.acceptance_criteria.is_empty() {
         reasons.push("acceptance-criteria-empty");
@@ -96,14 +105,18 @@ pub fn check_merge_ready(features: &HashMap<String, Feature>, feature_id: &str) 
     if !f.ci_checks_green {
         reasons.push("checks-not-green");
     }
-    if f.ci_tests_executed == 0 && f.status != FeatureStatus::Proposed {
+    // Only a real failure: tests collected but none run. Zero collected means
+    // the CI command reports no count, which is unknown rather than bad.
+    if f.ci_tests_collected > 0 && f.ci_tests_executed == 0 {
         reasons.push("tests-did-not-execute");
     }
-    if !f.compliance_verdict.is_acceptable() {
-        reasons.push("compliance-fail");
-    }
-    if f.compliance_head_sha.as_deref() != f.branch_sha.as_deref() {
-        reasons.push("compliance-stale");
+    if compliance_configured {
+        if !f.compliance_verdict.is_acceptable() {
+            reasons.push("compliance-fail");
+        }
+        if f.compliance_head_sha.as_deref() != f.branch_sha.as_deref() {
+            reasons.push("compliance-stale");
+        }
     }
     if !f.review_verdict.is_acceptable() {
         reasons.push("review-fail");
@@ -406,7 +419,7 @@ mod tests {
     fn make_feature(id: &str) -> Feature {
         Feature {
             id: id.to_string(), problem: format!("problem {}", id),
-            branch_name: format!("feature/{}", id), status: FeatureStatus::Proposed,
+            branch_name: format!("feature/{}", id), status: crate::model::FeatureStatus::Proposed,
             acceptance_criteria: vec!["crit 1".to_string()], test_plan: vec!["test 1".to_string()],
             agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
             parallel_group: None, kind: crate::model::FeatureKind::Feature, risk: 5,
@@ -452,7 +465,7 @@ mod tests {
     fn check_merge_ready_test() {
         let mut features = HashMap::new();
         let mut f = make_feature("a");
-        f.status = FeatureStatus::Qa;
+        f.status = crate::model::FeatureStatus::Qa;
         f.branch_sha = Some("abc".to_string());
         f.draft = false;
         f.mergeable = true;
@@ -463,7 +476,7 @@ mod tests {
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        assert!(check_merge_ready(&features, "a").is_empty());
+        assert!(check_merge_ready(&features, "a", false).is_empty());
     }
 
     #[test]
@@ -481,7 +494,7 @@ mod tests {
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"acceptance-criteria-empty"));
     }
 
@@ -491,7 +504,7 @@ mod tests {
         let mut f = make_merge_ready_feature("a");
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"branch-behind"));
     }
 
@@ -538,7 +551,7 @@ mod tests {
 
     fn make_merge_ready_feature(id: &str) -> Feature {
         let mut f = make_feature(id);
-        f.status = FeatureStatus::Qa;
+        f.status = crate::model::FeatureStatus::Qa;
         f.branch_sha = Some("abc".to_string());
         f.draft = false;
         f.mergeable = true;

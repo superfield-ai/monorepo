@@ -174,7 +174,7 @@ pub struct Database {
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
-        dag::check_merge_ready(&self.features, feature_id)
+        dag::check_merge_ready(&self.features, feature_id, !self.compliance_command.is_empty())
     }
 
     pub fn select_next(&self) -> Option<String> {
@@ -1180,8 +1180,9 @@ mod tests {
     }
 
     #[test]
-    fn merge_ready_none_verdict_blocks() {
+    fn merge_ready_none_verdict_blocks_when_compliance_is_configured() {
         let mut db = Database::new();
+        db.compliance_command = "./compliance.sh".to_string();
         let mut f = make_mergeable_feature("a");
         f.compliance_verdict = GateVerdict::None; f.review_verdict = GateVerdict::None; db.add_feature(f);
         let reasons = db.check_merge_ready("a");
@@ -1190,13 +1191,41 @@ mod tests {
     }
 
     #[test]
-    fn merge_ready_fail_verdict_blocks() {
+    fn merge_ready_fail_verdict_blocks_when_compliance_is_configured() {
         let mut db = Database::new();
+        db.compliance_command = "./compliance.sh".to_string();
         let mut f = make_mergeable_feature("a");
         f.compliance_verdict = GateVerdict::Fail; f.review_verdict = GateVerdict::Fail; db.add_feature(f);
         let reasons = db.check_merge_ready("a");
         assert!(reasons.contains(&"compliance-fail"));
         assert!(reasons.contains(&"review-fail"));
+    }
+
+    /// An optional gate nobody turned on must not block a merge. Without this,
+    /// every feature was permanently blocked by a check that never ran.
+    #[test]
+    fn merge_ready_ignores_compliance_when_it_is_not_configured() {
+        let mut db = Database::new();
+        assert!(db.compliance_command.is_empty(), "precondition: no compliance command");
+        let mut f = make_mergeable_feature("a");
+        f.compliance_verdict = GateVerdict::None;
+        f.compliance_head_sha = None; // would otherwise read as stale
+        db.add_feature(f);
+        let reasons = db.check_merge_ready("a");
+        assert!(!reasons.contains(&"compliance-fail"), "got: {:?}", reasons);
+        assert!(!reasons.contains(&"compliance-stale"), "got: {:?}", reasons);
+    }
+
+    /// A configured compliance gate still blocks on a stale verdict.
+    #[test]
+    fn merge_ready_still_catches_stale_compliance_when_configured() {
+        let mut db = Database::new();
+        db.compliance_command = "./compliance.sh".to_string();
+        let mut f = make_mergeable_feature("a");
+        f.compliance_verdict = GateVerdict::Pass;
+        f.compliance_head_sha = Some("an-older-sha".to_string());
+        db.add_feature(f);
+        assert!(db.check_merge_ready("a").contains(&"compliance-stale"));
     }
 
     #[test]
@@ -1228,18 +1257,25 @@ mod tests {
         assert!(!reasons.contains(&"branch-not-mergeable"));
     }
 
+    /// Tests were collected but none ran — a real signal, and a bad one.
     #[test]
-    fn merge_ready_tests_not_executed() {
+    fn merge_ready_tests_collected_but_none_executed_blocks() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.ci_tests_executed = 0; db.add_feature(f);
+        let mut f = make_mergeable_feature("a");
+        f.ci_tests_collected = 12; f.ci_tests_executed = 0;
+        db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"tests-did-not-execute"));
     }
 
+    /// No counts at all means *unknown*, not failed. The CI command is an
+    /// arbitrary shell command, so nothing populates the counts unless someone
+    /// sets them explicitly; treating that as failure blocked every feature.
     #[test]
-    fn merge_ready_proposed_no_tests_ok() {
+    fn merge_ready_absent_test_counts_do_not_block() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.status = FeatureStatus::Proposed;
-        f.ci_tests_executed = 0; db.add_feature(f);
+        let mut f = make_mergeable_feature("a");
+        f.ci_tests_collected = 0; f.ci_tests_executed = 0;
+        db.add_feature(f);
         assert!(!db.check_merge_ready("a").contains(&"tests-did-not-execute"));
     }
 

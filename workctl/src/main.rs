@@ -78,6 +78,10 @@ enum Commands {
         flow: String,
         #[arg(long, default_value = "forgectl")]
         forge: String,
+        /// Merge features once the forge certifies every gate has passed.
+        /// Off by default because merging rewrites main.
+        #[arg(long)]
+        merge: bool,
         /// Stop after N iterations (0 runs until the forge is idle)
         #[arg(long, default_value = "10")]
         max_iterations: u32,
@@ -261,9 +265,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
                 max_steps, timeout, verbose, dry_run,
             })
         }
-        Commands::Loop { vendor, flow, forge, max_iterations, no_worktree, max_stalls, max_steps, timeout, verbose } => {
+        Commands::Loop { vendor, flow, forge, merge, max_iterations, no_worktree, max_stalls, max_steps, timeout, verbose } => {
             run_loop(db, db_path, LoopArgs {
-                vendor, flow, forge, max_iterations, worktree: !no_worktree,
+                vendor, flow, forge, merge, max_iterations, worktree: !no_worktree,
                 max_stalls, max_steps, timeout, verbose,
             })
         }
@@ -723,6 +727,28 @@ struct WorkArgs {
     dry_run: bool,
 }
 
+/// Ask the forge to merge a feature, and to clean up its now-dead worktree.
+///
+/// The forge owns merging: it re-checks readiness itself, so a harness bug
+/// cannot talk it into merging something that is not ready.
+fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String, String> {
+    let out = std::process::Command::new(forge)
+        .args(["merge-feature", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    // The branch is gone; its worktree would otherwise linger, and a stale
+    // worktree makes the next ensure-worktree for that id ambiguous.
+    let _ = std::process::Command::new(forge)
+        .args(["cleanup-worktrees", "--db"])
+        .arg(db_path)
+        .output();
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// Ask the forge to create the feature's worktree if needed, and report its path.
 ///
 /// Shelling out keeps `workctl` free of `forge-git`: worktree layout is the
@@ -883,6 +909,9 @@ struct LoopArgs {
     vendor: String,
     flow: String,
     forge: String,
+    /// Merge features the forge certifies as ready. Off by default: merging
+    /// rewrites main, and that should be an explicit choice.
+    merge: bool,
     max_iterations: u32,
     worktree: bool,
     max_steps: u32,
@@ -971,6 +1000,27 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
             dry_run: false,
         });
         let _ = completed;
+
+        // Merge only when the forge says every gate passed — the harness never
+        // second-guesses that verdict, and never merges on the agent's say-so.
+        if args.merge {
+            let blockers = db.check_merge_ready(&feature_id);
+            if blockers.is_empty() {
+                println!("[loop] {} is merge-ready", feature_id);
+                match merge_feature(&args.forge, db_path, &feature_id) {
+                    Ok(msg) => {
+                        println!("[loop] {}", msg.trim());
+                        match Database::load(db_path) {
+                            Ok(fresh) => *db = fresh,
+                            Err(e) => eprintln!("Warning: could not reload after merge: {}", e),
+                        }
+                    }
+                    Err(e) => println!("[loop] merge failed: {}", e),
+                }
+            } else {
+                println!("[loop] not merge-ready: {}", blockers.join(", "));
+            }
+        }
 
         // Did anything the forge can see actually change?
         let after = progress_of(db, &feature_id);
@@ -1837,6 +1887,7 @@ steps:
             // A forge that does nothing, so --sync inside the loop is inert and
             // these tests never shell out to a real binary.
             forge: "true".into(),
+            merge: false,
             max_iterations: 3,
             worktree: false,
             max_steps: 5,
