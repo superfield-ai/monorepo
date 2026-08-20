@@ -12,6 +12,10 @@ pub struct Database {
     pub features: HashMap<String, Feature>,
     pub phases: HashMap<String, Phase>,
     pub releases: HashMap<String, Release>,
+    #[serde(default)]
+    pub ci_command: String,
+    #[serde(default)]
+    pub compliance_command: String,
 }
 
 impl Database {

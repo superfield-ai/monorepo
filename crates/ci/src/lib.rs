@@ -2,59 +2,32 @@ use ps_core::GateVerdict;
 
 pub struct CiResult {
     pub green: bool,
-    pub tests_collected: u32,
-    pub tests_executed: u32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
-pub fn run_ci_suite() -> CiResult {
-    let check = ps_git::run("cargo", &["check"]);
-    let tests_collected = if check.exit_ok {
-        let test_r = ps_git::run("cargo", &["test", "--", "--list"]);
-        if test_r.exit_ok {
-            test_r.stdout.lines().filter(|l| l.contains("test result:"))
-                .filter_map(|l| l.split_whitespace().find(|w| w.chars().all(|c| c.is_ascii_digit())))
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let test_r = ps_git::run("cargo", &["test"]);
-    let tests_executed: u32 = if test_r.exit_ok {
-        test_r.stdout.lines()
-            .filter(|l| l.contains("test result:"))
-            .filter_map(|l| l.split_whitespace().find(|w| w.chars().all(|c| c.is_ascii_digit())))
-            .next()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let clippy = ps_git::run("cargo", &["clippy"]);
-    let fmt = ps_git::run("cargo", &["fmt", "--", "--check"]);
-
+pub fn run_ci_script(command: &str) -> CiResult {
+    if command.is_empty() {
+        return CiResult {
+            green: false,
+            stdout: String::new(),
+            stderr: "no ci_command configured".to_string(),
+        };
+    }
+    let r = ps_git::run("sh", &["-c", command]);
     CiResult {
-        green: check.exit_ok && clippy.exit_ok && fmt.exit_ok && test_r.exit_ok,
-        tests_collected,
-        tests_executed,
+        green: r.exit_ok,
+        stdout: r.stdout,
+        stderr: r.stderr,
     }
 }
 
-pub fn run_compliance() -> GateVerdict {
-    let check = ps_git::run("cargo", &["check"]);
-    let clippy = ps_git::run("cargo", &["clippy", "--", "-D", "warnings"]);
-    let fmt = ps_git::run("cargo", &["fmt", "--", "--check"]);
-
-    if check.exit_ok && clippy.exit_ok && fmt.exit_ok {
-        GateVerdict::Pass
-    } else {
-        GateVerdict::Fail
+pub fn run_compliance_script(command: &str) -> GateVerdict {
+    if command.is_empty() {
+        return GateVerdict::None;
     }
+    let r = ps_git::run("sh", &["-c", command]);
+    if r.exit_ok { GateVerdict::Pass } else { GateVerdict::Fail }
 }
 
 pub fn run_review(tests_executed: u32, tests_collected: u32, status: ps_core::FeatureStatus) -> GateVerdict {

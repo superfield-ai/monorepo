@@ -32,6 +32,11 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
 }
 
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    let ci_command = db.ci_command.clone();
+    if ci_command.is_empty() {
+        return Err("no ci_command configured (use set-ci-command)".to_string());
+    }
+
     let f = db
         .features
         .get(feature_id)
@@ -46,29 +51,36 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         return Err(format!("failed to checkout {}", branch));
     }
 
-    let ci = ps_ci::run_ci_suite();
+    let ci = ps_ci::run_ci_script(&ci_command);
 
     let _ = ps_git::git_checkout("main");
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
-    f.ci_tests_collected = ci.tests_collected;
-    f.ci_tests_executed = ci.tests_executed;
 
+    let status_label = if ci.green { "PASS" } else { "FAIL" };
     Ok(format!(
-        "{}: green={} collected={} executed={}",
-        feature_id, ci.green, ci.tests_collected, ci.tests_executed
+        "{}: ci={} stdout={} stderr={}",
+        feature_id,
+        status_label,
+        truncate(&ci.stdout, 200),
+        truncate(&ci.stderr, 200),
     ))
 }
 
 pub fn sync_compliance(db: &mut Database, feature_id: &str) -> Result<String, String> {
+    let compliance_command = db.compliance_command.clone();
+    if compliance_command.is_empty() {
+        return Ok(format!("{}: no compliance_command configured", feature_id));
+    }
+
     let sha = db
         .features
         .get(feature_id)
         .and_then(|f| f.pr_head_sha.clone())
         .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
-    let verdict = ps_ci::run_compliance();
+    let verdict = ps_ci::run_compliance_script(&compliance_command);
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.compliance_verdict = verdict;
@@ -99,6 +111,9 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     if let Ok(m) = sync_branch(db, feature_id) {
         msgs.push(m);
     }
+    if let Ok(m) = run_ci(db, feature_id) {
+        msgs.push(m);
+    }
     if let Ok(m) = sync_compliance(db, feature_id) {
         msgs.push(m);
     }
@@ -106,4 +121,12 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
         msgs.push(m);
     }
     msgs
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..max])
+    }
 }

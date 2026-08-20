@@ -98,6 +98,8 @@ Database
   features:              HashMap<String, Feature>
   phases:                HashMap<String, Phase>
   releases:              HashMap<String, Release>
+  ci_command:            String              // shell command run for CI (e.g. "docker run ... ./ci.sh")
+  compliance_command:    String              // shell command for compliance gate (empty = skip)
 ```
 
 ### How the waterfall works
@@ -277,6 +279,37 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 | shlex (1) | `project-status` | Shell-style quoting for interactive input |
 
 No system dependencies. The binary is fully self-contained.
+
+## CI and compliance
+
+CI is not hardcoded to any language, framework, or tool. The user defines a **shell command** that project-status executes on the feature's branch. Exit code 0 = green, non-zero = fail. stdout/stderr are captured for reporting.
+
+### How it works
+
+1. User sets the CI command: `project-status set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`
+2. `run-ci <feature>` checks out the feature branch, runs `sh -c "<ci_command>"`, records exit code, switches back to main.
+3. The CI command can be anything: `cargo test`, `docker compose up`, `make ci`, a script that spins up a docker-compose cluster inside a container, etc.
+
+### Compliance
+
+Same pattern: a user-defined shell command. Exit code 0 = pass, non-zero = fail. Set via `set-compliance-command`. Empty = skip compliance checks.
+
+### Review
+
+Review is a derived gate — it computes a verdict from stored CI test counts and feature status. No script execution. It evaluates whether tests ran and whether coverage meets a threshold.
+
+### Examples
+
+```sh
+# Rust project
+project-status set-ci-command "cargo check && cargo clippy && cargo test"
+
+# Docker-in-Docker (CI script spins up docker-compose)
+project-status set-ci-command "docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $(pwd):/w -w /w myimage ./ci.sh"
+
+# Custom compliance
+project-status set-compliance-command "docker run --rm -v $(pwd):/w -w /w myimage ./compliance.sh"
+```
 
 ## Future considerations
 

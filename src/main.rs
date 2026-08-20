@@ -112,7 +112,7 @@ enum Commands {
     // --- Tier 1: Local sync ---
     /// Sync feature branch state from local git
     SyncBranch { id: String },
-    /// Run local CI suite (check, clippy, fmt, test)
+    /// Run CI command on feature branch
     RunCi { id: String },
     /// Run compliance checks and record verdict
     SyncCompliance { id: String },
@@ -156,6 +156,16 @@ enum Commands {
     AuditPhases,
     /// Check all gate verdicts are fresh
     AuditGates,
+
+    // --- Configuration ---
+    /// Set the CI command (shell command run on feature branch)
+    SetCiCommand { command: String },
+    /// Show the current CI command
+    ShowCiCommand,
+    /// Set the compliance command (shell command for compliance gate)
+    SetComplianceCommand { command: String },
+    /// Show the current compliance command
+    ShowComplianceCommand,
 }
 
 // --- Command execution ---
@@ -946,6 +956,33 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             else { for i in &issues { println!("  {}", i); } }
             false
         }
+
+        Commands::SetCiCommand { command } => {
+            db.ci_command = command;
+            println!("CI command updated.");
+            true
+        }
+        Commands::ShowCiCommand => {
+            if db.ci_command.is_empty() {
+                println!("No CI command configured.");
+            } else {
+                println!("{}", db.ci_command);
+            }
+            false
+        }
+        Commands::SetComplianceCommand { command } => {
+            db.compliance_command = command;
+            println!("Compliance command updated.");
+            true
+        }
+        Commands::ShowComplianceCommand => {
+            if db.compliance_command.is_empty() {
+                println!("No compliance command configured.");
+            } else {
+                println!("{}", db.compliance_command);
+            }
+            false
+        }
     }
 }
 
@@ -1205,5 +1242,21 @@ mod tests {
         assert_eq!(db.features["a"].spec_quality.as_deref(), Some("complete"));
         execute_command(&mut db, Commands::SetSpecQuality { id: "a".to_string(), quality: None });
         assert!(db.features["a"].spec_quality.is_none());
+    }
+
+    #[test]
+    fn cmd_set_ci_command() {
+        let mut db = Database::new();
+        assert!(db.ci_command.is_empty());
+        execute_command(&mut db, Commands::SetCiCommand { command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string() });
+        assert_eq!(db.ci_command, "docker run --rm -v .:/w -w /w myimage ci.sh");
+    }
+
+    #[test]
+    fn cmd_set_compliance_command() {
+        let mut db = Database::new();
+        assert!(db.compliance_command.is_empty());
+        execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() });
+        assert_eq!(db.compliance_command, "make lint");
     }
 }
