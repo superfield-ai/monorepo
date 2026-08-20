@@ -22,7 +22,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Identity of a database file at a point in time: (modified, length).
 ///
@@ -46,6 +46,13 @@ pub struct Database {
     pub ci_command: String,
     #[serde(default)]
     pub compliance_command: String,
+    /// The trunk branch worktree creation, `merge-feature`, and sync target.
+    /// Empty means unset — same "empty string means not configured"
+    /// convention `ci_command`/`compliance_command` already use — and falls
+    /// back to `"main"` via `effective_default_branch()`, the historical
+    /// hardcoded value.
+    #[serde(default)]
+    pub default_branch: String,
     #[serde(default)]
     pub select_history: Vec<SelectRecord>,
     #[serde(default)]
@@ -89,6 +96,10 @@ pub struct StartOptions {
 impl Database {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn effective_default_branch(&self) -> &str {
+        if self.default_branch.is_empty() { "main" } else { &self.default_branch }
     }
 
     pub fn add_feature(&mut self, feature: Feature) {
@@ -2010,6 +2021,36 @@ mod tests {
         assert_eq!(flow.versions[0].status, VersionStatus::Live);
         assert_eq!(flow.versions[1].status, VersionStatus::Pending);
         assert_eq!(flow.live_version, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- Default branch ---
+
+    #[test]
+    fn default_branch_falls_back_to_main_when_unset() {
+        let db = Database::new();
+        assert_eq!(db.default_branch, "");
+        assert_eq!(db.effective_default_branch(), "main");
+    }
+
+    #[test]
+    fn default_branch_override_takes_effect() {
+        let mut db = Database::new();
+        db.default_branch = "trunk".to_string();
+        assert_eq!(db.effective_default_branch(), "trunk");
+    }
+
+    #[test]
+    fn default_branch_override_survives_persistence() {
+        let dir = std::env::temp_dir().join("forgectl-default-branch-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.db");
+        let mut db = Database::new();
+        db.default_branch = "trunk".to_string();
+        db.save(&path).unwrap();
+        let loaded = Database::load(&path).unwrap();
+        assert_eq!(loaded.effective_default_branch(), "trunk");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
