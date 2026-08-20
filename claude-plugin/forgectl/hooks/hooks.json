@@ -1,0 +1,17 @@
+{
+  "description": "Push main to origin after forgectl merges a feature locally, so origin stays a backup mirror.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/backup-push.sh",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

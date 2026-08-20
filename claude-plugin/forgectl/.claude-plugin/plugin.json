@@ -1,0 +1,9 @@
+{
+  "name": "forgectl",
+  "displayName": "forgectl",
+  "version": "0.1.0",
+  "description": "Local-first task planning for forgectl-managed repos: a skill that uses forgectl as the source of truth, plus status/next/done/backup commands. Private plugin — not published to any marketplace.",
+  "skills": "./skills/",
+  "commands": ["./commands/"],
+  "hooks": "./hooks/hooks.json"
+}

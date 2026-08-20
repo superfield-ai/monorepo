@@ -19,7 +19,7 @@ merged into Feature because 1 feature = 1 branch.
 | F2 | Acceptance criteria contains actionable items | pass/fail | `acceptance_criteria` |
 | F3 | Test plan contains actionable items | pass/fail | `test_plan` |
 | F4 | Feature kind is set | pass/fail | `kind` != default |
-| F5 | Phase assignment exists | pass/fail | feature found in a Phase's `feature_ids` |
+| F5 | Group assignment exists | pass/fail | feature found in some Group's `children` as a `Feature` entry |
 | F6 | No plan-order metadata in id | pass/fail | id parsing |
 
 ### 1b. Feature Status Lifecycle
@@ -91,70 +91,60 @@ A feature is merge-ready when the reason list is empty.
 
 ---
 
-## 2. Phase-Level Checks
+## 2. Group-Level Checks
 
-All checks operate on `Phase` and its relationship to `Feature`.
+All checks operate on `Group` and its relationship to `Feature` — recursively, since a `Group`'s children can be `Feature`s or nested `Group`s. What used to be separate "Phase-Level" and "Release-Level" sections is one section now: a "release" is just a `Group` of `Group`s, a "phase" is just a `Group` of `Feature`s, and the same checks apply at either depth (see `architecture.md`'s [Generic grouping](../architecture.md#generic-grouping)).
 
-### 2a. Phase Completion
+### 2a. Group Completion
 
-| # | Check | Verdict | Phase field(s) |
+| # | Check | Verdict | Group field(s) |
 |---|-------|---------|----------------|
-| PH1 | All features in phase have `status.is_done()` | pass/fail | `feature_ids` → feature `status` |
-| PH2 | Phase is complete (`phase_complete()`) | computed | all features done |
+| PH1 | All children satisfy the group's `CompletionRule` (`AllChildrenDone`/`AnyChildDone`/`NOfM`), recursing into nested `Group` children via their own rule | pass/fail | `children` → `Feature.status.is_done()` or nested `Group`'s own rule |
+| PH2 | Group is complete (`group_complete()`) | computed | recursive per `completion` |
 
-### 2b. Phase Dependencies
+### 2b. Group Dependencies
 
-| # | Check | Verdict | Phase field(s) |
+| # | Check | Verdict | Group field(s) |
 |---|-------|---------|----------------|
-| PH3 | All `depends_on` phases are complete before phase starts | pass/fail | `depends_on` → `phase_complete()` |
-| PH4 | Phase is blocked (`phase_blocked()`) returns deps | computed | `depends_on` |
-| PH5 | No phase dependency cycles (topological sort succeeds) | pass/fail | `depends_on` across all phases |
+| PH3 | All `depends_on` groups are complete before this group starts | pass/fail | `depends_on` → `group_complete()` |
+| PH4 | Group is blocked (`group_blocked()`) returns deps | computed | `depends_on` |
+| PH5 | No group dependency cycles (`has_group_depends_cycle`) | pass/fail | `depends_on` across all groups |
+| PH9 | No group containment cycles — a group cannot (transitively) contain itself (`has_group_containment_cycle`) | pass/fail | `children`'s `Group` entries across all groups |
 
-### 2c. Phase Parallelizability
+### 2c. Group Parallelizability
 
-| # | Check | Verdict | Phase field(s) |
+| # | Check | Verdict | Group field(s) |
 |---|-------|---------|----------------|
 | PH6 | `parallelizable` flag is set appropriately | advisory | `parallelizable` |
 | PH7 | If not parallelizable, `serialization_reason` is present | advisory | `serialization_reason` |
-| PH8 | `parallel_groups` features are all in this phase | pass/fail | `parallel_groups[].feature_ids` ⊆ `feature_ids` |
+| PH8 | `parallel_groups` features are all `Feature` children of this group | pass/fail | `parallel_groups[].feature_ids` ⊆ `children`'s `Feature` entries |
 
 ---
 
-## 3. Release-Level Checks
-
-All checks operate on `Release` and its relationship to `Phase`.
-
-| # | Check | Verdict | Release field(s) |
-|---|-------|---------|------------------|
-| R1 | All phases in release are complete | pass/fail | `phase_ids` → `phase_complete()` |
-| R2 | Release is ready (`check-release-ready`) | computed | all phases done |
-| R3 | All features in release are in terminal status | pass/fail | phases → features → `status.is_done()` |
-
----
-
-## 4. Waterfall / Execution Order
+## 3. Waterfall / Execution Order
 
 The waterfall is not an entity — it's the computed result of the dependency DAG.
 
 | # | Check | Verdict | Source |
 |---|-------|---------|--------|
-| W1 | `show-waterfall` shows phases in topological order | computed | phase `depends_on` DAG |
-| W2 | `show-ready` shows features with deps closed, phase unblocked | computed | feature `dependencies` + phase `depends_on` |
-| W3 | Feature readiness respects both inter-phase and intra-phase deps | computed | `feature_deps_closed()` + `phase_blocked()` |
+| W1 | `show-waterfall` shows root groups in topological order, recursing depth-first into each group's children | computed | group `depends_on` DAG + `children` |
+| W2 | `show-ready` shows features with deps closed, direct-parent group unblocked | computed | feature `dependencies` + `group_blocked()` |
+| W3 | Feature readiness respects both inter-group and intra-group deps | computed | `feature_deps_closed()` + `group_blocked()` |
 
 ### Loop selection rules
 
 | Rule | Description |
 |------|-------------|
-| Primary | First feature (plan order) with deps closed and phase unblocked |
-| Speculative | Any feature (any phase) with deps closed, phase unblocked, and `parallel_safe = true` |
+| Primary | First feature (plan order) with deps closed and its group unblocked |
+| Speculative | Any feature (any group) with deps closed, group unblocked, and `parallel_safe = true` |
 | Seats | 1 primary + N speculative (default N=2) |
 | Spin detection | Skip if unchanged SHA for >= 3 consecutive selections |
-| Exclusion | Speculative features must be in a different phase than primary |
+| Exclusion | Speculative features must be in a different group than primary |
+| Scoring scope | Only groups eligible to directly hold a `Feature` (no `Group` children) participate in plan-order scoring — a group of groups never did either |
 
 ---
 
-## 5. CI Taxonomy (workflow-level, not yet in model)
+## 4. CI Taxonomy (workflow-level, not yet in model)
 
 These require a `Workflow` entity we don't have yet. Listed for completeness.
 
@@ -169,7 +159,7 @@ These require a `Workflow` entity we don't have yet. Listed for completeness.
 
 ---
 
-## 6. Review Findings (deterministic subset)
+## 5. Review Findings (deterministic subset)
 
 These are classification labels from review skills. Not yet modeled as entities.
 
@@ -189,7 +179,7 @@ These are classification labels from review skills. Not yet modeled as entities.
 
 ---
 
-## 7. Agent / Loop Behavior (not yet in model)
+## 6. Agent / Loop Behavior (not yet in model)
 
 | # | Check | Verdict | Source |
 |---|-------|---------|--------|
@@ -213,18 +203,16 @@ Feature
   ├── G1-G4    Gate state
   └── merge-ready (composite: all of the above)
 
-Phase
+Group (recursive — a "phase" and a "release" are both just Groups now,
+       at conventional depths, not separate entities)
   ├── PH1-PH2  Completion
-  ├── PH3-PH5  Dependencies
+  ├── PH3-PH5, PH9  Dependencies + containment cycles
   └── PH6-PH8  Parallelizability
-
-Release
-  ├── R1-R3    Completion
 
 Waterfall (computed, not entity)
   ├── W1-W3    Topological ordering + readiness
 
 [Future] Workflow   → T1-T6 (CI taxonomy)
-[Future] Review     → Section 6 findings
+[Future] Review     → Section 5 findings
 [Future] Agent      → A1-A5 (loop behavior)
 ```

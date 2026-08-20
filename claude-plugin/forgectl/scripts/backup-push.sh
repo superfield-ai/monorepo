@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# PostToolUse hook (Bash matcher): after any Bash tool call, checks whether
+# the command looked like a forgectl/fctl merge and, if so, pushes main to
+# origin as a backup mirror.
+#
+# forgectl's own `merge-feature` never calls std::process::exit on a "not
+# ready" outcome — it just prints and returns, so the Bash tool call itself
+# always exits 0 and this hook always fires on a matching command, whether
+# or not a merge actually happened. Rather than parse forgectl's stdout for
+# a success string (brittle if the message wording ever changes), this
+# script always pushes on a match: `git push` is idempotent, so if nothing
+# actually merged, the push is a harmless no-op.
+#
+# This hook must never fail the session — every exit path is 0. Failures
+# are logged to stderr with a pointer to /forgectl:backup.
+set -u
+
+payload="$(cat)"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "forgectl backup-push: python3 not found, skipping (use /forgectl:backup to push manually)" >&2
+  exit 0
+fi
+
+extract() {
+  # $1: dotted key path segment name to pull from tool_input (or top level for cwd)
+  printf '%s' "$payload" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+key = sys.argv[1]
+value = data.get("tool_input", {}).get(key) if key == "command" else data.get(key)
+if value:
+    print(value)
+' "$1" 2>/dev/null
+}
+
+cmd="$(extract command)"
+
+if [ -z "$cmd" ]; then
+  exit 0
+fi
+
+if ! printf '%s' "$cmd" | grep -Eq '(forgectl|fctl)[[:space:]]+merge-feature'; then
+  exit 0
+fi
+
+cwd="$(extract cwd)"
+cwd="${cwd:-${CLAUDE_PROJECT_DIR:-$PWD}}"
+
+if ! cd "$cwd" 2>/dev/null; then
+  echo "forgectl backup-push: could not cd into '$cwd', skipping" >&2
+  exit 0
+fi
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  exit 0
+fi
+
+if ! git remote get-url origin >/dev/null 2>&1; then
+  echo "forgectl backup-push: no 'origin' remote configured, skipping" >&2
+  exit 0
+fi
+
+branch="${FORGECTL_BACKUP_BRANCH:-main}"
+
+if push_output="$(git push origin "$branch" 2>&1)"; then
+  echo "forgectl backup-push: pushed $branch to origin" >&2
+else
+  echo "forgectl backup-push: push failed, local merge is intact — push manually with /forgectl:backup" >&2
+  echo "$push_output" >&2
+fi
+
+exit 0
