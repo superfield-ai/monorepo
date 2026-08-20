@@ -228,7 +228,9 @@ That third result is the point: containment does not depend on the agent coopera
 
 49. **The e2e suite needs no API key.** OpenCode serves free models keyless, verified with an empty HOME and the variable unset. The key is forwarded only when the caller has one — listing an unset name would warn on every run about a credential the free models do not need. Whole suite: 4/4 in 30s with no key, and the free model's cost stayed at $0.0000.
 
-**Current totals**: 197 unit tests + 4 e2e, clippy warning-free.
+50. **Fixed a real bug found through flakiness.** `flow_auto_drives_a_flow_to_completion` failed intermittently under `cargo test --workspace` but never alone: writing the prompt to a vendor's stdin failed with `Broken pipe`. A vendor is free to exit without reading its input — because it ignores stdin, or because it failed early — and under load the child won that race. EPIPE says nothing about whether the run succeeded, so it is now ignored and the exit status decides, exactly as a shell pipeline does for `yes | head`. Any vendor that does not drain stdin was affected, not just the test's `echo`. Verified with 8 consecutive clean workspace runs.
+
+**Current totals**: 199 unit tests + 4 e2e, clippy warning-free.
 
 ## Known remaining work
 

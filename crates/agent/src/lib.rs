@@ -167,8 +167,16 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
     if vendor.prompt_delivery == PromptDelivery::Stdin {
         let mut stdin = child.stdin.take()
             .ok_or_else(|| "failed to open vendor stdin".to_string())?;
-        stdin.write_all(prompt.as_bytes())
-            .map_err(|e| format!("failed to write prompt to vendor stdin: {}", e))?;
+        // A vendor is free to exit without reading all of its input — because it
+        // ignores stdin, or because it failed early. That closes the pipe and
+        // makes the write fail with EPIPE, which says nothing about whether the
+        // run succeeded. Let the exit status and output decide, exactly as a
+        // shell pipeline does for `yes | head`.
+        match stdin.write_all(prompt.as_bytes()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => return Err(format!("failed to write prompt to vendor stdin: {}", e)),
+        }
         // Dropping closes the pipe, signalling end-of-prompt.
     }
 
@@ -432,6 +440,31 @@ mod tests {
         assert_eq!(run.reply, "hello world");
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.timed_out);
+    }
+
+    /// A vendor that exits without reading its input closes the pipe, and the
+    /// write fails with EPIPE. That says nothing about whether the run
+    /// succeeded, so it must not fail the invocation — this surfaced as a flaky
+    /// test whenever the child won the race under load.
+    #[test]
+    fn a_vendor_that_ignores_stdin_still_succeeds() {
+        // `echo` never reads stdin and exits immediately.
+        let v = vendor("echo", &["the-reply"], PromptDelivery::Stdin, VendorOutput::Text);
+        for _ in 0..25 {
+            let run = invoke(&v, &"x".repeat(64 * 1024), &InvokeOptions::default())
+                .expect("EPIPE from an unread prompt must not fail the run");
+            assert_eq!(run.reply, "the-reply");
+        }
+    }
+
+    /// A vendor that fails early, before reading its prompt, must be reported by
+    /// its exit status rather than as a stdin write error.
+    #[test]
+    fn a_vendor_that_exits_early_reports_its_own_failure() {
+        let v = vendor("sh", &["-c", "echo 'bad flag' >&2; exit 2"], PromptDelivery::Stdin, VendorOutput::Text);
+        let err = invoke(&v, &"x".repeat(64 * 1024), &InvokeOptions::default()).unwrap_err();
+        assert!(err.contains("exited with 2"), "got: {}", err);
+        assert!(err.contains("bad flag"), "got: {}", err);
     }
 
     #[test]
