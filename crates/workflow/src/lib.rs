@@ -1,4 +1,4 @@
-use ps_core::Database;
+use forge_core::Database;
 
 pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
@@ -7,23 +7,25 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
         .ok_or_else(|| format!("feature {} not found", feature_id))?;
     let branch = f.branch_name.clone();
 
-    if !ps_git::git_branch_exists(&branch) {
+    if !forge_git::git_branch_exists(&branch) {
         return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
     }
 
-    let sha = ps_git::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
-    let merged = ps_git::git_is_ancestor(&branch, "main");
-    let ahead = ps_git::git_branch_ahead(&branch, "main");
+    let sha = forge_git::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
+    let merged = forge_git::git_is_ancestor(&branch, "main");
+    let ahead = forge_git::git_branch_ahead(&branch, "main");
+    let behind = forge_git::git_branch_behind(&branch, "main") > 0;
     let mergeable = if merged {
         true
     } else {
-        ps_git::git_merge_dry_run(&branch)
+        forge_git::git_merge_dry_run(&branch)
     };
 
     let f = db.features.get_mut(feature_id).unwrap();
-    f.pr_head_sha = Some(sha.clone());
-    f.pr_is_draft = ahead > 0 && !merged;
-    f.pr_mergeable = mergeable;
+    f.branch_sha = Some(sha.clone());
+    f.draft = ahead > 0 && !merged;
+    f.mergeable = mergeable;
+    f.branch_behind = behind;
 
     Ok(format!(
         "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
@@ -43,17 +45,17 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         .ok_or_else(|| format!("feature {} not found", feature_id))?;
     let branch = f.branch_name.clone();
 
-    if !ps_git::git_branch_exists(&branch) {
+    if !forge_git::git_branch_exists(&branch) {
         return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
     }
 
-    if !ps_git::git_checkout(&branch) {
+    if !forge_git::git_checkout(&branch) {
         return Err(format!("failed to checkout {}", branch));
     }
 
-    let ci = ps_ci::run_ci_script(&ci_command);
+    let ci = forge_ci::run_ci_script(&ci_command);
 
-    let _ = ps_git::git_checkout("main");
+    let _ = forge_git::git_checkout("main");
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
@@ -77,10 +79,10 @@ pub fn sync_compliance(db: &mut Database, feature_id: &str) -> Result<String, St
     let sha = db
         .features
         .get(feature_id)
-        .and_then(|f| f.pr_head_sha.clone())
+        .and_then(|f| f.branch_sha.clone())
         .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
-    let verdict = ps_ci::run_compliance_script(&compliance_command);
+    let verdict = forge_ci::run_compliance_script(&compliance_command);
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.compliance_verdict = verdict;
@@ -93,11 +95,11 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
     let sha = db
         .features
         .get(feature_id)
-        .and_then(|f| f.pr_head_sha.clone())
+        .and_then(|f| f.branch_sha.clone())
         .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
     let f = db.features.get(feature_id).unwrap();
-    let verdict = ps_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status);
+    let verdict = forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status);
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.review_verdict = verdict;

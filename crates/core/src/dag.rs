@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::FeatureStatus;
-use crate::types::{Feature, Phase};
+use crate::types::{Feature, Phase, SelectRecord};
 
 pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &str) -> bool {
     let mut stack = vec![dep.to_string()];
@@ -84,8 +84,14 @@ pub fn check_merge_ready(features: &HashMap<String, Feature>, feature_id: &str) 
         return vec!["already-done"];
     }
     let mut reasons = Vec::new();
-    if f.pr_is_draft {
-        reasons.push("pr-is-draft");
+    if f.draft {
+        reasons.push("branch-is-draft");
+    }
+    if f.acceptance_criteria.is_empty() {
+        reasons.push("acceptance-criteria-empty");
+    }
+    if f.branch_behind {
+        reasons.push("branch-behind");
     }
     if !f.ci_checks_green {
         reasons.push("checks-not-green");
@@ -96,20 +102,20 @@ pub fn check_merge_ready(features: &HashMap<String, Feature>, feature_id: &str) 
     if !f.compliance_verdict.is_acceptable() {
         reasons.push("compliance-fail");
     }
-    if f.compliance_head_sha.as_deref() != f.pr_head_sha.as_deref() {
+    if f.compliance_head_sha.as_deref() != f.branch_sha.as_deref() {
         reasons.push("compliance-stale");
     }
     if !f.review_verdict.is_acceptable() {
         reasons.push("review-fail");
     }
-    if f.review_head_sha.as_deref() != f.pr_head_sha.as_deref() {
+    if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
         reasons.push("review-stale");
     }
-    if f.pr_number.is_none() {
-        reasons.push("no-pr");
+    if f.branch_sha.is_none() {
+        reasons.push("no-branch");
     }
-    if !f.pr_mergeable && f.pr_number.is_some() {
-        reasons.push("pr-not-mergeable");
+    if !f.mergeable && f.branch_sha.is_some() {
+        reasons.push("branch-not-mergeable");
     }
     reasons
 }
@@ -143,6 +149,94 @@ pub fn select_next(features: &HashMap<String, Feature>, phases: &HashMap<String,
         .collect();
     scored.sort_by_key(|(_, score)| *score);
     scored.into_iter().next().map(|(id, _)| id)
+}
+
+pub fn select_batch(
+    features: &HashMap<String, Feature>,
+    phases: &HashMap<String, Phase>,
+    history: &[SelectRecord],
+    max_speculative: usize,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    let sorted_phase_ids: Vec<&str> = {
+        let mut ids: Vec<&str> = phases.keys().map(|s| s.as_str()).collect();
+        ids.sort();
+        ids
+    };
+
+    let is_spin = |fid: &str| -> bool {
+        let recent: Vec<&SelectRecord> = history.iter()
+            .rev()
+            .filter(|r| r.feature_id == fid)
+            .take(3)
+            .collect();
+        if recent.len() < 3 { return false; }
+        let sha = &recent[0].branch_sha;
+        recent.iter().all(|r| r.branch_sha == *sha)
+    };
+
+    // Immediately: any feature with bumped_now=true, deps closed, not done
+    let mut immediate: Vec<&str> = features.iter()
+        .filter(|(id, f)| {
+            f.bumped_now && !f.status.is_done() && feature_deps_closed(features, id) && !is_spin(id)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    immediate.sort();
+    for fid in immediate {
+        result.push(fid.to_string());
+    }
+
+    // Primary: first feature in plan order with deps closed, phase unblocked, not spinning
+    if result.is_empty() {
+        for pid in &sorted_phase_ids {
+            let phase = match phases.get(*pid) { Some(p) => p, None => continue };
+            if !phase_blocked(features, phases, pid).is_empty() { continue; }
+            for fid in &phase.feature_ids {
+                let f = match features.get(fid) { Some(f) => f, None => continue };
+                if f.status.is_done() { continue; }
+                if !feature_deps_closed(features, fid) { continue; }
+                if is_spin(fid) { continue; }
+                result.push(fid.clone());
+                break;
+            }
+            if !result.is_empty() { break; }
+        }
+    }
+
+    // Speculative: any feature with deps closed, parallel_safe, not in primary's phase, not spinning
+    let primary_phase = result.first().and_then(|fid| {
+        phases.values().find(|p| p.feature_ids.contains(fid)).map(|p| p.id.clone())
+    });
+
+    let mut candidates: Vec<(String, u8)> = features.iter()
+        .filter_map(|(id, f)| {
+            if f.status.is_done() { return None; }
+            if !f.parallel_safe { return None; }
+            if !feature_deps_closed(features, id) { return None; }
+            if result.contains(id) { return None; }
+            if is_spin(id) { return None; }
+            // Speculative features must be in an unblocked phase
+            let phase_id = phases.values().find(|p| p.feature_ids.contains(id)).map(|p| p.id.clone());
+            if let Some(ref pid) = phase_id {
+                if !phase_blocked(features, phases, pid).is_empty() { return None; }
+                // Skip features in the same phase as primary (those should have been picked as primary)
+                if primary_phase.as_ref() == Some(pid) { return None; }
+            }
+            let phase_order = sorted_phase_ids.iter()
+                .position(|pid| phases.get(*pid).map(|p| p.feature_ids.contains(id)).unwrap_or(false))
+                .unwrap_or(99) as u8;
+            Some((id.clone(), phase_order.saturating_mul(10).saturating_add(f.risk)))
+        })
+        .collect();
+    candidates.sort_by_key(|(_, score)| *score);
+
+    for (id, _) in candidates {
+        if result.len() > max_speculative { break; }
+        result.push(id);
+    }
+
+    result
 }
 
 pub fn phase_position(features: &HashMap<String, Feature>, phases: &HashMap<String, Phase>, feature_id: &str) -> Option<String> {
@@ -182,6 +276,35 @@ pub fn phase_position(features: &HashMap<String, Feature>, phases: &HashMap<Stri
         deps_closed,
         blocked.join(", ")
     ))
+}
+
+pub fn bump_to_soonest(
+    features: &HashMap<String, Feature>,
+    phases: &HashMap<String, Phase>,
+    feature_id: &str,
+) -> Option<String> {
+    let f = features.get(feature_id)?;
+    if f.status.is_done() { return None; }
+    if !feature_deps_closed(features, feature_id) { return None; }
+
+    let sorted_phase_ids: Vec<&str> = {
+        let mut ids: Vec<&str> = phases.keys().map(|s| s.as_str()).collect();
+        ids.sort();
+        ids
+    };
+
+    let current_phase = phases.values()
+        .find(|p| p.feature_ids.contains(&feature_id.to_string()))
+        .map(|p| p.id.clone());
+
+    for pid in &sorted_phase_ids {
+        let phase = match phases.get(*pid) { Some(p) => p, None => continue };
+        if !phase_blocked(features, phases, pid).is_empty() { continue; }
+        if current_phase.as_deref() == Some(*pid) { continue; }
+        if phase.feature_ids.iter().any(|fid| fid == feature_id) { continue; }
+        return Some(pid.to_string());
+    }
+    None
 }
 
 pub fn audit_features(features: &HashMap<String, Feature>, phases: &HashMap<String, Phase>) -> Vec<String> {
@@ -241,26 +364,38 @@ pub fn audit_gates(features: &HashMap<String, Feature>) -> Vec<String> {
         if f.status.is_done() {
             continue;
         }
-        if f.pr_head_sha.is_some() {
-            if f.compliance_head_sha.as_deref() != f.pr_head_sha.as_deref() {
+        if f.branch_sha.is_some() {
+            if f.compliance_head_sha.as_deref() != f.branch_sha.as_deref() {
                 issues.push(format!(
-                    "{}: compliance SHA stale (compliance={}, PR={})",
+                    "{}: compliance SHA stale (compliance={}, branch={})",
                     id,
                     f.compliance_head_sha.as_deref().unwrap_or("none"),
-                    f.pr_head_sha.as_deref().unwrap_or("none")
+                    f.branch_sha.as_deref().unwrap_or("none")
                 ));
             }
-            if f.review_head_sha.as_deref() != f.pr_head_sha.as_deref() {
+            if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
                 issues.push(format!(
-                    "{}: review SHA stale (review={}, PR={})",
+                    "{}: review SHA stale (review={}, branch={})",
                     id,
                     f.review_head_sha.as_deref().unwrap_or("none"),
-                    f.pr_head_sha.as_deref().unwrap_or("none")
+                    f.branch_sha.as_deref().unwrap_or("none")
                 ));
             }
         }
     }
     issues
+}
+
+pub fn evaluate_condition_on(
+    response: &serde_json::Value,
+    branches: &[crate::types::FlowBranch],
+) -> Option<String> {
+    for branch in branches {
+        if crate::conditions::evaluate_condition(&branch.condition, response) {
+            return Some(branch.goto.clone());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -276,7 +411,8 @@ mod tests {
             agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
             parallel_group: None, kind: crate::model::FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
-            pr_number: None, pr_head_sha: None, pr_is_draft: true, pr_mergeable: false,
+            branch_sha: None, draft: true, mergeable: false, branch_behind: false,
+            adhoc: false, bumped_now: false,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None,
@@ -317,10 +453,9 @@ mod tests {
         let mut features = HashMap::new();
         let mut f = make_feature("a");
         f.status = FeatureStatus::Qa;
-        f.pr_number = Some(1);
-        f.pr_head_sha = Some("abc".to_string());
-        f.pr_is_draft = false;
-        f.pr_mergeable = true;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.compliance_verdict = GateVerdict::Pass;
@@ -329,5 +464,90 @@ mod tests {
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
         assert!(check_merge_ready(&features, "a").is_empty());
+    }
+
+    #[test]
+    fn check_merge_ready_acceptance_criteria_empty() {
+        let mut features = HashMap::new();
+        let mut f = make_feature("a");
+        f.acceptance_criteria = Vec::new();
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        f.mergeable = true;
+        f.ci_checks_green = true;
+        f.ci_tests_executed = 10;
+        f.compliance_verdict = GateVerdict::Pass;
+        f.compliance_head_sha = Some("abc".to_string());
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("abc".to_string());
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a");
+        assert!(reasons.contains(&"acceptance-criteria-empty"));
+    }
+
+    #[test]
+    fn check_merge_ready_branch_behind() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.branch_behind = true;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a");
+        assert!(reasons.contains(&"branch-behind"));
+    }
+
+    #[test]
+    fn select_batch_returns_primary_and_speculative() {
+        let mut features = HashMap::new();
+        let mut phases = HashMap::new();
+        let mut a = make_feature("a"); a.parallel_safe = false;
+        let mut b = make_feature("b"); b.parallel_safe = true;
+        let mut c = make_feature("c"); c.parallel_safe = true;
+        features.insert("a".to_string(), a);
+        features.insert("b".to_string(), b);
+        features.insert("c".to_string(), c);
+        let p1 = Phase { id: "p1".to_string(), name: "P1".to_string(), goal: "g".to_string(),
+            feature_ids: vec!["a".to_string()], release_id: None, depends_on: Vec::new(),
+            parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(), scout_feature_id: None };
+        let p2 = Phase { id: "p2".to_string(), name: "P2".to_string(), goal: "g".to_string(),
+            feature_ids: vec!["b".to_string(), "c".to_string()], release_id: None, depends_on: Vec::new(),
+            parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(), scout_feature_id: None };
+        phases.insert("p1".to_string(), p1);
+        phases.insert("p2".to_string(), p2);
+        let batch = select_batch(&features, &phases, &[], 2);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0], "a");
+    }
+
+    #[test]
+    fn select_batch_skips_spinning() {
+        let mut features = HashMap::new();
+        let mut phases = HashMap::new();
+        let mut a = make_feature("a"); a.parallel_safe = true;
+        a.branch_sha = Some("sha1".to_string());
+        features.insert("a".to_string(), a);
+        let p1 = Phase { id: "p1".to_string(), name: "P1".to_string(), goal: "g".to_string(),
+            feature_ids: vec!["a".to_string()], release_id: None, depends_on: Vec::new(),
+            parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(), scout_feature_id: None };
+        phases.insert("p1".to_string(), p1);
+        let history: Vec<SelectRecord> = (0..3).map(|i| SelectRecord {
+            feature_id: "a".to_string(), branch_sha: "sha1".to_string(), timestamp: i,
+        }).collect();
+        let batch = select_batch(&features, &phases, &history, 2);
+        assert!(batch.is_empty());
+    }
+
+    fn make_merge_ready_feature(id: &str) -> Feature {
+        let mut f = make_feature(id);
+        f.status = FeatureStatus::Qa;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        f.mergeable = true;
+        f.ci_checks_green = true;
+        f.ci_tests_executed = 10;
+        f.compliance_verdict = GateVerdict::Pass;
+        f.compliance_head_sha = Some("abc".to_string());
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("abc".to_string());
+        f
     }
 }

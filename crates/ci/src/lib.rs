@@ -1,4 +1,4 @@
-use ps_core::GateVerdict;
+use forge_core::GateVerdict;
 
 pub struct CiResult {
     pub green: bool,
@@ -14,7 +14,7 @@ pub fn run_ci_script(command: &str) -> CiResult {
             stderr: "no ci_command configured".to_string(),
         };
     }
-    let r = ps_git::run("sh", &["-c", command]);
+    let r = forge_git::run("sh", &["-c", command]);
     CiResult {
         green: r.exit_ok,
         stdout: r.stdout,
@@ -26,12 +26,12 @@ pub fn run_compliance_script(command: &str) -> GateVerdict {
     if command.is_empty() {
         return GateVerdict::None;
     }
-    let r = ps_git::run("sh", &["-c", command]);
+    let r = forge_git::run("sh", &["-c", command]);
     if r.exit_ok { GateVerdict::Pass } else { GateVerdict::Fail }
 }
 
-pub fn run_review(tests_executed: u32, tests_collected: u32, status: ps_core::FeatureStatus) -> GateVerdict {
-    let tests_ok = tests_executed > 0 || status == ps_core::FeatureStatus::Proposed;
+pub fn run_review(tests_executed: u32, tests_collected: u32, status: forge_core::FeatureStatus) -> GateVerdict {
+    let tests_ok = tests_executed > 0 || status == forge_core::FeatureStatus::Proposed;
     let coverage_ok = if tests_collected > 0 {
         tests_executed as f64 / tests_collected as f64 >= 0.8
     } else {

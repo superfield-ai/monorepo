@@ -2,27 +2,59 @@
 
 ## Overview
 
-`project-status` is a single-binary CLI tool that maintains an in-memory database of engineering project state. It tracks features, phases, and releases — modeling the Superfield planning and execution contract where 1 feature = 1 PR, phases are semantic human-readable groupings, and parallelization is derived from the dependency DAG.
+The codebase ships **two binaries** with a deliberate split of concerns:
+
+| Binary | Role | Answers |
+|---|---|---|
+| `forgectl` (the **forge**) | Manages the plan: features, phases, releases, dependencies, selection, gates, worktree lifecycle. **Inference-agnostic** — it knows nothing about agents or models. | "What should be worked on next?" "Is this feature merge-ready?" |
+| `workctl` (the **harness**) | Drives the inference agent. Owns skills, flows, prompt injection, and supervision. | "What prompt do I send the agent now?" "What do I do with its response?" |
+
+`forgectl` tracks features, phases, and releases — modeling the Superfield planning and execution contract where 1 feature = 1 PR, phases are semantic human-readable groupings, and parallelization is derived from the dependency DAG.
+
+The boundary matters: anything that assumes an LLM is in the loop belongs in `workctl`. Keeping the forge inference-agnostic means the plan model stays usable by a human, a script, or a different harness entirely.
 
 ## Workspace
 
-The codebase is a Cargo workspace with four crates:
+The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*", "workctl"]`):
 
 | Crate | Path | Purpose |
 |---|---|---|
-| `ps-core` | `crates/core` | Pure data model, persistence, DAG algorithms — zero I/O |
-| `ps-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
-| `ps-ci` | `crates/ci` | CI suite, compliance checks, review checks — shells out to `cargo` |
-| `ps-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into the DB |
-| `project-status` | `src/main.rs` | CLI definitions, `execute_command` dispatch, shell mode, integration tests |
+| `forge-core` | `crates/core` | Pure data model, persistence, DAG algorithms, condition evaluation — zero I/O |
+| `forge-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
+| `forge-ci` | `crates/ci` | CI suite, compliance checks, review checks — shells out to user command |
+| `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
+| `forge-flow` | `crates/flow` | YAML flow definitions, condition evaluation, step execution (control plane) |
+| `forge-supervisor` | `crates/supervisor` | Supervised daemon for the auto-loop (stubbed) |
+| `forgectl` | `src/main.rs` | Forge CLI: features, phases, releases, CI, selection, worktrees, tick |
+| `workctl` | `workctl/src/main.rs` | Harness CLI: skills, flows, supervisor |
 
-**Dependency direction**: `core ← git`, `ci ← workflow ← main.rs`. No circular dependencies. Each crate depends only on crates "below" it in the DAG.
+**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`. `core ← flow ← workctl`, `core ← supervisor ← workctl`. No circular dependencies. Notably `forgectl` does **not** depend on `forge-flow` or `forge-supervisor`, and `workctl` does not depend on `forge-git`, `forge-ci`, or `forge-workflow`.
 
-`ps-core` contains four modules:
+### Data flow between the binaries
+
+Both binaries read and write the **same database file** (`.forgectl.db` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `skills`, `flows`, and `flow_executions` tables. Because each process loads, mutates, and saves the whole DB, the two are not meant to run concurrently against one file.
+
+```
+        ┌──────────┐   plan state    ┌──────────┐
+        │ forgectl │ ───────────────▶│          │
+        │ (forge)  │◀─────────────── │ .forgectl│
+        └──────────┘  features,      │   .db    │
+                      phases, gates  │          │
+        ┌──────────┐                 │(forge-   │
+        │ workctl  │ ───────────────▶│  core)   │
+        │(harness) │◀─────────────── │          │
+        └──────────┘  skills, flows, └──────────┘
+             │        executions
+             ▼
+      inference agent
+```
+
+`forge-core` contains four modules:
 - `model` — enums: `FeatureStatus`, `GateVerdict`, `FeatureKind`
-- `types` — structs: `Feature`, `Phase`, `Release`, `ParallelGroup`
+- `types` — structs: `Feature`, `Phase`, `Release`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, etc.), skill types
 - `db` — `Database` struct, CRUD methods, persistence (bincode), sync bridge methods
 - `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
+- `conditions` — deterministic condition evaluation for flow branching
 
 ## Data Model
 
@@ -55,23 +87,25 @@ Feature
   expected_touchpoints:  Vec<String>     // files/modules expected to change
   test_surfaces:         Vec<String>     // where behavior is testable
 
-  -- PR fields (1 feature = 1 PR) --
-  pr_number:             Option<u32>
-  pr_head_sha:           Option<String>
-  pr_is_draft:           bool
-  pr_mergeable:          bool
+  -- local branch state --
+  branch_sha:             Option<String>   // HEAD SHA of the feature branch
+  draft:                  bool             // local draft flag (default: true)
+  mergeable:              bool             // from git merge-tree dry-run
+   branch_behind:          bool             // feature branch is behind main
+   bumped_now:             bool             // bypass phase ordering for selection
+   adhoc:                  bool             // created from adhoc exploration, not yet integrated
 
   -- CI state --
-  ci_checks_green:       bool
-  ci_tests_collected:    u32
-  ci_tests_executed:     u32
+  ci_checks_green:        bool
+  ci_tests_collected:     u32
+  ci_tests_executed:      u32
 
   -- review/gate state --
-  compliance_verdict:    GateVerdict
-  compliance_head_sha:   Option<String>  // stale if != pr_head_sha
-  review_verdict:        GateVerdict
-  review_head_sha:       Option<String>  // stale if != pr_head_sha
-  spec_quality:          Option<String>
+  compliance_verdict:     GateVerdict
+  compliance_head_sha:    Option<String>   // stale if != branch_sha
+  review_verdict:         GateVerdict
+  review_head_sha:        Option<String>   // stale if != branch_sha
+  spec_quality:           Option<String>
 
 Phase
   id:                    String
@@ -94,12 +128,21 @@ Release
   id:                    String          // semver (e.g. "0.2.2")
   phase_ids:             Vec<String>
 
+SelectRecord
+  feature_id:            String
+  branch_sha:            String
+  timestamp:             u64             // unix seconds
+
 Database
   features:              HashMap<String, Feature>
   phases:                HashMap<String, Phase>
   releases:              HashMap<String, Release>
-  ci_command:            String              // shell command run for CI (e.g. "docker run ... ./ci.sh")
-  compliance_command:    String              // shell command for compliance gate (empty = skip)
+  select_history:        Vec<SelectRecord>   // last N selections for spin detection
+   remediation_attempts:  HashMap<String, u32>  // per-feature attempt counter
+   flows:                 HashMap<String, RegisteredFlow>  // YAML flow definitions
+   flow_executions:       HashMap<String, FlowExecution>   // running flow state
+   ci_command:            String              // shell command run for CI
+  compliance_command:    String              // shell command for compliance gate
 ```
 
 ### How the waterfall works
@@ -144,11 +187,17 @@ Adding a dependency that would create a cycle is rejected. Cycle detection does 
 ## Persistence
 
 - **Format**: Bincode (binary, not human-readable), pinned to `=1.3.3`.
-- **File**: Single file, default `.project-status.db`, configurable via `--db <path>`.
+- **File**: Single file, default `.forgectl.db`, configurable via `--db <path>`.
 - **Write strategy**: Every mutating command saves immediately after execution.
 - **Atomicity**: Writes go to a temp file (`<db>.tmp`), then `fsync`, then `rename` over the target. A crash mid-write leaves the old file intact.
 - **Read-only commands**: Do not touch the database file.
 - **Startup**: If the DB file exists, it is loaded. If it doesn't, a fresh empty database is created. A missing file is not an error.
+
+### Schema constraint: no self-describing types
+
+Bincode is **not self-describing** — it cannot deserialize types whose `Deserialize` impl calls `deserialize_any`. The practical consequence: **never put a `serde_json::Value` (or any similarly dynamic type) in a persisted struct.** It serializes without complaint and then fails on the *next* load with `Bincode does not support the serde::Deserializer::deserialize_any method`, taking the entire database with it — every table, not just the offending field.
+
+Store dynamic JSON as a `String` of raw JSON text and re-parse on demand. `FlowExecutedStep::parsed` does exactly this, and `persistence_roundtrip_after_json_flow_step` in `crates/core/src/db.rs` guards against a regression.
 
 ### Crash safety
 
@@ -164,7 +213,7 @@ Adding a dependency that would create a cycle is rejected. Cycle detection does 
 ### Single-shot mode
 
 ```sh
-project-status [--db <path>] <command> [args...]
+forgectl [--db <path>] <command> [args...]
 ```
 
 Loads the DB, executes one command, saves if mutated, exits. Suitable for scripting and one-off queries.
@@ -172,7 +221,7 @@ Loads the DB, executes one command, saves if mutated, exits. Suitable for script
 ### Interactive shell mode
 
 ```sh
-project-status [--db <path>] shell
+forgectl [--db <path>] shell
 ```
 
 Loads the DB on startup, then presents a REPL. Each line is parsed as a command. The DB is saved after every mutating command. Type `help` for available commands, `exit` or `quit` to quit.
@@ -185,7 +234,7 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 |---|---|---|
 | `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated) |
 | `set-status <id> <status>` | yes | Update feature status (forward-only transitions) |
-| `set-pr <id> --number N --sha <sha>` | yes | Link a PR (resets `pr_is_draft` to false) |
+| `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
 | `set-compliance <id> <verdict>` | yes | Record compliance gate result |
 | `set-review <id> <verdict>` | yes | Record review gate result |
@@ -201,6 +250,22 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 | `set-test-surfaces <id> <s1,s2,...>` | yes | Set test surfaces |
 | `list-features` | no | List all features with status |
 | `show-feature <id>` | no | Show full feature details |
+
+### Priority management
+
+| Command | Mutates | Description |
+|---|---|---|
+| `bump <id>` | yes | Move feature to earliest phase where deps are closed |
+| `bump-now <id>` | yes | Mark feature for immediate parallel execution (bypasses phase ordering) |
+| `clear-bump-now <id>` | yes | Clear the `bumped_now` flag |
+
+### Adhoc work
+
+| Command | Mutates | Description |
+|---|---|---|
+| `adhoc-start <id> --branch <branch>` | yes | Create adhoc feature (no phase, minimal metadata, for exploration) |
+| `adhoc-status` | no | List all adhoc features |
+| `adhoc-integrate <id> --phase <phase>` | yes | Assign adhoc feature to a phase after exploration |
 
 ### Phase commands
 
@@ -240,6 +305,24 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 | `export` | no | Dump full DB as JSON to stdout |
 | `shell` | n/a | Enter interactive mode |
 
+### Worktree lifecycle
+
+| Command | Mutates | Description |
+|---|---|---|
+| `ensure-worktree <id>` | yes | Create worktree + branch from main if not exists |
+| `find-worktree <id>` | no | Show worktree path for a feature |
+| `cleanup-worktrees` | yes | Remove worktrees for merged/wontfix features |
+| `worktree-status` | no | Show dirty/detached status for all feature worktrees |
+
+### Selection
+
+| Command | Mutates | Description |
+|---|---|---|
+| `select-next` | no | Pick the best feature (primary, plan-order, deps-closed) |
+| `select-batch [--max-spec N]` | no | Pick primary + N speculative features (parallel_safe, cross-phase) |
+| `plan-position <id>` | no | Show where a feature sits in the execution queue |
+| `status-summary` | no | Dashboard: counts by status, phase completion, release readiness |
+
 ### Merge readiness checks
 
 `check-merge-ready` evaluates these reason codes:
@@ -247,15 +330,81 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 | Reason code | Meaning |
 |-------------|---------|
 | `already-done` | Status is `merged` or `wontfix` (short-circuits) |
-| `pr-is-draft` | `pr_is_draft == true` |
+| `branch-is-draft` | `draft == true` |
+| `acceptance-criteria-empty` | `acceptance_criteria` is empty |
+| `branch-behind` | `branch_behind == true` (feature branch is behind main) |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
 | `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` |
-| `compliance-stale` | `compliance_head_sha != pr_head_sha` |
+| `compliance-stale` | `compliance_head_sha != branch_sha` |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` |
-| `review-stale` | `review_head_sha != pr_head_sha` |
-| `no-pr` | `pr_number` is None |
-| `pr-not-mergeable` | `pr_mergeable == false` (only when PR is linked) |
+| `review-stale` | `review_head_sha != branch_sha` |
+| `no-branch` | `branch_sha` is None |
+| `branch-not-mergeable` | `mergeable == false` (only when branch is linked) |
+
+## Flow control
+
+`forge-flow` provides YAML-based control flow for stochastic/inference steps. The user defines a flow as YAML; `workctl` handles routing between steps; the inference agent simply responds to prompts. These commands live in `workctl`, not `forgectl`.
+
+### Flow commands
+
+| Command | Mutates | Description |
+|---|---|---|
+| `workctl flow register <id> --file <yaml>` | yes | Register a flow from a YAML file |
+| `workctl flow list` | no | List all registered flows |
+| `workctl flow show <id>` | no | Show a flow definition |
+| `workctl flow prompt <id>` | no | Print the current prompt for an execution, skills injected |
+| `workctl flow start <id>` | yes | Start or resume a flow execution, prints first prompt |
+| `workctl flow advance <id> --response <resp>` | yes | Feed agent response, evaluate conditions, route to next step |
+
+### Flow YAML schema
+
+```yaml
+name: feature-intake
+steps:
+  - id: classify
+    prompt: "Classify. Reply with JSON: {\"novel\": true, \"existing_feature\": null}"
+    expect: json
+    branches:
+      - condition: .novel == true && .existing_feature == null
+        goto: deep-research
+    default: quick-triage
+    output: classification
+
+  - id: deep-research
+    prompt: "Research deeply."
+    expect: text
+    goto: create-feature
+
+  - id: quick-triage
+    prompt: "Quick triage."
+    expect: text
+    output: summary
+```
+
+### Condition language
+
+Evaluated on the JSON response of the previous step:
+- `.field == value` — equality (`true`, `false`, `null`, string, number)
+- `.field != value` — inequality
+- `! .field` — negation
+- `cond1 && cond2` — both true
+- `cond1 || cond2` — either true
+- `default:` — fallback when no branch matches
+
+### Architecture
+
+```
+YAML file → parse_flow_yaml → Flow { steps[] }
+                    ↓
+              FlowExecutor
+                    ↓
+              build_prompt() → agent
+                    ↓
+              flow_advance(response) → evaluate conditions → route
+```
+
+`workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt.
 
 ## Dependencies
 
@@ -263,30 +412,35 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 | Crate | Internal deps |
 |---|---|
-| `ps-core` | none |
-| `ps-git` | `ps-core`, `serde_json` |
-| `ps-ci` | `ps-core`, `ps-git`, `serde_json` |
-| `ps-workflow` | `ps-core`, `ps-git`, `ps-ci` |
+| `forge-core` | none |
+| `forge-git` | `forge-core`, `serde_json` |
+| `forge-ci` | `forge-core`, `forge-git`, `serde_json` |
+| `forge-workflow` | `forge-core`, `forge-git`, `forge-ci` |
+| `forge-flow` | `forge-core`, `serde_yaml` |
+| `forge-supervisor` | `serde`, `serde_yaml` |
+| `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` |
+| `workctl` | `forge-core`, `forge-flow`, `forge-supervisor` |
 
 ### External crates
 
 | Crate | Used by | Purpose |
 |---|---|---|
-| clap (4) | `project-status` | CLI argument parsing, derive-based |
-| serde (1) | `ps-core` | Serialization framework |
-| bincode (=1.3.3) | `ps-core` | Binary serialization of the database |
-| serde_json (1) | `ps-git`, `ps-ci` | JSON parsing for `gh` CLI output |
-| shlex (1) | `project-status` | Shell-style quoting for interactive input |
+| clap (4) | `forgectl`, `workctl` | CLI argument parsing, derive-based |
+| serde (1) | `forge-core`, `forge-flow`, `forge-supervisor` | Serialization framework |
+| bincode (=1.3.3) | `forge-core` | Binary serialization of the database |
+| serde_json (1) | `forge-git`, `forge-ci`, `forge-core` | JSON parsing |
+| serde_yaml (0.9) | `forge-flow`, `forge-supervisor` | YAML parsing for flow definitions |
+| shlex (1) | `forgectl` | Shell-style quoting for interactive input |
 
-No system dependencies. The binary is fully self-contained.
+No system dependencies. Both binaries are fully self-contained.
 
 ## CI and compliance
 
-CI is not hardcoded to any language, framework, or tool. The user defines a **shell command** that project-status executes on the feature's branch. Exit code 0 = green, non-zero = fail. stdout/stderr are captured for reporting.
+CI is not hardcoded to any language, framework, or tool. The user defines a **shell command** that forgectl executes on the feature's branch. Exit code 0 = green, non-zero = fail. stdout/stderr are captured for reporting.
 
 ### How it works
 
-1. User sets the CI command: `project-status set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`
+1. User sets the CI command: `forgectl set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`
 2. `run-ci <feature>` checks out the feature branch, runs `sh -c "<ci_command>"`, records exit code, switches back to main.
 3. The CI command can be anything: `cargo test`, `docker compose up`, `make ci`, a script that spins up a docker-compose cluster inside a container, etc.
 
@@ -302,14 +456,44 @@ Review is a derived gate — it computes a verdict from stored CI test counts an
 
 ```sh
 # Rust project
-project-status set-ci-command "cargo check && cargo clippy && cargo test"
+forgectl set-ci-command "cargo check && cargo clippy && cargo test"
 
 # Docker-in-Docker (CI script spins up docker-compose)
-project-status set-ci-command "docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $(pwd):/w -w /w myimage ./ci.sh"
+forgectl set-ci-command "docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $(pwd):/w -w /w myimage ./ci.sh"
 
 # Custom compliance
-project-status set-compliance-command "docker run --rm -v $(pwd):/w -w /w myimage ./compliance.sh"
+forgectl set-compliance-command "docker run --rm -v $(pwd):/w -w /w myimage ./compliance.sh"
 ```
+
+## Skills
+
+Skills are stored prompt modules — markdown content that gets injected into prompts at runtime. They are stored in the DB, not as files, and are managed by `workctl` (they are an inference concern, so `forgectl` has no skill commands).
+
+### Skill commands
+
+| Command | Mutates | Description |
+|---|---|---|
+| `workctl skill register <id> --name <n> --description <d> --file <f> --tags <t1,t2>` | yes | Register a skill from a file |
+| `workctl skill update <id> [--name <n>] [--description <d>] [--file <f>] [--tags <t1,t2>]` | yes | Update skill fields (all optional) |
+| `workctl skill list` | no | List all skills with tags |
+| `workctl skill show <id>` | no | Show a skill's full body |
+| `workctl skill delete <id>` | yes | Delete a skill |
+
+### Skill injection
+
+Flows (and any prompt) can reference skills using `@skill:<id>` in the prompt text. The `inject_skills_from_prompt` method replaces these placeholders with the skill's body content.
+
+## Supervisor
+
+The `forge-supervisor` crate provides daemon-style process management for the auto-loop. It spawns `forgectl auto-loop` as a subprocess, monitors for crashes with exponential backoff, enforces resource quotas, and handles clean shutdown. `workctl` owns this surface, since supervising an agent loop is a harness concern.
+
+```
+workctl run --max-restarts 5 --initial-backoff 2 --tick-timeout 600
+workctl supervisor status
+workctl supervisor stop
+```
+
+This is currently stubbed — the supervisor config and status types are defined, and the CLI reports the config it would use, but process management is not yet implemented.
 
 ## Future considerations
 

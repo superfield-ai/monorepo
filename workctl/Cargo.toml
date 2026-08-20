@@ -1,0 +1,14 @@
+[package]
+name = "workctl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "workctl"
+path = "src/main.rs"
+
+[dependencies]
+forge-core = { path = "../crates/core" }
+forge-flow = { path = "../crates/flow" }
+forge-supervisor = { path = "../crates/supervisor" }
+clap = { version = "4", features = ["derive"] }

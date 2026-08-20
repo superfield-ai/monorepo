@@ -3,8 +3,13 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
-use crate::model::{FeatureStatus, GateVerdict};
-use crate::types::{Feature, Phase, Release};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::model::{FeatureStatus, FeatureKind, GateVerdict};
+use crate::types::{
+    Feature, Phase, Release, SelectRecord,     RegisteredFlow, FlowExecution,
+    RegisteredSkill,
+};
 use crate::dag;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -16,9 +21,17 @@ pub struct Database {
     pub ci_command: String,
     #[serde(default)]
     pub compliance_command: String,
-}
-
-impl Database {
+    #[serde(default)]
+    pub select_history: Vec<SelectRecord>,
+    #[serde(default)]
+    pub remediation_attempts: HashMap<String, u32>,
+    #[serde(default)]
+    pub flows: HashMap<String, RegisteredFlow>,
+    #[serde(default)]
+    pub flow_executions: HashMap<String, FlowExecution>,
+    #[serde(default)]
+    pub skills: HashMap<String, RegisteredSkill>,
+}impl Database {
     pub fn new() -> Self {
         Self::default()
     }
@@ -33,6 +46,37 @@ impl Database {
 
     pub fn add_phase(&mut self, phase: Phase) {
         self.phases.insert(phase.id.clone(), phase);
+    }
+
+    pub fn add_phase_simple(&mut self, id: &str, name: &str) {
+        self.add_phase(Phase {
+            id: id.to_string(),
+            name: name.to_string(),
+            goal: String::new(),
+            feature_ids: Vec::new(),
+            release_id: None,
+            depends_on: Vec::new(),
+            parallelizable: false,
+            serialization_reason: None,
+            parallel_groups: Vec::new(),
+            scout_feature_id: None,
+        });
+    }
+
+    pub fn assign_feature(&mut self, feature_id: &str, phase_id: &str) -> Result<(), String> {
+        if !self.features.contains_key(feature_id) {
+            return Err(format!("feature {} not found", feature_id));
+        }
+        if !self.phases.contains_key(phase_id) {
+            return Err(format!("phase {} not found", phase_id));
+        }
+        let fid = feature_id.to_string();
+        if let Some(phase) = self.phases.get_mut(phase_id) {
+            if !phase.feature_ids.contains(&fid) {
+                phase.feature_ids.push(fid);
+            }
+        }
+        Ok(())
     }
 
     pub fn get_phase_mut(&mut self, id: &str) -> Option<&mut Phase> {
@@ -59,7 +103,7 @@ impl Database {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let dir = path.parent().unwrap_or(Path::new("."));
-        let tmp = dir.join(".project-status.db.tmp");
+        let tmp = dir.join(".forgectl.db.tmp");
         let bytes =
             bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
         {
@@ -135,8 +179,393 @@ impl Database {
         dag::select_next(&self.features, &self.phases)
     }
 
+    pub fn select_batch(&self, max_speculative: usize) -> Vec<String> {
+        dag::select_batch(&self.features, &self.phases, &self.select_history, max_speculative)
+    }
+
+    pub fn record_select(&mut self, feature_id: &str) {
+        let sha = self.features.get(feature_id)
+            .and_then(|f| f.branch_sha.clone())
+            .unwrap_or_default();
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.select_history.push(SelectRecord {
+            feature_id: feature_id.to_string(),
+            branch_sha: sha,
+            timestamp: ts,
+        });
+        let max_history = 20;
+        if self.select_history.len() > max_history {
+            let drain = self.select_history.len() - max_history;
+            self.select_history.drain(..drain);
+        }
+    }
+
+    pub fn is_spinning(&self, feature_id: &str, threshold: usize) -> bool {
+        let recent: Vec<&SelectRecord> = self.select_history.iter()
+            .rev()
+            .filter(|r| r.feature_id == feature_id)
+            .take(threshold)
+            .collect();
+        if recent.len() < threshold {
+            return false;
+        }
+        let sha = &recent[0].branch_sha;
+        recent.iter().all(|r| r.branch_sha == *sha)
+    }
+
+    pub fn remediation_attempts(&self, feature_id: &str) -> u32 {
+        self.remediation_attempts.get(feature_id).copied().unwrap_or(0)
+    }
+
+    pub fn record_remediation(&mut self, feature_id: &str) -> u32 {
+        let attempts = self.remediation_attempts.entry(feature_id.to_string()).or_insert(0);
+        *attempts += 1;
+        *attempts
+    }
+
+    pub fn clear_remediation(&mut self, feature_id: &str) {
+        self.remediation_attempts.remove(feature_id);
+    }
+
+    pub fn validate_feature(&self, feature_id: &str) -> Vec<String> {
+        let mut errs = Vec::new();
+        match self.features.get(feature_id) {
+            None => { errs.push(format!("feature '{}' not found", feature_id)); }
+            Some(f) => {
+                if f.risk == 0 || f.risk > 10 {
+                    errs.push(format!("risk {} out of range 1-10", f.risk));
+                }
+                if f.acceptance_criteria.is_empty() {
+                    errs.push("missing acceptance_criteria".to_string());
+                }
+                if f.test_plan.is_empty() {
+                    errs.push("missing test_plan".to_string());
+                }
+                if f.problem.is_empty() {
+                    errs.push("missing problem".to_string());
+                }
+                if f.branch_name.is_empty() {
+                    errs.push("missing branch_name".to_string());
+                }
+                for dep in &f.dependencies {
+                    if !self.features.contains_key(dep) {
+                        errs.push(format!("dependency '{}' not found", dep));
+                    }
+                    if self.has_cycle(feature_id, dep) {
+                        errs.push(format!("dependency '{}' creates a cycle", dep));
+                    }
+                }
+                if !self.phases.values().any(|p| p.feature_ids.iter().any(|f| f == feature_id)) {
+                    errs.push("not assigned to any phase".to_string());
+                }
+            }
+        }
+        errs
+    }
+
     pub fn phase_position(&self, feature_id: &str) -> Option<String> {
         dag::phase_position(&self.features, &self.phases, feature_id)
+    }
+
+    pub fn bump_to_soonest(&mut self, feature_id: &str) -> Result<String, String> {
+        let target_phase = dag::bump_to_soonest(&self.features, &self.phases, feature_id)
+            .ok_or_else(|| format!("{}: no sooner phase available (deps not closed or already in earliest)", feature_id))?;
+        let fid = feature_id.to_string();
+        let pid = target_phase.clone();
+        // Remove from current phase
+        for phase in self.phases.values_mut() {
+            phase.feature_ids.retain(|f| f != &fid);
+        }
+        // Add to target phase
+        if let Some(phase) = self.phases.get_mut(&pid) {
+            phase.feature_ids.push(fid.clone());
+        }
+        Ok(format!("{}: bumped to phase {}", fid, pid))
+    }
+
+    pub fn bump_now(&mut self, feature_id: &str) -> Result<String, String> {
+        let f = self.features.get_mut(feature_id)
+            .ok_or_else(|| format!("feature {} not found", feature_id))?;
+        if f.status.is_done() {
+            return Err(format!("{}: already done", feature_id));
+        }
+        f.bumped_now = true;
+        Ok(format!("{}: marked for immediate execution", feature_id))
+    }
+
+    pub fn clear_bump_now(&mut self, feature_id: &str) {
+        if let Some(f) = self.features.get_mut(feature_id) {
+            f.bumped_now = false;
+        }
+    }
+
+    pub fn adhoc_start(&mut self, feature_id: &str, branch_name: &str) -> Result<String, String> {
+        if self.features.contains_key(feature_id) {
+            return Err(format!("feature {} already exists", feature_id));
+        }
+        let feature = Feature {
+            id: feature_id.to_string(),
+            problem: format!("adhoc: {}", feature_id),
+            branch_name: branch_name.to_string(),
+            status: FeatureStatus::InProgress,
+            acceptance_criteria: Vec::new(),
+            test_plan: Vec::new(),
+            agent_handoff: String::new(),
+            dependencies: Vec::new(),
+            parallel_safe: true,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 3,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: true,
+            bumped_now: false,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            compliance_verdict: GateVerdict::None,
+            compliance_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+        };
+        self.add_feature(feature);
+        Ok(format!("adhoc feature {} created (branch: {})", feature_id, branch_name))
+    }
+
+    pub fn adhoc_integrate(&mut self, feature_id: &str, phase_id: &str) -> Result<String, String> {
+        let f = self.features.get(feature_id)
+            .ok_or_else(|| format!("feature {} not found", feature_id))?;
+        if !f.adhoc {
+            return Err(format!("{}: not an adhoc feature", feature_id));
+        }
+        if !self.phases.contains_key(phase_id) {
+            return Err(format!("phase {} not found", phase_id));
+        }
+        // Validate deps
+        let deps: Vec<String> = f.dependencies.clone();
+        for dep in &deps {
+            if !self.features.contains_key(dep) {
+                return Err(format!("dependency '{}' not found", dep));
+            }
+        }
+        let fid = feature_id.to_string();
+        let pid = phase_id.to_string();
+        let f = self.features.get_mut(&fid).unwrap();
+        f.adhoc = false;
+        if let Some(phase) = self.phases.get_mut(&pid) {
+            if !phase.feature_ids.contains(&fid) {
+                phase.feature_ids.push(fid.clone());
+            }
+        }
+        Ok(format!("{}: integrated into phase {}", fid, pid))
+    }
+
+    // --- Flow control ---
+
+    pub fn register_flow(&mut self, flow: crate::types::RegisteredFlow) {
+        self.flows.insert(flow.id.clone(), flow);
+    }
+
+    pub fn flow_start(&mut self, flow_id: &str) -> Result<String, String> {
+        let flow = self.flows.get(flow_id)
+            .ok_or_else(|| format!("flow {} not found", flow_id))?;
+        let start_step = flow.steps.first()
+            .ok_or_else(|| format!("flow {} has no steps", flow_id))?;
+        let exec_id = format!("{}-{}", flow_id, std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+        self.flow_executions.insert(exec_id.clone(), FlowExecution {
+            flow_id: flow_id.to_string(),
+            state: crate::types::FlowState {
+                current_step: start_step.id.clone(),
+                variables: HashMap::new(),
+                executed: Vec::new(),
+                done: false,
+            },
+        });
+        Ok(exec_id)
+    }
+
+    pub fn flow_current_prompt(&self, exec_id: &str) -> Result<String, String> {
+        let exec = self.flow_executions.get(exec_id)
+            .ok_or_else(|| format!("execution {} not found", exec_id))?;
+        let flow = self.flows.get(&exec.flow_id)
+            .ok_or_else(|| format!("flow {} not found", exec.flow_id))?;
+        let step = flow.steps.iter()
+            .find(|s| s.id == exec.state.current_step)
+            .ok_or_else(|| format!("step {} not found in flow {}", exec.state.current_step, exec.flow_id))?;
+
+        let mut prompt = step.prompt.clone();
+        for (name, value) in &exec.state.variables {
+            let placeholder = format!("${{{}}}", name);
+            prompt = prompt.replace(&placeholder, value);
+        }
+        Ok(prompt)
+    }
+
+    pub fn flow_advance(&mut self, exec_id: &str, response: &str) -> Result<Option<String>, String> {
+        let exec = self.flow_executions.get_mut(exec_id)
+            .ok_or_else(|| format!("execution {} not found", exec_id))?;
+        if exec.state.done {
+            return Err("flow already done".to_string());
+        }
+
+        let flow = self.flows.get(&exec.flow_id)
+            .ok_or_else(|| format!("flow {} not found", exec.flow_id))?;
+        let step = flow.steps.iter()
+            .find(|s| s.id == exec.state.current_step)
+            .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
+
+        let parsed: Option<serde_json::Value> = match step.expect {
+            crate::types::FlowExpect::Json => {
+                Some(serde_json::from_str(response)
+                    .map_err(|e| format!("JSON parse error: {}", e))?)
+            }
+            crate::types::FlowExpect::Text => None,
+        };
+
+        // Capture output variable
+        let mut variables = Vec::new();
+        if let Some(ref output_name) = step.output {
+            let value = if let Some(ref json) = parsed {
+                json.as_str().map(|s| s.to_string())
+                    .unwrap_or_else(|| serde_json::to_string(json).unwrap_or_else(|_| response.to_string()))
+            } else {
+                response.to_string()
+            };
+            exec.state.variables.insert(output_name.clone(), value.clone());
+            variables.push(crate::types::FlowVariable { name: output_name.clone(), value });
+        }
+
+        // Record execution
+        exec.state.executed.push(crate::types::FlowExecutedStep {
+            step_id: step.id.clone(),
+            response: response.to_string(),
+            parsed: parsed.as_ref().map(|v| v.to_string()),
+            variables,
+        });
+
+        // Route to next step
+        let next_id = if let Some(ref json) = parsed {
+            crate::dag::evaluate_condition_on(json, &step.branches)
+                .or_else(|| step.default.as_ref().cloned())
+        } else {
+            step.default.as_ref().cloned()
+                .or_else(|| step.branches.first().map(|b| b.goto.clone()))
+        };
+
+        if let Some(next) = next_id {
+            if flow.steps.iter().any(|s| s.id == next) {
+                exec.state.current_step = next;
+                Ok(Some(exec.state.current_step.clone()))
+            } else {
+                exec.state.done = true;
+                Ok(None)
+            }
+        } else {
+            exec.state.done = true;
+            Ok(None)
+        }
+    }
+
+    pub fn flow_list_executions(&self, flow_id: &str) -> Vec<(&String, &crate::types::FlowExecution)> {
+        self.flow_executions.iter()
+            .filter(|(_, exec)| exec.flow_id == flow_id)
+            .collect()
+    }
+
+    pub fn flows_list(&self) -> Vec<&crate::types::RegisteredFlow> {
+        self.flows.values().collect()
+    }
+
+    pub fn flow_get(&self, flow_id: &str) -> Option<&crate::types::RegisteredFlow> {
+        self.flows.get(flow_id)
+    }
+
+    // --- Skills ---
+
+    pub fn skill_register(&mut self, id: &str, name: &str, description: &str, body: &str, tags: Vec<String>) -> Result<String, String> {
+        if self.skills.contains_key(id) {
+            return Err(format!("skill {} already exists", id));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        self.skills.insert(id.to_string(), RegisteredSkill {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            body: body.to_string(),
+            tags,
+            created_at: now,
+            updated_at: now,
+        });
+        Ok(format!("skill {} registered", id))
+    }
+
+    pub fn skill_update(&mut self, id: &str, name: Option<&str>, description: Option<&str>, body: Option<&str>, tags: Option<Vec<String>>) -> Result<String, String> {
+        let skill = self.skills.get_mut(id)
+            .ok_or_else(|| format!("skill {} not found", id))?;
+        if let Some(n) = name { skill.name = n.to_string(); }
+        if let Some(d) = description { skill.description = d.to_string(); }
+        if let Some(b) = body { skill.body = b.to_string(); }
+        if let Some(t) = tags { skill.tags = t; }
+        skill.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        Ok(format!("skill {} updated", id))
+    }
+
+    pub fn skill_get(&self, id: &str) -> Option<&RegisteredSkill> {
+        self.skills.get(id)
+    }
+
+    pub fn skill_list(&self) -> Vec<&RegisteredSkill> {
+        self.skills.values().collect()
+    }
+
+    pub fn skill_delete(&mut self, id: &str) -> Result<String, String> {
+        if self.skills.remove(id).is_some() {
+            Ok(format!("skill {} deleted", id))
+        } else {
+            Err(format!("skill {} not found", id))
+        }
+    }
+
+    pub fn skill_match(&self, tag: &str) -> Vec<&RegisteredSkill> {
+        self.skills.values()
+            .filter(|s| s.tags.iter().any(|t| t == tag))
+            .collect()
+    }
+
+    pub fn skill_inject(&self, body: &str, skill_id: &str) -> Result<String, String> {
+        let skill = self.skills.get(skill_id)
+            .ok_or_else(|| format!("skill {} not found", skill_id))?;
+        Ok(format!("{}\n\n---\n\n**Skill: {}**\n\n{}", body, skill.name, skill.body))
+    }
+
+    /// Build the full prompt for a flow step, injecting any `@skill:<id>` references.
+    /// Also substitutes variables from the execution state.
+    pub fn flow_build_prompt_with_skills(&self, exec_id: &str) -> Result<String, String> {
+        let prompt = self.flow_current_prompt(exec_id)?;
+        let injected = self.inject_skills_from_prompt(&prompt)?;
+        Ok(injected)
+    }
+
+    /// Scan a prompt for `@skill:<id>` tokens and inject skill bodies.
+    pub fn inject_skills_from_prompt(&self, prompt: &str) -> Result<String, String> {
+        let mut result = prompt.to_string();
+        for (id, skill) in &self.skills {
+            let placeholder = format!("@skill:{}", id);
+            if result.contains(&placeholder) {
+                result = result.replace(&placeholder, &format!(
+                    "\n\n---\n\n**Skill: {}**\n\n{}\n\n---\n\n", skill.name, skill.body
+                ));
+            }
+        }
+        Ok(result)
     }
 
     // --- Audit (pure, no I/O) ---
@@ -177,9 +606,9 @@ impl Database {
         };
 
         let f = self.features.get_mut(feature_id).unwrap();
-        f.pr_head_sha = Some(sha.clone());
-        f.pr_is_draft = ahead > 0 && !merged;
-        f.pr_mergeable = mergeable;
+        f.branch_sha = Some(sha.clone());
+        f.draft = ahead > 0 && !merged;
+        f.mergeable = mergeable;
 
         Ok(format!(
             "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
@@ -226,7 +655,7 @@ impl Database {
         let sha = self
             .features
             .get(feature_id)
-            .and_then(|f| f.pr_head_sha.clone())
+            .and_then(|f| f.branch_sha.clone())
             .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
         let check = crate::git_cmd("cargo", &["check"]);
@@ -250,7 +679,7 @@ impl Database {
         let sha = self
             .features
             .get(feature_id)
-            .and_then(|f| f.pr_head_sha.clone())
+            .and_then(|f| f.branch_sha.clone())
             .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
         let f = self.features.get(feature_id).unwrap();
@@ -409,7 +838,8 @@ mod tests {
             agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
             parallel_group: None, kind: FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
-            pr_number: None, pr_head_sha: None, pr_is_draft: true, pr_mergeable: false,
+            branch_sha: None, draft: true, mergeable: false, branch_behind: false,
+            adhoc: false, bumped_now: false,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None,
@@ -428,10 +858,10 @@ mod tests {
     fn make_mergeable_feature(id: &str) -> Feature {
         let mut f = make_feature(id);
         f.status = FeatureStatus::Qa;
-        f.pr_number = Some(1);
-        f.pr_head_sha = Some("abc".to_string());
-        f.pr_is_draft = false;
-        f.pr_mergeable = true;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        f.mergeable = true;
+        f.branch_behind = false;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.compliance_verdict = GateVerdict::Pass;
@@ -726,19 +1156,19 @@ mod tests {
     #[test]
     fn merge_ready_pr_not_mergeable() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.pr_mergeable = false; db.add_feature(f);
-        assert!(db.check_merge_ready("a").contains(&"pr-not-mergeable"));
+        let mut f = make_mergeable_feature("a"); f.mergeable = false; db.add_feature(f);
+        assert!(db.check_merge_ready("a").contains(&"branch-not-mergeable"));
     }
 
     #[test]
-    fn merge_ready_no_pr_not_mergeable_skipped() {
+    fn merge_ready_no_branch_not_mergeable_skipped() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.pr_number = None; f.pr_mergeable = false;
-        f.pr_head_sha = None; f.compliance_head_sha = None; f.review_head_sha = None;
+        let mut f = make_mergeable_feature("a"); f.branch_sha = None; f.mergeable = false;
+        f.compliance_head_sha = None; f.review_head_sha = None;
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
-        assert!(reasons.contains(&"no-pr"));
-        assert!(!reasons.contains(&"pr-not-mergeable"));
+        assert!(reasons.contains(&"no-branch"));
+        assert!(!reasons.contains(&"branch-not-mergeable"));
     }
 
     #[test]
@@ -757,24 +1187,24 @@ mod tests {
     }
 
     #[test]
-    fn merge_ready_no_pr() {
+    fn merge_ready_no_branch() {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
-        f.pr_number = None; f.pr_head_sha = None;
+        f.branch_sha = None;
         f.compliance_head_sha = None; f.review_head_sha = None; db.add_feature(f);
-        assert!(db.check_merge_ready("a").contains(&"no-pr"));
+        assert!(db.check_merge_ready("a").contains(&"no-branch"));
     }
 
     // --- Persistence ---
 
     #[test]
     fn persistence_roundtrip() {
-        let dir = std::env::temp_dir().join("project-status-test");
+        let dir = std::env::temp_dir().join("forgectl-test");
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test.db");
         let mut db = Database::new();
         let mut f = make_feature("auth"); f.status = FeatureStatus::Coded;
-        f.dependencies = vec!["scout".to_string()]; f.pr_number = Some(42);
+        f.dependencies = vec!["scout".to_string()]; f.branch_sha = Some("abc123".to_string());
         f.ci_checks_green = true; f.compliance_verdict = GateVerdict::Pass; db.add_feature(f);
         let mut p = make_phase("foundation"); p.feature_ids = vec!["auth".to_string()];
         p.depends_on = vec!["setup".to_string()]; db.add_phase(p);
@@ -785,7 +1215,7 @@ mod tests {
         let lf = &loaded.features["auth"];
         assert_eq!(lf.status, FeatureStatus::Coded);
         assert_eq!(lf.dependencies, vec!["scout"]);
-        assert_eq!(lf.pr_number, Some(42));
+        assert_eq!(lf.branch_sha, Some("abc123".to_string()));
         assert!(lf.ci_checks_green);
         assert_eq!(lf.compliance_verdict, GateVerdict::Pass);
         assert_eq!(loaded.phases.len(), 1);
@@ -793,9 +1223,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A JSON flow step records its parsed response. Regression test: storing a
+    /// `serde_json::Value` there made the whole DB undecodable on the next load,
+    /// because bincode cannot deserialize via `deserialize_any`.
+    #[test]
+    fn persistence_roundtrip_after_json_flow_step() {
+        let dir = std::env::temp_dir().join("forgectl-test-json-flow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let mut db = Database::new();
+        db.register_flow(crate::types::RegisteredFlow {
+            id: "triage".to_string(),
+            name: "triage".to_string(),
+            steps: vec![
+                crate::types::FlowStep {
+                    id: "classify".to_string(),
+                    prompt: "Classify.".to_string(),
+                    expect: crate::types::FlowExpect::Json,
+                    branches: vec![crate::types::FlowBranch {
+                        condition: ".novel == true".to_string(),
+                        goto: "research".to_string(),
+                    }],
+                    default: None,
+                    output: Some("verdict".to_string()),
+                },
+                crate::types::FlowStep {
+                    id: "research".to_string(),
+                    prompt: "Research.".to_string(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                },
+            ],
+        });
+        let exec_id = db.flow_start("triage").unwrap();
+        let next = db.flow_advance(&exec_id, r#"{"novel": true}"#).unwrap();
+        assert_eq!(next, Some("research".to_string()));
+
+        db.save(&db_path).unwrap();
+        let loaded = Database::load(&db_path).unwrap();
+        let exec = &loaded.flow_executions[&exec_id];
+        assert_eq!(exec.state.current_step, "research");
+        assert_eq!(exec.state.executed.len(), 1);
+        assert!(exec.state.executed[0].parsed.as_ref().unwrap().contains("novel"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn persistence_load_missing_file() {
-        let db = Database::load(Path::new("/tmp/nonexistent-project-status-test.db")).unwrap();
+        let db = Database::load(Path::new("/tmp/nonexistent-forgectl-test.db")).unwrap();
         assert!(db.features.is_empty());
     }
 
@@ -965,7 +1443,7 @@ mod tests {
     fn audit_gates_catches_stale_sha() {
         let mut db = Database::new();
         let mut f = make_feature("a");
-        f.pr_head_sha = Some("abc".to_string());
+        f.branch_sha = Some("abc".to_string());
         f.compliance_head_sha = Some("xyz".to_string());
         db.add_feature(f);
         let issues = db.audit_gates();

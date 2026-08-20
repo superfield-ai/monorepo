@@ -126,14 +126,11 @@ pub fn git_worktree_list() -> Vec<(String, String)> {
     let mut current_path = String::new();
     let mut current_branch = String::new();
     for line in r.stdout.lines() {
-        if line.starts_with("worktree ") {
-            current_path = line["worktree ".len()..].to_string();
-        } else if line.starts_with("branch ") {
-            current_branch = line["branch ".len()..].to_string();
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_path = path.to_string();
+        } else if let Some(branch) = line.strip_prefix("branch ") {
             // strip refs/heads/ prefix
-            if let Some(stripped) = current_branch.strip_prefix("refs/heads/") {
-                current_branch = stripped.to_string();
-            }
+            current_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch).to_string();
         } else if line.is_empty() {
             if !current_path.is_empty() && !current_branch.is_empty() {
                 result.push((current_path.clone(), current_branch.clone()));
