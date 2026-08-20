@@ -13,6 +13,35 @@ The codebase ships **two binaries** with a deliberate split of concerns:
 
 The boundary matters: anything that assumes an LLM is in the loop belongs in `workctl`. Keeping the forge inference-agnostic means the plan model stays usable by a human, a script, or a different harness entirely.
 
+## Motivation
+
+**Why forgectl instead of `gh`?** Coordinating work through `gh` — issues, PRs, labels, status checks — means every read and write goes through GitHub's API, and in an agent loop it often means an LLM call just to answer something mechanical: is this ready to merge, what's next in the queue. That's slow, and it spends inference on questions that have a deterministic answer. What agent-driven development actually needs from a forge, at this point, is narrower than what `gh` provides: **worker lanes** (what can run in parallel right now), **a ledger** of what's planned and what's done, and **CI gates**. All three are computable locally and deterministically from git and a small dependency DAG — no server round trip, no model call to find out what's ready. forgectl is that minimum coordination layer, running against a local file instead of a hosted API.
+
+**Why workctl on top of forgectl?** forgectl deliberately doesn't know an LLM exists. Everything that follows from actually running an agent against the plan it derives needs its own layer: **scripted skills**, so a procedure runs the same way every time instead of the agent improvising it — this is what makes evaluation less stochastic; **isolation stronger than a worktree**, since a worktree scopes where an agent *starts*, not what it can touch (see [Sandboxing](#sandboxing) below) — containers are the actual boundary; **multi-model routing and failover**, since one hardcoded vendor means one bad model or one outage stalls the whole loop; and **integration with the local, offline forge** itself, rather than re-deriving readiness and dependency logic inside the harness. workctl is that layer.
+
+## Usage modes
+
+Because the forge is inference-agnostic, it can be adopted at two independent levels: **forgectl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, or whether you want an unattended loop that owns the whole cycle.
+
+### forgectl standalone — home base is an existing harness
+
+If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
+
+- **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl skill (a DB-stored prompt module injected into a flow) — see [Skills](#skills) below.
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
+
+### workctl — a headless supervisor tightly coupled to forgectl
+
+If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor.
+
+Adopting workctl is a different integration shape than standalone forgectl, and it comes with prep work the standalone modes above don't need:
+
+- **Skills are written as flow steps, not files.** workctl's skill system stores prompt modules in the DB and injects them into a flow's steps with `@skill:<id>` (see [Flow control](#flow-control) and [Skills](#skills) below) — it is not the same mechanism as a Claude Code skill directory. Bringing existing Claude Code skills into a workctl loop means porting their content into workctl skills, and porting the surrounding procedure into a flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
+- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). None of the standalone modes above need this, since a human-supervised session isn't being run unattended.
+
+The earlier table maps onto this directly: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into; workctl is one specific harness, purpose-built to close that loop without a human, and it's the one that depends on forgectl's data model (`forge-core`) directly rather than shelling out.
+
 ## Workspace
 
 The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*", "workctl"]`):
