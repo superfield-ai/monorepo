@@ -148,6 +148,42 @@ pub struct FlowExecution {
     pub state: FlowState,
 }
 
+// --- Sandbox types ---
+
+/// How agents are confined while they work.
+///
+/// A working directory says where an agent *starts*; it has a shell and can
+/// write anywhere it has permission to. Confinement has to come from the OS, so
+/// the vendor runs inside a container.
+///
+/// Docker is the only mechanism, deliberately. This project already runs CI and
+/// compliance commands in containers, so it is the convention here, and one
+/// mechanism that is actually exercised beats several that are not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    /// Image the agent runs in. It must contain the agent CLI — a
+    /// host-installed binary will not run inside a stock image. Empty means no
+    /// sandbox is configured.
+    pub image: String,
+    /// Extra flags for `docker run`, inserted before the image. Use for
+    /// resource limits, `--network none`, and the like.
+    pub docker_args: Vec<String>,
+    /// Environment variable **names** forwarded from the host into the
+    /// container — how an agent receives its credentials.
+    ///
+    /// Names only, never values: `docker run -e NAME` passes the host's value
+    /// at run time, so the secret is read from the caller's environment and
+    /// never written into the database.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+impl SandboxConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.image.is_empty()
+    }
+}
+
 // --- Agent vendor types ---
 
 /// How a vendor CLI receives its prompt.

@@ -1339,10 +1339,19 @@ fn run_shell(db: &mut Database, db_path: &Path) {
 /// this, so the CLI has a single implementation and its tests build once.
 pub fn run() {
     let cli = Cli::parse();
-    let mut db = Database::load(&cli.db).unwrap_or_else(|e| {
-        eprintln!("Warning: {}", e);
-        Database::new()
-    });
+    // A missing file already loads as an empty database, so any error here means
+    // the file exists and cannot be read. Continuing would hand back an empty
+    // database that the next mutating command would save straight over the top
+    // of the user's real one.
+    let mut db = match Database::load(&cli.db) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            eprintln!("Refusing to continue: proceeding would overwrite {} with an empty database.",
+                cli.db.display());
+            std::process::exit(1);
+        }
+    };
 
     if matches!(cli.command, Commands::Shell) {
         run_shell(&mut db, &cli.db);

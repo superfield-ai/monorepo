@@ -37,6 +37,30 @@ pub struct AgentRun {
     pub timed_out: bool,
 }
 
+/// Splice a vendor command into a sandbox wrapper at its `{cmd}` token.
+///
+/// Returns the program to spawn and its arguments.
+pub fn apply_sandbox(
+    wrapper: &[String],
+    binary: &str,
+    args: &[String],
+) -> Result<(String, Vec<String>), String> {
+    if !wrapper.iter().any(|w| w == CMD_PLACEHOLDER) {
+        return Err(format!("sandbox wrapper has no {} token", CMD_PLACEHOLDER));
+    }
+    let mut full: Vec<String> = Vec::with_capacity(wrapper.len() + args.len());
+    for part in wrapper {
+        if part == CMD_PLACEHOLDER {
+            full.push(binary.to_string());
+            full.extend(args.iter().cloned());
+        } else {
+            full.push(part.clone());
+        }
+    }
+    let program = full.remove(0);
+    Ok((program, full))
+}
+
 /// Build the argument list for a vendor, substituting the prompt where asked.
 pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
     match vendor.prompt_delivery {
@@ -64,6 +88,9 @@ pub fn extract_reply(output: &VendorOutput, stdout: &str) -> Result<String, Stri
     }
 }
 
+/// Token in a sandbox wrapper replaced by the vendor command and its arguments.
+pub const CMD_PLACEHOLDER: &str = "{cmd}";
+
 /// Where and how long a vendor invocation may run.
 #[derive(Debug, Clone, Default)]
 pub struct InvokeOptions {
@@ -73,11 +100,19 @@ pub struct InvokeOptions {
     /// decides *which checkout* they modify — for feature work it is the
     /// feature's worktree, not wherever the harness happens to be.
     pub cwd: Option<PathBuf>,
+    /// Fully-substituted sandbox wrapper argv containing one `{cmd}` token,
+    /// which is replaced by the vendor command and its arguments.
+    ///
+    /// A working directory only says where an agent *starts*; an agent has a
+    /// shell and can write anywhere it has permission to. Confinement has to
+    /// come from the OS, so the harness runs the vendor under a wrapper
+    /// (bubblewrap, a container, …) rather than trusting it to stay put.
+    pub sandbox: Option<Vec<String>>,
 }
 
 impl InvokeOptions {
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout, cwd: None }
+        Self { timeout, cwd: None, sandbox: None }
     }
 
     pub fn in_dir(mut self, dir: impl AsRef<Path>) -> Self {
@@ -106,12 +141,20 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
         }
     }
 
-    let mut command = Command::new(&vendor.binary);
+    // Under a sandbox the wrapper is what we spawn; the vendor becomes its
+    // argument. cwd is still set so a wrapper that inherits it lands correctly,
+    // but the wrapper is what actually confines the agent.
+    let (program, argv) = match &opts.sandbox {
+        Some(wrapper) => apply_sandbox(wrapper, &vendor.binary, &args)?,
+        None => (vendor.binary.clone(), args.clone()),
+    };
+
+    let mut command = Command::new(&program);
     if let Some(dir) = &opts.cwd {
         command.current_dir(dir);
     }
     let mut child = command
-        .args(&args)
+        .args(&argv)
         .stdin(match vendor.prompt_delivery {
             PromptDelivery::Stdin => Stdio::piped(),
             PromptDelivery::Arg => Stdio::null(),
@@ -119,7 +162,7 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn {}: {}", vendor.binary, e))?;
+        .map_err(|e| format!("failed to spawn {}: {}", program, e))?;
 
     if vendor.prompt_delivery == PromptDelivery::Stdin {
         let mut stdin = child.stdin.take()
@@ -252,6 +295,58 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    // --- Sandboxing ---
+
+    #[test]
+    fn sandbox_splices_the_command_at_its_token() {
+        let wrapper: Vec<String> = ["bwrap", "--bind", "/w", "/w", "--", "{cmd}"]
+            .iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-p", "hello"].iter().map(|s| s.to_string()).collect();
+        let (program, argv) = apply_sandbox(&wrapper, "claude", &args).unwrap();
+        assert_eq!(program, "bwrap");
+        assert_eq!(argv, vec!["--bind", "/w", "/w", "--", "claude", "-p", "hello"]);
+    }
+
+    #[test]
+    fn sandbox_allows_arguments_after_the_command() {
+        let wrapper: Vec<String> = ["wrap", "{cmd}", "--trailing"]
+            .iter().map(|s| s.to_string()).collect();
+        let (_, argv) = apply_sandbox(&wrapper, "bin", &["a".to_string()]).unwrap();
+        assert_eq!(argv, vec!["bin", "a", "--trailing"]);
+    }
+
+    /// A wrapper without the token would silently run the sandbox and never the
+    /// agent, which looks like a hung or empty run rather than a config error.
+    #[test]
+    fn sandbox_without_a_command_token_is_rejected() {
+        let wrapper: Vec<String> = ["bwrap", "--bind", "/w"].iter().map(|s| s.to_string()).collect();
+        let err = apply_sandbox(&wrapper, "claude", &[]).unwrap_err();
+        assert!(err.contains("{cmd}"), "got: {}", err);
+    }
+
+    #[test]
+    fn invoke_runs_the_vendor_through_the_wrapper() {
+        let v = vendor("echo", &["from-vendor"], PromptDelivery::Stdin, VendorOutput::Text);
+        // `env` is a transparent wrapper: it runs whatever follows.
+        let opts = InvokeOptions {
+            sandbox: Some(["env", "MARKER=1", "{cmd}"].iter().map(|s| s.to_string()).collect()),
+            ..InvokeOptions::default()
+        };
+        let run = invoke(&v, "", &opts).unwrap();
+        assert_eq!(run.reply, "from-vendor", "the vendor must still run under the wrapper");
+    }
+
+    #[test]
+    fn a_broken_wrapper_is_reported_against_the_wrapper_not_the_vendor() {
+        let v = vendor("echo", &["x"], PromptDelivery::Stdin, VendorOutput::Text);
+        let opts = InvokeOptions {
+            sandbox: Some(["no-such-sandbox-xyz", "{cmd}"].iter().map(|s| s.to_string()).collect()),
+            ..InvokeOptions::default()
+        };
+        let err = invoke(&v, "", &opts).unwrap_err();
+        assert!(err.contains("no-such-sandbox-xyz"), "got: {}", err);
     }
 
     /// An agent that exits 0 but flags failure in-band must not yield a reply.
@@ -405,6 +500,7 @@ mod tests {
     #[test]
     fn cwd_decides_which_directory_the_agent_acts_in() {
         let dir = std::env::temp_dir().join("forge-agent-cwd-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let v = vendor("pwd", &[], PromptDelivery::Stdin, VendorOutput::Text);
 

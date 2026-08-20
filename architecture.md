@@ -198,6 +198,23 @@ Adding a dependency that would create a cycle is rejected. Cycle detection does 
 - **Read-only commands**: Do not touch the database file.
 - **Startup**: If the DB file exists, it is loaded. If it doesn't, a fresh empty database is created. A missing file is not an error.
 
+### Schema versioning
+
+Every saved file begins with the magic `FORGEDB\0` and a little-endian `u32` schema version, followed by the bincode payload.
+
+`SCHEMA_VERSION` in `crates/core/src/db.rs` is a **monotonic integer — increment it on every change to a persisted type**: a new field, a changed type, a renamed variant. Bincode is positional and not self-describing, so a build reading a mismatched file does not fail cleanly on its own; this integer is what makes it fail cleanly.
+
+| File | Result |
+|---|---|
+| Same version | Loads |
+| Newer version | Refused: "Upgrade forgectl" |
+| Older version | Refused: no migration exists yet |
+| No magic (pre-versioning) | Refused: layout unknown, would decode as garbage |
+
+Migrations are not implemented. When one is needed, dispatch on the version in `check_header` rather than refusing.
+
+**A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
+
 ### Schema constraint: no self-describing types
 
 Bincode is **not self-describing** — it cannot deserialize types whose `Deserialize` impl calls `deserialize_any`. The practical consequence: **never put a `serde_json::Value` (or any similarly dynamic type) in a persisted struct.** It serializes without complaint and then fails on the *next* load with `Bincode does not support the serde::Deserializer::deserialize_any method`, taking the entire database with it — every table, not just the offending field.
@@ -647,7 +664,7 @@ This is the default because the alternative silently does nothing useful: the ag
 
 The harness never computes worktree layout itself — that is the forge's business; it only needs the resulting directory to run the agent in.
 
-**A worktree scopes where the agent starts, not where it can act.** An agent has a shell and can commit anywhere in the repo. This was observed: a live agent working in `wt-greet` committed to `main` as well, and the forge correctly reported the resulting `branch-behind`. The gates catch the divergence, but real containment would need OS-level sandboxing, which the no-system-dependencies constraint rules out.
+**A worktree scopes where the agent starts, not where it can act** — on its own. An agent has a shell and can write anywhere it has permission to; a live agent working in `wt-greet` committed to `main` as well. Confinement therefore comes from the OS, via the sandbox below, and running without one is a deliberate opt-out rather than the default.
 
 ### Gates run inside the worktree
 
@@ -675,6 +692,104 @@ Three of these were previously unsatisfiable, so **no feature could ever merge**
 - **`branch-is-draft` was self-contradictory.** `draft` was `ahead > 0 && !merged`, so a branch earned "draft" precisely by having the commits that make it worth merging — and it was `sync_branch`, the call used to *verify* a feature, that set it. `draft` now means `ahead == 0`: no commits of its own, nothing to merge. (`merged` is deliberately not consulted — a fresh branch sitting on main's commit reports as merged, and is still a draft.) The reason is now named `branch-has-no-commits`.
 - **An unconfigured compliance gate blocked everything.** `is_acceptable()` is `Pass | Advisory`, so the `None` verdict left by a gate that never ran read as failure. Compliance is now only checked when a compliance command exists.
 - **`tests-did-not-execute` fired on absent counts.** The CI command is an arbitrary user shell command, so nothing populates `ci_tests_collected`/`executed` unless someone sets them with `set-ci`. Zero collected now means *unknown*, not *failed*; the gate only fires when tests were collected and none ran. Parsing counts out of arbitrary CI output would mean re-hardcoding pytest/cargo assumptions, which is what making CI a user command was meant to avoid.
+
+## Sandboxing
+
+Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined requires an explicit `--no-sandbox`**; with no image configured, `work` and `loop` refuse to start.
+
+```
+workctl sandbox set --image my-agent          # image containing the agent CLI
+workctl sandbox set --image my-agent --arg=--network=none --arg=--memory=2g
+workctl sandbox show [--workdir <dir>]        # see the docker command it builds
+workctl sandbox clear
+```
+
+### Why Docker only
+
+Docker is the sole mechanism, deliberately. This project already runs CI and compliance commands in containers, so it is the established convention here, and one mechanism that is actually exercised beats several that are not. There is no bubblewrap or per-host wrapper option to keep working.
+
+The cost is real and worth stating: **the image must contain the agent CLI.** A host-installed `claude` or `opencode` will not run inside a stock image — it needs its runtime, its `node_modules`, and its credentials. Building that image is a prerequisite for using a real agent under confinement, not an optional extra.
+
+### What gets mounted
+
+```
+docker run --rm -i \
+  -v <worktree>:<worktree> \
+  -v <gitdir>:<gitdir> \
+  -w <worktree> \
+  [extra --arg flags] <image> <agent command>
+```
+
+Only the worktree and the shared git directory are mounted; nothing else of the host is visible.
+
+**The git directory is not optional.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there, so mounting only the worktree would let an agent edit files but never commit. It is resolved with `git rev-parse --git-common-dir`.
+
+Network is left intact by default — agents call model APIs. Add `--arg=--network=none` for flows that do not need it.
+
+### Credentials
+
+Agents receive credentials as forwarded environment **variable names**:
+
+```
+workctl sandbox set --image my-agent --env ANTHROPIC_API_KEY
+```
+
+`docker run -e NAME` with no value passes the host's value at run time, so the secret is read from the caller's environment and **never written into the database or baked into the image**. Passing `--env NAME=value` is refused for that reason, with a pointer to `--arg=-e --arg=NAME=value` for anyone who genuinely wants a literal.
+
+A forwarded name that is unset on the host is reported before the run. Docker silently forwards nothing in that case, and the agent then fails inside the container with an authentication error that says nothing about the real cause.
+
+**Replies are redacted before they are stored.** Flow executions persist agent output verbatim, so an agent that echoes a credential — deliberately, in a stack trace, or by dumping its environment — would write it into the database in plaintext. Known credential values are replaced with `[redacted:NAME]` first. Values shorter than 8 characters are skipped, since replacing those would mangle ordinary text more often than it would hide anything.
+
+### The image
+
+`docker/agent.Dockerfile` is a **reference, not the image to run**. The container is where the project's work happens, so it needs that project's toolchain — compilers, package managers, test runners — which a shared file cannot know. Copy it, add what the build needs, and point the sandbox at the result.
+
+The same image can serve the forge's CI and compliance commands, which keeps one definition of "the environment work happens in".
+
+Two details the reference file handles that are easy to miss: `git config --system --add safe.directory '*'`, because git refuses to operate on a repository owned by another user and that is exactly what a bind-mounted worktree looks like from inside a container; and a note that running as root means files written to the worktree are owned by root on the host, with `--arg=--user=…` as the fix.
+
+### Verified containment
+
+A hostile vendor writing to an absolute path in the main checkout:
+
+| Run | Result |
+|---|---|
+| No image configured | **Refused to start** |
+| `--no-sandbox` | **Escaped** — the protected file was overwritten |
+| Under the sandbox | Host file **untouched**. The write hit the container's ephemeral layer, so the agent reported success while changing nothing. |
+| Under the sandbox, legitimate write | **Persisted** to the host worktree |
+
+The third row is the important one: containment must not depend on the agent cooperating, or even noticing.
+
+## End-to-end tests
+
+Everything else in the test suite substitutes a scripted stand-in for the agent. `workctl/tests/e2e_opencode.rs` does not: it runs OpenCode, in the container, against the real forge.
+
+```
+./scripts/e2e.sh              # builds the image if missing, then runs
+./scripts/e2e.sh --rebuild
+```
+
+OpenCode was chosen because it offers **free models** (`opencode/nemotron-3.5-lightning-free` by default, overridable with `FORGE_E2E_MODEL`), so the full chain can be exercised on every run at no cost. Nothing in the harness is OpenCode-specific — the paid vendors are a later step, and only need a different image and vendor registration.
+
+The tests are opt-in via `#[ignore]`, so a plain `cargo test` reports them as *ignored* rather than as a green tick for nothing. Once running, a missing prerequisite — no Docker, no image, no `OPENCODE_API_KEY` — is a **failure** with instructions, not a silent skip.
+
+| Test | What it proves |
+|---|---|
+| `agent_writes_into_the_host_worktree_from_inside_the_container` | The agent runs confined, and its work reaches the host through the bind mount |
+| `the_forge_verifies_work_a_real_agent_did` | The forge selects the work, then confirms it by running the real tests — reaching `READY to merge` |
+| `the_loop_merges_work_a_real_agent_did` | The full autonomous cycle: select, work, verify, merge, with the result on `main` |
+| `the_container_cannot_reach_the_main_checkout` | Confinement holds: the main checkout is not visible inside the container |
+
+Roughly 90 seconds for the four.
+
+### The container runs as the worktree's owner
+
+Found by these tests, and not by anything else. A container defaults to **root**, so the git objects an agent writes into the *shared* git directory become root-owned. The host user can then no longer add objects to that repository: `git merge-tree` fails with `insufficient permission for adding an object to repository database`, and the forge reports `branch-not-mergeable` — a green CI run and a perfectly good commit that can never merge, with nothing in the message pointing at ownership.
+
+`docker_wrapper` therefore passes `--user <uid>:<gid>`, taken from the worktree's owner (read via filesystem metadata rather than a `getuid` call, which would mean a `libc` dependency). An explicit `--user` in `--arg` is left alone.
+
+An arbitrary uid has no passwd entry, so `HOME` would land somewhere unwritable; the wrapper sets `HOME=/tmp`. Deliberately not the worktree — the agent commits from there with `git add -A`, and config droppings would end up in the commit.
 
 ## Supervisor
 

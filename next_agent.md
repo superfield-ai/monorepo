@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 169 tests across all crates, 0 failures.
+- `cargo test --workspace` — 179 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -155,18 +155,63 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 **Current totals**: 169 tests, clippy warning-free.
 
+## Eighth session: schema versioning (and a data-loss path it revealed)
+
+30. **Monotonic integer schema versioning.** Files now start with `FORGEDB\0` + a little-endian `u32` version. `SCHEMA_VERSION` lives in `crates/core/src/db.rs` and **must be incremented on every change to a persisted type**. Newer, older, and pre-versioning files are each refused with a specific message instead of decoding as garbage. Migrations aren't implemented; when one is needed, dispatch on the version in `check_header`.
+
+31. **Fixed a data-loss path this exposed.** Both binaries did `Database::load(..).unwrap_or_else(|_| Database::new())` — so an unreadable database became an *empty* one, and the next mutating command saved it straight over the user's file. A missing file already loads as empty, so any error means "exists but unreadable", which is now fatal: both binaries print the reason and exit 1. Verified against a real pre-versioning DB — the file is left intact.
+
+32. Test temp dirs are now cleared before use. A leftover pre-header file from an earlier run failed a test, which is how the above was noticed.
+
+**Current totals**: 174 tests, clippy warning-free.
+
+## Ninth session: enforced sandboxing (Docker only)
+
+33. **Agents run inside a container, and refuse to run without one.** `work` and `loop` stop with instructions unless an image is configured or `--no-sandbox` is passed explicitly. Unconfined is an opt-out, never a fallback.
+
+34. **Docker is the only mechanism, by decision.** An earlier version also offered bubblewrap and a generic user-configured wrapper; both were removed. The project already runs CI and compliance commands in containers, so containers are the convention here, and one exercised mechanism beats several unexercised ones. `SandboxConfig` is now just `{ image, docker_args }`.
+
+35. **The git directory is mounted alongside the worktree.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there — mounting only the worktree lets an agent edit files but never commit. Resolved via `git rev-parse --git-common-dir`.
+
+**Containment verified against a hostile vendor** writing to an absolute path in the main checkout:
+- no image configured → refused to start
+- `--no-sandbox` → escaped, protected file overwritten
+- under the sandbox → host file untouched; the write hit the container's ephemeral layer, so the agent reported success while changing nothing
+- under the sandbox, legitimate write → persisted to the host worktree
+
+That third result is the point: containment does not depend on the agent cooperating or noticing.
+
+**Current totals**: 181 tests, clippy warning-free. SCHEMA_VERSION is now 3.
+
+## Tenth session: the agent image and credentials
+
+36. **`docker/agent.Dockerfile` ships as a reference, not the image to run.** It carries node, git, and a pinned Claude Code, and says plainly that users are expected to copy it and add their project's toolchain. Two easy-to-miss details are handled: `git config --system --add safe.directory '*'` (git refuses to operate on a repo owned by another user, which is what a bind-mounted worktree looks like from inside a container), and a note that running as root makes worktree files root-owned on the host.
+
+37. **Credentials are forwarded environment variable NAMES**, never values: `workctl sandbox set --image X --env ANTHROPIC_API_KEY` emits `docker run -e ANTHROPIC_API_KEY`, so the host's value is read at run time and the secret never enters the database or the image. `--env NAME=value` is refused, pointing at `--arg` for anyone who really wants a literal. An unset name is reported before the run — Docker forwards nothing silently, and the agent then fails with an auth error that explains nothing.
+
+38. **Found and fixed a leak while verifying the above.** The sandbox config stores only the name, but *flow executions persist agent replies verbatim* — so a probe agent that echoed its credential wrote it straight into the database in plaintext. Replies are now redacted against known credential values before being printed or stored. Verified: the raw secret no longer appears anywhere in the DB, only `[redacted:NAME]`.
+
+**Current totals**: 187 tests, clippy warning-free. SCHEMA_VERSION is now 4.
+
+## Eleventh session: an end-to-end suite with a real agent
+
+39. **`workctl/tests/e2e_opencode.rs` runs OpenCode in the container against the real forge**, on free models (`opencode/nemotron-3.5-lightning-free`, overridable with `FORGE_E2E_MODEL`) so a run costs nothing. Four tests: work reaches the host worktree; the forge verifies real agent work and reaches `READY to merge`; the loop merges it; the main checkout stays invisible to the container. About 40–90s for the four. `./scripts/e2e.sh` builds the image and runs them.
+
+40. **Opt-in via `#[ignore]`, not an env flag.** An env gate reported "ok" in 0.00s when skipped, which is a green tick for nothing; `#[ignore]` reports them as *ignored*. Once running, a missing prerequisite fails with instructions rather than skipping.
+
+41. **`docker/opencode.Dockerfile`** installs OpenCode (a native binary — the installer ignores any install-dir hint and always writes to `$HOME/.opencode/bin`, so the binary is moved onto the global PATH, which also survives running as another uid). Auth is by `OPENCODE_API_KEY`, verified to work with an empty HOME, so no credentials need mounting.
+
+42. **Found the bug that only a live run could surface: containers must run as the worktree's owner.** A container defaults to root, so git objects the agent writes into the *shared* git dir become root-owned — after which the host user cannot add objects at all. `git merge-tree` fails with `insufficient permission`, and the forge reports `branch-not-mergeable`: green CI, a good commit, and no way to merge, with nothing in the message hinting at ownership. `docker_wrapper` now passes `--user <uid>:<gid>` from the worktree's owner (via filesystem metadata, avoiding a `libc` dependency for `getuid`), and sets `HOME=/tmp` since an arbitrary uid has no passwd entry — deliberately not the worktree, which the agent commits from with `git add -A`.
+
+43. Fixture roots are per-process. The first failed run left root-owned trees that `remove_dir_all` could not clear, so the next run silently reused a poisoned repository and failed in a way that looked like an agent bug.
+
+**Current totals**: 190 unit tests + 4 e2e, clippy warning-free.
+
 ## Known remaining work
 
-- **Agents can escape their worktree.** A live agent working in `wt-greet` also committed to `main`. The forge caught the divergence (`branch-behind`), but a worktree scopes where an agent *starts*, not where it can act. Real containment needs OS-level sandboxing, which the no-system-dependencies constraint rules out. Worth deciding whether that constraint should hold.
-- **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
-- **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
-- **`forgectl add-feature --acceptance-criteria` still splits on commas**, silently mangling any criterion containing one. `set-criteria` (added this session) avoids it with repeated `--criterion` flags; `add-feature` was left alone to avoid breaking its interface, but it remains a trap.
-- **`workctl run` still supervises only the forge's own tick**, not `workctl loop`. Now that `loop --merge` closes the cycle, pointing the supervisor at it would give a restartable autonomous system.
-- **No streaming.** `flow auto` blocks until a vendor exits, so a long agent run shows nothing until it finishes. Claude Code's `--output-format stream-json` would allow live progress.
-- **No signal handler in the supervisor.** Relies on process-group sharing for Ctrl+C; a SIGKILL'd supervisor orphans its child. A real handler needs a signal crate, which conflicts with the no-system-dependencies constraint — worth revisiting if that constraint softens.
-- **`memory_limit_bytes` is not enforced.** Needs `setrlimit`/cgroups, i.e. `libc`. The field round-trips but does nothing.
-- **No schema versioning.** Bincode has no migration story; the `parsed` field change was a silent breaking change to any pre-existing `.forgectl.db`. A version byte prefix is under "Future considerations" in `architecture.md` and is looking overdue.
-- `crates/flow/src/types.rs` still has `parsed: Option<serde_json::Value>`. Currently **safe** — those types are in-memory only and never bincode-persisted — but a loaded gun if anyone persists them later.
+- **Paid vendors are untried.** Claude, Codex, and Antigravity need only an image and a vendor registration — nothing in the harness is OpenCode-specific — but none has been run. Codex was out of credits when checked.
+- **Live-model flakiness is unmeasured.** The suite passed twice in a row, not fifty times. The tasks are deliberately small and assertions are on filesystem and forge state rather than model prose, but a weak free model could still fail to follow the commit instruction.
+- **Redaction only covers values the harness knows.** A secret the agent reads from a mounted file, or derives, is still stored verbatim in the execution log.
 
 ## Important constraints
 
