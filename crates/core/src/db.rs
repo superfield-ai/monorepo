@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{FeatureStatus, FeatureKind, GateVerdict};
 use crate::types::{
-    Feature, Phase, Release, SelectRecord, RegisteredFlow, FlowExecution, FlowStep,
+    Feature, Group, GroupChild, SelectRecord, RegisteredFlow, FlowExecution, FlowStep,
     FlowVersion, VersionStatus, VersionOrigin, FeedbackOutcome, HumanFeedback,
     Budget, Spend, HaltReason, SpinCheckConfig,
     RegisteredVendor, PromptDelivery, VendorOutput, SandboxConfig,
@@ -22,7 +22,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Identity of a database file at a point in time: (modified, length).
 ///
@@ -41,8 +41,7 @@ fn stamp_of(path: &Path) -> Option<FileStamp> {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Database {
     pub features: HashMap<String, Feature>,
-    pub phases: HashMap<String, Phase>,
-    pub releases: HashMap<String, Release>,
+    pub groups: HashMap<String, Group>,
     #[serde(default)]
     pub ci_command: String,
     #[serde(default)]
@@ -100,18 +99,18 @@ impl Database {
         self.features.get_mut(id)
     }
 
-    pub fn add_phase(&mut self, phase: Phase) {
-        self.phases.insert(phase.id.clone(), phase);
+    pub fn add_group(&mut self, group: Group) {
+        self.groups.insert(group.id.clone(), group);
     }
 
-    pub fn add_phase_simple(&mut self, id: &str, name: &str) {
-        self.add_phase(Phase {
+    pub fn add_group_simple(&mut self, id: &str, name: &str) {
+        self.add_group(Group {
             id: id.to_string(),
             name: name.to_string(),
             goal: String::new(),
-            feature_ids: Vec::new(),
-            release_id: None,
+            children: Vec::new(),
             depends_on: Vec::new(),
+            completion: crate::types::CompletionRule::AllChildrenDone,
             parallelizable: false,
             serialization_reason: None,
             parallel_groups: Vec::new(),
@@ -119,32 +118,65 @@ impl Database {
         });
     }
 
-    pub fn assign_feature(&mut self, feature_id: &str, phase_id: &str) -> Result<(), String> {
+    pub fn assign_feature(&mut self, feature_id: &str, group_id: &str) -> Result<(), String> {
         if !self.features.contains_key(feature_id) {
             return Err(format!("feature {} not found", feature_id));
         }
-        if !self.phases.contains_key(phase_id) {
-            return Err(format!("phase {} not found", phase_id));
+        if !self.groups.contains_key(group_id) {
+            return Err(format!("group {} not found", group_id));
         }
-        let fid = feature_id.to_string();
-        if let Some(phase) = self.phases.get_mut(phase_id) {
-            if !phase.feature_ids.contains(&fid) {
-                phase.feature_ids.push(fid);
+        let child = GroupChild::Feature(feature_id.to_string());
+        if let Some(group) = self.groups.get_mut(group_id) {
+            if !group.children.contains(&child) {
+                group.children.push(child);
             }
         }
         Ok(())
     }
 
-    pub fn get_phase_mut(&mut self, id: &str) -> Option<&mut Phase> {
-        self.phases.get_mut(id)
+    pub fn get_group_mut(&mut self, id: &str) -> Option<&mut Group> {
+        self.groups.get_mut(id)
     }
 
-    pub fn add_release(&mut self, release: Release) {
-        self.releases.insert(release.id.clone(), release);
+    /// Nest `child_id` inside `parent_id`. No cycle rejection here — same
+    /// convention as feature dependencies (`has_cycle`/`validate_feature`):
+    /// mutation never refuses, `validate_group` is what surfaces a cycle.
+    /// The one exception is direct self-containment, rejected inline since
+    /// it's a free O(1) check and never a legitimate group shape.
+    pub fn add_child_group(&mut self, parent_id: &str, child_id: &str) -> Result<(), String> {
+        if parent_id == child_id {
+            return Err(format!("group {} cannot contain itself", parent_id));
+        }
+        if !self.groups.contains_key(parent_id) {
+            return Err(format!("group {} not found", parent_id));
+        }
+        if !self.groups.contains_key(child_id) {
+            return Err(format!("group {} not found", child_id));
+        }
+        let child = GroupChild::Group(child_id.to_string());
+        if let Some(parent) = self.groups.get_mut(parent_id) {
+            if !parent.children.contains(&child) {
+                parent.children.push(child);
+            }
+        }
+        Ok(())
     }
 
-    pub fn get_release_mut(&mut self, id: &str) -> Option<&mut Release> {
-        self.releases.get_mut(id)
+    pub fn remove_child_group(&mut self, parent_id: &str, child_id: &str) {
+        if let Some(parent) = self.groups.get_mut(parent_id) {
+            parent.children.retain(|c| c != &GroupChild::Group(child_id.to_string()));
+        }
+    }
+
+    /// Groups whose `children` list this group's id — the derived
+    /// replacement for the old stored `Phase.release_id` pointer.
+    pub fn group_parents(&self, group_id: &str) -> Vec<String> {
+        let target = GroupChild::Group(group_id.to_string());
+        self.groups
+            .values()
+            .filter(|g| g.children.contains(&target))
+            .map(|g| g.id.clone())
+            .collect()
     }
 
     /// Load a database, refusing anything this build cannot read correctly.
@@ -248,26 +280,58 @@ impl Database {
 
     // --- DAG queries ---
 
-    pub fn phase_complete(&self, phase_id: &str) -> bool {
-        match self.phases.get(phase_id) {
-            Some(phase) => phase
-                .feature_ids
-                .iter()
-                .all(|fid| self.features.get(fid).is_some_and(|f| f.status.is_done())),
-            None => false,
-        }
+    pub fn group_complete(&self, group_id: &str) -> bool {
+        dag::group_complete(&self.features, &self.groups, group_id)
     }
 
-    pub fn phase_blocked(&self, phase_id: &str) -> Vec<String> {
-        let mut blockers = Vec::new();
-        if let Some(phase) = self.phases.get(phase_id) {
-            for dep_id in &phase.depends_on {
-                if !self.phase_complete(dep_id) {
-                    blockers.push(dep_id.clone());
+    pub fn group_blocked(&self, group_id: &str) -> Vec<String> {
+        dag::group_blocked(&self.features, &self.groups, group_id)
+    }
+
+    pub fn has_group_depends_cycle(&self, group_id: &str, dep: &str) -> bool {
+        dag::has_group_depends_cycle(&self.groups, group_id, dep)
+    }
+
+    pub fn has_group_containment_cycle(&self, group_id: &str, child: &str) -> bool {
+        dag::has_group_containment_cycle(&self.groups, group_id, child)
+    }
+
+    pub fn validate_group(&self, group_id: &str) -> Vec<String> {
+        let mut errs = Vec::new();
+        match self.groups.get(group_id) {
+            None => { errs.push(format!("group '{}' not found", group_id)); }
+            Some(g) => {
+                if g.goal.is_empty() {
+                    errs.push("missing goal".to_string());
+                }
+                for dep in &g.depends_on {
+                    if !self.groups.contains_key(dep) {
+                        errs.push(format!("depends on nonexistent group '{}'", dep));
+                    }
+                    if self.has_group_depends_cycle(group_id, dep) {
+                        errs.push(format!("depends_on '{}' creates a cycle", dep));
+                    }
+                }
+                for child in &g.children {
+                    match child {
+                        GroupChild::Feature(fid) => {
+                            if !self.features.contains_key(fid) {
+                                errs.push(format!("references missing feature '{}'", fid));
+                            }
+                        }
+                        GroupChild::Group(gid) => {
+                            if !self.groups.contains_key(gid) {
+                                errs.push(format!("references missing group '{}'", gid));
+                            }
+                            if self.has_group_containment_cycle(group_id, gid) {
+                                errs.push(format!("contains '{}', which creates a cycle", gid));
+                            }
+                        }
+                    }
                 }
             }
         }
-        blockers
+        errs
     }
 
     pub fn feature_deps_closed(&self, feature_id: &str) -> bool {
@@ -290,7 +354,7 @@ impl Database {
     }
 
     pub fn ready_features(&self) -> Vec<String> {
-        dag::ready_features(&self.features, &self.phases)
+        dag::ready_features(&self.features, &self.groups)
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
@@ -298,11 +362,11 @@ impl Database {
     }
 
     pub fn select_next(&self) -> Option<String> {
-        dag::select_next(&self.features, &self.phases)
+        dag::select_next(&self.features, &self.groups)
     }
 
     pub fn select_batch(&self, max_speculative: usize) -> Vec<String> {
-        dag::select_batch(&self.features, &self.phases, &self.select_history, max_speculative)
+        dag::select_batch(&self.features, &self.groups, &self.select_history, max_speculative)
     }
 
     pub fn record_select(&mut self, feature_id: &str) {
@@ -377,32 +441,34 @@ impl Database {
                         errs.push(format!("dependency '{}' creates a cycle", dep));
                     }
                 }
-                if !self.phases.values().any(|p| p.feature_ids.iter().any(|f| f == feature_id)) {
-                    errs.push("not assigned to any phase".to_string());
+                let as_child = GroupChild::Feature(feature_id.to_string());
+                if !self.groups.values().any(|g| g.children.contains(&as_child)) {
+                    errs.push("not assigned to any group".to_string());
                 }
             }
         }
         errs
     }
 
-    pub fn phase_position(&self, feature_id: &str) -> Option<String> {
-        dag::phase_position(&self.features, &self.phases, feature_id)
+    pub fn group_position(&self, feature_id: &str) -> Option<String> {
+        dag::group_position(&self.features, &self.groups, feature_id)
     }
 
     pub fn bump_to_soonest(&mut self, feature_id: &str) -> Result<String, String> {
-        let target_phase = dag::bump_to_soonest(&self.features, &self.phases, feature_id)
-            .ok_or_else(|| format!("{}: no sooner phase available (deps not closed or already in earliest)", feature_id))?;
+        let target_group = dag::bump_to_soonest(&self.features, &self.groups, feature_id)
+            .ok_or_else(|| format!("{}: no sooner group available (deps not closed or already in earliest)", feature_id))?;
         let fid = feature_id.to_string();
-        let pid = target_phase.clone();
-        // Remove from current phase
-        for phase in self.phases.values_mut() {
-            phase.feature_ids.retain(|f| f != &fid);
+        let gid = target_group.clone();
+        let child = GroupChild::Feature(fid.clone());
+        // Remove from every group that currently holds it
+        for group in self.groups.values_mut() {
+            group.children.retain(|c| c != &child);
         }
-        // Add to target phase
-        if let Some(phase) = self.phases.get_mut(&pid) {
-            phase.feature_ids.push(fid.clone());
+        // Add to target group
+        if let Some(group) = self.groups.get_mut(&gid) {
+            group.children.push(child);
         }
-        Ok(format!("{}: bumped to phase {}", fid, pid))
+        Ok(format!("{}: bumped to group {}", fid, gid))
     }
 
     pub fn bump_now(&mut self, feature_id: &str) -> Result<String, String> {
@@ -460,14 +526,14 @@ impl Database {
         Ok(format!("adhoc feature {} created (branch: {})", feature_id, branch_name))
     }
 
-    pub fn adhoc_integrate(&mut self, feature_id: &str, phase_id: &str) -> Result<String, String> {
+    pub fn adhoc_integrate(&mut self, feature_id: &str, group_id: &str) -> Result<String, String> {
         let f = self.features.get(feature_id)
             .ok_or_else(|| format!("feature {} not found", feature_id))?;
         if !f.adhoc {
             return Err(format!("{}: not an adhoc feature", feature_id));
         }
-        if !self.phases.contains_key(phase_id) {
-            return Err(format!("phase {} not found", phase_id));
+        if !self.groups.contains_key(group_id) {
+            return Err(format!("group {} not found", group_id));
         }
         // Validate deps
         let deps: Vec<String> = f.dependencies.clone();
@@ -477,15 +543,16 @@ impl Database {
             }
         }
         let fid = feature_id.to_string();
-        let pid = phase_id.to_string();
+        let gid = group_id.to_string();
         let f = self.features.get_mut(&fid).unwrap();
         f.adhoc = false;
-        if let Some(phase) = self.phases.get_mut(&pid) {
-            if !phase.feature_ids.contains(&fid) {
-                phase.feature_ids.push(fid.clone());
+        let child = GroupChild::Feature(fid.clone());
+        if let Some(group) = self.groups.get_mut(&gid) {
+            if !group.children.contains(&child) {
+                group.children.push(child);
             }
         }
-        Ok(format!("{}: integrated into phase {}", fid, pid))
+        Ok(format!("{}: integrated into group {}", fid, gid))
     }
 
     // --- Flow control ---
@@ -925,11 +992,11 @@ impl Database {
     // --- Audit (pure, no I/O) ---
 
     pub fn audit_features_pure(&self) -> Vec<String> {
-        dag::audit_features(&self.features, &self.phases)
+        dag::audit_features(&self.features, &self.groups)
     }
 
-    pub fn audit_phases(&self) -> Vec<String> {
-        dag::audit_phases(&self.features, &self.phases)
+    pub fn audit_groups(&self) -> Vec<String> {
+        dag::audit_groups(&self.features, &self.groups)
     }
 
     pub fn audit_gates(&self) -> Vec<String> {
@@ -1200,10 +1267,11 @@ mod tests {
         }
     }
 
-    fn make_phase(id: &str) -> Phase {
-        Phase {
-            id: id.to_string(), name: format!("Phase {}", id), goal: format!("goal {}", id),
-            feature_ids: Vec::new(), release_id: None, depends_on: Vec::new(),
+    fn make_group(id: &str) -> Group {
+        Group {
+            id: id.to_string(), name: format!("Group {}", id), goal: format!("goal {}", id),
+            children: Vec::new(), depends_on: Vec::new(),
+            completion: crate::types::CompletionRule::AllChildrenDone,
             parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
             scout_feature_id: None,
         }
@@ -1341,80 +1409,80 @@ mod tests {
         assert!(db.has_cycle("c", "a"));
     }
 
-    // --- Phase completion ---
+    // --- Group completion ---
 
     #[test]
-    fn phase_complete_empty() {
-        let mut db = Database::new(); db.add_phase(make_phase("p1"));
-        assert!(db.phase_complete("p1"));
+    fn group_complete_empty() {
+        let mut db = Database::new(); db.add_group(make_group("p1"));
+        assert!(db.group_complete("p1"));
     }
 
     #[test]
-    fn phase_complete_all_done() {
+    fn group_complete_all_done() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p = make_phase("p1"); p.feature_ids = vec!["a".to_string()]; db.add_phase(p);
-        assert!(db.phase_complete("p1"));
+        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
+        assert!(db.group_complete("p1"));
     }
 
     #[test]
-    fn phase_complete_one_open() {
+    fn group_complete_one_open() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
         db.add_feature(make_feature("b"));
-        let mut p = make_phase("p1"); p.feature_ids = vec!["a".to_string(), "b".to_string()]; db.add_phase(p);
-        assert!(!db.phase_complete("p1"));
+        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string()), GroupChild::Feature("b".to_string())]; db.add_group(p);
+        assert!(!db.group_complete("p1"));
     }
 
     #[test]
-    fn phase_complete_wontfix_counts() {
+    fn group_complete_wontfix_counts() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Wontfix; db.add_feature(a);
-        let mut p = make_phase("p1"); p.feature_ids = vec!["a".to_string()]; db.add_phase(p);
-        assert!(db.phase_complete("p1"));
+        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
+        assert!(db.group_complete("p1"));
     }
 
     #[test]
-    fn phase_complete_nonexistent() {
+    fn group_complete_nonexistent() {
         let db = Database::new();
-        assert!(!db.phase_complete("nope"));
+        assert!(!db.group_complete("nope"));
     }
 
-    // --- Phase blocking ---
+    // --- Group blocking ---
 
     #[test]
-    fn phase_blocked_no_deps() {
-        let mut db = Database::new(); db.add_phase(make_phase("p1"));
-        assert!(db.phase_blocked("p1").is_empty());
+    fn group_blocked_no_deps() {
+        let mut db = Database::new(); db.add_group(make_group("p1"));
+        assert!(db.group_blocked("p1").is_empty());
     }
 
     #[test]
-    fn phase_blocked_dep_not_complete() {
+    fn group_blocked_dep_not_complete() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut p1 = make_phase("p1"); p1.feature_ids = vec!["a".to_string()]; db.add_phase(p1);
-        let mut p2 = make_phase("p2"); p2.depends_on = vec!["p1".to_string()]; db.add_phase(p2);
-        assert_eq!(db.phase_blocked("p2"), vec!["p1"]);
+        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
+        let mut p2 = make_group("p2"); p2.depends_on = vec!["p1".to_string()]; db.add_group(p2);
+        assert_eq!(db.group_blocked("p2"), vec!["p1"]);
     }
 
     #[test]
-    fn phase_blocked_dep_complete() {
+    fn group_blocked_dep_complete() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p1 = make_phase("p1"); p1.feature_ids = vec!["a".to_string()]; db.add_phase(p1);
-        let mut p2 = make_phase("p2"); p2.depends_on = vec!["p1".to_string()]; db.add_phase(p2);
-        assert!(db.phase_blocked("p2").is_empty());
+        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
+        let mut p2 = make_group("p2"); p2.depends_on = vec!["p1".to_string()]; db.add_group(p2);
+        assert!(db.group_blocked("p2").is_empty());
     }
 
     #[test]
-    fn phase_blocked_multiple_deps() {
+    fn group_blocked_multiple_deps() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p1 = make_phase("p1"); p1.feature_ids = vec!["a".to_string()]; db.add_phase(p1);
+        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
         db.add_feature(make_feature("x"));
-        let mut p2 = make_phase("p2"); p2.feature_ids = vec!["x".to_string()]; db.add_phase(p2);
-        let mut p3 = make_phase("p3"); p3.depends_on = vec!["p1".to_string(), "p2".to_string()]; db.add_phase(p3);
-        assert_eq!(db.phase_blocked("p3"), vec!["p2"]);
+        let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("x".to_string())]; db.add_group(p2);
+        let mut p3 = make_group("p3"); p3.depends_on = vec!["p1".to_string(), "p2".to_string()]; db.add_group(p3);
+        assert_eq!(db.group_blocked("p3"), vec!["p2"]);
     }
 
     // --- Ready features ---
@@ -1438,9 +1506,9 @@ mod tests {
     fn ready_features_respects_phase_blocking() {
         let mut db = Database::new();
         db.add_feature(make_feature("a")); db.add_feature(make_feature("x"));
-        let mut p2 = make_phase("p2"); p2.feature_ids = vec!["x".to_string()]; db.add_phase(p2);
-        let mut p1 = make_phase("p1"); p1.depends_on = vec!["p2".to_string()];
-        p1.feature_ids = vec!["a".to_string()]; db.add_phase(p1);
+        let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("x".to_string())]; db.add_group(p2);
+        let mut p1 = make_group("p1"); p1.depends_on = vec!["p2".to_string()];
+        p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
         let ready = db.ready_features();
         assert!(!ready.contains(&"a".to_string()));
         assert!(ready.contains(&"x".to_string()));
@@ -1597,9 +1665,10 @@ mod tests {
         let mut f = make_feature("auth"); f.status = FeatureStatus::Coded;
         f.dependencies = vec!["scout".to_string()]; f.branch_sha = Some("abc123".to_string());
         f.ci_checks_green = true; f.compliance_verdict = GateVerdict::Pass; db.add_feature(f);
-        let mut p = make_phase("foundation"); p.feature_ids = vec!["auth".to_string()];
-        p.depends_on = vec!["setup".to_string()]; db.add_phase(p);
-        db.add_release(Release { id: "0.1.0".to_string(), phase_ids: vec!["foundation".to_string()] });
+        let mut p = make_group("foundation"); p.children = vec![GroupChild::Feature("auth".to_string())];
+        p.depends_on = vec!["setup".to_string()]; db.add_group(p);
+        let mut r = make_group("0.1.0"); r.children = vec![GroupChild::Group("foundation".to_string())];
+        db.add_group(r);
         db.save(&db_path).unwrap();
         let loaded = Database::load(&db_path).unwrap();
         assert_eq!(loaded.features.len(), 1);
@@ -1609,8 +1678,7 @@ mod tests {
         assert_eq!(lf.branch_sha, Some("abc123".to_string()));
         assert!(lf.ci_checks_green);
         assert_eq!(lf.compliance_verdict, GateVerdict::Pass);
-        assert_eq!(loaded.phases.len(), 1);
-        assert_eq!(loaded.releases.len(), 1);
+        assert_eq!(loaded.groups.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2144,22 +2212,22 @@ mod tests {
         let mut auth = make_feature("auth"); auth.dependencies = vec!["scout".to_string()]; db.add_feature(auth);
         db.add_feature(make_feature("db"));
         let mut api = make_feature("api"); api.dependencies = vec!["auth".to_string(), "db".to_string()]; db.add_feature(api);
-        let mut p_foundation = make_phase("foundation"); p_foundation.feature_ids = vec!["scout".to_string()]; db.add_phase(p_foundation);
-        let mut p_core = make_phase("core"); p_core.depends_on = vec!["foundation".to_string()];
-        p_core.feature_ids = vec!["auth".to_string(), "db".to_string()]; db.add_phase(p_core);
-        let mut p_api = make_phase("api"); p_api.depends_on = vec!["core".to_string()];
-        p_api.feature_ids = vec!["api".to_string()]; db.add_phase(p_api);
-        assert!(db.phase_complete("foundation"));
-        assert!(db.phase_blocked("core").is_empty());
-        assert_eq!(db.phase_blocked("api"), vec!["core"]);
+        let mut p_foundation = make_group("foundation"); p_foundation.children = vec![GroupChild::Feature("scout".to_string())]; db.add_group(p_foundation);
+        let mut p_core = make_group("core"); p_core.depends_on = vec!["foundation".to_string()];
+        p_core.children = vec![GroupChild::Feature("auth".to_string()), GroupChild::Feature("db".to_string())]; db.add_group(p_core);
+        let mut p_api = make_group("api"); p_api.depends_on = vec!["core".to_string()];
+        p_api.children = vec![GroupChild::Feature("api".to_string())]; db.add_group(p_api);
+        assert!(db.group_complete("foundation"));
+        assert!(db.group_blocked("core").is_empty());
+        assert_eq!(db.group_blocked("api"), vec!["core"]);
         let ready = db.ready_features();
         assert!(ready.contains(&"auth".to_string()));
         assert!(ready.contains(&"db".to_string()));
         assert!(!ready.contains(&"api".to_string()));
         db.features.get_mut("auth").unwrap().status = FeatureStatus::Merged;
         db.features.get_mut("db").unwrap().status = FeatureStatus::Merged;
-        assert!(db.phase_complete("core"));
-        assert!(db.phase_blocked("api").is_empty());
+        assert!(db.group_complete("core"));
+        assert!(db.group_blocked("api").is_empty());
         assert!(db.ready_features().contains(&"api".to_string()));
     }
 
@@ -2173,39 +2241,68 @@ mod tests {
         assert!(db.feature_deps_closed("b"));
     }
 
-    // --- Release readiness ---
+    // --- Release readiness (now just group_complete, recursively, on a group of groups) ---
 
     #[test]
-    fn release_ready_all_phases_complete() {
+    fn group_complete_release_ready_when_all_phases_complete() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p = make_phase("p1"); p.feature_ids = vec!["a".to_string()]; db.add_phase(p);
-        db.add_release(Release { id: "r1".to_string(), phase_ids: vec!["p1".to_string()] });
-        let incomplete: Vec<String> = db.releases["r1"].phase_ids.iter()
-            .filter(|pid| !db.phase_complete(pid)).cloned().collect();
-        assert!(incomplete.is_empty());
+        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
+        let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
+        // No separate "release readiness" check needed: the same group_complete
+        // that answers "is this phase done" recurses into "is this release done".
+        assert!(db.group_complete("r1"));
     }
 
     #[test]
-    fn release_not_ready() {
+    fn group_complete_release_not_ready() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut p = make_phase("p1"); p.feature_ids = vec!["a".to_string()]; db.add_phase(p);
-        db.add_release(Release { id: "r1".to_string(), phase_ids: vec!["p1".to_string()] });
-        let incomplete: Vec<String> = db.releases["r1"].phase_ids.iter()
-            .filter(|pid| !db.phase_complete(pid)).cloned().collect();
-        assert_eq!(incomplete, vec!["p1"]);
+        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
+        let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
+        assert!(!db.group_complete("r1"));
     }
 
     #[test]
-    fn release_add_phase_sets_phase_release_id() {
+    fn group_add_child_then_group_parents_derives_link() {
         let mut db = Database::new();
-        db.add_phase(make_phase("p1"));
-        db.add_release(Release { id: "r1".to_string(), phase_ids: Vec::new() });
-        if let Some(r) = db.get_release_mut("r1") { r.phase_ids.push("p1".to_string()); }
-        if let Some(p) = db.get_phase_mut("p1") { p.release_id = Some("r1".to_string()); }
-        assert_eq!(db.phases["p1"].release_id.as_deref(), Some("r1"));
-        assert!(db.releases["r1"].phase_ids.contains(&"p1".to_string()));
+        db.add_group(make_group("p1"));
+        db.add_group(make_group("r1"));
+        db.add_child_group("r1", "p1").unwrap();
+        assert!(db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
+        // No stored back-pointer: the parent link is derived by scanning for it.
+        assert_eq!(db.group_parents("p1"), vec!["r1".to_string()]);
+        assert!(db.group_parents("r1").is_empty());
+    }
+
+    #[test]
+    fn group_parents_returns_every_parent_when_shared() {
+        let mut db = Database::new();
+        db.add_group(make_group("child"));
+        db.add_group(make_group("parent-a"));
+        db.add_group(make_group("parent-b"));
+        db.add_child_group("parent-a", "child").unwrap();
+        db.add_child_group("parent-b", "child").unwrap();
+        let mut parents = db.group_parents("child");
+        parents.sort();
+        assert_eq!(parents, vec!["parent-a".to_string(), "parent-b".to_string()]);
+    }
+
+    #[test]
+    fn add_child_group_rejects_self_containment() {
+        let mut db = Database::new();
+        db.add_group(make_group("a"));
+        assert!(db.add_child_group("a", "a").is_err());
+    }
+
+    #[test]
+    fn validate_group_catches_depends_and_containment_cycles() {
+        let mut db = Database::new();
+        db.add_group(make_group("a"));
+        let mut b = make_group("b"); b.depends_on = vec!["a".to_string()]; db.add_group(b);
+        db.get_group_mut("a").unwrap().depends_on = vec!["b".to_string()];
+        let errs = db.validate_group("a");
+        assert!(errs.iter().any(|e| e.contains("creates a cycle")), "errs: {:?}", errs);
     }
 
     #[test]
@@ -2243,8 +2340,8 @@ mod tests {
     fn select_next_respects_phase_order() {
         let mut db = Database::new();
         db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
-        let mut p1 = make_phase("p1"); p1.feature_ids = vec!["b".to_string()]; db.add_phase(p1);
-        let mut p2 = make_phase("p2"); p2.feature_ids = vec!["a".to_string()]; db.add_phase(p2);
+        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("b".to_string())]; db.add_group(p1);
+        let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p2);
         let next = db.select_next().unwrap();
         assert_eq!(next, "b");
     }
@@ -2260,10 +2357,10 @@ mod tests {
     }
 
     #[test]
-    fn audit_phases_catches_missing_goal() {
+    fn audit_groups_catches_missing_goal() {
         let mut db = Database::new();
-        let mut p = make_phase("p1"); p.goal = String::new(); db.add_phase(p);
-        let issues = db.audit_phases();
+        let mut p = make_group("p1"); p.goal = String::new(); db.add_group(p);
+        let issues = db.audit_groups();
         assert!(issues.iter().any(|i| i.contains("goal")));
     }
 

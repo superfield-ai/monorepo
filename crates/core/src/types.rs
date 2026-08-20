@@ -53,34 +53,51 @@ pub struct ParallelGroup {
     pub depends_on: Vec<String>,
 }
 
+/// A child of a `Group`: either a leaf `Feature` or a nested `Group`.
+///
+/// This is what makes grouping recursive instead of a fixed two-level
+/// Release-of-Phases-of-Features shape — see the "generic grouping" proposal
+/// in architecture.md.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupChild {
+    Feature(String),
+    Group(String),
+}
+
+/// How a `Group` decides it's done, evaluated over its direct children.
+///
+/// A closed enum rather than a user-supplied predicate: forgectl answers
+/// "is this ready" deterministically and without a model call, and letting a
+/// group attach arbitrary logic to "done" would give that up. If a rule
+/// can't be expressed here, it belongs in workctl (inference-aware), not in
+/// this inference-agnostic completion check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompletionRule {
+    AllChildrenDone,
+    AnyChildDone,
+    NOfM(u32),
+}
+
+/// A node in the plan tree: composed of `Feature`s, other `Group`s, or a mix
+/// of both, at any depth. Replaces the old fixed `Release`/`Phase` split —
+/// what used to be "a release" is just a `Group` whose children are `Group`s,
+/// and "a phase" is a `Group` whose children are `Feature`s.
+///
+/// There is no stored parent pointer: a group's parent(s) are derived by
+/// scanning `Database::groups` for any group whose `children` contains this
+/// group's id, rather than maintained as a separate bidirectional link.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Phase {
+pub struct Group {
     pub id: String,
     pub name: String,
     pub goal: String,
-    pub feature_ids: Vec<String>,
-    pub release_id: Option<String>,
+    pub children: Vec<GroupChild>,
     pub depends_on: Vec<String>,
+    pub completion: CompletionRule,
     pub parallelizable: bool,
     pub serialization_reason: Option<String>,
     pub parallel_groups: Vec<ParallelGroup>,
     pub scout_feature_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Release {
-    pub id: String,
-    pub phase_ids: Vec<String>,
-}
-
-pub fn phase_status_label(done: bool, blocked: bool) -> &'static str {
-    if done {
-        "DONE"
-    } else if blocked {
-        "BLOCKED"
-    } else {
-        "OPEN"
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

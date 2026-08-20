@@ -1478,7 +1478,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     println!("=== work: {} ===", feature.id);
     println!("problem: {}", feature.problem);
     println!("status:  {}  risk: {}  branch: {}", feature.status, feature.risk, feature.branch_name);
-    if let Some(pos) = db.phase_position(&feature.id) {
+    if let Some(pos) = db.group_position(&feature.id) {
         println!("plan:    {}", pos);
     }
     println!("flow:    {}   vendor: {}", args.flow, args.vendor);
@@ -3114,7 +3114,7 @@ steps:
     }
 
     /// Regression: an earlier version selected only via `select_batch`, whose
-    /// primary pass walks phases — so a feature with no phase was never picked
+    /// primary pass walks groups — so a feature with no group was never picked
     /// and the loop went idle with work outstanding.
     #[test]
     fn loop_selects_features_that_belong_to_no_phase() {
@@ -3127,7 +3127,7 @@ steps:
         let mut f = work_feature();
         f.dependencies.clear();
         db.add_feature(f);
-        assert!(db.phases.is_empty(), "precondition: the feature is in no phase");
+        assert!(db.groups.is_empty(), "precondition: the feature is in no group");
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 

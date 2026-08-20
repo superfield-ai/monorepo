@@ -6,10 +6,10 @@ The codebase ships **two binaries** with a deliberate split of concerns:
 
 | Binary | Role | Answers |
 |---|---|---|
-| `forgectl` (the **forge**) | Manages the plan: features, phases, releases, dependencies, selection, gates, worktree lifecycle. **Inference-agnostic** — it knows nothing about agents or models. | "What should be worked on next?" "Is this feature merge-ready?" |
+| `forgectl` (the **forge**) | Manages the plan: features, groups (recursive — a group's children are features or nested groups), dependencies, selection, gates, worktree lifecycle. **Inference-agnostic** — it knows nothing about agents or models. | "What should be worked on next?" "Is this feature merge-ready?" |
 | `workctl` (the **harness**) | Drives the inference agent by spawning headless agent CLIs as subprocesses. Owns flows, vendors, prompt injection, and supervision. A "skill" is just a flow, referenced by convention — see [Skills are flows](#skills-are-flows). | "What prompt do I send the agent now?" "What do I do with its response?" |
 
-`forgectl` tracks features, phases, and releases — modeling the Superfield planning and execution contract where 1 feature = 1 PR, phases are semantic human-readable groupings, and parallelization is derived from the dependency DAG.
+`forgectl` tracks features and groups — modeling the Superfield planning and execution contract where 1 feature = 1 PR, groups are semantic human-readable groupings at any depth (what used to be the fixed "phase" and "release" levels are just two conventional depths of `Group` now — see [Generic grouping](#generic-grouping) below), and parallelization is derived from the dependency DAG.
 
 The boundary matters: anything that assumes an LLM is in the loop belongs in `workctl`. Keeping the forge inference-agnostic means the plan model stays usable by a human, a script, or a different harness entirely.
 
@@ -56,7 +56,7 @@ Adopting this combined mode is a different integration shape than either standal
 The earlier table still holds: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into, and standalone workctl treats the flow/vendor layer as usable with no notion of a forge at all. Put together, the coupling between them is intentionally thin and comes in two distinct forms, neither of which is a compiled dependency:
 
 - **Library-level**: both binaries link `forge-core` for the DB format, but `workctl` never links the `forgectl` crate — it's coupled to the shared, inference-agnostic data model, not to the forge binary.
-- **Process-level, and entirely opt-in**: `workctl work`/`loop` shell out to a binary named by `--forge` (default `"forgectl"`) for exactly three things — `ensure-worktree`/`find-worktree`/`cleanup-worktrees` behind `--worktree`, `sync-all` behind `--sync`, and `merge-feature` behind `--merge` — plus `select_next()` reading forge-populated `features`/`phases` when `--feature` is omitted. None of these run unless asked for; swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
+- **Process-level, and entirely opt-in**: `workctl work`/`loop` shell out to a binary named by `--forge` (default `"forgectl"`) for exactly three things — `ensure-worktree`/`find-worktree`/`cleanup-worktrees` behind `--worktree`, `sync-all` behind `--sync`, and `merge-feature` behind `--merge` — plus `select_next()` reading forge-populated `features`/`groups` when `--feature` is omitted. None of these run unless asked for; swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
 
 ## Workspace
 
@@ -71,7 +71,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-flow` | `crates/flow` | YAML flow definitions, condition evaluation, step execution (control plane) |
 | `forge-supervisor` | `crates/supervisor` | Supervises the auto-loop: spawn, backoff restart, tick timeout |
 | `forge-agent` | `crates/agent` | Spawns headless agent CLIs (Claude Code, Codex, …) and extracts replies |
-| `forgectl` | `src/lib.rs` | Forge CLI: features, phases, releases, CI, selection, worktrees, tick |
+| `forgectl` | `src/lib.rs` | Forge CLI: features, groups, CI, selection, worktrees, tick |
 | `workctl` | `workctl/src/main.rs` | Harness CLI: flows (skills included — see [Flow control](#flow-control)), vendors, supervisor |
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with two thin binaries over it: `forgectl` (`src/main.rs`) and its short alias `fctl` (`src/bin/fctl.rs`). Pointing two `[[bin]]` targets at the same `main.rs` would make cargo warn on every build and compile the test suite twice.
@@ -93,7 +93,7 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
         │ forgectl │ ───────────────▶│          │
         │ (forge)  │◀─────────────── │ .forgectl│
         └──────────┘  features,      │   .db    │
-                      phases, gates  │          │
+                      groups, gates  │          │
         ┌──────────┐                 │(forge-   │
         │ workctl  │ ───────────────▶│  core)   │
         │(harness) │◀─────────────── │          │
@@ -106,7 +106,7 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
 
 `forge-core` contains four modules:
 - `model` — enums: `FeatureStatus`, `GateVerdict`, `FeatureKind`
-- `types` — structs: `Feature`, `Phase`, `Release`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, `RegisteredFlow`, `FlowVersion`, `FlowExecution`), governance types (`Budget`, `Spend`, `SpinCheckConfig`, `HaltReason`), `HumanFeedback`
+- `types` — structs: `Feature`, `Group` (recursive: children are `Feature`s or nested `Group`s, done-ness via a `CompletionRule`), `GroupChild`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, `RegisteredFlow`, `FlowVersion`, `FlowExecution`), governance types (`Budget`, `Spend`, `SpinCheckConfig`, `HaltReason`), `HumanFeedback`
 - `db` — `Database` struct, CRUD methods, persistence (bincode), sync bridge methods
 - `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
 - `conditions` — deterministic condition evaluation for flow branching
@@ -136,7 +136,7 @@ Feature
   -- dependency graph --
   dependencies:          Vec<String>     // feature IDs this depends on
   parallel_safe:         bool            // eligible for speculative development (default: false)
-  parallel_group:        Option<String>  // named group within its phase
+  parallel_group:        Option<String>  // named group within its containing Group
   kind:                  FeatureKind
   risk:                  u8              // 1-10
   expected_touchpoints:  Vec<String>     // files/modules expected to change
@@ -147,7 +147,7 @@ Feature
   draft:                  bool             // local draft flag (default: true)
   mergeable:              bool             // from git merge-tree dry-run
    branch_behind:          bool             // feature branch is behind main
-   bumped_now:             bool             // bypass phase ordering for selection
+   bumped_now:             bool             // bypass group ordering for selection
    adhoc:                  bool             // created from adhoc exploration, not yet integrated
 
   -- CI state --
@@ -162,14 +162,24 @@ Feature
   review_head_sha:        Option<String>   // stale if != branch_sha
   spec_quality:           Option<String>
 
-Phase
+GroupChild
+  Feature(String)                        // a feature id
+  Group(String)                          // a nested group id
+
+CompletionRule
+  AllChildrenDone                        // done iff every child is done (vacuously true for zero children)
+  AnyChildDone                           // done iff at least one child is done
+  NOfM(u32)                              // done iff at least N children are done
+
+Group                                    // recursive — what used to be Phase and Release
+                                          // are just two conventional depths of this one type
   id:                    String
   name:                  String          // human-readable (e.g. "Identity foundation")
-  goal:                  String          // what this phase achieves
-  feature_ids:           Vec<String>
-  release_id:            Option<String>  // which release bucket (set bidirectionally)
-  depends_on:            Vec<String>     // phase IDs this phase waits on
-  parallelizable:        bool            // can features within run concurrently?
+  goal:                  String          // what this group achieves
+  children:              Vec<GroupChild>
+  depends_on:            Vec<String>     // group IDs this group waits on
+  completion:            CompletionRule
+  parallelizable:        bool            // can Feature children run concurrently?
   serialization_reason:  Option<String>  // why not parallelizable
   parallel_groups:       Vec<ParallelGroup>
   scout_feature_id:      Option<String>  // optional dev-scout feature
@@ -179,10 +189,6 @@ ParallelGroup
   feature_ids:           Vec<String>
   depends_on:            Vec<String>     // feature IDs (scout seams etc.)
 
-Release
-  id:                    String          // semver (e.g. "0.2.2")
-  phase_ids:             Vec<String>
-
 SelectRecord
   feature_id:            String
   branch_sha:            String
@@ -190,8 +196,7 @@ SelectRecord
 
 Database
   features:              HashMap<String, Feature>
-  phases:                HashMap<String, Phase>
-  releases:              HashMap<String, Release>
+  groups:                HashMap<String, Group>
   select_history:        Vec<SelectRecord>   // last N selections for spin detection
    remediation_attempts:  HashMap<String, u32>  // per-feature attempt counter
    vendors:               HashMap<String, RegisteredVendor> // headless agent CLIs
@@ -205,15 +210,15 @@ Database
 
 There is no explicit "waterfall" entity. The execution order is the **implicit result** of the dependency DAG:
 
-1. **Inter-phase ordering**: Phase `depends_on` creates a topological order. Phase B cannot start until all features in Phase A (which B depends on) are closed.
+1. **Inter-group ordering**: `Group.depends_on` creates a topological order among groups. Group B cannot start until Group A (which B depends on) is complete, per A's own `CompletionRule`.
 
-2. **Intra-phase ordering**: Feature `dependencies` creates a per-phase DAG. Feature Y cannot start until all features it depends on are closed.
+2. **Intra-group ordering**: Feature `dependencies` creates a per-group DAG. Feature Y cannot start until all features it depends on are closed.
 
-3. **Loop selection**: The auto loop picks 1 primary + N speculative features:
-   - **Primary**: First feature (in plan order) whose dependencies are all closed and whose phase is not blocked.
-   - **Speculative**: Any other feature (possibly from a different phase) whose own dependencies are closed and `parallel_safe = true`. Not phase-gated — dependency freedom is the only requirement.
+3. **Loop selection**: The auto loop picks 1 primary + N speculative features. Only groups eligible to directly hold a feature — those with no nested-`Group` children, i.e. what used to be exclusively "phases" — participate in this ordering; a group of groups (what used to be a "release") never did either:
+   - **Primary**: First feature (in plan order) whose dependencies are all closed and whose group is not blocked.
+   - **Speculative**: Any other feature (possibly from a different group) whose own dependencies are closed and `parallel_safe = true`. Not group-gated — dependency freedom is the only requirement.
 
-4. **Scout model**: A `dev-scout` feature creates decoupling seams (interfaces, stubs). Only features that consume those seams list the scout in their `dependencies`. Unrelated siblings in the same phase are selectable immediately.
+4. **Scout model**: A `dev-scout` feature creates decoupling seams (interfaces, stubs). Only features that consume those seams list the scout in their `dependencies`. Unrelated siblings in the same group are selectable immediately.
 
 ### Expand-Migrate-Contract
 
@@ -230,15 +235,15 @@ proposed -> specced -> in-progress -> coded -> qa -> merged
                                            \-> wontfix
 ```
 
-Transitions only move forward (validated). `wontfix` and `merged` are terminal and reachable from any state. A feature is "done" when status is `merged` or `wontfix`. A phase is complete when all its features are done. A release is complete when all its phases are done.
+Transitions only move forward (validated). `wontfix` and `merged` are terminal and reachable from any state. A feature is "done" when status is `merged` or `wontfix`. A group is done per its `CompletionRule` evaluated over its direct children, recursively — a `Feature` child is done via its status, a `Group` child is done via its own completion rule. This is what used to be two separate rules ("a phase is complete when all its features are done", "a release is complete when all its phases are done") — the same `AllChildrenDone` rule, now expressed once and applying at any depth.
 
 ### Dependency cycles
 
-Adding a dependency that would create a cycle is rejected. Cycle detection does a DFS from the dependent feature through its transitive dependency graph.
+Adding a feature dependency that would create a cycle is rejected (`has_cycle`, a DFS from the dependent feature through its transitive dependency graph). The same DFS shape exists for groups — `has_group_depends_cycle` over `Group.depends_on` edges, and `has_group_containment_cycle` over `Group` nesting itself (a group cannot contain itself, directly or transitively) — but group mutations don't preventively reject a cycle; `validate-group`/`audit-groups` is what surfaces one, matching how feature-dependency cycles are only ever caught by `validate-feature`, not blocked at `add-dependency` time. The one exception is direct self-containment (`group-add-child a a`), rejected inline since it's a free check and never legitimate.
 
-### Bidirectional release-phase link
+### Derived group parents
 
-`release-add-phase` and `release-remove-phase` maintain both sides: `Release.phase_ids` and `Phase.release_id` stay in sync.
+There is no stored parent pointer (no `Phase.release_id` equivalent). A group's parent(s) are derived on demand by scanning `Database.groups` for any group whose `children` lists it — `Database::group_parents`. `group-add-child`/`group-remove-child` only ever touch the child list on one side, so there's no bidirectional link to keep in sync (the old `Phase.release_id`/`Release.phase_ids` pair required exactly that, in both `release-add-phase` and `release-remove-phase`).
 
 ## Persistence
 
@@ -328,53 +333,47 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 | Command | Mutates | Description |
 |---|---|---|
-| `bump <id>` | yes | Move feature to earliest phase where deps are closed |
-| `bump-now <id>` | yes | Mark feature for immediate parallel execution (bypasses phase ordering) |
+| `bump <id>` | yes | Move feature to earliest group where deps are closed |
+| `bump-now <id>` | yes | Mark feature for immediate parallel execution (bypasses group ordering) |
 | `clear-bump-now <id>` | yes | Clear the `bumped_now` flag |
 
 ### Adhoc work
 
 | Command | Mutates | Description |
 |---|---|---|
-| `adhoc-start <id> --branch <branch>` | yes | Create adhoc feature (no phase, minimal metadata, for exploration) |
+| `adhoc-start <id> --branch <branch>` | yes | Create adhoc feature (no group, minimal metadata, for exploration) |
 | `adhoc-status` | no | List all adhoc features |
-| `adhoc-integrate <id> --phase <phase>` | yes | Assign adhoc feature to a phase after exploration |
+| `adhoc-integrate <id> --group <group>` | yes | Assign adhoc feature to a group after exploration |
 
-### Phase commands
+### Group commands
 
-| Command | Mutates | Description |
-|---|---|---|
-| `add-phase <id> --name <name> --goal <goal>` | yes | Create a phase |
-| `phase-add-feature <phase> <feature>` | yes | Add feature to phase |
-| `phase-remove-feature <phase> <feature>` | yes | Remove feature from phase |
-| `set-phase-depends <phase> --depends-on <dep>` | yes | Declare phase dependency |
-| `remove-phase-depends <phase> --depends-on <dep>` | yes | Remove a phase dependency |
-| `set-phase-parallel <phase> <true|false>` | yes | Toggle phase parallelizability |
-| `set-serialization-reason <phase> <reason|none>` | yes | Set why phase is serialized |
-| `set-scout-feature <phase> <feature|none>` | yes | Set scout feature for phase |
-| `add-parallel-group <phase> <group-name> <feature-ids>` | yes | Add a parallel group |
-| `remove-parallel-group <phase> <group-name>` | yes | Remove a parallel group |
-| `list-phases` | no | List phases and their features |
-| `show-phase <id>` | no | Show phase with dependency info |
-
-### Release commands
+What used to be separate `phase-*`/`release-*` command trees is one `group-*` tree — a "phase" is just a group whose children are features, a "release" is just a group whose children are groups (see [Generic grouping](#generic-grouping)).
 
 | Command | Mutates | Description |
 |---|---|---|
-| `add-release <id>` | yes | Create a release |
-| `release-add-phase <release> <phase>` | yes | Add phase to release (sets `Phase.release_id`) |
-| `release-remove-phase <release> <phase>` | yes | Remove phase from release |
-| `list-releases` | no | List releases and their phases |
+| `add-group <id> --name <name> --goal <goal> [--completion all\|any] [--n-of-m N]` | yes | Create a group (`--completion` default `all`; `--n-of-m` overrides to `NOfM(N)`) |
+| `group-add-feature <group> <feature>` | yes | Add feature to group |
+| `group-remove-feature <group> <feature>` | yes | Remove feature from group |
+| `group-add-child <parent> <child>` | yes | Nest one group inside another (rejects direct self-containment) |
+| `group-remove-child <parent> <child>` | yes | Un-nest a child group |
+| `set-group-depends <group> --depends-on <dep>` | yes | Declare group dependency |
+| `remove-group-depends <group> --depends-on <dep>` | yes | Remove a group dependency |
+| `set-group-parallel <group> <true|false>` | yes | Toggle group parallelizability |
+| `set-group-serialization-reason <group> <reason|none>` | yes | Set why group is serialized |
+| `set-group-scout-feature <group> <feature|none>` | yes | Set scout feature for group |
+| `add-parallel-group <group> <group-name> <feature-ids>` | yes | Add a parallel group |
+| `remove-parallel-group <group> <group-name>` | yes | Remove a parallel group |
+| `list-groups` | no | List groups, status, and child counts |
+| `show-group <id>` | no | Show group with children, dependency info, and derived parents |
 
 ### Query commands
 
 | Command | Mutates | Description |
 |---|---|---|
-| `show-ready` | no | Show features ready to develop (deps closed, phase unblocked) |
-| `show-waterfall` | no | Show phases in topological order with feature readiness |
+| `show-ready` | no | Show features ready to develop (deps closed, group unblocked) |
+| `show-waterfall` | no | Show root groups in topological order, recursing into children, with feature readiness |
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
-| `check-phase-complete <id>` | no | Check if all features in a phase are done |
-| `check-release-ready <id>` | no | Check if all phases in a release are done |
+| `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
 | `export` | no | Dump full DB as JSON to stdout |
 | `shell` | n/a | Enter interactive mode |
 
@@ -392,9 +391,9 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 | Command | Mutates | Description |
 |---|---|---|
 | `select-next` | no | Pick the best feature (primary, plan-order, deps-closed) |
-| `select-batch [--max-spec N]` | no | Pick primary + N speculative features (parallel_safe, cross-phase) |
+| `select-batch [--max-spec N]` | no | Pick primary + N speculative features (parallel_safe, cross-group) |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
-| `status-summary` | no | Dashboard: counts by status, phase completion, release readiness |
+| `status-summary` | no | Dashboard: counts by status, group completion |
 
 ### Merge readiness checks
 
@@ -746,7 +745,7 @@ Each iteration: ask the forge to select → run the agent through the flow → s
 
 It stops when the forge has nothing ready, the iteration budget is spent, or every remaining feature has stalled.
 
-**Features the forge already considers ready are not re-worked.** Selection scores by phase and risk, not by merge readiness, so a finished feature stays selectable — and without a guard the loop pays an agent to redo work that is already done. With `--merge` such features are merged and the loop moves on; without it they are reported once and the loop goes idle rather than spinning on them.
+**Features the forge already considers ready are not re-worked.** Selection scores by group and risk, not by merge readiness, so a finished feature stays selectable — and without a guard the loop pays an agent to redo work that is already done. With `--merge` such features are merged and the loop moves on; without it they are reported once and the loop goes idle rather than spinning on them.
 
 ### Parallel dispatch
 
@@ -762,7 +761,7 @@ Features advance in lockstep, one step per round. A fast feature waits for the s
 
 Measured on three features whose agent takes 2s each: **2.3s wall clock at `--parallel 3` against 6.4s sequential**, with each branch containing only its own work.
 
-Both selectors are needed. `select_batch` alone is not enough: its primary pass walks phases, so a feature belonging to no phase would never be picked and the loop would go idle with work outstanding.
+Both selectors are needed. `select_batch` alone is not enough: its primary pass walks groups, so a feature belonging to no group would never be picked and the loop would go idle with work outstanding.
 
 ### Merging
 
@@ -955,66 +954,39 @@ Because SIGTERM kills the supervisor without unwinding, a stopped supervisor lea
 - **No signal handler.** With no signal crate available, the supervisor relies on sharing a process group, so an interactive Ctrl+C reaches both it and its child. A supervisor killed outright (SIGKILL) leaves its current child running.
 - **`memory_limit_bytes` is not enforced.** Capping RSS needs `setrlimit` or cgroups, which would mean a `libc` dependency. The field round-trips but does nothing.
 
-## Proposal: generic grouping instead of `Release → Phase → Feature`
+## Generic grouping
 
-**Status: proposed, not implemented.** This section documents a design direction, not current behavior — everywhere else in this document describes the system as it exists today.
+**Status: implemented** (schema version 7). `Release` and `Phase` are gone from the codebase; `Group` is the only grouping type, and every other section of this document already describes the system in these terms. This section is the design record: why the change was made, what it replaced, and where the implementation ended up diverging from the original proposal.
 
-### The critique
+### The critique that motivated it
 
-The three-level hierarchy in [Data Model](#data-model) is not a general "tasks composed of tasks" model — it's three distinct Rust types (`Release`, `Phase`, `Feature`) at fixed depth, each with its own fields and its own set of CLI commands ([Feature commands](#feature-commands), [Phase commands](#phase-commands), [Release commands](#release-commands)). `Feature` is also the *only* level with git/CI-derived state (`branch_sha`, `ci_checks_green`, `compliance_verdict`, …) — `Phase` and `Release` are pure grouping with no state of their own. That's a specific, opinionated shape: 1 feature = 1 PR, phases are the parallelism unit, releases are semver buckets of phases. It models how Superfield itself plans work, not a generic project.
+The old three-level hierarchy was not a general "tasks composed of tasks" model — it was three distinct Rust types (`Release`, `Phase`, `Feature`) at fixed depth, each with its own fields and its own CLI command tree. `Feature` was the *only* level with git/CI-derived state (`branch_sha`, `ci_checks_green`, `compliance_verdict`, …); `Phase` and `Release` were pure grouping with no state of their own — a specific, opinionated shape (1 feature = 1 PR, phases are the parallelism unit, releases are semver buckets of phases) modeling how Superfield itself plans work, not a generic project. Completion was already generic in spirit but not in code: "a phase is complete when all its features are done" and "a release is complete when all its phases are done" were the same `AllChildrenDone` rule, reimplemented once per level.
 
-Two consequences of the fixed depth:
+### The model
 
-- A user who wants a fourth level (say, an "epic" above releases, or a sub-task below a feature) can't add one without a new Rust type, new CLI subcommands, and a schema version bump ([Schema versioning](#schema-versioning)).
-- Completion is already generic in spirit but not in code: [Status lifecycle](#status-lifecycle) says "a phase is complete when all its features are done" and "a release is complete when all its phases are done" — the *same rule*, `AllChildrenDone`, reimplemented once per level (`phase_status_label`, and the equivalent release logic) rather than expressed once.
+`Phase` and `Release` collapsed into one recursive `Group` (see [Data Model](#data-model) for the exact fields). `Feature` did not change — it remains the only leaf, the only thing anchored to git/CI reality, and the only thing gate/merge logic looks at.
 
-### The proposed model
+A "release" is a `Group` whose children are `Group`s; a "phase" is a `Group` whose children are `Feature`s. Nothing about *what* a release or phase means changed — it's the same two-level convention Superfield already used, just expressed as data (how deep, what a level is named) instead of as two separate compiled types. A project that wants a third grouping level, or only one, sets it up the same way: by composing `Group`s, not by asking for a new Rust type.
 
-Collapse `Phase` and `Release` into one recursive type. `Feature` stays exactly as concrete and rigid as it is today — it remains the only leaf, the only thing anchored to git/CI reality, and the only thing gate/merge logic looks at.
+Completion is a closed `CompletionRule` enum (`AllChildrenDone` / `AnyChildDone` / `NOfM(u32)`) rather than a user-supplied predicate — the footgun-vs-productivity call from the original proposal. Letting a group attach arbitrary "done when X" logic would reintroduce exactly the ambiguity forgectl exists to remove (see [Motivation](#motivation): forgectl's value is answering "is this ready" *without* a model call or hand-written logic). The closed enum keeps every answer forgectl gives computable locally and deterministically, generalizing *which* rule applies at a given group without generalizing what a rule is allowed to do. If a rule genuinely can't be expressed in the enum, that's a signal the grouping belongs in `workctl` (inference-aware), not a reason to extend it.
 
-```
-Group
-  id:           String
-  name:         String
-  goal:         String
-  children:     Vec<GroupChild>     // GroupChild = Feature(id) | Group(id)
-  depends_on:   Vec<String>         // group IDs this group waits on
-  completion:   Rule
-  parallel_groups: Vec<ParallelGroup>   // unchanged from today's Phase field
+`Group` ordering/selection (`select_next`, `select_batch`, `bump_to_soonest`, `group_position`) only considers groups eligible to directly hold a feature — i.e. groups with no nested-`Group` children. A group with zero children at all still counts (an as-yet-empty "phase" is a valid target, same as before); a group of groups (the "release" shape) never participated in this scoring, before or after.
 
-Rule                                 // closed enum — see "Why Rule stays closed" below
-  AllChildrenDone                    // today's implicit behavior for both Phase and Release
-  AnyChildDone
-  NOfM(u32)
-```
+### Where the implementation diverged from the original proposal
 
-A "release" becomes a `Group` whose children are `Group`s; a "phase" becomes a `Group` whose children are `Feature`s. Nothing about *what* a release or phase means changes — it's the same two-level convention Superfield already uses, just expressed as data (how deep, what a level is named) instead of as two separate compiled types. A project that wants a third grouping level, or only one, sets it up the same way: by composing `Group`s, not by asking for a new Rust type.
+The proposal sketched a softer landing than what actually shipped, once it came time to build it:
 
-`ParallelGroup` and `depends_on` carry over unchanged — the DAG algorithms in `forge-core` (cycle detection, selection, phase dependency ordering) operate on IDs and edges today, not on `Phase`/`Release` as types, so they should be largely untouched by this change; the main work is the persistence and CLI layers around them.
+- **Hard cutover, not a migration.** The proposal's compatibility sketch described a one-time load migration from old `Release`/`Phase` files. The actual implementation chose a hard cutover instead: the schema version bumped from 6 to 7 with no migration path, so a pre-`Group` `.forgectl.db` is refused cleanly on load (same "upgrade forgectl" mechanism any schema bump uses — see [Schema versioning](#schema-versioning)) rather than silently reinterpreted.
+- **No `phase-*`/`release-*` CLI aliases.** The proposal suggested keeping them during a deprecation window. They were dropped outright — `group-*` is the only command tree (see [Group commands](#group-commands)) — consistent with the hard-cutover choice above.
+- **No stored parent pointer at all**, not even transitionally: `Group` never had a `release_id`-equivalent field. A group's parent(s) are derived by scanning for containment (`Database::group_parents`) — see [Derived group parents](#derived-group-parents).
+- **Group-level cycle detection matches feature-level convention exactly**: mutation never preventively rejects a cycle (`add_child_group`/`set-group-depends`), `validate-group`/`audit-groups` is what surfaces one — mirroring `has_cycle`/`validate-feature` rather than inventing a stricter rule for groups. The one deliberate exception is direct self-containment, rejected inline in `add_child_group` since it's a free O(1) check.
 
-### Why `Rule` stays a closed enum, not user code
+### Test coverage added
 
-This is the footgun-vs-productivity balance raised at the start of this proposal. The alternative — letting a user attach an arbitrary predicate ("done when X") to a group — reintroduces exactly the ambiguity forgectl exists to remove (see [Motivation](#motivation): forgectl's value is answering "is this ready" *without* a model call or hand-written logic). A closed, small enum of completion rules keeps every answer forgectl gives computable locally and deterministically, the same guarantee `AllChildrenDone` already provides today; it only generalizes *which* rule applies at a given group, not what a rule is allowed to do. If a rule genuinely can't be expressed as `AllChildrenDone`/`AnyChildDone`/`NOfM`, that's a signal the grouping belongs in `workctl` (inference-aware) rather than `forgectl` (inference-agnostic, see [Overview](#overview)), not a reason to open up the enum.
-
-### Compatibility and migration sketch
-
-- **Schema**: a new bincode schema version ([Schema versioning](#schema-versioning)) with a one-time migration: every existing `Release` becomes a `Group` with `completion: AllChildrenDone` and children pointing at its former `phase_ids`; every existing `Phase` becomes a `Group` the same way, with children pointing at its former `feature_ids`. `release_id`'s bidirectional link ([Bidirectional release-phase link](#bidirectional-release-phase-link)) becomes implicit in `Group.children`, so that invariant no longer needs separate enforcement.
-- **CLI**: `forgectl phase-*`/`forgectl release-*` ([Phase commands](#phase-commands), [Release commands](#release-commands)) become `forgectl group-*`, with `phase-*`/`release-*` kept as aliases during a deprecation window so existing scripts and skills ([forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness)) don't break immediately.
-- **workctl**: unaffected at the crate level — `workctl` doesn't depend on `Phase`/`Release` today ([Dependency direction](#workspace)) — but prompt placeholders or flow logic that assume exactly two grouping levels above a feature would need auditing.
-
-### Test plan
-
-No code in this proposal yet; this is the coverage a real implementation would need to add, mirroring the existing test style in `crates/core/src/db.rs`:
-
-- **Rule evaluation**, one test per variant: `AllChildrenDone` false until every child is done, true once they are; `AnyChildDone` true as soon as one child is; `NOfM` false below the threshold, true at and above it. Each against both `Feature` children and nested `Group` children, since completion must recurse.
-- **Depth generality**: a 1-level tree (group of features only), a 4-level tree (group of groups of groups of features), and a mixed-depth tree (one branch shallow, one deep) all compute completion correctly — the point of the change is that depth stops being hardcoded.
-- **Migration**: given a hand-built `Database` with today's `Release`/`Phase`/`Feature` shape, the migration produces a `Group` tree with `AllChildrenDone` at every migrated level and identical `select_next()`/`check_merge_ready()` results before and after — this is the regression test that matters most, since it's the one guaranteeing the migration doesn't silently change what "ready" means for existing users.
-- **Cycle detection** over `Group.depends_on` and over `Group` nesting itself (a `Group` cannot contain itself, directly or transitively), extending today's dependency-cycle test.
-- **CLI aliasing**: `forgectl phase-add` and `forgectl group-add` (with equivalent args) produce the same DB state, for the deprecation window described above.
+`crates/core` went from 94 to 107 tests as part of this change (`db.rs`/`dag.rs`), covering what had no prior art under the old `Phase`/`Release` split: `CompletionRule` per-variant behavior (including the zero-children edge case, where `AllChildrenDone` is vacuously true but `AnyChildDone` is not), completion recursing correctly through 4-level and asymmetric-depth trees, `has_group_depends_cycle`/`has_group_containment_cycle` (direct and transitive), derived-parent lookup (including a group with two parents, which the old bidirectional-link model couldn't represent), `audit_groups`' new dangling-`Group`-child check, and `select_next`/`group_position`/`bump_to_soonest` at 3-level nesting to confirm non-leaf groups are correctly excluded from scoring. `forgectl`'s CLI test module gained equivalent coverage for `group-add-child`/`group-remove-child` in place of the retired bidirectional-link tests.
 
 ## Future considerations
 
 - **Versioned schema**: Bincode doesn't natively support schema migration. A version byte prefix would allow graceful upgrades.
 - **Server mode**: For multi-user concurrency, the in-memory model could be fronted by a TCP/WebSocket server.
-- **Generic grouping**: see [Proposal: generic grouping instead of `Release → Phase → Feature`](#proposal-generic-grouping-instead-of-release--phase--feature) above.
 - **Query layer**: At scale (1000+ features), an in-memory index or SQLite cache would improve search performance over linear scans.

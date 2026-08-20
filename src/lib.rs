@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use forge_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Phase, Release, ParallelGroup, phase_status_label};
+use forge_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Group, GroupChild, CompletionRule, ParallelGroup};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -86,32 +86,38 @@ enum Commands {
     ListFeatures,
     ShowFeature { id: String },
 
-    // --- Phase commands ---
-    AddPhase { id: String, #[arg(long)] name: String, #[arg(long)] goal: String },
-    PhaseAddFeature { phase_id: String, feature_id: String },
-    PhaseRemoveFeature { phase_id: String, feature_id: String },
-    SetPhaseDepends { phase_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
-    RemovePhaseDepends { phase_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
-    SetPhaseParallel { phase_id: String, parallel: bool },
-    SetSerializationReason { phase_id: String, reason: Option<String> },
-    SetScoutFeature { phase_id: String, feature_id: Option<String> },
-    AddParallelGroup { phase_id: String, group_name: String, #[arg(value_delimiter = ',')] feature_ids: Vec<String> },
-    RemoveParallelGroup { phase_id: String, group_name: String },
-    ListPhases,
-    ShowPhase { id: String },
-
-    // --- Release commands ---
-    AddRelease { id: String },
-    ReleaseAddPhase { release_id: String, phase_id: String },
-    ReleaseRemovePhase { release_id: String, phase_id: String },
-    ListReleases,
+    // --- Group commands ---
+    /// Create a group. Default completion rule is "all children done"; pass
+    /// --completion any for "any child done", or --n-of-m <N> for "at least
+    /// N children done" (overrides --completion).
+    AddGroup {
+        id: String,
+        #[arg(long)] name: String,
+        #[arg(long)] goal: String,
+        #[arg(long, default_value = "all")] completion: String,
+        #[arg(long)] n_of_m: Option<u32>,
+    },
+    GroupAddFeature { group_id: String, feature_id: String },
+    GroupRemoveFeature { group_id: String, feature_id: String },
+    /// Nest `child_id` inside `parent_id` (what used to be release-add-phase,
+    /// generalized to any depth).
+    GroupAddChild { parent_id: String, child_id: String },
+    GroupRemoveChild { parent_id: String, child_id: String },
+    SetGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
+    RemoveGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
+    SetGroupParallel { group_id: String, parallel: bool },
+    SetGroupSerializationReason { group_id: String, reason: Option<String> },
+    SetGroupScoutFeature { group_id: String, feature_id: Option<String> },
+    AddParallelGroup { group_id: String, group_name: String, #[arg(value_delimiter = ',')] feature_ids: Vec<String> },
+    RemoveParallelGroup { group_id: String, group_name: String },
+    ListGroups,
+    ShowGroup { id: String },
 
     // --- Query commands ---
     ShowReady,
     ShowWaterfall,
     CheckMergeReady { id: String },
-    CheckPhaseComplete { id: String },
-    CheckReleaseReady { id: String },
+    CheckGroupComplete { id: String },
     Export,
     Shell,
 
@@ -146,7 +152,7 @@ enum Commands {
     SelectBatch { #[arg(long, default_value = "2")] max_speculative: usize },
     /// Show where a feature sits in the execution queue
     PlanPosition { id: String },
-    /// Dashboard: counts by status, phase completion, release readiness
+    /// Dashboard: counts by status, group completion
     StatusSummary,
 
     // --- Tier 3: Mutation workflows ---
@@ -170,8 +176,8 @@ enum Commands {
     // --- Tier 5: Audit ---
     /// Check all features for compliance
     AuditFeatures,
-    /// Check all phases for compliance
-    AuditPhases,
+    /// Check all groups for compliance
+    AuditGroups,
     /// Check all gate verdicts are fresh
     AuditGates,
 
@@ -188,8 +194,8 @@ enum Commands {
     AdhocStart { id: String, branch: String },
     /// List all adhoc features
     AdhocStatus,
-    /// Integrate adhoc feature into a phase after exploration
-    AdhocIntegrate { id: String, phase: String },
+    /// Integrate adhoc feature into a group after exploration
+    AdhocIntegrate { id: String, group: String },
 
     // --- Configuration ---
     /// Set the CI command (shell command run on feature branch)
@@ -443,185 +449,177 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             None => { println!("Feature {} not found", id); false }
         },
 
-        Commands::AddPhase { id, name, goal } => {
-            db.add_phase(Phase { id: id.clone(), name, goal, feature_ids: Vec::new(),
-                release_id: None, depends_on: Vec::new(), parallelizable: true,
+        Commands::AddGroup { id, name, goal, completion, n_of_m } => {
+            let rule = match n_of_m {
+                Some(n) => CompletionRule::NOfM(n),
+                None => match completion.as_str() {
+                    "all" => CompletionRule::AllChildrenDone,
+                    "any" => CompletionRule::AnyChildDone,
+                    other => { println!("Unknown --completion '{}' (expected 'all' or 'any')", other); return false; }
+                },
+            };
+            db.add_group(Group { id: id.clone(), name, goal, children: Vec::new(),
+                depends_on: Vec::new(), completion: rule, parallelizable: true,
                 serialization_reason: None, parallel_groups: Vec::new(), scout_feature_id: None });
-            println!("Added phase {}", id);
+            println!("Added group {}", id);
             true
         }
 
-        Commands::PhaseAddFeature { phase_id, feature_id } => {
+        Commands::GroupAddFeature { group_id, feature_id } => {
             if !db.features.contains_key(&feature_id) {
                 println!("Feature {} not found", feature_id); return false;
             }
-            match db.get_phase_mut(&phase_id) {
-                Some(p) => {
-                    if !p.feature_ids.contains(&feature_id) { p.feature_ids.push(feature_id.clone()); }
-                    println!("Added {} to phase {}", feature_id, phase_id); true
+            let child = GroupChild::Feature(feature_id.clone());
+            match db.get_group_mut(&group_id) {
+                Some(g) => {
+                    if !g.children.contains(&child) { g.children.push(child); }
+                    println!("Added {} to group {}", feature_id, group_id); true
                 }
-                None => { println!("Phase {} not found", phase_id); false }
+                None => { println!("Group {} not found", group_id); false }
             }
         }
 
-        Commands::PhaseRemoveFeature { phase_id, feature_id } => match db.get_phase_mut(&phase_id) {
-            Some(p) => {
-                let len = p.feature_ids.len();
-                p.feature_ids.retain(|f| f != &feature_id);
-                if p.feature_ids.len() == len {
-                    println!("Phase {} does not contain feature {}", phase_id, feature_id); false
-                } else { println!("Removed {} from phase {}", feature_id, phase_id); true }
+        Commands::GroupRemoveFeature { group_id, feature_id } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                let len = g.children.len();
+                g.children.retain(|c| c != &GroupChild::Feature(feature_id.clone()));
+                if g.children.len() == len {
+                    println!("Group {} does not contain feature {}", group_id, feature_id); false
+                } else { println!("Removed {} from group {}", feature_id, group_id); true }
             }
-            None => { println!("Phase {} not found", phase_id); false }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::SetPhaseDepends { phase_id, depends_on } => {
-            if !db.phases.contains_key(&depends_on) {
-                println!("Phase {} not found", depends_on); return false;
+        Commands::GroupAddChild { parent_id, child_id } => match db.add_child_group(&parent_id, &child_id) {
+            Ok(()) => { println!("Added {} to group {}", child_id, parent_id); true }
+            Err(e) => { println!("{}", e); false }
+        },
+
+        Commands::GroupRemoveChild { parent_id, child_id } => {
+            let existed = db.groups.get(&parent_id)
+                .is_some_and(|g| g.children.contains(&GroupChild::Group(child_id.clone())));
+            if !existed {
+                println!("Group {} does not contain {}", parent_id, child_id); return false;
             }
-            match db.get_phase_mut(&phase_id) {
-                Some(p) => {
-                    if !p.depends_on.contains(&depends_on) { p.depends_on.push(depends_on.clone()); }
-                    println!("{} now depends on {}", phase_id, depends_on); true
+            db.remove_child_group(&parent_id, &child_id);
+            println!("Removed {} from group {}", child_id, parent_id);
+            true
+        }
+
+        Commands::SetGroupDepends { group_id, depends_on } => {
+            if !db.groups.contains_key(&depends_on) {
+                println!("Group {} not found", depends_on); return false;
+            }
+            match db.get_group_mut(&group_id) {
+                Some(g) => {
+                    if !g.depends_on.contains(&depends_on) { g.depends_on.push(depends_on.clone()); }
+                    println!("{} now depends on {}", group_id, depends_on); true
                 }
-                None => { println!("Phase {} not found", phase_id); false }
+                None => { println!("Group {} not found", group_id); false }
             }
         }
 
-        Commands::RemovePhaseDepends { phase_id, depends_on } => match db.get_phase_mut(&phase_id) {
-            Some(p) => {
-                let len = p.depends_on.len();
-                p.depends_on.retain(|d| d != &depends_on);
-                if p.depends_on.len() == len {
-                    println!("{} does not depend on {}", phase_id, depends_on); false
-                } else { println!("Removed dependency {} from phase {}", depends_on, phase_id); true }
+        Commands::RemoveGroupDepends { group_id, depends_on } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                let len = g.depends_on.len();
+                g.depends_on.retain(|d| d != &depends_on);
+                if g.depends_on.len() == len {
+                    println!("{} does not depend on {}", group_id, depends_on); false
+                } else { println!("Removed dependency {} from group {}", depends_on, group_id); true }
             }
-            None => { println!("Phase {} not found", phase_id); false }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::SetPhaseParallel { phase_id, parallel } => match db.get_phase_mut(&phase_id) {
-            Some(p) => { p.parallelizable = parallel; println!("Phase {} parallelizable={}", phase_id, parallel); true }
-            None => { println!("Phase {} not found", phase_id); false }
+        Commands::SetGroupParallel { group_id, parallel } => match db.get_group_mut(&group_id) {
+            Some(g) => { g.parallelizable = parallel; println!("Group {} parallelizable={}", group_id, parallel); true }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::SetSerializationReason { phase_id, reason } => match db.get_phase_mut(&phase_id) {
-            Some(p) => {
-                p.serialization_reason = reason.clone();
-                println!("{} serialization_reason={}", phase_id, reason.as_deref().unwrap_or("none"));
+        Commands::SetGroupSerializationReason { group_id, reason } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                g.serialization_reason = reason.clone();
+                println!("{} serialization_reason={}", group_id, reason.as_deref().unwrap_or("none"));
                 true
             }
-            None => { println!("Phase {} not found", phase_id); false }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::SetScoutFeature { phase_id, feature_id } => match db.get_phase_mut(&phase_id) {
-            Some(p) => {
-                p.scout_feature_id = feature_id.clone();
-                println!("{} scout_feature={}", phase_id, feature_id.as_deref().unwrap_or("none"));
+        Commands::SetGroupScoutFeature { group_id, feature_id } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                g.scout_feature_id = feature_id.clone();
+                println!("{} scout_feature={}", group_id, feature_id.as_deref().unwrap_or("none"));
                 true
             }
-            None => { println!("Phase {} not found", phase_id); false }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::AddParallelGroup { phase_id, group_name, feature_ids } => match db.get_phase_mut(&phase_id) {
-            Some(p) => {
-                p.parallel_groups.push(ParallelGroup { name: group_name.clone(), feature_ids, depends_on: Vec::new() });
-                println!("Added group '{}' to phase {}", group_name, phase_id); true
+        Commands::AddParallelGroup { group_id, group_name, feature_ids } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                g.parallel_groups.push(ParallelGroup { name: group_name.clone(), feature_ids, depends_on: Vec::new() });
+                println!("Added group '{}' to group {}", group_name, group_id); true
             }
-            None => { println!("Phase {} not found", phase_id); false }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::RemoveParallelGroup { phase_id, group_name } => match db.get_phase_mut(&phase_id) {
-            Some(p) => {
-                let len = p.parallel_groups.len();
-                p.parallel_groups.retain(|g| g.name != group_name);
-                if p.parallel_groups.len() == len {
-                    println!("Phase {} has no group '{}'", phase_id, group_name); false
-                } else { println!("Removed group '{}' from phase {}", group_name, phase_id); true }
+        Commands::RemoveParallelGroup { group_id, group_name } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                let len = g.parallel_groups.len();
+                g.parallel_groups.retain(|pg| pg.name != group_name);
+                if g.parallel_groups.len() == len {
+                    println!("Group {} has no parallel group '{}'", group_id, group_name); false
+                } else { println!("Removed group '{}' from group {}", group_name, group_id); true }
             }
-            None => { println!("Phase {} not found", phase_id); false }
+            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::ListPhases => {
-            for (id, phase) in &db.phases {
-                let done = db.phase_complete(id);
-                let blocked = !db.phase_blocked(id).is_empty();
-                let status = phase_status_label(done, blocked);
-                let deps = if phase.depends_on.is_empty() { String::new() }
-                    else { format!(" deps=[{}]", phase.depends_on.join(",")) };
-                println!("{} [{}] {} ({}){}", id, status, phase.name, phase.feature_ids.len(), deps);
+        Commands::ListGroups => {
+            for (id, group) in &db.groups {
+                let done = db.group_complete(id);
+                let blocked = !db.group_blocked(id).is_empty();
+                let status = if done { "DONE" } else if blocked { "BLOCKED" } else { "OPEN" };
+                let deps = if group.depends_on.is_empty() { String::new() }
+                    else { format!(" deps=[{}]", group.depends_on.join(",")) };
+                println!("{} [{}] {} ({} children){}", id, status, group.name, group.children.len(), deps);
             }
             false
         }
 
-        Commands::ShowPhase { id } => match db.phases.get(&id) {
-            Some(p) => {
-                let done = db.phase_complete(&id);
-                let blocked = db.phase_blocked(&id);
-                println!("Phase: {} ({})", p.id, p.name);
-                println!("  Goal: {}", p.goal);
-                println!("  Status: {} | Parallelizable: {}",
-                    phase_status_label(done, !blocked.is_empty()), p.parallelizable);
+        Commands::ShowGroup { id } => match db.groups.get(&id) {
+            Some(g) => {
+                let done = db.group_complete(&id);
+                let blocked = db.group_blocked(&id);
+                let status = if done { "DONE" } else if !blocked.is_empty() { "BLOCKED" } else { "OPEN" };
+                println!("Group: {} ({})", g.id, g.name);
+                println!("  Goal: {}", g.goal);
+                println!("  Completion: {:?}", g.completion);
+                println!("  Status: {} | Parallelizable: {}", status, g.parallelizable);
                 if !blocked.is_empty() { println!("  Blocked by: {}", blocked.join(", ")); }
-                if !p.depends_on.is_empty() { println!("  Depends on: {}", p.depends_on.join(", ")); }
-                println!("  Release: {}", p.release_id.as_deref().unwrap_or("none"));
-                if let Some(ref reason) = p.serialization_reason { println!("  Serialization reason: {}", reason); }
-                if let Some(ref sid) = p.scout_feature_id { println!("  Scout feature: {}", sid); }
-                println!("  Features ({}):", p.feature_ids.len());
-                for fid in &p.feature_ids {
-                    let status = db.features.get(fid).map_or("?".to_string(), |f| f.status.to_string());
-                    println!("    {} [{}]", fid, status);
+                if !g.depends_on.is_empty() { println!("  Depends on: {}", g.depends_on.join(", ")); }
+                let parents = db.group_parents(&id);
+                println!("  Parents: {}", if parents.is_empty() { "none".to_string() } else { parents.join(", ") });
+                if let Some(ref reason) = g.serialization_reason { println!("  Serialization reason: {}", reason); }
+                if let Some(ref sid) = g.scout_feature_id { println!("  Scout feature: {}", sid); }
+                println!("  Children ({}):", g.children.len());
+                for child in &g.children {
+                    match child {
+                        GroupChild::Feature(fid) => {
+                            let status = db.features.get(fid).map_or("?".to_string(), |f| f.status.to_string());
+                            println!("    feature {} [{}]", fid, status);
+                        }
+                        GroupChild::Group(gid) => {
+                            let status = if db.group_complete(gid) { "DONE" } else { "OPEN" };
+                            println!("    group {} [{}]", gid, status);
+                        }
+                    }
                 }
-                if !p.parallel_groups.is_empty() {
+                if !g.parallel_groups.is_empty() {
                     println!("  Parallel groups:");
-                    for g in &p.parallel_groups { println!("    {}: {}", g.name, g.feature_ids.join(", ")); }
+                    for pg in &g.parallel_groups { println!("    {}: {}", pg.name, pg.feature_ids.join(", ")); }
                 }
                 false
             }
-            None => { println!("Phase {} not found", id); false }
+            None => { println!("Group {} not found", id); false }
         },
-
-        Commands::AddRelease { id } => {
-            db.add_release(Release { id: id.clone(), phase_ids: Vec::new() });
-            println!("Added release {}", id); true
-        }
-
-        Commands::ReleaseAddPhase { release_id, phase_id } => {
-            if !db.phases.contains_key(&phase_id) {
-                println!("Phase {} not found", phase_id); return false;
-            }
-            match db.get_release_mut(&release_id) {
-                Some(r) => {
-                    if !r.phase_ids.contains(&phase_id) { r.phase_ids.push(phase_id.clone()); }
-                    println!("Added {} to release {}", phase_id, release_id);
-                }
-                None => { println!("Release {} not found", release_id); return false; }
-            }
-            if let Some(p) = db.get_phase_mut(&phase_id) { p.release_id = Some(release_id); }
-            true
-        }
-
-        Commands::ReleaseRemovePhase { release_id, phase_id } => {
-            if let Some(r) = db.get_release_mut(&release_id) {
-                let len = r.phase_ids.len();
-                r.phase_ids.retain(|p| p != &phase_id);
-                if r.phase_ids.len() == len {
-                    println!("Release {} does not contain phase {}", release_id, phase_id); return false;
-                }
-            } else { println!("Release {} not found", release_id); return false; }
-            if let Some(p) = db.get_phase_mut(&phase_id) {
-                if p.release_id.as_deref() == Some(&release_id) { p.release_id = None; }
-            }
-            println!("Removed {} from release {}", phase_id, release_id);
-            true
-        }
-
-        Commands::ListReleases => {
-            for (id, release) in &db.releases {
-                let done = release.phase_ids.iter().all(|pid| db.phase_complete(pid));
-                println!("{} [{}] phases: {}", id, phase_status_label(done, false), release.phase_ids.join(", "));
-            }
-            false
-        }
 
         Commands::ShowReady => {
             let ready = db.ready_features();
@@ -636,47 +634,67 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         }
 
         Commands::ShowWaterfall => {
-            let mut sorted_phases: Vec<String> = Vec::new();
+            // Roots: groups no other group lists as a Group child.
+            let all_ids: Vec<String> = db.groups.keys().cloned().collect();
+            let contained: HashSet<String> = db.groups.values()
+                .flat_map(|g| g.children.iter().filter_map(|c| match c {
+                    GroupChild::Group(gid) => Some(gid.clone()),
+                    GroupChild::Feature(_) => None,
+                }))
+                .collect();
+            let roots: Vec<String> = all_ids.iter().filter(|id| !contained.contains(*id)).cloned().collect();
+
+            let mut sorted_roots: Vec<String> = Vec::new();
             let mut visited: HashSet<String> = HashSet::new();
             let mut in_stack: HashSet<String> = HashSet::new();
 
-            fn visit(phase_id: &str, phases: &HashMap<String, Phase>,
+            fn visit(group_id: &str, groups: &HashMap<String, Group>,
                 visited: &mut HashSet<String>, in_stack: &mut HashSet<String>,
                 sorted: &mut Vec<String>) -> Result<(), String> {
-                if !visited.insert(phase_id.to_string()) { return Ok(()); }
-                if !in_stack.insert(phase_id.to_string()) {
-                    return Err(format!("cycle detected involving phase {}", phase_id));
+                if !visited.insert(group_id.to_string()) { return Ok(()); }
+                if !in_stack.insert(group_id.to_string()) {
+                    return Err(format!("cycle detected involving group {}", group_id));
                 }
-                if let Some(phase) = phases.get(phase_id) {
-                    for dep in &phase.depends_on { visit(dep, phases, visited, in_stack, sorted)?; }
+                if let Some(group) = groups.get(group_id) {
+                    for dep in &group.depends_on { visit(dep, groups, visited, in_stack, sorted)?; }
                 }
-                in_stack.remove(phase_id);
-                sorted.push(phase_id.to_string());
+                in_stack.remove(group_id);
+                sorted.push(group_id.to_string());
                 Ok(())
             }
 
-            let phase_ids: Vec<String> = db.phases.keys().cloned().collect();
-            for pid in &phase_ids {
-                if let Err(e) = visit(pid, &db.phases, &mut visited, &mut in_stack, &mut sorted_phases) {
+            for gid in &roots {
+                if let Err(e) = visit(gid, &db.groups, &mut visited, &mut in_stack, &mut sorted_roots) {
                     println!("Error: {}", e); return false;
                 }
             }
 
-            for (i, pid) in sorted_phases.iter().enumerate() {
-                let phase = match db.phases.get(pid) { Some(p) => p, None => continue };
-                let done = db.phase_complete(pid);
-                let blocked = db.phase_blocked(pid);
-                let status = phase_status_label(done, !blocked.is_empty());
-                println!("Phase {} {} [{}] {}", i + 1, phase.name, status, phase.goal);
-                if !blocked.is_empty() { println!("  blocked by: {}", blocked.join(", ")); }
-                for fid in &phase.feature_ids {
-                    let f = match db.features.get(fid) {
-                        Some(f) => f, None => { println!("  ? {} [missing]", fid); continue; }
-                    };
-                    let deps_closed = db.feature_deps_closed(fid);
-                    let marker = if f.status.is_done() { "✓" } else if deps_closed && blocked.is_empty() { "→" } else { "·" };
-                    println!("  {} {} [{}] {}", marker, fid, f.status, f.problem);
+            fn print_group(db: &Database, group_id: &str, depth: usize) {
+                let indent = "  ".repeat(depth);
+                let group = match db.groups.get(group_id) { Some(g) => g, None => return };
+                let done = db.group_complete(group_id);
+                let blocked = db.group_blocked(group_id);
+                let status = if done { "DONE" } else if !blocked.is_empty() { "BLOCKED" } else { "OPEN" };
+                println!("{}{} [{}] {}", indent, group.name, status, group.goal);
+                if !blocked.is_empty() { println!("{}  blocked by: {}", indent, blocked.join(", ")); }
+                for child in &group.children {
+                    match child {
+                        GroupChild::Feature(fid) => {
+                            let f = match db.features.get(fid) {
+                                Some(f) => f, None => { println!("{}  ? {} [missing]", indent, fid); continue; }
+                            };
+                            let deps_closed = db.feature_deps_closed(fid);
+                            let marker = if f.status.is_done() { "✓" } else if deps_closed && blocked.is_empty() { "→" } else { "·" };
+                            println!("{}  {} {} [{}] {}", indent, marker, fid, f.status, f.problem);
+                        }
+                        GroupChild::Group(gid) => print_group(db, gid, depth + 1),
+                    }
                 }
+            }
+
+            for (i, gid) in sorted_roots.iter().enumerate() {
+                if i > 0 { println!(); }
+                print_group(db, gid, 0);
             }
             println!();
             println!("Legend: ✓=done  →=ready  ·=waiting");
@@ -690,29 +708,22 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             false
         }
 
-        Commands::CheckPhaseComplete { id } => {
-            if db.phase_complete(&id) { println!("{}: COMPLETE", id); }
+        Commands::CheckGroupComplete { id } => {
+            if db.group_complete(&id) { println!("{}: COMPLETE", id); }
             else {
-                let incomplete: Vec<String> = db.phases.get(&id).map(|p| {
-                    p.feature_ids.iter().filter(|fid| {
-                        db.features.get(fid.as_str()).is_some_and(|f| !f.status.is_done())
-                    }).cloned().collect()
+                let incomplete: Vec<String> = db.groups.get(&id).map(|g| {
+                    g.children.iter().filter(|c| match c {
+                        GroupChild::Feature(fid) => db.features.get(fid.as_str()).is_some_and(|f| !f.status.is_done()),
+                        GroupChild::Group(gid) => !db.group_complete(gid),
+                    }).map(|c| match c {
+                        GroupChild::Feature(fid) => fid.clone(),
+                        GroupChild::Group(gid) => gid.clone(),
+                    }).collect()
                 }).unwrap_or_default();
                 println!("{}: INCOMPLETE — open: {}", id, incomplete.join(", "));
             }
             false
         }
-
-        Commands::CheckReleaseReady { id } => match db.releases.get(&id) {
-            Some(release) => {
-                let incomplete: Vec<String> = release.phase_ids.iter()
-                    .filter(|pid| !db.phase_complete(pid)).cloned().collect();
-                if incomplete.is_empty() { println!("{}: READY for release", id); }
-                else { println!("{}: NOT ready — incomplete phases: {}", id, incomplete.join(", ")); }
-                false
-            }
-            None => { println!("Release {} not found", id); false }
-        },
 
         Commands::Export => {
             match serde_json::to_string_pretty(&db) {
@@ -854,7 +865,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 Some(id) => {
                     let f = &db.features[&id];
                     println!("Next: {} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
-                    if let Some(pos) = db.phase_position(&id) { println!("  {}", pos); }
+                    if let Some(pos) = db.group_position(&id) { println!("  {}", pos); }
                 }
                 None => println!("No features ready to develop."),
             }
@@ -875,25 +886,23 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             false
         }
 
-        Commands::PlanPosition { id } => match db.phase_position(&id) {
+        Commands::PlanPosition { id } => match db.group_position(&id) {
             Some(pos) => { println!("{}: {}", id, pos); false }
-            None => { println!("{}: not found or not in any phase", id); false }
+            None => { println!("{}: not found or not in any group", id); false }
         },
 
         Commands::StatusSummary => {
             let total = db.features.len();
             let done = db.features.values().filter(|f| f.status.is_done()).count();
             let ready = db.ready_features().len();
-            let total_phases = db.phases.len();
-            let complete_phases = db.phases.keys().filter(|id| db.phase_complete(id)).count();
-            let total_releases = db.releases.len();
-            let ready_releases = db.releases.values()
-                .filter(|r| r.phase_ids.iter().all(|pid| db.phase_complete(pid)))
-                .count();
+            let total_groups = db.groups.len();
+            let complete_groups = db.groups.keys().filter(|id| db.group_complete(id)).count();
 
             println!("Features: {}/{} done, {} ready", done, total, ready);
-            println!("Phases: {}/{} complete", complete_phases, total_phases);
-            println!("Releases: {}/{} ready", ready_releases, total_releases);
+            // A single tally, not "phases" and "releases" separately: those
+            // were the same AllChildrenDone check at two fixed levels, and
+            // group_complete now answers it recursively at any depth.
+            println!("Groups: {}/{} complete", complete_groups, total_groups);
 
             let by_status = |s: FeatureStatus| -> usize {
                 db.features.values().filter(|f| f.status == s).count()
@@ -984,7 +993,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             false
         }
 
-        Commands::AdhocIntegrate { id, phase } => match db.adhoc_integrate(&id, &phase) {
+        Commands::AdhocIntegrate { id, group } => match db.adhoc_integrate(&id, &group) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
@@ -1058,7 +1067,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                     let f = &db.features[id];
                     let label = if i == 0 { "PRIMARY" } else { "SPEC" };
                     println!("\n  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
-                    if let Some(pos) = db.phase_position(id) { println!("    {}", pos); }
+                    if let Some(pos) = db.group_position(id) { println!("    {}", pos); }
                     let reasons = db.check_merge_ready(id);
                     if !reasons.is_empty() {
                         println!("    merge-blocked: {}", reasons.join(", "));
@@ -1175,7 +1184,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             if blockers.is_empty() {
                 println!("Nothing ready but no obvious blockers. Check phase dependencies:");
                 for (id, _) in &open {
-                    if let Some(pos) = db.phase_position(id) { println!("  {}: {}", id, pos); }
+                    if let Some(pos) = db.group_position(id) { println!("  {}: {}", id, pos); }
                 }
             } else {
                 println!("Features blocked by open dependencies:");
@@ -1196,9 +1205,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             false
         }
 
-        Commands::AuditPhases => {
-            let issues = db.audit_phases();
-            if issues.is_empty() { println!("All phases OK."); }
+        Commands::AuditGroups => {
+            let issues = db.audit_groups();
+            if issues.is_empty() { println!("All groups OK."); }
             else { for i in &issues { println!("  {}", i); } }
             false
         }
@@ -1276,33 +1285,31 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  set-touchpoints <id> <t1,t2,...>");
                     println!("  set-test-surfaces <id> <s1,s2,...>");
                     println!("  list-features / show-feature <id>");
-                    println!("  add-phase <id> --name <name> --goal <goal>");
-                    println!("  phase-add-feature <phase> <feature>");
-                    println!("  phase-remove-feature <phase> <feature>");
-                    println!("  set-phase-depends <phase> --depends-on <dep>");
-                    println!("  remove-phase-depends <phase> --depends-on <dep>");
-                    println!("  set-phase-parallel <phase> <true|false>");
-                    println!("  set-serialization-reason <phase> <reason|none>");
-                    println!("  set-scout-feature <phase> <feature|none>");
-                    println!("  add-parallel-group <phase> <group-name> <ids,comma-separated>");
-                    println!("  remove-parallel-group <phase> <group-name>");
-                    println!("  list-phases / show-phase <id>");
-                    println!("  add-release <id> / release-add-phase <release> <phase>");
-                    println!("  release-remove-phase <release> <phase>");
-                    println!("  list-releases");
+                    println!("  add-group <id> --name <name> --goal <goal> [--completion all|any] [--n-of-m N]");
+                    println!("  group-add-feature <group> <feature>");
+                    println!("  group-remove-feature <group> <feature>");
+                    println!("  group-add-child <parent> <child> / group-remove-child <parent> <child>");
+                    println!("  set-group-depends <group> --depends-on <dep>");
+                    println!("  remove-group-depends <group> --depends-on <dep>");
+                    println!("  set-group-parallel <group> <true|false>");
+                    println!("  set-group-serialization-reason <group> <reason|none>");
+                    println!("  set-group-scout-feature <group> <feature|none>");
+                    println!("  add-parallel-group <group> <group-name> <ids,comma-separated>");
+                    println!("  remove-parallel-group <group> <group-name>");
+                    println!("  list-groups / show-group <id>");
                     println!("  show-ready / show-waterfall");
                     println!("  check-merge-ready <id>");
-                    println!("  check-phase-complete <id> / check-release-ready <id>");
+                    println!("  check-group-complete <id>");
                     println!("  sync-branch <id> / run-ci <id> / sync-compliance <id>");
                     println!("  sync-review <id> / sync-all <id> / sync-all-features");
                     println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");
                     println!("  select-next / select-batch [--max-spec N] / plan-position <id> / status-summary");
                     println!("  merge-feature <id> / validate-feature <id>");
                     println!("  bump <id> / bump-now <id> / clear-bump-now <id>");
-                    println!("  adhoc-start <id> --branch <branch> / adhoc-status / adhoc-integrate <id> --phase <phase>");
+                    println!("  adhoc-start <id> --branch <branch> / adhoc-status / adhoc-integrate <id> --group <group>");
                     println!("  tick / auto-loop [--max N] / retry-stalled");
                     println!("  remediate <id> / idle-work");
-                    println!("  audit-features / audit-phases / audit-gates");
+                    println!("  audit-features / audit-groups / audit-gates");
                     println!("  export");
                     println!("  exit / quit");
                     continue;
@@ -1385,10 +1392,11 @@ mod tests {
         }
     }
 
-    fn make_phase(id: &str) -> Phase {
-        Phase {
-            id: id.to_string(), name: format!("Phase {}", id), goal: format!("goal {}", id),
-            feature_ids: Vec::new(), release_id: None, depends_on: Vec::new(),
+    fn make_group(id: &str) -> Group {
+        Group {
+            id: id.to_string(), name: format!("Group {}", id), goal: format!("goal {}", id),
+            children: Vec::new(), depends_on: Vec::new(),
+            completion: CompletionRule::AllChildrenDone,
             parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
             scout_feature_id: None,
         }
@@ -1491,41 +1499,42 @@ mod tests {
     }
 
     #[test]
-    fn cmd_phase_remove_feature() {
+    fn cmd_group_remove_feature() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut p = make_phase("p1"); p.feature_ids = vec!["a".to_string()]; db.add_phase(p);
-        let dirty = execute_command(&mut db, Commands::PhaseRemoveFeature {
-            phase_id: "p1".to_string(), feature_id: "a".to_string(),
+        let mut g = make_group("p1"); g.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(g);
+        let dirty = execute_command(&mut db, Commands::GroupRemoveFeature {
+            group_id: "p1".to_string(), feature_id: "a".to_string(),
         });
         assert!(dirty);
-        assert!(db.phases["p1"].feature_ids.is_empty());
+        assert!(db.groups["p1"].children.is_empty());
     }
 
     #[test]
-    fn cmd_release_add_phase_bidirectional() {
+    fn cmd_group_add_child_then_show_group_lists_parent() {
         let mut db = Database::new();
-        db.add_phase(make_phase("p1"));
-        db.add_release(Release { id: "r1".to_string(), phase_ids: Vec::new() });
-        let dirty = execute_command(&mut db, Commands::ReleaseAddPhase {
-            release_id: "r1".to_string(), phase_id: "p1".to_string(),
+        db.add_group(make_group("p1"));
+        db.add_group(make_group("r1"));
+        let dirty = execute_command(&mut db, Commands::GroupAddChild {
+            parent_id: "r1".to_string(), child_id: "p1".to_string(),
         });
         assert!(dirty);
-        assert!(db.releases["r1"].phase_ids.contains(&"p1".to_string()));
-        assert_eq!(db.phases["p1"].release_id.as_deref(), Some("r1"));
+        assert!(db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
+        // No stored back-pointer: the parent is derived, not a field on p1.
+        assert_eq!(db.group_parents("p1"), vec!["r1".to_string()]);
     }
 
     #[test]
-    fn cmd_release_remove_phase_bidirectional() {
+    fn cmd_group_remove_child() {
         let mut db = Database::new();
-        let mut p = make_phase("p1"); p.release_id = Some("r1".to_string()); db.add_phase(p);
-        db.add_release(Release { id: "r1".to_string(), phase_ids: vec!["p1".to_string()] });
-        let dirty = execute_command(&mut db, Commands::ReleaseRemovePhase {
-            release_id: "r1".to_string(), phase_id: "p1".to_string(),
+        db.add_group(make_group("p1"));
+        let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
+        let dirty = execute_command(&mut db, Commands::GroupRemoveChild {
+            parent_id: "r1".to_string(), child_id: "p1".to_string(),
         });
         assert!(dirty);
-        assert!(!db.releases["r1"].phase_ids.contains(&"p1".to_string()));
-        assert!(db.phases["p1"].release_id.is_none());
+        assert!(!db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
+        assert!(db.group_parents("p1").is_empty());
     }
 
     #[test]
@@ -1599,9 +1608,9 @@ mod tests {
     #[test]
     fn cmd_bump_to_soonest() {
         let mut db = Database::new();
-        db.add_phase_simple("phase1", "P1");
-        db.add_phase_simple("phase2", "P2");
-        db.add_phase_simple("phase3", "P3");
+        db.add_group_simple("phase1", "P1");
+        db.add_group_simple("phase2", "P2");
+        db.add_group_simple("phase3", "P3");
         let mut f = make_feature("feat1");
         f.parallel_safe = true;
         f.risk = 3;
@@ -1625,7 +1634,7 @@ mod tests {
     #[test]
     fn cmd_select_batch_picks_bumped_now() {
         let mut db = Database::new();
-        db.add_phase_simple("phase1", "P1");
+        db.add_group_simple("phase1", "P1");
         let mut f = make_feature("feat1");
         f.parallel_safe = true;
         db.add_feature(f);
@@ -1643,11 +1652,11 @@ mod tests {
         assert!(result.is_ok());
         assert!(db.features["adhoc1"].adhoc);
         assert_eq!(db.features["adhoc1"].branch_name, "feature/adhoc-test");
-        db.add_phase_simple("phase1", "P1");
+        db.add_group_simple("phase1", "P1");
         let result = db.adhoc_integrate("adhoc1", "phase1");
         assert!(result.is_ok());
         assert!(!db.features["adhoc1"].adhoc);
-        assert!(db.phases["phase1"].feature_ids.contains(&"adhoc1".to_string()));
+        assert!(db.groups["phase1"].children.contains(&GroupChild::Feature("adhoc1".to_string())));
     }
 
     #[test]
@@ -1655,7 +1664,7 @@ mod tests {
         let mut db = Database::new();
         let f = make_feature("feat1");
         db.add_feature(f);
-        db.add_phase_simple("phase1", "P1");
+        db.add_group_simple("phase1", "P1");
         let result = db.adhoc_integrate("feat1", "phase1");
         assert!(result.is_err());
     }
