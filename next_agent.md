@@ -193,9 +193,24 @@ That third result is the point: containment does not depend on the agent coopera
 
 **Current totals**: 187 tests, clippy warning-free. SCHEMA_VERSION is now 4.
 
+## Eleventh session: an end-to-end suite with a real agent
+
+39. **`workctl/tests/e2e_opencode.rs` runs OpenCode in the container against the real forge**, on free models (`opencode/nemotron-3.5-lightning-free`, overridable with `FORGE_E2E_MODEL`) so a run costs nothing. Four tests: work reaches the host worktree; the forge verifies real agent work and reaches `READY to merge`; the loop merges it; the main checkout stays invisible to the container. About 40–90s for the four. `./scripts/e2e.sh` builds the image and runs them.
+
+40. **Opt-in via `#[ignore]`, not an env flag.** An env gate reported "ok" in 0.00s when skipped, which is a green tick for nothing; `#[ignore]` reports them as *ignored*. Once running, a missing prerequisite fails with instructions rather than skipping.
+
+41. **`docker/opencode.Dockerfile`** installs OpenCode (a native binary — the installer ignores any install-dir hint and always writes to `$HOME/.opencode/bin`, so the binary is moved onto the global PATH, which also survives running as another uid). Auth is by `OPENCODE_API_KEY`, verified to work with an empty HOME, so no credentials need mounting.
+
+42. **Found the bug that only a live run could surface: containers must run as the worktree's owner.** A container defaults to root, so git objects the agent writes into the *shared* git dir become root-owned — after which the host user cannot add objects at all. `git merge-tree` fails with `insufficient permission`, and the forge reports `branch-not-mergeable`: green CI, a good commit, and no way to merge, with nothing in the message hinting at ownership. `docker_wrapper` now passes `--user <uid>:<gid>` from the worktree's owner (via filesystem metadata, avoiding a `libc` dependency for `getuid`), and sets `HOME=/tmp` since an arbitrary uid has no passwd entry — deliberately not the worktree, which the agent commits from with `git add -A`.
+
+43. Fixture roots are per-process. The first failed run left root-owned trees that `remove_dir_all` could not clear, so the next run silently reused a poisoned repository and failed in a way that looked like an agent bug.
+
+**Current totals**: 190 unit tests + 4 e2e, clippy warning-free.
+
 ## Known remaining work
 
-- **The reference image has never run a real agent.** Containment and env forwarding were proved with `alpine` and a shell standing in for an agent. Nobody has built `docker/agent.Dockerfile` and driven a genuine `claude` run through it end to end — that is the obvious next check.
+- **Paid vendors are untried.** Claude, Codex, and Antigravity need only an image and a vendor registration — nothing in the harness is OpenCode-specific — but none has been run. Codex was out of credits when checked.
+- **Live-model flakiness is unmeasured.** The suite passed twice in a row, not fifty times. The tasks are deliberately small and assertions are on filesystem and forge state rather than model prose, but a weak free model could still fail to follow the commit instruction.
 - **Redaction only covers values the harness knows.** A secret the agent reads from a mounted file, or derives, is still stored verbatim in the execution log.
 
 ## Important constraints

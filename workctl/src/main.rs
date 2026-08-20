@@ -809,8 +809,33 @@ fn docker_wrapper(
         "-i".into(),
         "-v".into(), format!("{}:{}", workdir, workdir),
         "-v".into(), format!("{}:{}", gitdir, gitdir),
-        "-w".into(), workdir,
+        "-w".into(), workdir.clone(),
     ];
+
+    // Run as whoever owns the worktree. A container defaulting to root writes
+    // root-owned objects into the *shared* git directory, and the host user can
+    // then no longer add objects to it: `git merge-tree` fails with
+    // "insufficient permission", which the forge reads as branch-not-mergeable.
+    // The agent's work is fine; the repository has simply become half-unusable.
+    if !config.docker_args.iter().any(|a| a == "--user" || a == "-u" || a.starts_with("--user=")) {
+        match owner_of(&workdir) {
+            Ok((uid, gid)) => {
+                argv.push("--user".into());
+                argv.push(format!("{}:{}", uid, gid));
+            }
+            Err(e) => eprintln!("Warning: could not determine the owner of {}: {}", workdir, e),
+        }
+    }
+
+    // An arbitrary uid has no passwd entry, so HOME would land somewhere
+    // unwritable. Point it at a scratch directory rather than the worktree,
+    // which the agent commits from — config droppings there would be committed.
+    if !config.docker_args.iter().any(|a| a.starts_with("HOME=") || a == "HOME")
+        && !config.env.iter().any(|e| e == "HOME")
+    {
+        argv.push("-e".into());
+        argv.push("HOME=/tmp".into());
+    }
     // `-e NAME` with no value forwards the host's value at run time, so
     // credentials stay in the caller's environment rather than the database.
     for name in &config.env {
@@ -821,6 +846,18 @@ fn docker_wrapper(
     argv.push(config.image.clone());
     argv.push(forge_agent::CMD_PLACEHOLDER.to_string());
     Ok(argv)
+}
+
+/// Owner (uid, gid) of a path.
+///
+/// Read from the filesystem rather than a `getuid` call, which would mean a
+/// `libc` dependency; the worktree was created by the host user, so its owner is
+/// the identity the container should assume.
+fn owner_of(path: &str) -> Result<(u32, u32), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {}", path, e))?;
+    Ok((meta.uid(), meta.gid()))
 }
 
 /// The shared git directory backing a worktree.
@@ -2618,6 +2655,50 @@ steps:
         assert_eq!(argv[0], "docker");
         assert_eq!(argv.last().unwrap(), forge_agent::CMD_PLACEHOLDER);
 
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A container defaulting to root writes root-owned objects into the shared
+    /// git directory, after which the host user cannot add objects at all —
+    /// `git merge-tree` fails and the forge reports branch-not-mergeable even
+    /// though the agent's work was fine.
+    #[test]
+    fn the_container_runs_as_the_owner_of_the_worktree() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-user-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+
+        let at = argv.iter().position(|a| a == "--user")
+            .unwrap_or_else(|| panic!("no --user flag: {:?}", argv));
+        let (uid, gid) = owner_of(&wt.canonicalize().unwrap().display().to_string()).unwrap();
+        assert_eq!(argv[at + 1], format!("{}:{}", uid, gid));
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// An arbitrary uid has no passwd entry, so HOME must be pointed somewhere
+    /// writable — and not at the worktree, which the agent commits from.
+    #[test]
+    fn a_writable_home_is_provided_outside_the_worktree() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-home-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+        let at = argv.iter().position(|a| a == "HOME=/tmp")
+            .unwrap_or_else(|| panic!("no HOME set: {:?}", argv));
+        assert_eq!(argv[at - 1], "-e");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn an_explicit_user_flag_is_not_overridden() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-userflag-test");
+        let config = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            docker_args: vec!["--user".into(), "0:0".into()],
+            env: Vec::new(),
+        };
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        assert_eq!(argv.iter().filter(|a| *a == "--user").count(), 1,
+            "the caller's --user must stand alone: {:?}", argv);
+        assert!(argv.contains(&"0:0".to_string()));
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 

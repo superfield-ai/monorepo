@@ -761,6 +761,36 @@ A hostile vendor writing to an absolute path in the main checkout:
 
 The third row is the important one: containment must not depend on the agent cooperating, or even noticing.
 
+## End-to-end tests
+
+Everything else in the test suite substitutes a scripted stand-in for the agent. `workctl/tests/e2e_opencode.rs` does not: it runs OpenCode, in the container, against the real forge.
+
+```
+./scripts/e2e.sh              # builds the image if missing, then runs
+./scripts/e2e.sh --rebuild
+```
+
+OpenCode was chosen because it offers **free models** (`opencode/nemotron-3.5-lightning-free` by default, overridable with `FORGE_E2E_MODEL`), so the full chain can be exercised on every run at no cost. Nothing in the harness is OpenCode-specific — the paid vendors are a later step, and only need a different image and vendor registration.
+
+The tests are opt-in via `#[ignore]`, so a plain `cargo test` reports them as *ignored* rather than as a green tick for nothing. Once running, a missing prerequisite — no Docker, no image, no `OPENCODE_API_KEY` — is a **failure** with instructions, not a silent skip.
+
+| Test | What it proves |
+|---|---|
+| `agent_writes_into_the_host_worktree_from_inside_the_container` | The agent runs confined, and its work reaches the host through the bind mount |
+| `the_forge_verifies_work_a_real_agent_did` | The forge selects the work, then confirms it by running the real tests — reaching `READY to merge` |
+| `the_loop_merges_work_a_real_agent_did` | The full autonomous cycle: select, work, verify, merge, with the result on `main` |
+| `the_container_cannot_reach_the_main_checkout` | Confinement holds: the main checkout is not visible inside the container |
+
+Roughly 90 seconds for the four.
+
+### The container runs as the worktree's owner
+
+Found by these tests, and not by anything else. A container defaults to **root**, so the git objects an agent writes into the *shared* git directory become root-owned. The host user can then no longer add objects to that repository: `git merge-tree` fails with `insufficient permission for adding an object to repository database`, and the forge reports `branch-not-mergeable` — a green CI run and a perfectly good commit that can never merge, with nothing in the message pointing at ownership.
+
+`docker_wrapper` therefore passes `--user <uid>:<gid>`, taken from the worktree's owner (read via filesystem metadata rather than a `getuid` call, which would mean a `libc` dependency). An explicit `--user` in `--arg` is left alone.
+
+An arbitrary uid has no passwd entry, so `HOME` would land somewhere unwritable; the wrapper sets `HOME=/tmp`. Deliberately not the worktree — the agent commits from there with `git add -A`, and config droppings would end up in the commit.
+
 ## Supervisor
 
 The `forge-supervisor` crate provides process management for the auto-loop. It spawns the vendor binary (`forgectl auto-loop` by default), restarts it on crash with exponential backoff up to a cap, and kills any run that exceeds the tick timeout. `workctl` owns this surface, since supervising an agent loop is a harness concern.
