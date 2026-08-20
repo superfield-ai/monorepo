@@ -1,0 +1,3 @@
+# forgectl
+
+**forgectl** (binary alias: `fctl`) is a local mini forge — a single Rust binary that provides the coordination layer of a code-hosting platform (features, branches-as-PRs, CI gates, review verdicts, merge checks) with no server, no web UI, and no GitHub API: all state lives in a local database and local git. Features, phases, and releases form a dependency DAG from which the tool derives what is ready to build, what can proceed in parallel, and when a branch is legal to merge, and an auto loop (`fctl tick`) drives that cycle end to end — making it a machine-readable scheduler for AI agents rather than a forge for humans clicking buttons. It is part of the [Superfield](../) toolchain, where the `sf` superset tool drives it.
