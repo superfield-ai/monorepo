@@ -130,7 +130,15 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 - **The loop is sequential.** `select_batch`'s speculative features are still ignored; each iteration works one feature. Worktrees now make real parallelism possible — that is the obvious next step.
 - **Nothing merges.** The loop can drive a feature to green CI but never calls `forgectl merge-feature`, so features accumulate on branches. A merge step gated on `check-merge-ready` would close the cycle.
-- **`review=fail` blocks everything.** `run_review` requires `ci_tests_executed > 0`, but nothing ever populates `ci_tests_collected`/`executed` — the CI runner records only pass/fail. So `review` is permanently `fail` and no feature can reach merge-ready. **This is the next real blocker for full autonomy.**
+- **Nothing can currently reach merge-ready — this is the real blocker for full autonomy.** A live `check-merge-ready` on a feature the agent had genuinely completed (CI passing) reported:
+
+  `branch-is-draft, acceptance-criteria-empty, branch-behind, tests-did-not-execute, compliance-fail, compliance-stale, review-fail`
+
+  Two of those are systemic, not user error:
+  - **`tests-did-not-execute` → `review-fail`.** `run_review` needs `ci_tests_executed > 0`, but `run_ci` only records pass/fail — nothing ever populates `ci_tests_collected`/`executed` except the manual `forgectl set-ci --executed N`. So review is permanently `fail`. Either the CI runner must parse test counts from output, or the review gate must stop requiring them.
+  - **`compliance-fail` + `compliance-stale` when no compliance command is configured.** `sync_compliance` returns early without setting a verdict, leaving `GateVerdict::None`, and `is_acceptable()` treats `None` as unacceptable. An unconfigured optional gate should not block a merge; it currently does.
+
+  Until both are addressed, `workctl loop` can drive features to green CI but they can never merge.
 - **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
 - **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
 - **`work` handles one feature at a time.** `forgectl select-batch` returns a primary plus speculative features, but `work` ignores that; there is no parallel worktree dispatch.
