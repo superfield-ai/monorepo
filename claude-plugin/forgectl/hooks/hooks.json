@@ -1,5 +1,5 @@
 {
-  "description": "Push main to origin after forgectl merges a feature locally, so origin stays a backup mirror.",
+  "description": "Push the trunk branch to origin after forgectl merges a feature locally, so origin stays a backup mirror.",
   "hooks": {
     "PostToolUse": [
       {

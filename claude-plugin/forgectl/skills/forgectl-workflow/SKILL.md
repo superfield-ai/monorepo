@@ -5,7 +5,7 @@ when_to_use: the user asks what to work on next, wants a status/progress summary
 
 # Working with forgectl
 
-This repo plans and tracks work with `forgectl` (or its short alias `fctl`) instead of GitHub Issues, Projects, or PRs. GitHub is only used as a **backup mirror of `main`** — there is no PR review step, and features are merged locally.
+This repo plans and tracks work with `forgectl` (or its short alias `fctl`) instead of GitHub Issues, Projects, or PRs. GitHub is only used as a **backup mirror of the trunk branch** (`fctl show-default-branch` — `main` unless configured otherwise) — there is no PR review step, and features are merged locally.
 
 ## Before doing anything else: confirm forgectl is actually in use
 
@@ -21,11 +21,11 @@ Prefer `fctl` (the short alias) if it's on `PATH`; otherwise use `forgectl`. Bot
 2. **Do the work** on the feature's branch (`fctl show-feature <id>` has the branch name, acceptance criteria, and test plan).
 3. **Record git/CI reality as it changes** — `fctl set-branch <id> --sha <sha>`, `fctl sync-all <id>` (re-derives status from git + CI). **Never hand-set a feature's status from your own judgment of "I finished it."** forgectl derives readiness from git and CI, not from a model's claim — that's the whole point of using it instead of freeform tracking. If something needs a status nudge that isn't git/CI-derived (e.g. `set-status`), be explicit that you're doing so and why.
 4. **Check before merging**: `fctl check-merge-ready <id>` lists every blocking reason (draft branch, missing criteria, CI not green, stale/failing compliance or review, not mergeable, …). Don't merge past a reason you haven't actually resolved.
-5. **Merge**: `fctl merge-feature <id>`. This does a local `git merge --no-ff` into `main` and deletes the feature branch — it does **not** push anywhere.
+5. **Merge**: `fctl merge-feature <id>`. This does a local `git merge --no-ff` into the configured trunk branch (`fctl show-default-branch`) and deletes the feature branch — it does **not** push anywhere.
 
 ## Backup pushes are automatic — don't do them yourself
 
-This plugin's hook pushes `main` to `origin` automatically right after `merge-feature` runs, so `origin` stays a mirror of local work. **Don't run `git push` yourself after a merge** — it's redundant with the hook and can produce a confusing double-push message. If you genuinely need an out-of-band push (e.g. backing up a long-running feature branch before it's ready to merge), say so and use `/forgectl:backup`, or push the specific branch explicitly rather than assuming `main` needs it.
+This plugin's hook pushes the trunk branch to `origin` automatically right after `merge-feature` runs, so `origin` stays a mirror of local work. **Don't run `git push` yourself after a merge** — it's redundant with the hook and can produce a confusing double-push message. If you genuinely need an out-of-band push (e.g. backing up a long-running feature branch before it's ready to merge), say so and use `/forgectl:backup`, or push the specific branch explicitly rather than assuming it's called `main`.
 
 ## No PRs, no GitHub-side review
 

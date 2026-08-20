@@ -1,0 +1,14 @@
+{
+  "name": "superfield-mini",
+  "owner": {
+    "name": "lucky-tensor"
+  },
+  "description": "Private, local-only marketplace for this repo's own Claude Code plugins — not published anywhere public.",
+  "plugins": [
+    {
+      "name": "forgectl",
+      "source": "./claude-plugin/forgectl",
+      "description": "Local-first task planning for forgectl-managed repos: a skill that uses forgectl as the source of truth, plus status/next/done/backup commands."
+    }
+  ]
+}

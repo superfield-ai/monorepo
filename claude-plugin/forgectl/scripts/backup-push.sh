@@ -64,7 +64,20 @@ if ! git remote get-url origin >/dev/null 2>&1; then
   exit 0
 fi
 
-branch="${FORGECTL_BACKUP_BRANCH:-main}"
+# FORGECTL_BACKUP_BRANCH is an explicit override, checked first. Otherwise
+# ask forgectl itself what its configured trunk is (`set-default-branch`) —
+# querying it here avoids a second, easily-stale copy of that same setting
+# living only in this script. Falls back to "main" (forgectl's own default)
+# if neither binary is on PATH or the query fails for any reason.
+branch="${FORGECTL_BACKUP_BRANCH:-}"
+if [ -z "$branch" ]; then
+  if command -v fctl >/dev/null 2>&1; then
+    branch="$(fctl show-default-branch 2>/dev/null)"
+  elif command -v forgectl >/dev/null 2>&1; then
+    branch="$(forgectl show-default-branch 2>/dev/null)"
+  fi
+  branch="${branch:-main}"
+fi
 
 if push_output="$(git push origin "$branch" 2>&1)"; then
   echo "forgectl backup-push: pushed $branch to origin" >&2
