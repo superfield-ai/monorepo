@@ -4,6 +4,26 @@
 
 `project-status` is a single-binary CLI tool that maintains an in-memory database of engineering project state. It tracks features, phases, and releases — modeling the Superfield planning and execution contract where 1 feature = 1 PR, phases are semantic human-readable groupings, and parallelization is derived from the dependency DAG.
 
+## Workspace
+
+The codebase is a Cargo workspace with four crates:
+
+| Crate | Path | Purpose |
+|---|---|---|
+| `ps-core` | `crates/core` | Pure data model, persistence, DAG algorithms — zero I/O |
+| `ps-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
+| `ps-ci` | `crates/ci` | CI suite, compliance checks, review checks — shells out to `cargo` |
+| `ps-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into the DB |
+| `project-status` | `src/main.rs` | CLI definitions, `execute_command` dispatch, shell mode, integration tests |
+
+**Dependency direction**: `core ← git`, `ci ← workflow ← main.rs`. No circular dependencies. Each crate depends only on crates "below" it in the DAG.
+
+`ps-core` contains four modules:
+- `model` — enums: `FeatureStatus`, `GateVerdict`, `FeatureKind`
+- `types` — structs: `Feature`, `Phase`, `Release`, `ParallelGroup`
+- `db` — `Database` struct, CRUD methods, persistence (bincode), sync bridge methods
+- `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
+
 ## Data Model
 
 ```
@@ -237,13 +257,24 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 ## Dependencies
 
-| Crate | Purpose |
+### Workspace crates
+
+| Crate | Internal deps |
 |---|---|
-| clap (4) | CLI argument parsing, derive-based |
-| serde (1) | Serialization framework |
-| bincode (=1.3.3) | Binary serialization of the database |
-| serde_json (1) | JSON export |
-| shlex (1) | Shell-style quoting for interactive input |
+| `ps-core` | none |
+| `ps-git` | `ps-core`, `serde_json` |
+| `ps-ci` | `ps-core`, `ps-git`, `serde_json` |
+| `ps-workflow` | `ps-core`, `ps-git`, `ps-ci` |
+
+### External crates
+
+| Crate | Used by | Purpose |
+|---|---|---|
+| clap (4) | `project-status` | CLI argument parsing, derive-based |
+| serde (1) | `ps-core` | Serialization framework |
+| bincode (=1.3.3) | `ps-core` | Binary serialization of the database |
+| serde_json (1) | `ps-git`, `ps-ci` | JSON parsing for `gh` CLI output |
+| shlex (1) | `project-status` | Shell-style quoting for interactive input |
 
 No system dependencies. The binary is fully self-contained.
 

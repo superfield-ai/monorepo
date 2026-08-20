@@ -120,13 +120,23 @@ pub fn select_next(features: &HashMap<String, Feature>, phases: &HashMap<String,
         return None;
     }
 
+    let sorted_phase_ids: Vec<&str> = {
+        let mut ids: Vec<&str> = phases.keys().map(|s| s.as_str()).collect();
+        ids.sort();
+        ids
+    };
+
     let mut scored: Vec<(String, u8)> = ready
         .into_iter()
         .filter_map(|id| {
             let f = features.get(&id)?;
-            let phase_order = phases
-                .values()
-                .position(|p| p.feature_ids.contains(&id))
+            let phase_order = sorted_phase_ids
+                .iter()
+                .position(|pid| {
+                    phases.get(*pid)
+                        .map(|p| p.feature_ids.contains(&id))
+                        .unwrap_or(false)
+                })
                 .unwrap_or(99) as u8;
             Some((id, phase_order.saturating_mul(10).saturating_add(f.risk)))
         })
@@ -140,9 +150,16 @@ pub fn phase_position(features: &HashMap<String, Feature>, phases: &HashMap<Stri
     let phase = phases
         .values()
         .find(|p| p.feature_ids.iter().any(|f| f == feature_id))?;
-    let phase_order = phases
-        .values()
-        .position(|p| p.id == phase.id)
+
+    let sorted_phase_ids: Vec<&str> = {
+        let mut ids: Vec<&str> = phases.keys().map(|s| s.as_str()).collect();
+        ids.sort();
+        ids
+    };
+
+    let phase_order = sorted_phase_ids
+        .iter()
+        .position(|pid| *pid == phase.id)
         .unwrap_or(0)
         + 1;
     let pos_in_phase = phase
@@ -249,7 +266,7 @@ pub fn audit_gates(features: &HashMap<String, Feature>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ParallelGroup, Release};
+    use crate::model::GateVerdict;
 
     fn make_feature(id: &str) -> Feature {
         Feature {
@@ -266,32 +283,26 @@ mod tests {
         }
     }
 
-    fn make_phase(id: &str) -> Phase {
-        Phase {
-            id: id.to_string(), name: format!("Phase {}", id), goal: format!("goal {}", id),
-            feature_ids: Vec::new(), release_id: None, depends_on: Vec::new(),
-            parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
-            scout_feature_id: None,
-        }
-    }
-
     #[test]
     fn has_cycle_test() {
         let mut features = HashMap::new();
         features.insert("a".to_string(), make_feature("a"));
-        features.insert("b".to_string(), {
-            let mut f = make_feature("b");
-            f.dependencies = vec!["a".to_string()];
+        features.insert("b".to_string(), make_feature("b"));
+        features.insert("c".to_string(), {
+            let mut f = make_feature("c");
+            f.dependencies = vec!["b".to_string()];
             f
         });
         assert!(!has_cycle(&features, "a", "b"));
+        assert!(!has_cycle(&features, "a", "c"));
         assert!(has_cycle(&features, "a", "a"));
+        assert!(has_cycle(&features, "b", "c"));
     }
 
     #[test]
     fn ready_features_test() {
         let mut features = HashMap::new();
-        let mut phases = HashMap::new();
+        let phases = HashMap::new();
         features.insert("a".to_string(), make_feature("a"));
         features.insert("b".to_string(), {
             let mut f = make_feature("b");
