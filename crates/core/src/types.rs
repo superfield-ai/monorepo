@@ -148,6 +148,46 @@ pub struct FlowExecution {
     pub state: FlowState,
 }
 
+// --- Agent vendor types ---
+
+/// How a vendor CLI receives its prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PromptDelivery {
+    /// Substituted into the argument list wherever `{prompt}` appears.
+    ///
+    /// Safe for arbitrary text: arguments are passed to `execve` directly, with
+    /// no shell, so quotes, newlines, and metacharacters need no escaping.
+    Arg,
+    /// Written to the process's stdin, which is then closed.
+    Stdin,
+}
+
+/// How to recover the agent's reply from a vendor's stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VendorOutput {
+    /// Stdout is the reply, verbatim.
+    Text,
+    /// Stdout is a JSON object; the reply is this top-level field.
+    JsonField(String),
+}
+
+/// A headless agent CLI that the harness can spawn.
+///
+/// Vendors are user-defined rather than hardcoded, matching how the CI command
+/// is configured — so a new agent CLI needs a registration, not a code change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisteredVendor {
+    pub id: String,
+    /// Executable to spawn, resolved on `PATH` unless it contains a separator.
+    pub binary: String,
+    /// Arguments; the literal `{prompt}` is replaced under `PromptDelivery::Arg`.
+    pub args: Vec<String>,
+    pub prompt_delivery: PromptDelivery,
+    pub output: VendorOutput,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
 // --- Skill types ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

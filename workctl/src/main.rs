@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
-use forge_core::{Database, FlowBranch, FlowExpect, FlowStep, RegisteredFlow};
+use forge_core::{Database, FlowBranch, FlowExpect, FlowStep, PromptDelivery, RegisteredFlow, VendorOutput};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 // --- CLI ---
 
@@ -28,6 +29,11 @@ enum Commands {
         #[command(subcommand)]
         command: FlowCommands,
     },
+    /// Register and invoke headless agent CLIs
+    Vendor {
+        #[command(subcommand)]
+        command: VendorCommands,
+    },
     /// Inspect and control the supervised auto-loop
     Supervisor {
         #[command(subcommand)]
@@ -41,6 +47,15 @@ enum Commands {
         initial_backoff: u64,
         #[arg(long, default_value = "600")]
         tick_timeout: u64,
+        /// The forge binary to supervise
+        #[arg(long, default_value = "forgectl")]
+        vendor: String,
+        /// Stop after N forge ticks instead of running until interrupted
+        #[arg(long, default_value = "0")]
+        max_ticks: u32,
+        /// Print the command that would be supervised, then exit
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -95,6 +110,77 @@ enum FlowCommands {
         #[arg(long)]
         response: String,
     },
+    /// Run a flow end to end, sending each prompt to a vendor automatically
+    Auto {
+        /// Flow to start, or an existing execution id to resume
+        id: String,
+        #[arg(long)]
+        vendor: String,
+        /// Stop after this many steps, as a runaway guard
+        #[arg(long, default_value = "25")]
+        max_steps: u32,
+        /// Seconds before a vendor invocation is killed (0 waits forever)
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+        /// Print each prompt and reply in full
+        #[arg(long)]
+        verbose: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VendorCommands {
+    /// Register a headless agent CLI
+    Register {
+        id: String,
+        #[arg(long)]
+        binary: String,
+        /// Argument list; use {prompt} where the prompt should go.
+        /// Hyphen-led values are expected here, so pass as --args=--bare,-p,{prompt}
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// How the vendor receives the prompt
+        #[arg(long, default_value = "arg")]
+        prompt_via: PromptVia,
+        /// How to read the reply from stdout
+        #[arg(long, default_value = "text")]
+        output: OutputMode,
+        /// Top-level JSON field holding the reply (with --output json)
+        #[arg(long, default_value = "result")]
+        json_field: String,
+    },
+    /// Register a vendor from a built-in preset
+    Preset {
+        /// Preset to install; omit to list what's available
+        id: Option<String>,
+        /// Register under a different id than the preset's
+        #[arg(long)]
+        as_id: Option<String>,
+    },
+    List,
+    Show { id: String },
+    Delete { id: String },
+    /// Send a one-off prompt to a vendor — useful for checking a registration
+    Invoke {
+        id: String,
+        #[arg(long)]
+        prompt: String,
+        /// Seconds before the vendor is killed (0 waits forever)
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PromptVia {
+    Arg,
+    Stdin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OutputMode {
+    Text,
+    Json,
 }
 
 #[derive(Subcommand)]
@@ -105,31 +191,26 @@ enum SupervisorCommands {
 
 // --- Command execution ---
 
-fn execute_command(db: &mut Database, command: Commands) -> bool {
+fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool {
     match command {
         Commands::Skill { command } => execute_skill(db, command),
-        Commands::Flow { command } => execute_flow(db, command),
-        Commands::Supervisor { command } => execute_supervisor(command),
-        Commands::Run { max_restarts, initial_backoff, tick_timeout } => {
+        Commands::Flow { command } => execute_flow(db, db_path, command),
+        Commands::Vendor { command } => execute_vendor(db, command),
+        Commands::Supervisor { command } => execute_supervisor(db_path, command),
+        Commands::Run { max_restarts, initial_backoff, tick_timeout, vendor, max_ticks, dry_run } => {
             let config = forge_supervisor::SupervisorConfig {
                 max_restarts,
                 initial_backoff_secs: initial_backoff,
                 tick_timeout_secs: tick_timeout,
+                vendor_binary: vendor,
+                vendor_args: vec![
+                    "auto-loop".to_string(),
+                    "--max".to_string(),
+                    max_ticks.to_string(),
+                ],
                 ..Default::default()
             };
-            println!("=== workctl supervised run ===");
-            println!("Vendor binary: {}", config.vendor_binary);
-            println!("Args: {}", config.vendor_args.join(" "));
-            println!("Max restarts: {}", config.max_restarts);
-            println!("Initial backoff: {}s", config.initial_backoff_secs);
-            println!("Tick timeout: {}s", config.tick_timeout_secs);
-            println!();
-            println!("[stub] Supervisor not yet implemented.");
-            println!("This would spawn and monitor the vendor binary with:");
-            println!("  - exponential backoff restart on crash");
-            println!("  - resource quota enforcement");
-            println!("  - clean shutdown on SIGINT/SIGTERM");
-            println!("  - vendor binary swap support");
+            run_supervised(config, db_path, dry_run);
             false
         }
     }
@@ -192,7 +273,126 @@ fn execute_skill(db: &mut Database, command: SkillCommands) -> bool {
     }
 }
 
-fn execute_flow(db: &mut Database, command: FlowCommands) -> bool {
+fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
+    match command {
+        VendorCommands::Register { id, binary, args, prompt_via, output, json_field } => {
+            let delivery = match prompt_via {
+                PromptVia::Arg => PromptDelivery::Arg,
+                PromptVia::Stdin => PromptDelivery::Stdin,
+            };
+            let out = match output {
+                OutputMode::Text => VendorOutput::Text,
+                OutputMode::Json => VendorOutput::JsonField(json_field),
+            };
+            match db.vendor_register(&id, &binary, args, delivery, out) {
+                Ok(msg) => { println!("{}", msg); true }
+                Err(e) => { println!("Error: {}", e); false }
+            }
+        }
+
+        VendorCommands::Preset { id, as_id } => {
+            let Some(id) = id else {
+                println!("Available presets:\n");
+                for p in forge_agent::presets::PRESETS {
+                    let mark = match p.confidence {
+                        forge_agent::presets::Confidence::Verified => "verified",
+                        forge_agent::presets::Confidence::Unverified => "UNVERIFIED",
+                    };
+                    println!("  {:<10} [{}] {} {}", p.id, mark, p.binary, p.args.join(" "));
+                    println!("             {}\n", p.note);
+                }
+                println!("Install one with: workctl vendor preset <id>");
+                return false;
+            };
+            let Some(preset) = forge_agent::presets::find(&id) else {
+                println!("Unknown preset: {}. Run `workctl vendor preset` to list them.", id);
+                return false;
+            };
+            let target = as_id.unwrap_or_else(|| preset.id.to_string());
+            match db.vendor_register(
+                &target,
+                preset.binary,
+                preset.args(),
+                preset.prompt_delivery,
+                preset.output(),
+            ) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    println!("  {} {}", preset.binary, preset.args.join(" "));
+                    println!("  {}", preset.note);
+                    if preset.confidence == forge_agent::presets::Confidence::Unverified {
+                        println!("\n  NOTE: these flags are unverified defaults. Check them against");
+                        println!("  your installed CLI, then re-register if they differ:");
+                        println!("    workctl vendor delete {} && workctl vendor register {} --binary ...", target, target);
+                    }
+                    println!("\n  Verify with: workctl vendor invoke {} --prompt 'say hello'", target);
+                    true
+                }
+                Err(e) => { println!("Error: {}", e); false }
+            }
+        }
+
+        VendorCommands::List => {
+            if db.vendors.is_empty() {
+                println!("No vendors registered. Try: workctl vendor preset");
+            } else {
+                for v in db.vendor_list() {
+                    println!("{}: {} {}", v.id, v.binary, v.args.join(" "));
+                }
+            }
+            false
+        }
+
+        VendorCommands::Show { id } => {
+            match db.vendor_get(&id) {
+                Some(v) => {
+                    println!("Vendor: {}", v.id);
+                    println!("Binary: {}", v.binary);
+                    println!("Args:   {}", v.args.join(" "));
+                    println!("Prompt: {}", match v.prompt_delivery {
+                        PromptDelivery::Arg => "substituted into args at {prompt}",
+                        PromptDelivery::Stdin => "written to stdin",
+                    });
+                    println!("Output: {}", match &v.output {
+                        VendorOutput::Text => "plain text on stdout".to_string(),
+                        VendorOutput::JsonField(f) => format!("JSON field {:?} on stdout", f),
+                    });
+                }
+                None => println!("Vendor not found: {}", id),
+            }
+            false
+        }
+
+        VendorCommands::Delete { id } => match db.vendor_delete(&id) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
+
+        VendorCommands::Invoke { id, prompt, timeout } => {
+            let Some(vendor) = db.vendor_get(&id) else {
+                println!("Vendor not found: {}", id);
+                return false;
+            };
+            println!("Invoking {} ...", vendor.binary);
+            match forge_agent::invoke(vendor, &prompt, Duration::from_secs(timeout)) {
+                Ok(run) if run.timed_out => {
+                    println!("Timed out after {}s — vendor killed.", timeout);
+                }
+                Ok(run) => {
+                    println!("--- reply ({:.1}s) ---", run.duration.as_secs_f64());
+                    println!("{}", run.reply);
+                    if !run.stderr.trim().is_empty() {
+                        println!("--- stderr ---\n{}", run.stderr.trim());
+                    }
+                }
+                Err(e) => println!("Error: {}", e),
+            }
+            false
+        }
+    }
+}
+
+fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> bool {
     match command {
         FlowCommands::Register { id, file } => {
             let yaml = match std::fs::read_to_string(&file) {
@@ -297,17 +497,320 @@ fn execute_flow(db: &mut Database, command: FlowCommands) -> bool {
                 Err(e) => { println!("Error: {}", e); false }
             }
         }
+
+        FlowCommands::Auto { id, vendor, max_steps, timeout, verbose } => {
+            run_flow_auto(db, db_path, &id, &vendor, max_steps, timeout, verbose)
+        }
     }
 }
 
-fn execute_supervisor(command: SupervisorCommands) -> bool {
+/// Drive a flow to completion, sending each prompt to a vendor and feeding the
+/// reply straight back in.
+///
+/// The DB is saved after every step, so an interrupted run leaves a resumable
+/// execution rather than losing progress.
+fn run_flow_auto(
+    db: &mut Database,
+    db_path: &Path,
+    id: &str,
+    vendor_id: &str,
+    max_steps: u32,
+    timeout: u64,
+    verbose: bool,
+) -> bool {
+    if db.vendor_get(vendor_id).is_none() {
+        println!("Vendor not found: {}. Run `workctl vendor list`.", vendor_id);
+        return false;
+    }
+
+    // `id` is either an existing execution to resume or a flow to start.
+    let exec_id = if db.flow_executions.contains_key(id) {
+        println!("Resuming execution {}", id);
+        id.to_string()
+    } else {
+        match db.flow_start(id) {
+            Ok(exec_id) => { println!("Started execution {}", exec_id); exec_id }
+            Err(e) => { println!("Error: {}", e); return false; }
+        }
+    };
+
+    let timeout = Duration::from_secs(timeout);
+    let mut steps = 0;
+
+    loop {
+        if db.flow_executions.get(&exec_id).map(|e| e.state.done).unwrap_or(true) {
+            break;
+        }
+        if steps >= max_steps {
+            println!("\nStopped at the --max-steps limit of {}. Resume with:", max_steps);
+            println!("  workctl flow auto {} --vendor {}", exec_id, vendor_id);
+            break;
+        }
+        steps += 1;
+
+        let step_name = db.flow_executions.get(&exec_id)
+            .map(|e| e.state.current_step.clone())
+            .unwrap_or_default();
+
+        let prompt = match db.flow_current_prompt(&exec_id) {
+            Ok(p) => db.inject_skills_from_prompt(&p).unwrap_or(p),
+            Err(e) => { println!("Error: {}", e); return true; }
+        };
+
+        println!("\n=== step {}: {} ===", steps, step_name);
+        if verbose {
+            println!("--- prompt ---\n{}\n", prompt);
+        }
+
+        // Cloned because `invoke` borrows the vendor while `db` is mutated below.
+        let vendor = db.vendor_get(vendor_id).expect("vendor presence checked above").clone();
+        let run = match forge_agent::invoke(&vendor, &prompt, timeout) {
+            Ok(run) => run,
+            Err(e) => {
+                println!("Vendor error: {}", e);
+                println!("Execution {} left at step {}; fix the vendor and resume with:", exec_id, step_name);
+                println!("  workctl flow auto {} --vendor {}", exec_id, vendor_id);
+                return true;
+            }
+        };
+        if run.timed_out {
+            println!("Vendor timed out after {}s and was killed.", timeout.as_secs());
+            println!("Resume with: workctl flow auto {} --vendor {}", exec_id, vendor_id);
+            return true;
+        }
+
+        if verbose {
+            println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), run.reply);
+        } else {
+            println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), first_line(&run.reply, 100));
+        }
+
+        match db.flow_advance(&exec_id, &run.reply) {
+            Ok(Some(next)) => println!("-> {}", next),
+            Ok(None) => println!("-> done"),
+            Err(e) => {
+                println!("Could not advance: {}", e);
+                println!("The vendor's reply may not match what the step expects (e.g. non-JSON");
+                println!("for an `expect: json` step). Inspect it with --verbose.");
+                if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
+                return false;
+            }
+        }
+
+        // Persist after each step so an interrupted run stays resumable.
+        if let Err(e) = db.save(db_path) {
+            eprintln!("Failed to save: {}", e);
+        }
+    }
+
+    if db.flow_executions.get(&exec_id).map(|e| e.state.done).unwrap_or(false) {
+        println!("\nFlow complete after {} step(s). Variables:", steps);
+        let empty = HashMap::new();
+        let vars = db.flow_executions.get(&exec_id).map(|e| &e.state.variables).unwrap_or(&empty);
+        if vars.is_empty() {
+            println!("  (none)");
+        }
+        for (k, v) in vars {
+            println!("  {}={}", k, first_line(v, 200));
+        }
+    }
+    true
+}
+
+/// First line of `s`, truncated, for single-line progress output.
+fn first_line(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    let has_more = s.lines().count() > 1;
+    if line.chars().count() > max {
+        let kept: String = line.chars().take(max).collect();
+        format!("{}…", kept)
+    } else if has_more {
+        format!("{} …", line)
+    } else {
+        line.to_string()
+    }
+}
+
+// --- Supervisor process tracking ---
+//
+// The supervisor runs in the foreground, so `status` and `stop` in another
+// terminal need somewhere to look. We record the supervisor's own PID and its
+// current vendor child's PID beside the DB file. The child PID is rewritten on
+// every restart, so `stop` can take down both rather than orphaning the forge.
+
+/// Path of the PID file for a given DB, e.g. `.forgectl.db.supervisor.pid`.
+fn pid_file_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(".supervisor.pid");
+    PathBuf::from(name)
+}
+
+/// PIDs recorded for a running supervisor.
+struct SupervisorPids {
+    supervisor: u32,
+    vendor: Option<u32>,
+}
+
+fn write_pid_file(path: &Path, pids: &SupervisorPids) {
+    let contents = match pids.vendor {
+        Some(vendor) => format!("{}\n{}\n", pids.supervisor, vendor),
+        None => format!("{}\n", pids.supervisor),
+    };
+    if let Err(e) = std::fs::write(path, contents) {
+        eprintln!("Warning: could not write {}: {}", path.display(), e);
+    }
+}
+
+fn read_pid_file(path: &Path) -> Option<SupervisorPids> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut lines = contents.lines();
+    let supervisor = lines.next()?.trim().parse().ok()?;
+    let vendor = lines.next().and_then(|l| l.trim().parse().ok());
+    Some(SupervisorPids { supervisor, vendor })
+}
+
+/// Whether a PID is alive, via `kill -0` (no signal sent).
+///
+/// Shelling out avoids a `libc` dependency, consistent with how `forge-git` and
+/// `forge-ci` already invoke external tools.
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Send SIGTERM to a PID. Returns whether the signal was delivered.
+fn terminate(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Supervise the forge auto-loop, pointing it at the same DB file workctl uses.
+fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path, dry_run: bool) {
+    config.vendor_args.push("--db".to_string());
+    config.vendor_args.push(db_path.display().to_string());
+
+    let command_line = format!("{} {}", config.vendor_binary, config.vendor_args.join(" "));
+    println!("=== workctl supervised run ===");
+    println!("Command:        {}", command_line);
+    println!("Max restarts:   {}", config.max_restarts);
+    println!("Initial backoff: {}s (cap {}s)", config.initial_backoff_secs, config.max_backoff_secs);
+    if config.tick_timeout_secs == 0 {
+        println!("Tick timeout:   disabled");
+    } else {
+        println!("Tick timeout:   {}s", config.tick_timeout_secs);
+    }
+    println!();
+
+    if dry_run {
+        println!("(dry run — not spawning)");
+        return;
+    }
+
+    let pid_path = pid_file_path(db_path);
+    let own_pid = std::process::id();
+    write_pid_file(&pid_path, &SupervisorPids { supervisor: own_pid, vendor: None });
+
+    let mut supervisor = forge_supervisor::Supervisor::new(config);
+    let result = supervisor.run(|event| match event {
+        forge_supervisor::SupervisorEvent::Started { attempt, pid } => {
+            write_pid_file(&pid_path, &SupervisorPids { supervisor: own_pid, vendor: Some(pid) });
+            if attempt == 0 {
+                println!("[supervisor] starting forge (pid {})", pid);
+            } else {
+                println!("[supervisor] starting forge (restart {}, pid {})", attempt, pid);
+            }
+        }
+        forge_supervisor::SupervisorEvent::Exited { outcome, ran_for } => {
+            let secs = ran_for.as_secs_f64();
+            match outcome {
+                forge_supervisor::RunOutcome::Success =>
+                    println!("[supervisor] forge exited cleanly after {:.1}s", secs),
+                forge_supervisor::RunOutcome::Failed { code } => {
+                    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+                    println!("[supervisor] forge exited with {} after {:.1}s", code, secs);
+                }
+                forge_supervisor::RunOutcome::TimedOut =>
+                    println!("[supervisor] forge exceeded tick timeout after {:.1}s — killed", secs),
+            }
+        }
+        forge_supervisor::SupervisorEvent::Restarting { attempt, backoff } => {
+            println!("[supervisor] restart {} in {}s", attempt, backoff.as_secs());
+        }
+        forge_supervisor::SupervisorEvent::GaveUp { restarts } => {
+            println!("[supervisor] giving up after {} restarts", restarts);
+        }
+    });
+
+    let _ = std::fs::remove_file(&pid_path);
+
+    match result {
+        Ok(forge_supervisor::SupervisorOutcome::Completed) =>
+            println!("\nForge run complete."),
+        Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) =>
+            println!("\nForge failed {} times in a row; supervisor stopped.", restarts + 1),
+        Err(e) => println!("\nSupervisor error: {}", e),
+    }
+}
+
+fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
+    let pid_path = pid_file_path(db_path);
+    let pids = read_pid_file(&pid_path);
+
     match command {
         SupervisorCommands::Status => {
-            println!("[stub] No supervisor running (process tracking not yet implemented).");
+            match pids {
+                None => println!("No supervisor running (no {}).", pid_path.display()),
+                Some(pids) if !process_alive(pids.supervisor) => {
+                    println!("No supervisor running.");
+                    println!("Stale PID file at {} (pid {} is gone) — removing.",
+                        pid_path.display(), pids.supervisor);
+                    let _ = std::fs::remove_file(&pid_path);
+                }
+                Some(pids) => {
+                    println!("Supervisor running (pid {}).", pids.supervisor);
+                    match pids.vendor {
+                        Some(vendor) if process_alive(vendor) =>
+                            println!("Forge running (pid {}).", vendor),
+                        Some(vendor) =>
+                            println!("Forge not running (pid {} exited; supervisor may be backing off).", vendor),
+                        None => println!("Forge not started yet."),
+                    }
+                }
+            }
             false
         }
+
         SupervisorCommands::Stop => {
-            println!("[stub] Nothing to stop (process tracking not yet implemented).");
+            let Some(pids) = pids else {
+                println!("No supervisor running (no {}).", pid_path.display());
+                return false;
+            };
+            if !process_alive(pids.supervisor) {
+                println!("No supervisor running; removing stale PID file.");
+                let _ = std::fs::remove_file(&pid_path);
+                return false;
+            }
+            // Stop the forge first so killing the supervisor cannot orphan it.
+            if let Some(vendor) = pids.vendor {
+                if process_alive(vendor) && terminate(vendor) {
+                    println!("Sent SIGTERM to forge (pid {}).", vendor);
+                }
+            }
+            if terminate(pids.supervisor) {
+                println!("Sent SIGTERM to supervisor (pid {}).", pids.supervisor);
+            } else {
+                println!("Failed to signal supervisor (pid {}).", pids.supervisor);
+            }
             false
         }
     }
@@ -337,7 +840,7 @@ fn main() {
         Database::new()
     });
 
-    let dirty = execute_command(&mut db, cli.command);
+    let dirty = execute_command(&mut db, &cli.db, cli.command);
     if dirty {
         if let Err(e) = db.save(&cli.db) { eprintln!("Failed to save: {}", e); }
     }
@@ -434,7 +937,7 @@ steps:
 
         // Register the flow and persist, as a first process would.
         let mut db = Database::new();
-        let dirty = execute_command(&mut db, Commands::Flow {
+        let dirty = execute_command(&mut db, &db_path, Commands::Flow {
             command: FlowCommands::Register { id: "test-flow".to_string(), file: yaml_path },
         });
         assert!(dirty);
@@ -443,7 +946,7 @@ steps:
         // A second invocation loads that DB from disk and starts the flow.
         let mut db = Database::load(&db_path).unwrap();
         assert!(db.flow_get("test-flow").is_some());
-        let dirty = execute_command(&mut db, Commands::Flow {
+        let dirty = execute_command(&mut db, &db_path, Commands::Flow {
             command: FlowCommands::Start { id: "test-flow".to_string() },
         });
         assert!(dirty);
@@ -452,7 +955,7 @@ steps:
         // A third invocation advances the execution to completion.
         let mut db = Database::load(&db_path).unwrap();
         let exec_id = db.flow_executions.keys().next().unwrap().clone();
-        let dirty = execute_command(&mut db, Commands::Flow {
+        let dirty = execute_command(&mut db, &db_path, Commands::Flow {
             command: FlowCommands::Advance {
                 id: exec_id.clone(),
                 response: r#"{"novel": true}"#.to_string(),
@@ -467,7 +970,7 @@ steps:
     #[test]
     fn skill_register_reports_missing_file() {
         let mut db = Database::new();
-        let dirty = execute_command(&mut db, Commands::Skill {
+        let dirty = execute_command(&mut db, Path::new("unused.db"), Commands::Skill {
             command: SkillCommands::Register {
                 id: "missing".to_string(),
                 name: "Missing".to_string(),
@@ -478,5 +981,295 @@ steps:
         });
         assert!(!dirty);
         assert!(db.skill_get("missing").is_none());
+    }
+
+    // --- Vendors and automatic flow execution ---
+
+    /// A stand-in agent CLI: echoes a canned reply, ignoring the prompt.
+    ///
+    /// Registered with stdin delivery because it does not interpolate the
+    /// prompt at all — `echo` simply ignores what arrives on stdin.
+    fn echo_vendor(db: &mut Database, id: &str, reply: &str) {
+        db.vendor_register(id, "echo", vec![reply.to_string()], PromptDelivery::Stdin, VendorOutput::Text)
+            .unwrap();
+    }
+
+    #[test]
+    fn vendor_register_requires_a_prompt_placeholder_for_arg_delivery() {
+        let mut db = Database::new();
+        let err = db.vendor_register("bad", "echo", vec!["--flag".into()], PromptDelivery::Arg, VendorOutput::Text)
+            .unwrap_err();
+        assert!(err.contains("{prompt}"), "got: {}", err);
+
+        // Stdin delivery has no such requirement.
+        assert!(db.vendor_register("ok", "cat", vec![], PromptDelivery::Stdin, VendorOutput::Text).is_ok());
+    }
+
+    #[test]
+    fn vendor_register_rejects_duplicates_and_delete_round_trips() {
+        let mut db = Database::new();
+        echo_vendor(&mut db, "v", "hi");
+        assert!(db.vendor_register("v", "echo", vec!["{prompt}".into()], PromptDelivery::Arg, VendorOutput::Text).is_err());
+        assert!(db.vendor_delete("v").is_ok());
+        assert!(db.vendor_get("v").is_none());
+        assert!(db.vendor_delete("v").is_err());
+    }
+
+    #[test]
+    fn every_preset_registers_cleanly() {
+        for preset in forge_agent::presets::PRESETS {
+            let mut db = Database::new();
+            let result = db.vendor_register(
+                preset.id, preset.binary, preset.args(), preset.prompt_delivery, preset.output(),
+            );
+            assert!(result.is_ok(), "preset {} failed to register: {:?}", preset.id, result);
+        }
+    }
+
+    #[test]
+    fn vendors_survive_a_save_load_cycle() {
+        let dir = std::env::temp_dir().join("workctl-vendor-persist-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("v.db");
+
+        let mut db = Database::new();
+        db.vendor_register(
+            "claude", "claude",
+            vec!["-p".into(), "{prompt}".into()],
+            PromptDelivery::Arg,
+            VendorOutput::JsonField("result".into()),
+        ).unwrap();
+        db.save(&db_path).unwrap();
+
+        let loaded = Database::load(&db_path).unwrap();
+        let v = loaded.vendor_get("claude").unwrap();
+        assert_eq!(v.binary, "claude");
+        assert_eq!(v.prompt_delivery, PromptDelivery::Arg);
+        assert_eq!(v.output, VendorOutput::JsonField("result".into()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flow_auto_rejects_an_unknown_vendor() {
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        let dirty = run_flow_auto(&mut db, Path::new("unused.db"), "test-flow", "nope", 5, 10, false);
+        assert!(!dirty);
+        assert!(db.flow_executions.is_empty(), "should not start an execution it cannot drive");
+    }
+
+    /// The payoff: a flow runs to completion with no human in the loop.
+    #[test]
+    fn flow_auto_drives_a_flow_to_completion() {
+        let dir = std::env::temp_dir().join("workctl-flow-auto-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("auto.db");
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        // The first step expects JSON; a reply of {"novel": true} routes to
+        // deep-research, whose text reply then ends the flow.
+        echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
+
+        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 10, 30, false);
+        assert!(dirty);
+
+        let exec = db.flow_executions.values().next().unwrap();
+        assert!(exec.state.done, "flow should have completed");
+        assert_eq!(exec.state.executed.len(), 2, "classify then deep-research");
+        assert_eq!(exec.state.executed[0].step_id, "classify");
+        assert_eq!(exec.state.executed[1].step_id, "deep-research");
+
+        // Saved after each step, so the finished run is on disk.
+        let loaded = Database::load(&db_path).unwrap();
+        assert!(loaded.flow_executions.values().next().unwrap().state.done);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flow_auto_stops_at_the_max_steps_guard() {
+        let dir = std::env::temp_dir().join("workctl-flow-auto-guard-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("guard.db");
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
+
+        // One step only: the flow needs two, so it must stop unfinished.
+        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false);
+        let exec = db.flow_executions.values().next().unwrap();
+        assert!(!exec.state.done, "should have stopped before completing");
+        assert_eq!(exec.state.executed.len(), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An interrupted run must be resumable by passing the execution id back in.
+    #[test]
+    fn flow_auto_resumes_an_existing_execution() {
+        let dir = std::env::temp_dir().join("workctl-flow-auto-resume-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("resume.db");
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
+
+        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false);
+        let exec_id = db.flow_executions.keys().next().unwrap().clone();
+        assert!(!db.flow_executions[&exec_id].state.done);
+
+        // Resume by execution id rather than flow id — no second execution.
+        run_flow_auto(&mut db, &db_path, &exec_id, "fake", 10, 30, false);
+        assert_eq!(db.flow_executions.len(), 1, "resuming must not start a new execution");
+        assert!(db.flow_executions[&exec_id].state.done);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reply that does not fit the step must fail loudly, not be swallowed.
+    #[test]
+    fn flow_auto_reports_a_reply_the_step_cannot_use() {
+        let dir = std::env::temp_dir().join("workctl-flow-auto-badreply-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bad.db");
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        // First step expects JSON; this vendor returns prose.
+        echo_vendor(&mut db, "fake", "I am not JSON");
+
+        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 5, 30, false);
+        assert!(!dirty, "a reply the step cannot parse is a failure");
+        let exec = db.flow_executions.values().next().unwrap();
+        assert!(!exec.state.done);
+        assert!(exec.state.executed.is_empty(), "the bad step must not be recorded as executed");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flow_auto_surfaces_a_vendor_that_fails() {
+        let dir = std::env::temp_dir().join("workctl-flow-auto-vendorfail-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("fail.db");
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        db.vendor_register("broken", "sh", vec!["-c".into(), "exit 7".into()], PromptDelivery::Stdin, VendorOutput::Text)
+            .unwrap();
+
+        run_flow_auto(&mut db, &db_path, "test-flow", "broken", 5, 30, false);
+        let exec = db.flow_executions.values().next().unwrap();
+        assert!(!exec.state.done, "a failing vendor must not complete the flow");
+        assert!(exec.state.executed.is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn first_line_summarizes_multiline_replies() {
+        assert_eq!(first_line("one line", 100), "one line");
+        assert_eq!(first_line("first\nsecond", 100), "first …");
+        assert_eq!(first_line(&"x".repeat(200), 10), format!("{}…", "x".repeat(10)));
+    }
+
+    // --- Supervisor process tracking ---
+
+    #[test]
+    fn pid_file_sits_beside_the_db() {
+        let path = pid_file_path(Path::new("/tmp/foo/.forgectl.db"));
+        assert_eq!(path, PathBuf::from("/tmp/foo/.forgectl.db.supervisor.pid"));
+    }
+
+    #[test]
+    fn pid_file_roundtrips_with_and_without_a_vendor() {
+        let dir = std::env::temp_dir().join("workctl-pidfile-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pid");
+
+        write_pid_file(&path, &SupervisorPids { supervisor: 111, vendor: None });
+        let read = read_pid_file(&path).unwrap();
+        assert_eq!(read.supervisor, 111);
+        assert_eq!(read.vendor, None);
+
+        write_pid_file(&path, &SupervisorPids { supervisor: 111, vendor: Some(222) });
+        let read = read_pid_file(&path).unwrap();
+        assert_eq!(read.supervisor, 111);
+        assert_eq!(read.vendor, Some(222));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_pid_file_rejects_missing_and_malformed() {
+        let dir = std::env::temp_dir().join("workctl-pidfile-bad-test");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(read_pid_file(&dir.join("absent.pid")).is_none());
+
+        let garbage = dir.join("garbage.pid");
+        std::fs::write(&garbage, "not-a-pid\n").unwrap();
+        assert!(read_pid_file(&garbage).is_none());
+
+        // A valid supervisor PID with an unparseable vendor line still reads,
+        // with the vendor treated as absent.
+        let partial = dir.join("partial.pid");
+        std::fs::write(&partial, "42\nnonsense\n").unwrap();
+        let read = read_pid_file(&partial).unwrap();
+        assert_eq!(read.supervisor, 42);
+        assert_eq!(read.vendor, None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn process_alive_tracks_a_real_process() {
+        // This test process is certainly alive.
+        assert!(process_alive(std::process::id()));
+
+        // A short-lived child is not, once reaped.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_alive(pid));
+    }
+
+    #[test]
+    fn status_removes_a_stale_pid_file() {
+        let dir = std::env::temp_dir().join("workctl-stale-pid-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("stale.db");
+        let pid_path = pid_file_path(&db_path);
+
+        // Record a PID that has certainly exited.
+        let mut child = std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        write_pid_file(&pid_path, &SupervisorPids { supervisor: dead_pid, vendor: None });
+        assert!(pid_path.exists());
+
+        execute_supervisor(&db_path, SupervisorCommands::Status);
+        assert!(!pid_path.exists(), "stale PID file should be cleaned up");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stop_reports_when_nothing_is_running() {
+        let dir = std::env::temp_dir().join("workctl-stop-nothing-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("none.db");
+        // No PID file at all — must not panic, and must not create one.
+        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop);
+        assert!(!dirty);
+        assert!(!pid_file_path(&db_path).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
