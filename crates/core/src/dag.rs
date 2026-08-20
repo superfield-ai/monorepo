@@ -428,7 +428,7 @@ mod tests {
             adhoc: false, bumped_now: false,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
-            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None,
+            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
     }
 

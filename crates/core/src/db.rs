@@ -20,7 +20,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Database {
@@ -390,6 +390,7 @@ pub struct Database {
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
+            ci_output: None,
         };
         self.add_feature(feature);
         Ok(format!("adhoc feature {} created (branch: {})", feature_id, branch_name))
@@ -965,7 +966,7 @@ mod tests {
             adhoc: false, bumped_now: false,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
-            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None,
+            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
     }
 

@@ -13,6 +13,29 @@ The codebase ships **two binaries** with a deliberate split of concerns:
 
 The boundary matters: anything that assumes an LLM is in the loop belongs in `workctl`. Keeping the forge inference-agnostic means the plan model stays usable by a human, a script, or a different harness entirely.
 
+## Usage modes
+
+Because the forge is inference-agnostic, it can be adopted at two independent levels: **forgectl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, or whether you want an unattended loop that owns the whole cycle.
+
+### forgectl standalone — home base is an existing harness
+
+If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
+
+- **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl skill (a DB-stored prompt module injected into a flow) — see [Skills](#skills) below.
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
+
+### workctl — a headless supervisor tightly coupled to forgectl
+
+If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor.
+
+Adopting workctl is a different integration shape than standalone forgectl, and it comes with prep work the standalone modes above don't need:
+
+- **Skills are written as flow steps, not files.** workctl's skill system stores prompt modules in the DB and injects them into a flow's steps with `@skill:<id>` (see [Flow control](#flow-control) and [Skills](#skills) below) — it is not the same mechanism as a Claude Code skill directory. Bringing existing Claude Code skills into a workctl loop means porting their content into workctl skills, and porting the surrounding procedure into a flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
+- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). None of the standalone modes above need this, since a human-supervised session isn't being run unattended.
+
+The earlier table maps onto this directly: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into; workctl is one specific harness, purpose-built to close that loop without a human, and it's the one that depends on forgectl's data model (`forge-core`) directly rather than shelling out.
+
 ## Workspace
 
 The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*", "workctl"]`):
@@ -600,7 +623,24 @@ workctl work --vendor <id> --flow <id> [--feature <id>] [--sync] [--dry-run]
 | `{{feature.handoff}}` | The agent handoff note |
 | `{{feature.criteria}}` `{{feature.test_plan}}` `{{feature.touchpoints}}` `{{feature.test_surfaces}}` `{{feature.dependencies}}` | Rendered as bullet lists; empty ones render `(none)` |
 
+| `{{feature.blockers}}` `{{feature.ci_status}}` `{{feature.ci_output}}` | The forge's current verdict — see below |
+
 An unknown placeholder, or any placeholder with no feature bound, is a **hard error before the agent is spawned**. A literal `{{feature.problem}}` reaching an agent would silently produce nonsense work.
+
+### The feedback loop
+
+The verdict placeholders are what let a retry differ from the first attempt. Without them the loop re-prompts a stalled feature with **byte-identical text**: the agent is asked to do the same thing again, with no indication that its last attempt failed or why, and the stall detector gives up two rounds later having taught it nothing.
+
+`{{feature.blockers}}` renders the current `check_merge_ready` reasons; `{{feature.ci_output}}` renders what the CI command actually printed, which `run_ci` now records on the feature (capped at 4000 characters, since it is persisted and pasted into prompts). The context is rebuilt before every step, so a repair prompt reflects the verdict as it stands now rather than when the run began.
+
+A flow that includes them turns the loop from grinding into converging. Demonstrated with a CI check whose failure message is the *only* place the required filename appears:
+
+| Iteration | What happened |
+|---|---|
+| 1 | The agent has only a vague handoff, flails, and times out. CI fails: `required file VERIFY_TOKEN_9f3.txt is missing` |
+| 2 | That output is now in the prompt. The agent creates the file, commits, and CI passes. |
+
+The agent could not have guessed the name; it came from the feedback.
 
 ### Why the agent cannot report its own success
 
