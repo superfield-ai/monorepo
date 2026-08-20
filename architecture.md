@@ -605,6 +605,22 @@ Each iteration: ask the forge to select → run the agent through the flow → s
 
 It stops when the forge has nothing ready, the iteration budget is spent, or every remaining feature has stalled.
 
+### Parallel dispatch
+
+```
+workctl loop --vendor <id> --flow <id> --parallel 3
+```
+
+Each iteration takes up to `--parallel` features — the primary from `select_next`, topped up with speculative candidates from `select_batch` — and drives them together.
+
+**Only the agent calls run concurrently.** Prompt building, flow advancement, and saving stay serial: they all touch one `Database`, which is a single file rewritten wholesale, so concurrent writers would clobber each other. Worktree creation is serial too, since `git worktree add` mutates shared repo state.
+
+Features advance in lockstep, one step per round. A fast feature waits for the slowest in each round — some wasted wall clock in exchange for no shared mutable state during the agent calls, which is where the time actually goes.
+
+Measured on three features whose agent takes 2s each: **2.3s wall clock at `--parallel 3` against 6.4s sequential**, with each branch containing only its own work.
+
+Both selectors are needed. `select_batch` alone is not enough: its primary pass walks phases, so a feature belonging to no phase would never be picked and the loop would go idle with work outstanding.
+
 ### Merging
 
 With `--merge`, a feature the forge certifies as ready is merged and its worktree cleaned up. **Off by default**, because merging rewrites `main` and that should be a deliberate choice.
