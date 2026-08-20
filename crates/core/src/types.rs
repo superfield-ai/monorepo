@@ -184,6 +184,12 @@ pub struct RegisteredVendor {
     pub args: Vec<String>,
     pub prompt_delivery: PromptDelivery,
     pub output: VendorOutput,
+    /// Top-level JSON boolean meaning "this run failed", checked in addition to
+    /// the exit code. Some agent CLIs report failures in-band while still
+    /// exiting 0; without this their error text would be fed into a flow as if
+    /// it were a model reply.
+    #[serde(default)]
+    pub error_field: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

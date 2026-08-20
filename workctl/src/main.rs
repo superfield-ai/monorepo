@@ -148,6 +148,9 @@ enum VendorCommands {
         /// Top-level JSON field holding the reply (with --output json)
         #[arg(long, default_value = "result")]
         json_field: String,
+        /// Top-level JSON boolean meaning the run failed (with --output json)
+        #[arg(long)]
+        error_field: Option<String>,
     },
     /// Register a vendor from a built-in preset
     Preset {
@@ -275,7 +278,7 @@ fn execute_skill(db: &mut Database, command: SkillCommands) -> bool {
 
 fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
     match command {
-        VendorCommands::Register { id, binary, args, prompt_via, output, json_field } => {
+        VendorCommands::Register { id, binary, args, prompt_via, output, json_field, error_field } => {
             let delivery = match prompt_via {
                 PromptVia::Arg => PromptDelivery::Arg,
                 PromptVia::Stdin => PromptDelivery::Stdin,
@@ -284,7 +287,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 OutputMode::Text => VendorOutput::Text,
                 OutputMode::Json => VendorOutput::JsonField(json_field),
             };
-            match db.vendor_register(&id, &binary, args, delivery, out) {
+            match db.vendor_register(&id, &binary, args, delivery, out, error_field) {
                 Ok(msg) => { println!("{}", msg); true }
                 Err(e) => { println!("Error: {}", e); false }
             }
@@ -294,11 +297,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
             let Some(id) = id else {
                 println!("Available presets:\n");
                 for p in forge_agent::presets::PRESETS {
-                    let mark = match p.confidence {
-                        forge_agent::presets::Confidence::Verified => "verified",
-                        forge_agent::presets::Confidence::Unverified => "UNVERIFIED",
-                    };
-                    println!("  {:<10} [{}] {} {}", p.id, mark, p.binary, p.args.join(" "));
+                    println!("  {:<10} [{}] {} {}", p.id, p.confidence.label(), p.binary, p.args.join(" "));
                     println!("             {}\n", p.note);
                 }
                 println!("Install one with: workctl vendor preset <id>");
@@ -315,14 +314,15 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 preset.args(),
                 preset.prompt_delivery,
                 preset.output(),
+                preset.error_field(),
             ) {
                 Ok(msg) => {
                     println!("{}", msg);
                     println!("  {} {}", preset.binary, preset.args.join(" "));
                     println!("  {}", preset.note);
-                    if preset.confidence == forge_agent::presets::Confidence::Unverified {
-                        println!("\n  NOTE: these flags are unverified defaults. Check them against");
-                        println!("  your installed CLI, then re-register if they differ:");
+                    if preset.confidence != forge_agent::presets::Confidence::Verified {
+                        println!("\n  NOTE: this preset is {}. Check the flags against your", preset.confidence.label());
+                        println!("  installed CLI, then re-register if they differ:");
                         println!("    workctl vendor delete {} && workctl vendor register {} --binary ...", target, target);
                     }
                     println!("\n  Verify with: workctl vendor invoke {} --prompt 'say hello'", target);
@@ -990,26 +990,26 @@ steps:
     /// Registered with stdin delivery because it does not interpolate the
     /// prompt at all — `echo` simply ignores what arrives on stdin.
     fn echo_vendor(db: &mut Database, id: &str, reply: &str) {
-        db.vendor_register(id, "echo", vec![reply.to_string()], PromptDelivery::Stdin, VendorOutput::Text)
+        db.vendor_register(id, "echo", vec![reply.to_string()], PromptDelivery::Stdin, VendorOutput::Text, None)
             .unwrap();
     }
 
     #[test]
     fn vendor_register_requires_a_prompt_placeholder_for_arg_delivery() {
         let mut db = Database::new();
-        let err = db.vendor_register("bad", "echo", vec!["--flag".into()], PromptDelivery::Arg, VendorOutput::Text)
+        let err = db.vendor_register("bad", "echo", vec!["--flag".into()], PromptDelivery::Arg, VendorOutput::Text, None)
             .unwrap_err();
         assert!(err.contains("{prompt}"), "got: {}", err);
 
         // Stdin delivery has no such requirement.
-        assert!(db.vendor_register("ok", "cat", vec![], PromptDelivery::Stdin, VendorOutput::Text).is_ok());
+        assert!(db.vendor_register("ok", "cat", vec![], PromptDelivery::Stdin, VendorOutput::Text, None).is_ok());
     }
 
     #[test]
     fn vendor_register_rejects_duplicates_and_delete_round_trips() {
         let mut db = Database::new();
         echo_vendor(&mut db, "v", "hi");
-        assert!(db.vendor_register("v", "echo", vec!["{prompt}".into()], PromptDelivery::Arg, VendorOutput::Text).is_err());
+        assert!(db.vendor_register("v", "echo", vec!["{prompt}".into()], PromptDelivery::Arg, VendorOutput::Text, None).is_err());
         assert!(db.vendor_delete("v").is_ok());
         assert!(db.vendor_get("v").is_none());
         assert!(db.vendor_delete("v").is_err());
@@ -1020,7 +1020,7 @@ steps:
         for preset in forge_agent::presets::PRESETS {
             let mut db = Database::new();
             let result = db.vendor_register(
-                preset.id, preset.binary, preset.args(), preset.prompt_delivery, preset.output(),
+                preset.id, preset.binary, preset.args(), preset.prompt_delivery, preset.output(), preset.error_field(),
             );
             assert!(result.is_ok(), "preset {} failed to register: {:?}", preset.id, result);
         }
@@ -1038,6 +1038,7 @@ steps:
             vec!["-p".into(), "{prompt}".into()],
             PromptDelivery::Arg,
             VendorOutput::JsonField("result".into()),
+            Some("is_error".into()),
         ).unwrap();
         db.save(&db_path).unwrap();
 
@@ -1159,7 +1160,7 @@ steps:
 
         let mut db = Database::new();
         register_test_flow(&mut db);
-        db.vendor_register("broken", "sh", vec!["-c".into(), "exit 7".into()], PromptDelivery::Stdin, VendorOutput::Text)
+        db.vendor_register("broken", "sh", vec!["-c".into(), "exit 7".into()], PromptDelivery::Stdin, VendorOutput::Text, None)
             .unwrap();
 
         run_flow_auto(&mut db, &db_path, "test-flow", "broken", 5, 30, false);

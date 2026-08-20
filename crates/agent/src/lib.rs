@@ -152,6 +152,14 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, timeout: Duration) -> Res
         ));
     }
 
+    // Some agent CLIs report failure in-band while still exiting 0. Catching it
+    // here keeps an error message from being fed into a flow as a model reply.
+    if let Some(field) = &vendor.error_field {
+        if let Some(detail) = in_band_error(&stdout, field) {
+            return Err(format!("vendor {} reported {}: {}", vendor.id, field, truncate(&detail, 500)));
+        }
+    }
+
     let reply = extract_reply(&vendor.output, &stdout)?;
     Ok(AgentRun {
         reply,
@@ -161,6 +169,29 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, timeout: Duration) -> Res
         duration,
         timed_out: false,
     })
+}
+
+/// Whether a vendor's JSON stdout flags this run as failed.
+///
+/// Returns the surrounding detail to report. Unparseable stdout is *not* an
+/// error here — [`extract_reply`] reports that with a better message.
+fn in_band_error(stdout: &str, field: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    let failed = match value.get(field)? {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => !s.is_empty() && s != "false",
+        serde_json::Value::Null => false,
+        other => !other.is_null(),
+    };
+    if !failed {
+        return None;
+    }
+    // Prefer the result text as the detail; it usually carries the message.
+    let detail = value.get("result")
+        .and_then(|r| r.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| value.to_string());
+    Some(detail)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -183,9 +214,48 @@ mod tests {
             args: args.iter().map(|s| s.to_string()).collect(),
             prompt_delivery: delivery,
             output,
+            error_field: None,
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    /// An agent that exits 0 but flags failure in-band must not yield a reply.
+    #[test]
+    fn in_band_error_field_fails_the_run_despite_exit_zero() {
+        let mut v = vendor(
+            "echo",
+            &[r#"{"is_error": true, "result": "Credit balance too low"}"#],
+            PromptDelivery::Stdin,
+            VendorOutput::JsonField("result".to_string()),
+        );
+        v.error_field = Some("is_error".to_string());
+        let err = invoke(&v, "", Duration::ZERO).unwrap_err();
+        assert!(err.contains("is_error"), "got: {}", err);
+        assert!(err.contains("Credit balance too low"), "detail should surface, got: {}", err);
+    }
+
+    #[test]
+    fn in_band_error_field_allows_a_successful_run_through() {
+        let mut v = vendor(
+            "echo",
+            &[r#"{"is_error": false, "result": "pong"}"#],
+            PromptDelivery::Stdin,
+            VendorOutput::JsonField("result".to_string()),
+        );
+        v.error_field = Some("is_error".to_string());
+        assert_eq!(invoke(&v, "", Duration::ZERO).unwrap().reply, "pong");
+    }
+
+    #[test]
+    fn in_band_error_detects_truthy_shapes_only() {
+        assert!(in_band_error(r#"{"is_error": true}"#, "is_error").is_some());
+        assert!(in_band_error(r#"{"is_error": "boom"}"#, "is_error").is_some());
+        assert!(in_band_error(r#"{"is_error": false}"#, "is_error").is_none());
+        assert!(in_band_error(r#"{"is_error": null}"#, "is_error").is_none());
+        // Absent field or non-JSON output is not an in-band error.
+        assert!(in_band_error(r#"{"other": 1}"#, "is_error").is_none());
+        assert!(in_band_error("plain text", "is_error").is_none());
     }
 
     #[test]

@@ -499,6 +499,7 @@ pub struct Database {
         args: Vec<String>,
         prompt_delivery: PromptDelivery,
         output: VendorOutput,
+        error_field: Option<String>,
     ) -> Result<String, String> {
         if self.vendors.contains_key(id) {
             return Err(format!("vendor {} already exists", id));
@@ -519,6 +520,7 @@ pub struct Database {
             args,
             prompt_delivery,
             output,
+            error_field,
             created_at: now,
             updated_at: now,
         });

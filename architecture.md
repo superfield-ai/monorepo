@@ -501,7 +501,7 @@ Vendors are **user-registered configs, not hardcoded integrations** — the same
 |---|---|---|
 | `workctl vendor preset` | no | List built-in presets |
 | `workctl vendor preset <id> [--as-id <id>]` | yes | Register from a preset |
-| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>]` | yes | Register manually |
+| `workctl vendor register <id> --binary <b> --args=<a,b,c> [--prompt-via arg\|stdin] [--output text\|json] [--json-field <f>] [--error-field <f>]` | yes | Register manually |
 | `workctl vendor list` / `show <id>` | no | Inspect registrations |
 | `workctl vendor delete <id>` | yes | Remove a vendor |
 | `workctl vendor invoke <id> --prompt <p> [--timeout <s>]` | no | One-off call, to check a registration |
@@ -525,11 +525,28 @@ A non-zero exit is treated as an error rather than a reply — agent CLIs report
 
 | Preset | Command | Confidence |
 |---|---|---|
-| `claude` | `claude --bare -p {prompt} --output-format json` → `.result` | Verified against Claude Code docs |
-| `codex` | `codex exec {prompt}` → text | **Unverified** — confirm against your installed CLI |
-| `opencode` | `opencode run {prompt}` → text | **Unverified** — confirm against your installed CLI |
+| `claude` | `claude -p {prompt} --output-format json` → `.result`, error `.is_error` | **Verified** — ran a real flow end to end |
+| `opencode` | `opencode run --auto {prompt}` → text | **Verified** — ran a real flow end to end |
+| `codex` | `codex exec --skip-git-repo-check {prompt}` → text | **Partly verified** — see below |
 
-Unverified presets are best-effort defaults, flagged as such when installed. Flags drift between versions; a wrong one surfaces as a spawn failure or an empty reply. Check with `workctl vendor invoke <id> --prompt 'say hello'`, then re-register if they differ.
+Confidence is recorded per preset and shown when listing or installing one:
+
+- **Verified** — run against the real CLI, reply extracted correctly end to end.
+- **Partly verified** — subcommand and output plumbing checked, but a successful reply was not observed (e.g. the account was out of credits).
+- **Unverified** — best-effort defaults, never run.
+
+Notes from verifying these against the installed CLIs:
+
+- The `claude` preset deliberately omits `--bare`. It skips hook/plugin/MCP discovery, which is desirable unattended, but requires `ANTHROPIC_API_KEY` and so breaks the common OAuth login. Add it yourself for API-key setups.
+- `opencode run` needs `--auto` to approve permissions unattended, or a run can block.
+- `codex exec` sends its banner, model info, and logs to **stderr**, leaving stdout as the final message. Failures (including usage limits) exit non-zero, so the exit-code check catches them.
+- **Both `codex --json` and `opencode --format json` emit JSONL event streams, not a single object.** Do not point `--output json` at them; use text.
+
+Antigravity has no preset — its headless invocation was not confirmed, and guessing flags would produce a spawn failure rather than a useful default. `vendor register` covers it.
+
+### In-band failures
+
+Some agent CLIs report failure inside their output while still exiting 0. A vendor may declare `--error-field <name>`: if that top-level JSON field is truthy, the run is an error even on a clean exit. The `claude` preset sets it to `is_error`. Without this, an error message would be fed into a flow as though it were a model reply — the failure mode that makes an autonomous loop untrustworthy.
 
 ### Running a flow autonomously
 
