@@ -7,6 +7,11 @@ pub struct CiResult {
 }
 
 pub fn run_ci_script(command: &str) -> CiResult {
+    run_ci_script_in(command, None)
+}
+
+/// Run the CI command, optionally inside a specific directory (a worktree).
+pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
     if command.is_empty() {
         return CiResult {
             green: false,
@@ -14,7 +19,7 @@ pub fn run_ci_script(command: &str) -> CiResult {
             stderr: "no ci_command configured".to_string(),
         };
     }
-    let r = forge_git::run("sh", &["-c", command]);
+    let r = forge_git::run_in("sh", &["-c", command], dir);
     CiResult {
         green: r.exit_ok,
         stdout: r.stdout,
@@ -23,10 +28,15 @@ pub fn run_ci_script(command: &str) -> CiResult {
 }
 
 pub fn run_compliance_script(command: &str) -> GateVerdict {
+    run_compliance_script_in(command, None)
+}
+
+/// Run the compliance command, optionally inside a specific directory.
+pub fn run_compliance_script_in(command: &str, dir: Option<&str>) -> GateVerdict {
     if command.is_empty() {
         return GateVerdict::None;
     }
-    let r = forge_git::run("sh", &["-c", command]);
+    let r = forge_git::run_in("sh", &["-c", command], dir);
     if r.exit_ok { GateVerdict::Pass } else { GateVerdict::Fail }
 }
 

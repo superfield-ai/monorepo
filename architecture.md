@@ -593,6 +593,44 @@ This is the layering that makes the split worth having: the harness supplies con
 
 Because `forgectl sync-all` rewrites the DB file, `work --sync` reloads it afterwards and does **not** save its own in-memory copy, which would otherwise undo what the forge just wrote.
 
+## The autonomous loop: `workctl loop`
+
+`work` handles one feature. `loop` works the plan until it runs out.
+
+```
+workctl loop --vendor <id> --flow <id> [--max-iterations 10] [--worktree] [--max-stalls 2]
+```
+
+Each iteration: ask the forge to select → run the agent through the flow → sync so the forge re-observes git and CI → decide whether anything actually moved.
+
+It stops when the forge has nothing ready, the iteration budget is spent, or every remaining feature has stalled.
+
+### Stall detection
+
+The loop compares a feature's forge-observable state before and after an iteration:
+
+| Tracked | Not tracked |
+|---|---|
+| `status`, `branch_sha`, `ci_checks_green`, `compliance_verdict`, `review_verdict` | Anything the agent said about itself |
+
+If nothing changed, that is a **stall**, not progress. After `--max-stalls` consecutive stalls the feature is skipped for the rest of the run, and the loop moves to the next candidate. Without this a feature the agent cannot move — a missing dependency, an impossible spec, a broken test harness — would be retried until the budget or the account ran out.
+
+Progress resets the counter, so a feature that advances slowly is not punished.
+
+### Worktree isolation (on by default)
+
+Each feature's agent runs in that feature's own git worktree, obtained by shelling out to `forgectl ensure-worktree` and `find-worktree`. `--no-worktree` opts out.
+
+This is the default because the alternative silently does nothing useful: the agent commits to whatever branch happens to be checked out, while the forge looks for the *feature's* branch and sees no change. Observed in testing — the agent really did write the code, the forge reported `branch 'feature/add' does not exist`, and the loop correctly scored it as a stall. Only use `--no-worktree` when the feature's branch is already checked out.
+
+The harness never computes worktree layout itself — that is the forge's business; it only needs the resulting directory to run the agent in.
+
+### Gates run inside the worktree
+
+Because a branch held by a worktree **cannot be checked out again** in the main repo, `run_ci` and `sync_compliance` run their command *in* that worktree instead of switching branches. Getting this wrong is invisible rather than loud: git refuses the checkout, the gate errors, and `ci_checks_green` stays false forever, so no feature can ever become merge-ready.
+
+For the same reason `sync_all_feature` reports every gate's failure instead of dropping it — the original `if let Ok(..)` form hid this bug entirely.
+
 ## Supervisor
 
 The `forge-supervisor` crate provides process management for the auto-loop. It spawns the vendor binary (`forgectl auto-loop` by default), restarts it on crash with exponential backoff up to a cap, and kills any run that exceeds the tick timeout. `workctl` owns this surface, since supervising an agent loop is a harness concern.

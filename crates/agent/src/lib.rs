@@ -12,6 +12,7 @@
 
 use forge_core::{PromptDelivery, RegisteredVendor, VendorOutput};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,28 @@ pub fn extract_reply(output: &VendorOutput, stdout: &str) -> Result<String, Stri
     }
 }
 
+/// Where and how long a vendor invocation may run.
+#[derive(Debug, Clone, Default)]
+pub struct InvokeOptions {
+    /// Kill the vendor after this long. Zero waits indefinitely.
+    pub timeout: Duration,
+    /// Directory to run the vendor in. Agents act on the filesystem, so this
+    /// decides *which checkout* they modify — for feature work it is the
+    /// feature's worktree, not wherever the harness happens to be.
+    pub cwd: Option<PathBuf>,
+}
+
+impl InvokeOptions {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout, cwd: None }
+    }
+
+    pub fn in_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.cwd = Some(dir.as_ref().to_path_buf());
+        self
+    }
+}
+
 /// Run a vendor CLI against a prompt and return its reply.
 ///
 /// `timeout` of zero waits indefinitely. On timeout the child is killed and the
@@ -72,11 +95,22 @@ pub fn extract_reply(output: &VendorOutput, stdout: &str) -> Result<String, Stri
 /// A non-zero exit is an error: agent CLIs report real failures that way, and
 /// silently feeding a diagnostic back into a flow as if it were a reply would
 /// corrupt the run.
-pub fn invoke(vendor: &RegisteredVendor, prompt: &str, timeout: Duration) -> Result<AgentRun, String> {
+pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> Result<AgentRun, String> {
     let started = Instant::now();
     let args = render_args(vendor, prompt);
+    let timeout = opts.timeout;
 
-    let mut child = Command::new(&vendor.binary)
+    if let Some(dir) = &opts.cwd {
+        if !dir.is_dir() {
+            return Err(format!("working directory does not exist: {}", dir.display()));
+        }
+    }
+
+    let mut command = Command::new(&vendor.binary);
+    if let Some(dir) = &opts.cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .args(&args)
         .stdin(match vendor.prompt_delivery {
             PromptDelivery::Stdin => Stdio::piped(),
@@ -230,7 +264,7 @@ mod tests {
             VendorOutput::JsonField("result".to_string()),
         );
         v.error_field = Some("is_error".to_string());
-        let err = invoke(&v, "", Duration::ZERO).unwrap_err();
+        let err = invoke(&v, "", &InvokeOptions::default()).unwrap_err();
         assert!(err.contains("is_error"), "got: {}", err);
         assert!(err.contains("Credit balance too low"), "detail should surface, got: {}", err);
     }
@@ -244,7 +278,7 @@ mod tests {
             VendorOutput::JsonField("result".to_string()),
         );
         v.error_field = Some("is_error".to_string());
-        assert_eq!(invoke(&v, "", Duration::ZERO).unwrap().reply, "pong");
+        assert_eq!(invoke(&v, "", &InvokeOptions::default()).unwrap().reply, "pong");
     }
 
     #[test]
@@ -299,7 +333,7 @@ mod tests {
     #[test]
     fn invoke_captures_a_text_reply_via_argv() {
         let v = vendor("echo", &["{prompt}"], PromptDelivery::Arg, VendorOutput::Text);
-        let run = invoke(&v, "hello world", Duration::ZERO).unwrap();
+        let run = invoke(&v, "hello world", &InvokeOptions::default()).unwrap();
         assert_eq!(run.reply, "hello world");
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.timed_out);
@@ -308,7 +342,7 @@ mod tests {
     #[test]
     fn invoke_passes_the_prompt_through_stdin() {
         let v = vendor("cat", &[], PromptDelivery::Stdin, VendorOutput::Text);
-        let run = invoke(&v, "prompt via stdin", Duration::ZERO).unwrap();
+        let run = invoke(&v, "prompt via stdin", &InvokeOptions::default()).unwrap();
         assert_eq!(run.reply, "prompt via stdin");
     }
 
@@ -317,7 +351,7 @@ mod tests {
     fn prompt_metacharacters_are_not_interpreted() {
         let nasty = "$(touch /tmp/forge-agent-pwned); `whoami`; \"quoted\" 'single'\nnewline";
         let v = vendor("cat", &[], PromptDelivery::Stdin, VendorOutput::Text);
-        let run = invoke(&v, nasty, Duration::ZERO).unwrap();
+        let run = invoke(&v, nasty, &InvokeOptions::default()).unwrap();
         assert_eq!(run.reply, nasty.trim());
         assert!(!std::path::Path::new("/tmp/forge-agent-pwned").exists());
     }
@@ -330,14 +364,14 @@ mod tests {
             PromptDelivery::Arg,
             VendorOutput::JsonField("result".to_string()),
         );
-        let run = invoke(&v, "ignored", Duration::ZERO).unwrap();
+        let run = invoke(&v, "ignored", &InvokeOptions::default()).unwrap();
         assert_eq!(run.reply, "json reply");
     }
 
     #[test]
     fn non_zero_exit_is_an_error_not_a_reply() {
         let v = vendor("sh", &["-c", "echo 'boom' >&2; exit 4"], PromptDelivery::Stdin, VendorOutput::Text);
-        let err = invoke(&v, "", Duration::ZERO).unwrap_err();
+        let err = invoke(&v, "", &InvokeOptions::default()).unwrap_err();
         assert!(err.contains("exited with 4"), "got: {}", err);
         assert!(err.contains("boom"), "stderr should be surfaced, got: {}", err);
     }
@@ -346,7 +380,7 @@ mod tests {
     fn a_hanging_vendor_is_killed_at_the_timeout() {
         let v = vendor("sleep", &["30"], PromptDelivery::Stdin, VendorOutput::Text);
         let started = Instant::now();
-        let run = invoke(&v, "", Duration::from_secs(1)).unwrap();
+        let run = invoke(&v, "", &InvokeOptions::with_timeout(Duration::from_secs(1))).unwrap();
         assert!(run.timed_out);
         assert_eq!(run.exit_code, None);
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -361,14 +395,39 @@ mod tests {
             PromptDelivery::Stdin,
             VendorOutput::Text,
         );
-        let run = invoke(&v, "", Duration::from_secs(30)).unwrap();
+        let run = invoke(&v, "", &InvokeOptions::with_timeout(Duration::from_secs(30))).unwrap();
         assert!(!run.timed_out, "should have completed, not timed out");
         assert!(run.stdout.len() > 65_536, "expected output past a pipe buffer, got {}", run.stdout.len());
+    }
+
+    /// Feature work happens in a worktree, so the agent must run there — not
+    /// wherever the harness was invoked.
+    #[test]
+    fn cwd_decides_which_directory_the_agent_acts_in() {
+        let dir = std::env::temp_dir().join("forge-agent-cwd-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = vendor("pwd", &[], PromptDelivery::Stdin, VendorOutput::Text);
+
+        let run = invoke(&v, "", &InvokeOptions::default().in_dir(&dir)).unwrap();
+        // Compare canonicalized: /tmp may be a symlink.
+        assert_eq!(
+            std::fs::canonicalize(run.reply.trim()).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_working_directory_is_reported_before_spawning() {
+        let v = vendor("pwd", &[], PromptDelivery::Stdin, VendorOutput::Text);
+        let err = invoke(&v, "", &InvokeOptions::default().in_dir("/no/such/dir/xyz")).unwrap_err();
+        assert!(err.contains("working directory does not exist"), "got: {}", err);
     }
 
     #[test]
     fn missing_binary_is_a_clear_error() {
         let v = vendor("forge-no-such-agent-xyz", &[], PromptDelivery::Stdin, VendorOutput::Text);
-        assert!(invoke(&v, "", Duration::ZERO).unwrap_err().contains("failed to spawn"));
+        assert!(invoke(&v, "", &InvokeOptions::default()).unwrap_err().contains("failed to spawn"));
     }
 }

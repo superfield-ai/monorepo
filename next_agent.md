@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 147 tests across all crates, 0 failures.
+- `cargo test --workspace` — 158 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -111,8 +111,34 @@ Verified live end to end in a throwaway git repo: the forge selected a `greet` f
 
 **Current totals**: 147 tests, clippy warning-free.
 
+## Fifth session: the autonomous loop, and a silent CI-gate bug
+
+19. **`workctl loop`** — works the plan unattended: select → run agent → sync → repeat. Stops when the forge is idle, the iteration budget is spent, or every feature has stalled.
+    - **Stall detection** compares forge-observable state (status, branch SHA, ci_green, compliance, review) before and after an iteration. Nothing the agent claims counts. After `--max-stalls` no-progress iterations the feature is skipped. Without this an impossible feature is retried until the budget or the account runs out.
+
+20. **Worktrees are now ON BY DEFAULT** (`--no-worktree` opts out), and `forge-agent` gained `InvokeOptions { timeout, cwd }`. The default flipped because of a live observation: without a worktree the agent genuinely wrote the code and committed it to `main`, while the forge looked for `feature/add` and saw nothing. The loop correctly called it a stall. **Work nobody can observe is not progress.**
+
+21. **Fixed a silent CI-gate bug in the forge** that the above exposed. `run_ci` did `git checkout <branch>` in the main repo, but git refuses to check out a branch already held by a worktree — so **CI never ran for exactly the features being actively worked on**, and `sync_all_feature` swallowed the error with `if let Ok(..)`. `ci_checks_green` stayed false forever, so nothing could ever become merge-ready, with nothing in the output to explain why. Now `run_ci`/`sync_compliance` run inside the worktree, and `sync_all_feature` reports every gate's failure.
+
+22. **`forge-workflow` had zero tests**; it now has two covering exactly this, against a real git repo + worktree. They drive the process cwd (global state) so they take a mutex rather than racing under cargo's parallel runner.
+
+Verified live: with worktrees the loop advanced a feature (new SHA), correctly flagged an unchanged re-run as no-progress, and advanced again. After the gate fix, `sync-all` reports `ci=PASS in=<worktree>` and `green=true`.
+
+**Current totals**: 158 tests, clippy warning-free.
+
 ## Known remaining work
 
+- **The loop is sequential.** `select_batch`'s speculative features are still ignored; each iteration works one feature. Worktrees now make real parallelism possible — that is the obvious next step.
+- **Nothing merges.** The loop can drive a feature to green CI but never calls `forgectl merge-feature`, so features accumulate on branches. A merge step gated on `check-merge-ready` would close the cycle.
+- **Nothing can currently reach merge-ready — this is the real blocker for full autonomy.** A live `check-merge-ready` on a feature the agent had genuinely completed (CI passing) reported:
+
+  `branch-is-draft, acceptance-criteria-empty, branch-behind, tests-did-not-execute, compliance-fail, compliance-stale, review-fail`
+
+  Two of those are systemic, not user error:
+  - **`tests-did-not-execute` → `review-fail`.** `run_review` needs `ci_tests_executed > 0`, but `run_ci` only records pass/fail — nothing ever populates `ci_tests_collected`/`executed` except the manual `forgectl set-ci --executed N`. So review is permanently `fail`. Either the CI runner must parse test counts from output, or the review gate must stop requiring them.
+  - **`compliance-fail` + `compliance-stale` when no compliance command is configured.** `sync_compliance` returns early without setting a verdict, leaving `GateVerdict::None`, and `is_acceptable()` treats `None` as unacceptable. An unconfigured optional gate should not block a merge; it currently does.
+
+  Until both are addressed, `workctl loop` can drive features to green CI but they can never merge.
 - **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
 - **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
 - **`work` handles one feature at a time.** `forgectl select-batch` returns a primary plus speculative features, but `work` ignores that; there is no parallel worktree dispatch.

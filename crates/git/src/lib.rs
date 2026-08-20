@@ -7,8 +7,21 @@ pub struct CmdResult {
 }
 
 pub fn run(cmd: &str, args: &[&str]) -> CmdResult {
-    let output = Command::new(cmd)
-        .args(args)
+    run_in(cmd, args, None)
+}
+
+/// Run a command, optionally in a specific directory.
+///
+/// Needed because a feature's branch may be checked out in a worktree, where
+/// git refuses to check it out again in the main repo — so gates have to run
+/// *in* that worktree rather than switching branches underneath it.
+pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
+    let mut command = Command::new(cmd);
+    command.args(args);
+    if let Some(d) = dir {
+        command.current_dir(d);
+    }
+    let output = command
         .output()
         .map_err(|e| format!("failed to run {} {}: {}", cmd, args.join(" "), e));
     match output {
@@ -115,6 +128,13 @@ pub fn git_branch_exists_remote(branch: &str) -> bool {
 
 pub fn git_show_ref_verify(branch: &str) -> bool {
     run("git", &["show-ref", "--verify", "--quiet", &format!("refs/heads/{}", branch)]).exit_ok
+}
+
+/// Path of the worktree holding `branch`, if any.
+pub fn git_worktree_for_branch(branch: &str) -> Option<String> {
+    git_worktree_list().into_iter()
+        .find(|(_, b)| b == branch)
+        .map(|(path, _)| path)
 }
 
 pub fn git_worktree_list() -> Vec<(String, String)> {
