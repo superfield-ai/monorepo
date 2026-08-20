@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use forge_core::{Database, FlowBranch, FlowExpect, FlowStep, PromptDelivery, RegisteredFlow, VendorOutput};
+use forge_core::{Database, Feature, FlowBranch, FlowExpect, FlowStep, PromptDelivery, RegisteredFlow, VendorOutput};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +38,32 @@ enum Commands {
     Supervisor {
         #[command(subcommand)]
         command: SupervisorCommands,
+    },
+    /// Ask the forge what to work on, then drive an agent through a flow on it
+    Work {
+        #[arg(long)]
+        vendor: String,
+        /// Flow to run against the selected feature
+        #[arg(long)]
+        flow: String,
+        /// Work this feature instead of asking the forge to select one
+        #[arg(long)]
+        feature: Option<String>,
+        /// After the agent finishes, have the forge observe git/CI reality
+        #[arg(long)]
+        sync: bool,
+        /// Forge binary used for --sync
+        #[arg(long, default_value = "forgectl")]
+        forge: String,
+        #[arg(long, default_value = "25")]
+        max_steps: u32,
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+        #[arg(long)]
+        verbose: bool,
+        /// Show the selection and the resolved prompt without running the agent
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Start the supervised auto-loop over the forge
     Run {
@@ -200,6 +226,11 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
+        Commands::Work { vendor, flow, feature, sync, forge, max_steps, timeout, verbose, dry_run } => {
+            run_work(db, db_path, WorkArgs {
+                vendor, flow, feature, sync, forge, max_steps, timeout, verbose, dry_run,
+            })
+        }
         Commands::Run { max_restarts, initial_backoff, tick_timeout, vendor, max_ticks, dry_run } => {
             let config = forge_supervisor::SupervisorConfig {
                 max_restarts,
@@ -499,7 +530,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
         }
 
         FlowCommands::Auto { id, vendor, max_steps, timeout, verbose } => {
-            run_flow_auto(db, db_path, &id, &vendor, max_steps, timeout, verbose)
+            run_flow_auto(db, db_path, &id, &vendor, max_steps, timeout, verbose, None)
         }
     }
 }
@@ -509,6 +540,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
 ///
 /// The DB is saved after every step, so an interrupted run leaves a resumable
 /// execution rather than losing progress.
+#[allow(clippy::too_many_arguments)]
 fn run_flow_auto(
     db: &mut Database,
     db_path: &Path,
@@ -517,6 +549,7 @@ fn run_flow_auto(
     max_steps: u32,
     timeout: u64,
     verbose: bool,
+    feature: Option<&Feature>,
 ) -> bool {
     if db.vendor_get(vendor_id).is_none() {
         println!("Vendor not found: {}. Run `workctl vendor list`.", vendor_id);
@@ -555,6 +588,11 @@ fn run_flow_auto(
         let prompt = match db.flow_current_prompt(&exec_id) {
             Ok(p) => db.inject_skills_from_prompt(&p).unwrap_or(p),
             Err(e) => { println!("Error: {}", e); return true; }
+        };
+        // Bind the forge's decision into the prompt before the agent sees it.
+        let prompt = match interpolate_feature(&prompt, feature) {
+            Ok(p) => p,
+            Err(e) => { println!("Error: {}", e); return false; }
         };
 
         println!("\n=== step {}: {} ===", steps, step_name);
@@ -615,6 +653,188 @@ fn run_flow_auto(
         }
     }
     true
+}
+
+// --- Work: the forge/harness bridge ---
+
+struct WorkArgs {
+    vendor: String,
+    flow: String,
+    feature: Option<String>,
+    sync: bool,
+    forge: String,
+    max_steps: u32,
+    timeout: u64,
+    verbose: bool,
+    dry_run: bool,
+}
+
+/// Ask the forge what to work on, run an agent through a flow against it, then
+/// let the forge observe what actually happened.
+///
+/// Deliberately does **not** write feature status from the agent's reply. The
+/// forge derives state from git and CI — deterministic checks — so a model
+/// claiming "done" cannot move a feature. `--sync` shells out to the forge to
+/// re-observe reality instead.
+fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
+    if db.vendor_get(&args.vendor).is_none() {
+        println!("Vendor not found: {}. Run `workctl vendor list`.", args.vendor);
+        return false;
+    }
+    if db.flow_get(&args.flow).is_none() {
+        println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
+        return false;
+    }
+
+    // Selection: explicit feature, else ask the forge.
+    let feature_id = match args.feature {
+        Some(id) => {
+            if !db.features.contains_key(&id) {
+                println!("Feature not found: {}", id);
+                return false;
+            }
+            id
+        }
+        None => match db.select_next() {
+            Some(id) => id,
+            None => {
+                println!("The forge has nothing ready to work on.");
+                println!("Try `forgectl idle-work` to see what would unblock it.");
+                return false;
+            }
+        },
+    };
+
+    let feature = db.features[&feature_id].clone();
+    println!("=== work: {} ===", feature.id);
+    println!("problem: {}", feature.problem);
+    println!("status:  {}  risk: {}  branch: {}", feature.status, feature.risk, feature.branch_name);
+    if let Some(pos) = db.phase_position(&feature.id) {
+        println!("plan:    {}", pos);
+    }
+    println!("flow:    {}   vendor: {}", args.flow, args.vendor);
+
+    if args.dry_run {
+        println!("\n--- resolved first prompt (dry run) ---");
+        match db.flow_get(&args.flow).and_then(|f| f.steps.first()) {
+            Some(step) => {
+                let with_skills = db.inject_skills_from_prompt(&step.prompt)
+                    .unwrap_or_else(|_| step.prompt.clone());
+                match interpolate_feature(&with_skills, Some(&feature)) {
+                    Ok(p) => println!("{}", p),
+                    Err(e) => { println!("Error: {}", e); return false; }
+                }
+            }
+            None => println!("(flow has no steps)"),
+        }
+        return false;
+    }
+
+    let completed = run_flow_auto(
+        db, db_path, &args.flow, &args.vendor,
+        args.max_steps, args.timeout, args.verbose,
+        Some(&feature),
+    );
+
+    if args.sync {
+        println!("\n=== forge sync: observing git and CI ===");
+        // Shelling out keeps workctl free of forge-git/forge-ci: the harness
+        // asks the forge to re-derive state rather than asserting it.
+        let status = std::process::Command::new(&args.forge)
+            .args(["sync-all", &feature.id, "--db"])
+            .arg(db_path)
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                // The forge just rewrote the DB; drop our stale copy so a later
+                // save cannot clobber what it wrote.
+                match Database::load(db_path) {
+                    Ok(fresh) => {
+                        *db = fresh;
+                        if let Some(f) = db.features.get(&feature.id) {
+                            println!("now: status={} ci_green={} compliance={}",
+                                f.status, f.ci_checks_green, f.compliance_verdict);
+                        }
+                    }
+                    Err(e) => eprintln!("Warning: could not reload after sync: {}", e),
+                }
+            }
+            Ok(s) => println!("Forge sync exited with {}", s.code().unwrap_or(-1)),
+            Err(e) => println!("Could not run {}: {}", args.forge, e),
+        }
+        // The forge owns the file now; saving our copy would undo its work.
+        return false;
+    }
+
+    completed
+}
+
+// --- Feature context interpolation ---
+//
+// This is the bridge between the two halves: the forge decides *what* to work
+// on, and these placeholders carry that decision into the agent's prompt.
+
+/// Substitute `{{feature.*}}` placeholders in a prompt from a forge feature.
+///
+/// Returns an error naming any placeholder it cannot resolve. Leaving a literal
+/// `{{feature.problem}}` in a prompt sent to an agent would silently produce
+/// nonsense work, so an unknown or unbound placeholder must fail loudly.
+fn interpolate_feature(prompt: &str, feature: Option<&Feature>) -> Result<String, String> {
+    if !prompt.contains("{{") {
+        return Ok(prompt.to_string());
+    }
+    let Some(f) = feature else {
+        return Err("prompt uses {{feature.*}} but no feature is bound — \
+                    pass --feature <id> or --select".to_string());
+    };
+
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            // Unclosed brace: emit the rest verbatim.
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let key = after[..end].trim();
+        out.push_str(&resolve_feature_key(key, f)?);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn resolve_feature_key(key: &str, f: &Feature) -> Result<String, String> {
+    let value = match key {
+        "feature.id" => f.id.clone(),
+        "feature.problem" => f.problem.clone(),
+        "feature.branch" => f.branch_name.clone(),
+        "feature.status" => f.status.to_string(),
+        "feature.kind" => f.kind.to_string(),
+        "feature.risk" => f.risk.to_string(),
+        "feature.handoff" => f.agent_handoff.clone(),
+        "feature.criteria" => bullet_list(&f.acceptance_criteria),
+        "feature.test_plan" => bullet_list(&f.test_plan),
+        "feature.touchpoints" => bullet_list(&f.expected_touchpoints),
+        "feature.test_surfaces" => bullet_list(&f.test_surfaces),
+        "feature.dependencies" => bullet_list(&f.dependencies),
+        other => return Err(format!(
+            "unknown placeholder {{{{{}}}}}. Known: feature.id, .problem, .branch, .status, \
+             .kind, .risk, .handoff, .criteria, .test_plan, .touchpoints, .test_surfaces, \
+             .dependencies",
+            other
+        )),
+    };
+    Ok(value)
+}
+
+fn bullet_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "(none)".to_string();
+    }
+    items.iter().map(|i| format!("- {}", i)).collect::<Vec<_>>().join("\n")
 }
 
 /// First line of `s`, truncated, for single-line progress output.
@@ -1055,7 +1275,7 @@ steps:
     fn flow_auto_rejects_an_unknown_vendor() {
         let mut db = Database::new();
         register_test_flow(&mut db);
-        let dirty = run_flow_auto(&mut db, Path::new("unused.db"), "test-flow", "nope", 5, 10, false);
+        let dirty = run_flow_auto(&mut db, Path::new("unused.db"), "test-flow", "nope", 5, 10, false, None);
         assert!(!dirty);
         assert!(db.flow_executions.is_empty(), "should not start an execution it cannot drive");
     }
@@ -1073,7 +1293,7 @@ steps:
         // deep-research, whose text reply then ends the flow.
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
-        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 10, 30, false);
+        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 10, 30, false, None);
         assert!(dirty);
 
         let exec = db.flow_executions.values().next().unwrap();
@@ -1100,7 +1320,7 @@ steps:
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
         // One step only: the flow needs two, so it must stop unfinished.
-        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false);
+        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false, None);
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done, "should have stopped before completing");
         assert_eq!(exec.state.executed.len(), 1);
@@ -1119,12 +1339,12 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
-        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false);
+        run_flow_auto(&mut db, &db_path, "test-flow", "fake", 1, 30, false, None);
         let exec_id = db.flow_executions.keys().next().unwrap().clone();
         assert!(!db.flow_executions[&exec_id].state.done);
 
         // Resume by execution id rather than flow id — no second execution.
-        run_flow_auto(&mut db, &db_path, &exec_id, "fake", 10, 30, false);
+        run_flow_auto(&mut db, &db_path, &exec_id, "fake", 10, 30, false, None);
         assert_eq!(db.flow_executions.len(), 1, "resuming must not start a new execution");
         assert!(db.flow_executions[&exec_id].state.done);
 
@@ -1143,7 +1363,7 @@ steps:
         // First step expects JSON; this vendor returns prose.
         echo_vendor(&mut db, "fake", "I am not JSON");
 
-        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 5, 30, false);
+        let dirty = run_flow_auto(&mut db, &db_path, "test-flow", "fake", 5, 30, false, None);
         assert!(!dirty, "a reply the step cannot parse is a failure");
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done);
@@ -1163,12 +1383,220 @@ steps:
         db.vendor_register("broken", "sh", vec!["-c".into(), "exit 7".into()], PromptDelivery::Stdin, VendorOutput::Text, None)
             .unwrap();
 
-        run_flow_auto(&mut db, &db_path, "test-flow", "broken", 5, 30, false);
+        run_flow_auto(&mut db, &db_path, "test-flow", "broken", 5, 30, false, None);
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done, "a failing vendor must not complete the flow");
         assert!(exec.state.executed.is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- The forge/harness bridge ---
+
+    fn work_feature() -> Feature {
+        Feature {
+            id: "auth".to_string(),
+            problem: "users cannot log in".to_string(),
+            branch_name: "feature/auth".to_string(),
+            status: forge_core::FeatureStatus::Specced,
+            acceptance_criteria: vec!["login works".into(), "logout works".into()],
+            test_plan: vec!["integration test".into()],
+            agent_handoff: "start with the session store".to_string(),
+            dependencies: vec!["scout".into()],
+            parallel_safe: false,
+            parallel_group: None,
+            kind: forge_core::FeatureKind::Feature,
+            risk: 7,
+            expected_touchpoints: vec!["src/auth.rs".into()],
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            compliance_verdict: forge_core::GateVerdict::None,
+            compliance_head_sha: None,
+            review_verdict: forge_core::GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+        }
+    }
+
+    #[test]
+    fn interpolation_binds_the_forge_decision_into_the_prompt() {
+        let f = work_feature();
+        let out = interpolate_feature(
+            "Work on {{feature.id}} (risk {{feature.risk}}) on branch {{feature.branch}}.\n\
+             Problem: {{feature.problem}}\nHandoff: {{feature.handoff}}",
+            Some(&f),
+        ).unwrap();
+        assert!(out.contains("Work on auth (risk 7) on branch feature/auth."));
+        assert!(out.contains("Problem: users cannot log in"));
+        assert!(out.contains("Handoff: start with the session store"));
+        assert!(!out.contains("{{"), "no placeholder should survive: {}", out);
+    }
+
+    #[test]
+    fn interpolation_renders_list_fields_as_bullets() {
+        let f = work_feature();
+        let out = interpolate_feature("{{feature.criteria}}", Some(&f)).unwrap();
+        assert_eq!(out, "- login works\n- logout works");
+        // Empty lists say so rather than vanishing.
+        assert_eq!(interpolate_feature("{{feature.test_surfaces}}", Some(&f)).unwrap(), "(none)");
+    }
+
+    /// A prompt with no placeholders needs no feature bound.
+    #[test]
+    fn interpolation_passes_plain_prompts_through() {
+        assert_eq!(interpolate_feature("just a prompt", None).unwrap(), "just a prompt");
+    }
+
+    /// Sending a literal `{{feature.problem}}` to an agent would produce
+    /// nonsense work, so unresolved placeholders must fail loudly.
+    #[test]
+    fn interpolation_fails_on_unbound_or_unknown_placeholders() {
+        let err = interpolate_feature("do {{feature.id}}", None).unwrap_err();
+        assert!(err.contains("no feature is bound"), "got: {}", err);
+
+        let f = work_feature();
+        let err = interpolate_feature("{{feature.nonsense}}", Some(&f)).unwrap_err();
+        assert!(err.contains("unknown placeholder"), "got: {}", err);
+        assert!(err.contains(".problem"), "should list valid keys, got: {}", err);
+    }
+
+    #[test]
+    fn interpolation_leaves_an_unclosed_brace_alone() {
+        let f = work_feature();
+        let out = interpolate_feature("{{feature.id}} then {{unclosed", Some(&f)).unwrap();
+        assert_eq!(out, "auth then {{unclosed");
+    }
+
+    #[test]
+    fn work_rejects_unknown_vendor_flow_and_feature() {
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", "hi");
+
+        let base = || WorkArgs {
+            vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
+            forge: "forgectl".into(), max_steps: 5, timeout: 10, verbose: false, dry_run: false,
+        };
+        let p = Path::new("unused.db");
+
+        assert!(!run_work(&mut db, p, WorkArgs { vendor: "nope".into(), ..base() }));
+        assert!(!run_work(&mut db, p, WorkArgs { flow: "nope".into(), ..base() }));
+        assert!(!run_work(&mut db, p, WorkArgs { feature: Some("nope".into()), ..base() }));
+        assert!(db.flow_executions.is_empty(), "nothing should start on a bad reference");
+    }
+
+    #[test]
+    fn work_reports_when_the_forge_has_nothing_ready() {
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", "hi");
+        // No features at all, so select_next finds nothing.
+        let dirty = run_work(&mut db, Path::new("unused.db"), WorkArgs {
+            vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
+            forge: "forgectl".into(), max_steps: 5, timeout: 10, verbose: false, dry_run: false,
+        });
+        assert!(!dirty);
+        assert!(db.flow_executions.is_empty());
+    }
+
+    /// End to end through the bridge: the forge's feature reaches the agent's
+    /// prompt, and the flow runs to completion on it.
+    #[test]
+    fn work_carries_a_feature_through_a_flow() {
+        let dir = std::env::temp_dir().join("workctl-work-bridge-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("work.db");
+
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+
+        // A flow whose prompt is entirely feature context; the vendor echoes
+        // back what it was given, so the reply proves interpolation happened.
+        let yaml = "\
+name: workflow
+steps:
+  - id: implement
+    prompt: \"Feature {{feature.id}}: {{feature.problem}}\"
+    expect: text
+    output: report
+";
+        let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
+        db.register_flow(RegisteredFlow {
+            id: "workflow".to_string(),
+            name: flow.name,
+            steps: flow.steps.into_iter().map(convert_step).collect(),
+        });
+        // `cat` echoes stdin, so the reply is exactly the resolved prompt.
+        db.vendor_register("echoer", "cat", vec![], PromptDelivery::Stdin, VendorOutput::Text, None)
+            .unwrap();
+
+        let dirty = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "echoer".into(), flow: "workflow".into(), feature: Some("auth".into()),
+            sync: false, forge: "forgectl".into(), max_steps: 5, timeout: 30,
+            verbose: false, dry_run: false,
+        });
+        assert!(dirty);
+
+        let exec = db.flow_executions.values().next().unwrap();
+        assert!(exec.state.done);
+        let report = &exec.state.variables["report"];
+        assert!(report.contains("Feature auth: users cannot log in"),
+            "the agent should have received resolved feature context, got: {}", report);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The forge decides what to work on when no feature is named.
+    #[test]
+    fn work_selects_from_the_forge_when_no_feature_is_named() {
+        let dir = std::env::temp_dir().join("workctl-work-select-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sel.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear(); // make it selectable
+        db.add_feature(f);
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        let selected = db.select_next();
+        assert_eq!(selected, Some("auth".to_string()), "precondition: forge picks auth");
+
+        let dirty = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
+            forge: "forgectl".into(), max_steps: 5, timeout: 30, verbose: false, dry_run: false,
+        });
+        assert!(dirty);
+        assert!(db.flow_executions.values().next().unwrap().state.done);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn work_dry_run_shows_the_prompt_without_running_an_agent() {
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        register_test_flow(&mut db);
+        // A vendor that would fail loudly if it were actually spawned.
+        db.vendor_register("boom", "false", vec![], PromptDelivery::Stdin, VendorOutput::Text, None)
+            .unwrap();
+
+        let dirty = run_work(&mut db, Path::new("unused.db"), WorkArgs {
+            vendor: "boom".into(), flow: "test-flow".into(), feature: Some("auth".into()),
+            sync: false, forge: "forgectl".into(), max_steps: 5, timeout: 10,
+            verbose: false, dry_run: true,
+        });
+        assert!(!dirty);
+        assert!(db.flow_executions.is_empty(), "dry run must not start an execution");
     }
 
     #[test]

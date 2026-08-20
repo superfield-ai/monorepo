@@ -561,6 +561,38 @@ This closes the loop: build the current step's prompt (with skills injected) →
 - `--max-steps` is a runaway guard; hitting it stops the run and prints the resume command.
 - A vendor failure, a timeout, or a reply the step cannot use (e.g. prose for an `expect: json` step) stops the run and reports why. The failed step is **not** recorded as executed.
 
+## The forge/harness bridge: `workctl work`
+
+`flow auto` drives an agent, and the forge decides what to work on — `work` joins them.
+
+```
+workctl work --vendor <id> --flow <id> [--feature <id>] [--sync] [--dry-run]
+```
+
+1. **Select** — asks the forge via `select_next()`, or takes `--feature <id>`.
+2. **Bind** — substitutes `{{feature.*}}` placeholders in each step's prompt, so the agent receives the forge's decision as real context.
+3. **Run** — drives the flow through the vendor, exactly as `flow auto` does.
+4. **Observe** (`--sync`) — shells out to `forgectl sync-all <id>`, then reloads the DB.
+
+### Prompt placeholders
+
+| Placeholder | Value |
+|---|---|
+| `{{feature.id}}` `{{feature.problem}}` `{{feature.branch}}` | Identity |
+| `{{feature.status}}` `{{feature.kind}}` `{{feature.risk}}` | Classification |
+| `{{feature.handoff}}` | The agent handoff note |
+| `{{feature.criteria}}` `{{feature.test_plan}}` `{{feature.touchpoints}}` `{{feature.test_surfaces}}` `{{feature.dependencies}}` | Rendered as bullet lists; empty ones render `(none)` |
+
+An unknown placeholder, or any placeholder with no feature bound, is a **hard error before the agent is spawned**. A literal `{{feature.problem}}` reaching an agent would silently produce nonsense work.
+
+### Why the agent cannot report its own success
+
+`work` never writes feature status from the agent's reply. The forge derives state from **git and CI** — deterministic checks — so a model asserting "done" cannot move a feature. `--sync` asks the forge to re-observe reality instead.
+
+This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than calling `forge-git`/`forge-ci` directly — the harness stays free of those dependencies, and the forge remains the only thing that decides what is true.
+
+Because `forgectl sync-all` rewrites the DB file, `work --sync` reloads it afterwards and does **not** save its own in-memory copy, which would otherwise undo what the forge just wrote.
+
 ## Supervisor
 
 The `forge-supervisor` crate provides process management for the auto-loop. It spawns the vendor binary (`forgectl auto-loop` by default), restarts it on crash with exponential backoff up to a cap, and kills any run that exceeds the tick timeout. `workctl` owns this surface, since supervising an agent loop is a harness concern.
