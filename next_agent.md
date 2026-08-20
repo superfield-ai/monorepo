@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 158 tests across all crates, 0 failures.
+- `cargo test --workspace` — 164 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -126,24 +126,29 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 **Current totals**: 158 tests, clippy warning-free.
 
+## Sixth session: the cycle closes — features can now actually merge
+
+23. **Fixed three bugs that made merge-ready unreachable.** Verified live: a feature the agent had genuinely completed reported 7 blockers. Now it reports none.
+    - **`branch-is-draft` was self-contradictory.** `draft = ahead > 0 && !merged` meant a branch earned "draft" precisely by having the commits that make it worth merging — and `sync_branch`, the call used to *verify* a feature, was what set it. Now `draft = ahead == 0`. Renamed to `branch-has-no-commits`.
+    - **An unconfigured compliance gate blocked everything.** `is_acceptable()` rejects `None`, which is what a gate that never ran leaves behind. Compliance is now only checked when a compliance command is configured.
+    - **`tests-did-not-execute` fired on absent counts.** Now only fires when tests were *collected* and none ran. Zero collected = unknown, not failed. Chose this over parsing counts from CI output, which would re-hardcode pytest/cargo assumptions — the thing making CI a user command was meant to avoid.
+
+24. **Added `forgectl set-criteria` / `set-test-plan`.** `acceptance-criteria-empty` blocked merges but criteria could only be set at `add-feature` time — a blocking gate with no way to satisfy it afterwards. Uses repeated `--criterion` flags rather than a comma-delimited list, because criteria routinely contain commas (the existing `--acceptance-criteria` splits on them and silently mangles such values).
+
+25. **`workctl loop --merge`** merges features the forge certifies as ready, then cleans up the worktree. Off by default since merging rewrites `main`. The harness never decides readiness — it shells out to `forgectl merge-feature`, which re-checks itself, so a harness bug cannot talk the forge into an unready merge.
+
+**Demonstrated fully autonomous end to end**: two features planned → both implemented by agents in isolated worktrees → gates verified → both merged to `main` → worktrees cleaned up → loop went idle. No human intervention. Also verified the same chain with a live opencode agent up to the merge gate.
+
+**Current totals**: 164 tests, clippy warning-free.
+
 ## Known remaining work
 
+- **Agents can escape their worktree.** A live agent working in `wt-greet` also committed to `main`. The forge caught the divergence (`branch-behind`), but a worktree scopes where an agent *starts*, not where it can act. Real containment needs OS-level sandboxing, which the no-system-dependencies constraint rules out. Worth deciding whether that constraint should hold.
 - **The loop is sequential.** `select_batch`'s speculative features are still ignored; each iteration works one feature. Worktrees now make real parallelism possible — that is the obvious next step.
-- **Nothing merges.** The loop can drive a feature to green CI but never calls `forgectl merge-feature`, so features accumulate on branches. A merge step gated on `check-merge-ready` would close the cycle.
-- **Nothing can currently reach merge-ready — this is the real blocker for full autonomy.** A live `check-merge-ready` on a feature the agent had genuinely completed (CI passing) reported:
-
-  `branch-is-draft, acceptance-criteria-empty, branch-behind, tests-did-not-execute, compliance-fail, compliance-stale, review-fail`
-
-  Two of those are systemic, not user error:
-  - **`tests-did-not-execute` → `review-fail`.** `run_review` needs `ci_tests_executed > 0`, but `run_ci` only records pass/fail — nothing ever populates `ci_tests_collected`/`executed` except the manual `forgectl set-ci --executed N`. So review is permanently `fail`. Either the CI runner must parse test counts from output, or the review gate must stop requiring them.
-  - **`compliance-fail` + `compliance-stale` when no compliance command is configured.** `sync_compliance` returns early without setting a verdict, leaving `GateVerdict::None`, and `is_acceptable()` treats `None` as unacceptable. An unconfigured optional gate should not block a merge; it currently does.
-
-  Until both are addressed, `workctl loop` can drive features to green CI but they can never merge.
 - **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
 - **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
-- **`work` handles one feature at a time.** `forgectl select-batch` returns a primary plus speculative features, but `work` ignores that; there is no parallel worktree dispatch.
-- **Nothing yet closes the loop automatically.** `workctl run` supervises `forgectl auto-loop` (the forge's own tick), but no supervised loop calls `workctl work` repeatedly. Wiring `run` to alternate work/sync would make the system genuinely autonomous.
-- **`forgectl --acceptance-criteria` splits on commas**, so a criterion containing a comma is silently split into two. Seen while testing the bridge; it is a pre-existing `value_delimiter = ','` quirk in the forge CLI, not the harness.
+- **`forgectl add-feature --acceptance-criteria` still splits on commas**, silently mangling any criterion containing one. `set-criteria` (added this session) avoids it with repeated `--criterion` flags; `add-feature` was left alone to avoid breaking its interface, but it remains a trap.
+- **`workctl run` still supervises only the forge's own tick**, not `workctl loop`. Now that `loop --merge` closes the cycle, pointing the supervisor at it would give a restartable autonomous system.
 - **No streaming.** `flow auto` blocks until a vendor exits, so a long agent run shows nothing until it finishes. Claude Code's `--output-format stream-json` would allow live progress.
 - **No signal handler in the supervisor.** Relies on process-group sharing for Ctrl+C; a SIGKILL'd supervisor orphans its child. A real handler needs a signal crate, which conflicts with the no-system-dependencies constraint — worth revisiting if that constraint softens.
 - **`memory_limit_bytes` is not enforced.** Needs `setrlimit`/cgroups, i.e. `libc`. The field round-trips but does nothing.

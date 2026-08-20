@@ -605,6 +605,12 @@ Each iteration: ask the forge to select → run the agent through the flow → s
 
 It stops when the forge has nothing ready, the iteration budget is spent, or every remaining feature has stalled.
 
+### Merging
+
+With `--merge`, a feature the forge certifies as ready is merged and its worktree cleaned up. **Off by default**, because merging rewrites `main` and that should be a deliberate choice.
+
+The harness never decides readiness. It asks `check_merge_ready`, and shells out to `forgectl merge-feature`, which re-checks readiness itself — so a harness bug cannot talk the forge into merging something unready, and an agent claiming success has no influence at all.
+
 ### Stall detection
 
 The loop compares a feature's forge-observable state before and after an iteration:
@@ -625,11 +631,34 @@ This is the default because the alternative silently does nothing useful: the ag
 
 The harness never computes worktree layout itself — that is the forge's business; it only needs the resulting directory to run the agent in.
 
+**A worktree scopes where the agent starts, not where it can act.** An agent has a shell and can commit anywhere in the repo. This was observed: a live agent working in `wt-greet` committed to `main` as well, and the forge correctly reported the resulting `branch-behind`. The gates catch the divergence, but real containment would need OS-level sandboxing, which the no-system-dependencies constraint rules out.
+
 ### Gates run inside the worktree
 
 Because a branch held by a worktree **cannot be checked out again** in the main repo, `run_ci` and `sync_compliance` run their command *in* that worktree instead of switching branches. Getting this wrong is invisible rather than loud: git refuses the checkout, the gate errors, and `ci_checks_green` stays false forever, so no feature can ever become merge-ready.
 
 For the same reason `sync_all_feature` reports every gate's failure instead of dropping it — the original `if let Ok(..)` form hid this bug entirely.
+
+## Merge readiness
+
+`check_merge_ready` returns the reasons a feature cannot merge; empty means ready. Getting these wrong is expensive in both directions — too strict and nothing ever merges, too loose and unfinished work lands.
+
+| Reason | Meaning |
+|---|---|
+| `branch-has-no-commits` | The branch is level with main; there is nothing to merge |
+| `acceptance-criteria-empty` | No criteria recorded — set with `forgectl set-criteria` |
+| `branch-behind` | Main has moved on; rebase (`forgectl remediate` attempts this) |
+| `checks-not-green` | The CI command failed |
+| `tests-did-not-execute` | Tests were **collected but none ran** |
+| `compliance-fail` / `compliance-stale` | Only checked when a compliance command is configured |
+| `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
+| `branch-not-mergeable` | A dry-run merge conflicts |
+
+Three of these were previously unsatisfiable, so **no feature could ever merge**:
+
+- **`branch-is-draft` was self-contradictory.** `draft` was `ahead > 0 && !merged`, so a branch earned "draft" precisely by having the commits that make it worth merging — and it was `sync_branch`, the call used to *verify* a feature, that set it. `draft` now means `ahead == 0`: no commits of its own, nothing to merge. (`merged` is deliberately not consulted — a fresh branch sitting on main's commit reports as merged, and is still a draft.) The reason is now named `branch-has-no-commits`.
+- **An unconfigured compliance gate blocked everything.** `is_acceptable()` is `Pass | Advisory`, so the `None` verdict left by a gate that never ran read as failure. Compliance is now only checked when a compliance command exists.
+- **`tests-did-not-execute` fired on absent counts.** The CI command is an arbitrary user shell command, so nothing populates `ci_tests_collected`/`executed` unless someone sets them with `set-ci`. Zero collected now means *unknown*, not *failed*; the gate only fires when tests were collected and none ran. Parsing counts out of arbitrary CI output would mean re-hardcoding pytest/cargo assumptions, which is what making CI a user command was meant to avoid.
 
 ## Supervisor
 
