@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 164 tests across all crates, 0 failures.
+- `cargo test --workspace` — 169 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -141,10 +141,23 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 **Current totals**: 164 tests, clippy warning-free.
 
+## Seventh session: parallel dispatch
+
+26. **`workctl loop --parallel N`** works several features per iteration. Only the agent calls run concurrently (`std::thread::scope`); prompt building, flow advancement, saving, and worktree creation stay serial, because they all touch one DB file or one git repo. Features advance in lockstep, one step per round.
+
+    Measured: three features with a 2s agent each finish in **2.3s at `--parallel 3` vs 6.4s sequential**, with each branch containing only its own work.
+
+27. **Fixed a collision `flow_start` had all along.** Execution ids were `<flow>-<millis>`, so several executions started in the same millisecond — routine once a batch begins together — got the *same id* and silently overwrote each other. Now suffixed until unique. Latent before parallelism; fatal with it.
+
+28. **Fixed a regression I introduced mid-session**: selecting only via `select_batch` skipped features belonging to no phase, because its primary pass walks phases. `select_next` is used for the primary and `select_batch` only to top up. There is now a test for unphased selection.
+
+29. Extracted `forge_sync` so `work` and `loop` share one sync path rather than diverging.
+
+**Current totals**: 169 tests, clippy warning-free.
+
 ## Known remaining work
 
 - **Agents can escape their worktree.** A live agent working in `wt-greet` also committed to `main`. The forge caught the divergence (`branch-behind`), but a worktree scopes where an agent *starts*, not where it can act. Real containment needs OS-level sandboxing, which the no-system-dependencies constraint rules out. Worth deciding whether that constraint should hold.
-- **The loop is sequential.** `select_batch`'s speculative features are still ignored; each iteration works one feature. Worktrees now make real parallelism possible — that is the obvious next step.
 - **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
 - **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
 - **`forgectl add-feature --acceptance-criteria` still splits on commas**, silently mangling any criterion containing one. `set-criteria` (added this session) avoids it with repeated `--criterion` flags; `add-feature` was left alone to avoid breaking its interface, but it remains a trap.

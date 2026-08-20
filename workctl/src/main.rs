@@ -91,6 +91,9 @@ enum Commands {
         /// Give up on a feature after this many iterations with no observable progress
         #[arg(long, default_value = "2")]
         max_stalls: u32,
+        /// Work this many features concurrently, from the forge's speculative batch
+        #[arg(long, default_value = "1")]
+        parallel: usize,
         #[arg(long, default_value = "25")]
         max_steps: u32,
         #[arg(long, default_value = "300")]
@@ -265,10 +268,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
                 max_steps, timeout, verbose, dry_run,
             })
         }
-        Commands::Loop { vendor, flow, forge, merge, max_iterations, no_worktree, max_stalls, max_steps, timeout, verbose } => {
+        Commands::Loop { vendor, flow, forge, merge, max_iterations, no_worktree, max_stalls, parallel, max_steps, timeout, verbose } => {
             run_loop(db, db_path, LoopArgs {
                 vendor, flow, forge, merge, max_iterations, worktree: !no_worktree,
-                max_stalls, max_steps, timeout, verbose,
+                max_stalls, parallel: parallel.max(1), max_steps, timeout, verbose,
             })
         }
         Commands::Run { max_restarts, initial_backoff, tick_timeout, vendor, max_ticks, dry_run } => {
@@ -727,6 +730,150 @@ struct WorkArgs {
     dry_run: bool,
 }
 
+// --- Parallel batch execution ---
+
+/// One feature being driven through a flow as part of a batch.
+struct BatchItem {
+    feature: Feature,
+    exec_id: String,
+    cwd: Option<PathBuf>,
+    steps: u32,
+    /// Set when the flow finished, errored, or hit the step budget.
+    finished: bool,
+}
+
+/// Drive several features through a flow at once.
+///
+/// Only the slow part runs concurrently. Prompt building, flow advancement, and
+/// saving stay serial — they all touch one `Database`, and the DB is a single
+/// file rewritten wholesale, so concurrent writers would clobber each other.
+/// Worktree creation is serial too: `git worktree add` mutates shared repo
+/// state and is not safe to run concurrently against one repository.
+///
+/// Features advance in lockstep, one step per round. A fast feature waits for
+/// the slowest in each round, which costs some wall clock but keeps the whole
+/// thing free of shared mutable state during the agent calls.
+fn run_batch(
+    db: &mut Database,
+    db_path: &Path,
+    args: &LoopArgs,
+    feature_ids: &[String],
+) -> Vec<String> {
+    let vendor = match db.vendor_get(&args.vendor) {
+        Some(v) => v.clone(),
+        None => { println!("Vendor not found: {}", args.vendor); return Vec::new(); }
+    };
+
+    // Serial setup: worktrees and flow executions.
+    let mut items: Vec<BatchItem> = Vec::new();
+    for id in feature_ids {
+        let Some(feature) = db.features.get(id).cloned() else { continue };
+        let cwd = if args.worktree {
+            match ensure_worktree(&args.forge, db_path, id) {
+                Ok(path) => Some(path),
+                Err(e) => { println!("[batch] skipping {}: {}", id, e); continue; }
+            }
+        } else {
+            None
+        };
+        match db.flow_start(&args.flow) {
+            Ok(exec_id) => items.push(BatchItem { feature, exec_id, cwd, steps: 0, finished: false }),
+            Err(e) => println!("[batch] skipping {}: {}", id, e),
+        }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
+
+    println!("[batch] {} feature(s) in flight: {}", items.len(),
+        items.iter().map(|i| i.feature.id.as_str()).collect::<Vec<_>>().join(", "));
+
+    loop {
+        // Build this round's prompts serially.
+        let mut round: Vec<(usize, String)> = Vec::new();
+        for (idx, item) in items.iter_mut().enumerate() {
+            if item.finished { continue; }
+            if db.flow_executions.get(&item.exec_id).map(|e| e.state.done).unwrap_or(true) {
+                item.finished = true;
+                continue;
+            }
+            if item.steps >= args.max_steps {
+                println!("[batch] {} hit the step budget", item.feature.id);
+                item.finished = true;
+                continue;
+            }
+            let prompt = match db.flow_current_prompt(&item.exec_id) {
+                Ok(p) => db.inject_skills_from_prompt(&p).unwrap_or(p),
+                Err(e) => { println!("[batch] {}: {}", item.feature.id, e); item.finished = true; continue; }
+            };
+            match interpolate_feature(&prompt, Some(&item.feature)) {
+                Ok(p) => {
+                    if args.verbose {
+                        println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
+                    }
+                    item.steps += 1;
+                    round.push((idx, p));
+                }
+                Err(e) => { println!("[batch] {}: {}", item.feature.id, e); item.finished = true; }
+            }
+        }
+        if round.is_empty() {
+            break;
+        }
+
+        // The only concurrent part: the agent calls themselves.
+        let replies: Vec<(usize, Result<forge_agent::AgentRun, String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = round.iter().map(|(idx, prompt)| {
+                let vendor = &vendor;
+                let opts = forge_agent::InvokeOptions {
+                    timeout: Duration::from_secs(args.timeout),
+                    cwd: items[*idx].cwd.clone(),
+                };
+                let idx = *idx;
+                let prompt = prompt.clone();
+                scope.spawn(move || (idx, forge_agent::invoke(vendor, &prompt, &opts)))
+            }).collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        // Apply replies serially.
+        for (idx, result) in replies {
+            let id = items[idx].feature.id.clone();
+            let exec_id = items[idx].exec_id.clone();
+            let run = match result {
+                Ok(run) if run.timed_out => {
+                    println!("[batch] {} timed out after {}s", id, args.timeout);
+                    items[idx].finished = true;
+                    continue;
+                }
+                Ok(run) => run,
+                Err(e) => {
+                    println!("[batch] {} vendor error: {}", id, e);
+                    items[idx].finished = true;
+                    continue;
+                }
+            };
+            if args.verbose {
+                println!("[batch] --- reply from {} ({:.1}s) ---\n{}", id, run.duration.as_secs_f64(), run.reply);
+            } else {
+                println!("[batch] {} ({:.1}s): {}", id, run.duration.as_secs_f64(), first_line(&run.reply, 80));
+            }
+            match db.flow_advance(&exec_id, &run.reply) {
+                Ok(Some(next)) => println!("[batch] {} -> {}", id, next),
+                Ok(None) => { println!("[batch] {} -> done", id); items[idx].finished = true; }
+                Err(e) => {
+                    println!("[batch] {} could not advance: {}", id, e);
+                    items[idx].finished = true;
+                }
+            }
+        }
+        if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
+    }
+
+    items.into_iter().map(|i| i.feature.id).collect()
+}
+
 /// Ask the forge to merge a feature, and to clean up its now-dead worktree.
 ///
 /// The forge owns merging: it re-checks readiness itself, so a harness bug
@@ -871,36 +1018,40 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     });
 
     if args.sync {
-        println!("\n=== forge sync: observing git and CI ===");
-        // Shelling out keeps workctl free of forge-git/forge-ci: the harness
-        // asks the forge to re-derive state rather than asserting it.
-        let status = std::process::Command::new(&args.forge)
-            .args(["sync-all", &feature.id, "--db"])
-            .arg(db_path)
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                // The forge just rewrote the DB; drop our stale copy so a later
-                // save cannot clobber what it wrote.
-                match Database::load(db_path) {
-                    Ok(fresh) => {
-                        *db = fresh;
-                        if let Some(f) = db.features.get(&feature.id) {
-                            println!("now: status={} ci_green={} compliance={}",
-                                f.status, f.ci_checks_green, f.compliance_verdict);
-                        }
-                    }
-                    Err(e) => eprintln!("Warning: could not reload after sync: {}", e),
-                }
-            }
-            Ok(s) => println!("Forge sync exited with {}", s.code().unwrap_or(-1)),
-            Err(e) => println!("Could not run {}: {}", args.forge, e),
-        }
+        forge_sync(db, db_path, &args.forge, &feature.id);
         // The forge owns the file now; saving our copy would undo its work.
         return false;
     }
 
     completed
+}
+
+/// Ask the forge to re-derive a feature's state from git and CI, then reload.
+///
+/// Shelling out keeps `workctl` free of `forge-git`/`forge-ci`: the harness asks
+/// the forge to observe reality rather than asserting anything itself. The
+/// reload matters — the forge rewrites the DB file, so a later save of our
+/// in-memory copy would undo it.
+fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) {
+    println!("\n=== forge sync: {} ===", feature_id);
+    let status = std::process::Command::new(forge)
+        .args(["sync-all", feature_id, "--db"])
+        .arg(db_path)
+        .status();
+    match status {
+        Ok(s) if s.success() => match Database::load(db_path) {
+            Ok(fresh) => {
+                *db = fresh;
+                if let Some(f) = db.features.get(feature_id) {
+                    println!("now: status={} ci_green={} compliance={}",
+                        f.status, f.ci_checks_green, f.compliance_verdict);
+                }
+            }
+            Err(e) => eprintln!("Warning: could not reload after sync: {}", e),
+        },
+        Ok(s) => println!("Forge sync exited with {}", s.code().unwrap_or(-1)),
+        Err(e) => println!("Could not run {}: {}", forge, e),
+    }
 }
 
 // --- The autonomous loop ---
@@ -919,6 +1070,8 @@ struct LoopArgs {
     verbose: bool,
     /// Consecutive no-progress iterations on one feature before giving up on it.
     max_stalls: u32,
+    /// How many features to work at once.
+    parallel: usize,
 }
 
 /// A feature's observable state, used to tell progress from spinning.
@@ -952,6 +1105,7 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 /// having changed. Without that last check the loop would happily burn tokens
 /// re-attempting an impossible feature forever.
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
+    let args_ref = &args;
     if db.vendor_get(&args.vendor).is_none() {
         println!("Vendor not found: {}. Run `workctl vendor list`.", args.vendor);
         return false;
@@ -973,68 +1127,78 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
         iteration += 1;
 
         // Ask the forge what to do, skipping anything already given up on.
-        let candidate = db.select_next().filter(|id| !skip.contains(id))
-            .or_else(|| db.select_batch(4).into_iter().find(|id| !skip.contains(id)));
-        let Some(feature_id) = candidate else {
+        //
+        // select_next picks the primary; select_batch tops up with speculative
+        // work. Both are needed: select_batch only considers features assigned
+        // to a phase, so on its own it never picks up unphased work.
+        let mut batch: Vec<String> = Vec::new();
+        if let Some(primary) = db.select_next().filter(|id| !skip.contains(id)) {
+            batch.push(primary);
+        }
+        if args.parallel > 1 {
+            for id in db.select_batch(args.parallel - 1) {
+                if batch.len() >= args.parallel { break; }
+                if !skip.contains(&id) && !batch.contains(&id) {
+                    batch.push(id);
+                }
+            }
+        }
+        if batch.is_empty() {
             if skip.is_empty() {
                 println!("\n=== idle: the forge has nothing ready ===");
             } else {
                 println!("\n=== idle: nothing ready except {} stalled feature(s) ===", skip.len());
             }
             break;
-        };
+        }
 
-        println!("\n########## iteration {} : {} ##########", iteration, feature_id);
-        let before = progress_of(db, &feature_id);
+        println!("\n########## iteration {} : {} ##########", iteration, batch.join(", "));
+        let before: Vec<Option<Progress>> = batch.iter().map(|id| progress_of(db, id)).collect();
 
-        let completed = run_work(db, db_path, WorkArgs {
-            vendor: args.vendor.clone(),
-            flow: args.flow.clone(),
-            feature: Some(feature_id.clone()),
-            sync: true, // the loop always re-observes reality
-            forge: args.forge.clone(),
-            worktree: args.worktree,
-            max_steps: args.max_steps,
-            timeout: args.timeout,
-            verbose: args.verbose,
-            dry_run: false,
-        });
-        let _ = completed;
+        run_batch(db, db_path, args_ref, &batch);
 
-        // Merge only when the forge says every gate passed — the harness never
-        // second-guesses that verdict, and never merges on the agent's say-so.
+        // Re-observe reality for everything worked this round.
+        for id in &batch {
+            forge_sync(db, db_path, &args.forge, id);
+        }
+
+        // Merge only what the forge certifies — the harness never second-guesses
+        // that verdict, and never merges on the agent's say-so.
         if args.merge {
-            let blockers = db.check_merge_ready(&feature_id);
-            if blockers.is_empty() {
-                println!("[loop] {} is merge-ready", feature_id);
-                match merge_feature(&args.forge, db_path, &feature_id) {
-                    Ok(msg) => {
-                        println!("[loop] {}", msg.trim());
-                        match Database::load(db_path) {
-                            Ok(fresh) => *db = fresh,
-                            Err(e) => eprintln!("Warning: could not reload after merge: {}", e),
+            for id in &batch {
+                let blockers = db.check_merge_ready(id);
+                if blockers.is_empty() {
+                    println!("[loop] {} is merge-ready", id);
+                    match merge_feature(&args.forge, db_path, id) {
+                        Ok(msg) => {
+                            println!("[loop] {}", msg.trim());
+                            match Database::load(db_path) {
+                                Ok(fresh) => *db = fresh,
+                                Err(e) => eprintln!("Warning: could not reload after merge: {}", e),
+                            }
                         }
+                        Err(e) => println!("[loop] merge failed for {}: {}", id, e),
                     }
-                    Err(e) => println!("[loop] merge failed: {}", e),
+                } else {
+                    println!("[loop] {} not merge-ready: {}", id, blockers.join(", "));
                 }
-            } else {
-                println!("[loop] not merge-ready: {}", blockers.join(", "));
             }
         }
 
-        // Did anything the forge can see actually change?
-        let after = progress_of(db, &feature_id);
-        if before == after {
-            let count = stalls.entry(feature_id.clone()).or_insert(0);
-            *count += 1;
-            println!("[loop] no observable progress on {} ({}/{})", feature_id, count, args.max_stalls);
-            if *count >= args.max_stalls {
-                println!("[loop] giving up on {} after {} stalled attempts", feature_id, count);
-                skip.insert(feature_id.clone());
+        // Did anything the forge can see actually change, per feature?
+        for (id, before) in batch.iter().zip(before) {
+            if before == progress_of(db, id) {
+                let count = stalls.entry(id.clone()).or_insert(0);
+                *count += 1;
+                println!("[loop] no observable progress on {} ({}/{})", id, count, args.max_stalls);
+                if *count >= args.max_stalls {
+                    println!("[loop] giving up on {} after {} stalled attempts", id, count);
+                    skip.insert(id.clone());
+                }
+            } else {
+                stalls.remove(id);
+                println!("[loop] {} advanced", id);
             }
-        } else {
-            stalls.remove(&feature_id);
-            println!("[loop] {} advanced", feature_id);
         }
     }
 
@@ -1894,6 +2058,7 @@ steps:
             timeout: 30,
             verbose: false,
             max_stalls: 2,
+            parallel: 1,
         }
     }
 
@@ -1945,6 +2110,106 @@ steps:
         // Two attempts, then the feature is skipped and the loop goes idle.
         assert_eq!(db.flow_executions.len(), 2,
             "should have stopped after max_stalls attempts, not run all 10");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Regression: an earlier version selected only via `select_batch`, whose
+    /// primary pass walks phases — so a feature with no phase was never picked
+    /// and the loop went idle with work outstanding.
+    #[test]
+    fn loop_selects_features_that_belong_to_no_phase() {
+        let dir = std::env::temp_dir().join("workctl-loop-unphased-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("unphased.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear();
+        db.add_feature(f);
+        assert!(db.phases.is_empty(), "precondition: the feature is in no phase");
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        run_loop(&mut db, &db_path, LoopArgs { max_iterations: 1, ..loop_args("v", "test-flow") });
+        assert_eq!(db.flow_executions.len(), 1, "the unphased feature should have been worked");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Several features are driven in one round, and the agent calls really do
+    /// overlap: three vendors that each sleep ~0.4s finish in well under the
+    /// 1.2s a sequential run would need.
+    #[test]
+    fn batch_runs_agents_concurrently() {
+        let dir = std::env::temp_dir().join("workctl-batch-parallel-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("par.db");
+
+        let mut db = Database::new();
+        for id in ["a", "b", "c"] {
+            let mut f = work_feature();
+            f.id = id.to_string();
+            f.branch_name = format!("feature/{}", id);
+            f.dependencies.clear();
+            db.add_feature(f);
+        }
+        // A single-step flow, so one round covers every feature.
+        let flow = forge_flow::parse_flow_yaml(
+            "name: one\nsteps:\n  - id: only\n    prompt: \"go\"\n    expect: text\n    output: r\n",
+        ).unwrap();
+        db.register_flow(RegisteredFlow {
+            id: "one".to_string(),
+            name: flow.name,
+            steps: flow.steps.into_iter().map(convert_step).collect(),
+        });
+        db.vendor_register("slow", "sh", vec!["-c".into(), "sleep 0.4; echo done".into()],
+            PromptDelivery::Stdin, VendorOutput::Text, None).unwrap();
+
+        let args = LoopArgs { parallel: 3, worktree: false, ..loop_args("slow", "one") };
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        let started = std::time::Instant::now();
+        let worked = run_batch(&mut db, &db_path, &args, &ids);
+        let elapsed = started.elapsed();
+
+        assert_eq!(worked.len(), 3, "all three should have run");
+        assert_eq!(db.flow_executions.len(), 3);
+        assert!(db.flow_executions.values().all(|e| e.state.done), "each flow should finish");
+        assert!(elapsed < Duration::from_millis(1000),
+            "3x0.4s agents should overlap; took {:?}", elapsed);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_reports_a_vendor_that_is_not_registered() {
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        register_test_flow(&mut db);
+        let args = LoopArgs { worktree: false, ..loop_args("missing", "test-flow") };
+        let worked = run_batch(&mut db, Path::new("unused.db"), &args, &["auth".to_string()]);
+        assert!(worked.is_empty());
+        assert!(db.flow_executions.is_empty());
+    }
+
+    /// A feature that cannot be prepared must not stop the rest of the batch.
+    #[test]
+    fn batch_skips_a_bad_feature_and_carries_on() {
+        let dir = std::env::temp_dir().join("workctl-batch-skip-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("skip.db");
+
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        let args = LoopArgs { parallel: 2, worktree: false, ..loop_args("v", "test-flow") };
+        // "ghost" does not exist; "auth" does.
+        let worked = run_batch(&mut db, &db_path, &args,
+            &["ghost".to_string(), "auth".to_string()]);
+        assert_eq!(worked, vec!["auth".to_string()]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

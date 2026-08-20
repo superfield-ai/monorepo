@@ -378,8 +378,18 @@ pub struct Database {
             .ok_or_else(|| format!("flow {} not found", flow_id))?;
         let start_step = flow.steps.first()
             .ok_or_else(|| format!("flow {} has no steps", flow_id))?;
-        let exec_id = format!("{}-{}", flow_id, std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+        // A millisecond stamp alone collides: starting several executions in the
+        // same millisecond — routine when a batch of features begins together —
+        // produced one id, so each insert silently overwrote the last. Suffix
+        // until the id is free.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let mut exec_id = format!("{}-{}", flow_id, stamp);
+        let mut suffix = 1;
+        while self.flow_executions.contains_key(&exec_id) {
+            exec_id = format!("{}-{}-{}", flow_id, stamp, suffix);
+            suffix += 1;
+        }
         self.flow_executions.insert(exec_id.clone(), FlowExecution {
             flow_id: flow_id.to_string(),
             state: crate::types::FlowState {
@@ -1319,6 +1329,32 @@ mod tests {
     /// A JSON flow step records its parsed response. Regression test: storing a
     /// `serde_json::Value` there made the whole DB undecodable on the next load,
     /// because bincode cannot deserialize via `deserialize_any`.
+    /// Executions started in the same millisecond must not share an id — a
+    /// batch of features starting together did exactly that, and each insert
+    /// silently overwrote the previous one.
+    #[test]
+    fn flow_start_gives_every_execution_a_distinct_id() {
+        let mut db = Database::new();
+        db.register_flow(crate::types::RegisteredFlow {
+            id: "f".to_string(),
+            name: "f".to_string(),
+            steps: vec![crate::types::FlowStep {
+                id: "only".to_string(),
+                prompt: "go".to_string(),
+                expect: crate::types::FlowExpect::Text,
+                branches: Vec::new(),
+                default: None,
+                output: None,
+            }],
+        });
+        let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "ids collided: {:?}", ids);
+        assert_eq!(db.flow_executions.len(), 25, "every execution must be kept");
+    }
+
     #[test]
     fn persistence_roundtrip_after_json_flow_step() {
         let dir = std::env::temp_dir().join("forgectl-test-json-flow");
