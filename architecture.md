@@ -21,7 +21,7 @@ The boundary matters: anything that assumes an LLM is in the loop belongs in `wo
 
 ## Usage modes
 
-Because the forge is inference-agnostic, it can be adopted at two independent levels: **forgectl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, or whether you want an unattended loop that owns the whole cycle.
+The two binaries are loosely coupled, Unix-tool style: each is useful alone, and the only thing binding them at runtime is a shared file format (`.forgectl.db`) plus a handful of optional subprocess calls, not a compiled dependency in either direction (see [Dependency direction](#workspace) and [Coupling, precisely](#coupling-precisely) below). They can be adopted at three independent levels: **forgectl alone**, **workctl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, whether you just need a flow/vendor runner with your own notion of "what's next," or whether you want an unattended loop that owns the whole cycle.
 
 ### forgectl standalone — home base is an existing harness
 
@@ -31,16 +31,32 @@ If Claude Code (or another agent harness) is already how work gets organized, fo
 - **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
 - **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
 
-### workctl — a headless supervisor tightly coupled to forgectl
+### workctl standalone — a flow/vendor harness with no forge involved
 
-If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor.
+workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent` (see [Dependency direction](#workspace)) — never the `forgectl` crate — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
 
-Adopting workctl is a different integration shape than standalone forgectl, and it comes with prep work the standalone modes above don't need:
+What this gets you without forgectl:
+
+- **Flow and vendor management is untouched.** `workctl flow register/list/show/versions/approve/rollback`, `workctl flow start/advance/auto`, `workctl vendor add/list`, and `workctl sandbox` never reference the forge — they only read/write the tables above.
+- **`workctl work --feature <id>`** (an explicit `--feature`, and none of `--sync`/`--worktree`/`--merge`) skips `Database::select_next()` and every forge shell-out — it just needs *some* feature record already sitting in the shared DB. Nothing requires that record to have been put there by `forgectl`; anything that writes a valid `forge_core::Database` file works.
+
+What you give up by staying standalone: DAG-based work selection (`select_next()`, used when `--feature` is omitted), worktree isolation (`--worktree`), and git/CI-derived readiness (`--sync`, and merge gating via `--merge`) — all three are forge features, described under [forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness) above and in [Coupling, precisely](#coupling-precisely) below. Own that yourself, or reach for the next mode.
+
+### workctl + forgectl together — a headless supervisor closing the whole loop
+
+If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl pointed at a real forge. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor, and delegate work selection, worktrees, and readiness back to `forgectl`.
+
+Adopting this combined mode is a different integration shape than either standalone mode, and it comes with prep work they don't need:
 
 - **A skill is a registered flow, not a file.** There's no separate skill type or directory — `@skill:<id>` in a step's prompt runs the flow registered under `<id>` to completion and splices in its output (see [Flow control](#flow-control) and [Skills are flows](#skills-are-flows) below). Bringing existing Claude Code skills into a workctl loop means porting their content into a registered flow (a single-step one, typically) and porting the surrounding procedure into flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
-- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). None of the standalone modes above need this, since a human-supervised session isn't being run unattended.
+- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
 
-The earlier table maps onto this directly: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into; workctl is one specific harness, purpose-built to close that loop without a human, and it's the one that depends on forgectl's data model (`forge-core`) directly rather than shelling out.
+#### Coupling, precisely
+
+The earlier table still holds: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into, and standalone workctl treats the flow/vendor layer as usable with no notion of a forge at all. Put together, the coupling between them is intentionally thin and comes in two distinct forms, neither of which is a compiled dependency:
+
+- **Library-level**: both binaries link `forge-core` for the DB format, but `workctl` never links the `forgectl` crate — it's coupled to the shared, inference-agnostic data model, not to the forge binary.
+- **Process-level, and entirely opt-in**: `workctl work`/`loop` shell out to a binary named by `--forge` (default `"forgectl"`) for exactly three things — `ensure-worktree`/`find-worktree`/`cleanup-worktrees` behind `--worktree`, `sync-all` behind `--sync`, and `merge-feature` behind `--merge` — plus `select_next()` reading forge-populated `features`/`phases` when `--feature` is omitted. None of these run unless asked for; swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
 
 ## Workspace
 
@@ -939,8 +955,66 @@ Because SIGTERM kills the supervisor without unwinding, a stopped supervisor lea
 - **No signal handler.** With no signal crate available, the supervisor relies on sharing a process group, so an interactive Ctrl+C reaches both it and its child. A supervisor killed outright (SIGKILL) leaves its current child running.
 - **`memory_limit_bytes` is not enforced.** Capping RSS needs `setrlimit` or cgroups, which would mean a `libc` dependency. The field round-trips but does nothing.
 
+## Proposal: generic grouping instead of `Release → Phase → Feature`
+
+**Status: proposed, not implemented.** This section documents a design direction, not current behavior — everywhere else in this document describes the system as it exists today.
+
+### The critique
+
+The three-level hierarchy in [Data Model](#data-model) is not a general "tasks composed of tasks" model — it's three distinct Rust types (`Release`, `Phase`, `Feature`) at fixed depth, each with its own fields and its own set of CLI commands ([Feature commands](#feature-commands), [Phase commands](#phase-commands), [Release commands](#release-commands)). `Feature` is also the *only* level with git/CI-derived state (`branch_sha`, `ci_checks_green`, `compliance_verdict`, …) — `Phase` and `Release` are pure grouping with no state of their own. That's a specific, opinionated shape: 1 feature = 1 PR, phases are the parallelism unit, releases are semver buckets of phases. It models how Superfield itself plans work, not a generic project.
+
+Two consequences of the fixed depth:
+
+- A user who wants a fourth level (say, an "epic" above releases, or a sub-task below a feature) can't add one without a new Rust type, new CLI subcommands, and a schema version bump ([Schema versioning](#schema-versioning)).
+- Completion is already generic in spirit but not in code: [Status lifecycle](#status-lifecycle) says "a phase is complete when all its features are done" and "a release is complete when all its phases are done" — the *same rule*, `AllChildrenDone`, reimplemented once per level (`phase_status_label`, and the equivalent release logic) rather than expressed once.
+
+### The proposed model
+
+Collapse `Phase` and `Release` into one recursive type. `Feature` stays exactly as concrete and rigid as it is today — it remains the only leaf, the only thing anchored to git/CI reality, and the only thing gate/merge logic looks at.
+
+```
+Group
+  id:           String
+  name:         String
+  goal:         String
+  children:     Vec<GroupChild>     // GroupChild = Feature(id) | Group(id)
+  depends_on:   Vec<String>         // group IDs this group waits on
+  completion:   Rule
+  parallel_groups: Vec<ParallelGroup>   // unchanged from today's Phase field
+
+Rule                                 // closed enum — see "Why Rule stays closed" below
+  AllChildrenDone                    // today's implicit behavior for both Phase and Release
+  AnyChildDone
+  NOfM(u32)
+```
+
+A "release" becomes a `Group` whose children are `Group`s; a "phase" becomes a `Group` whose children are `Feature`s. Nothing about *what* a release or phase means changes — it's the same two-level convention Superfield already uses, just expressed as data (how deep, what a level is named) instead of as two separate compiled types. A project that wants a third grouping level, or only one, sets it up the same way: by composing `Group`s, not by asking for a new Rust type.
+
+`ParallelGroup` and `depends_on` carry over unchanged — the DAG algorithms in `forge-core` (cycle detection, selection, phase dependency ordering) operate on IDs and edges today, not on `Phase`/`Release` as types, so they should be largely untouched by this change; the main work is the persistence and CLI layers around them.
+
+### Why `Rule` stays a closed enum, not user code
+
+This is the footgun-vs-productivity balance raised at the start of this proposal. The alternative — letting a user attach an arbitrary predicate ("done when X") to a group — reintroduces exactly the ambiguity forgectl exists to remove (see [Motivation](#motivation): forgectl's value is answering "is this ready" *without* a model call or hand-written logic). A closed, small enum of completion rules keeps every answer forgectl gives computable locally and deterministically, the same guarantee `AllChildrenDone` already provides today; it only generalizes *which* rule applies at a given group, not what a rule is allowed to do. If a rule genuinely can't be expressed as `AllChildrenDone`/`AnyChildDone`/`NOfM`, that's a signal the grouping belongs in `workctl` (inference-aware) rather than `forgectl` (inference-agnostic, see [Overview](#overview)), not a reason to open up the enum.
+
+### Compatibility and migration sketch
+
+- **Schema**: a new bincode schema version ([Schema versioning](#schema-versioning)) with a one-time migration: every existing `Release` becomes a `Group` with `completion: AllChildrenDone` and children pointing at its former `phase_ids`; every existing `Phase` becomes a `Group` the same way, with children pointing at its former `feature_ids`. `release_id`'s bidirectional link ([Bidirectional release-phase link](#bidirectional-release-phase-link)) becomes implicit in `Group.children`, so that invariant no longer needs separate enforcement.
+- **CLI**: `forgectl phase-*`/`forgectl release-*` ([Phase commands](#phase-commands), [Release commands](#release-commands)) become `forgectl group-*`, with `phase-*`/`release-*` kept as aliases during a deprecation window so existing scripts and skills ([forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness)) don't break immediately.
+- **workctl**: unaffected at the crate level — `workctl` doesn't depend on `Phase`/`Release` today ([Dependency direction](#workspace)) — but prompt placeholders or flow logic that assume exactly two grouping levels above a feature would need auditing.
+
+### Test plan
+
+No code in this proposal yet; this is the coverage a real implementation would need to add, mirroring the existing test style in `crates/core/src/db.rs`:
+
+- **Rule evaluation**, one test per variant: `AllChildrenDone` false until every child is done, true once they are; `AnyChildDone` true as soon as one child is; `NOfM` false below the threshold, true at and above it. Each against both `Feature` children and nested `Group` children, since completion must recurse.
+- **Depth generality**: a 1-level tree (group of features only), a 4-level tree (group of groups of groups of features), and a mixed-depth tree (one branch shallow, one deep) all compute completion correctly — the point of the change is that depth stops being hardcoded.
+- **Migration**: given a hand-built `Database` with today's `Release`/`Phase`/`Feature` shape, the migration produces a `Group` tree with `AllChildrenDone` at every migrated level and identical `select_next()`/`check_merge_ready()` results before and after — this is the regression test that matters most, since it's the one guaranteeing the migration doesn't silently change what "ready" means for existing users.
+- **Cycle detection** over `Group.depends_on` and over `Group` nesting itself (a `Group` cannot contain itself, directly or transitively), extending today's dependency-cycle test.
+- **CLI aliasing**: `forgectl phase-add` and `forgectl group-add` (with equivalent args) produce the same DB state, for the deprecation window described above.
+
 ## Future considerations
 
 - **Versioned schema**: Bincode doesn't natively support schema migration. A version byte prefix would allow graceful upgrades.
 - **Server mode**: For multi-user concurrency, the in-memory model could be fronted by a TCP/WebSocket server.
+- **Generic grouping**: see [Proposal: generic grouping instead of `Release → Phase → Feature`](#proposal-generic-grouping-instead-of-release--phase--feature) above.
 - **Query layer**: At scale (1000+ features), an in-memory index or SQLite cache would improve search performance over linear scans.
