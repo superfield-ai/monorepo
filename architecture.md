@@ -198,6 +198,23 @@ Adding a dependency that would create a cycle is rejected. Cycle detection does 
 - **Read-only commands**: Do not touch the database file.
 - **Startup**: If the DB file exists, it is loaded. If it doesn't, a fresh empty database is created. A missing file is not an error.
 
+### Schema versioning
+
+Every saved file begins with the magic `FORGEDB\0` and a little-endian `u32` schema version, followed by the bincode payload.
+
+`SCHEMA_VERSION` in `crates/core/src/db.rs` is a **monotonic integer — increment it on every change to a persisted type**: a new field, a changed type, a renamed variant. Bincode is positional and not self-describing, so a build reading a mismatched file does not fail cleanly on its own; this integer is what makes it fail cleanly.
+
+| File | Result |
+|---|---|
+| Same version | Loads |
+| Newer version | Refused: "Upgrade forgectl" |
+| Older version | Refused: no migration exists yet |
+| No magic (pre-versioning) | Refused: layout unknown, would decode as garbage |
+
+Migrations are not implemented. When one is needed, dispatch on the version in `check_header` rather than refusing.
+
+**A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
+
 ### Schema constraint: no self-describing types
 
 Bincode is **not self-describing** — it cannot deserialize types whose `Deserialize` impl calls `deserialize_any`. The practical consequence: **never put a `serde_json::Value` (or any similarly dynamic type) in a persisted struct.** It serializes without complaint and then fails on the *next* load with `Bincode does not support the serde::Deserializer::deserialize_any method`, taking the entire database with it — every table, not just the offending field.

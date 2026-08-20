@@ -1495,10 +1495,19 @@ fn convert_step(step: forge_flow::FlowStep) -> FlowStep {
 
 fn main() {
     let cli = Cli::parse();
-    let mut db = Database::load(&cli.db).unwrap_or_else(|e| {
-        eprintln!("Warning: {}", e);
-        Database::new()
-    });
+    // A missing file already loads as an empty database, so any error here means
+    // the file exists and cannot be read. Continuing would hand back an empty
+    // database that the next mutating command would save straight over the top
+    // of the user's real one.
+    let mut db = match Database::load(&cli.db) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            eprintln!("Refusing to continue: proceeding would overwrite {} with an empty database.",
+                cli.db.display());
+            std::process::exit(1);
+        }
+    };
 
     let dirty = execute_command(&mut db, &cli.db, cli.command);
     if dirty {
@@ -1588,6 +1597,7 @@ steps:
     #[test]
     fn loads_db_and_executes_flow_through_commands() {
         let dir = std::env::temp_dir().join("workctl-flow-integration");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("integration.db");
         let _ = std::fs::remove_file(&db_path);
@@ -1689,6 +1699,7 @@ steps:
     #[test]
     fn vendors_survive_a_save_load_cycle() {
         let dir = std::env::temp_dir().join("workctl-vendor-persist-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("v.db");
 
@@ -1724,6 +1735,7 @@ steps:
     #[test]
     fn flow_auto_drives_a_flow_to_completion() {
         let dir = std::env::temp_dir().join("workctl-flow-auto-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("auto.db");
 
@@ -1752,6 +1764,7 @@ steps:
     #[test]
     fn flow_auto_stops_at_the_max_steps_guard() {
         let dir = std::env::temp_dir().join("workctl-flow-auto-guard-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("guard.db");
 
@@ -1772,6 +1785,7 @@ steps:
     #[test]
     fn flow_auto_resumes_an_existing_execution() {
         let dir = std::env::temp_dir().join("workctl-flow-auto-resume-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("resume.db");
 
@@ -1795,6 +1809,7 @@ steps:
     #[test]
     fn flow_auto_reports_a_reply_the_step_cannot_use() {
         let dir = std::env::temp_dir().join("workctl-flow-auto-badreply-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("bad.db");
 
@@ -1815,6 +1830,7 @@ steps:
     #[test]
     fn flow_auto_surfaces_a_vendor_that_fails() {
         let dir = std::env::temp_dir().join("workctl-flow-auto-vendorfail-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("fail.db");
 
@@ -1954,6 +1970,7 @@ steps:
     #[test]
     fn work_carries_a_feature_through_a_flow() {
         let dir = std::env::temp_dir().join("workctl-work-bridge-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("work.db");
 
@@ -2000,6 +2017,7 @@ steps:
     #[test]
     fn work_selects_from_the_forge_when_no_feature_is_named() {
         let dir = std::env::temp_dir().join("workctl-work-select-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("sel.db");
 
@@ -2090,6 +2108,7 @@ steps:
     #[test]
     fn loop_gives_up_on_a_feature_that_never_progresses() {
         let dir = std::env::temp_dir().join("workctl-loop-stall-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("stall.db");
 
@@ -2120,6 +2139,7 @@ steps:
     #[test]
     fn loop_selects_features_that_belong_to_no_phase() {
         let dir = std::env::temp_dir().join("workctl-loop-unphased-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("unphased.db");
 
@@ -2143,6 +2163,7 @@ steps:
     #[test]
     fn batch_runs_agents_concurrently() {
         let dir = std::env::temp_dir().join("workctl-batch-parallel-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("par.db");
 
@@ -2197,6 +2218,7 @@ steps:
     #[test]
     fn batch_skips_a_bad_feature_and_carries_on() {
         let dir = std::env::temp_dir().join("workctl-batch-skip-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("skip.db");
 
@@ -2217,6 +2239,7 @@ steps:
     #[test]
     fn loop_respects_the_iteration_budget() {
         let dir = std::env::temp_dir().join("workctl-loop-budget-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("budget.db");
 
@@ -2288,6 +2311,7 @@ steps:
     #[test]
     fn pid_file_roundtrips_with_and_without_a_vendor() {
         let dir = std::env::temp_dir().join("workctl-pidfile-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.pid");
 
@@ -2307,6 +2331,7 @@ steps:
     #[test]
     fn read_pid_file_rejects_missing_and_malformed() {
         let dir = std::env::temp_dir().join("workctl-pidfile-bad-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         assert!(read_pid_file(&dir.join("absent.pid")).is_none());
@@ -2344,6 +2369,7 @@ steps:
     #[test]
     fn status_removes_a_stale_pid_file() {
         let dir = std::env::temp_dir().join("workctl-stale-pid-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("stale.db");
         let pid_path = pid_file_path(&db_path);
@@ -2364,6 +2390,7 @@ steps:
     #[test]
     fn stop_reports_when_nothing_is_running() {
         let dir = std::env::temp_dir().join("workctl-stop-nothing-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("none.db");
         // No PID file at all — must not panic, and must not create one.

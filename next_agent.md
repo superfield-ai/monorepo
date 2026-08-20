@@ -47,7 +47,7 @@ Fixed by storing raw JSON text as `Option<String>`. Regression test: `persistenc
 
 All green as of this handoff:
 
-- `cargo test --workspace` — 169 tests across all crates, 0 failures.
+- `cargo test --workspace` — 174 tests across all crates, 0 failures.
 - `cargo clippy --workspace --all-targets` — **zero warnings** (also cleaned 8 pre-existing ones in `forge-core`, `forge-flow`, `forge-git`).
 - `forgectl --help` shows no skill/flow/supervisor commands.
 - `workctl --help` shows skill/flow/supervisor commands.
@@ -155,6 +155,16 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 **Current totals**: 169 tests, clippy warning-free.
 
+## Eighth session: schema versioning (and a data-loss path it revealed)
+
+30. **Monotonic integer schema versioning.** Files now start with `FORGEDB\0` + a little-endian `u32` version. `SCHEMA_VERSION` lives in `crates/core/src/db.rs` and **must be incremented on every change to a persisted type**. Newer, older, and pre-versioning files are each refused with a specific message instead of decoding as garbage. Migrations aren't implemented; when one is needed, dispatch on the version in `check_header`.
+
+31. **Fixed a data-loss path this exposed.** Both binaries did `Database::load(..).unwrap_or_else(|_| Database::new())` — so an unreadable database became an *empty* one, and the next mutating command saved it straight over the user's file. A missing file already loads as empty, so any error means "exists but unreadable", which is now fatal: both binaries print the reason and exit 1. Verified against a real pre-versioning DB — the file is left intact.
+
+32. Test temp dirs are now cleared before use. A leftover pre-header file from an earlier run failed a test, which is how the above was noticed.
+
+**Current totals**: 174 tests, clippy warning-free.
+
 ## Known remaining work
 
 - **Agents can escape their worktree.** A live agent working in `wt-greet` also committed to `main`. The forge caught the divergence (`branch-behind`), but a worktree scopes where an agent *starts*, not where it can act. Real containment needs OS-level sandboxing, which the no-system-dependencies constraint rules out. Worth deciding whether that constraint should hold.
@@ -165,7 +175,6 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 - **No streaming.** `flow auto` blocks until a vendor exits, so a long agent run shows nothing until it finishes. Claude Code's `--output-format stream-json` would allow live progress.
 - **No signal handler in the supervisor.** Relies on process-group sharing for Ctrl+C; a SIGKILL'd supervisor orphans its child. A real handler needs a signal crate, which conflicts with the no-system-dependencies constraint — worth revisiting if that constraint softens.
 - **`memory_limit_bytes` is not enforced.** Needs `setrlimit`/cgroups, i.e. `libc`. The field round-trips but does nothing.
-- **No schema versioning.** Bincode has no migration story; the `parsed` field change was a silent breaking change to any pre-existing `.forgectl.db`. A version byte prefix is under "Future considerations" in `architecture.md` and is looking overdue.
 - `crates/flow/src/types.rs` still has `parsed: Option<serde_json::Value>`. Currently **safe** — those types are in-memory only and never bincode-persisted — but a loaded gun if anyone persists them later.
 
 ## Important constraints

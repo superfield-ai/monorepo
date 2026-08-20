@@ -12,6 +12,16 @@ use crate::types::{
 };
 use crate::dag;
 
+/// Marks a file as a forge database. Present so a file written before schema
+/// versioning is recognised as legacy rather than decoded as garbage.
+pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
+
+/// On-disk schema version. **Increment on every change to a persisted type** —
+/// a new field, a changed field type, a renamed variant. Bincode is positional
+/// and not self-describing, so a mismatched build does not fail cleanly on its
+/// own; this integer is what makes it fail cleanly.
+pub const SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Database {
     pub features: HashMap<String, Feature>,
@@ -93,21 +103,65 @@ pub struct Database {
         self.releases.get_mut(id)
     }
 
+    /// Load a database, refusing anything this build cannot read correctly.
+    ///
+    /// Bincode is not self-describing: handed bytes from a different schema it
+    /// will happily decode garbage or fail with something cryptic. The header
+    /// makes a mismatch explicit instead of silent.
     pub fn load(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             return Ok(Self::new());
         }
         let bytes =
             std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        bincode::deserialize(&bytes)
+        let payload = Self::check_header(&bytes, path)?;
+        bincode::deserialize(payload)
             .map_err(|e| format!("failed to decode {}: {}", path.display(), e))
+    }
+
+    /// Validate the header and return the bincode payload after it.
+    fn check_header<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a [u8], String> {
+        if !bytes.starts_with(SCHEMA_MAGIC) {
+            return Err(format!(
+                "{} was written before schema versioning and cannot be read safely. \
+                 Its layout is unknown, and bincode would decode it as garbage rather \
+                 than fail. Recreate it, or keep an older forgectl to export from.",
+                path.display()
+            ));
+        }
+        let start = SCHEMA_MAGIC.len();
+        let end = start + 4;
+        if bytes.len() < end {
+            return Err(format!("{} is truncated: no schema version", path.display()));
+        }
+        let version = u32::from_le_bytes([bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]]);
+        match version.cmp(&SCHEMA_VERSION) {
+            std::cmp::Ordering::Equal => Ok(&bytes[end..]),
+            std::cmp::Ordering::Greater => Err(format!(
+                "{} is schema v{}, but this forgectl only understands v{}. \
+                 Upgrade forgectl.",
+                path.display(), version, SCHEMA_VERSION
+            )),
+            // No migrations exist yet. When one is added, dispatch on `version`
+            // here rather than refusing.
+            std::cmp::Ordering::Less => Err(format!(
+                "{} is schema v{}, but this forgectl expects v{}, and no migration \
+                 from v{} exists. Recreate the database, or use a forgectl built \
+                 for v{}.",
+                path.display(), version, SCHEMA_VERSION, version, version
+            )),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let tmp = dir.join(".forgectl.db.tmp");
-        let bytes =
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SCHEMA_MAGIC);
+        bytes.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+        let payload =
             bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
+        bytes.extend_from_slice(&payload);
         {
             let mut f = std::fs::File::create(&tmp)
                 .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
@@ -1303,6 +1357,7 @@ mod tests {
     #[test]
     fn persistence_roundtrip() {
         let dir = std::env::temp_dir().join("forgectl-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test.db");
         let mut db = Database::new();
@@ -1358,6 +1413,7 @@ mod tests {
     #[test]
     fn persistence_roundtrip_after_json_flow_step() {
         let dir = std::env::temp_dir().join("forgectl-test-json-flow");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test.db");
 
@@ -1397,6 +1453,92 @@ mod tests {
         assert_eq!(exec.state.current_step, "research");
         assert_eq!(exec.state.executed.len(), 1);
         assert!(exec.state.executed[0].parsed.as_ref().unwrap().contains("novel"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- Schema versioning ---
+
+    #[test]
+    fn saved_files_carry_the_magic_and_version() {
+        let dir = std::env::temp_dir().join("forgectl-schema-header-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.db");
+        Database::new().save(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(SCHEMA_MAGIC));
+        let v = u32::from_le_bytes(bytes[SCHEMA_MAGIC.len()..SCHEMA_MAGIC.len() + 4].try_into().unwrap());
+        assert_eq!(v, SCHEMA_VERSION);
+        // And it still round-trips.
+        assert!(Database::load(&path).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file from before versioning has an unknown layout. Bincode would decode
+    /// it as garbage rather than fail, so it must be refused by name.
+    #[test]
+    fn a_legacy_unversioned_file_is_refused_clearly() {
+        let dir = std::env::temp_dir().join("forgectl-schema-legacy-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.db");
+        // Exactly what an older build wrote: bare bincode, no header.
+        std::fs::write(&path, bincode::serialize(&Database::new()).unwrap()).unwrap();
+
+        let err = Database::load(&path).unwrap_err();
+        assert!(err.contains("before schema versioning"), "got: {}", err);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_with_an_upgrade_hint() {
+        let dir = std::env::temp_dir().join("forgectl-schema-newer-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("newer.db");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SCHEMA_MAGIC);
+        bytes.extend_from_slice(&(SCHEMA_VERSION + 7).to_le_bytes());
+        bytes.extend_from_slice(&bincode::serialize(&Database::new()).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+
+        let err = Database::load(&path).unwrap_err();
+        assert!(err.contains("Upgrade forgectl"), "got: {}", err);
+        assert!(err.contains(&format!("v{}", SCHEMA_VERSION + 7)), "got: {}", err);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_schema_is_refused_until_a_migration_exists() {
+        let dir = std::env::temp_dir().join("forgectl-schema-older-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("older.db");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SCHEMA_MAGIC);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&bincode::serialize(&Database::new()).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+
+        let err = Database::load(&path).unwrap_err();
+        assert!(err.contains("no migration"), "got: {}", err);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_truncated_header_is_reported_rather_than_panicking() {
+        let dir = std::env::temp_dir().join("forgectl-schema-trunc-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trunc.db");
+        // Magic present, version cut short.
+        let mut bytes = SCHEMA_MAGIC.to_vec();
+        bytes.push(1);
+        std::fs::write(&path, bytes).unwrap();
+
+        let err = Database::load(&path).unwrap_err();
+        assert!(err.contains("truncated"), "got: {}", err);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
