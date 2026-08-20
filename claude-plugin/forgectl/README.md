@@ -10,14 +10,14 @@ It bundles:
 
 ## Installing
 
-This plugin isn't listed anywhere — it's discovered through a private local marketplace that lives in this same repo (`.claude-plugin/marketplace.json` at the repo root, named `superfield-mini`), not published anywhere.
+This plugin isn't listed anywhere — it's discovered through a private local marketplace that lives in this same repo (`.claude-plugin/marketplace.json` at the repo root, named `superfield-forgectl`), not published anywhere.
 
 **Persistent (recommended)** — one-time setup, survives across sessions on this machine:
 ```
 /plugin marketplace add /path/to/superfield/mini
-/plugin install forgectl@superfield-mini
+/plugin install forgectl@superfield-forgectl
 ```
-Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. After editing anything under `claude-plugin/forgectl/`, run `/plugin marketplace update superfield-mini` to pick the changes up; editing the source alone has no effect on an already-installed copy.
+Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. After editing anything under `claude-plugin/forgectl/`, run `/plugin marketplace update superfield-forgectl` to pick the changes up; editing the source alone has no effect on an already-installed copy.
 
 **Try it for one session without installing anything** (always reflects the current files, no update step needed):
 ```
