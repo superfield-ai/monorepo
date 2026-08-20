@@ -1,8 +1,8 @@
 [package]
-name = "ps-git"
+name = "forge-git"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ps-core = { path = "../core" }
+forge-core = { path = "../core" }
 serde_json = "1"

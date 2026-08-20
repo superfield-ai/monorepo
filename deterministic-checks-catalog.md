@@ -1,15 +1,15 @@
 # Deterministic Checks Catalog
 
 Every deterministic check the Superfield agentic skills perform, mapped to the
-project-status data model. Checks that operate on PR/CI/Review are now on
-`Feature` (1 feature = 1 PR in superfield).
+forgectl data model. Checks operate on local branch state — PRs are
+local branches tracked in the DB, no GitHub API involved.
 
 ---
 
 ## 1. Feature-Level Checks
 
-All checks operate on `Feature`. PR, CI, compliance, and review fields are
-merged into Feature because 1 feature = 1 PR.
+All checks operate on `Feature`. Branch, CI, compliance, and review fields are
+merged into Feature because 1 feature = 1 branch.
 
 ### 1a. Issue Body Compliance
 
@@ -38,14 +38,15 @@ merged into Feature because 1 feature = 1 PR.
 | F11 | No dependency cycles (topological sort succeeds) | pass/fail | `dependencies` across all features |
 | F12 | Dependencies are closed before feature is "ready" | pass/fail | `dependencies` vs feature `status.is_done()` |
 
-### 1d. PR State (on Feature)
+### 1d. Branch State (on Feature)
 
 | # | Check | Verdict | Feature field(s) |
 |---|-------|---------|-------------------|
-| P1 | PR is linked (`pr_number` is Some) | pass/fail | `pr_number` |
-| P2 | PR is not a draft | pass/fail | `pr_is_draft` |
-| P3 | PR is mergeable | pass/fail | `pr_mergeable` |
-| P4 | PR head SHA matches compliance/review markers | pass/fail | `pr_head_sha` vs `compliance_head_sha` / `review_head_sha` |
+| P1 | Branch is linked (`branch_sha` is Some) | pass/fail | `branch_sha` |
+| P2 | Branch is not a draft | pass/fail | `draft` |
+| P3 | Branch is mergeable | pass/fail | `mergeable` |
+| P4 | Branch is not behind main | pass/fail | `branch_behind` |
+| P5 | Branch SHA matches compliance/review markers | pass/fail | `branch_sha` vs `compliance_head_sha` / `review_head_sha` |
 
 ### 1e. CI State (on Feature)
 
@@ -61,9 +62,9 @@ merged into Feature because 1 feature = 1 PR.
 | # | Check | Verdict | Feature field(s) |
 |---|-------|---------|-------------------|
 | G1 | Compliance verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `compliance_verdict` |
-| G2 | Compliance marker SHA is fresh (matches `pr_head_sha`) | pass/fail | `compliance_head_sha` vs `pr_head_sha` |
+| G2 | Compliance marker SHA is fresh (matches `branch_sha`) | pass/fail | `compliance_head_sha` vs `branch_sha` |
 | G3 | Review verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `review_verdict` |
-| G4 | Review marker SHA is fresh (matches `pr_head_sha`) | pass/fail | `review_head_sha` vs `pr_head_sha` |
+| G4 | Review marker SHA is fresh (matches `branch_sha`) | pass/fail | `review_head_sha` vs `branch_sha` |
 
 ### 1g. Merge Readiness (composite check on Feature)
 
@@ -74,15 +75,17 @@ Short-circuits with `already-done` if status is terminal. Only `pass` or
 | Reason code | Meaning |
 |-------------|---------|
 | `already-done` | Status is `merged` or `wontfix` (short-circuits, no other reasons) |
-| `pr-is-draft` | `pr_is_draft == true` |
+| `branch-is-draft` | `draft == true` |
+| `acceptance-criteria-empty` | `acceptance_criteria` is empty |
+| `branch-behind` | `branch_behind == true` |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
 | `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` (includes `none`, `fail`, `blocker`) |
-| `compliance-stale` | `compliance_head_sha != pr_head_sha` |
+| `compliance-stale` | `compliance_head_sha != branch_sha` |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` (includes `none`, `fail`, `blocker`) |
-| `review-stale` | `review_head_sha != pr_head_sha` |
-| `no-pr` | `pr_number` is None |
-| `pr-not-mergeable` | `pr_mergeable == false` (only checked when PR is linked) |
+| `review-stale` | `review_head_sha != branch_sha` |
+| `no-branch` | `branch_sha` is None |
+| `branch-not-mergeable` | `mergeable == false` (only checked when branch is linked) |
 
 A feature is merge-ready when the reason list is empty.
 
@@ -139,14 +142,15 @@ The waterfall is not an entity — it's the computed result of the dependency DA
 | W2 | `show-ready` shows features with deps closed, phase unblocked | computed | feature `dependencies` + phase `depends_on` |
 | W3 | Feature readiness respects both inter-phase and intra-phase deps | computed | `feature_deps_closed()` + `phase_blocked()` |
 
-### Loop selection rules (for reference, not checked by CLI)
+### Loop selection rules
 
 | Rule | Description |
 |------|-------------|
 | Primary | First feature (plan order) with deps closed and phase unblocked |
-| Speculative | Any feature (any phase) with deps closed and `parallel_safe = true` |
+| Speculative | Any feature (any phase) with deps closed, phase unblocked, and `parallel_safe = true` |
 | Seats | 1 primary + N speculative (default N=2) |
 | Spin detection | Skip if unchanged SHA for >= 3 consecutive selections |
+| Exclusion | Speculative features must be in a different phase than primary |
 
 ---
 
@@ -204,7 +208,7 @@ Feature
   ├── F1-F6    Issue compliance (headings, criteria, kind)
   ├── F7-F9    Status lifecycle
   ├── F10-F12  Dependency graph
-  ├── P1-P4    PR state
+  ├── P1-P5    Branch state
   ├── C1-C4    CI state
   ├── G1-G4    Gate state
   └── merge-ready (composite: all of the above)

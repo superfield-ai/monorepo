@@ -1,15 +1,15 @@
 use clap::{Parser, Subcommand};
-use ps_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Phase, Release, ParallelGroup, phase_status_label};
+use forge_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Phase, Release, ParallelGroup, phase_status_label};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // --- CLI ---
 
 #[derive(Parser)]
-#[command(name = "project-status")]
-#[command(about = "In-memory engineering project status tracker")]
+#[command(name = "forgectl")]
+#[command(about = "Local forge for engineering project coordination")]
 struct Cli {
-    #[arg(long, default_value = ".project-status.db", global = true)]
+    #[arg(long, default_value = ".forgectl.db", global = true)]
     db: PathBuf,
 
     #[command(subcommand)]
@@ -41,13 +41,7 @@ enum Commands {
         test_surfaces: Vec<String>,
     },
     SetStatus { id: String, status: FeatureStatus },
-    SetPr {
-        id: String,
-        #[arg(long)]
-        number: u32,
-        #[arg(long)]
-        sha: String,
-    },
+    SetBranch { id: String, sha: String },
     SetCi {
         id: String,
         #[arg(long)]
@@ -123,9 +117,21 @@ enum Commands {
     /// Sync all non-terminal features
     SyncAllFeatures,
 
+    // --- Worktree lifecycle ---
+    /// Create worktree + branch from main if not exists
+    EnsureWorktree { id: String },
+    /// Show worktree path for a feature
+    FindWorktree { id: String },
+    /// Remove worktrees for merged/wontfix features
+    CleanupWorktrees,
+    /// Show dirty/detached status for all feature worktrees
+    WorktreeStatus,
+
     // --- Tier 2: Selection ---
     /// Pick the best feature to develop next
     SelectNext,
+    /// Pick primary + speculative features
+    SelectBatch { #[arg(long, default_value = "2")] max_speculative: usize },
     /// Show where a feature sits in the execution queue
     PlanPosition { id: String },
     /// Dashboard: counts by status, phase completion, release readiness
@@ -134,8 +140,8 @@ enum Commands {
     // --- Tier 3: Mutation workflows ---
     /// Merge a ready feature's branch into main
     MergeFeature { id: String },
-    /// Validate and wire up a new feature
-    RegisterFeature { id: String },
+    /// Validate a feature (check deps, phase assignment, criteria)
+    ValidateFeature { id: String },
 
     // --- Tier 4: Auto loop ---
     /// One iteration of the auto loop
@@ -156,6 +162,22 @@ enum Commands {
     AuditPhases,
     /// Check all gate verdicts are fresh
     AuditGates,
+
+    // --- Priority management ---
+    /// Move feature to earliest phase where deps are satisfied
+    Bump { id: String },
+    /// Mark feature for immediate parallel execution (bypasses phase ordering)
+    BumpNow { id: String },
+    /// Clear bumped_now flag
+    ClearBumpNow { id: String },
+
+    // --- Adhoc work ---
+    /// Create adhoc feature (no phase, minimal metadata, for exploration)
+    AdhocStart { id: String, branch: String },
+    /// List all adhoc features
+    AdhocStatus,
+    /// Integrate adhoc feature into a phase after exploration
+    AdhocIntegrate { id: String, phase: String },
 
     // --- Configuration ---
     /// Set the CI command (shell command run on feature branch)
@@ -180,15 +202,19 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 println!("Risk must be 1-10, got {}", risk);
                 return false;
             }
+            if db.features.contains_key(&id) {
+                println!("Feature {} already exists", id);
+                return false;
+            }
             let feature = Feature {
                 id: id.clone(), problem, branch_name, status, acceptance_criteria,
                 test_plan, agent_handoff, dependencies: Vec::new(), parallel_safe: false,
                 parallel_group: None, kind, risk, expected_touchpoints: touchpoints,
-                test_surfaces, pr_number: None, pr_head_sha: None, pr_is_draft: true,
-                pr_mergeable: false, ci_checks_green: false, ci_tests_collected: 0,
-                ci_tests_executed: 0, compliance_verdict: GateVerdict::None,
-                compliance_head_sha: None, review_verdict: GateVerdict::None,
-                review_head_sha: None, spec_quality: None,
+                test_surfaces, branch_sha: None, draft: true, mergeable: false,
+                branch_behind: false, adhoc: false, bumped_now: false,
+                ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+                compliance_verdict: GateVerdict::None, compliance_head_sha: None,
+                review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None,
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
@@ -208,12 +234,11 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             None => { println!("Feature {} not found", id); false }
         },
 
-        Commands::SetPr { id, number, sha } => match db.get_feature_mut(&id) {
+        Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
             Some(f) => {
-                f.pr_number = Some(number);
-                f.pr_head_sha = Some(sha);
-                f.pr_is_draft = false;
-                println!("Linked PR #{} to {}", number, id);
+                f.branch_sha = Some(sha);
+                f.draft = false;
+                println!("Linked branch to {}", id);
                 true
             }
             None => { println!("Feature {} not found", id); false }
@@ -234,7 +259,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         Commands::SetCompliance { id, verdict } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.compliance_verdict = verdict;
-                f.compliance_head_sha = f.pr_head_sha.clone();
+                f.compliance_head_sha = f.branch_sha.clone();
                 println!("Compliance for {}: {}", id, verdict);
                 true
             }
@@ -244,7 +269,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         Commands::SetReview { id, verdict } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.review_verdict = verdict;
-                f.review_head_sha = f.pr_head_sha.clone();
+                f.review_head_sha = f.branch_sha.clone();
                 println!("Review for {}: {}", id, verdict);
                 true
             }
@@ -342,9 +367,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             for (id, feature) in &db.features {
                 let deps = if feature.dependencies.is_empty() { String::new() }
                     else { format!(" deps=[{}]", feature.dependencies.join(",")) };
-                let pr = feature.pr_number.map_or(String::new(), |n| format!(" PR#{}", n));
+                let branch = feature.branch_sha.as_ref().map_or(String::new(), |s| format!(" branch={}", &s[..8]));
                 let ci = if feature.ci_checks_green { " CI✓" } else { "" };
-                println!("{} [{}] {}{}{}{}", id, feature.status, feature.problem, pr, ci, deps);
+                println!("{} [{}] {}{}{}{}", id, feature.status, feature.problem, branch, ci, deps);
             }
             false
         }
@@ -371,10 +396,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                     f.parallel_group.as_deref().unwrap_or("none"));
                 if !f.expected_touchpoints.is_empty() { println!("  Touchpoints: {}", f.expected_touchpoints.join(", ")); }
                 if !f.test_surfaces.is_empty() { println!("  Test surfaces: {}", f.test_surfaces.join(", ")); }
-                match f.pr_number {
-                    Some(n) => println!("  PR: #{} (sha={}, draft={}, mergeable={})", n,
-                        f.pr_head_sha.as_deref().unwrap_or("?"), f.pr_is_draft, f.pr_mergeable),
-                    None => println!("  PR: none"),
+                match f.branch_sha {
+                    Some(ref sha) => println!("  Branch: {} (sha={}, draft={}, mergeable={})", f.branch_name, &sha[..8], f.draft, f.mergeable),
+                    None => println!("  Branch: {} (not linked)", f.branch_name),
                 }
                 println!("  CI: green={} collected={} executed={}", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed);
                 println!("  Compliance: {} (sha={})", f.compliance_verdict,
@@ -669,28 +693,28 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Tier 1: Local sync ---
 
-        Commands::SyncBranch { id } => match ps_workflow::sync_branch(db, &id) {
+        Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
-        Commands::RunCi { id } => match ps_workflow::run_ci(db, &id) {
+        Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
-        Commands::SyncCompliance { id } => match ps_workflow::sync_compliance(db, &id) {
+        Commands::SyncCompliance { id } => match forge_workflow::sync_compliance(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
-        Commands::SyncReview { id } => match ps_workflow::sync_review(db, &id) {
+        Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
 
         Commands::SyncAll { id } => {
-            for msg in ps_workflow::sync_all_feature(db, &id) { println!("{}", msg); }
+            for msg in forge_workflow::sync_all_feature(db, &id) { println!("{}", msg); }
             true
         }
 
@@ -699,13 +723,99 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 .filter(|id| !db.features[*id].status.is_done())
                 .cloned().collect();
             for id in &ids {
-                for msg in ps_workflow::sync_all_feature(db, id) { println!("{}", msg); }
+                for msg in forge_workflow::sync_all_feature(db, id) { println!("{}", msg); }
             }
             true
         }
 
-        // --- Tier 2: Selection ---
+        // --- Worktree lifecycle ---
 
+        Commands::EnsureWorktree { id } => {
+            let f = match db.features.get(&id) {
+                Some(f) => f.clone(),
+                None => { println!("Feature {} not found", id); return false; }
+            };
+            let wt_path = format!("../wt-{}", id);
+            let existing = forge_git::git_worktree_list();
+            if existing.iter().any(|(_, b)| b == &f.branch_name) {
+                println!("{}: worktree already exists for branch '{}'", id, f.branch_name);
+                return false;
+            }
+            if forge_git::git_branch_exists(&f.branch_name) {
+                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, "main") {
+                    println!("{}: failed to create worktree", id);
+                    return false;
+                }
+            } else {
+                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, "main") {
+                    println!("{}: failed to create worktree + branch", id);
+                    return false;
+                }
+            }
+            println!("{}: worktree created at {}", id, wt_path);
+            true
+        }
+
+        Commands::FindWorktree { id } => {
+            let f = match db.features.get(&id) {
+                Some(f) => f,
+                None => { println!("Feature {} not found", id); return false; }
+            };
+            let worktrees = forge_git::git_worktree_list();
+            match worktrees.iter().find(|(_, b)| b == &f.branch_name) {
+                Some((path, _)) => println!("{}: {}", id, path),
+                None => println!("{}: no worktree found", id),
+            }
+            false
+        }
+
+        Commands::CleanupWorktrees => {
+            let worktrees = forge_git::git_worktree_list();
+            let mut cleaned = 0;
+            for (path, branch) in &worktrees {
+                let feature_id = db.features.iter()
+                    .find(|(_, f)| &f.branch_name == branch)
+                    .map(|(id, _)| id.clone());
+                match feature_id {
+                    Some(fid) => {
+                        if db.features[&fid].status.is_done()
+                            && forge_git::git_worktree_remove(path)
+                        {
+                            println!("Removed worktree for {} ({})", fid, path);
+                            cleaned += 1;
+                        }
+                    }
+                    None => {
+                        println!("Orphan worktree: {} (branch '{}')", path, branch);
+                    }
+                }
+            }
+            forge_git::git_worktree_prune();
+            println!("Cleaned {} worktrees", cleaned);
+            false
+        }
+
+        Commands::WorktreeStatus => {
+            let worktrees = forge_git::git_worktree_list();
+            if worktrees.is_empty() {
+                println!("No feature worktrees.");
+                return false;
+            }
+            for (path, branch) in &worktrees {
+                let feature_id = db.features.iter()
+                    .find(|(_, f)| &f.branch_name == branch)
+                    .map(|(id, _)| id.as_str())
+                    .unwrap_or("?");
+                let clean = forge_git::run("git", &["-C", path, "status", "--porcelain"]).stdout.is_empty();
+                let head = forge_git::run("git", &["-C", path, "rev-parse", "--short", "HEAD"]).stdout.trim().to_string();
+                let detached = forge_git::run("git", &["-C", path, "symbolic-ref", "HEAD"]).stdout.is_empty();
+                let status = if detached { "DETACHED" } else if clean { "clean" } else { "dirty" };
+                println!("  {} [{}] branch={} head={} {}", path, feature_id, branch, head, status);
+            }
+            false
+        }
+
+        // --- Tier 2: Selection ---
         Commands::SelectNext => {
             match db.select_next() {
                 Some(id) => {
@@ -714,6 +824,20 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                     if let Some(pos) = db.phase_position(&id) { println!("  {}", pos); }
                 }
                 None => println!("No features ready to develop."),
+            }
+            false
+        }
+
+        Commands::SelectBatch { max_speculative } => {
+            let batch = db.select_batch(max_speculative);
+            if batch.is_empty() {
+                println!("No features ready to develop.");
+            } else {
+                for (i, id) in batch.iter().enumerate() {
+                    let f = &db.features[id];
+                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                    println!("  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
+                }
             }
             false
         }
@@ -754,80 +878,164 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 println!("{}: NOT ready — {}", id, reasons.join(", "));
-                println!("Run `project-status sync-all {}` to refresh state.", id);
+                println!("Run `forgectl sync-all {}` to refresh state.", id);
                 return false;
             }
             let branch = match db.features.get(&id) {
                 Some(f) => f.branch_name.clone(),
                 None => { println!("Feature {} not found", id); return false; }
             };
-            let current = ps_git::git_current_branch().unwrap_or_default();
+            let current = forge_git::git_current_branch().unwrap_or_default();
             if current != "main" {
-                let r = ps_git::run("git", &["checkout", "main"]);
+                let r = forge_git::run("git", &["checkout", "main"]);
                 if !r.exit_ok { println!("Failed to checkout main: {}", r.stderr); return false; }
             }
-            let r = ps_git::run("git", &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)]);
+            let r = forge_git::run("git", &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)]);
             if !r.exit_ok {
                 println!("Merge failed: {}", r.stderr);
-                if current != "main" { let _ = ps_git::run("git", &["checkout", &current]); }
+                if current != "main" { let _ = forge_git::run("git", &["checkout", &current]); }
                 return false;
             }
             if let Some(f) = db.features.get_mut(&id) {
                 f.status = FeatureStatus::Merged;
             }
-            let _ = ps_git::run("git", &["branch", "-d", &branch]);
+            let _ = forge_git::run("git", &["branch", "-d", &branch]);
             println!("Merged {} ({}) into main. Branch deleted.", id, branch);
             true
         }
 
-        Commands::RegisterFeature { id } => {
-            let issues: Vec<String> = {
-                let f = match db.features.get(&id) {
-                    Some(f) => f.clone(),
-                    None => { println!("Feature {} not found", id); return false; }
-                };
-                let mut errs = Vec::new();
-                if f.risk == 0 || f.risk > 10 { errs.push(format!("risk {} out of range", f.risk)); }
-                for dep in &f.dependencies {
-                    if !db.features.contains_key(dep) { errs.push(format!("dependency '{}' not found", dep)); }
-                }
-                errs
-            };
-            if !issues.is_empty() {
-                for i in &issues { println!("  {}", i); }
-                return false;
+        Commands::ValidateFeature { id } => {
+            let issues = db.validate_feature(&id);
+            if issues.is_empty() {
+                println!("{}: validated OK", id);
+            } else {
+                for i in &issues { println!("  {}: {}", id, i); }
             }
-            println!("Feature {} validated OK", id);
             false
         }
+
+        // --- Priority management ---
+
+        Commands::Bump { id } => match db.bump_to_soonest(&id) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
+
+        Commands::BumpNow { id } => match db.bump_now(&id) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
+
+        Commands::ClearBumpNow { id } => {
+            db.clear_bump_now(&id);
+            println!("{}: bump_now cleared", id);
+            true
+        }
+
+        // --- Adhoc work ---
+
+        Commands::AdhocStart { id, branch } => match db.adhoc_start(&id, &branch) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
+
+        Commands::AdhocStatus => {
+            let adhoc: Vec<&Feature> = db.features.values().filter(|f| f.adhoc).collect();
+            if adhoc.is_empty() {
+                println!("No adhoc features.");
+            } else {
+                for f in &adhoc {
+                    println!("{} [{}] {} branch={}", f.id, f.status, f.problem, f.branch_name);
+                }
+            }
+            false
+        }
+
+        Commands::AdhocIntegrate { id, phase } => match db.adhoc_integrate(&id, &phase) {
+            Ok(msg) => { println!("{}", msg); true }
+            Err(e) => { println!("Error: {}", e); false }
+        },
 
         // --- Tier 4: Auto loop ---
 
         Commands::Tick => {
+            // Phase 1: Cleanup — remove worktrees for merged features
+            let worktrees = forge_git::git_worktree_list();
+            let mut cleaned = 0;
+            for (path, branch) in &worktrees {
+                let feature_id = db.features.iter()
+                    .find(|(_, f)| &f.branch_name == branch)
+                    .map(|(id, _)| id.clone());
+                if let Some(fid) = feature_id {
+                    if db.features[&fid].status.is_done()
+                        && forge_git::git_worktree_remove(path)
+                    {
+                        cleaned += 1;
+                    }
+                }
+            }
+            if cleaned > 0 {
+                forge_git::git_worktree_prune();
+                println!("Cleaned {} stale worktrees.", cleaned);
+            }
+
+            // Phase 2: Sync all non-terminal features
             let ids: Vec<String> = db.features.keys()
                 .filter(|id| !db.features[*id].status.is_done())
                 .cloned().collect();
 
-            println!("Syncing {} features...", ids.len());
-            for id in &ids {
-                for msg in ps_workflow::sync_all_feature(db, id) { println!("  {}", msg); }
+            if !ids.is_empty() {
+                println!("Syncing {} features...", ids.len());
+                for id in &ids {
+                    for msg in forge_workflow::sync_all_feature(db, id) { println!("  {}", msg); }
+                }
             }
 
-            match db.select_next() {
-                Some(id) => {
-                    let f = &db.features[&id];
-                    println!("\nNext: {} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
-                }
-                None => {
-                    println!("\nNo features ready to develop.");
-                    let stalled: Vec<&String> = db.features.keys()
-                        .filter(|id| !db.features[*id].ci_checks_green && db.features[*id].pr_head_sha.is_some())
-                        .collect();
-                    if !stalled.is_empty() {
-                        println!("Stalled (CI red):");
-                        for id in &stalled { println!("  {}", id); }
+            // Phase 3: Select — primary + speculative
+            let batch = db.select_batch(2);
+            if batch.is_empty() {
+                // Phase 6: Idle — suggest what to unblock
+                println!("\nNo features ready to develop.");
+                let open: Vec<(&String, &Feature)> = db.features.iter()
+                    .filter(|(_, f)| !f.status.is_done())
+                    .collect();
+                if open.is_empty() {
+                    println!("All features done.");
+                } else {
+                    let mut blocked_features: Vec<(&String, Vec<&String>)> = Vec::new();
+                    for (id, f) in &open {
+                        let missing: Vec<&String> = f.dependencies.iter()
+                            .filter(|dep| db.features.get(*dep).is_none_or(|d| !d.status.is_done()))
+                            .collect();
+                        if !missing.is_empty() {
+                            blocked_features.push((id, missing));
+                        }
+                    }
+                    if !blocked_features.is_empty() {
+                        println!("Blocked features:");
+                        for (id, deps) in &blocked_features {
+                            let names: Vec<&str> = deps.iter().map(|d| d.as_str()).collect();
+                            println!("  {} waiting on: {}", id, names.join(", "));
+                        }
                     }
                 }
+            } else {
+                // Phase 4: Dispatch — report what to work on
+                for (i, id) in batch.iter().enumerate() {
+                    let f = &db.features[id];
+                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                    println!("\n  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
+                    if let Some(pos) = db.phase_position(id) { println!("    {}", pos); }
+                    let reasons = db.check_merge_ready(id);
+                    if !reasons.is_empty() {
+                        println!("    merge-blocked: {}", reasons.join(", "));
+                    } else {
+                        println!("    READY TO MERGE");
+                    }
+                    db.record_select(id);
+                }
+                // Phase 5: Compact — agent handles commit/push
+                println!("\nAgent: commit, push, then run `forgectl sync-all <id>`.");
             }
             true
         }
@@ -848,12 +1056,12 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             let stalled: Vec<String> = db.features.keys()
                 .filter(|id| {
                     let f = &db.features[*id];
-                    !f.status.is_done() && !f.ci_checks_green && f.pr_head_sha.is_some()
+                    !f.status.is_done() && !f.ci_checks_green && f.branch_sha.is_some()
                 })
                 .cloned().collect();
             if stalled.is_empty() { println!("No stalled features."); return false; }
             for id in &stalled {
-                match ps_workflow::run_ci(db, id) {
+                match forge_workflow::run_ci(db, id) {
                     Ok(msg) => println!("  {}", msg),
                     Err(e) => println!("  {} error: {}", id, e),
                 }
@@ -863,35 +1071,47 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         Commands::Remediate { id } => {
             let reasons = db.check_merge_ready(&id);
-            if reasons.is_empty() { println!("{}: already ready", id); return false; }
+            if reasons.is_empty() {
+                println!("{}: already ready", id);
+                db.clear_remediation(&id);
+                return false;
+            }
+            let max_attempts = 3;
+            let attempts = db.remediation_attempts(&id);
+            if attempts >= max_attempts {
+                println!("{}: max remediation attempts ({}) reached, needs human intervention", id, max_attempts);
+                return false;
+            }
+            println!("{}: remediation attempt {}/{}", id, attempts + 1, max_attempts);
             for reason in &reasons {
                 match *reason {
                     "checks-not-green" => {
-                        println!("  {} remediation: re-running CI...", id);
-                        if let Ok(msg) = ps_workflow::run_ci(db, &id) { println!("    {}", msg); }
+                        println!("  re-running CI...");
+                        if let Ok(msg) = forge_workflow::run_ci(db, &id) { println!("    {}", msg); }
                     }
                     "compliance-stale" | "compliance-fail" => {
-                        println!("  {} remediation: re-running compliance...", id);
-                        if let Ok(msg) = ps_workflow::sync_compliance(db, &id) { println!("    {}", msg); }
+                        println!("  re-running compliance...");
+                        if let Ok(msg) = forge_workflow::sync_compliance(db, &id) { println!("    {}", msg); }
                     }
                     "review-stale" | "review-fail" => {
-                        println!("  {} remediation: re-running review...", id);
-                        if let Ok(msg) = ps_workflow::sync_review(db, &id) { println!("    {}", msg); }
+                        println!("  re-running review...");
+                        if let Ok(msg) = forge_workflow::sync_review(db, &id) { println!("    {}", msg); }
                     }
-                    "pr-not-mergeable" => {
-                        println!("  {} remediation: attempting rebase...", id);
+                    "branch-not-mergeable" | "branch-behind" => {
+                        println!("  attempting rebase...");
                         let f = match db.features.get(&id) { Some(f) => f, None => continue };
                         let branch = f.branch_name.clone();
-                        let r = ps_git::run("git", &["checkout", &branch]);
+                        let r = forge_git::run("git", &["checkout", &branch]);
                         if r.exit_ok {
-                            let r2 = ps_git::run("git", &["rebase", "main"]);
-                            if !r2.exit_ok { let _ = ps_git::run("git", &["rebase", "--abort"]); }
-                            let _ = ps_git::run("git", &["checkout", "main"]);
+                            let r2 = forge_git::run("git", &["rebase", "main"]);
+                            if !r2.exit_ok { let _ = forge_git::run("git", &["rebase", "--abort"]); }
+                            let _ = forge_git::run("git", &["checkout", "main"]);
                         }
                     }
-                    _ => println!("  {} no auto-remediation for: {}", id, reason),
+                    _ => println!("  no auto-remediation for: {}", reason),
                 }
             }
+            db.record_remediation(&id);
             true
         }
 
@@ -989,7 +1209,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 // --- Shell ---
 
 fn run_shell(db: &mut Database, db_path: &Path) {
-    println!("project-status shell. Type 'help' for commands, 'exit' to quit.");
+    println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
     let stdin = std::io::stdin();
     let mut line = String::new();
     loop {
@@ -1008,7 +1228,7 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("Commands:");
                     println!("  add-feature <id> <problem> <branch> [opts]");
                     println!("  set-status <id> <status>");
-                    println!("  set-pr <id> --number N --sha <sha>");
+                    println!("  set-branch <id> --sha <sha>");
                     println!("  set-ci <id> [--green] [--collected N] [--executed N]");
                     println!("  set-compliance <id> <verdict>");
                     println!("  set-review <id> <verdict>");
@@ -1042,8 +1262,11 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  check-phase-complete <id> / check-release-ready <id>");
                     println!("  sync-branch <id> / run-ci <id> / sync-compliance <id>");
                     println!("  sync-review <id> / sync-all <id> / sync-all-features");
-                    println!("  select-next / plan-position <id> / status-summary");
-                    println!("  merge-feature <id> / register-feature <id>");
+                    println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");
+                    println!("  select-next / select-batch [--max-spec N] / plan-position <id> / status-summary");
+                    println!("  merge-feature <id> / validate-feature <id>");
+                    println!("  bump <id> / bump-now <id> / clear-bump-now <id>");
+                    println!("  adhoc-start <id> --branch <branch> / adhoc-status / adhoc-integrate <id> --phase <phase>");
                     println!("  tick / auto-loop [--max N] / retry-stalled");
                     println!("  remediate <id> / idle-work");
                     println!("  audit-features / audit-phases / audit-gates");
@@ -1056,7 +1279,7 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     None => { println!("Invalid quoting"); continue; }
                 };
                 match Cli::try_parse_from(
-                    std::iter::once("project-status".to_string())
+                    std::iter::once("forgectl".to_string())
                         .chain(["--db".to_string(), db_path.display().to_string()])
                         .chain(args),
                 ) {
@@ -1108,7 +1331,8 @@ mod tests {
             agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
             parallel_group: None, kind: FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
-            pr_number: None, pr_head_sha: None, pr_is_draft: true, pr_mergeable: false,
+            branch_sha: None, draft: true, mergeable: false, branch_behind: false,
+            adhoc: false, bumped_now: false,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None,
@@ -1148,12 +1372,12 @@ mod tests {
     }
 
     #[test]
-    fn cmd_set_pr_resets_draft() {
+    fn cmd_set_branch_resets_draft() {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetPr {
-            id: "a".to_string(), number: 42, sha: "abc123".to_string(),
+        execute_command(&mut db, Commands::SetBranch {
+            id: "a".to_string(), sha: "abc123".to_string(),
         });
-        assert!(!db.features["a"].pr_is_draft);
+        assert!(!db.features["a"].draft);
     }
 
     #[test]
@@ -1259,4 +1483,104 @@ mod tests {
         execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() });
         assert_eq!(db.compliance_command, "make lint");
     }
+
+    #[test]
+    fn cmd_add_feature_rejects_duplicate() {
+        let mut db = Database::new();
+        execute_command(&mut db, Commands::AddFeature {
+            id: "a".to_string(), problem: "p".to_string(), branch_name: "b".to_string(),
+            status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
+            test_plan: vec!["t".to_string()], agent_handoff: String::new(),
+            kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
+        });
+        let dirty = execute_command(&mut db, Commands::AddFeature {
+            id: "a".to_string(), problem: "p2".to_string(), branch_name: "b2".to_string(),
+            status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
+            test_plan: vec!["t".to_string()], agent_handoff: String::new(),
+            kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
+        });
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn cmd_validate_feature_catches_missing_deps() {
+        let mut db = Database::new();
+        let mut a = make_feature("a"); a.dependencies = vec!["missing".to_string()];
+        db.add_feature(a);
+        let dirty = execute_command(&mut db, Commands::ValidateFeature { id: "a".to_string() });
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn cmd_bump_to_soonest() {
+        let mut db = Database::new();
+        db.add_phase_simple("phase1", "P1");
+        db.add_phase_simple("phase2", "P2");
+        db.add_phase_simple("phase3", "P3");
+        let mut f = make_feature("feat1");
+        f.parallel_safe = true;
+        f.risk = 3;
+        db.add_feature(f);
+        db.assign_feature("feat1", "phase3").unwrap();
+        let result = db.bump_to_soonest("feat1");
+        assert!(result.is_ok());
+        assert!(result.unwrap().contains("phase1"));
+    }
+
+    #[test]
+    fn cmd_bump_now() {
+        let mut db = Database::new();
+        let f = make_feature("feat1");
+        db.add_feature(f);
+        let result = db.bump_now("feat1");
+        assert!(result.is_ok());
+        assert!(db.features["feat1"].bumped_now);
+    }
+
+    #[test]
+    fn cmd_select_batch_picks_bumped_now() {
+        let mut db = Database::new();
+        db.add_phase_simple("phase1", "P1");
+        let mut f = make_feature("feat1");
+        f.parallel_safe = true;
+        db.add_feature(f);
+        db.assign_feature("feat1", "phase1").unwrap();
+        db.bump_now("feat1").unwrap();
+        let batch = db.select_batch(2);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0], "feat1");
+    }
+
+    #[test]
+    fn cmd_adhoc_start_and_integrate() {
+        let mut db = Database::new();
+        let result = db.adhoc_start("adhoc1", "feature/adhoc-test");
+        assert!(result.is_ok());
+        assert!(db.features["adhoc1"].adhoc);
+        assert_eq!(db.features["adhoc1"].branch_name, "feature/adhoc-test");
+        db.add_phase_simple("phase1", "P1");
+        let result = db.adhoc_integrate("adhoc1", "phase1");
+        assert!(result.is_ok());
+        assert!(!db.features["adhoc1"].adhoc);
+        assert!(db.phases["phase1"].feature_ids.contains(&"adhoc1".to_string()));
+    }
+
+    #[test]
+    fn cmd_adhoc_integrate_rejects_non_adhoc() {
+        let mut db = Database::new();
+        let f = make_feature("feat1");
+        db.add_feature(f);
+        db.add_phase_simple("phase1", "P1");
+        let result = db.adhoc_integrate("feat1", "phase1");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cmd_adhoc_start_rejects_duplicate() {
+        let mut db = Database::new();
+        db.adhoc_start("feat1", "feature/test").unwrap();
+        let result = db.adhoc_start("feat1", "feature/test");
+        assert!(result.is_err());
+    }
+
 }
