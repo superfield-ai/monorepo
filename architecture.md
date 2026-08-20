@@ -695,39 +695,49 @@ Three of these were previously unsatisfiable, so **no feature could ever merge**
 
 ## Sandboxing
 
-Agents are given a shell and told to edit a repository, so they run under an OS-level wrapper. **Running unconfined requires an explicit `--no-sandbox`**; with no policy configured, `work` and `loop` refuse to start.
+Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined requires an explicit `--no-sandbox`**; with no image configured, `work` and `loop` refuse to start.
 
 ```
-workctl sandbox preset                        # list policies, with availability
-workctl sandbox preset bubblewrap             # adopt one
-workctl sandbox preset docker --image my-agent
-workctl sandbox set --wrapper=<argv> [--image X]   # custom
-workctl sandbox show [--workdir <dir>]        # see what it expands to
+workctl sandbox set --image my-agent          # image containing the agent CLI
+workctl sandbox set --image my-agent --arg=--network=none --arg=--memory=2g
+workctl sandbox show [--workdir <dir>]        # see the docker command it builds
 workctl sandbox clear
 ```
 
-The wrapper is a user-configured argv, like the CI command — the right mechanism differs per host. It must contain exactly one `{cmd}`, where the vendor command and its arguments are spliced in; `{workdir}`, `{gitdir}`, and `{image}` are substituted per invocation.
+### Why Docker only
 
-| Policy | Shape | Trade-off |
-|---|---|---|
-| `bubblewrap` | Host filesystem, read-only except the worktree and its git dir | Agent CLI stays on the host. Needs `bwrap`. |
-| `docker` | Container, worktree and git dir mounted | Stronger, but the image must contain the agent CLI — a host-installed binary will not run in a stock image. |
+Docker is the sole mechanism, deliberately. This project already runs CI and compliance commands in containers, so it is the established convention here, and one mechanism that is actually exercised beats several that are not. There is no bubblewrap or per-host wrapper option to keep working.
 
-`{gitdir}` matters: a worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there, so a sandbox binding only the worktree would let an agent edit files but never commit. It is resolved with `git rev-parse --git-common-dir`.
+The cost is real and worth stating: **the image must contain the agent CLI.** A host-installed `claude` or `opencode` will not run inside a stock image — it needs its runtime, its `node_modules`, and its credentials. Building that image is a prerequisite for using a real agent under confinement, not an optional extra.
 
-Network is deliberately left intact — agents call model APIs.
+### What gets mounted
+
+```
+docker run --rm -i \
+  -v <worktree>:<worktree> \
+  -v <gitdir>:<gitdir> \
+  -w <worktree> \
+  [extra --arg flags] <image> <agent command>
+```
+
+Only the worktree and the shared git directory are mounted; nothing else of the host is visible.
+
+**The git directory is not optional.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there, so mounting only the worktree would let an agent edit files but never commit. It is resolved with `git rev-parse --git-common-dir`.
+
+Network is left intact by default — agents call model APIs. Add `--arg=--network=none` for flows that do not need it.
 
 ### Verified containment
 
-A hostile vendor that writes to an absolute path in the main checkout:
+A hostile vendor writing to an absolute path in the main checkout:
 
 | Run | Result |
 |---|---|
+| No image configured | **Refused to start** |
 | `--no-sandbox` | **Escaped** — the protected file was overwritten |
-| Under the `docker` policy | Host file **untouched**; the agent's write landed in the container's ephemeral layer, so it even reported success |
-| Under the `docker` policy, legitimate write | **Persisted** to the host worktree |
+| Under the sandbox | Host file **untouched**. The write hit the container's ephemeral layer, so the agent reported success while changing nothing. |
+| Under the sandbox, legitimate write | **Persisted** to the host worktree |
 
-That middle row is the important one: containment must not depend on the agent cooperating or noticing.
+The third row is the important one: containment must not depend on the agent cooperating, or even noticing.
 
 ## Supervisor
 

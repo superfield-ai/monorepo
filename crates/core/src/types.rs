@@ -154,22 +154,25 @@ pub struct FlowExecution {
 ///
 /// A working directory says where an agent *starts*; it has a shell and can
 /// write anywhere it has permission to. Confinement has to come from the OS, so
-/// the vendor runs under a wrapper command. The wrapper is user-configured
-/// rather than hardcoded, matching how the CI command works — the right
-/// mechanism differs per host (bubblewrap, a container, something site-specific).
+/// the vendor runs inside a container.
+///
+/// Docker is the only mechanism, deliberately. This project already runs CI and
+/// compliance commands in containers, so it is the convention here, and one
+/// mechanism that is actually exercised beats several that are not.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxConfig {
-    /// Wrapper argv. Supports `{workdir}`, `{gitdir}`, and `{image}`
-    /// placeholders, and must contain exactly one `{cmd}` token, which is
-    /// replaced by the vendor command and its arguments.
-    pub wrapper: Vec<String>,
-    /// Container image, substituted for `{image}` in the wrapper.
+    /// Image the agent runs in. It must contain the agent CLI — a
+    /// host-installed binary will not run inside a stock image. Empty means no
+    /// sandbox is configured.
     pub image: String,
+    /// Extra flags for `docker run`, inserted before the image. Use for
+    /// resource limits, `--network none`, credential mounts, and the like.
+    pub docker_args: Vec<String>,
 }
 
 impl SandboxConfig {
     pub fn is_configured(&self) -> bool {
-        !self.wrapper.is_empty()
+        !self.image.is_empty()
     }
 }
 

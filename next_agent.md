@@ -165,35 +165,28 @@ Verified live: with worktrees the loop advanced a feature (new SHA), correctly f
 
 **Current totals**: 174 tests, clippy warning-free.
 
-## Ninth session: enforced sandboxing
+## Ninth session: enforced sandboxing (Docker only)
 
-33. **Agents now run under an OS-level sandbox, and refuse to run without one.** `work` and `loop` stop with instructions unless a policy is configured or `--no-sandbox` is passed explicitly. Unconfined is an opt-out, never a fallback.
+33. **Agents run inside a container, and refuse to run without one.** `work` and `loop` stop with instructions unless an image is configured or `--no-sandbox` is passed explicitly. Unconfined is an opt-out, never a fallback.
 
-34. **The wrapper is user-configured**, like the CI command — the right mechanism differs per host. It must contain one `{cmd}` (where the vendor command is spliced); `{workdir}`, `{gitdir}`, `{image}` are substituted per invocation. Built-ins: `bubblewrap` (host filesystem, read-only except the worktree — agent CLI stays local) and `docker` (stronger, but the image must contain the agent CLI). `workctl sandbox preset` reports which are actually on PATH.
+34. **Docker is the only mechanism, by decision.** An earlier version also offered bubblewrap and a generic user-configured wrapper; both were removed. The project already runs CI and compliance commands in containers, so containers are the convention here, and one exercised mechanism beats several unexercised ones. `SandboxConfig` is now just `{ image, docker_args }`.
 
-35. **`{gitdir}` is not optional.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there — a sandbox binding only the worktree lets an agent edit files but never commit. Resolved via `git rev-parse --git-common-dir`.
+35. **The git directory is mounted alongside the worktree.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there — mounting only the worktree lets an agent edit files but never commit. Resolved via `git rev-parse --git-common-dir`.
 
 **Containment verified against a hostile vendor** writing to an absolute path in the main checkout:
+- no image configured → refused to start
 - `--no-sandbox` → escaped, protected file overwritten
-- under `docker` → host file untouched; the write hit the container's ephemeral layer, so the agent even reported success
-- under `docker`, legitimate write → persisted to the host worktree
+- under the sandbox → host file untouched; the write hit the container's ephemeral layer, so the agent reported success while changing nothing
+- under the sandbox, legitimate write → persisted to the host worktree
 
-That middle result is the point: containment does not depend on the agent cooperating or noticing.
+That third result is the point: containment does not depend on the agent cooperating or noticing.
 
-**Current totals**: 179 tests, clippy warning-free. SCHEMA_VERSION is now 2.
+**Current totals**: 181 tests, clippy warning-free. SCHEMA_VERSION is now 3.
 
 ## Known remaining work
 
-- **This machine has no `bwrap` and blocks user namespaces** (`uid_map: Operation not permitted`), so the bubblewrap policy is untested here — only its wrapper construction is. Docker was used for the live containment proof.
-- **The docker policy needs an image containing the agent CLI.** None is provided. Someone should build one (agent CLI + git + language runtime) and document it, or the policy is only usable by people who roll their own.
-- **Antigravity has no preset.** Its headless invocation was never confirmed and guessing would produce a spawn failure. Not installed on this machine.
-- **`codex` needs a success-path check** once the account has credits — confirm stdout carries only the final message.
-- **`forgectl add-feature --acceptance-criteria` still splits on commas**, silently mangling any criterion containing one. `set-criteria` (added this session) avoids it with repeated `--criterion` flags; `add-feature` was left alone to avoid breaking its interface, but it remains a trap.
-- **`workctl run` still supervises only the forge's own tick**, not `workctl loop`. Now that `loop --merge` closes the cycle, pointing the supervisor at it would give a restartable autonomous system.
-- **No streaming.** `flow auto` blocks until a vendor exits, so a long agent run shows nothing until it finishes. Claude Code's `--output-format stream-json` would allow live progress.
-- **No signal handler in the supervisor.** Relies on process-group sharing for Ctrl+C; a SIGKILL'd supervisor orphans its child. A real handler needs a signal crate, which conflicts with the no-system-dependencies constraint — worth revisiting if that constraint softens.
-- **`memory_limit_bytes` is not enforced.** Needs `setrlimit`/cgroups, i.e. `libc`. The field round-trips but does nothing.
-- `crates/flow/src/types.rs` still has `parsed: Option<serde_json::Value>`. Currently **safe** — those types are in-memory only and never bincode-persisted — but a loaded gun if anyone persists them later.
+- **No agent image exists.** This is now the blocker for using a real agent under confinement: a host-installed `claude`/`opencode` will not run in a stock image, so someone must build one (agent CLI + its runtime + git + credential handling) and document it. The containment proofs above used `alpine` with a shell standing in for an agent. Note the same image could serve both the sandbox and the CI/compliance commands.
+- **Credentials are not passed into the container.** A real agent needs its API key or OAuth token. Decide whether that is an env var, a mounted config directory, or a credential helper — and remember anything mounted is reachable by the agent.
 
 ## Important constraints
 

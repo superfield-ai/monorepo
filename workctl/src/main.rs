@@ -261,23 +261,17 @@ enum OutputMode {
 
 #[derive(Subcommand)]
 enum SandboxCommands {
-    /// Adopt a built-in policy; omit the id to list them
-    Preset {
-        id: Option<String>,
-        /// Container image, for policies that need one
-        #[arg(long)]
-        image: Option<String>,
-    },
-    /// Set a custom wrapper. Must contain {cmd}; may use {workdir}/{gitdir}/{image}
+    /// Set the container image agents run in
     Set {
-        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
-        wrapper: Vec<String>,
+        /// Image containing the agent CLI
         #[arg(long)]
-        image: Option<String>,
+        image: String,
+        /// Extra `docker run` flag, repeatable (e.g. --arg=--network=none)
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        docker_args: Vec<String>,
     },
-    /// Show the current policy, and what it expands to for a directory
+    /// Show the policy, and the command it expands to for a directory
     Show {
-        /// Expand placeholders against this directory
         #[arg(long)]
         workdir: Option<PathBuf>,
     },
@@ -774,80 +768,46 @@ struct WorkArgs {
 }
 
 // --- Sandboxing ---
+//
+// Docker is the only mechanism, deliberately. This project already runs CI and
+// compliance commands in containers, so it is the established convention, and
+// one mechanism that is actually exercised beats several that are not.
 
-/// Built-in sandbox policies. `{cmd}` is where the vendor command goes.
+/// Build the `docker run` argv that confines one agent invocation.
 ///
-/// bubblewrap keeps the agent on the host filesystem — the right shape when the
-/// agent CLI is installed locally — while making everything but the worktree
-/// read-only. Docker gives stronger isolation but needs an image that already
-/// contains the agent CLI, since the host binary will not run inside it.
-const SANDBOX_PRESETS: &[(&str, &[&str], &str)] = &[
-    (
-        "bubblewrap",
-        &[
-            "bwrap",
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/run",
-            "--bind", "/tmp", "/tmp",
-            // The worktree is the only part of the checkout that may change.
-            "--bind", "{workdir}", "{workdir}",
-            // A worktree's .git is a file pointing into the main repo, and git
-            // writes refs and objects there, so committing needs it writable.
-            "--bind", "{gitdir}", "{gitdir}",
-            "--chdir", "{workdir}",
-            "--", "{cmd}",
-        ],
-        "Host filesystem, read-only except the worktree and its git dir. \
-         Needs `bwrap` on PATH. Network is left intact — agents call model APIs.",
-    ),
-    (
-        "docker",
-        &[
-            "docker", "run", "--rm", "-i",
-            "-v", "{workdir}:{workdir}",
-            "-v", "{gitdir}:{gitdir}",
-            "-w", "{workdir}",
-            "{image}",
-            "{cmd}",
-        ],
-        "Container isolation. Requires --image with the agent CLI already \
-         installed; a host-installed binary will not run inside a stock image.",
-    ),
-];
-
-/// Fill in a sandbox wrapper's placeholders for one invocation.
-///
-/// `{cmd}` is deliberately left in place — `forge_agent::apply_sandbox` splices
-/// the vendor command there once the argument list is known.
-fn resolve_sandbox(
+/// The result ends with `{cmd}`, which `forge_agent` replaces with the vendor
+/// command and its arguments.
+fn docker_wrapper(
     config: &forge_core::SandboxConfig,
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
+    if config.image.is_empty() {
+        return Err("no sandbox image configured".to_string());
+    }
     let workdir = workdir.canonicalize()
         .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?;
     let workdir = workdir.display().to_string();
 
-    let needs_gitdir = config.wrapper.iter().any(|w| w.contains("{gitdir}"));
-    let gitdir = if needs_gitdir { git_common_dir(&workdir)? } else { String::new() };
+    // A worktree's .git is a file pointing into the main repo, and git writes
+    // refs and objects there. Mounting only the worktree would let an agent edit
+    // files but never commit.
+    let gitdir = git_common_dir(&workdir)?;
 
-    if config.wrapper.iter().any(|w| w.contains("{image}")) && config.image.is_empty() {
-        return Err("this sandbox needs an image: workctl sandbox set ... --image <name>".to_string());
-    }
-
-    Ok(config.wrapper.iter()
-        .map(|part| part
-            .replace("{workdir}", &workdir)
-            .replace("{gitdir}", &gitdir)
-            .replace("{image}", &config.image))
-        .collect())
+    let mut argv: Vec<String> = vec![
+        "docker".into(), "run".into(), "--rm".into(),
+        // The prompt may arrive on stdin, so keep it open.
+        "-i".into(),
+        "-v".into(), format!("{}:{}", workdir, workdir),
+        "-v".into(), format!("{}:{}", gitdir, gitdir),
+        "-w".into(), workdir,
+    ];
+    argv.extend(config.docker_args.iter().cloned());
+    argv.push(config.image.clone());
+    argv.push(forge_agent::CMD_PLACEHOLDER.to_string());
+    Ok(argv)
 }
 
 /// The shared git directory backing a worktree.
-///
-/// A worktree's `.git` is a file pointing into the main repo, so a sandbox that
-/// bound only the worktree would let the agent edit files but never commit.
 fn git_common_dir(workdir: &str) -> Result<String, String> {
     let out = std::process::Command::new("git")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -865,7 +825,7 @@ fn git_common_dir(workdir: &str) -> Result<String, String> {
     Ok(dir)
 }
 
-/// Decide the sandbox for a run, refusing to proceed unsandboxed by default.
+/// Decide the sandbox for a run, refusing to proceed unconfined by default.
 ///
 /// Agents are given a shell and told to edit a repository. Running one with no
 /// confinement is a deliberate choice, not something to fall into because a
@@ -881,16 +841,15 @@ fn sandbox_for(
         }
         return Err(
             "no sandbox configured, and agents are not run unconfined by default.\n\
-             Set one up:   workctl sandbox preset bubblewrap\n\
-             See options:  workctl sandbox preset\n\
-             Override:     pass --no-sandbox (the agent may write anywhere you can)"
+             Set one up:  workctl sandbox set --image <image-with-the-agent-cli>\n\
+             Override:    pass --no-sandbox (the agent may write anywhere you can)"
                 .to_string(),
         );
     }
     let Some(workdir) = workdir else {
         return Err("a sandbox needs a working directory; --no-worktree cannot be sandboxed".to_string());
     };
-    resolve_sandbox(&db.sandbox, workdir).map(Some)
+    docker_wrapper(&db.sandbox, workdir).map(Some)
 }
 
 // --- Parallel batch execution ---
@@ -1606,64 +1565,30 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
 
 fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
     match command {
-        SandboxCommands::Preset { id, image } => {
-            let Some(id) = id else {
-                println!("Available sandbox policies:\n");
-                for (name, wrapper, note) in SANDBOX_PRESETS {
-                    let available = std::process::Command::new(wrapper[0])
-                        .arg("--version")
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    println!("  {:<12} [{}] {}", name,
-                        if available { "available" } else { "NOT ON PATH" }, wrapper[0]);
-                    println!("               {}\n", note);
-                }
-                println!("Adopt one with: workctl sandbox preset <id> [--image <name>]");
-                return false;
-            };
-            let Some((_, wrapper, note)) = SANDBOX_PRESETS.iter().find(|(n, _, _)| *n == id) else {
-                println!("Unknown policy: {}. Run `workctl sandbox preset` to list them.", id);
-                return false;
-            };
-            db.sandbox = forge_core::SandboxConfig {
-                wrapper: wrapper.iter().map(|s| s.to_string()).collect(),
-                image: image.unwrap_or_default(),
-            };
-            println!("Sandbox policy set: {}", id);
-            println!("  {}", note);
-            if db.sandbox.wrapper.iter().any(|w| w.contains("{image}")) && db.sandbox.image.is_empty() {
-                println!("\n  This policy needs an image: workctl sandbox preset {} --image <name>", id);
+        SandboxCommands::Set { image, docker_args } => {
+            db.sandbox = forge_core::SandboxConfig { image, docker_args };
+            println!("Sandbox image: {}", db.sandbox.image);
+            if !db.sandbox.docker_args.is_empty() {
+                println!("Extra flags:   {}", db.sandbox.docker_args.join(" "));
             }
-            true
-        }
-
-        SandboxCommands::Set { wrapper, image } => {
-            if !wrapper.iter().any(|w| w.contains(forge_agent::CMD_PLACEHOLDER)) {
-                println!("Error: the wrapper must contain {} — the point where the agent command goes.",
-                    forge_agent::CMD_PLACEHOLDER);
-                return false;
-            }
-            db.sandbox = forge_core::SandboxConfig { wrapper, image: image.unwrap_or_default() };
-            println!("Sandbox policy set: {}", db.sandbox.wrapper.join(" "));
+            println!("\nThe image must contain the agent CLI — a host-installed binary");
+            println!("will not run inside a stock image.");
             true
         }
 
         SandboxCommands::Show { workdir } => {
             if !db.sandbox.is_configured() {
-                println!("No sandbox configured. Agents will refuse to run without --no-sandbox.");
-                println!("Set one up: workctl sandbox preset");
+                println!("No sandbox configured. Agents refuse to run without --no-sandbox.");
+                println!("Set one up: workctl sandbox set --image <image-with-the-agent-cli>");
                 return false;
             }
-            println!("Wrapper: {}", db.sandbox.wrapper.join(" "));
-            if !db.sandbox.image.is_empty() {
-                println!("Image:   {}", db.sandbox.image);
+            println!("Image:       {}", db.sandbox.image);
+            if !db.sandbox.docker_args.is_empty() {
+                println!("Extra flags: {}", db.sandbox.docker_args.join(" "));
             }
             if let Some(dir) = workdir {
-                match resolve_sandbox(&db.sandbox, &dir) {
-                    Ok(resolved) => println!("\nFor {}:\n  {}", dir.display(), resolved.join(" ")),
+                match docker_wrapper(&db.sandbox, &dir) {
+                    Ok(argv) => println!("\nFor {}:\n  {}", dir.display(), argv.join(" ")),
                     Err(e) => println!("\nCannot expand for {}: {}", dir.display(), e),
                 }
             }
@@ -1672,7 +1597,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
 
         SandboxCommands::Clear => {
             db.sandbox = forge_core::SandboxConfig::default();
-            println!("Sandbox policy cleared. Agents now refuse to run without --no-sandbox.");
+            println!("Sandbox cleared. Agents now refuse to run without --no-sandbox.");
             true
         }
     }
@@ -2553,7 +2478,11 @@ steps:
 
     // --- Sandbox enforcement ---
 
-    /// The core guarantee: with no policy configured, an agent does not run.
+    fn docker_sandbox(image: &str) -> forge_core::SandboxConfig {
+        forge_core::SandboxConfig { image: image.into(), docker_args: Vec::new() }
+    }
+
+    /// The core guarantee: with no image configured, an agent does not run.
     #[test]
     fn agents_refuse_to_run_unconfined_by_default() {
         let db = Database::new();
@@ -2573,94 +2502,78 @@ steps:
     #[test]
     fn a_configured_sandbox_needs_a_working_directory() {
         let mut db = Database::new();
-        db.sandbox = forge_core::SandboxConfig {
-            wrapper: vec!["wrap".into(), "{cmd}".into()],
-            image: String::new(),
-        };
+        db.sandbox = docker_sandbox("agent:1");
         let err = sandbox_for(&db, None, false).unwrap_err();
         assert!(err.contains("--no-worktree cannot be sandboxed"), "got: {}", err);
     }
 
-    #[test]
-    fn resolve_substitutes_the_working_directory() {
-        let dir = std::env::temp_dir().join("workctl-sandbox-resolve-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    /// Build a git repo with a worktree, and return (repo, worktree).
+    fn repo_with_worktree(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |dir: &Path, script: &str| {
+            let out = std::process::Command::new("sh").args(["-c", script])
+                .current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{}: {}", script, String::from_utf8_lossy(&out.stderr));
+        };
+        run(&repo, "git init -qb main && git config user.email t@t.t && git config user.name t");
+        run(&repo, "echo x > f.txt && git add -A && git commit -qm init");
+        run(&repo, "git worktree add -q ../wt -b feature/x main");
+        (repo.clone(), root.join("wt"))
+    }
 
+    #[test]
+    fn wrapper_mounts_the_worktree_and_its_git_dir() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-wrapper-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+
+        let joined = argv.join(" ");
+        let wt_real = wt.canonicalize().unwrap().display().to_string();
+        assert!(joined.contains(&format!("{}:{}", wt_real, wt_real)), "worktree not mounted: {}", joined);
+        // The shared git dir lives in the main repo, not the worktree — without
+        // it the agent could edit files but never commit.
+        let gitdir = repo.canonicalize().unwrap().join(".git").display().to_string();
+        assert!(joined.contains(&gitdir), "git dir not mounted: {}", joined);
+        assert_eq!(argv[0], "docker");
+        assert_eq!(argv.last().unwrap(), forge_agent::CMD_PLACEHOLDER);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn extra_docker_flags_land_before_the_image() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-flags-test");
         let config = forge_core::SandboxConfig {
-            wrapper: ["wrap", "--bind", "{workdir}", "--chdir", "{workdir}", "{cmd}"]
-                .iter().map(|s| s.to_string()).collect(),
-            image: String::new(),
+            image: "agent:1".into(),
+            docker_args: vec!["--network".into(), "none".into()],
         };
-        let resolved = resolve_sandbox(&config, &dir).unwrap();
-        let canonical = dir.canonicalize().unwrap().display().to_string();
-        assert_eq!(resolved[2], canonical);
-        assert_eq!(resolved[4], canonical);
-        // {cmd} survives: forge_agent splices the vendor command there later.
-        assert!(resolved.contains(&"{cmd}".to_string()));
-
-        std::fs::remove_dir_all(&dir).unwrap();
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        let image_at = argv.iter().position(|a| a == "agent:1").unwrap();
+        let flag_at = argv.iter().position(|a| a == "--network").unwrap();
+        assert!(flag_at < image_at, "flags must precede the image: {:?}", argv);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]
-    fn resolve_requires_an_image_when_the_policy_uses_one() {
-        let dir = std::env::temp_dir().join("workctl-sandbox-image-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mut config = forge_core::SandboxConfig {
-            wrapper: ["run", "{image}", "{cmd}"].iter().map(|s| s.to_string()).collect(),
-            image: String::new(),
-        };
-        let err = resolve_sandbox(&config, &dir).unwrap_err();
-        assert!(err.contains("needs an image"), "got: {}", err);
-
-        config.image = "my-agent:1".to_string();
-        assert!(resolve_sandbox(&config, &dir).unwrap().contains(&"my-agent:1".to_string()));
-
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn wrapper_needs_an_image() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-noimage-test");
+        let err = docker_wrapper(&forge_core::SandboxConfig::default(), &wt).unwrap_err();
+        assert!(err.contains("no sandbox image"), "got: {}", err);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]
-    fn resolve_reports_a_missing_working_directory() {
-        let config = forge_core::SandboxConfig {
-            wrapper: vec!["wrap".into(), "{cmd}".into()],
-            image: String::new(),
-        };
-        assert!(resolve_sandbox(&config, Path::new("/no/such/dir/xyz")).is_err());
+    fn wrapper_reports_a_missing_working_directory() {
+        assert!(docker_wrapper(&docker_sandbox("agent:1"), Path::new("/no/such/dir/xyz")).is_err());
     }
 
-    /// Every built-in policy must be usable as written.
     #[test]
-    fn sandbox_presets_are_well_formed() {
-        for (name, wrapper, _) in SANDBOX_PRESETS {
-            assert!(wrapper.contains(&forge_agent::CMD_PLACEHOLDER),
-                "preset {} has no {{cmd}}", name);
-            assert!(wrapper.iter().any(|w| w.contains("{workdir}")),
-                "preset {} never mentions the working directory", name);
-            assert!(!wrapper.is_empty() && !wrapper[0].contains('{'),
-                "preset {} must start with a concrete program", name);
-        }
-    }
-
-    /// A custom wrapper without {cmd} would run the sandbox and never the agent,
-    /// which looks like an empty run rather than a misconfiguration.
-    #[test]
-    fn set_rejects_a_wrapper_with_no_command_token() {
+    fn set_then_clear_round_trips() {
         let mut db = Database::new();
-        let dirty = execute_sandbox(&mut db, SandboxCommands::Set {
-            wrapper: vec!["bwrap".into(), "--ro-bind".into()],
-            image: None,
-        });
-        assert!(!dirty);
-        assert!(!db.sandbox.is_configured());
-    }
-
-    #[test]
-    fn preset_then_clear_round_trips() {
-        let mut db = Database::new();
-        assert!(execute_sandbox(&mut db, SandboxCommands::Preset {
-            id: Some("bubblewrap".into()), image: None,
+        assert!(execute_sandbox(&mut db, SandboxCommands::Set {
+            image: "agent:1".into(), docker_args: vec!["--network".into()],
         }));
         assert!(db.sandbox.is_configured());
         assert!(execute_sandbox(&mut db, SandboxCommands::Clear));
@@ -2675,14 +2588,15 @@ steps:
         let db_path = dir.join("s.db");
 
         let mut db = Database::new();
-        execute_sandbox(&mut db, SandboxCommands::Preset {
-            id: Some("docker".into()), image: Some("agent:1".into()),
-        });
+        db.sandbox = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            docker_args: vec!["--memory".into(), "2g".into()],
+        };
         db.save(&db_path).unwrap();
 
         let loaded = Database::load(&db_path).unwrap();
-        assert!(loaded.sandbox.is_configured());
         assert_eq!(loaded.sandbox.image, "agent:1");
+        assert_eq!(loaded.sandbox.docker_args, vec!["--memory", "2g"]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
