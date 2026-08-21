@@ -32,12 +32,15 @@ Either way, the repo you run Claude Code in needs a `.forgectl.db` (see the root
 Every command resolves `fctl` the same way, first hit wins:
 
 1. `$FORGECTL_BIN`
-2. `fctl` on `PATH`
-3. `forgectl` on `PATH`
+2. `<repo-root>/target/release/fctl`
+3. `fctl` on `PATH`
+4. `forgectl` on `PATH`
 
-The plugin builds nothing and knows nothing about project layout — it does not look for cargo output, because it has no business assuming the repo it is installed in is a Rust project. Which build to run is the operator's choice: put it on `PATH`, or point `$FORGECTL_BIN` at it.
+**The plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-It used to prefer `<repo-root>/target/debug/fctl` ahead of `PATH`, so that working *on* forgectl automatically exercised local changes. That made the tool driving the workflow the same tool being edited, so a broken build took the plugin down with it. `$FORGECTL_BIN` gives the same convenience deliberately rather than by default.
+Entry 2 is a probe, not an assumption. In a repo that isn't Rust the path simply doesn't exist and resolution falls through at no cost — but in the one repo that *is* forgectl it means dogfooding works with nothing exported and nothing installed, which is where this plugin is used hardest.
+
+`target/debug` is excluded at every position, deliberately. The plugin used to prefer it so that working *on* forgectl automatically exercised local changes; that made the tool driving the workflow the same tool being edited, so a broken build took the plugin down with it and left no way to recover. A release build is one someone had to decide was good enough — the same convenience without that failure mode.
 
 ## Replanning is capability-gated
 

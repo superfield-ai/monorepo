@@ -3,7 +3,7 @@ description: Add or update the spec (criteria, test plan, handoff, risk, touchpo
 argument-hint: <feature-id>
 ---
 
-Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH`. If none resolves, say so and name those two as the fix — don't guess at a path. Building or choosing which build to use is the operator's job, not this plugin's.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/fctl` (`git rev-parse --show-toplevel`), otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH` — never `target/debug`, which is the build being edited. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
 Spec edits need the `spec` capability, which is granted by default.
 

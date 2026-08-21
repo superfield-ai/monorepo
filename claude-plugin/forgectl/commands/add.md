@@ -3,7 +3,7 @@ description: Add a new feature to forgectl, with a complete spec rather than a b
 argument-hint: <feature-id> [one-line problem statement]
 ---
 
-Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH`. If none resolves, say so and name those two as the fix — don't guess at a path. Building or choosing which build to use is the operator's job, not this plugin's.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/fctl` (`git rev-parse --show-toplevel`), otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH` — never `target/debug`, which is the build being edited. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
 Creating a feature needs the `plan` capability, which is granted by default. Placing it in the DAG (dependencies, parallel groups) needs `replan` — see `/forgectl:replan`.
 

@@ -16,23 +16,30 @@ Run `git rev-parse --show-toplevel` and check for a `.forgectl.db` file there (t
 Resolve the binary **once** at the start of the session and reuse that path — don't re-derive it per command. Take the first of these that exists and is executable:
 
 1. `$FORGECTL_BIN` — explicit override, always wins.
-2. `fctl` on `PATH`.
-3. `forgectl` on `PATH`.
+2. `<repo-root>/target/release/fctl` — where `<repo-root>` is `git rev-parse --show-toplevel`.
+3. `fctl` on `PATH`.
+4. `forgectl` on `PATH`.
+
+Never `<repo-root>/target/debug/fctl`, at any position.
 
 ```bash
-FCTL="${FORGECTL_BIN:-}"; [ -x "$FCTL" ] || FCTL=$(command -v fctl || command -v forgectl); echo "$FCTL"
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+FCTL="${FORGECTL_BIN:-}"
+[ -x "$FCTL" ] || FCTL="$ROOT/target/release/fctl"
+[ -x "$FCTL" ] || FCTL=$(command -v fctl || command -v forgectl)
+echo "$FCTL"
 ```
 
-**This plugin does not know or care how the binary got there.** It looks in exactly two places and builds nothing. Which build to run — a release build, an installed one, one you just compiled — is the operator's choice, expressed by putting it on `PATH` or pointing `$FORGECTL_BIN` at it.
+**This plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-That matters most in the one repo that *is* forgectl. This plugin used to prefer `<repo-root>/target/debug/fctl` so that dogfooding picked up local changes automatically; the effect was that the tool driving the workflow was the tool being edited, so a half-built binary took `next` and `done` down with it and left no way to recover. Pointing `$FORGECTL_BIN` at a build you have decided is good enough is the same convenience without that failure.
+The `target/release` entry matters most in the one repo that *is* forgectl, where it means dogfooding works with no setup at all. `target/debug` is excluded deliberately, and that exclusion is the whole point: this plugin used to prefer it so dogfooding would pick up local changes automatically, and the effect was that the tool driving the workflow was the tool being edited — a half-built binary took `next` and `done` down with it and left no way to recover. A release build is one you had to decide was good enough, which is the same convenience without that failure.
 
-If nothing resolves, say so and name `$FORGECTL_BIN` and `PATH` as the two fixes (`cargo install --path .` is the usual way onto `PATH`) — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
+If nothing resolves, say so and name the four as the fix (`cargo build --release`, or `cargo install --path .` to get it onto `PATH`) — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
 
 ## The loop
 
 0. **Check the tree is clean**: `fctl check-clean`. If trunk is dirty, `fctl capture <id>` it first — the selection commands refuse on a dirty trunk anyway, and starting new work on top of stray edits strands them.
-1. **Pick work**: `fctl show-ready` to see what's unblocked, or `fctl select-next --claim` to have forgectl pick the single best next feature (plan order + risk) *and* take it — this stamps you as `claimed_by` and advances the feature to `in-progress`, so a second concurrent session (another agent, or a human) asking `select-next` doesn't get handed the same feature while your lease is active (`CLAIM_LEASE_SECS`, 4 hours). Drop `--claim` for a look-but-don't-take query. `fctl show-group <id>` and `fctl plan-position <id>` give context on where a feature sits.
+1. **Pick work**: `fctl show-plan` prints the whole picture in one shot — the next feature, everything ready now, the full group tree, and this loop — and is the best first command in an unfamiliar repo. Then `fctl show-ready` to see what's unblocked, or `fctl select-next --claim` to have forgectl pick the single best next feature (plan order + risk) *and* take it — this stamps you as `claimed_by` and advances the feature to `in-progress`, so a second concurrent session (another agent, or a human) asking `select-next` doesn't get handed the same feature while your lease is active (`CLAIM_LEASE_SECS`, 4 hours). Drop `--claim` for a look-but-don't-take query. `fctl show-group <id>` and `fctl plan-position <id>` give context on where a feature sits.
 2. **Do the work** on the feature's branch (`fctl show-feature <id>` has the branch name, acceptance criteria, and test plan).
 3. **Record git/CI reality as it changes** — `fctl set-branch <id> --sha <sha>`, `fctl sync-all <id>` (re-derives status from git + CI). **You cannot hand-set a feature's status** — `set-status` now only accepts `wontfix`; every other status (`specced`, `in-progress`, `coded`, `qa`) is derived automatically from git/CI/review reality by `sync-branch`/`sync-all`, and `merged` is only ever set by `merge-feature`. forgectl derives readiness from git and CI, not from a model's claim — that's the whole point of using it instead of freeform tracking. The only status nudge left to you is `fctl set-status <id> wontfix`, for marking something out of scope.
 4. **Check before merging**: `fctl check-merge-ready <id>` lists every blocking reason (draft branch, missing criteria, CI not green or stale, stale/failing review, not mergeable, …). Don't merge past a reason you haven't actually resolved.
