@@ -1,0 +1,48 @@
+---
+description: Inspect or reorganize the feature DAG — dependencies, group nesting, parallelism, ordering (requires the replan capability)
+argument-hint: [what to change, in plain english]
+---
+
+Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/target/debug/fctl`, `<repo-root>/target/release/fctl`, `fctl` on `PATH`, `forgectl` on `PATH` — where `<repo-root>` is `git rev-parse --show-toplevel`. The repo-local cargo build deliberately wins over `PATH`: when working *on* forgectl, that's the build under test.
+
+## This command is capability-gated
+
+Reorganizing the plan needs the `replan` capability, and it is **not** granted by default — an agent handed one feature to implement must not be able to quietly reorder the DAG it was handed a slice of.
+
+Start by running `<bin> show-capabilities`.
+
+- **If `replan` is not held**: you may still do the whole read-only half of this command — read the DAG, diagnose the problem, and write up the exact commands you would run. Then **stop and hand that plan to the user.** Do not set `FORGECTL_CAPS` yourself to get past the gate. The variable is trivially self-granted, which is precisely why granting it has to be a human's deliberate act rather than an agent's convenience; an agent that grants itself `replan` has defeated the only thing this mechanism does.
+- **If `replan` is held**: proceed, but still show the plan before applying it (below).
+
+## Read before you write
+
+Reorganization is the highest-blast-radius thing forgectl can do — it changes what every other agent picks up next. Build the picture first:
+
+- `<bin> show-waterfall` — the current execution order
+- `<bin> list-groups` and `<bin> show-group <id>` — the group tree, dependencies, parallel groups
+- `<bin> show-ready` — what is unblocked right now
+- `<bin> plan-position <id>` — where a specific feature sits
+- `<bin> audit-groups` and `<bin> validate-feature <id>` — existing cycles or missing metadata
+
+## Propose, then apply
+
+State the change as a diff in plain english — which edges are added or removed, which features move, and **what it does to what's ready next** — and get agreement before mutating. "Reorganized the plan" with no before/after is not a reviewable action.
+
+The replan-class commands:
+
+| Intent | Command |
+| --- | --- |
+| Feature ordering | `add-dependency <feature> --depends-on <dep>` / `remove-dependency` |
+| Move a feature between groups | `group-remove-feature <group> <id>` then `group-add-feature <group> <id>` |
+| Group tree | `group-add-child <parent> <child>` / `group-remove-child` |
+| Group ordering | `set-group-depends <group> --depends-on <dep>` / `remove-group-depends` |
+| Parallelism | `set-parallel-safe <id> --safe <bool>`, `set-parallel-group <id> --group <name>`, `set-group-parallel <group> --parallel <bool>`, `add-parallel-group` / `remove-parallel-group` |
+| Force ordering | `bump <id>` (earliest group whose deps are closed), `bump-now <id>` (bypass ordering entirely), `clear-bump-now <id>` |
+| Land exploration | `adhoc-integrate <id> --group <group>` |
+| Scout | `set-group-scout-feature <group> <id>` |
+
+## Afterwards
+
+Cycles are the failure mode here. `add-dependency` rejects feature cycles inline, but **group cycles are not blocked at mutation time** — they only surface in an audit. So after any group-tree or group-dependency change, run `<bin> audit-groups`, and re-run `<bin> show-waterfall` to confirm the new order is the one you described. Report both.
+
+`bump-now` deserves a specific caution: it bypasses phase ordering outright. Use it when the user has explicitly asked for something to jump the queue, and say plainly what it is jumping ahead of.

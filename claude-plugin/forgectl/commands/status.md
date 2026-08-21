@@ -2,7 +2,7 @@
 description: Show forgectl status — features, groups, and what's ready to work on
 ---
 
-Resolve the binary: use `fctl` if it's on `PATH`, otherwise `forgectl`.
+Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/target/debug/fctl`, `<repo-root>/target/release/fctl`, `fctl` on `PATH`, `forgectl` on `PATH` — where `<repo-root>` is `git rev-parse --show-toplevel`. The repo-local cargo build deliberately wins over `PATH`: when working *on* forgectl, that's the build under test.
 
 Run `<bin> status-summary` and `<bin> show-ready`, then present a concise summary: overall done/ready counts, group completion, and the list of ready features with their risk. If nothing is ready, run `<bin> idle-work` to explain what's blocking progress instead of just reporting an empty list.
 
