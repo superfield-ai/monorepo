@@ -90,7 +90,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 |---|---|---|
 | `forge-core` | `crates/core` | Pure data model, persistence, DAG algorithms, condition evaluation — zero I/O |
 | `forge-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
-| `forge-ci` | `crates/ci` | CI suite, compliance checks, review checks — shells out to user command |
+| `forge-ci` | `crates/ci` | CI suite, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
 | `forge-flow` | `crates/flow` | YAML flow definitions, condition evaluation, step execution (control plane) |
 | `forge-supervisor` | `crates/supervisor` | Supervises the auto-loop: spawn, backoff restart, tick timeout |
@@ -184,8 +184,6 @@ Feature
   ci_tests_executed:      u32
 
   -- review/gate state --
-  compliance_verdict:     GateVerdict
-  compliance_head_sha:    Option<String>   // stale if != branch_sha
   review_verdict:         GateVerdict
   review_head_sha:        Option<String>   // stale if != branch_sha
   spec_quality:           Option<String>
@@ -231,7 +229,6 @@ Database
    flows:                 HashMap<String, RegisteredFlow>  // flow definitions — a skill is just a flow, see Flow control
    flow_executions:       HashMap<String, FlowExecution>   // running flow state — budget/spend/feedback live here too
    ci_command:            String              // shell command run for CI
-  compliance_command:    String              // shell command for compliance gate
 ```
 
 ### How the waterfall works
@@ -273,7 +270,7 @@ Every non-terminal status is **derived**, not hand-advanced. `dag::recompute_sta
 4. A `branch_sha` with real commits (`!draft`), but CI/review aren't both green *and* fresh against that exact SHA -> `coded`.
 5. Otherwise (commits exist, CI is green and fresh, review is acceptable and fresh) -> `qa`.
 
-This deliberately does **not** go through the forward-only transition check: it's reading reality back, not an agent hand-stepping status, so it may legitimately move a feature backward too (a rebase that makes CI stale can drop a `qa` feature back to `coded`). It runs at the end of `sync-branch` (enough is known there to separate proposed/specced/in-progress) and again at the end of `sync-all`/`sync-all-features`, after CI, compliance, and review have all run — only then is there enough fresh state to potentially reach `coded` or `qa`. Either call reports a `status: X -> Y` line when it actually changes something.
+This deliberately does **not** go through the forward-only transition check: it's reading reality back, not an agent hand-stepping status, so it may legitimately move a feature backward too (a rebase that makes CI stale can drop a `qa` feature back to `coded`). It runs at the end of `sync-branch` (enough is known there to separate proposed/specced/in-progress) and again at the end of `sync-all`/`sync-all-features`, after CI and review have all run — only then is there enough fresh state to potentially reach `coded` or `qa`. Either call reports a `status: X -> Y` line when it actually changes something.
 
 A group is done per its `CompletionRule` evaluated over its direct children, recursively — a `Feature` child is done via its status, a `Group` child is done via its own completion rule. This is what used to be two separate rules ("a phase is complete when all its features are done", "a release is complete when all its phases are done") — the same `AllChildrenDone` rule, now expressed once and applying at any depth.
 
@@ -374,7 +371,7 @@ An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAP
 
 The gate runs in `run()` **before the database is loaded**, so a refused command cannot create or touch `.forgectl.db`. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
 
-Never gated: every read-only query, and everything that records what git, CI, or a review gate actually did (`sync-*`, `set-branch`, `set-ci`, `set-compliance`, `set-review`, `merge-feature`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
+Never gated: every read-only query, and everything that records what git, CI, or a review gate actually did (`sync-*`, `set-branch`, `set-ci`, `set-review`, `merge-feature`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
 
 `FORGECTL_AGENT`, if set, names the caller in refusal messages. It grants nothing — it is a label for the log, not an identity check.
 
@@ -390,7 +387,6 @@ Never gated: every read-only query, and everything that records what git, CI, or
 | `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)) |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
-| `set-compliance <id> <verdict>` | yes | Record compliance gate result |
 | `set-review <id> <verdict>` | yes | Record review gate result |
 | `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
 | `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
@@ -507,8 +503,6 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
 | `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once) |
-| `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` |
-| `compliance-stale` | `compliance_head_sha != branch_sha` |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` |
 | `review-stale` | `review_head_sha != branch_sha` |
 | `no-branch` | `branch_sha` is None |
@@ -675,7 +669,7 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 
 No system dependencies. Both binaries are fully self-contained.
 
-## CI and compliance
+## CI and review
 
 CI is not hardcoded to any language, framework, or tool. The user defines a **shell command** that forgectl executes on the feature's branch. Exit code 0 = green, non-zero = fail. stdout/stderr are captured for reporting.
 
@@ -684,10 +678,6 @@ CI is not hardcoded to any language, framework, or tool. The user defines a **sh
 1. User sets the CI command: `forgectl set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`
 2. `run-ci <feature>` checks out the feature branch, runs `sh -c "<ci_command>"`, records exit code, switches back to main.
 3. The CI command can be anything: `cargo test`, `docker compose up`, `make ci`, a script that spins up a docker-compose cluster inside a container, etc.
-
-### Compliance
-
-Same pattern: a user-defined shell command. Exit code 0 = pass, non-zero = fail. Set via `set-compliance-command`. Empty = skip compliance checks.
 
 ### Review
 
@@ -701,9 +691,6 @@ forgectl set-ci-command "cargo check && cargo clippy && cargo test"
 
 # Docker-in-Docker (CI script spins up docker-compose)
 forgectl set-ci-command "docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $(pwd):/w -w /w myimage ./ci.sh"
-
-# Custom compliance
-forgectl set-compliance-command "docker run --rm -v $(pwd):/w -w /w myimage ./compliance.sh"
 ```
 
 ## Agent vendors
@@ -875,7 +862,7 @@ The loop compares a feature's forge-observable state before and after an iterati
 
 | Tracked | Not tracked |
 |---|---|
-| `status`, `branch_sha`, `ci_checks_green`, `compliance_verdict`, `review_verdict` | Anything the agent said about itself |
+| `status`, `branch_sha`, `ci_checks_green`, `review_verdict` | Anything the agent said about itself |
 
 If nothing changed, that is a **stall**, not progress. After `--max-stalls` consecutive stalls the feature is skipped for the rest of the run, and the loop moves to the next candidate. Without this a feature the agent cannot move — a missing dependency, an impossible spec, a broken test harness — would be retried until the budget or the account ran out.
 
@@ -893,7 +880,7 @@ The harness never computes worktree layout itself — that is the forge's busine
 
 ### Gates run inside the worktree
 
-Because a branch held by a worktree **cannot be checked out again** in the main repo, `run_ci` and `sync_compliance` run their command *in* that worktree instead of switching branches. Getting this wrong is invisible rather than loud: git refuses the checkout, the gate errors, and `ci_checks_green` stays false forever, so no feature can ever become merge-ready.
+Because a branch held by a worktree **cannot be checked out again** in the main repo, `run_ci` runs its command *in* that worktree instead of switching branches. Getting this wrong is invisible rather than loud: git refuses the checkout, the gate errors, and `ci_checks_green` stays false forever, so no feature can ever become merge-ready.
 
 For the same reason `sync_all_feature` reports every gate's failure instead of dropping it — the original `if let Ok(..)` form hid this bug entirely.
 
@@ -908,14 +895,12 @@ For the same reason `sync_all_feature` reports every gate's failure instead of d
 | `branch-behind` | Main has moved on; rebase (`forgectl remediate` attempts this) |
 | `checks-not-green` | The CI command failed |
 | `tests-did-not-execute` | Tests were **collected but none ran** |
-| `compliance-fail` / `compliance-stale` | Only checked when a compliance command is configured |
 | `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
 | `branch-not-mergeable` | A dry-run merge conflicts |
 
-Three of these were previously unsatisfiable, so **no feature could ever merge**:
+Two of these were previously unsatisfiable, so **no feature could ever merge**:
 
 - **`branch-is-draft` was self-contradictory.** `draft` was `ahead > 0 && !merged`, so a branch earned "draft" precisely by having the commits that make it worth merging — and it was `sync_branch`, the call used to *verify* a feature, that set it. `draft` now means `ahead == 0`: no commits of its own, nothing to merge. (`merged` is deliberately not consulted — a fresh branch sitting on main's commit reports as merged, and is still a draft.) The reason is now named `branch-has-no-commits`.
-- **An unconfigured compliance gate blocked everything.** `is_acceptable()` is `Pass | Advisory`, so the `None` verdict left by a gate that never ran read as failure. Compliance is now only checked when a compliance command exists.
 - **`tests-did-not-execute` fired on absent counts.** The CI command is an arbitrary user shell command, so nothing populates `ci_tests_collected`/`executed` unless someone sets them with `set-ci`. Zero collected now means *unknown*, not *failed*; the gate only fires when tests were collected and none ran. Parsing counts out of arbitrary CI output would mean re-hardcoding pytest/cargo assumptions, which is what making CI a user command was meant to avoid.
 
 ## Sandboxing
@@ -931,7 +916,7 @@ workctl sandbox clear
 
 ### Why Docker only
 
-Docker is the sole mechanism, deliberately. This project already runs CI and compliance commands in containers, so it is the established convention here, and one mechanism that is actually exercised beats several that are not. There is no bubblewrap or per-host wrapper option to keep working.
+Docker is the sole mechanism, deliberately. This project already runs CI commands in containers, so it is the established convention here, and one mechanism that is actually exercised beats several that are not. There is no bubblewrap or per-host wrapper option to keep working.
 
 The cost is real and worth stating: **the image must contain the agent CLI.** A host-installed `claude` or `opencode` will not run inside a stock image — it needs its runtime, its `node_modules`, and its credentials. Building that image is a prerequisite for using a real agent under confinement, not an optional extra.
 
@@ -969,7 +954,7 @@ A forwarded name that is unset on the host is reported before the run. Docker si
 
 `docker/agent.Dockerfile` is a **reference, not the image to run**. The container is where the project's work happens, so it needs that project's toolchain — compilers, package managers, test runners — which a shared file cannot know. Copy it, add what the build needs, and point the sandbox at the result.
 
-The same image can serve the forge's CI and compliance commands, which keeps one definition of "the environment work happens in".
+The same image can serve the forge's CI commands, which keeps one definition of "the environment work happens in".
 
 Two details the reference file handles that are easy to miss: `git config --system --add safe.directory '*'`, because git refuses to operate on a repository owned by another user and that is exactly what a bind-mounted worktree looks like from inside a container; and a note that running as root means files written to the worktree are owned by root on the host, with `--arg=--user=…` as the fix.
 

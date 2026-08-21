@@ -133,30 +133,6 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     ))
 }
 
-pub fn sync_compliance(db: &mut Database, feature_id: &str) -> Result<String, String> {
-    let compliance_command = db.compliance_command.clone();
-    if compliance_command.is_empty() {
-        return Ok(format!("{}: no compliance_command configured", feature_id));
-    }
-
-    let sha = db
-        .features
-        .get(feature_id)
-        .and_then(|f| f.branch_sha.clone())
-        .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
-
-    // Same worktree rule as CI: check the feature's own checkout.
-    let branch = db.features.get(feature_id).map(|f| f.branch_name.clone()).unwrap_or_default();
-    let worktree = forge_git::git_worktree_for_branch(&branch);
-    let verdict = forge_ci::run_compliance_script_in(&compliance_command, worktree.as_deref());
-
-    let f = db.features.get_mut(feature_id).unwrap();
-    f.compliance_verdict = verdict;
-    f.compliance_head_sha = Some(sha.clone());
-
-    Ok(format!("{}: compliance={} sha={}", feature_id, verdict, &sha[..8]))
-}
-
 pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let sha = db
         .features
@@ -184,7 +160,6 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     let mut msgs: Vec<String> = [
         ("sync-branch", sync_branch(db, feature_id)),
         ("ci", run_ci(db, feature_id)),
-        ("compliance", sync_compliance(db, feature_id)),
         ("review", sync_review(db, feature_id)),
     ]
     .into_iter()
@@ -273,8 +248,6 @@ mod tests {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
-            compliance_verdict: GateVerdict::None,
-            compliance_head_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -424,7 +397,7 @@ mod tests {
         let msgs = sync_all_feature(&mut db, "x");
         std::env::set_current_dir(&previous).unwrap();
 
-        assert_eq!(msgs.len(), 4, "every gate should report: {:?}", msgs);
+        assert_eq!(msgs.len(), 3, "every gate should report: {:?}", msgs);
         assert!(msgs.iter().any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
             "the CI failure should be visible, got: {:?}", msgs);
 

@@ -121,7 +121,6 @@ enum Commands {
         #[arg(long)]
         executed: Option<u32>,
     },
-    SetCompliance { id: String, verdict: GateVerdict },
     SetReview { id: String, verdict: GateVerdict },
     AddDependency {
         feature: String,
@@ -200,11 +199,9 @@ enum Commands {
     SyncBranch { id: String },
     /// Run CI command on feature branch
     RunCi { id: String },
-    /// Run compliance checks and record verdict
-    SyncCompliance { id: String },
     /// Run review checks and record verdict
     SyncReview { id: String },
-    /// Full sync: branch + compliance + review
+    /// Full sync: branch + CI + review
     SyncAll { id: String },
     /// Sync all non-terminal features
     SyncAllFeatures,
@@ -324,10 +321,6 @@ enum Commands {
     SetCiCommand { #[arg(allow_hyphen_values = true)] command: String },
     /// Show the current CI command
     ShowCiCommand,
-    /// Set the compliance command (shell command for compliance gate)
-    SetComplianceCommand { #[arg(allow_hyphen_values = true)] command: String },
-    /// Show the current compliance command
-    ShowComplianceCommand,
     /// Set the trunk branch (default: main) worktrees/merge/sync target
     SetDefaultBranch { branch: String },
     /// Show the effective trunk branch (main if unset)
@@ -480,7 +473,6 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         Commands::SetStatus { .. }
         | Commands::SetBranch { .. }
         | Commands::SetCi { .. }
-        | Commands::SetCompliance { .. }
         | Commands::SetReview { .. }
         | Commands::ListFeatures { .. }
         | Commands::ShowFeature { .. }
@@ -494,7 +486,6 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::Shell { .. }
         | Commands::SyncBranch { .. }
         | Commands::RunCi { .. }
-        | Commands::SyncCompliance { .. }
         | Commands::SyncReview { .. }
         | Commands::SyncAll { .. }
         | Commands::SyncAllFeatures { .. }
@@ -520,8 +511,6 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::AdhocStatus { .. }
         | Commands::SetCiCommand { .. }
         | Commands::ShowCiCommand { .. }
-        | Commands::SetComplianceCommand { .. }
-        | Commands::ShowComplianceCommand { .. }
         | Commands::SetDefaultBranch { .. }
         | Commands::ShowDefaultBranch { .. }
         | Commands::ShowCapabilities { .. } => None,
@@ -615,7 +604,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 branch_behind: false,
                 adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
                 ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-                compliance_verdict: GateVerdict::None, compliance_head_sha: None,
                 review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
             };
             db.add_feature(feature);
@@ -663,16 +651,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 if let Some(e) = executed { f.ci_tests_executed = e; }
                 println!("Updated CI for {}: green={} collected={} executed={}",
                     id, f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed);
-                true
-            }
-            None => { println!("Feature {} not found", id); false }
-        },
-
-        Commands::SetCompliance { id, verdict } => match db.get_feature_mut(&id) {
-            Some(f) => {
-                f.compliance_verdict = verdict;
-                f.compliance_head_sha = f.branch_sha.clone();
-                println!("Compliance for {}: {}", id, verdict);
                 true
             }
             None => { println!("Feature {} not found", id); false }
@@ -835,8 +813,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
                 println!("  CI: green={} collected={} executed={} (sha={})", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed,
                     f.ci_head_sha.as_deref().unwrap_or("none"));
-                println!("  Compliance: {} (sha={})", f.compliance_verdict,
-                    f.compliance_head_sha.as_deref().unwrap_or("none"));
                 println!("  Review: {} (sha={})", f.review_verdict,
                     f.review_head_sha.as_deref().unwrap_or("none"));
                 match (&f.claimed_by, f.claimed_at) {
@@ -1143,11 +1119,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         },
 
         Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
-        },
-
-        Commands::SyncCompliance { id } => match forge_workflow::sync_compliance(db, &id) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
         },
@@ -1745,10 +1716,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         println!("  re-running CI...");
                         if let Ok(msg) = forge_workflow::run_ci(db, &id) { println!("    {}", msg); }
                     }
-                    "compliance-stale" | "compliance-fail" => {
-                        println!("  re-running compliance...");
-                        if let Ok(msg) = forge_workflow::sync_compliance(db, &id) { println!("    {}", msg); }
-                    }
                     "review-stale" | "review-fail" => {
                         println!("  re-running review...");
                         if let Ok(msg) = forge_workflow::sync_review(db, &id) { println!("    {}", msg); }
@@ -1844,19 +1811,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("No CI command configured.");
             } else {
                 println!("{}", db.ci_command);
-            }
-            false
-        }
-        Commands::SetComplianceCommand { command } => {
-            db.compliance_command = command;
-            println!("Compliance command updated.");
-            true
-        }
-        Commands::ShowComplianceCommand => {
-            if db.compliance_command.is_empty() {
-                println!("No compliance command configured.");
-            } else {
-                println!("{}", db.compliance_command);
             }
             false
         }
@@ -1982,7 +1936,6 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                     println!("  set-status <id> <status>");
                     println!("  set-branch <id> --sha <sha>");
                     println!("  set-ci <id> [--green] [--collected N] [--executed N]");
-                    println!("  set-compliance <id> <verdict>");
                     println!("  set-review <id> <verdict>");
                     println!("  add-dependency <feature> --depends-on <dep>");
                     println!("  remove-dependency <feature> --depends-on <dep>");
@@ -2010,7 +1963,7 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                     println!("  show-ready / show-waterfall");
                     println!("  check-merge-ready <id>");
                     println!("  check-group-complete <id>");
-                    println!("  sync-branch <id> / run-ci <id> / sync-compliance <id>");
+                    println!("  sync-branch <id> / run-ci <id>");
                     println!("  sync-review <id> / sync-all <id> / sync-all-features");
                     println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");
                     println!("  select-next / select-batch [--max-spec N] / plan-position <id> / status-summary");
@@ -2137,7 +2090,6 @@ mod tests {
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
             adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-            compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
     }
@@ -2372,13 +2324,6 @@ mod tests {
     }
 
     #[test]
-    fn cmd_set_compliance_command() {
-        let mut db = Database::new();
-        assert!(db.compliance_command.is_empty());
-        execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() }, None, 0);
-        assert_eq!(db.compliance_command, "make lint");
-    }
-
     #[test]
     fn cmd_set_default_branch() {
         let mut db = Database::new();

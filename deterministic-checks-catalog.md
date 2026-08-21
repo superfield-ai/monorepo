@@ -8,7 +8,7 @@ local branches tracked in the DB, no GitHub API involved.
 
 ## 1. Feature-Level Checks
 
-All checks operate on `Feature`. Branch, CI, compliance, and review fields are
+All checks operate on `Feature`. Branch, CI, and review fields are
 merged into Feature because 1 feature = 1 branch.
 
 ### 1a. Issue Body Compliance
@@ -46,7 +46,7 @@ merged into Feature because 1 feature = 1 branch.
 | P2 | Branch is not a draft | pass/fail | `draft` |
 | P3 | Branch is mergeable | pass/fail | `mergeable` |
 | P4 | Branch is not behind main | pass/fail | `branch_behind` |
-| P5 | Branch SHA matches compliance/review markers | pass/fail | `branch_sha` vs `compliance_head_sha` / `review_head_sha` |
+| P5 | Branch SHA matches CI/review markers | pass/fail | `branch_sha` vs `ci_head_sha` / `review_head_sha` |
 
 ### 1e. CI State (on Feature)
 
@@ -61,10 +61,8 @@ merged into Feature because 1 feature = 1 branch.
 
 | # | Check | Verdict | Feature field(s) |
 |---|-------|---------|-------------------|
-| G1 | Compliance verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `compliance_verdict` |
-| G2 | Compliance marker SHA is fresh (matches `branch_sha`) | pass/fail | `compliance_head_sha` vs `branch_sha` |
-| G3 | Review verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `review_verdict` |
-| G4 | Review marker SHA is fresh (matches `branch_sha`) | pass/fail | `review_head_sha` vs `branch_sha` |
+| G1 | Review verdict is pass or advisory (not none, fail, or blocker) | pass/fail | `review_verdict` |
+| G2 | Review marker SHA is fresh (matches `branch_sha`) | pass/fail | `review_head_sha` vs `branch_sha` |
 
 ### 1g. Merge Readiness (composite check on Feature)
 
@@ -80,8 +78,6 @@ Short-circuits with `already-done` if status is terminal. Only `pass` or
 | `branch-behind` | `branch_behind == true` |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
-| `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` (includes `none`, `fail`, `blocker`) |
-| `compliance-stale` | `compliance_head_sha != branch_sha` |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` (includes `none`, `fail`, `blocker`) |
 | `review-stale` | `review_head_sha != branch_sha` |
 | `no-branch` | `branch_sha` is None |
@@ -200,7 +196,7 @@ Feature
   ├── F10-F12  Dependency graph
   ├── P1-P5    Branch state
   ├── C1-C4    CI state
-  ├── G1-G4    Gate state
+  ├── G1-G2    Gate state
   └── merge-ready (composite: all of the above)
 
 Group (recursive — a "phase" and a "release" are both just Groups now,
