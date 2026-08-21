@@ -732,9 +732,11 @@ A non-zero exit is treated as an error rather than a reply — agent CLIs report
 
 | Preset | Command | Confidence |
 |---|---|---|
-| `claude` | `claude -p {prompt} --output-format json` → `.result`, error `.is_error` | **Verified** — ran a real flow end to end |
-| `opencode` | `opencode run --auto -m opencode/nemotron-3.5-lightning-free {prompt}` → text | **Verified** — ran a real flow end to end |
-| `codex` | `codex exec --skip-git-repo-check {prompt}` → text | **Partly verified** — see below |
+| `claude` | `claude -p --output-format json` (prompt on stdin) → `.result`, error `.is_error` | **Verified** — ran a real flow end to end |
+| `opencode` | `opencode run --auto -m opencode/nemotron-3.5-lightning-free` (prompt on stdin) → text | **Verified** — ran a real flow end to end |
+| `codex` | `codex exec --skip-git-repo-check` (prompt on stdin) → text | **Partly verified** — see below |
+
+All three ship on `--prompt-via stdin`, not `arg`: argv is visible to any other process on the host through the process table (`ps`, /proc), which a prompt carrying task or repo context should not be. Confirmed directly, not assumed — claude and opencode by a real invocation with the prompt argument omitted and piped on stdin instead, codex the same way its own `--help` documents ("if not provided as an argument, instructions are read from stdin").
 
 Confidence is recorded per preset and shown when listing or installing one:
 
