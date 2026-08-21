@@ -52,13 +52,21 @@ cd "$cwd" 2>/dev/null || exit 0
 
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
 
-# Resolution matches the forgectl-workflow skill: $FORGECTL_BIN, then PATH.
-# Deliberately no cargo paths — the plugin does not assume the repo it is
-# installed in is a Rust project, and preferring a repo-local build is what
-# made a half-built binary able to break the very workflow used to fix it.
+# Resolution matches the forgectl-workflow skill exactly: $FORGECTL_BIN, then
+# <repo-root>/target/release/fctl, then PATH. The release path is a probe, not
+# an assumption that the host repo is cargo-built — if it is absent, resolution
+# just falls through. target/debug is excluded at every position: preferring a
+# repo-local build under active edit is what made a half-built binary able to
+# break the very workflow used to fix it.
 resolve_fctl() {
   if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
     printf '%s' "$FORGECTL_BIN"; return 0
+  fi
+  local root release
+  root="$(git rev-parse --show-toplevel 2>/dev/null)"
+  release="${root:-.}/target/release/fctl"
+  if [ -x "$release" ]; then
+    printf '%s' "$release"; return 0
   fi
   for name in fctl forgectl; do
     command -v "$name" >/dev/null 2>&1 && { command -v "$name"; return 0; }
