@@ -201,7 +201,13 @@ enum Commands {
 
     // --- Tier 3: Mutation workflows ---
     /// Merge a ready feature's branch into main
-    MergeFeature { id: String },
+    MergeFeature {
+        id: String,
+        /// Keep the merge local; skip the push to origin that otherwise
+        /// follows a successful merge automatically.
+        #[arg(long)]
+        no_push: bool,
+    },
     /// Validate a feature (check deps, phase assignment, criteria)
     ValidateFeature { id: String },
 
@@ -1272,7 +1278,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Tier 3: Mutation workflows ---
 
-        Commands::MergeFeature { id } => {
+        Commands::MergeFeature { id, no_push } => {
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 println!("{}: NOT ready — {}", id, reasons.join(", "));
@@ -1300,6 +1306,25 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
             let _ = forge_git::run("git", &["branch", "-d", &branch]);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            // A failed push must never undo or fail the merge: the merge
+            // already happened locally, and that has to stay true regardless
+            // of network state. This is also why the push runs after the
+            // branch delete above rather than gating it.
+            if no_push {
+                // Silent: --no-push is an explicit request to stay local.
+            } else if !forge_git::git_has_remote("origin") {
+                println!("no 'origin' remote — merge stayed local");
+            } else {
+                let push = forge_git::run("git", &["push", "-u", "origin", &trunk]);
+                if push.exit_ok {
+                    println!("pushed origin/{}", trunk);
+                } else {
+                    println!(
+                        "push failed — local merge is intact; retry with git push or /forgectl:backup: {}",
+                        push.stderr.trim()
+                    );
+                }
+            }
             true
         }
 
@@ -2015,6 +2040,23 @@ mod tests {
         }
     }
 
+    /// A feature `check_merge_ready` accepts outright, for tests that exercise
+    /// what `merge-feature` does once readiness is no longer in question.
+    fn make_mergeable_feature(id: &str) -> Feature {
+        let mut f = make_feature(id);
+        f.status = FeatureStatus::Qa;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        f.mergeable = true;
+        f.branch_behind = false;
+        f.ci_checks_green = true;
+        f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("abc".to_string());
+        f
+    }
+
     fn make_group(id: &str) -> Group {
         Group {
             id: id.to_string(), name: format!("Group {}", id), goal: format!("goal {}", id),
@@ -2411,7 +2453,7 @@ mod tests {
             Commands::CheckClean,
             Commands::SyncAll { id: "a".into() },
             Commands::SetBranch { id: "a".into(), sha: "abc".into() },
-            Commands::MergeFeature { id: "a".into() },
+            Commands::MergeFeature { id: "a".into(), no_push: false },
             Commands::CheckMergeReady { id: "a".into() },
             Commands::IdleWork,
         ];
@@ -2593,6 +2635,113 @@ mod tests {
         let resolved = in_dir(&dir, || resolve_db_path(None));
         assert_eq!(resolved, PathBuf::from(".forgectl.db"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- merge-feature: push behavior ---
+    //
+    // These exercise merge-feature's own push of trunk, the behavior moved
+    // in from the plugin's PostToolUse hook so it fires for every caller
+    // (workctl subprocesses included), not just Bash commands Claude runs
+    // directly.
+
+    /// A repo on trunk `main` with a ready `feature/<id>` branch one commit
+    /// ahead, plus a `Database` whose "id" feature is merge-ready. Mirrors
+    /// what `merge-feature` expects to find in both git and the plan.
+    fn repo_with_ready_feature(name: &str, id: &str) -> (PathBuf, Database) {
+        let repo = init_repo(name);
+        sh(&repo, &format!(
+            "git checkout -qb feature/{id} && echo work > work.txt && git add -A && git commit -qm work && git checkout -q main"
+        ));
+        let mut db = Database::new();
+        db.add_feature(make_mergeable_feature(id));
+        (repo, db)
+    }
+
+    /// The motivating fix: with an `origin` configured, a successful merge
+    /// pushes trunk itself — true for any caller, not just Bash commands run
+    /// directly by Claude Code, which is what the old plugin hook was blind to.
+    #[test]
+    fn merge_feature_pushes_trunk_when_origin_is_configured() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-push-test", "a");
+        let origin = repo.parent().unwrap().join("forgectl-lib-merge-push-test-origin.git");
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(&repo, &format!("git remote add origin {}", origin.display()));
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }));
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let remote_main = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
+        assert!(remote_main.exit_ok && !remote_main.stdout.trim().is_empty(),
+            "origin should have received the pushed main branch");
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// No `origin` at all must not be silent about it (the old hook's silent
+    /// skip was part of why "did it push or not" was confusing) but it must
+    /// still leave the merge itself fully succeeded.
+    #[test]
+    fn merge_feature_with_no_origin_skips_push_but_still_merges() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-noorigin-test", "a");
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }));
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
+        assert!(branch_gone, "feature branch should be deleted after merge");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `--no-push` must keep a merge fully local even when a perfectly good
+    /// origin exists — otherwise there would be no way to merge without
+    /// touching the network.
+    #[test]
+    fn merge_feature_no_push_flag_skips_push_even_with_origin() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-nopush-test", "a");
+        let origin = repo.parent().unwrap().join("forgectl-lib-merge-nopush-test-origin.git");
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(&repo, &format!("git remote add origin {}", origin.display()));
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: true }));
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let remote_refs = forge_git::run("git", &["ls-remote", origin.to_str().unwrap()]);
+        assert!(remote_refs.exit_ok && remote_refs.stdout.trim().is_empty(),
+            "--no-push must not push anything, but origin has: {}", remote_refs.stdout);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// A push that fails (origin pointing nowhere real) must not undo the
+    /// merge: the merge already happened locally, and that has to stay true
+    /// regardless of network state.
+    #[test]
+    fn merge_feature_survives_a_push_failure() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-pushfail-test", "a");
+        sh(&repo, "git remote add origin /nonexistent/does-not-exist.git");
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }));
+
+        assert!(dirty, "the local merge must still count as a change");
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
+        assert!(branch_gone, "feature branch should still be deleted despite the push failure");
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
 }

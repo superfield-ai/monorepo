@@ -38,7 +38,7 @@ If nothing resolves, say so and suggest `cargo build` (in the forgectl repo) or 
 2. **Do the work** on the feature's branch (`fctl show-feature <id>` has the branch name, acceptance criteria, and test plan).
 3. **Record git/CI reality as it changes** — `fctl set-branch <id> --sha <sha>`, `fctl sync-all <id>` (re-derives status from git + CI). **Never hand-set a feature's status from your own judgment of "I finished it."** forgectl derives readiness from git and CI, not from a model's claim — that's the whole point of using it instead of freeform tracking. If something needs a status nudge that isn't git/CI-derived (e.g. `set-status`), be explicit that you're doing so and why.
 4. **Check before merging**: `fctl check-merge-ready <id>` lists every blocking reason (draft branch, missing criteria, CI not green, stale/failing compliance or review, not mergeable, …). Don't merge past a reason you haven't actually resolved.
-5. **Merge**: `fctl merge-feature <id>`. This does a local `git merge --no-ff` into the configured trunk branch (`fctl show-default-branch`) and deletes the feature branch — it does **not** push anywhere.
+5. **Merge**: `fctl merge-feature <id>`. This does a local `git merge --no-ff` into the configured trunk branch (`fctl show-default-branch`), deletes the feature branch, and — when an `origin` remote exists — pushes trunk to `origin` itself. Pass `--no-push` to keep a merge fully local.
 
 ## Work that isn't a feature yet
 
@@ -50,9 +50,9 @@ Sometimes work happens in the trunk working tree before any feature tracks it �
 
 ## Pushing: automatic after a merge, yours the rest of the time
 
-This plugin's hook pushes the trunk branch to `origin` automatically right after `merge-feature` runs. **After a merge, don't push yourself** — it's redundant with the hook and produces a confusing double-push message.
+`fctl merge-feature <id>` pushes the trunk branch to `origin` itself, right after the local merge, whenever an `origin` remote is configured. This lives in `merge-feature` rather than a plugin hook, so it happens the same way whether the caller is Claude Code, a `workctl`-supervised loop, or anything else that shells out to it — not just Bash commands run directly in this session. **After a merge, don't push yourself** — it's redundant and produces a confusing double-push message. Pass `--no-push` to keep a merge fully local.
 
-At any other time pushing is yours to do, and the hook will not cover it. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `/forgectl:backup` for the trunk, `fctl capture <id> --push` when capturing, or push the specific branch explicitly — don't assume the trunk is called `main`, ask `fctl show-default-branch`.
+At any other time pushing is yours to do — `merge-feature` only pushes as a side effect of an actual merge. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `/forgectl:backup` for the trunk (also the right tool after a `--no-push` merge, or when the automatic push failed), `fctl capture <id> --push` when capturing, or push the specific branch explicitly — don't assume the trunk is called `main`, ask `fctl show-default-branch`.
 
 ## No PRs, no GitHub-side review
 

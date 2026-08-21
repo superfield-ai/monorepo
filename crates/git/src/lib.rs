@@ -299,6 +299,13 @@ pub fn git_push(branch: &str) -> bool {
     run("git", &["push", "-u", "origin", branch]).exit_ok
 }
 
+/// Whether `name` is a configured remote. `merge-feature` uses this to decide
+/// whether to push at all — the old plugin hook stayed silent when there was
+/// no origin, which read as the push having succeeded.
+pub fn git_has_remote(name: &str) -> bool {
+    run("git", &["remote", "get-url", name]).exit_ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +434,21 @@ mod tests {
         });
         assert_eq!(clean_state, None, "a clean repo has no operation in progress");
         assert_eq!(merging, Some("merge"), "a conflicted merge should be detected");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `merge-feature` uses this to decide whether pushing trunk is even
+    /// possible, so a repo with no `origin` configured has to read as such
+    /// rather than as a push that silently succeeded.
+    #[test]
+    fn has_remote_reflects_whether_origin_is_configured() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-has-remote-test");
+        let without = in_repo(&repo, || git_has_remote("origin"));
+        sh(&repo, "git remote add origin /nonexistent/does-not-matter.git");
+        let with = in_repo(&repo, || git_has_remote("origin"));
+        assert!(!without, "a fresh repo has no origin remote");
+        assert!(with, "a configured origin should be detected");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
