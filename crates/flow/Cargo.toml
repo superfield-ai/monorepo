@@ -6,4 +6,7 @@ edition = "2021"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+# serde_yaml is unmaintained (dtolnay archived it in 2024). serde-saphyr is
+# an actively maintained replacement with the same from_str<T>(&str) shape —
+# see the migration commit for why this one over the several other forks.
+serde-saphyr = "1"

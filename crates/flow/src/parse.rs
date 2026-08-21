@@ -72,7 +72,7 @@ impl TryFrom<FlowYaml> for Flow {
 
 pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     let parsed: FlowYaml =
-        serde_yaml::from_str(yaml_text).map_err(|e| format!("YAML parse error: {}", e))?;
+        serde_saphyr::from_str(yaml_text).map_err(|e| format!("YAML parse error: {}", e))?;
 
     if parsed.steps.is_empty() {
         return Err("Flow must have at least one step".to_string());
@@ -160,5 +160,35 @@ mod tests {
         let flow = parse_flow_yaml("name: t\nsteps:\n  - id: a\n    prompt: x\n    expect: json\n")
             .unwrap();
         assert_eq!(flow.steps[0].expect, FlowExpect::Json);
+    }
+
+    /// The actual compatibility check for the serde_yaml -> serde-saphyr
+    /// migration: every real flow definition in this repo, not just the
+    /// synthetic examples above, still parses. `CARGO_MANIFEST_DIR` is this
+    /// crate's own directory (`crates/flow`); `flows/` lives two levels up,
+    /// at the repo root.
+    #[test]
+    fn every_flow_file_in_the_repo_still_parses() {
+        let flows_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../flows");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&flows_dir).unwrap() {
+            let path = entry.unwrap().path();
+            let is_yaml = matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("yaml") | Some("yml")
+            );
+            if !is_yaml {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            parse_flow_yaml(&raw)
+                .unwrap_or_else(|e| panic!("{} failed to parse: {}", path.display(), e));
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "no flow files found under {}",
+            flows_dir.display()
+        );
     }
 }
