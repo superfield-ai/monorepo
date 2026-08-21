@@ -33,7 +33,21 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
     if result.exit_ok {
         let common_dir = result.stdout.trim();
         if !common_dir.is_empty() {
-            if let Some(root) = Path::new(common_dir).parent() {
+            let common_path = Path::new(common_dir);
+            // A non-bare checkout's common-dir is a ".git" directory one level
+            // under the repo root, so climb out of it. A bare repo (the shared
+            // object store in a `clone --bare` + `worktree add` layout) has no
+            // such subdirectory to climb out of — its common-dir *is* the repo
+            // root already. Taking `.parent()` unconditionally would anchor
+            // bare-repo worktrees one level too high, next to whatever sibling
+            // bare repos happen to share that parent directory, and collide
+            // `.forgectl.db` across unrelated projects.
+            let anchor = if common_path.file_name().is_some_and(|n| n == ".git") {
+                common_path.parent()
+            } else {
+                Some(common_path)
+            };
+            if let Some(root) = anchor {
                 return root.join(".forgectl.db");
             }
         }
@@ -819,11 +833,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     Some(ref sha) => println!("  Branch: {} (sha={}, draft={}, mergeable={})", f.branch_name, &sha[..8], f.draft, f.mergeable),
                     None => println!("  Branch: {} (not linked)", f.branch_name),
                 }
-                println!("  CI: green={} collected={} executed={}", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed);
+                println!("  CI: green={} collected={} executed={} (sha={})", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed,
+                    f.ci_head_sha.as_deref().unwrap_or("none"));
                 println!("  Compliance: {} (sha={})", f.compliance_verdict,
                     f.compliance_head_sha.as_deref().unwrap_or("none"));
                 println!("  Review: {} (sha={})", f.review_verdict,
                     f.review_head_sha.as_deref().unwrap_or("none"));
+                match (&f.claimed_by, f.claimed_at) {
+                    (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
+                    _ => println!("  Claimed by: none"),
+                }
                 false
             }
             None => { println!("Feature {} not found", id); false }
@@ -1623,8 +1642,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
             }
 
-            // Phase 3: Select — primary + speculative
-            let batch = db.select_batch(agent, now, 2);
+            // Phase 3: Select — primary + speculative. Normalized the same way
+            // select-next/select-batch/show-ready are: an unset $FORGECTL_AGENT
+            // must resolve to the same "unidentified" caller everywhere, or a
+            // feature claimed via `select-next --claim` with no agent set reads
+            // here as held by someone else instead of the same caller resuming.
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let batch = db.select_batch(Some(caller), now, 2);
             if batch.is_empty() {
                 // Phase 6: Idle — suggest what to unblock
                 println!("\nNo features ready to develop.");
@@ -2514,6 +2538,33 @@ mod tests {
         assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
     }
 
+    /// `tick` used to pass the raw, unnormalized `agent` straight to
+    /// `select_batch`, while `select-next`/`select-batch`/`show-ready` all
+    /// normalize an unset `$FORGECTL_AGENT` to `UNIDENTIFIED_CALLER` first.
+    /// With `$FORGECTL_AGENT` unset, a feature `select-next --claim`ed by
+    /// that same normalized caller would read inside `tick` as blocked by
+    /// someone else (`None != Some("unidentified")`), even though it is the
+    /// identical caller resuming its own claim. `db.record_select` is the
+    /// observable proxy here: it only fires for features `tick` actually
+    /// judged selectable.
+    #[test]
+    fn tick_agrees_with_select_next_about_the_unidentified_caller() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some(UNIDENTIFIED_CALLER.to_string());
+        f.claimed_at = Some(1_000);
+        // Ungrouped, non-parallel-safe features are only ever selected via
+        // `bumped_now` — irrelevant to what's under test, just what makes
+        // this feature reach the claim check at all without a group fixture.
+        f.bumped_now = true;
+        db.add_feature(f);
+
+        execute_command(&mut db, Commands::Tick { allow_dirty: true }, None, 1_000);
+
+        assert!(db.select_history.iter().any(|r| r.feature_id == "a"),
+            "tick must treat an unset $FORGECTL_AGENT as the same caller that already holds the claim");
+    }
+
     #[test]
     fn cmd_adhoc_start_and_integrate() {
         let mut db = Database::new();
@@ -2816,6 +2867,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A `git clone --bare` + `git worktree add` layout: the shared object
+    /// store has no ".git" subdirectory to climb out of, so anchoring there
+    /// must use the bare repo's own directory rather than its parent — two
+    /// sibling bare repos (`~/repos/a.git`, `~/repos/b.git`) sharing a parent
+    /// directory must not collide on the same `.forgectl.db`.
+    #[test]
+    fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
+        let _guard = lock_cwd();
+        let root = std::env::temp_dir().join("forgectl-lib-bare-db-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bare = root.join("proj.git");
+        sh(&root, "git init -qb main --bare proj.git");
+        sh(&bare, "git worktree add -q ../wt -b main-checkout");
+        let wt = root.join("wt");
+
+        let expected = std::fs::canonicalize(&bare).unwrap().join(".forgectl.db");
+        let from_wt = in_dir(&wt, || resolve_db_path(None));
+        assert_eq!(from_wt, expected,
+            "must anchor inside the bare repo, not one level above it");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Outside any git repo there is no common dir to anchor on, so

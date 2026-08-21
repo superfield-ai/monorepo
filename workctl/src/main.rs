@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use forge_core::{
-    Database, Feature, FlowBranch, FlowExpect, FlowStep, PromptDelivery, VendorOutput,
+    Database, Feature, FeatureStatus, FlowBranch, FlowExpect, FlowStep, PromptDelivery, VendorOutput,
     Budget, SpinCheckConfig, VersionStatus, VersionOrigin, FeedbackOutcome, StartOptions,
 };
 use std::collections::{HashMap, HashSet};
@@ -1455,6 +1455,25 @@ fn caller_identity() -> String {
     std::env::var("FORGECTL_AGENT").unwrap_or_else(|_| "unidentified".to_string())
 }
 
+/// Record `caller` as holding `feature_id`, refreshing the lease, and advance
+/// status to in-progress only if the feature hasn't started yet — mirrors
+/// forgectl's own `claim_feature` exactly. Duplicated rather than shared:
+/// forgectl's version is a private CLI-layer helper, not something
+/// `forge-core` exposes, and workctl already duplicates `caller_identity`/
+/// `now_secs` above for the same reason. `select_next`/`select_batch` only
+/// *respect* other callers' claims here (see their call sites); without this,
+/// nothing ever stamps one, so two concurrent `workctl` processes would still
+/// both be handed — and both start agent work on — the same feature.
+fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+    if let Some(f) = db.get_feature_mut(feature_id) {
+        f.claimed_by = Some(caller.to_string());
+        f.claimed_at = Some(now);
+        if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
+            f.status = FeatureStatus::InProgress;
+        }
+    }
+}
+
 /// Ask the forge what to work on, run an agent through a flow against it, then
 /// let the forge observe what actually happened.
 ///
@@ -1503,6 +1522,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     if args.dry_run {
         // @skill: references are left unresolved here rather than actually run —
         // resolving means spawning a vendor for real, which a dry run must not do.
+        // A dry run previews only — no agent runs, so claiming it would be a lie.
         println!("\n--- resolved first prompt (dry run; @skill: references not run) ---");
         match db.flow_get(&args.flow).and_then(|f| f.steps.first()) {
             Some(step) => {
@@ -1516,6 +1536,18 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
         }
         return false;
     }
+
+    // Claim and persist immediately, before the agent runs: a second
+    // `workctl work` invocation racing to pick the same feature must see this
+    // claim, and it only can if it's on disk before that other process's own
+    // selection reads the file. This is the same window `select-next --claim`
+    // closes for forgectl's own CLI, just from the harness side.
+    claim_feature(db, &feature_id, &caller_identity(), now_secs());
+    let _ = db.save(db_path);
+    // Re-read: claiming may have advanced status to in-progress, and the
+    // agent's prompt context (`{{feature.status}}`) should see that, not the
+    // stale snapshot taken before the claim.
+    let feature = db.features[&feature_id].clone();
 
     // Feature work belongs in the feature's own checkout, not wherever the
     // harness was invoked. Without this, parallel features would trample one
@@ -1692,6 +1724,20 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
                 }
                 if done_here(db, &id) { finished.push(id); } else { batch.push(id); }
             }
+        }
+
+        // Claim everything about to receive agent work this round, and persist
+        // right away. Unlike select-batch's speculative candidates in
+        // forgectl's own CLI (deliberately left open for whoever selects
+        // them), every id in `batch` here is about to actually be dispatched
+        // by *this* process via `run_batch` below — leaving them unclaimed
+        // would let a second `workctl loop --parallel` process pick up the
+        // same features mid-run.
+        if !batch.is_empty() {
+            for id in &batch {
+                claim_feature(db, id, &caller, now);
+            }
+            let _ = db.save(db_path);
         }
 
         // Report them once rather than every iteration: with --merge they are
@@ -3042,6 +3088,60 @@ steps:
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The bug this guards: `select_next`/`select_batch` were made to
+    /// *respect* claims, but nothing in `workctl` ever stamped one, so a
+    /// second `workctl work` racing on the same feature would still be
+    /// handed it. A claim that isn't saved before the caller reads it back
+    /// off disk offers no protection at all, so this also checks the file.
+    #[test]
+    fn work_claims_the_feature_it_selects_and_persists_it() {
+        let dir = std::env::temp_dir().join("workctl-work-claim-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("claim.db");
+
+        let mut db = Database::new();
+        let mut f = work_feature();
+        f.dependencies.clear();
+        db.add_feature(f);
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        let dirty = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "v".into(), flow: "test-flow".into(), feature: None, sync: false,
+            forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 30,
+            verbose: false, dry_run: false,
+        });
+        assert!(dirty);
+        assert_eq!(db.features["auth"].claimed_by.as_deref(), Some("unidentified"),
+            "the selected feature must be claimed, not just filtered on");
+
+        let on_disk = Database::load(&db_path).unwrap();
+        assert_eq!(on_disk.features["auth"].claimed_by.as_deref(), Some("unidentified"),
+            "the claim must be on disk, not only in this process's memory, or a \
+             concurrent workctl reading the file would never see it");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A dry run only previews a prompt — no agent runs — so it must not
+    /// claim the feature; claiming would misrepresent it as being worked.
+    #[test]
+    fn work_dry_run_does_not_claim_the_feature() {
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        register_test_flow(&mut db);
+        db.vendor_register("boom", "false", vec![], PromptDelivery::Stdin, VendorOutput::Text, None)
+            .unwrap();
+
+        run_work(&mut db, Path::new("unused.db"), WorkArgs {
+            vendor: "boom".into(), flow: "test-flow".into(), feature: Some("auth".into()),
+            sync: false, forge: "forgectl".into(), worktree: false, allow_unsandboxed: true, max_steps: 5, timeout: 10,
+            verbose: false, dry_run: true,
+        });
+        assert!(db.features["auth"].claimed_by.is_none());
+    }
+
     #[test]
     fn work_dry_run_shows_the_prompt_without_running_an_agent() {
         let mut db = Database::new();
@@ -3159,6 +3259,50 @@ steps:
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `select_next`/`select_batch` inside the loop respect claims, but that
+    /// only stops a second concurrent `workctl loop` if something actually
+    /// stamps one here. Without it, two `workctl loop --parallel` processes
+    /// could still both dispatch agent work at the same feature.
+    #[test]
+    fn loop_claims_every_feature_it_dispatches_work_to() {
+        let dir = std::env::temp_dir().join("workctl-loop-claim-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("claim.db");
+
+        let mut db = Database::new();
+        let mut a = work_feature();
+        a.id = "a".into();
+        a.branch_name = "feature/a".into();
+        a.dependencies.clear();
+        a.parallel_safe = true;
+        let mut b = work_feature();
+        b.id = "b".into();
+        b.branch_name = "feature/b".into();
+        b.dependencies.clear();
+        b.parallel_safe = true;
+        db.add_feature(a);
+        db.add_feature(b);
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+
+        run_loop(&mut db, &db_path, LoopArgs {
+            max_iterations: 1, parallel: 2, ..loop_args("v", "test-flow")
+        });
+
+        for id in ["a", "b"] {
+            assert_eq!(db.features[id].claimed_by.as_deref(), Some("unidentified"),
+                "{} was dispatched agent work but never claimed", id);
+        }
+        let on_disk = Database::load(&db_path).unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(on_disk.features[id].claimed_by.as_deref(), Some("unidentified"),
+                "{}'s claim must be on disk for a concurrent workctl to see it", id);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Several features are driven in one round, and the agent calls really do
     /// overlap: three vendors that each sleep ~0.4s finish in well under the
     /// 1.2s a sequential run would need.
@@ -3254,6 +3398,7 @@ steps:
         f.mergeable = true;
         f.ci_checks_green = true;
         f.branch_sha = Some("abc123".to_string());
+        f.ci_head_sha = Some("abc123".to_string());
         f.review_verdict = forge_core::GateVerdict::Pass;
         f.review_head_sha = Some("abc123".to_string());
         db.add_feature(f);
