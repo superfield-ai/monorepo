@@ -58,3 +58,77 @@ pub fn run_review(
         GateVerdict::Advisory
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_command_is_not_green_and_says_why() {
+        let r = run_ci_script("");
+        assert!(!r.green);
+        assert!(r.stdout.is_empty());
+        assert!(r.stderr.contains("no ci_command configured"));
+    }
+
+    #[test]
+    fn exit_zero_command_is_green_and_captures_stdout() {
+        let r = run_ci_script("echo hello");
+        assert!(r.green);
+        assert!(r.stdout.contains("hello"), "{:?}", r.stdout);
+    }
+
+    #[test]
+    fn nonzero_exit_command_is_not_green() {
+        let r = run_ci_script("exit 1");
+        assert!(!r.green);
+    }
+
+    #[test]
+    fn runs_inside_the_given_directory() {
+        let dir = std::env::temp_dir().join("forge-ci-run-dir-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker.txt"), "x").unwrap();
+
+        let r = run_ci_script_in("test -f marker.txt", Some(dir.to_str().unwrap()));
+        assert!(r.green, "should find marker.txt when run inside {:?}", dir);
+
+        let r = run_ci_script("test -f marker.txt");
+        assert!(!r.green, "should not find marker.txt without dir routing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_zero_collected_is_an_unknown_signal_not_a_failure() {
+        assert_eq!(
+            run_review(0, 0, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn review_collected_but_none_executed_fails() {
+        assert_eq!(
+            run_review(0, 10, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn review_high_execution_ratio_passes() {
+        assert_eq!(
+            run_review(9, 10, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn review_low_execution_ratio_is_advisory_not_a_hard_fail() {
+        assert_eq!(
+            run_review(1, 10, forge_core::FeatureStatus::Proposed),
+            GateVerdict::Advisory
+        );
+    }
+}

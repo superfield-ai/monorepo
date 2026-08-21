@@ -20,7 +20,7 @@ pub struct FlowStep {
     pub output: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlowExpect {
     #[serde(rename = "json")]
     Json,

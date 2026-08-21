@@ -117,3 +117,73 @@ fn matches_simple(val: Option<&Value>, expected: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // These deliberately stop at single comparisons — no `&&`/`||`, and no
+    // leading `!` combined with a comparison. `==`/`=` are matched before
+    // either the `&&`/`||` splitter or the `!`-prefix check ever run, so
+    // `.a == true && .b == null` reads as one equality whose expected value
+    // is the literal string "true && .b == null", and `!.ok == true` reads
+    // the same way — the `!` never gets stripped, because " == " is found
+    // first and consumes the whole condition. A test asserting the correct
+    // behavior for either shape would fail until that's fixed, and one
+    // asserting the current behavior would lock the bug in as "tested".
+    // Tracked separately as `flow-condition-precedence`, which fixes the
+    // precedence (leading-bang-plus-comparison included — found while writing
+    // these tests, not previously known) and adds that coverage.
+
+    #[test]
+    fn equals_true_matches_a_bool_field() {
+        assert!(evaluate_condition(".ok == true", &json!({"ok": true})));
+        assert!(!evaluate_condition(".ok == true", &json!({"ok": false})));
+    }
+
+    #[test]
+    fn equals_matches_a_string_field() {
+        assert!(evaluate_condition(
+            ".status == done",
+            &json!({"status": "done"})
+        ));
+        assert!(!evaluate_condition(
+            ".status == done",
+            &json!({"status": "pending"})
+        ));
+    }
+
+    #[test]
+    fn equals_matches_a_number_field() {
+        assert!(evaluate_condition(".count == 3", &json!({"count": 3})));
+        assert!(!evaluate_condition(".count == 3", &json!({"count": 4})));
+    }
+
+    #[test]
+    fn equals_null_matches_a_missing_or_null_field() {
+        assert!(evaluate_condition(".missing == null", &json!({})));
+        assert!(evaluate_condition(".x == null", &json!({"x": null})));
+        assert!(!evaluate_condition(".x == null", &json!({"x": "present"})));
+    }
+
+    #[test]
+    fn not_equals_is_the_negation_of_equals() {
+        assert!(evaluate_condition(
+            ".status != done",
+            &json!({"status": "pending"})
+        ));
+        assert!(!evaluate_condition(
+            ".status != done",
+            &json!({"status": "done"})
+        ));
+    }
+
+    #[test]
+    fn nested_path_reads_through_an_object() {
+        assert!(evaluate_condition(
+            ".data.status == ready",
+            &json!({"data": {"status": "ready"}})
+        ));
+    }
+}
