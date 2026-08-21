@@ -41,6 +41,35 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(".forgectl.db")
 }
 
+/// Current unix time for claim stamps and lease checks. `dag`/`db` stay pure
+/// and take this as a plain `u64` rather than calling `SystemTime::now()`
+/// themselves — this is the one place in the CLI layer that does.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Stand-in caller identity when `$FORGECTL_AGENT` is unset. Same term the
+/// capability-refusal message already uses for this case, kept consistent
+/// rather than inventing a second name for the same situation.
+const UNIDENTIFIED_CALLER: &str = "unidentified";
+
+/// Record `caller` as holding `feature_id`, refreshing the lease. Advances
+/// status to `in-progress` only if the feature hasn't started yet —
+/// reclaiming an already-`coded`-or-further feature to resume it must not
+/// regress it back to square one.
+fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+    if let Some(f) = db.get_feature_mut(feature_id) {
+        f.claimed_by = Some(caller.to_string());
+        f.claimed_at = Some(now);
+        if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
+            f.status = FeatureStatus::InProgress;
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     // --- Feature commands ---
@@ -188,11 +217,20 @@ enum Commands {
         /// Hand out work even though trunk has uncommitted changes.
         #[arg(long)]
         allow_dirty: bool,
+        /// Take the selected feature: record this caller as `claimed_by` and
+        /// advance it to `in-progress` if it hasn't started yet.
+        #[arg(long)]
+        claim: bool,
     },
     /// Pick primary + speculative features
     SelectBatch {
         #[arg(long, default_value = "2")] max_speculative: usize,
         #[arg(long)] allow_dirty: bool,
+        /// Claim the primary pick (not the speculative ones — those stay
+        /// available for whoever actually calls select-next/select-batch on
+        /// them next).
+        #[arg(long)]
+        claim: bool,
     },
     /// Show where a feature sits in the execution queue
     PlanPosition { id: String },
@@ -537,7 +575,11 @@ fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&s
 
 // --- Command execution ---
 
-fn execute_command(db: &mut Database, command: Commands) -> bool {
+/// `agent`/`now` are only consulted by the handful of arms that touch claims
+/// or selection (`SelectNext`, `SelectBatch`, `Tick`, `AutoLoop`) — threaded
+/// through here rather than re-read per arm so every arm in one dispatch
+/// agrees on who's asking and what time it is.
+fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, now: u64) -> bool {
     match command {
         Commands::AddFeature {
             id, problem, branch_name, status, acceptance_criteria, test_plan,
@@ -556,7 +598,8 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 test_plan, agent_handoff, dependencies: Vec::new(), parallel_safe: false,
                 parallel_group: None, kind, risk, expected_touchpoints: touchpoints,
                 test_surfaces, branch_sha: None, draft: true, mergeable: false,
-                branch_behind: false, adhoc: false, bumped_now: false,
+                branch_behind: false,
+                adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
                 ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
                 compliance_verdict: GateVerdict::None, compliance_head_sha: None,
                 review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
@@ -566,18 +609,28 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             true
         }
 
-        Commands::SetStatus { id, status } => match db.get_feature_mut(&id) {
-            Some(f) => {
-                if !Database::status_transition_valid(f.status, status) {
-                    println!("Invalid transition: {} -> {} (status can only move forward)", f.status, status);
-                    return false;
-                }
-                f.status = status;
-                println!("Updated {} status to {}", id, f.status);
-                true
+        Commands::SetStatus { id, status } => {
+            if status != FeatureStatus::Wontfix {
+                println!(
+                    "set-status now only accepts wontfix — every other status is derived \
+                     automatically by sync-branch/sync-all, or set by merge-feature. To mark \
+                     this out of scope: fctl set-status {} wontfix.", id
+                );
+                return false;
             }
-            None => { println!("Feature {} not found", id); false }
-        },
+            match db.get_feature_mut(&id) {
+                Some(f) => {
+                    if !Database::status_transition_valid(f.status, status) {
+                        println!("Invalid transition: {} -> {} (status can only move forward)", f.status, status);
+                        return false;
+                    }
+                    f.status = status;
+                    println!("Updated {} status to {}", id, f.status);
+                    true
+                }
+                None => { println!("Feature {} not found", id); false }
+            }
+        }
 
         Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
             Some(f) => {
@@ -949,7 +1002,8 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         },
 
         Commands::ShowReady => {
-            let ready = db.ready_features();
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let ready = db.ready_features_for(Some(caller), now);
             if ready.is_empty() { println!("No features ready to develop."); }
             else {
                 for id in &ready {
@@ -1209,36 +1263,57 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             std::process::exit(1);
         }
 
-        Commands::SelectNext { allow_dirty } => {
+        Commands::SelectNext { allow_dirty, claim } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
                 return false;
             }
-            match db.select_next() {
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let selected = db.select_next(Some(caller), now);
+            match &selected {
                 Some(id) => {
-                    let f = &db.features[&id];
+                    let f = &db.features[id];
                     println!("Next: {} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
-                    if let Some(pos) = db.group_position(&id) { println!("  {}", pos); }
+                    if let Some(pos) = db.group_position(id) { println!("  {}", pos); }
                 }
                 None => println!("No features ready to develop."),
             }
-            false
+            match selected {
+                Some(id) if claim => {
+                    claim_feature(db, &id, caller, now);
+                    println!("Claimed {} for {}", id, caller);
+                    true
+                }
+                _ => false,
+            }
         }
 
-        Commands::SelectBatch { max_speculative, allow_dirty } => {
+        Commands::SelectBatch { max_speculative, allow_dirty, claim } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
                 return false;
             }
-            let batch = db.select_batch(max_speculative);
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let batch = db.select_batch(Some(caller), now, max_speculative);
             if batch.is_empty() {
                 println!("No features ready to develop.");
-            } else {
-                for (i, id) in batch.iter().enumerate() {
-                    let f = &db.features[id];
-                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
-                    println!("  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
-                }
+                return false;
             }
-            false
+            for (i, id) in batch.iter().enumerate() {
+                let f = &db.features[id];
+                let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                println!("  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
+            }
+            // Only the primary is claimed: the speculative picks stay open
+            // for whoever actually runs select-next/select-batch on them —
+            // claiming every candidate here would lock out the very
+            // parallelism speculative selection exists for.
+            match batch.first() {
+                Some(id) if claim => {
+                    claim_feature(db, id, caller, now);
+                    println!("Claimed {} for {}", id, caller);
+                    true
+                }
+                _ => false,
+            }
         }
 
         Commands::PlanPosition { id } => match db.group_position(&id) {
@@ -1549,7 +1624,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
 
             // Phase 3: Select — primary + speculative
-            let batch = db.select_batch(2);
+            let batch = db.select_batch(agent, now, 2);
             if batch.is_empty() {
                 // Phase 6: Idle — suggest what to unblock
                 println!("\nNo features ready to develop.");
@@ -1603,7 +1678,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 count += 1;
                 if max > 0 && count > max { break; }
                 println!("=== tick {} ===", count);
-                execute_command(db, Commands::Tick { allow_dirty });
+                execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
                 if max == 0 { std::thread::sleep(std::time::Duration::from_secs(5)); }
             }
             false
@@ -1946,7 +2021,7 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                             println!("{}", msg);
                             continue;
                         }
-                        let dirty = execute_command(db, cli.command);
+                        let dirty = execute_command(db, cli.command, agent, now_secs());
                         if dirty {
                             if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
                         }
@@ -2011,7 +2086,10 @@ pub fn run() {
     if matches!(cli.command, Commands::Shell) {
         run_shell(&mut db, &db_path, &granted, agent.as_deref());
     } else {
-        let dirty = execute_command(&mut db, cli.command);
+        // Computed once here rather than re-read per command: every arm in
+        // one dispatch should agree on who's asking and what time it is.
+        let now = now_secs();
+        let dirty = execute_command(&mut db, cli.command, agent.as_deref(), now);
         if dirty {
             if let Err(e) = db.save(&db_path) { eprintln!("Failed to save: {}", e); }
         }
@@ -2033,7 +2111,7 @@ mod tests {
             parallel_group: None, kind: FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false,
+            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
@@ -2079,7 +2157,7 @@ mod tests {
                 "returns Hello, <name>!".to_string(),
                 "handles an empty name".to_string(),
             ],
-        });
+        }, None, 0);
         assert!(dirty);
         assert_eq!(db.features["a"].acceptance_criteria.len(), 2);
         assert_eq!(db.features["a"].acceptance_criteria[0], "returns Hello, <name>!",
@@ -2091,7 +2169,7 @@ mod tests {
         let mut db = Database::new();
         let dirty = execute_command(&mut db, Commands::SetCriteria {
             id: "nope".to_string(), criteria: vec!["x".to_string()],
-        });
+        }, None, 0);
         assert!(!dirty);
     }
 
@@ -2101,7 +2179,7 @@ mod tests {
         db.add_feature(make_feature("a"));
         let dirty = execute_command(&mut db, Commands::SetTestPlan {
             id: "a".to_string(), steps: vec!["unit, then integration".to_string()],
-        });
+        }, None, 0);
         assert!(dirty);
         assert_eq!(db.features["a"].test_plan, vec!["unit, then integration"]);
     }
@@ -2113,7 +2191,7 @@ mod tests {
         db.add_feature(make_feature("b"));
         let dirty = execute_command(&mut db, Commands::AddDependency {
             feature: "b".to_string(), depends_on: "a".to_string(),
-        });
+        }, None, 0);
         assert!(!dirty);
         assert!(db.features["b"].dependencies.is_empty());
     }
@@ -2124,9 +2202,43 @@ mod tests {
         let mut a = make_feature("a"); a.status = FeatureStatus::Qa; db.add_feature(a);
         let dirty = execute_command(&mut db, Commands::SetStatus {
             id: "a".to_string(), status: FeatureStatus::Coded,
-        });
+        }, None, 0);
         assert!(!dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Qa);
+    }
+
+    /// Status is derived now; `set-status` is only a route to the one thing
+    /// derivation can't decide on its own — that a feature is out of scope.
+    #[test]
+    fn cmd_set_status_rejects_everything_but_wontfix() {
+        for status in [
+            FeatureStatus::Proposed, FeatureStatus::Specced, FeatureStatus::InProgress,
+            FeatureStatus::Coded, FeatureStatus::Qa, FeatureStatus::Merged,
+        ] {
+            let mut db = Database::new();
+            let mut a = make_feature("a"); a.status = FeatureStatus::Proposed; db.add_feature(a);
+            let dirty = execute_command(&mut db, Commands::SetStatus {
+                id: "a".to_string(), status,
+            }, None, 0);
+            assert!(!dirty, "{:?} must be rejected", status);
+            assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
+        }
+    }
+
+    #[test]
+    fn cmd_set_status_wontfix_still_works_from_any_non_terminal_status() {
+        for status in [
+            FeatureStatus::Proposed, FeatureStatus::Specced, FeatureStatus::InProgress,
+            FeatureStatus::Coded, FeatureStatus::Qa,
+        ] {
+            let mut db = Database::new();
+            let mut a = make_feature("a"); a.status = status; db.add_feature(a);
+            let dirty = execute_command(&mut db, Commands::SetStatus {
+                id: "a".to_string(), status: FeatureStatus::Wontfix,
+            }, None, 0);
+            assert!(dirty, "wontfix from {:?} should be accepted", status);
+            assert_eq!(db.features["a"].status, FeatureStatus::Wontfix);
+        }
     }
 
     #[test]
@@ -2134,7 +2246,7 @@ mod tests {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
         execute_command(&mut db, Commands::SetBranch {
             id: "a".to_string(), sha: "abc123".to_string(),
-        });
+        }, None, 0);
         assert!(!db.features["a"].draft);
     }
 
@@ -2144,7 +2256,7 @@ mod tests {
         let mut a = make_feature("a"); a.ci_checks_green = true; a.ci_tests_executed = 5; db.add_feature(a);
         execute_command(&mut db, Commands::SetCi {
             id: "a".to_string(), green: None, collected: Some(10), executed: None,
-        });
+        }, None, 0);
         assert!(db.features["a"].ci_checks_green);
         assert_eq!(db.features["a"].ci_tests_collected, 10);
         assert_eq!(db.features["a"].ci_tests_executed, 5);
@@ -2158,7 +2270,7 @@ mod tests {
             status: FeatureStatus::Proposed, acceptance_criteria: Vec::new(), test_plan: Vec::new(),
             agent_handoff: String::new(), kind: FeatureKind::Feature, risk: 0,
             touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        });
+        }, None, 0);
         assert!(!dirty);
         assert!(!db.features.contains_key("a"));
     }
@@ -2170,7 +2282,7 @@ mod tests {
         let mut g = make_group("p1"); g.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(g);
         let dirty = execute_command(&mut db, Commands::GroupRemoveFeature {
             group_id: "p1".to_string(), feature_id: "a".to_string(),
-        });
+        }, None, 0);
         assert!(dirty);
         assert!(db.groups["p1"].children.is_empty());
     }
@@ -2182,7 +2294,7 @@ mod tests {
         db.add_group(make_group("r1"));
         let dirty = execute_command(&mut db, Commands::GroupAddChild {
             parent_id: "r1".to_string(), child_id: "p1".to_string(),
-        });
+        }, None, 0);
         assert!(dirty);
         assert!(db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
         // No stored back-pointer: the parent is derived, not a field on p1.
@@ -2196,7 +2308,7 @@ mod tests {
         let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
         let dirty = execute_command(&mut db, Commands::GroupRemoveChild {
             parent_id: "r1".to_string(), child_id: "p1".to_string(),
-        });
+        }, None, 0);
         assert!(dirty);
         assert!(!db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
         assert!(db.group_parents("p1").is_empty());
@@ -2205,14 +2317,14 @@ mod tests {
     #[test]
     fn cmd_set_parallel_safe() {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetParallelSafe { id: "a".to_string(), safe: true });
+        execute_command(&mut db, Commands::SetParallelSafe { id: "a".to_string(), safe: true }, None, 0);
         assert!(db.features["a"].parallel_safe);
     }
 
     #[test]
     fn cmd_set_kind() {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetKind { id: "a".to_string(), kind: FeatureKind::DevScout });
+        execute_command(&mut db, Commands::SetKind { id: "a".to_string(), kind: FeatureKind::DevScout }, None, 0);
         assert_eq!(db.features["a"].kind, FeatureKind::DevScout);
     }
 
@@ -2221,9 +2333,9 @@ mod tests {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
         execute_command(&mut db, Commands::SetSpecQuality {
             id: "a".to_string(), quality: Some("complete".to_string()),
-        });
+        }, None, 0);
         assert_eq!(db.features["a"].spec_quality.as_deref(), Some("complete"));
-        execute_command(&mut db, Commands::SetSpecQuality { id: "a".to_string(), quality: None });
+        execute_command(&mut db, Commands::SetSpecQuality { id: "a".to_string(), quality: None }, None, 0);
         assert!(db.features["a"].spec_quality.is_none());
     }
 
@@ -2231,7 +2343,7 @@ mod tests {
     fn cmd_set_ci_command() {
         let mut db = Database::new();
         assert!(db.ci_command.is_empty());
-        execute_command(&mut db, Commands::SetCiCommand { command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string() });
+        execute_command(&mut db, Commands::SetCiCommand { command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string() }, None, 0);
         assert_eq!(db.ci_command, "docker run --rm -v .:/w -w /w myimage ci.sh");
     }
 
@@ -2239,7 +2351,7 @@ mod tests {
     fn cmd_set_compliance_command() {
         let mut db = Database::new();
         assert!(db.compliance_command.is_empty());
-        execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() });
+        execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() }, None, 0);
         assert_eq!(db.compliance_command, "make lint");
     }
 
@@ -2247,7 +2359,7 @@ mod tests {
     fn cmd_set_default_branch() {
         let mut db = Database::new();
         assert_eq!(db.effective_default_branch(), "main");
-        let dirty = execute_command(&mut db, Commands::SetDefaultBranch { branch: "master".to_string() });
+        let dirty = execute_command(&mut db, Commands::SetDefaultBranch { branch: "master".to_string() }, None, 0);
         assert!(dirty);
         assert_eq!(db.effective_default_branch(), "master");
     }
@@ -2260,13 +2372,13 @@ mod tests {
             status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
             test_plan: vec!["t".to_string()], agent_handoff: String::new(),
             kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        });
+        }, None, 0);
         let dirty = execute_command(&mut db, Commands::AddFeature {
             id: "a".to_string(), problem: "p2".to_string(), branch_name: "b2".to_string(),
             status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
             test_plan: vec!["t".to_string()], agent_handoff: String::new(),
             kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        });
+        }, None, 0);
         assert!(!dirty);
     }
 
@@ -2275,7 +2387,7 @@ mod tests {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.dependencies = vec!["missing".to_string()];
         db.add_feature(a);
-        let dirty = execute_command(&mut db, Commands::ValidateFeature { id: "a".to_string() });
+        let dirty = execute_command(&mut db, Commands::ValidateFeature { id: "a".to_string() }, None, 0);
         assert!(!dirty);
     }
 
@@ -2314,9 +2426,92 @@ mod tests {
         db.add_feature(f);
         db.assign_feature("feat1", "phase1").unwrap();
         db.bump_now("feat1").unwrap();
-        let batch = db.select_batch(2);
+        let batch = db.select_batch(None, 0, 2);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0], "feat1");
+    }
+
+    // --- Claim/lease ---
+
+    #[test]
+    fn cmd_select_next_claim_advances_proposed_to_in_progress() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a")); // starts proposed, no branch
+        let dirty = execute_command(&mut db, Commands::SelectNext {
+            allow_dirty: false, claim: true,
+        }, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+        assert_eq!(db.features["a"].claimed_at, Some(1_000));
+        assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
+    }
+
+    #[test]
+    fn cmd_select_next_claim_does_not_regress_a_coded_feature() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Coded;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        db.add_feature(f);
+        let dirty = execute_command(&mut db, Commands::SelectNext {
+            allow_dirty: false, claim: true,
+        }, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"),
+            "claiming still records who resumed it");
+        assert_eq!(db.features["a"].status, FeatureStatus::Coded,
+            "resuming a feature already past in-progress must not regress its status");
+    }
+
+    #[test]
+    fn cmd_select_next_without_claim_never_mutates() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(&mut db, Commands::SelectNext {
+            allow_dirty: false, claim: false,
+        }, Some("agent-1"), 1_000);
+        assert!(!dirty, "a plain select must stay a pure read");
+        assert!(db.features["a"].claimed_by.is_none());
+        assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
+    }
+
+    /// `--claim` on select-batch only claims the primary pick — claiming
+    /// every speculative candidate too would lock out the parallelism
+    /// speculative selection exists for.
+    #[test]
+    fn cmd_select_batch_claim_claims_only_the_primary() {
+        let mut db = Database::new();
+        db.add_group_simple("p1", "P1");
+        let a = make_feature("a");
+        let mut b = make_feature("b"); b.parallel_safe = true;
+        db.add_feature(a);
+        db.add_feature(b);
+        db.assign_feature("a", "p1").unwrap();
+        let dirty = execute_command(&mut db, Commands::SelectBatch {
+            max_speculative: 2, allow_dirty: false, claim: true,
+        }, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+        assert!(db.features["b"].claimed_by.is_none(),
+            "speculative picks must stay unclaimed so another caller can take them");
+    }
+
+    /// End-to-end: `--claim` actually reaches the parsed command and the
+    /// handler that acts on it, not just the handler in isolation.
+    #[test]
+    fn select_next_claim_flag_end_to_end() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let cli = Cli::try_parse_from(&["fctl", "select-next", "--claim"]).expect("parse");
+        match &cli.command {
+            Commands::SelectNext { claim, .. } => assert!(*claim),
+            other => panic!("wrong command: {}", command_name(other)),
+        }
+        let dirty = execute_command(&mut db, cli.command, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+        assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
     }
 
     #[test]
@@ -2449,7 +2644,7 @@ mod tests {
             Commands::ShowReady,
             Commands::StatusSummary,
             Commands::ShowFeature { id: "a".into() },
-            Commands::SelectNext { allow_dirty: false },
+            Commands::SelectNext { allow_dirty: false, claim: false },
             Commands::CheckClean,
             Commands::SyncAll { id: "a".into() },
             Commands::SetBranch { id: "a".into(), sha: "abc".into() },
@@ -2669,7 +2864,7 @@ mod tests {
         sh(&repo, &format!("git remote add origin {}", origin.display()));
 
         let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }));
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
@@ -2690,7 +2885,7 @@ mod tests {
         let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-noorigin-test", "a");
 
         let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }));
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
@@ -2712,7 +2907,7 @@ mod tests {
         sh(&repo, &format!("git remote add origin {}", origin.display()));
 
         let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: true }));
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: true }, None, 0));
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
@@ -2734,7 +2929,7 @@ mod tests {
         sh(&repo, "git remote add origin /nonexistent/does-not-exist.git");
 
         let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }));
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
 
         assert!(dirty, "the local merge must still count as a change");
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);

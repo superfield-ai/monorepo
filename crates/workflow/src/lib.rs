@@ -1,8 +1,15 @@
-use forge_core::Database;
+use forge_core::{recompute_status, Database};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
 const CI_OUTPUT_LIMIT: usize = 4000;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
@@ -40,9 +47,19 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     f.mergeable = mergeable;
     f.branch_behind = behind;
 
+    // Enough is known here (branch existence, draft-ness) to tell
+    // proposed/specced/in-progress apart; reaching coded/qa needs CI and
+    // review too, which is why `sync_all_feature` recomputes again at the end.
+    let old_status = f.status;
+    let status_note = if recompute_status(f, now_secs()) {
+        format!(" status: {} -> {}", old_status, f.status)
+    } else {
+        String::new()
+    };
+
     Ok(format!(
-        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
-        feature_id, branch, &sha[..8], merged, ahead, mergeable
+        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}",
+        feature_id, branch, &sha[..8], merged, ahead, mergeable, status_note
     ))
 }
 
@@ -164,7 +181,7 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
 /// false forever with nothing in the output to explain why.
 pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     // Order matters: sync_branch records the SHA the later gates report against.
-    [
+    let mut msgs: Vec<String> = [
         ("sync-branch", sync_branch(db, feature_id)),
         ("ci", run_ci(db, feature_id)),
         ("compliance", sync_compliance(db, feature_id)),
@@ -175,7 +192,18 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
         Ok(m) => m,
         Err(e) => format!("{}: {} FAILED: {}", feature_id, gate, e),
     })
-    .collect()
+    .collect();
+
+    // Recomputed again here, not just inside sync_branch above: only once CI
+    // and review have also run does the feature have enough fresh state to
+    // potentially reach `coded` or `qa`.
+    if let Some(f) = db.features.get_mut(feature_id) {
+        let old_status = f.status;
+        if recompute_status(f, now_secs()) {
+            msgs.push(format!("{}: status: {} -> {}", feature_id, old_status, f.status));
+        }
+    }
+    msgs
 }
 
 /// Truncate to `max` characters.
@@ -239,6 +267,8 @@ mod tests {
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
@@ -317,6 +347,30 @@ mod tests {
         std::env::set_current_dir(&previous).unwrap();
 
         assert!(!draft, "a branch with commits must not be marked draft");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// `sync_branch` derives status as it goes, and reports the change in its
+    /// own message: linking a branch (even an empty, draft one) is enough to
+    /// tell `specced` apart from `in-progress`.
+    #[test]
+    fn sync_branch_derives_status_and_reports_the_change() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-derive-status-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        assert_eq!(db.features["x"].status, FeatureStatus::Specced);
+
+        let msg = sync_branch(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_eq!(db.features["x"].status, FeatureStatus::InProgress,
+            "a linked branch means work has started, even before it has commits");
+        assert!(msg.contains("status: specced -> in-progress"), "got: {}", msg);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

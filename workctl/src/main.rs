@@ -1438,6 +1438,23 @@ fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Path
     Ok(path)
 }
 
+/// Current unix time for the selectors' claim-lease checks. workctl has no
+/// long-lived dispatch loop of its own comparable to forgectl's `run()` — each
+/// selection point just asks for the current time on the spot.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Caller identity for claims, from `$FORGECTL_AGENT` — same env var and same
+/// "unidentified" fallback forgectl's CLI uses, so a claim recorded by either
+/// binary reads the same way.
+fn caller_identity() -> String {
+    std::env::var("FORGECTL_AGENT").unwrap_or_else(|_| "unidentified".to_string())
+}
+
 /// Ask the forge what to work on, run an agent through a flow against it, then
 /// let the forge observe what actually happened.
 ///
@@ -1464,7 +1481,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
             }
             id
         }
-        None => match db.select_next() {
+        None => match db.select_next(Some(&caller_identity()), now_secs()) {
             Some(id) => id,
             None => {
                 println!("The forge has nothing ready to work on.");
@@ -1638,6 +1655,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
     let mut skip: HashSet<String> = HashSet::new();
     let mut reported_ready: HashSet<String> = HashSet::new();
     let mut iteration = 0;
+    let caller = caller_identity();
 
     loop {
         if args.max_iterations > 0 && iteration >= args.max_iterations {
@@ -1660,13 +1678,14 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
             !skip.contains(id) && db.check_merge_ready(id).is_empty()
         };
 
+        let now = now_secs();
         let mut batch: Vec<String> = Vec::new();
         let mut finished: Vec<String> = Vec::new();
-        if let Some(primary) = db.select_next().filter(|id| !skip.contains(id)) {
+        if let Some(primary) = db.select_next(Some(&caller), now).filter(|id| !skip.contains(id)) {
             if done_here(db, &primary) { finished.push(primary); } else { batch.push(primary); }
         }
         if args.parallel > 1 {
-            for id in db.select_batch(args.parallel - 1) {
+            for id in db.select_batch(Some(&caller), now, args.parallel - 1) {
                 if batch.len() >= args.parallel { break; }
                 if skip.contains(&id) || batch.contains(&id) || finished.contains(&id) {
                     continue;
@@ -2804,6 +2823,8 @@ steps:
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
@@ -3007,7 +3028,7 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
-        let selected = db.select_next();
+        let selected = db.select_next(None, 0);
         assert_eq!(selected, Some("auth".to_string()), "precondition: forge picks auth");
 
         let dirty = run_work(&mut db, &db_path, WorkArgs {

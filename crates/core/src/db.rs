@@ -22,7 +22,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Identity of a database file at a point in time: (modified, length).
 ///
@@ -368,16 +368,23 @@ impl Database {
         dag::ready_features(&self.features, &self.groups)
     }
 
+    /// `ready_features`, excluding anything currently claimed by someone
+    /// other than `caller`. What `show-ready` uses so a feature someone else
+    /// currently holds doesn't show as available.
+    pub fn ready_features_for(&self, caller: Option<&str>, now: u64) -> Vec<String> {
+        dag::ready_features_for(&self.features, &self.groups, caller, now)
+    }
+
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
         dag::check_merge_ready(&self.features, feature_id, !self.compliance_command.is_empty())
     }
 
-    pub fn select_next(&self) -> Option<String> {
-        dag::select_next(&self.features, &self.groups, &self.select_history)
+    pub fn select_next(&self, caller: Option<&str>, now: u64) -> Option<String> {
+        dag::select_next(&self.features, &self.groups, &self.select_history, caller, now)
     }
 
-    pub fn select_batch(&self, max_speculative: usize) -> Vec<String> {
-        dag::select_batch(&self.features, &self.groups, &self.select_history, max_speculative)
+    pub fn select_batch(&self, caller: Option<&str>, now: u64, max_speculative: usize) -> Vec<String> {
+        dag::select_batch(&self.features, &self.groups, &self.select_history, caller, now, max_speculative)
     }
 
     pub fn record_select(&mut self, feature_id: &str) {
@@ -523,6 +530,8 @@ impl Database {
             branch_behind: false,
             adhoc: true,
             bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
@@ -1272,7 +1281,7 @@ mod tests {
             parallel_group: None, kind: FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false,
+            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
@@ -2368,7 +2377,7 @@ mod tests {
     fn select_next_returns_ready() {
         let mut db = Database::new();
         db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
-        let next = db.select_next();
+        let next = db.select_next(None, 0);
         assert!(next.is_some());
     }
 
@@ -2376,7 +2385,7 @@ mod tests {
     fn select_next_none_when_all_done() {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        assert!(db.select_next().is_none());
+        assert!(db.select_next(None, 0).is_none());
     }
 
     #[test]
@@ -2385,8 +2394,27 @@ mod tests {
         db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
         let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("b".to_string())]; db.add_group(p1);
         let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p2);
-        let next = db.select_next().unwrap();
+        let next = db.select_next(None, 0).unwrap();
         assert_eq!(next, "b");
+    }
+
+    /// A feature claimed by someone else within the lease window is excluded
+    /// from selection; the same caller can still reclaim it; once the lease
+    /// expires it becomes selectable by anyone again.
+    #[test]
+    fn select_next_respects_claim_lease() {
+        let mut db = Database::new();
+        let mut a = make_feature("a");
+        a.claimed_by = Some("agent-1".to_string());
+        a.claimed_at = Some(1_000);
+        db.add_feature(a);
+
+        assert_eq!(db.select_next(Some("agent-2"), 1_000), None,
+            "another caller must not be handed a freshly claimed feature");
+        assert_eq!(db.select_next(Some("agent-1"), 1_000), Some("a".to_string()),
+            "the same caller must still be able to reclaim its own feature");
+        assert_eq!(db.select_next(None, 1_000 + 4 * 3600), Some("a".to_string()),
+            "an expired lease must stop blocking other callers");
     }
 
     // --- Audit ---
