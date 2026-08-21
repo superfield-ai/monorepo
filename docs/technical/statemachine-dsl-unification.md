@@ -1,0 +1,301 @@
+# One state machine: unifying agent flows and CI workflows
+
+**Status:** proposal, for review. Nothing here is implemented. Companion to
+[`multimaster-forge.md`](multimaster-forge.md), which decides *where* state
+lives; this document decides *what drives it*. Written 2026-08-21.
+
+## Summary
+
+`workctl` already has a YAML state-machine DSL — flows: steps, routing on a
+step's result, variables, nested references, budgets, versioning, human
+feedback, agent-driven rewriting. The multimaster proposal added a second,
+Actions-shaped YAML for CI jobs. Two state machines with overlapping vocabulary
+is the outcome to avoid.
+
+The proposal is to **adopt the flow DSL as the single runtime state machine
+for both binaries**, extended in exactly one dimension: a step may be a
+deterministic **command** as well as an inference **prompt**. Everything else
+the flow machinery already does — routing, persistence of executions,
+governance, versioning, feedback — then applies to CI for free, and the
+Actions-shaped CI design collapses into "a flow whose steps are all `run`
+steps, scheduled as a DAG."
+
+What stays different is not the DSL but **who may execute which step kind**:
+`forgectl` stays inference-agnostic and runs only deterministic steps;
+`workctl` runs both. The engine is shared; the executors are not.
+
+## What exists today
+
+Three implementations of one idea, two of them unused or stale:
+
+| Where | What | Status |
+|---|---|---|
+| `forge_core::Database::flow_*` + `workctl/src/flow_engine.rs` | the production path: persisted `FlowExecution`, `flow_start`/`flow_advance`, nested `@skill:` runs, budget, spin-check, versioning, feedback, `--apply-to` | live |
+| `crates/flow` (`FlowExecutor`, `parse_flow_yaml`, its own `conditions.rs`) | the parser is used; the executor and the second condition evaluator are dead code | duplicated |
+| `forge-ci` + `ci_command` string | CI is one shell string, run on the branch, exit code → green | live, but not a state machine at all |
+
+The condition language is implemented twice and both copies share the same
+precedence bug (`==` is matched before `&&`/`||` and before a leading `!`,
+so the documented compound example misparses — tracked as
+`flow-condition-precedence`). That bug is itself an argument for one engine.
+
+The current schema, for reference:
+
+```yaml
+name: feature-intake
+vendor: claude            # optional default when nest-run as @skill:
+steps:
+  - id: classify
+    prompt: "Classify. Reply with JSON {\"novel\": true}"
+    expect: json          # json | text
+    branches:
+      - condition: .novel == true
+        goto: deep-research
+    default: quick-triage
+    output: classification
+```
+
+Per-execution state: `current_step`, `variables`, `executed[]` (step, response,
+parsed, variables), `done`, plus `budget`/`spend`/`spin_check`/`halted`,
+`feedback`, and the `apply_to` rewrite fields. That record — not the YAML — is
+the actual state machine, and it is already most of what a CI run needs.
+
+## Proposal
+
+### 1. A step has a kind
+
+```yaml
+steps:
+  - id: classify          # kind: prompt (the default; today's step, unchanged)
+    prompt: "..."
+    expect: json
+    output: classification
+
+  - id: test              # kind: run — new
+    run: cargo test --workspace
+    env: { RUST_BACKTRACE: "1" }
+    working-directory: .
+    timeout-minutes: 20
+    runs-on: [linux, docker]
+    needs: [build]
+
+  - id: review            # kind: flow — new, the explicit form of @skill:
+    flow: code-review
+    with: { diff: "${steps.test.outputs.diff}" }
+```
+
+| Kind | Executor | Lives in | Deterministic |
+|---|---|---|---|
+| `prompt` | `forge-agent` (vendor subprocess) | `workctl` | no |
+| `run` | `forge-ci` / `fctl ci-exec` (sandbox container) | `forgectl` | yes |
+| `flow` | the engine itself (nested execution) | both | as its steps |
+
+`kind:` is inferred from which key is present (`prompt:` / `run:` / `flow:`);
+writing it explicitly is allowed and linted for agreement. A step with more
+than one of those keys is a parse error.
+
+`run:` accepts a string or a list of strings — a list is executed sequentially
+in one container, fail-fast. That is what lets an Actions job's `steps:` list
+(when every step is `run:`) collapse to one flow step without loss.
+
+### 2. Every step yields an outcome; routing reads the outcome
+
+Today routing evaluates conditions against the parsed JSON reply. Generalize:
+every step produces an **outcome object**, and conditions evaluate against it.
+
+| Kind | Outcome |
+|---|---|
+| `prompt` | the parsed reply (as today) when `expect: json`; `{text}` when `expect: text` — plus `vendor`, `tokens`, `usd`, `duration` |
+| `run` | `{success, exit_code, stdout, stderr, json?, duration}` — `json` populated when stdout parses and the step says `expect: json` |
+| `flow` | the nested execution's final outcome |
+
+`branches`/`default`/`goto` work unchanged on top of this. Two additions:
+
+- **`if:`** on a step — a condition over the *previous* outcome (or, in DAG
+  mode, over the outcomes of its `needs`); false ⇒ the step is recorded as
+  `skipped`, not run. This is the Actions idiom and it is the one routing form
+  a static DAG needs.
+- **`success()` / `failure()` / `always()`** as condition functions over the
+  upstream outcome, so `if: always()` cleanup steps and `if: failure()` triage
+  steps read the way agents expect.
+
+The `.field == value` mini-language stays, with its precedence fixed, and
+becomes the single condition evaluator (see "Consolidation").
+
+### 3. Two scheduling modes, one engine
+
+A flow is either **routed** or **scheduled**:
+
+- **Routed** — today's model. Steps form a path; `goto`/`branches`/`default`
+  pick the next step; one step runs at a time. Natural for agent flows, whose
+  next step depends on what the model just said.
+- **Scheduled** — steps declare `needs:`; the engine runs the resulting DAG,
+  fanning independent steps out in parallel (and, under multimaster, across
+  nodes via the `ci-worker` pull loop). Natural for CI, whose shape is known
+  before it starts.
+
+The engine is the same; the scheduler is a policy over the same execution
+record. **v1 lints a flow that uses both `needs` and `goto`/`branches`** rather
+than defining mixed semantics — a scheduled flow may still use `if:` to skip
+steps, which covers the real cases (skip deploy if tests failed, run cleanup
+always). Mixed mode is an open question, not a v1 feature.
+
+A routed flow is, formally, the scheduled flow where every step `needs` the one
+before it. That is what makes "one engine" true rather than aspirational.
+
+### 4. The execution record is the state machine
+
+Adopt the conventional two-level status model per step and per execution:
+
+- `status ∈ {queued, in_progress, completed}`
+- `conclusion ∈ {success, failure, cancelled, skipped, timed_out, halted}`
+
+`halted` carries today's `HaltReason` (`BudgetExhausted`, `JudgedStalled`).
+`flow_advance` keeps writing `executed[]`; each entry gains `status`,
+`conclusion`, `started_at`, `finished_at`, `node` (which host ran it). That is
+enough for `check-merge-ready` to ask "did every *required* run step at this
+SHA conclude `success`?" — the generalization of `ci_checks_green` and
+`ci_head_sha` to per-step results keyed by (sha, workflow hash, image digest),
+and the hook for GitHub-style required checks named in project config.
+
+Where this record lives is the multimaster document's concern: in-progress
+state in per-node `refs/forge/<node-id>/*`, conclusions in the plan repo, step logs as JSONL on
+the executing node.
+
+### 5. Governance, versioning, feedback apply to both
+
+Nothing new to build — this is the payoff of unifying:
+
+| Mechanism | Prompt steps | Run steps |
+|---|---|---|
+| Budget | tokens / USD (as today) | wall-clock and step count; `timeout-minutes` per step |
+| Spin-check | model-judged progress (as today) | not applicable (deterministic); linted as a no-op |
+| Versioning, approve/rollback | as today | a CI workflow gets the same draft/live/superseded lifecycle |
+| Human feedback | as today | "this CI run was a false red" becomes recordable |
+| `--apply-to` rewriting | as today | an agent can propose a CI workflow revision as a draft |
+
+### 6. Actions-shaped, explicitly not Actions-compatible
+
+`run` steps borrow GitHub Actions vocabulary because every agent and human
+already knows it: `run`, `env`, `working-directory`, `shell`, `timeout-minutes`,
+`needs`, `runs-on` (labels, matched against the capabilities a node reports
+via the `peer-status` probe), `container`, `if`, `strategy.matrix`. The three things that make
+full compatibility brutal are handled by *not* attempting them:
+
+- **Third-party `uses:`** — no marketplace runtime. A small shim table
+  (`actions/checkout` → no-op, the worktree is already mounted; `setup-*` and
+  `*/rust-toolchain` → "image must provide it", checked; `*/cache` → no-op;
+  `rustsec/audit-check` → `run: cargo audit`). Anything else is a **hard
+  parse-time error** with file:line, never a silent skip. A repo that truly
+  needs marketplace actions runs `act` as a `run:` step inside an image that
+  has it — zero integration work, and forgectl stays the scheduler.
+- **Caches** — the sandbox image caches toolchains; a per-node, per-repo cache
+  directory bind-mounted into the container caches build artifacts. No
+  key/restore-key protocol; cross-node cache sync is a non-goal.
+- **Secrets** — env forwarding from the operator's allowlist, exactly as the
+  sandbox does today. `${{ secrets.X }}` maps to "env `X` from the allowlist";
+  not in the allowlist ⇒ parse-time failure. Nothing is stored.
+
+`fctl ci lint` reports every construct a file uses that the engine will not
+run, with the shim or rewrite for each. `fctl ci import .github/workflows/x.yml`
+emits the equivalent flow, or the list of reasons it can't. Partial support is
+only a trap when it is silent.
+
+Honest consequence for this repository: its own `ci.yml` uses four third-party
+actions (`checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
+`rustsec/audit-check`). Under forgectl it becomes image-provided toolchain +
+`run:` lines. That is a feature — the file becomes ours — but it is dual
+maintenance until forgectl is the only CI.
+
+### 7. Definitions live in the repo, not the database
+
+Today `workctl flow register` copies YAML into the database and versions it
+there. Once the plan is a git repo ([`multimaster-forge.md`](multimaster-forge.md)),
+the natural home for flow definitions is **files in the code repo**,
+`.forgectl/flows/<id>.yaml`, discovered rather than registered:
+
+- versions = git history; `approve`/`rollback` = moving a ref or reverting a
+  commit; `Pending` = a draft file (`.forgectl/flows/drafts/<id>.yaml`) or a
+  branch; `--apply-to` writes a file and commits.
+- CI workflows and agent flows sit side by side in one directory, in one
+  schema, reviewed in the same diffs as the code they test.
+- `@skill:<id>` and `flow: <id>` resolve by file name; the current registry
+  table becomes a cache at most.
+
+`flow register` survives as "validate and commit this file." This is the one
+part of the proposal that depends on the multimaster work landing first; until
+then the database registry stays and the engine reads from it.
+
+### 8. Consolidation
+
+One engine means deleting two of the three implementations:
+
+- `forge-flow` becomes the canonical crate: types, parser, **the** condition
+  evaluator (precedence fixed, truth-table tested), the pure state-machine
+  step function. `forge-core`'s `flow_*` persistence methods call into it
+  rather than carrying their own evaluator; the dead `FlowExecutor` and the
+  duplicate `conditions.rs` go.
+- Executors are traits implemented where the I/O lives: `RunExecutor` in
+  `forge-ci` (used by `fctl ci-exec`), `PromptExecutor` in `forge-agent`
+  (used by `workctl`). The engine asks "can you run this step kind?" and
+  `forgectl` answers no for `prompt` — which is how the inference-agnostic
+  boundary in `architecture.md` survives a shared engine.
+- One template syntax for interpolation. Today there are two (`${name}` in the
+  dead executor, `{{feature.*}}`/`{{target.*}}` in the live path). Pick one;
+  the open question below is whether it should be the Actions `${{ }}` form.
+
+## Phasing
+
+Each phase is independently useful and leaves the tree green.
+
+1. **Consolidate.** Single evaluator in `forge-flow`, precedence fixed, dead
+   code removed. Closes `flow-condition-precedence` and the duplicate-evaluator
+   half of `remove-duplicate-stale-core-methods`. No schema change.
+2. **Outcome model + `run` steps.** `RunExecutor` in `forge-ci`; `fctl ci-exec`
+   runs a single `run` step; `ci_command` desugars to a one-step flow. `if:`,
+   `success()/failure()/always()`, per-step status/conclusion on the record.
+3. **Scheduled mode.** `needs:` + DAG scheduler in the engine; the lint that
+   forbids mixing with `goto`; `runs-on` labels. `check-merge-ready` reads
+   per-step conclusions at the SHA; required checks in project config.
+4. **Actions-shaped surface.** `env`/`working-directory`/`shell`/
+   `timeout-minutes`/`container`/`strategy.matrix`; shim table; `fctl ci lint`
+   and `fctl ci import`; this repo's `ci.yml` converted as the first fixture.
+5. **workctl on the shared engine.** `flow_engine.rs` becomes a thin driver
+   over `forge-flow` with the `PromptExecutor` plugged in; governance and
+   rewriting unchanged from the user's side.
+6. **Definitions as files.** After multimaster phase 1 lands: discovery from
+   `.forgectl/flows/`, versioning via git, registry demoted to a cache.
+
+## Open questions
+
+1. **Expression language.** Keep `.field == value` and extend it, or adopt the
+   Actions `${{ }}` subset for both conditions and interpolation? The latter is
+   one language agents already write and would unify the two current template
+   syntaxes; the former is smaller and already shipped. Leaning `${{ }}`, but
+   it is a breaking change to every existing flow file.
+2. **Mixed routed/scheduled flows.** Forbidden in v1. The plausible mixed case
+   — a DAG whose leaf is a routed agent triage loop — is expressible today as
+   a `flow:` step, which may be the right answer permanently.
+3. **Matrix expansion.** Expand at parse time into N steps (simple, visible)
+   or at schedule time (compact, closer to Actions)? Parse-time is easier to
+   lint and persist.
+4. **Retries.** Actions has none built in; agent flows arguably want
+   "re-prompt once on unparseable reply." A `retries:` field with per-kind
+   defaults, or keep retry as an explicit routed loop?
+5. **Required checks granularity.** By step id, by flow, or all run steps in
+   all flows? Explicit list by `flow/step` is safest.
+6. **Does `forgectl` grow `flow` commands, or does `workctl` keep them all?**
+   With a shared engine, `fctl ci run`/`lint`/`import` are forgectl's and the
+   agent-facing `flow start/advance/auto` stay in workctl. The registry
+   commands (`list`/`show`/`versions`) are ambiguous until definitions move
+   to files, at which point they are just `ls` and `git log`.
+
+## Non-goals
+
+- GitHub Actions compatibility as a promise. The grammar is borrowed; the
+  contract is "what `fctl ci lint` accepts."
+- Replacing `workctl`'s vendor layer, sandboxing, or supervision. Those are
+  executors and drivers, unchanged by a shared state machine.
+- A visual workflow editor, or a second DSL for "simple" cases. `ci_command`
+  remains the simple case, desugared.
+- Cross-repo flows. A flow runs within one repo's plan, like everything else.
