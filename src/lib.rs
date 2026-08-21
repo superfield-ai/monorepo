@@ -143,7 +143,7 @@ enum Commands {
 
     // --- Worktree lifecycle ---
     /// Create worktree + branch from main if not exists
-    EnsureWorktree { id: String },
+    EnsureWorktree { id: String, #[arg(long)] allow_dirty: bool },
     /// Show worktree path for a feature
     FindWorktree { id: String },
     /// Remove worktrees for merged/wontfix features
@@ -152,10 +152,23 @@ enum Commands {
     WorktreeStatus,
 
     // --- Tier 2: Selection ---
+    /// Report uncommitted work sitting in the trunk working tree.
+    ///
+    /// Exits non-zero when the tree is dirty, so a script or hook can branch
+    /// on it. Names the feature whose declared touchpoints each path falls in,
+    /// so the report says where the work probably belongs.
+    CheckClean,
     /// Pick the best feature to develop next
-    SelectNext,
+    SelectNext {
+        /// Hand out work even though trunk has uncommitted changes.
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     /// Pick primary + speculative features
-    SelectBatch { #[arg(long, default_value = "2")] max_speculative: usize },
+    SelectBatch {
+        #[arg(long, default_value = "2")] max_speculative: usize,
+        #[arg(long)] allow_dirty: bool,
+    },
     /// Show where a feature sits in the execution queue
     PlanPosition { id: String },
     /// Dashboard: counts by status, group completion
@@ -169,9 +182,9 @@ enum Commands {
 
     // --- Tier 4: Auto loop ---
     /// One iteration of the auto loop
-    Tick,
+    Tick { #[arg(long)] allow_dirty: bool },
     /// Run auto loop for N iterations (default: forever)
-    AutoLoop { #[arg(long, default_value = "0")] max: u32 },
+    AutoLoop { #[arg(long, default_value = "0")] max: u32, #[arg(long)] allow_dirty: bool },
     /// Re-run CI on stalled features
     RetryStalled,
     /// Auto-fix based on merge-ready reasons
@@ -406,6 +419,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::FindWorktree { .. }
         | Commands::CleanupWorktrees { .. }
         | Commands::WorktreeStatus { .. }
+        | Commands::CheckClean { .. }
         | Commands::SelectNext { .. }
         | Commands::SelectBatch { .. }
         | Commands::PlanPosition { .. }
@@ -1056,7 +1070,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Worktree lifecycle ---
 
-        Commands::EnsureWorktree { id } => {
+        Commands::EnsureWorktree { id, allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
+                return false;
+            }
             let f = match db.features.get(&id) {
                 Some(f) => f.clone(),
                 None => { println!("Feature {} not found", id); return false; }
@@ -1143,7 +1160,28 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         }
 
         // --- Tier 2: Selection ---
-        Commands::SelectNext => {
+        Commands::CheckClean => {
+            let trunk = db.effective_default_branch().to_string();
+            let dirt = trunk_dirt(db).unwrap_or_default();
+            if dirt.is_empty() {
+                println!("{} is clean.", trunk);
+                return false;
+            }
+            println!("{} has {} uncommitted path(s):", trunk, dirt.len());
+            for path in &dirt {
+                match features_claiming(db, path).as_slice() {
+                    [] => println!("  {}", path),
+                    ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
+                }
+            }
+            println!("Capture them with: fctl capture <id> [-- <paths>]");
+            std::process::exit(1);
+        }
+
+        Commands::SelectNext { allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
+                return false;
+            }
             match db.select_next() {
                 Some(id) => {
                     let f = &db.features[&id];
@@ -1155,7 +1193,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             false
         }
 
-        Commands::SelectBatch { max_speculative } => {
+        Commands::SelectBatch { max_speculative, allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
+                return false;
+            }
             let batch = db.select_batch(max_speculative);
             if batch.is_empty() {
                 println!("No features ready to develop.");
@@ -1186,6 +1227,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             // were the same AllChildrenDone check at two fixed levels, and
             // group_complete now answers it recursively at any depth.
             println!("Groups: {}/{} complete", complete_groups, total_groups);
+            // A dashboard that reports a tidy plan while real work sits
+            // unsaved is worse than one that says nothing.
+            if let Some(dirt) = trunk_dirt(db) {
+                if !dirt.is_empty() {
+                    println!("Trunk: {} uncommitted path(s) — fctl check-clean",  dirt.len());
+                }
+            }
 
             let by_status = |s: FeatureStatus| -> usize {
                 db.features.values().filter(|f| f.status == s).count()
@@ -1414,7 +1462,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Tier 4: Auto loop ---
 
-        Commands::Tick => {
+        Commands::Tick { allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "tick") {
+                return false;
+            }
             // Phase 1: Cleanup — remove worktrees for merged features
             let worktrees = forge_git::git_worktree_list();
             let mut cleaned = 0;
@@ -1496,13 +1547,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             true
         }
 
-        Commands::AutoLoop { max } => {
+        Commands::AutoLoop { max, allow_dirty } => {
             let mut count = 0;
             loop {
                 count += 1;
                 if max > 0 && count > max { break; }
                 println!("=== tick {} ===", count);
-                execute_command(db, Commands::Tick);
+                execute_command(db, Commands::Tick { allow_dirty });
                 if max == 0 { std::thread::sleep(std::time::Duration::from_secs(5)); }
             }
             false
@@ -1671,6 +1722,65 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         }
         Commands::ShowCapabilities => unreachable!("show-capabilities is handled by main"),
     }
+}
+
+/// Uncommitted paths in the trunk working tree, or `None` when there is
+/// nothing to complain about.
+///
+/// Deliberately narrow. It fires only in the main checkout with HEAD on the
+/// configured trunk, because that is the actual hazard: work stranded where no
+/// branch will ever carry it. A dirty *feature* worktree is just work in
+/// progress, and a guard that fired there would be noise.
+fn trunk_dirt(db: &Database) -> Option<Vec<String>> {
+    if forge_git::git_is_worktree_clean() {
+        return None;
+    }
+    if forge_git::git_is_linked_worktree() {
+        return None;
+    }
+    let trunk = db.effective_default_branch();
+    match forge_git::git_current_branch() {
+        Some(b) if b == trunk => Some(forge_git::git_dirty_paths()),
+        _ => None,
+    }
+}
+
+/// Features whose declared touchpoints cover `path`.
+///
+/// "trunk is dirty" is a nag; "these edits are in capture-work's territory" is
+/// something the reader can act on.
+fn features_claiming(db: &Database, path: &str) -> Vec<String> {
+    let mut ids: Vec<String> = db
+        .features
+        .iter()
+        .filter(|(_, f)| {
+            f.expected_touchpoints.iter().any(|t| {
+                let t = t.trim_end_matches('/');
+                path == t || path.starts_with(&format!("{}/", t))
+            })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Refuse to hand out new work on a dirty trunk, unless told not to care.
+/// Returns true when the caller should stop.
+fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
+    if allow_dirty {
+        return false;
+    }
+    let dirt = match trunk_dirt(db) {
+        Some(d) if !d.is_empty() => d,
+        _ => return false,
+    };
+    let trunk = db.effective_default_branch();
+    println!("Refusing to {}: {} has {} uncommitted path(s).", what, trunk, dirt.len());
+    println!("  Starting work on a dirty base strands those edits where no branch will carry them.");
+    println!("  Capture them first:  fctl capture <id>");
+    println!("  Or override:         fctl {} --allow-dirty", what);
+    true
 }
 
 /// Print the caller's capabilities and what each one gates. Lives outside
@@ -2268,7 +2378,8 @@ mod tests {
             Commands::ShowReady,
             Commands::StatusSummary,
             Commands::ShowFeature { id: "a".into() },
-            Commands::SelectNext,
+            Commands::SelectNext { allow_dirty: false },
+            Commands::CheckClean,
             Commands::SyncAll { id: "a".into() },
             Commands::SetBranch { id: "a".into(), sha: "abc".into() },
             Commands::MergeFeature { id: "a".into() },
