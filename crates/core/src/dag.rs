@@ -58,7 +58,11 @@ fn sorted_leaf_group_ids(groups: &HashMap<String, Group>) -> Vec<&str> {
 
 /// Whether `group_id` is done, per its own `CompletionRule` evaluated over
 /// its direct children (recursing into nested `Group` children).
-pub fn group_complete(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>, group_id: &str) -> bool {
+pub fn group_complete(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    group_id: &str,
+) -> bool {
     let group = match groups.get(group_id) {
         Some(g) => g,
         None => return false,
@@ -79,7 +83,11 @@ pub fn group_complete(features: &HashMap<String, Feature>, groups: &HashMap<Stri
     }
 }
 
-pub fn group_blocked(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>, group_id: &str) -> Vec<String> {
+pub fn group_blocked(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    group_id: &str,
+) -> Vec<String> {
     let mut blockers = Vec::new();
     if let Some(group) = groups.get(group_id) {
         for dep_id in &group.depends_on {
@@ -115,7 +123,11 @@ pub fn has_group_depends_cycle(groups: &HashMap<String, Group>, group_id: &str, 
 
 /// Cycle detection over `Group` containment (`GroupChild::Group` edges) —
 /// whether `group_id` transitively contains itself via `child`.
-pub fn has_group_containment_cycle(groups: &HashMap<String, Group>, group_id: &str, child: &str) -> bool {
+pub fn has_group_containment_cycle(
+    groups: &HashMap<String, Group>,
+    group_id: &str,
+    child: &str,
+) -> bool {
     let mut stack = vec![child.to_string()];
     let mut visited = HashSet::new();
     while let Some(current) = stack.pop() {
@@ -136,7 +148,10 @@ pub fn has_group_containment_cycle(groups: &HashMap<String, Group>, group_id: &s
     false
 }
 
-pub fn ready_features(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>) -> Vec<String> {
+pub fn ready_features(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+) -> Vec<String> {
     let mut ready = Vec::new();
     for (id, feature) in features {
         if feature.status.is_done() {
@@ -166,7 +181,11 @@ pub fn ready_features_for(
 ) -> Vec<String> {
     ready_features(features, groups)
         .into_iter()
-        .filter(|id| features.get(id).is_some_and(|f| !is_claim_blocking(f, caller, now)))
+        .filter(|id| {
+            features
+                .get(id)
+                .is_some_and(|f| !is_claim_blocking(f, caller, now))
+        })
         .collect()
 }
 
@@ -345,7 +364,10 @@ fn plan_score(
         .position(|gid| {
             groups
                 .get(*gid)
-                .map(|g| g.children.contains(&GroupChild::Feature(feature_id.to_string())))
+                .map(|g| {
+                    g.children
+                        .contains(&GroupChild::Feature(feature_id.to_string()))
+                })
                 .unwrap_or(false)
         })
         .map(|p| p as u32)
@@ -362,7 +384,10 @@ pub fn select_next(
 ) -> Option<String> {
     // A bump overrides plan order, never correctness: `bumped_ready` still
     // requires closed dependencies and still respects spin detection.
-    if let Some(bumped) = bumped_ready(features, history, caller, now).into_iter().next() {
+    if let Some(bumped) = bumped_ready(features, history, caller, now)
+        .into_iter()
+        .next()
+    {
         return Some(bumped);
     }
 
@@ -402,54 +427,104 @@ pub fn select_batch(
     // Primary: first feature in plan order with deps closed, group unblocked, not spinning
     if result.is_empty() {
         for gid in &sorted_leaf_ids {
-            let group = match groups.get(*gid) { Some(g) => g, None => continue };
-            if !group_blocked(features, groups, gid).is_empty() { continue; }
+            let group = match groups.get(*gid) {
+                Some(g) => g,
+                None => continue,
+            };
+            if !group_blocked(features, groups, gid).is_empty() {
+                continue;
+            }
             for child in &group.children {
-                let fid = match child { GroupChild::Feature(fid) => fid, GroupChild::Group(_) => continue };
-                let f = match features.get(fid) { Some(f) => f, None => continue };
-                if f.status.is_done() { continue; }
-                if !feature_deps_closed(features, fid) { continue; }
-                if is_spin(fid) { continue; }
-                if is_claim_blocking(f, caller, now) { continue; }
+                let fid = match child {
+                    GroupChild::Feature(fid) => fid,
+                    GroupChild::Group(_) => continue,
+                };
+                let f = match features.get(fid) {
+                    Some(f) => f,
+                    None => continue,
+                };
+                if f.status.is_done() {
+                    continue;
+                }
+                if !feature_deps_closed(features, fid) {
+                    continue;
+                }
+                if is_spin(fid) {
+                    continue;
+                }
+                if is_claim_blocking(f, caller, now) {
+                    continue;
+                }
                 result.push(fid.clone());
                 break;
             }
-            if !result.is_empty() { break; }
+            if !result.is_empty() {
+                break;
+            }
         }
     }
 
     // Speculative: any feature with deps closed, parallel_safe, not in primary's group, not spinning
-    let primary_group = result.first().and_then(|fid| direct_parent(groups, fid)).map(|g| g.id.clone());
+    let primary_group = result
+        .first()
+        .and_then(|fid| direct_parent(groups, fid))
+        .map(|g| g.id.clone());
 
-    let mut candidates: Vec<(String, u32)> = features.iter()
+    let mut candidates: Vec<(String, u32)> = features
+        .iter()
         .filter_map(|(id, f)| {
-            if f.status.is_done() { return None; }
-            if !f.parallel_safe { return None; }
-            if !feature_deps_closed(features, id) { return None; }
-            if result.contains(id) { return None; }
-            if is_spin(id) { return None; }
-            if is_claim_blocking(f, caller, now) { return None; }
+            if f.status.is_done() {
+                return None;
+            }
+            if !f.parallel_safe {
+                return None;
+            }
+            if !feature_deps_closed(features, id) {
+                return None;
+            }
+            if result.contains(id) {
+                return None;
+            }
+            if is_spin(id) {
+                return None;
+            }
+            if is_claim_blocking(f, caller, now) {
+                return None;
+            }
             // Speculative features must be in an unblocked group
             let group_id = direct_parent(groups, id).map(|g| g.id.clone());
             if let Some(ref gid) = group_id {
-                if !group_blocked(features, groups, gid).is_empty() { return None; }
+                if !group_blocked(features, groups, gid).is_empty() {
+                    return None;
+                }
                 // Skip features in the same group as primary (those should have been picked as primary)
-                if primary_group.as_ref() == Some(gid) { return None; }
+                if primary_group.as_ref() == Some(gid) {
+                    return None;
+                }
             }
-            Some((id.clone(), plan_score(features, groups, &sorted_leaf_ids, id)?))
+            Some((
+                id.clone(),
+                plan_score(features, groups, &sorted_leaf_ids, id)?,
+            ))
         })
         .collect();
     candidates.sort_by_key(|(_, score)| *score);
 
     for (id, _) in candidates {
-        if result.len() > max_speculative { break; }
+        if result.len() > max_speculative {
+            break;
+        }
         result.push(id);
     }
 
     result
 }
 
-pub fn group_position(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>, feature_id: &str) -> Option<String> {
+pub fn group_position(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    feature_id: &str,
+) -> Option<String> {
     let _f = features.get(feature_id)?;
     let group = direct_parent(groups, feature_id)?;
 
@@ -460,8 +535,13 @@ pub fn group_position(features: &HashMap<String, Feature>, groups: &HashMap<Stri
         .position(|gid| *gid == group.id)
         .unwrap_or(0)
         + 1;
-    let feature_children: Vec<&String> = group.children.iter()
-        .filter_map(|c| match c { GroupChild::Feature(fid) => Some(fid), GroupChild::Group(_) => None })
+    let feature_children: Vec<&String> = group
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            GroupChild::Feature(fid) => Some(fid),
+            GroupChild::Group(_) => None,
+        })
         .collect();
     let pos_in_group = feature_children
         .iter()
@@ -490,24 +570,43 @@ pub fn bump_to_soonest(
     feature_id: &str,
 ) -> Option<String> {
     let f = features.get(feature_id)?;
-    if f.status.is_done() { return None; }
-    if !feature_deps_closed(features, feature_id) { return None; }
+    if f.status.is_done() {
+        return None;
+    }
+    if !feature_deps_closed(features, feature_id) {
+        return None;
+    }
 
     let sorted_leaf_ids = sorted_leaf_group_ids(groups);
 
     let current_group = direct_parent(groups, feature_id).map(|g| g.id.clone());
 
     for gid in &sorted_leaf_ids {
-        let group = match groups.get(*gid) { Some(g) => g, None => continue };
-        if !group_blocked(features, groups, gid).is_empty() { continue; }
-        if current_group.as_deref() == Some(*gid) { continue; }
-        if group.children.contains(&GroupChild::Feature(feature_id.to_string())) { continue; }
+        let group = match groups.get(*gid) {
+            Some(g) => g,
+            None => continue,
+        };
+        if !group_blocked(features, groups, gid).is_empty() {
+            continue;
+        }
+        if current_group.as_deref() == Some(*gid) {
+            continue;
+        }
+        if group
+            .children
+            .contains(&GroupChild::Feature(feature_id.to_string()))
+        {
+            continue;
+        }
         return Some(gid.to_string());
     }
     None
 }
 
-pub fn audit_features(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>) -> Vec<String> {
+pub fn audit_features(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+) -> Vec<String> {
     let mut issues = Vec::new();
     for (id, f) in features {
         if f.status.is_done() {
@@ -533,7 +632,10 @@ pub fn audit_features(features: &HashMap<String, Feature>, groups: &HashMap<Stri
     issues
 }
 
-pub fn audit_groups(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>) -> Vec<String> {
+pub fn audit_groups(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+) -> Vec<String> {
     let mut issues = Vec::new();
     for (id, g) in groups {
         if g.goal.is_empty() {
@@ -571,15 +673,13 @@ pub fn audit_gates(features: &HashMap<String, Feature>) -> Vec<String> {
         if f.status.is_done() {
             continue;
         }
-        if f.branch_sha.is_some() {
-            if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
-                issues.push(format!(
-                    "{}: review SHA stale (review={}, branch={})",
-                    id,
-                    f.review_head_sha.as_deref().unwrap_or("none"),
-                    f.branch_sha.as_deref().unwrap_or("none")
-                ));
-            }
+        if f.branch_sha.is_some() && f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
+            issues.push(format!(
+                "{}: review SHA stale (review={}, branch={})",
+                id,
+                f.review_head_sha.as_deref().unwrap_or("none"),
+                f.branch_sha.as_deref().unwrap_or("none")
+            ));
         }
     }
     issues
@@ -604,16 +704,36 @@ mod tests {
 
     fn make_feature(id: &str) -> Feature {
         Feature {
-            id: id.to_string(), problem: format!("problem {}", id),
-            branch_name: format!("feature/{}", id), status: crate::model::FeatureStatus::Proposed,
-            acceptance_criteria: vec!["crit 1".to_string()], test_plan: vec!["test 1".to_string()],
-            agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
-            parallel_group: None, kind: crate::model::FeatureKind::Feature, risk: 5,
-            expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
-            branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
+            id: id.to_string(),
+            problem: format!("problem {}", id),
+            branch_name: format!("feature/{}", id),
+            status: crate::model::FeatureStatus::Proposed,
+            acceptance_criteria: vec!["crit 1".to_string()],
+            test_plan: vec!["test 1".to_string()],
+            agent_handoff: "do stuff".to_string(),
+            dependencies: Vec::new(),
+            parallel_safe: false,
+            parallel_group: None,
+            kind: crate::model::FeatureKind::Feature,
+            risk: 5,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+            ci_output: None,
         }
     }
 
@@ -635,16 +755,25 @@ mod tests {
 
     fn make_group(id: &str) -> Group {
         Group {
-            id: id.to_string(), name: format!("Group {}", id), goal: "g".to_string(),
-            children: Vec::new(), depends_on: Vec::new(),
+            id: id.to_string(),
+            name: format!("Group {}", id),
+            goal: "g".to_string(),
+            children: Vec::new(),
+            depends_on: Vec::new(),
             completion: CompletionRule::AllChildrenDone,
-            parallelizable: true, serialization_reason: None,
-            parallel_groups: Vec::new(), scout_feature_id: None,
+            parallelizable: true,
+            serialization_reason: None,
+            parallel_groups: Vec::new(),
+            scout_feature_id: None,
         }
     }
 
     fn sel(fid: &str, sha: &str) -> SelectRecord {
-        SelectRecord { feature_id: fid.to_string(), branch_sha: sha.to_string(), timestamp: 0 }
+        SelectRecord {
+            feature_id: fid.to_string(),
+            branch_sha: sha.to_string(),
+            timestamp: 0,
+        }
     }
 
     /// The regression this fixes: `bump-now` set the flag, `select_batch`
@@ -654,19 +783,39 @@ mod tests {
     fn select_next_honours_bump_now() {
         let mut features = HashMap::new();
         // `early` wins on plan order (group "a" sorts first) and on risk.
-        features.insert("early".to_string(), { let mut f = make_feature("early"); f.risk = 1; f });
-        features.insert("late".to_string(), { let mut f = make_feature("late"); f.risk = 9; f });
+        features.insert("early".to_string(), {
+            let mut f = make_feature("early");
+            f.risk = 1;
+            f
+        });
+        features.insert("late".to_string(), {
+            let mut f = make_feature("late");
+            f.risk = 9;
+            f
+        });
         let mut groups = HashMap::new();
-        groups.insert("a".to_string(), { let mut g = make_group("a");
-            g.children.push(GroupChild::Feature("early".to_string())); g });
-        groups.insert("z".to_string(), { let mut g = make_group("z");
-            g.children.push(GroupChild::Feature("late".to_string())); g });
+        groups.insert("a".to_string(), {
+            let mut g = make_group("a");
+            g.children.push(GroupChild::Feature("early".to_string()));
+            g
+        });
+        groups.insert("z".to_string(), {
+            let mut g = make_group("z");
+            g.children.push(GroupChild::Feature("late".to_string()));
+            g
+        });
 
-        assert_eq!(select_next(&features, &groups, &[], None, 0), Some("early".to_string()));
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("early".to_string())
+        );
 
         features.get_mut("late").unwrap().bumped_now = true;
-        assert_eq!(select_next(&features, &groups, &[], None, 0), Some("late".to_string()),
-            "bump_now must override plan order");
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("late".to_string()),
+            "bump_now must override plan order"
+        );
     }
 
     /// A bump reorders work; it never makes ineligible work eligible.
@@ -681,8 +830,11 @@ mod tests {
             f
         });
         let groups = HashMap::new();
-        assert_ne!(select_next(&features, &groups, &[], None, 0), Some("bumped".to_string()),
-            "a bumped feature with an open dependency must not be selected");
+        assert_ne!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("bumped".to_string()),
+            "a bumped feature with an open dependency must not be selected"
+        );
     }
 
     /// Spin detection applies to bumped features too, so a bump cannot pin the
@@ -698,9 +850,16 @@ mod tests {
         });
         features.insert("other".to_string(), make_feature("other"));
         let groups = HashMap::new();
-        let history = vec![sel("stuck", "deadbeef"), sel("stuck", "deadbeef"), sel("stuck", "deadbeef")];
-        assert_ne!(select_next(&features, &groups, &history, None, 0), Some("stuck".to_string()),
-            "a spinning bumped feature must not be selected");
+        let history = vec![
+            sel("stuck", "deadbeef"),
+            sel("stuck", "deadbeef"),
+            sel("stuck", "deadbeef"),
+        ];
+        assert_ne!(
+            select_next(&features, &groups, &history, None, 0),
+            Some("stuck".to_string()),
+            "a spinning bumped feature must not be selected"
+        );
     }
 
     /// Both selectors must agree on what "bumped and eligible" means; they
@@ -709,17 +868,27 @@ mod tests {
     fn both_selectors_agree_on_bumped_features() {
         let mut features = HashMap::new();
         features.insert("a".to_string(), make_feature("a"));
-        features.insert("b".to_string(), { let mut f = make_feature("b"); f.bumped_now = true; f });
+        features.insert("b".to_string(), {
+            let mut f = make_feature("b");
+            f.bumped_now = true;
+            f
+        });
         let mut groups = HashMap::new();
-        groups.insert("g".to_string(), { let mut g = make_group("g");
+        groups.insert("g".to_string(), {
+            let mut g = make_group("g");
             g.children.push(GroupChild::Feature("a".to_string()));
-            g.children.push(GroupChild::Feature("b".to_string())); g });
+            g.children.push(GroupChild::Feature("b".to_string()));
+            g
+        });
 
         let next = select_next(&features, &groups, &[], None, 0).unwrap();
         let batch = select_batch(&features, &groups, &[], None, 0, 2);
         assert_eq!(next, "b");
-        assert_eq!(batch.first(), Some(&"b".to_string()),
-            "select_batch and select_next must pick the same bumped feature first");
+        assert_eq!(
+            batch.first(),
+            Some(&"b".to_string()),
+            "select_batch and select_next must pick the same bumped feature first"
+        );
     }
 
     /// Plan order is `group_index * 10 + risk`. Held in a u8 that arithmetic
@@ -731,16 +900,31 @@ mod tests {
         let mut groups = HashMap::new();
         for i in 0..30 {
             let fid = format!("f{:02}", i);
-            features.insert(fid.clone(), { let mut f = make_feature(&fid); f.risk = 5; f });
+            features.insert(fid.clone(), {
+                let mut f = make_feature(&fid);
+                f.risk = 5;
+                f
+            });
             let gid = format!("g{:02}", i);
-            groups.insert(gid.clone(), { let mut g = make_group(&gid);
-                g.children.push(GroupChild::Feature(fid)); g });
+            groups.insert(gid.clone(), {
+                let mut g = make_group(&gid);
+                g.children.push(GroupChild::Feature(fid));
+                g
+            });
         }
         let ids = sorted_leaf_group_ids(&groups);
         let s26 = plan_score(&features, &groups, &ids, "f26").unwrap();
         let s29 = plan_score(&features, &groups, &ids, "f29").unwrap();
-        assert!(s26 < s29, "scores must keep separating past group 25: {} vs {}", s26, s29);
-        assert_eq!(select_next(&features, &groups, &[], None, 0), Some("f00".to_string()));
+        assert!(
+            s26 < s29,
+            "scores must keep separating past group 25: {} vs {}",
+            s26,
+            s29
+        );
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("f00".to_string())
+        );
     }
 
     #[test]
@@ -768,10 +952,16 @@ mod tests {
         features.insert("a".to_string(), a);
         let groups = HashMap::new();
 
-        assert_eq!(ready_features(&features, &groups), vec!["a"],
-            "the claim-blind query must still see it");
+        assert_eq!(
+            ready_features(&features, &groups),
+            vec!["a"],
+            "the claim-blind query must still see it"
+        );
         assert!(ready_features_for(&features, &groups, Some("agent-2"), 1_000).is_empty());
-        assert_eq!(ready_features_for(&features, &groups, Some("agent-1"), 1_000), vec!["a"]);
+        assert_eq!(
+            ready_features_for(&features, &groups, Some("agent-1"), 1_000),
+            vec!["a"]
+        );
     }
 
     #[test]
@@ -869,14 +1059,22 @@ mod tests {
     fn select_batch_returns_primary_and_speculative() {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
-        let mut a = make_feature("a"); a.parallel_safe = false;
-        let mut b = make_feature("b"); b.parallel_safe = true;
-        let mut c = make_feature("c"); c.parallel_safe = true;
+        let mut a = make_feature("a");
+        a.parallel_safe = false;
+        let mut b = make_feature("b");
+        b.parallel_safe = true;
+        let mut c = make_feature("c");
+        c.parallel_safe = true;
         features.insert("a".to_string(), a);
         features.insert("b".to_string(), b);
         features.insert("c".to_string(), c);
-        let mut g1 = make_group("p1"); g1.children = vec![GroupChild::Feature("a".to_string())];
-        let mut g2 = make_group("p2"); g2.children = vec![GroupChild::Feature("b".to_string()), GroupChild::Feature("c".to_string())];
+        let mut g1 = make_group("p1");
+        g1.children = vec![GroupChild::Feature("a".to_string())];
+        let mut g2 = make_group("p2");
+        g2.children = vec![
+            GroupChild::Feature("b".to_string()),
+            GroupChild::Feature("c".to_string()),
+        ];
         groups.insert("p1".to_string(), g1);
         groups.insert("p2".to_string(), g2);
         let batch = select_batch(&features, &groups, &[], None, 0, 2);
@@ -888,14 +1086,20 @@ mod tests {
     fn select_batch_skips_spinning() {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
-        let mut a = make_feature("a"); a.parallel_safe = true;
+        let mut a = make_feature("a");
+        a.parallel_safe = true;
         a.branch_sha = Some("sha1".to_string());
         features.insert("a".to_string(), a);
-        let mut g1 = make_group("p1"); g1.children = vec![GroupChild::Feature("a".to_string())];
+        let mut g1 = make_group("p1");
+        g1.children = vec![GroupChild::Feature("a".to_string())];
         groups.insert("p1".to_string(), g1);
-        let history: Vec<SelectRecord> = (0..3).map(|i| SelectRecord {
-            feature_id: "a".to_string(), branch_sha: "sha1".to_string(), timestamp: i,
-        }).collect();
+        let history: Vec<SelectRecord> = (0..3)
+            .map(|i| SelectRecord {
+                feature_id: "a".to_string(),
+                branch_sha: "sha1".to_string(),
+                timestamp: i,
+            })
+            .collect();
         let batch = select_batch(&features, &groups, &history, None, 0, 2);
         assert!(batch.is_empty());
     }
@@ -905,14 +1109,21 @@ mod tests {
     #[test]
     fn group_complete_recurses_through_nested_groups() {
         let mut features = HashMap::new();
-        let mut a = make_feature("a"); a.status = crate::model::FeatureStatus::Merged;
+        let mut a = make_feature("a");
+        a.status = crate::model::FeatureStatus::Merged;
         features.insert("a".to_string(), a);
         features.insert("b".to_string(), make_feature("b"));
 
         let mut groups = HashMap::new();
-        let mut leaf1 = make_group("leaf1"); leaf1.children = vec![GroupChild::Feature("a".to_string())];
-        let mut leaf2 = make_group("leaf2"); leaf2.children = vec![GroupChild::Feature("b".to_string())];
-        let mut top = make_group("top"); top.children = vec![GroupChild::Group("leaf1".to_string()), GroupChild::Group("leaf2".to_string())];
+        let mut leaf1 = make_group("leaf1");
+        leaf1.children = vec![GroupChild::Feature("a".to_string())];
+        let mut leaf2 = make_group("leaf2");
+        leaf2.children = vec![GroupChild::Feature("b".to_string())];
+        let mut top = make_group("top");
+        top.children = vec![
+            GroupChild::Group("leaf1".to_string()),
+            GroupChild::Group("leaf2".to_string()),
+        ];
         groups.insert("leaf1".to_string(), leaf1);
         groups.insert("leaf2".to_string(), leaf2);
         groups.insert("top".to_string(), top);
@@ -932,13 +1143,17 @@ mod tests {
     fn completion_rule_any_child_done() {
         let mut features = HashMap::new();
         features.insert("a".to_string(), make_feature("a"));
-        let mut b = make_feature("b"); b.status = crate::model::FeatureStatus::Merged;
+        let mut b = make_feature("b");
+        b.status = crate::model::FeatureStatus::Merged;
         features.insert("b".to_string(), b);
 
         let mut groups = HashMap::new();
         let mut g = make_group("g");
         g.completion = CompletionRule::AnyChildDone;
-        g.children = vec![GroupChild::Feature("a".to_string()), GroupChild::Feature("b".to_string())];
+        g.children = vec![
+            GroupChild::Feature("a".to_string()),
+            GroupChild::Feature("b".to_string()),
+        ];
         groups.insert("g".to_string(), g);
         assert!(group_complete(&features, &groups, "g"));
 
@@ -954,13 +1169,19 @@ mod tests {
         let mut features = HashMap::new();
         for (id, done) in [("a", true), ("b", true), ("c", false)] {
             let mut f = make_feature(id);
-            if done { f.status = crate::model::FeatureStatus::Merged; }
+            if done {
+                f.status = crate::model::FeatureStatus::Merged;
+            }
             features.insert(id.to_string(), f);
         }
         let mut groups = HashMap::new();
         let mut g = make_group("g");
         g.completion = CompletionRule::NOfM(2);
-        g.children = vec![GroupChild::Feature("a".to_string()), GroupChild::Feature("b".to_string()), GroupChild::Feature("c".to_string())];
+        g.children = vec![
+            GroupChild::Feature("a".to_string()),
+            GroupChild::Feature("b".to_string()),
+            GroupChild::Feature("c".to_string()),
+        ];
         groups.insert("g".to_string(), g);
         assert!(group_complete(&features, &groups, "g"));
 
@@ -981,10 +1202,14 @@ mod tests {
         let mut features = HashMap::new();
         features.insert("leaf".to_string(), make_feature("leaf"));
         let mut groups = HashMap::new();
-        let mut g1 = make_group("g1"); g1.children = vec![GroupChild::Feature("leaf".to_string())];
-        let mut g2 = make_group("g2"); g2.children = vec![GroupChild::Group("g1".to_string())];
-        let mut g3 = make_group("g3"); g3.children = vec![GroupChild::Group("g2".to_string())];
-        let mut g4 = make_group("g4"); g4.children = vec![GroupChild::Group("g3".to_string())];
+        let mut g1 = make_group("g1");
+        g1.children = vec![GroupChild::Feature("leaf".to_string())];
+        let mut g2 = make_group("g2");
+        g2.children = vec![GroupChild::Group("g1".to_string())];
+        let mut g3 = make_group("g3");
+        g3.children = vec![GroupChild::Group("g2".to_string())];
+        let mut g4 = make_group("g4");
+        g4.children = vec![GroupChild::Group("g3".to_string())];
         groups.insert("g1".to_string(), g1);
         groups.insert("g2".to_string(), g2);
         groups.insert("g3".to_string(), g3);
@@ -1004,11 +1229,17 @@ mod tests {
         features.insert("shallow".to_string(), make_feature("shallow"));
         features.insert("deep".to_string(), make_feature("deep"));
         let mut groups = HashMap::new();
-        let mut shallow = make_group("shallow_leaf"); shallow.children = vec![GroupChild::Feature("shallow".to_string())];
-        let mut deep_leaf = make_group("deep_leaf"); deep_leaf.children = vec![GroupChild::Feature("deep".to_string())];
-        let mut deep_mid = make_group("deep_mid"); deep_mid.children = vec![GroupChild::Group("deep_leaf".to_string())];
+        let mut shallow = make_group("shallow_leaf");
+        shallow.children = vec![GroupChild::Feature("shallow".to_string())];
+        let mut deep_leaf = make_group("deep_leaf");
+        deep_leaf.children = vec![GroupChild::Feature("deep".to_string())];
+        let mut deep_mid = make_group("deep_mid");
+        deep_mid.children = vec![GroupChild::Group("deep_leaf".to_string())];
         let mut root = make_group("root");
-        root.children = vec![GroupChild::Group("shallow_leaf".to_string()), GroupChild::Group("deep_mid".to_string())];
+        root.children = vec![
+            GroupChild::Group("shallow_leaf".to_string()),
+            GroupChild::Group("deep_mid".to_string()),
+        ];
         groups.insert("shallow_leaf".to_string(), shallow);
         groups.insert("deep_leaf".to_string(), deep_leaf);
         groups.insert("deep_mid".to_string(), deep_mid);
@@ -1030,19 +1261,22 @@ mod tests {
         groups.insert("a".to_string(), make_group("a"));
         groups.insert("b".to_string(), make_group("b"));
         groups.insert("c".to_string(), {
-            let mut g = make_group("c"); g.depends_on = vec!["b".to_string()]; g
+            let mut g = make_group("c");
+            g.depends_on = vec!["b".to_string()];
+            g
         });
         // mirrors dag.rs's has_cycle_test: c already depends on b.
         assert!(!has_group_depends_cycle(&groups, "a", "b")); // a->b would not cycle back
         assert!(!has_group_depends_cycle(&groups, "a", "c")); // a->c->b, no path back to a
-        assert!(has_group_depends_cycle(&groups, "a", "a"));  // self
-        assert!(has_group_depends_cycle(&groups, "b", "c"));  // b->c->b would cycle
+        assert!(has_group_depends_cycle(&groups, "a", "a")); // self
+        assert!(has_group_depends_cycle(&groups, "b", "c")); // b->c->b would cycle
     }
 
     #[test]
     fn group_containment_cycle_direct_and_transitive() {
         let mut groups = HashMap::new();
-        let mut a = make_group("a"); a.children = vec![GroupChild::Group("b".to_string())];
+        let mut a = make_group("a");
+        a.children = vec![GroupChild::Group("b".to_string())];
         let b = make_group("b");
         groups.insert("a".to_string(), a.clone());
         groups.insert("b".to_string(), b);
@@ -1073,10 +1307,14 @@ mod tests {
         let mut features = HashMap::new();
         features.insert("a".to_string(), make_feature("a"));
         let mut groups = HashMap::new();
-        let mut phase1 = make_group("phase1"); phase1.children = vec![GroupChild::Feature("a".to_string())];
+        let mut phase1 = make_group("phase1");
+        phase1.children = vec![GroupChild::Feature("a".to_string())];
         let phase2 = make_group("phase2");
         let mut release = make_group("release");
-        release.children = vec![GroupChild::Group("phase1".to_string()), GroupChild::Group("phase2".to_string())];
+        release.children = vec![
+            GroupChild::Group("phase1".to_string()),
+            GroupChild::Group("phase2".to_string()),
+        ];
         groups.insert("phase1".to_string(), phase1);
         groups.insert("phase2".to_string(), phase2);
         groups.insert("release".to_string(), release);
@@ -1120,8 +1358,10 @@ mod tests {
         let mut f = make_feature("a");
         f.claimed_by = Some("agent-1".to_string());
         f.claimed_at = Some(1_000);
-        assert!(!is_claim_blocking(&f, Some("agent-1"), 1_000),
-            "the caller that holds a feature must be able to reclaim/resume it");
+        assert!(
+            !is_claim_blocking(&f, Some("agent-1"), 1_000),
+            "the caller that holds a feature must be able to reclaim/resume it"
+        );
     }
 
     #[test]
@@ -1129,9 +1369,15 @@ mod tests {
         let mut f = make_feature("a");
         f.claimed_by = Some("agent-1".to_string());
         f.claimed_at = Some(1_000);
-        assert!(is_claim_blocking(&f, Some("agent-2"), 1_000 + CLAIM_LEASE_SECS - 1));
-        assert!(!is_claim_blocking(&f, Some("agent-2"), 1_000 + CLAIM_LEASE_SECS),
-            "a lease that has fully elapsed must stop blocking other callers");
+        assert!(is_claim_blocking(
+            &f,
+            Some("agent-2"),
+            1_000 + CLAIM_LEASE_SECS - 1
+        ));
+        assert!(
+            !is_claim_blocking(&f, Some("agent-2"), 1_000 + CLAIM_LEASE_SECS),
+            "a lease that has fully elapsed must stop blocking other callers"
+        );
     }
 
     #[test]
@@ -1143,9 +1389,24 @@ mod tests {
         features.insert("a".to_string(), a);
         let groups = HashMap::new();
 
-        assert_eq!(select_next(&features, &groups, &[], Some("agent-2"), 1_000), None);
-        assert_eq!(select_next(&features, &groups, &[], Some("agent-1"), 1_000), Some("a".to_string()));
-        assert_eq!(select_next(&features, &groups, &[], Some("agent-2"), 1_000 + CLAIM_LEASE_SECS), Some("a".to_string()));
+        assert_eq!(
+            select_next(&features, &groups, &[], Some("agent-2"), 1_000),
+            None
+        );
+        assert_eq!(
+            select_next(&features, &groups, &[], Some("agent-1"), 1_000),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            select_next(
+                &features,
+                &groups,
+                &[],
+                Some("agent-2"),
+                1_000 + CLAIM_LEASE_SECS
+            ),
+            Some("a".to_string())
+        );
     }
 
     #[test]
@@ -1161,20 +1422,42 @@ mod tests {
         let mut groups = HashMap::new();
         groups.insert("p1".to_string(), g);
 
-        assert!(select_batch(&features, &groups, &[], Some("agent-2"), 1_000, 2).is_empty(),
-            "a feature claimed by someone else must not appear as primary or speculative");
-        assert_eq!(select_batch(&features, &groups, &[], Some("agent-1"), 1_000, 2), vec!["a".to_string()]);
-        assert_eq!(select_batch(&features, &groups, &[], Some("agent-2"), 1_000 + CLAIM_LEASE_SECS, 2), vec!["a".to_string()]);
+        assert!(
+            select_batch(&features, &groups, &[], Some("agent-2"), 1_000, 2).is_empty(),
+            "a feature claimed by someone else must not appear as primary or speculative"
+        );
+        assert_eq!(
+            select_batch(&features, &groups, &[], Some("agent-1"), 1_000, 2),
+            vec!["a".to_string()]
+        );
+        assert_eq!(
+            select_batch(
+                &features,
+                &groups,
+                &[],
+                Some("agent-2"),
+                1_000 + CLAIM_LEASE_SECS,
+                2
+            ),
+            vec!["a".to_string()]
+        );
     }
 
     // --- recompute_status ---
 
     #[test]
     fn recompute_status_leaves_terminal_statuses_alone() {
-        for terminal in [crate::model::FeatureStatus::Merged, crate::model::FeatureStatus::Wontfix] {
+        for terminal in [
+            crate::model::FeatureStatus::Merged,
+            crate::model::FeatureStatus::Wontfix,
+        ] {
             let mut f = make_feature("a");
             f.status = terminal;
-            assert!(!recompute_status(&mut f, 0), "{:?} must never be recomputed", terminal);
+            assert!(
+                !recompute_status(&mut f, 0),
+                "{:?} must never be recomputed",
+                terminal
+            );
             assert_eq!(f.status, terminal);
         }
     }
@@ -1248,8 +1531,11 @@ mod tests {
         // CI is green, but against an old commit — branch has since moved on.
         f.ci_head_sha = Some("old-sha".to_string());
         assert!(recompute_status(&mut f, 0));
-        assert_eq!(f.status, crate::model::FeatureStatus::Coded,
-            "stale-but-green CI must not be enough to reach qa");
+        assert_eq!(
+            f.status,
+            crate::model::FeatureStatus::Coded,
+            "stale-but-green CI must not be enough to reach qa"
+        );
     }
 
     #[test]
@@ -1258,8 +1544,11 @@ mod tests {
         f.status = crate::model::FeatureStatus::InProgress;
         f.review_head_sha = Some("old-sha".to_string());
         assert!(recompute_status(&mut f, 0));
-        assert_eq!(f.status, crate::model::FeatureStatus::Coded,
-            "a stale review verdict must not be enough to reach qa");
+        assert_eq!(
+            f.status,
+            crate::model::FeatureStatus::Coded,
+            "a stale review verdict must not be enough to reach qa"
+        );
     }
 
     #[test]

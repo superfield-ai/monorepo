@@ -1,4 +1,4 @@
-use crate::types::{Flow, FlowStep, FlowBranch, FlowExpect};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep};
 use serde::Deserialize;
 use std::str::FromStr;
 
@@ -39,15 +39,22 @@ impl TryFrom<FlowYaml> for Flow {
     type Error = String;
 
     fn try_from(yaml: FlowYaml) -> Result<Self, Self::Error> {
-        let steps: Result<Vec<FlowStep>, _> = yaml.steps.into_iter()
+        let steps: Result<Vec<FlowStep>, _> = yaml
+            .steps
+            .into_iter()
             .map(|s| {
                 let expect = FlowExpect::from_str(&s.expect)?;
                 Ok::<FlowStep, String>(FlowStep {
                     id: s.id,
                     prompt: s.prompt,
                     expect,
-                    branches: s.branches.into_iter()
-                        .map(|b| FlowBranch { condition: b.condition, goto: b.goto })
+                    branches: s
+                        .branches
+                        .into_iter()
+                        .map(|b| FlowBranch {
+                            condition: b.condition,
+                            goto: b.goto,
+                        })
                         .collect(),
                     default: s.default,
                     output: s.output,
@@ -55,13 +62,17 @@ impl TryFrom<FlowYaml> for Flow {
             })
             .collect();
 
-        Ok(Flow { name: yaml.name, steps: steps?, vendor: yaml.vendor })
+        Ok(Flow {
+            name: yaml.name,
+            steps: steps?,
+            vendor: yaml.vendor,
+        })
     }
 }
 
 pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
-    let parsed: FlowYaml = serde_yaml::from_str(yaml_text)
-        .map_err(|e| format!("YAML parse error: {}", e))?;
+    let parsed: FlowYaml =
+        serde_yaml::from_str(yaml_text).map_err(|e| format!("YAML parse error: {}", e))?;
 
     if parsed.steps.is_empty() {
         return Err("Flow must have at least one step".to_string());
@@ -78,12 +89,18 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     for step in &parsed.steps {
         for branch in &step.branches {
             if !step_ids.contains(branch.goto.as_str()) {
-                return Err(format!("Step '{}' branch goto references unknown step: {}", step.id, branch.goto));
+                return Err(format!(
+                    "Step '{}' branch goto references unknown step: {}",
+                    step.id, branch.goto
+                ));
             }
         }
         if let Some(ref default) = step.default {
             if !step_ids.contains(default.as_str()) {
-                return Err(format!("Step '{}' default references unknown step: {}", step.id, default));
+                return Err(format!(
+                    "Step '{}' default references unknown step: {}",
+                    step.id, default
+                ));
             }
         }
     }

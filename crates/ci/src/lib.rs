@@ -39,7 +39,11 @@ pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
 ///
 /// When counts *are* supplied they still matter: too few executed against those
 /// collected downgrades the verdict.
-pub fn run_review(tests_executed: u32, tests_collected: u32, _status: forge_core::FeatureStatus) -> GateVerdict {
+pub fn run_review(
+    tests_executed: u32,
+    tests_collected: u32,
+    _status: forge_core::FeatureStatus,
+) -> GateVerdict {
     if tests_collected == 0 {
         // No coverage signal at all — nothing to judge against.
         return GateVerdict::Pass;

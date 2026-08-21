@@ -88,7 +88,11 @@ pub fn git_current_branch() -> Option<String> {
     let r = run("git", &["branch", "--show-current"]);
     if r.exit_ok {
         let s = r.stdout.trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     } else {
         None
     }
@@ -123,16 +127,30 @@ pub fn git_is_worktree_clean() -> bool {
 }
 
 pub fn git_branch_exists_remote(branch: &str) -> bool {
-    run("git", &["ls-remote", "--exit-code", "--heads", "origin", branch]).exit_ok
+    run(
+        "git",
+        &["ls-remote", "--exit-code", "--heads", "origin", branch],
+    )
+    .exit_ok
 }
 
 pub fn git_show_ref_verify(branch: &str) -> bool {
-    run("git", &["show-ref", "--verify", "--quiet", &format!("refs/heads/{}", branch)]).exit_ok
+    run(
+        "git",
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{}", branch),
+        ],
+    )
+    .exit_ok
 }
 
 /// Path of the worktree holding `branch`, if any.
 pub fn git_worktree_for_branch(branch: &str) -> Option<String> {
-    git_worktree_list().into_iter()
+    git_worktree_list()
+        .into_iter()
         .find(|(_, b)| b == branch)
         .map(|(path, _)| path)
 }
@@ -150,7 +168,10 @@ pub fn git_worktree_list() -> Vec<(String, String)> {
             current_path = path.to_string();
         } else if let Some(branch) = line.strip_prefix("branch ") {
             // strip refs/heads/ prefix
-            current_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch).to_string();
+            current_branch = branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(branch)
+                .to_string();
         } else if line.is_empty() {
             if !current_path.is_empty() && !current_branch.is_empty() {
                 result.push((current_path.clone(), current_branch.clone()));
@@ -264,7 +285,10 @@ pub fn git_switch_new_branch(branch: &str) -> bool {
 /// checkout. `--git-dir` and `--git-common-dir` agree only in the main one.
 pub fn git_is_linked_worktree() -> bool {
     let dir = run("git", &["rev-parse", "--absolute-git-dir"]);
-    let common = run("git", &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let common = run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
     if !dir.exit_ok || !common.exit_ok {
         return false;
     }
@@ -326,7 +350,12 @@ mod tests {
             .current_dir(dir)
             .output()
             .expect("failed to run shell");
-        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "`{}` failed: {}",
+            script,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A repo on `main` with one commit, a .gitignore covering `*.db`, and a
@@ -336,9 +365,15 @@ mod tests {
         let root = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        sh(&root, "git init -qb main && git config user.email t@t.t && git config user.name t");
+        sh(
+            &root,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
         sh(&root, "echo one > tracked.txt && echo '*.db' > .gitignore && git add -A && git commit -qm init");
-        sh(&root, "echo two >> tracked.txt && echo new > untracked.txt && echo x > ignored.db");
+        sh(
+            &root,
+            "echo two >> tracked.txt && echo new > untracked.txt && echo x > ignored.db",
+        );
         root
     }
 
@@ -360,14 +395,33 @@ mod tests {
         let (paths, committed) = in_repo(&repo, || {
             let paths = git_dirty_paths();
             assert!(git_add(&[]), "git add failed");
-            assert!(git_commit("capture\n\nforgectl-feature: t\n"), "git commit failed");
+            assert!(
+                git_commit("capture\n\nforgectl-feature: t\n"),
+                "git commit failed"
+            );
             let listed = run("git", &["show", "--name-only", "--format=", "HEAD"]).stdout;
             (paths, listed)
         });
-        assert!(paths.contains(&"tracked.txt".to_string()), "got {:?}", paths);
-        assert!(paths.contains(&"untracked.txt".to_string()), "got {:?}", paths);
-        assert!(!paths.iter().any(|p| p.ends_with(".db")), "ignored file leaked: {:?}", paths);
-        assert!(!committed.contains("ignored.db"), "ignored file was committed: {}", committed);
+        assert!(
+            paths.contains(&"tracked.txt".to_string()),
+            "got {:?}",
+            paths
+        );
+        assert!(
+            paths.contains(&"untracked.txt".to_string()),
+            "got {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with(".db")),
+            "ignored file leaked: {:?}",
+            paths
+        );
+        assert!(
+            !committed.contains("ignored.db"),
+            "ignored file was committed: {}",
+            committed
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -379,7 +433,10 @@ mod tests {
         let _guard = lock_cwd();
         let repo = dirty_repo("forge-git-pathspec-test");
         let (all, only) = in_repo(&repo, || {
-            (git_dirty_paths(), git_dirty_paths_for(&["untracked.txt".to_string()]))
+            (
+                git_dirty_paths(),
+                git_dirty_paths_for(&["untracked.txt".to_string()]),
+            )
         });
         assert_eq!(all.len(), 2, "got {:?}", all);
         assert_eq!(only, vec!["untracked.txt".to_string()]);
@@ -413,7 +470,12 @@ mod tests {
             (git_current_branch(), git_dirty_paths())
         });
         assert_eq!(branch.as_deref(), Some("feature/x"));
-        assert_eq!(still_dirty.len(), 2, "changes should have come along: {:?}", still_dirty);
+        assert_eq!(
+            still_dirty.len(),
+            2,
+            "changes should have come along: {:?}",
+            still_dirty
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -426,14 +488,29 @@ mod tests {
         let (clean_state, merging) = in_repo(&repo, || {
             sh(&repo, "git checkout -q -- . && git clean -qfd");
             let clean_state = git_operation_in_progress();
-            sh(&repo, "git switch -qc other && echo other > tracked.txt && git commit -qam other");
-            sh(&repo, "git switch -qc main2 main && echo main > tracked.txt && git commit -qam main");
-            let _ = std::process::Command::new("git").args(["merge", "other"])
-                .current_dir(&repo).output();
+            sh(
+                &repo,
+                "git switch -qc other && echo other > tracked.txt && git commit -qam other",
+            );
+            sh(
+                &repo,
+                "git switch -qc main2 main && echo main > tracked.txt && git commit -qam main",
+            );
+            let _ = std::process::Command::new("git")
+                .args(["merge", "other"])
+                .current_dir(&repo)
+                .output();
             (clean_state, git_operation_in_progress())
         });
-        assert_eq!(clean_state, None, "a clean repo has no operation in progress");
-        assert_eq!(merging, Some("merge"), "a conflicted merge should be detected");
+        assert_eq!(
+            clean_state, None,
+            "a clean repo has no operation in progress"
+        );
+        assert_eq!(
+            merging,
+            Some("merge"),
+            "a conflicted merge should be detected"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -445,7 +522,10 @@ mod tests {
         let _guard = lock_cwd();
         let repo = dirty_repo("forge-git-has-remote-test");
         let without = in_repo(&repo, || git_has_remote("origin"));
-        sh(&repo, "git remote add origin /nonexistent/does-not-matter.git");
+        sh(
+            &repo,
+            "git remote add origin /nonexistent/does-not-matter.git",
+        );
         let with = in_repo(&repo, || git_has_remote("origin"));
         assert!(!without, "a fresh repo has no origin remote");
         assert!(with, "a configured origin should be detected");

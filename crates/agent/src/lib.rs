@@ -68,7 +68,9 @@ pub fn apply_sandbox(
 /// Build the argument list for a vendor, substituting the prompt where asked.
 pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
     match vendor.prompt_delivery {
-        PromptDelivery::Arg => vendor.args.iter()
+        PromptDelivery::Arg => vendor
+            .args
+            .iter()
             .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
             .collect(),
         PromptDelivery::Stdin => vendor.args.clone(),
@@ -82,7 +84,8 @@ pub fn extract_reply(output: &VendorOutput, stdout: &str) -> Result<String, Stri
         VendorOutput::JsonField(field) => {
             let value: serde_json::Value = serde_json::from_str(stdout.trim())
                 .map_err(|e| format!("vendor output was not valid JSON: {}", e))?;
-            let found = value.get(field)
+            let found = value
+                .get(field)
                 .ok_or_else(|| format!("vendor JSON has no field {:?}", field))?;
             match found {
                 serde_json::Value::String(s) => Ok(s.clone()),
@@ -116,7 +119,11 @@ pub struct InvokeOptions {
 
 impl InvokeOptions {
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout, cwd: None, sandbox: None }
+        Self {
+            timeout,
+            cwd: None,
+            sandbox: None,
+        }
     }
 
     pub fn in_dir(mut self, dir: impl AsRef<Path>) -> Self {
@@ -134,14 +141,21 @@ impl InvokeOptions {
 /// A non-zero exit is an error: agent CLIs report real failures that way, and
 /// silently feeding a diagnostic back into a flow as if it were a reply would
 /// corrupt the run.
-pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> Result<AgentRun, String> {
+pub fn invoke(
+    vendor: &RegisteredVendor,
+    prompt: &str,
+    opts: &InvokeOptions,
+) -> Result<AgentRun, String> {
     let started = Instant::now();
     let args = render_args(vendor, prompt);
     let timeout = opts.timeout;
 
     if let Some(dir) = &opts.cwd {
         if !dir.is_dir() {
-            return Err(format!("working directory does not exist: {}", dir.display()));
+            return Err(format!(
+                "working directory does not exist: {}",
+                dir.display()
+            ));
         }
     }
 
@@ -169,7 +183,9 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
         .map_err(|e| format!("failed to spawn {}: {}", program, e))?;
 
     if vendor.prompt_delivery == PromptDelivery::Stdin {
-        let mut stdin = child.stdin.take()
+        let mut stdin = child
+            .stdin
+            .take()
             .ok_or_else(|| "failed to open vendor stdin".to_string())?;
         // A vendor is free to exit without reading all of its input — because it
         // ignores stdin, or because it failed early. That closes the pipe and
@@ -186,8 +202,14 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
 
     // Drain both pipes on their own threads. A vendor that writes more than a
     // pipe buffer would deadlock if we polled for exit without reading.
-    let mut out = child.stdout.take().ok_or_else(|| "failed to open vendor stdout".to_string())?;
-    let mut err = child.stderr.take().ok_or_else(|| "failed to open vendor stderr".to_string())?;
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to open vendor stdout".to_string())?;
+    let mut err = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to open vendor stderr".to_string())?;
     let out_thread = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = out.read_to_string(&mut s);
@@ -199,17 +221,26 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
         s
     });
 
-    let deadline = if timeout.is_zero() { None } else { Some(started + timeout) };
+    let deadline = if timeout.is_zero() {
+        None
+    } else {
+        Some(started + timeout)
+    };
     let mut timed_out = false;
     let status = loop {
-        match child.try_wait().map_err(|e| format!("failed to poll vendor: {}", e))? {
+        match child
+            .try_wait()
+            .map_err(|e| format!("failed to poll vendor: {}", e))?
+        {
             Some(status) => break status,
             None => {
                 if let Some(deadline) = deadline {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         timed_out = true;
-                        break child.wait().map_err(|e| format!("failed to reap vendor: {}", e))?;
+                        break child
+                            .wait()
+                            .map_err(|e| format!("failed to reap vendor: {}", e))?;
                     }
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -224,7 +255,8 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
     if timed_out {
         return Ok(AgentRun {
             reply: String::new(),
-            stdout, stderr,
+            stdout,
+            stderr,
             exit_code: None,
             duration,
             timed_out: true,
@@ -234,11 +266,18 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
     }
 
     if !status.success() {
-        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
         return Err(format!(
             "vendor {} exited with {}: {}",
             vendor.id,
-            status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string()),
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string()),
             truncate(detail, 500),
         ));
     }
@@ -247,15 +286,24 @@ pub fn invoke(vendor: &RegisteredVendor, prompt: &str, opts: &InvokeOptions) -> 
     // here keeps an error message from being fed into a flow as a model reply.
     if let Some(field) = &vendor.error_field {
         if let Some(detail) = in_band_error(&stdout, field) {
-            return Err(format!("vendor {} reported {}: {}", vendor.id, field, truncate(&detail, 500)));
+            return Err(format!(
+                "vendor {} reported {}: {}",
+                vendor.id,
+                field,
+                truncate(&detail, 500)
+            ));
         }
     }
 
     let reply = extract_reply(&vendor.output, &stdout)?;
-    let tokens_used = vendor.usage_tokens_field.as_deref()
+    let tokens_used = vendor
+        .usage_tokens_field
+        .as_deref()
         .and_then(|field| extract_numeric_field(&stdout, field))
         .map(|n| n as u64);
-    let cost_usd = vendor.usage_cost_field.as_deref()
+    let cost_usd = vendor
+        .usage_cost_field
+        .as_deref()
         .and_then(|field| extract_numeric_field(&stdout, field));
     Ok(AgentRun {
         reply,
@@ -285,7 +333,8 @@ fn in_band_error(stdout: &str, field: &str) -> Option<String> {
         return None;
     }
     // Prefer the result text as the detail; it usually carries the message.
-    let detail = value.get("result")
+    let detail = value
+        .get("result")
         .and_then(|r| r.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| value.to_string());
@@ -314,7 +363,12 @@ mod tests {
     use super::*;
     use forge_core::RegisteredVendor;
 
-    fn vendor(binary: &str, args: &[&str], delivery: PromptDelivery, output: VendorOutput) -> RegisteredVendor {
+    fn vendor(
+        binary: &str,
+        args: &[&str],
+        delivery: PromptDelivery,
+        output: VendorOutput,
+    ) -> RegisteredVendor {
         RegisteredVendor {
             id: "test".to_string(),
             binary: binary.to_string(),
@@ -334,17 +388,24 @@ mod tests {
     #[test]
     fn sandbox_splices_the_command_at_its_token() {
         let wrapper: Vec<String> = ["bwrap", "--bind", "/w", "/w", "--", "{cmd}"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let args: Vec<String> = ["-p", "hello"].iter().map(|s| s.to_string()).collect();
         let (program, argv) = apply_sandbox(&wrapper, "claude", &args).unwrap();
         assert_eq!(program, "bwrap");
-        assert_eq!(argv, vec!["--bind", "/w", "/w", "--", "claude", "-p", "hello"]);
+        assert_eq!(
+            argv,
+            vec!["--bind", "/w", "/w", "--", "claude", "-p", "hello"]
+        );
     }
 
     #[test]
     fn sandbox_allows_arguments_after_the_command() {
         let wrapper: Vec<String> = ["wrap", "{cmd}", "--trailing"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let (_, argv) = apply_sandbox(&wrapper, "bin", &["a".to_string()]).unwrap();
         assert_eq!(argv, vec!["bin", "a", "--trailing"]);
     }
@@ -353,28 +414,49 @@ mod tests {
     /// agent, which looks like a hung or empty run rather than a config error.
     #[test]
     fn sandbox_without_a_command_token_is_rejected() {
-        let wrapper: Vec<String> = ["bwrap", "--bind", "/w"].iter().map(|s| s.to_string()).collect();
+        let wrapper: Vec<String> = ["bwrap", "--bind", "/w"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let err = apply_sandbox(&wrapper, "claude", &[]).unwrap_err();
         assert!(err.contains("{cmd}"), "got: {}", err);
     }
 
     #[test]
     fn invoke_runs_the_vendor_through_the_wrapper() {
-        let v = vendor("echo", &["from-vendor"], PromptDelivery::Stdin, VendorOutput::Text);
+        let v = vendor(
+            "echo",
+            &["from-vendor"],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
         // `env` is a transparent wrapper: it runs whatever follows.
         let opts = InvokeOptions {
-            sandbox: Some(["env", "MARKER=1", "{cmd}"].iter().map(|s| s.to_string()).collect()),
+            sandbox: Some(
+                ["env", "MARKER=1", "{cmd}"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
             ..InvokeOptions::default()
         };
         let run = invoke(&v, "", &opts).unwrap();
-        assert_eq!(run.reply, "from-vendor", "the vendor must still run under the wrapper");
+        assert_eq!(
+            run.reply, "from-vendor",
+            "the vendor must still run under the wrapper"
+        );
     }
 
     #[test]
     fn a_broken_wrapper_is_reported_against_the_wrapper_not_the_vendor() {
         let v = vendor("echo", &["x"], PromptDelivery::Stdin, VendorOutput::Text);
         let opts = InvokeOptions {
-            sandbox: Some(["no-such-sandbox-xyz", "{cmd}"].iter().map(|s| s.to_string()).collect()),
+            sandbox: Some(
+                ["no-such-sandbox-xyz", "{cmd}"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
             ..InvokeOptions::default()
         };
         let err = invoke(&v, "", &opts).unwrap_err();
@@ -398,7 +480,12 @@ mod tests {
 
     #[test]
     fn usage_fields_are_none_when_not_configured() {
-        let v = vendor("echo", &["plain text"], PromptDelivery::Stdin, VendorOutput::Text);
+        let v = vendor(
+            "echo",
+            &["plain text"],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
         let run = invoke(&v, "", &InvokeOptions::default()).unwrap();
         assert_eq!(run.cost_usd, None);
         assert_eq!(run.tokens_used, None);
@@ -416,7 +503,11 @@ mod tests {
         v.error_field = Some("is_error".to_string());
         let err = invoke(&v, "", &InvokeOptions::default()).unwrap_err();
         assert!(err.contains("is_error"), "got: {}", err);
-        assert!(err.contains("Credit balance too low"), "detail should surface, got: {}", err);
+        assert!(
+            err.contains("Credit balance too low"),
+            "detail should surface, got: {}",
+            err
+        );
     }
 
     #[test]
@@ -428,7 +519,10 @@ mod tests {
             VendorOutput::JsonField("result".to_string()),
         );
         v.error_field = Some("is_error".to_string());
-        assert_eq!(invoke(&v, "", &InvokeOptions::default()).unwrap().reply, "pong");
+        assert_eq!(
+            invoke(&v, "", &InvokeOptions::default()).unwrap().reply,
+            "pong"
+        );
     }
 
     #[test]
@@ -444,7 +538,12 @@ mod tests {
 
     #[test]
     fn arg_delivery_substitutes_every_placeholder() {
-        let v = vendor("echo", &["-n", "{prompt}", "--flag", "{prompt}"], PromptDelivery::Arg, VendorOutput::Text);
+        let v = vendor(
+            "echo",
+            &["-n", "{prompt}", "--flag", "{prompt}"],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
         assert_eq!(render_args(&v, "hi"), vec!["-n", "hi", "--flag", "hi"]);
     }
 
@@ -456,7 +555,10 @@ mod tests {
 
     #[test]
     fn text_output_is_trimmed_stdout() {
-        assert_eq!(extract_reply(&VendorOutput::Text, "  hello \n").unwrap(), "hello");
+        assert_eq!(
+            extract_reply(&VendorOutput::Text, "  hello \n").unwrap(),
+            "hello"
+        );
     }
 
     #[test]
@@ -476,13 +578,22 @@ mod tests {
     #[test]
     fn json_output_reports_bad_json_and_missing_fields() {
         let out = VendorOutput::JsonField("result".to_string());
-        assert!(extract_reply(&out, "not json").unwrap_err().contains("not valid JSON"));
-        assert!(extract_reply(&out, r#"{"other": 1}"#).unwrap_err().contains("no field"));
+        assert!(extract_reply(&out, "not json")
+            .unwrap_err()
+            .contains("not valid JSON"));
+        assert!(extract_reply(&out, r#"{"other": 1}"#)
+            .unwrap_err()
+            .contains("no field"));
     }
 
     #[test]
     fn invoke_captures_a_text_reply_via_argv() {
-        let v = vendor("echo", &["{prompt}"], PromptDelivery::Arg, VendorOutput::Text);
+        let v = vendor(
+            "echo",
+            &["{prompt}"],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
         let run = invoke(&v, "hello world", &InvokeOptions::default()).unwrap();
         assert_eq!(run.reply, "hello world");
         assert_eq!(run.exit_code, Some(0));
@@ -496,7 +607,12 @@ mod tests {
     #[test]
     fn a_vendor_that_ignores_stdin_still_succeeds() {
         // `echo` never reads stdin and exits immediately.
-        let v = vendor("echo", &["the-reply"], PromptDelivery::Stdin, VendorOutput::Text);
+        let v = vendor(
+            "echo",
+            &["the-reply"],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
         for _ in 0..25 {
             let run = invoke(&v, &"x".repeat(64 * 1024), &InvokeOptions::default())
                 .expect("EPIPE from an unread prompt must not fail the run");
@@ -508,7 +624,12 @@ mod tests {
     /// its exit status rather than as a stdin write error.
     #[test]
     fn a_vendor_that_exits_early_reports_its_own_failure() {
-        let v = vendor("sh", &["-c", "echo 'bad flag' >&2; exit 2"], PromptDelivery::Stdin, VendorOutput::Text);
+        let v = vendor(
+            "sh",
+            &["-c", "echo 'bad flag' >&2; exit 2"],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
         let err = invoke(&v, &"x".repeat(64 * 1024), &InvokeOptions::default()).unwrap_err();
         assert!(err.contains("exited with 2"), "got: {}", err);
         assert!(err.contains("bad flag"), "got: {}", err);
@@ -545,10 +666,19 @@ mod tests {
 
     #[test]
     fn non_zero_exit_is_an_error_not_a_reply() {
-        let v = vendor("sh", &["-c", "echo 'boom' >&2; exit 4"], PromptDelivery::Stdin, VendorOutput::Text);
+        let v = vendor(
+            "sh",
+            &["-c", "echo 'boom' >&2; exit 4"],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
         let err = invoke(&v, "", &InvokeOptions::default()).unwrap_err();
         assert!(err.contains("exited with 4"), "got: {}", err);
-        assert!(err.contains("boom"), "stderr should be surfaced, got: {}", err);
+        assert!(
+            err.contains("boom"),
+            "stderr should be surfaced, got: {}",
+            err
+        );
     }
 
     #[test]
@@ -566,13 +696,25 @@ mod tests {
     fn large_output_does_not_deadlock() {
         let v = vendor(
             "sh",
-            &["-c", "for i in $(seq 1 20000); do echo 'padding line for pipe buffer'; done"],
+            &[
+                "-c",
+                "for i in $(seq 1 20000); do echo 'padding line for pipe buffer'; done",
+            ],
             PromptDelivery::Stdin,
             VendorOutput::Text,
         );
-        let run = invoke(&v, "", &InvokeOptions::with_timeout(Duration::from_secs(30))).unwrap();
+        let run = invoke(
+            &v,
+            "",
+            &InvokeOptions::with_timeout(Duration::from_secs(30)),
+        )
+        .unwrap();
         assert!(!run.timed_out, "should have completed, not timed out");
-        assert!(run.stdout.len() > 65_536, "expected output past a pipe buffer, got {}", run.stdout.len());
+        assert!(
+            run.stdout.len() > 65_536,
+            "expected output past a pipe buffer, got {}",
+            run.stdout.len()
+        );
     }
 
     /// Feature work happens in a worktree, so the agent must run there — not
@@ -598,12 +740,23 @@ mod tests {
     fn a_missing_working_directory_is_reported_before_spawning() {
         let v = vendor("pwd", &[], PromptDelivery::Stdin, VendorOutput::Text);
         let err = invoke(&v, "", &InvokeOptions::default().in_dir("/no/such/dir/xyz")).unwrap_err();
-        assert!(err.contains("working directory does not exist"), "got: {}", err);
+        assert!(
+            err.contains("working directory does not exist"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
     fn missing_binary_is_a_clear_error() {
-        let v = vendor("forge-no-such-agent-xyz", &[], PromptDelivery::Stdin, VendorOutput::Text);
-        assert!(invoke(&v, "", &InvokeOptions::default()).unwrap_err().contains("failed to spawn"));
+        let v = vendor(
+            "forge-no-such-agent-xyz",
+            &[],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        assert!(invoke(&v, "", &InvokeOptions::default())
+            .unwrap_err()
+            .contains("failed to spawn"));
     }
 }

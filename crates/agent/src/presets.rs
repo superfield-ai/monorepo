@@ -180,7 +180,10 @@ mod tests {
     fn claude_preset_matches_the_verified_headless_form() {
         let p = find("claude").unwrap();
         assert_eq!(p.binary, "claude");
-        assert!(p.args.contains(&"-p"), "print mode is what makes it headless");
+        assert!(
+            p.args.contains(&"-p"),
+            "print mode is what makes it headless"
+        );
         assert_eq!(p.output(), VendorOutput::JsonField("result".to_string()));
         assert_eq!(p.error_field(), Some("is_error".to_string()));
         assert_eq!(p.usage_cost_field(), Some("total_cost_usd".to_string()));
@@ -191,7 +194,10 @@ mod tests {
     #[test]
     fn opencode_preset_auto_approves_for_unattended_runs() {
         let p = find("opencode").unwrap();
-        assert!(p.args.contains(&"--auto"), "unattended runs must not block on approval");
+        assert!(
+            p.args.contains(&"--auto"),
+            "unattended runs must not block on approval"
+        );
         assert_eq!(p.output(), VendorOutput::Text);
     }
 
@@ -202,11 +208,17 @@ mod tests {
     #[test]
     fn opencode_preset_pins_a_free_zen_model() {
         let p = find("opencode").unwrap();
-        let at = p.args.iter().position(|a| *a == "-m")
+        let at = p
+            .args
+            .iter()
+            .position(|a| *a == "-m")
             .expect("the model must be pinned, not left to the account default");
         let model = p.args[at + 1];
-        assert!(model.starts_with("opencode/"),
-            "must be a Zen model; `opencode-go/` has no free models: {}", model);
+        assert!(
+            model.starts_with("opencode/"),
+            "must be a Zen model; `opencode-go/` has no free models: {}",
+            model
+        );
         assert!(model.ends_with("-free"), "must be a free model: {}", model);
     }
 

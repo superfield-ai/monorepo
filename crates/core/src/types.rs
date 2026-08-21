@@ -239,6 +239,15 @@ pub struct FlowVersion {
     pub note: Option<String>,
 }
 
+/// The three fields of a new `FlowVersion` that vary by caller, bundled so
+/// `Database::flow_apply_version` doesn't carry them as three separate
+/// trailing arguments.
+pub struct NewVersionMeta {
+    pub status: VersionStatus,
+    pub origin: VersionOrigin,
+    pub note: Option<String>,
+}
+
 /// A human's verdict on whether a flow execution succeeded.
 ///
 /// One current verdict per execution, not an append-only log: recording
@@ -252,10 +261,14 @@ pub enum FeedbackOutcome {
 
 impl std::fmt::Display for FeedbackOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", match self {
-            FeedbackOutcome::Success => "ok",
-            FeedbackOutcome::Failure => "bad",
-        })
+        write!(
+            f,
+            "{}",
+            match self {
+                FeedbackOutcome::Success => "ok",
+                FeedbackOutcome::Failure => "bad",
+            }
+        )
     }
 }
 
