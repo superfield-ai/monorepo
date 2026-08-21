@@ -54,6 +54,10 @@ Sometimes work happens in the trunk working tree before any feature tracks it �
 
 At any other time pushing is yours to do — `merge-feature` only pushes as a side effect of an actual merge. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `/forgectl:backup` for the trunk (also the right tool after a `--no-push` merge, or when the automatic push failed), `fctl capture <id> --push` when capturing, or push the specific branch explicitly — don't assume the trunk is called `main`, ask `fctl show-default-branch`.
 
+## Before a change that bumps SCHEMA_VERSION: export first
+
+A schema bump (a new or removed field on `Feature`/`Database`) makes the *on-disk* database unreadable by the *new* binary until it's recreated — bincode refuses anything that doesn't match `SCHEMA_VERSION` exactly, on purpose, rather than guessing at a decode. If you're about to implement a feature whose acceptance criteria says "SCHEMA_VERSION is bumped," run `fctl export > backup.json` **before** you rebuild, not after you discover the database won't load. Once the new binary is built, `fctl import backup.json` restores it — the import is forward/backward-tolerant of additive or removal-only changes (unknown JSON keys are ignored; missing keys default when the field carries `#[serde(default)]`), so this is usually a clean round-trip, not a manual re-entry.
+
 ## No PRs, no GitHub-side review
 
 Don't propose opening a pull request, requesting a GitHub review, or waiting on GitHub status checks as a gate — none of that is part of this workflow. CI and review gates are whatever `fctl check-merge-ready` reports, evaluated locally.

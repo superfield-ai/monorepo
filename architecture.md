@@ -310,9 +310,11 @@ Every saved file begins with the magic `FORGEDB\0` and a little-endian `u32` sch
 | Older version | Refused: no migration exists yet |
 | No magic (pre-versioning) | Refused: layout unknown, would decode as garbage |
 
-Migrations are not implemented. When one is needed, dispatch on the version in `check_header` rather than refusing.
+Migrations are not implemented at the bincode layer. When one is needed there, dispatch on the version in `check_header` rather than refusing.
 
 **A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
+
+**`export`/`import` is the practical way around a version bump**, and does not need a bincode migration to work. `export` writes `{"schema_version": N, "db": {...}}` as JSON. `import <file>` (or stdin) parses that back into a `Database` and saves it in the *current* binary's bincode format — `import` runs before the normal database load in `run()`, specifically so it still works when the on-disk file is the wrong version to load normally. A schema-version mismatch between the export and the running binary is not a hard refusal: JSON, unlike bincode, tolerates a field-removal bump on its own (extra keys are ignored), and a field-addition bump succeeds as long as the new field carries `#[serde(default)]` — which is why every field added *after* `claimed_by`/`claimed_at`/`ci_head_sha` should carry it too, going forward. Deserialization failure is the actual arbiter; a version mismatch just gets a printed note, not a refusal. `import` still refuses to silently clobber an existing file without `--force`.
 
 ### Schema constraint: no self-describing types
 
@@ -446,7 +448,8 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `show-waterfall` | no | Show root groups in topological order, recursing into children, with feature readiness |
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
-| `export` | no | Dump full DB as JSON to stdout |
+| `export` | no | Dump full DB as `{"schema_version", "db"}` JSON to stdout |
+| `import [file] [--force]` | yes | Restore a database from `export`'s JSON (stdin if no file given); refuses to overwrite an existing file without `--force` |
 | `show-capabilities` | no | Report the caller's `FORGECTL_CAPS` grants and what each unlocks |
 | `shell` | n/a | Enter interactive mode |
 
