@@ -39,6 +39,14 @@ pub struct AgentRun {
     pub tokens_used: Option<u64>,
     /// Cost in USD, if the vendor reports it via `usage_cost_field`.
     pub cost_usd: Option<f64>,
+    /// True when the vendor wrote more than `MAX_CAPTURED_OUTPUT_BYTES` to
+    /// stdout/stderr and the excess was discarded rather than held in
+    /// memory. A truncated stdout will usually also fail `extract_reply`
+    /// (cut-off JSON does not parse) — that failure is the real signal;
+    /// these flags are for a caller that wants to say why, rather than just
+    /// "vendor output was not valid JSON".
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// Splice a vendor command into a sandbox wrapper at its `{cmd}` token.
@@ -202,24 +210,16 @@ pub fn invoke(
 
     // Drain both pipes on their own threads. A vendor that writes more than a
     // pipe buffer would deadlock if we polled for exit without reading.
-    let mut out = child
+    let out = child
         .stdout
         .take()
         .ok_or_else(|| "failed to open vendor stdout".to_string())?;
-    let mut err = child
+    let err = child
         .stderr
         .take()
         .ok_or_else(|| "failed to open vendor stderr".to_string())?;
-    let out_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
+    let out_thread = std::thread::spawn(move || read_bounded(out, MAX_CAPTURED_OUTPUT_BYTES));
+    let err_thread = std::thread::spawn(move || read_bounded(err, MAX_CAPTURED_OUTPUT_BYTES));
 
     let deadline = if timeout.is_zero() {
         None
@@ -248,8 +248,8 @@ pub fn invoke(
         }
     };
 
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let (stdout, stdout_truncated) = out_thread.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = err_thread.join().unwrap_or_default();
     let duration = started.elapsed();
 
     if timed_out {
@@ -262,6 +262,8 @@ pub fn invoke(
             timed_out: true,
             tokens_used: None,
             cost_usd: None,
+            stdout_truncated,
+            stderr_truncated,
         });
     }
 
@@ -314,6 +316,8 @@ pub fn invoke(
         timed_out: false,
         tokens_used,
         cost_usd,
+        stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -356,6 +360,46 @@ fn truncate(s: &str, max: usize) -> String {
     }
     let kept: String = s.chars().take(max).collect();
     format!("{}… ({} chars total)", kept, s.chars().count())
+}
+
+/// Ceiling on how much of one vendor invocation's stdout/stderr this reads
+/// into memory. Far above any legitimate single-turn reply — a full JSON
+/// envelope with a long response is typically well under a megabyte — this
+/// exists to stop a runaway or hostile child from exhausting harness memory,
+/// not to be stingy with normal output.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read from `reader` into a `String`, capped at `cap` bytes.
+///
+/// Keeps reading — and discarding — past the cap rather than stopping
+/// outright: the caller runs this on its own thread specifically so a vendor
+/// that writes more than a pipe buffer cannot deadlock the process waiting
+/// for it to exit (see the comment where this is spawned), and stopping the
+/// read the moment the cap is hit would reopen exactly that deadlock. Returns
+/// the captured text — lossily decoded, since a cutoff can land mid-codepoint
+/// — and whether the cap was hit.
+fn read_bounded(mut reader: impl Read, cap: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
 #[cfg(test)]
@@ -715,6 +759,45 @@ mod tests {
             "expected output past a pipe buffer, got {}",
             run.stdout.len()
         );
+    }
+
+    /// A generator that reports an unbounded (`usize::MAX`) total, used to
+    /// prove `read_bounded` stops growing its buffer without needing an
+    /// actually-unbounded real stream in the test.
+    struct Infinite {
+        byte: u8,
+    }
+
+    impl Read for Infinite {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(self.byte);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn read_bounded_returns_full_content_under_the_cap() {
+        let (s, truncated) = read_bounded(std::io::Cursor::new(b"hello".to_vec()), 1024);
+        assert_eq!(s, "hello");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn read_bounded_caps_captured_bytes_and_reports_truncation() {
+        let (s, truncated) = read_bounded(std::io::Cursor::new(vec![b'x'; 200]), 100);
+        assert_eq!(s.len(), 100, "captured content must not exceed the cap");
+        assert!(truncated);
+    }
+
+    /// The whole reason `read_bounded` keeps reading past the cap instead of
+    /// stopping: this must terminate rather than hang, exactly like a real
+    /// hostile/runaway vendor writing far more than a pipe buffer would.
+    #[test]
+    fn read_bounded_drains_a_stream_much_larger_than_the_cap_without_hanging() {
+        let reader = Infinite { byte: b'z' }.take(50 * 1024 * 1024); // 50MB
+        let (s, truncated) = read_bounded(reader, 1024);
+        assert_eq!(s.len(), 1024);
+        assert!(truncated);
     }
 
     /// Feature work happens in a worktree, so the agent must run there — not

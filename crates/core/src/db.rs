@@ -24,6 +24,29 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// own; this integer is what makes it fail cleanly.
 pub const SCHEMA_VERSION: u32 = 11;
 
+/// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
+/// in characters. Every step of every flow execution appends one of these
+/// and the whole database is rewritten on every save — an unbounded model
+/// response, times however many steps a long-running flow accumulates,
+/// makes both grow without limit. Matches `forge-workflow`'s `CI_OUTPUT_LIMIT`
+/// in spirit: this is retained for audit/history, not re-parsed, so
+/// truncating it costs nothing functional — the spin-check transcript that
+/// *does* read `.response` back already caps itself to 200 characters
+/// per step (`workctl/src/flow_engine.rs`), and the value actually used for
+/// prompt interpolation (`exec.state.variables`) is captured separately,
+/// before this truncation, and is never touched by it.
+const MAX_PERSISTED_STEP_RESPONSE_CHARS: usize = 4000;
+
+/// Truncate to `max` characters, counted in characters not bytes so a
+/// multi-byte character near the cut can't panic the slice.
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max).collect();
+    format!("{}...", kept)
+}
+
 /// Identity of a database file at a point in time: (modified, length).
 ///
 /// Cheap to take and enough to notice that someone else rewrote the file. Not a
@@ -1038,11 +1061,15 @@ impl Database {
             });
         }
 
-        // Record execution
+        // Record execution. Truncated for persistence, not for use: the
+        // untruncated value was already captured into `exec.state.variables`
+        // above, for anything that interpolates it into a later prompt.
         exec.state.executed.push(crate::types::FlowExecutedStep {
             step_id: step.id.clone(),
-            response: response.to_string(),
-            parsed: parsed.as_ref().map(|v| v.to_string()),
+            response: truncate_chars(response, MAX_PERSISTED_STEP_RESPONSE_CHARS),
+            parsed: parsed
+                .as_ref()
+                .map(|v| truncate_chars(&v.to_string(), MAX_PERSISTED_STEP_RESPONSE_CHARS)),
             variables,
         });
 
@@ -1825,6 +1852,52 @@ mod tests {
             .unwrap()
             .contains("novel"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The whole point of persisting a truncated response instead of the
+    /// full one: this repeats without the DB (and every future save of it)
+    /// growing per step, since the untruncated value already went where it's
+    /// actually needed (`exec.state.variables`) before this ever runs.
+    #[test]
+    fn flow_advance_truncates_the_persisted_response_but_not_the_captured_variable() {
+        let mut db = Database::new();
+        db.register_flow(
+            "long",
+            "Long",
+            None,
+            "raw",
+            vec![crate::types::FlowStep {
+                id: "a".to_string(),
+                prompt: "Go.".to_string(),
+                expect: crate::types::FlowExpect::Text,
+                branches: Vec::new(),
+                default: None,
+                output: Some("captured".to_string()),
+            }],
+        );
+        let exec_id = db.flow_start("long").unwrap();
+        let huge = "x".repeat(MAX_PERSISTED_STEP_RESPONSE_CHARS * 3);
+        db.flow_advance(&exec_id, &huge).unwrap();
+
+        let exec = &db.flow_executions[&exec_id];
+        let stored = &exec.state.executed[0].response;
+        assert!(
+            stored.chars().count() <= MAX_PERSISTED_STEP_RESPONSE_CHARS + 3,
+            "stored response should be capped, got {} chars",
+            stored.chars().count()
+        );
+        assert!(stored.ends_with("..."), "got: {}", stored);
+
+        // The value actually used for prompt interpolation is untouched by
+        // the cap above — this is the part that would silently corrupt a
+        // running flow if truncation ever leaked into it.
+        assert_eq!(
+            exec.state
+                .variables
+                .get("captured")
+                .map(|s| s.chars().count()),
+            Some(huge.chars().count())
+        );
     }
 
     // --- Flow versioning, feedback, and budget ---

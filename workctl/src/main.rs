@@ -2628,6 +2628,24 @@ fn terminate(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Signal `pid`'s whole process group rather than just `pid` — `forge-supervisor`
+/// spawns the vendor into its own new group precisely so this can reap
+/// anything it shelled out to (a CI command, say) instead of orphaning it.
+/// `-<pid>` is POSIX for "the process group led by pid".
+fn terminate_group(pid: u32) -> bool {
+    // `--` is load-bearing: confirmed by hand that procps-ng's `kill` exits 0
+    // and signals nothing for `kill -TERM -<pid>` without it — the pid's
+    // leading `-` gets eaten by its own argument parser instead of being read
+    // as "negative pid means process group". `kill -TERM -- -<pid>` works.
+    std::process::Command::new("kill")
+        .args(["-TERM", "--", &format!("-{}", pid)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Supervise the forge auto-loop, pointing it at the same DB file workctl uses.
 fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path, dry_run: bool) {
     config.vendor_args.push("--db".to_string());
@@ -2701,6 +2719,11 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
                 }
                 forge_supervisor::RunOutcome::TimedOut => println!(
                     "[supervisor] forge exceeded tick timeout after {:.1}s — killed",
+                    secs
+                ),
+                forge_supervisor::RunOutcome::MemoryLimitExceeded { rss_bytes } => println!(
+                    "[supervisor] forge exceeded its memory limit ({:.0} MB) after {:.1}s — killed",
+                    rss_bytes as f64 / (1024.0 * 1024.0),
                     secs
                 ),
             }
@@ -2857,9 +2880,17 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
                 return false;
             }
             // Stop the forge first so killing the supervisor cannot orphan it.
+            // Its whole process group, not just its own pid: forge-supervisor
+            // spawns it into a new group specifically so a CI command it
+            // shelled out to gets reaped too, rather than left running.
             if let Some(vendor) = pids.vendor {
-                if process_matches(vendor, pids.vendor_started.as_deref()) && terminate(vendor) {
-                    println!("Sent SIGTERM to forge (pid {}).", vendor);
+                if process_matches(vendor, pids.vendor_started.as_deref())
+                    && terminate_group(vendor)
+                {
+                    println!(
+                        "Sent SIGTERM to forge (pid {}) and its process group.",
+                        vendor
+                    );
                 } else if process_alive(vendor) {
                     println!(
                         "Not signaling forge pid {}: alive but not the process that was \

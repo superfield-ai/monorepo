@@ -28,8 +28,15 @@ pub struct SupervisorConfig {
     pub tick_timeout_secs: u64,
     /// Maximum memory budget for the supervised process (bytes).
     ///
-    /// Not currently enforced — capping RSS needs `setrlimit`/cgroups, which
-    /// would mean a `libc` dependency. Recorded so callers can round-trip it.
+    /// Enforced reactively, not by the kernel: `wait_for` polls the total RSS
+    /// across the vendor's whole process group (see
+    /// `process_group_rss_bytes` — summed, not just the tracked pid, since
+    /// `sh -c "$ci_command"` runs the actual command as a real child with its
+    /// own footprint) and kills that group once the total is exceeded. This
+    /// is deliberately not `setrlimit`/cgroups, which would mean a `libc`
+    /// dependency this module avoids; the trade-off is a poll-interval delay
+    /// between the limit being crossed and the kill actually landing, and no
+    /// enforcement at all if the `ps` invocation it relies on fails.
     pub memory_limit_bytes: Option<u64>,
     /// The vendor binary to run (default: "forgectl").
     pub vendor_binary: String,
@@ -77,8 +84,15 @@ pub enum SupervisorOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     Success,
-    Failed { code: Option<i32> },
+    Failed {
+        code: Option<i32>,
+    },
     TimedOut,
+    /// Killed for exceeding `memory_limit_bytes`. Carries the RSS observed at
+    /// the moment it was killed, for the caller to log.
+    MemoryLimitExceeded {
+        rss_bytes: u64,
+    },
 }
 
 /// Progress reports emitted as the supervisor works, so the caller owns all output.
@@ -134,9 +148,14 @@ impl Supervisor {
     /// restarts are real wall-clock waits.
     ///
     /// Signal handling is intentionally absent: with no signal crate available,
-    /// the supervisor relies on the child sharing its process group, so a Ctrl+C
-    /// in an interactive shell reaches both. A supervisor killed outright leaves
-    /// its child running.
+    /// there is no way to catch and forward Ctrl+C to the vendor. The vendor
+    /// runs in its own process group (see `spawn`) rather than sharing the
+    /// supervisor's, specifically so a tick-timeout or memory-limit kill can
+    /// reap its whole subtree instead of orphaning grandchildren — the
+    /// trade-off is that an interactive Ctrl+C now reaches only the
+    /// supervisor, not the vendor. `workctl supervisor stop` is the supported
+    /// way to stop both either way. A supervisor killed outright (SIGKILL,
+    /// which cannot be caught to clean up) still leaves its child running.
     pub fn run<F: FnMut(SupervisorEvent)>(
         &mut self,
         mut on_event: F,
@@ -182,11 +201,109 @@ impl Supervisor {
     }
 
     fn spawn(&self) -> Result<Child, String> {
-        Command::new(&self.config.vendor_binary)
-            .args(&self.config.vendor_args)
-            .stdin(Stdio::null())
+        let mut command = Command::new(&self.config.vendor_binary);
+        command.args(&self.config.vendor_args).stdin(Stdio::null());
+        // Puts the vendor (and anything it shells out to) in its own new
+        // process group, separate from the supervisor's. This is what makes
+        // `kill_process_group` below able to reap the whole subtree instead
+        // of orphaning grandchildren — a CI command the vendor shells out to,
+        // say — when a tick timeout or memory limit kills it. `process_group`
+        // is std, not a new dependency: this module's "no process/signal
+        // crate" rule is unaffected.
+        //
+        // Trade-off, deliberate: this is also what the module doc used to
+        // rely on for Ctrl+C to reach the child in an interactive session — a
+        // separate group means it no longer does. `workctl supervisor stop`
+        // (which now targets this same group, see workctl/src/main.rs) is
+        // the supported way to stop a running supervisor+vendor either way;
+        // Ctrl+C convenience is a smaller loss than orphaned processes on
+        // every timeout/memory kill, which is the case that actually matters
+        // for an unattended loop.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {}", self.config.vendor_binary, e))
+    }
+
+    /// Kill `pid`'s entire process group, not just `pid` itself — reaps
+    /// grandchildren a killed `pid` would otherwise orphan. Shells out to
+    /// `kill` rather than adding a signal-handling crate, matching the
+    /// module's existing no-process-dependency discipline; `-<pid>` is POSIX
+    /// for "the process group led by pid", given `spawn` above put the
+    /// vendor in its own group equal to its own pid.
+    fn kill_process_group(pid: u32) {
+        // `--` is load-bearing, not decoration: confirmed by hand that at
+        // least procps-ng's `kill` silently exits 0 and signals nothing for
+        // `kill -KILL -<pid>` without it — the leading `-` on the pid gets
+        // eaten by its own argument parser rather than read as "negative pid
+        // means process group". `kill -KILL -- -<pid>` is the form that
+        // actually works.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", pid)])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// The supervised process's current resident memory, in bytes — `None`
+    /// if it can't be determined (not Linux, process already gone, or the
+    /// `/proc` line didn't parse). Deliberately best-effort: this is plain
+    /// file I/O against `/proc/<pid>/status`, not `setrlimit`/cgroups, so it
+    /// enforces the configured limit reactively (poll, then kill once
+    /// exceeded) rather than the kernel refusing the allocation outright —
+    /// consistent with `memory_limit_bytes`'s own doc, and still real
+    /// enforcement where `/proc` exists, which every deployment this project
+    /// actually ships for (the Docker images, `scripts/e2e.sh`) has.
+    ///
+    /// Sums RSS across the whole process group, not just `pid` itself —
+    /// confirmed by hand that this is not optional: `sh -c "some-command"`
+    /// runs `some-command` as a genuine child with its own pid and its own
+    /// real memory footprint, keeping `sh` itself alive at a couple of
+    /// megabytes. Checking only the tracked pid's RSS would see `sh`'s
+    /// footprint and never the thing actually consuming memory — exactly the
+    /// `forge-ci` shape this exists to bound (`sh -c "$ci_command"`).
+    /// `spawn` puts the vendor in its own process group precisely so this can
+    /// be scoped to "this supervised subtree", not "every process on the
+    /// host" — shells out to `ps` rather than walking `/proc` by hand, since
+    /// a process's own pgid lives in `/proc/<pid>/stat`, a field-order format
+    /// that's easy to misparse.
+    fn process_group_rss_bytes(pgid: u32) -> Option<u64> {
+        let out = Command::new("ps")
+            .args(["-eo", "pid,pgid,rss"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut total_kb: u64 = 0;
+        let mut matched_any = false;
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(_pid), Some(line_pgid), Some(rss_kb)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            // Skips the header row along with any other non-numeric line:
+            // "PGID".parse::<u32>() fails just like a real parse error would.
+            let Ok(line_pgid) = line_pgid.parse::<u32>() else {
+                continue;
+            };
+            if line_pgid != pgid {
+                continue;
+            }
+            let Ok(rss_kb) = rss_kb.parse::<u64>() else {
+                continue;
+            };
+            total_kb += rss_kb;
+            matched_any = true;
+        }
+        matched_any.then_some(total_kb * 1024)
     }
 
     /// Poll the child until it exits, or kill it once the tick timeout elapses.
@@ -196,6 +313,7 @@ impl Supervisor {
         } else {
             Some(Instant::now() + Duration::from_secs(self.config.tick_timeout_secs))
         };
+        let pid = child.id();
 
         loop {
             match child
@@ -211,9 +329,21 @@ impl Supervisor {
                 None => {}
             }
 
+            if let Some(limit) = self.config.memory_limit_bytes {
+                // `pid` doubles as the group id here — `spawn` put the vendor
+                // in a new process group equal to its own pid.
+                if let Some(rss) = Self::process_group_rss_bytes(pid) {
+                    if rss > limit {
+                        Self::kill_process_group(pid);
+                        let _ = child.wait();
+                        return Ok(RunOutcome::MemoryLimitExceeded { rss_bytes: rss });
+                    }
+                }
+            }
+
             if let Some(deadline) = deadline {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    Self::kill_process_group(pid);
                     let _ = child.wait();
                     return Ok(RunOutcome::TimedOut);
                 }
@@ -329,6 +459,101 @@ mod tests {
         }));
         // Killed at the timeout rather than running the full 30s.
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The actual point of putting the vendor in its own process group: a
+    /// grandchild it backgrounds must not survive as an orphan once a
+    /// tick-timeout kill lands. Caught a real bug while writing this: the
+    /// first version of `kill_process_group` used `kill -KILL -<pid>` with no
+    /// `--` separator, which at least procps-ng's `kill` accepts (exit 0)
+    /// and silently signals nothing — confirmed by hand outside this test
+    /// before fixing it, not assumed from reading the code.
+    #[test]
+    fn timeout_kill_reaps_a_grandchild_the_vendor_backgrounded() {
+        let marker = std::env::temp_dir().join("forge-supervisor-grandchild-test.pid");
+        let _ = std::fs::remove_file(&marker);
+        // The vendor backgrounds a long-lived grandchild, records its pid,
+        // then hangs itself — hanging is what triggers the timeout kill.
+        let script = format!("sleep 30 & echo $! > {m}; sleep 30", m = marker.display());
+        let mut config = sh_config(&script);
+        config.tick_timeout_secs = 1;
+        config.max_restarts = 0;
+
+        let (result, _) = run_collecting(config);
+        assert_eq!(
+            result.unwrap(),
+            SupervisorOutcome::RestartsExhausted { restarts: 0 }
+        );
+
+        // Give the grandchild a moment to actually have started and been
+        // recorded before checking it — the vendor writes the marker
+        // synchronously before its own `sleep 30`, so this is generous, not
+        // load-bearing.
+        std::thread::sleep(Duration::from_millis(200));
+        let grandchild_pid: u32 = std::fs::read_to_string(&marker)
+            .expect("vendor should have recorded the grandchild's pid")
+            .trim()
+            .parse()
+            .expect("recorded pid should be numeric");
+        let alive = Command::new("kill")
+            .args(["-0", &grandchild_pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "grandchild pid {} survived the timeout kill — it was orphaned",
+            grandchild_pid
+        );
+
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn memory_limit_kills_a_process_that_exceeds_it() {
+        // Allocates and holds 50MB well past any reasonable limit set below,
+        // long enough (30s) for the poll loop to catch it first.
+        let mut config = sh_config(
+            "python3 -c \"b = bytearray(50 * 1024 * 1024); import time; time.sleep(30)\"",
+        );
+        config.tick_timeout_secs = 20; // generous: must not be what actually ends this run
+        config.memory_limit_bytes = Some(20 * 1024 * 1024); // well under the 50MB allocated
+        config.max_restarts = 0;
+
+        let started = Instant::now();
+        let (result, events) = run_collecting(config);
+        assert_eq!(
+            result.unwrap(),
+            SupervisorOutcome::RestartsExhausted { restarts: 0 }
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SupervisorEvent::Exited {
+                    outcome: RunOutcome::MemoryLimitExceeded { .. },
+                    ..
+                }
+            )),
+            "expected a MemoryLimitExceeded outcome, got: {:?}",
+            events
+        );
+        // Caught by the memory check, not the (much longer) tick timeout.
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn memory_limit_does_not_fire_for_a_process_within_it() {
+        let mut config = sh_config("exit 0");
+        config.memory_limit_bytes = Some(1024 * 1024 * 1024); // 1GB — a `sh -c "exit 0"` won't get near it
+        let (result, events) = run_collecting(config);
+        assert_eq!(result.unwrap(), SupervisorOutcome::Completed);
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            SupervisorEvent::Exited {
+                outcome: RunOutcome::MemoryLimitExceeded { .. },
+                ..
+            }
+        )));
     }
 
     #[test]

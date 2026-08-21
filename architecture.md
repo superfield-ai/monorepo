@@ -1041,10 +1041,16 @@ Backoff starts at `initial_backoff_secs` and doubles per restart, capped at `max
 
 Because SIGTERM kills the supervisor without unwinding, a stopped supervisor leaves its PID file behind. `status` detects that the recorded process is gone (or no longer matches) and removes the stale file.
 
-### Known limits
+### Resource limits
 
-- **No signal handler.** With no signal crate available, the supervisor relies on sharing a process group, so an interactive Ctrl+C reaches both it and its child. A supervisor killed outright (SIGKILL) leaves its current child running.
-- **`memory_limit_bytes` is not enforced.** Capping RSS needs `setrlimit` or cgroups, which would mean a `libc` dependency. The field round-trips but does nothing.
+The vendor is spawned into its own new process group (`spawn`, via std's `process_group`, not a new dependency) rather than sharing the supervisor's. Two things follow from that:
+
+- **A tick-timeout or memory-limit kill reaps the whole subtree.** `kill_process_group` signals `-<pid>` — the group, not just the tracked pid — so a CI command the vendor shelled out to gets killed with it instead of orphaned. Confirmed by hand this is not automatic: `kill -KILL -<pid>` with no `--` separator silently exits 0 and signals nothing on at least procps-ng's `kill`; `kill -KILL -- -<pid>` is the form that actually works, and is what both this and `workctl supervisor stop` use.
+- **No signal handler, so no Ctrl+C forwarding.** With no signal crate available, there is no way to catch Ctrl+C and relay it to a vendor in a different process group. `workctl supervisor stop` is the supported way to stop both. A supervisor killed outright (SIGKILL, uncatchable) still leaves its child running.
+
+**`memory_limit_bytes` is enforced, reactively.** `wait_for` polls the vendor's whole process group's RSS (summed across every process sharing its pgid, via `ps -eo pid,pgid,rss` — not just the tracked pid, since `sh -c "$ci_command"` runs the actual command as a real child with its own footprint that the wrapper shell's own RSS would never show) and kills the group once the total exceeds the limit. Deliberately not `setrlimit`/cgroups, which would mean a `libc` dependency; the trade-off is a poll-interval delay between the limit being crossed and the kill landing, and no enforcement if the `ps` invocation fails.
+
+Vendor stdout/stderr (`forge-agent`) and the git/CI wrapper (`forge-git`, which `forge-ci` shells the configured CI command through) both cap how much output they read into memory — 16MB each, past which the pipe is still drained (avoiding the deadlock a partially-read pipe would cause) but the excess is discarded rather than held. Flow step responses persisted to the database (`Database::flow_advance`) are capped at 4000 characters for the same reason `forge-workflow` already caps CI output: retained for audit/history, not re-parsed, so truncating costs nothing functional — the value actually used for prompt interpolation is captured separately, before the cap runs. Measured against this repo's own `.forgectl.db` (62KB, 28 features): a full-database rewrite on every save is not a real cost at realistic sizes, so incremental checkpointing was not built — the response cap above was the actual unbounded-growth vector, and it is now bounded.
 
 ## Generic grouping
 
