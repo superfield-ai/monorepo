@@ -1,5 +1,8 @@
 use clap::{Parser, Subcommand};
-use forge_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Group, GroupChild, CompletionRule, ParallelGroup, SCHEMA_VERSION};
+use forge_core::{
+    CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group, GroupChild,
+    ParallelGroup, SCHEMA_VERSION,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +32,10 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(path) = explicit {
         return path;
     }
-    let result = forge_git::run("git", &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let result = forge_git::run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
     if result.exit_ok {
         let common_dir = result.stdout.trim();
         if !common_dir.is_empty() {
@@ -110,8 +116,14 @@ enum Commands {
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_surfaces: Vec<String>,
     },
-    SetStatus { id: String, status: FeatureStatus },
-    SetBranch { id: String, sha: String },
+    SetStatus {
+        id: String,
+        status: FeatureStatus,
+    },
+    SetBranch {
+        id: String,
+        sha: String,
+    },
     SetCi {
         id: String,
         #[arg(long)]
@@ -121,7 +133,10 @@ enum Commands {
         #[arg(long)]
         executed: Option<u32>,
     },
-    SetReview { id: String, verdict: GateVerdict },
+    SetReview {
+        id: String,
+        verdict: GateVerdict,
+    },
     AddDependency {
         feature: String,
         #[arg(short = 'd', long = "depends-on")]
@@ -134,14 +149,44 @@ enum Commands {
     },
     /// `--safe` takes an explicit true/false: clearing the flag has to be
     /// expressible, and clap's default `bool` action is a valueless SetTrue.
-    SetParallelSafe { id: String, #[arg(long, action = clap::ArgAction::Set)] safe: bool },
-    SetParallelGroup { id: String, #[arg(long)] group: Option<String> },
-    SetKind { id: String, kind: FeatureKind },
-    SetRisk { id: String, risk: u8 },
-    SetHandoff { id: String, #[arg(allow_hyphen_values = true)] handoff: String },
-    SetSpecQuality { id: String, #[arg(allow_hyphen_values = true)] quality: Option<String> },
-    SetTouchpoints { id: String, #[arg(value_delimiter = ',', allow_hyphen_values = true)] touchpoints: Vec<String> },
-    SetTestSurfaces { id: String, #[arg(value_delimiter = ',', allow_hyphen_values = true)] surfaces: Vec<String> },
+    SetParallelSafe {
+        id: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        safe: bool,
+    },
+    SetParallelGroup {
+        id: String,
+        #[arg(long)]
+        group: Option<String>,
+    },
+    SetKind {
+        id: String,
+        kind: FeatureKind,
+    },
+    SetRisk {
+        id: String,
+        risk: u8,
+    },
+    SetHandoff {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        handoff: String,
+    },
+    SetSpecQuality {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        quality: Option<String>,
+    },
+    SetTouchpoints {
+        id: String,
+        #[arg(value_delimiter = ',', allow_hyphen_values = true)]
+        touchpoints: Vec<String>,
+    },
+    SetTestSurfaces {
+        id: String,
+        #[arg(value_delimiter = ',', allow_hyphen_values = true)]
+        surfaces: Vec<String>,
+    },
     /// Set acceptance criteria (repeat --criterion for values containing commas).
     /// A criterion may begin with a dash — describing a flag is the common case.
     SetCriteria {
@@ -157,7 +202,9 @@ enum Commands {
         steps: Vec<String>,
     },
     ListFeatures,
-    ShowFeature { id: String },
+    ShowFeature {
+        id: String,
+    },
 
     // --- Group commands ---
     /// Create a group. Default completion rule is "all children done"; pass
@@ -165,32 +212,81 @@ enum Commands {
     /// N children done" (overrides --completion).
     AddGroup {
         id: String,
-        #[arg(long, allow_hyphen_values = true)] name: String,
-        #[arg(long, allow_hyphen_values = true)] goal: String,
-        #[arg(long, default_value = "all")] completion: String,
-        #[arg(long)] n_of_m: Option<u32>,
+        #[arg(long, allow_hyphen_values = true)]
+        name: String,
+        #[arg(long, allow_hyphen_values = true)]
+        goal: String,
+        #[arg(long, default_value = "all")]
+        completion: String,
+        #[arg(long)]
+        n_of_m: Option<u32>,
     },
-    GroupAddFeature { group_id: String, feature_id: String },
-    GroupRemoveFeature { group_id: String, feature_id: String },
+    GroupAddFeature {
+        group_id: String,
+        feature_id: String,
+    },
+    GroupRemoveFeature {
+        group_id: String,
+        feature_id: String,
+    },
     /// Nest `child_id` inside `parent_id` (what used to be release-add-phase,
     /// generalized to any depth).
-    GroupAddChild { parent_id: String, child_id: String },
-    GroupRemoveChild { parent_id: String, child_id: String },
-    SetGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
-    RemoveGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
-    SetGroupParallel { group_id: String, #[arg(long, action = clap::ArgAction::Set)] parallel: bool },
-    SetGroupSerializationReason { group_id: String, #[arg(allow_hyphen_values = true)] reason: Option<String> },
-    SetGroupScoutFeature { group_id: String, feature_id: Option<String> },
-    AddParallelGroup { group_id: String, group_name: String, #[arg(value_delimiter = ',')] feature_ids: Vec<String> },
-    RemoveParallelGroup { group_id: String, group_name: String },
+    GroupAddChild {
+        parent_id: String,
+        child_id: String,
+    },
+    GroupRemoveChild {
+        parent_id: String,
+        child_id: String,
+    },
+    SetGroupDepends {
+        group_id: String,
+        #[arg(short = 'd', long = "depends-on")]
+        depends_on: String,
+    },
+    RemoveGroupDepends {
+        group_id: String,
+        #[arg(short = 'd', long = "depends-on")]
+        depends_on: String,
+    },
+    SetGroupParallel {
+        group_id: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        parallel: bool,
+    },
+    SetGroupSerializationReason {
+        group_id: String,
+        #[arg(allow_hyphen_values = true)]
+        reason: Option<String>,
+    },
+    SetGroupScoutFeature {
+        group_id: String,
+        feature_id: Option<String>,
+    },
+    AddParallelGroup {
+        group_id: String,
+        group_name: String,
+        #[arg(value_delimiter = ',')]
+        feature_ids: Vec<String>,
+    },
+    RemoveParallelGroup {
+        group_id: String,
+        group_name: String,
+    },
     ListGroups,
-    ShowGroup { id: String },
+    ShowGroup {
+        id: String,
+    },
 
     // --- Query commands ---
     ShowReady,
     ShowWaterfall,
-    CheckMergeReady { id: String },
-    CheckGroupComplete { id: String },
+    CheckMergeReady {
+        id: String,
+    },
+    CheckGroupComplete {
+        id: String,
+    },
     Export,
     /// Import a database previously produced by `export`, restoring it from JSON.
     ///
@@ -209,21 +305,35 @@ enum Commands {
 
     // --- Tier 1: Local sync ---
     /// Sync feature branch state from local git
-    SyncBranch { id: String },
+    SyncBranch {
+        id: String,
+    },
     /// Run CI command on feature branch
-    RunCi { id: String },
+    RunCi {
+        id: String,
+    },
     /// Run review checks and record verdict
-    SyncReview { id: String },
+    SyncReview {
+        id: String,
+    },
     /// Full sync: branch + CI + review
-    SyncAll { id: String },
+    SyncAll {
+        id: String,
+    },
     /// Sync all non-terminal features
     SyncAllFeatures,
 
     // --- Worktree lifecycle ---
     /// Create worktree + branch from main if not exists
-    EnsureWorktree { id: String, #[arg(long)] allow_dirty: bool },
+    EnsureWorktree {
+        id: String,
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     /// Show worktree path for a feature
-    FindWorktree { id: String },
+    FindWorktree {
+        id: String,
+    },
     /// Remove worktrees for merged/wontfix features
     CleanupWorktrees,
     /// Show dirty/detached status for all feature worktrees
@@ -248,8 +358,10 @@ enum Commands {
     },
     /// Pick primary + speculative features
     SelectBatch {
-        #[arg(long, default_value = "2")] max_speculative: usize,
-        #[arg(long)] allow_dirty: bool,
+        #[arg(long, default_value = "2")]
+        max_speculative: usize,
+        #[arg(long)]
+        allow_dirty: bool,
         /// Claim the primary pick (not the speculative ones — those stay
         /// available for whoever actually calls select-next/select-batch on
         /// them next).
@@ -257,7 +369,9 @@ enum Commands {
         claim: bool,
     },
     /// Show where a feature sits in the execution queue
-    PlanPosition { id: String },
+    PlanPosition {
+        id: String,
+    },
     /// Dashboard: counts by status, group completion
     StatusSummary,
 
@@ -271,17 +385,29 @@ enum Commands {
         no_push: bool,
     },
     /// Validate a feature (check deps, phase assignment, criteria)
-    ValidateFeature { id: String },
+    ValidateFeature {
+        id: String,
+    },
 
     // --- Tier 4: Auto loop ---
     /// One iteration of the auto loop
-    Tick { #[arg(long)] allow_dirty: bool },
+    Tick {
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     /// Run auto loop for N iterations (default: forever)
-    AutoLoop { #[arg(long, default_value = "0")] max: u32, #[arg(long)] allow_dirty: bool },
+    AutoLoop {
+        #[arg(long, default_value = "0")]
+        max: u32,
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     /// Re-run CI on stalled features
     RetryStalled,
     /// Auto-fix based on merge-ready reasons
-    Remediate { id: String },
+    Remediate {
+        id: String,
+    },
     /// Suggest what to unblock when nothing is ready
     IdleWork,
 
@@ -295,11 +421,17 @@ enum Commands {
 
     // --- Priority management ---
     /// Move feature to earliest phase where deps are satisfied
-    Bump { id: String },
+    Bump {
+        id: String,
+    },
     /// Mark feature for immediate parallel execution (bypasses phase ordering)
-    BumpNow { id: String },
+    BumpNow {
+        id: String,
+    },
     /// Clear bumped_now flag
-    ClearBumpNow { id: String },
+    ClearBumpNow {
+        id: String,
+    },
 
     // --- Adhoc work ---
     /// Capture uncommitted trunk work as a feature branch.
@@ -323,19 +455,30 @@ enum Commands {
         pathspecs: Vec<String>,
     },
     /// Create adhoc feature (no phase, minimal metadata, for exploration)
-    AdhocStart { id: String, branch: String },
+    AdhocStart {
+        id: String,
+        branch: String,
+    },
     /// List all adhoc features
     AdhocStatus,
     /// Integrate adhoc feature into a group after exploration
-    AdhocIntegrate { id: String, group: String },
+    AdhocIntegrate {
+        id: String,
+        group: String,
+    },
 
     // --- Configuration ---
     /// Set the CI command (shell command run on feature branch)
-    SetCiCommand { #[arg(allow_hyphen_values = true)] command: String },
+    SetCiCommand {
+        #[arg(allow_hyphen_values = true)]
+        command: String,
+    },
     /// Show the current CI command
     ShowCiCommand,
     /// Set the trunk branch (default: main) worktrees/merge/sync target
-    SetDefaultBranch { branch: String },
+    SetDefaultBranch {
+        branch: String,
+    },
     /// Show the effective trunk branch (main if unset)
     ShowDefaultBranch,
     /// Show which capabilities this caller holds and what they unlock
@@ -437,6 +580,12 @@ pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
 /// Ungated by design: every read-only query, and everything that records what
 /// git/CI/review actually did. Those describe reality; they don't reshape the
 /// plan, and gating them would only push agents into editing the DB by hand.
+///
+/// Every arm matches `Commands::Foo { .. }` uniformly, whether or not `Foo`
+/// actually has fields — deliberately, so a variant gaining or losing a field
+/// never turns into a diff here. `unneeded_struct_pattern` disagrees for the
+/// unit variants; overridden rather than fragmenting the style.
+#[allow(clippy::unneeded_struct_pattern)]
 fn required_capability(command: &Commands) -> Option<Capability> {
     match command {
         // --- Re-wiring the DAG ---
@@ -538,10 +687,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
 /// out of sync the first time a command is renamed.
 fn command_name(command: &Commands) -> String {
     let debug = format!("{:?}", command);
-    let variant = debug
-        .split([' ', '(', '{'])
-        .next()
-        .unwrap_or("<unknown>");
+    let variant = debug.split([' ', '(', '{']).next().unwrap_or("<unknown>");
     let mut out = String::new();
     for (i, ch) in variant.char_indices() {
         if ch.is_ascii_uppercase() {
@@ -558,7 +704,11 @@ fn command_name(command: &Commands) -> String {
 
 /// Check `command` against the caller's capabilities. Returns the refusal
 /// message to print when it is not permitted.
-fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&str>) -> Result<(), String> {
+fn check_capability(
+    command: &Commands,
+    granted: &[Capability],
+    agent: Option<&str>,
+) -> Result<(), String> {
     let required = match required_capability(command) {
         None => return Ok(()),
         Some(cap) => cap,
@@ -569,7 +719,11 @@ fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&s
     let granted_list = if granted.is_empty() {
         "none".to_string()
     } else {
-        granted.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+        granted
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let caller = match agent {
         Some(name) if !name.is_empty() => format!("agent '{}' (from $FORGECTL_AGENT)", name),
@@ -599,8 +753,17 @@ fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&s
 fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, now: u64) -> bool {
     match command {
         Commands::AddFeature {
-            id, problem, branch_name, status, acceptance_criteria, test_plan,
-            agent_handoff, kind, risk, touchpoints, test_surfaces,
+            id,
+            problem,
+            branch_name,
+            status,
+            acceptance_criteria,
+            test_plan,
+            agent_handoff,
+            kind,
+            risk,
+            touchpoints,
+            test_surfaces,
         } => {
             if risk == 0 || risk > 10 {
                 println!("Risk must be 1-10, got {}", risk);
@@ -611,14 +774,36 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 return false;
             }
             let feature = Feature {
-                id: id.clone(), problem, branch_name, status, acceptance_criteria,
-                test_plan, agent_handoff, dependencies: Vec::new(), parallel_safe: false,
-                parallel_group: None, kind, risk, expected_touchpoints: touchpoints,
-                test_surfaces, branch_sha: None, draft: true, mergeable: false,
+                id: id.clone(),
+                problem,
+                branch_name,
+                status,
+                acceptance_criteria,
+                test_plan,
+                agent_handoff,
+                dependencies: Vec::new(),
+                parallel_safe: false,
+                parallel_group: None,
+                kind,
+                risk,
+                expected_touchpoints: touchpoints,
+                test_surfaces,
+                branch_sha: None,
+                draft: true,
+                mergeable: false,
                 branch_behind: false,
-                adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
-                ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-                review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
+                adhoc: false,
+                bumped_now: false,
+                claimed_by: None,
+                claimed_at: None,
+                ci_checks_green: false,
+                ci_tests_collected: 0,
+                ci_tests_executed: 0,
+                ci_head_sha: None,
+                review_verdict: GateVerdict::None,
+                review_head_sha: None,
+                spec_quality: None,
+                ci_output: None,
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
@@ -630,21 +815,28 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!(
                     "set-status now only accepts wontfix — every other status is derived \
                      automatically by sync-branch/sync-all, or set by merge-feature. To mark \
-                     this out of scope: fctl set-status {} wontfix.", id
+                     this out of scope: fctl set-status {} wontfix.",
+                    id
                 );
                 return false;
             }
             match db.get_feature_mut(&id) {
                 Some(f) => {
                     if !Database::status_transition_valid(f.status, status) {
-                        println!("Invalid transition: {} -> {} (status can only move forward)", f.status, status);
+                        println!(
+                            "Invalid transition: {} -> {} (status can only move forward)",
+                            f.status, status
+                        );
                         return false;
                     }
                     f.status = status;
                     println!("Updated {} status to {}", id, f.status);
                     true
                 }
-                None => { println!("Feature {} not found", id); false }
+                None => {
+                    println!("Feature {} not found", id);
+                    false
+                }
             }
         }
 
@@ -655,19 +847,38 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("Linked branch to {}", id);
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
-        Commands::SetCi { id, green, collected, executed } => match db.get_feature_mut(&id) {
+        Commands::SetCi {
+            id,
+            green,
+            collected,
+            executed,
+        } => match db.get_feature_mut(&id) {
             Some(f) => {
-                if let Some(g) = green { f.ci_checks_green = g; }
-                if let Some(c) = collected { f.ci_tests_collected = c; }
-                if let Some(e) = executed { f.ci_tests_executed = e; }
-                println!("Updated CI for {}: green={} collected={} executed={}",
-                    id, f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed);
+                if let Some(g) = green {
+                    f.ci_checks_green = g;
+                }
+                if let Some(c) = collected {
+                    f.ci_tests_collected = c;
+                }
+                if let Some(e) = executed {
+                    f.ci_tests_executed = e;
+                }
+                println!(
+                    "Updated CI for {}: green={} collected={} executed={}",
+                    id, f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed
+                );
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetReview { id, verdict } => match db.get_feature_mut(&id) {
@@ -677,10 +888,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("Review for {}: {}", id, verdict);
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
-        Commands::AddDependency { feature, depends_on } => {
+        Commands::AddDependency {
+            feature,
+            depends_on,
+        } => {
             if !db.features.contains_key(&depends_on) {
                 println!("Dependency {} not found", depends_on);
                 return false;
@@ -697,11 +914,17 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     println!("{} now depends on {}", feature, depends_on);
                     true
                 }
-                None => { println!("Feature {} not found", feature); false }
+                None => {
+                    println!("Feature {} not found", feature);
+                    false
+                }
             }
         }
 
-        Commands::RemoveDependency { feature, depends_on } => match db.get_feature_mut(&feature) {
+        Commands::RemoveDependency {
+            feature,
+            depends_on,
+        } => match db.get_feature_mut(&feature) {
             Some(f) => {
                 let len = f.dependencies.len();
                 f.dependencies.retain(|d| d != &depends_on);
@@ -713,58 +936,120 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     true
                 }
             }
-            None => { println!("Feature {} not found", feature); false }
+            None => {
+                println!("Feature {} not found", feature);
+                false
+            }
         },
 
         Commands::SetParallelSafe { id, safe } => match db.get_feature_mut(&id) {
-            Some(f) => { f.parallel_safe = safe; println!("{} parallel_safe={}", id, safe); true }
-            None => { println!("Feature {} not found", id); false }
+            Some(f) => {
+                f.parallel_safe = safe;
+                println!("{} parallel_safe={}", id, safe);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetParallelGroup { id, group } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.parallel_group = group.clone();
-                println!("{} parallel_group={}", id, group.as_deref().unwrap_or("none"));
+                println!(
+                    "{} parallel_group={}",
+                    id,
+                    group.as_deref().unwrap_or("none")
+                );
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetKind { id, kind } => match db.get_feature_mut(&id) {
-            Some(f) => { f.kind = kind; println!("{} kind={}", id, f.kind); true }
-            None => { println!("Feature {} not found", id); false }
+            Some(f) => {
+                f.kind = kind;
+                println!("{} kind={}", id, f.kind);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetRisk { id, risk } => {
-            if risk == 0 || risk > 10 { println!("Risk must be 1-10, got {}", risk); return false; }
+            if risk == 0 || risk > 10 {
+                println!("Risk must be 1-10, got {}", risk);
+                return false;
+            }
             match db.get_feature_mut(&id) {
-                Some(f) => { f.risk = risk; println!("{} risk={}", id, risk); true }
-                None => { println!("Feature {} not found", id); false }
+                Some(f) => {
+                    f.risk = risk;
+                    println!("{} risk={}", id, risk);
+                    true
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    false
+                }
             }
         }
 
         Commands::SetHandoff { id, handoff } => match db.get_feature_mut(&id) {
-            Some(f) => { f.agent_handoff = handoff; println!("Updated handoff for {}", id); true }
-            None => { println!("Feature {} not found", id); false }
+            Some(f) => {
+                f.agent_handoff = handoff;
+                println!("Updated handoff for {}", id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetSpecQuality { id, quality } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.spec_quality = quality.clone();
-                println!("{} spec_quality={}", id, quality.as_deref().unwrap_or("none"));
+                println!(
+                    "{} spec_quality={}",
+                    id,
+                    quality.as_deref().unwrap_or("none")
+                );
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetTouchpoints { id, touchpoints } => match db.get_feature_mut(&id) {
-            Some(f) => { f.expected_touchpoints = touchpoints; println!("Updated touchpoints for {}", id); true }
-            None => { println!("Feature {} not found", id); false }
+            Some(f) => {
+                f.expected_touchpoints = touchpoints;
+                println!("Updated touchpoints for {}", id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetTestSurfaces { id, surfaces } => match db.get_feature_mut(&id) {
-            Some(f) => { f.test_surfaces = surfaces; println!("Updated test surfaces for {}", id); true }
-            None => { println!("Feature {} not found", id); false }
+            Some(f) => {
+                f.test_surfaces = surfaces;
+                println!("Updated test surfaces for {}", id);
+                true
+            }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         // Criteria gate merges, so they must be settable after creation — not
@@ -773,28 +1058,55 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         Commands::SetCriteria { id, criteria } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.acceptance_criteria = criteria;
-                println!("Updated acceptance criteria for {} ({} item(s))", id, f.acceptance_criteria.len());
+                println!(
+                    "Updated acceptance criteria for {} ({} item(s))",
+                    id,
+                    f.acceptance_criteria.len()
+                );
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::SetTestPlan { id, steps } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.test_plan = steps;
-                println!("Updated test plan for {} ({} step(s))", id, f.test_plan.len());
+                println!(
+                    "Updated test plan for {} ({} step(s))",
+                    id,
+                    f.test_plan.len()
+                );
                 true
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
         Commands::ListFeatures => {
             for (id, feature) in &db.features {
-                let deps = if feature.dependencies.is_empty() { String::new() }
-                    else { format!(" deps=[{}]", feature.dependencies.join(",")) };
-                let branch = feature.branch_sha.as_ref().map_or(String::new(), |s| format!(" branch={}", &s[..8]));
-                let ci = if feature.ci_checks_green { " CI✓" } else { "" };
-                println!("{} [{}] {}{}{}{}", id, feature.status, feature.problem, branch, ci, deps);
+                let deps = if feature.dependencies.is_empty() {
+                    String::new()
+                } else {
+                    format!(" deps=[{}]", feature.dependencies.join(","))
+                };
+                let branch = feature
+                    .branch_sha
+                    .as_ref()
+                    .map_or(String::new(), |s| format!(" branch={}", &s[..8]));
+                let ci = if feature.ci_checks_green {
+                    " CI✓"
+                } else {
+                    ""
+                };
+                println!(
+                    "{} [{}] {}{}{}{}",
+                    id, feature.status, feature.problem, branch, ci, deps
+                );
             }
             false
         }
@@ -806,169 +1118,339 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("  Branch: {}", f.branch_name);
                 println!("  Status: {}", f.status);
                 println!("  Risk: {}/10", f.risk);
-                if let Some(ref q) = f.spec_quality { println!("  Spec quality: {}", q); }
+                if let Some(ref q) = f.spec_quality {
+                    println!("  Spec quality: {}", q);
+                }
                 if !f.acceptance_criteria.is_empty() {
                     println!("  Acceptance Criteria:");
-                    for c in &f.acceptance_criteria { println!("    - {}", c); }
+                    for c in &f.acceptance_criteria {
+                        println!("    - {}", c);
+                    }
                 }
                 if !f.test_plan.is_empty() {
                     println!("  Test Plan:");
-                    for t in &f.test_plan { println!("    - {}", t); }
+                    for t in &f.test_plan {
+                        println!("    - {}", t);
+                    }
                 }
                 println!("  Agent Handoff: {}", f.agent_handoff);
-                if !f.dependencies.is_empty() { println!("  Dependencies: {}", f.dependencies.join(", ")); }
-                println!("  Parallel safe: {} | Parallel group: {}", f.parallel_safe,
-                    f.parallel_group.as_deref().unwrap_or("none"));
-                if !f.expected_touchpoints.is_empty() { println!("  Touchpoints: {}", f.expected_touchpoints.join(", ")); }
-                if !f.test_surfaces.is_empty() { println!("  Test surfaces: {}", f.test_surfaces.join(", ")); }
+                if !f.dependencies.is_empty() {
+                    println!("  Dependencies: {}", f.dependencies.join(", "));
+                }
+                println!(
+                    "  Parallel safe: {} | Parallel group: {}",
+                    f.parallel_safe,
+                    f.parallel_group.as_deref().unwrap_or("none")
+                );
+                if !f.expected_touchpoints.is_empty() {
+                    println!("  Touchpoints: {}", f.expected_touchpoints.join(", "));
+                }
+                if !f.test_surfaces.is_empty() {
+                    println!("  Test surfaces: {}", f.test_surfaces.join(", "));
+                }
                 match f.branch_sha {
-                    Some(ref sha) => println!("  Branch: {} (sha={}, draft={}, mergeable={})", f.branch_name, &sha[..8], f.draft, f.mergeable),
+                    Some(ref sha) => println!(
+                        "  Branch: {} (sha={}, draft={}, mergeable={})",
+                        f.branch_name,
+                        &sha[..8],
+                        f.draft,
+                        f.mergeable
+                    ),
                     None => println!("  Branch: {} (not linked)", f.branch_name),
                 }
-                println!("  CI: green={} collected={} executed={} (sha={})", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed,
-                    f.ci_head_sha.as_deref().unwrap_or("none"));
-                println!("  Review: {} (sha={})", f.review_verdict,
-                    f.review_head_sha.as_deref().unwrap_or("none"));
+                println!(
+                    "  CI: green={} collected={} executed={} (sha={})",
+                    f.ci_checks_green,
+                    f.ci_tests_collected,
+                    f.ci_tests_executed,
+                    f.ci_head_sha.as_deref().unwrap_or("none")
+                );
+                println!(
+                    "  Review: {} (sha={})",
+                    f.review_verdict,
+                    f.review_head_sha.as_deref().unwrap_or("none")
+                );
                 match (&f.claimed_by, f.claimed_at) {
                     (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
                     _ => println!("  Claimed by: none"),
                 }
                 false
             }
-            None => { println!("Feature {} not found", id); false }
+            None => {
+                println!("Feature {} not found", id);
+                false
+            }
         },
 
-        Commands::AddGroup { id, name, goal, completion, n_of_m } => {
+        Commands::AddGroup {
+            id,
+            name,
+            goal,
+            completion,
+            n_of_m,
+        } => {
             let rule = match n_of_m {
                 Some(n) => CompletionRule::NOfM(n),
                 None => match completion.as_str() {
                     "all" => CompletionRule::AllChildrenDone,
                     "any" => CompletionRule::AnyChildDone,
-                    other => { println!("Unknown --completion '{}' (expected 'all' or 'any')", other); return false; }
+                    other => {
+                        println!("Unknown --completion '{}' (expected 'all' or 'any')", other);
+                        return false;
+                    }
                 },
             };
-            db.add_group(Group { id: id.clone(), name, goal, children: Vec::new(),
-                depends_on: Vec::new(), completion: rule, parallelizable: true,
-                serialization_reason: None, parallel_groups: Vec::new(), scout_feature_id: None });
+            db.add_group(Group {
+                id: id.clone(),
+                name,
+                goal,
+                children: Vec::new(),
+                depends_on: Vec::new(),
+                completion: rule,
+                parallelizable: true,
+                serialization_reason: None,
+                parallel_groups: Vec::new(),
+                scout_feature_id: None,
+            });
             println!("Added group {}", id);
             true
         }
 
-        Commands::GroupAddFeature { group_id, feature_id } => {
+        Commands::GroupAddFeature {
+            group_id,
+            feature_id,
+        } => {
             if !db.features.contains_key(&feature_id) {
-                println!("Feature {} not found", feature_id); return false;
+                println!("Feature {} not found", feature_id);
+                return false;
             }
             let child = GroupChild::Feature(feature_id.clone());
             match db.get_group_mut(&group_id) {
                 Some(g) => {
-                    if !g.children.contains(&child) { g.children.push(child); }
-                    println!("Added {} to group {}", feature_id, group_id); true
+                    if !g.children.contains(&child) {
+                        g.children.push(child);
+                    }
+                    println!("Added {} to group {}", feature_id, group_id);
+                    true
                 }
-                None => { println!("Group {} not found", group_id); false }
+                None => {
+                    println!("Group {} not found", group_id);
+                    false
+                }
             }
         }
 
-        Commands::GroupRemoveFeature { group_id, feature_id } => match db.get_group_mut(&group_id) {
+        Commands::GroupRemoveFeature {
+            group_id,
+            feature_id,
+        } => match db.get_group_mut(&group_id) {
             Some(g) => {
                 let len = g.children.len();
-                g.children.retain(|c| c != &GroupChild::Feature(feature_id.clone()));
+                g.children
+                    .retain(|c| c != &GroupChild::Feature(feature_id.clone()));
                 if g.children.len() == len {
-                    println!("Group {} does not contain feature {}", group_id, feature_id); false
-                } else { println!("Removed {} from group {}", feature_id, group_id); true }
+                    println!("Group {} does not contain feature {}", group_id, feature_id);
+                    false
+                } else {
+                    println!("Removed {} from group {}", feature_id, group_id);
+                    true
+                }
             }
-            None => { println!("Group {} not found", group_id); false }
+            None => {
+                println!("Group {} not found", group_id);
+                false
+            }
         },
 
-        Commands::GroupAddChild { parent_id, child_id } => match db.add_child_group(&parent_id, &child_id) {
-            Ok(()) => { println!("Added {} to group {}", child_id, parent_id); true }
-            Err(e) => { println!("{}", e); false }
+        Commands::GroupAddChild {
+            parent_id,
+            child_id,
+        } => match db.add_child_group(&parent_id, &child_id) {
+            Ok(()) => {
+                println!("Added {} to group {}", child_id, parent_id);
+                true
+            }
+            Err(e) => {
+                println!("{}", e);
+                false
+            }
         },
 
-        Commands::GroupRemoveChild { parent_id, child_id } => {
-            let existed = db.groups.get(&parent_id)
+        Commands::GroupRemoveChild {
+            parent_id,
+            child_id,
+        } => {
+            let existed = db
+                .groups
+                .get(&parent_id)
                 .is_some_and(|g| g.children.contains(&GroupChild::Group(child_id.clone())));
             if !existed {
-                println!("Group {} does not contain {}", parent_id, child_id); return false;
+                println!("Group {} does not contain {}", parent_id, child_id);
+                return false;
             }
             db.remove_child_group(&parent_id, &child_id);
             println!("Removed {} from group {}", child_id, parent_id);
             true
         }
 
-        Commands::SetGroupDepends { group_id, depends_on } => {
+        Commands::SetGroupDepends {
+            group_id,
+            depends_on,
+        } => {
             if !db.groups.contains_key(&depends_on) {
-                println!("Group {} not found", depends_on); return false;
+                println!("Group {} not found", depends_on);
+                return false;
             }
             match db.get_group_mut(&group_id) {
                 Some(g) => {
-                    if !g.depends_on.contains(&depends_on) { g.depends_on.push(depends_on.clone()); }
-                    println!("{} now depends on {}", group_id, depends_on); true
+                    if !g.depends_on.contains(&depends_on) {
+                        g.depends_on.push(depends_on.clone());
+                    }
+                    println!("{} now depends on {}", group_id, depends_on);
+                    true
                 }
-                None => { println!("Group {} not found", group_id); false }
+                None => {
+                    println!("Group {} not found", group_id);
+                    false
+                }
             }
         }
 
-        Commands::RemoveGroupDepends { group_id, depends_on } => match db.get_group_mut(&group_id) {
+        Commands::RemoveGroupDepends {
+            group_id,
+            depends_on,
+        } => match db.get_group_mut(&group_id) {
             Some(g) => {
                 let len = g.depends_on.len();
                 g.depends_on.retain(|d| d != &depends_on);
                 if g.depends_on.len() == len {
-                    println!("{} does not depend on {}", group_id, depends_on); false
-                } else { println!("Removed dependency {} from group {}", depends_on, group_id); true }
+                    println!("{} does not depend on {}", group_id, depends_on);
+                    false
+                } else {
+                    println!("Removed dependency {} from group {}", depends_on, group_id);
+                    true
+                }
             }
-            None => { println!("Group {} not found", group_id); false }
+            None => {
+                println!("Group {} not found", group_id);
+                false
+            }
         },
 
         Commands::SetGroupParallel { group_id, parallel } => match db.get_group_mut(&group_id) {
-            Some(g) => { g.parallelizable = parallel; println!("Group {} parallelizable={}", group_id, parallel); true }
-            None => { println!("Group {} not found", group_id); false }
-        },
-
-        Commands::SetGroupSerializationReason { group_id, reason } => match db.get_group_mut(&group_id) {
             Some(g) => {
-                g.serialization_reason = reason.clone();
-                println!("{} serialization_reason={}", group_id, reason.as_deref().unwrap_or("none"));
+                g.parallelizable = parallel;
+                println!("Group {} parallelizable={}", group_id, parallel);
                 true
             }
-            None => { println!("Group {} not found", group_id); false }
+            None => {
+                println!("Group {} not found", group_id);
+                false
+            }
         },
 
-        Commands::SetGroupScoutFeature { group_id, feature_id } => match db.get_group_mut(&group_id) {
+        Commands::SetGroupSerializationReason { group_id, reason } => {
+            match db.get_group_mut(&group_id) {
+                Some(g) => {
+                    g.serialization_reason = reason.clone();
+                    println!(
+                        "{} serialization_reason={}",
+                        group_id,
+                        reason.as_deref().unwrap_or("none")
+                    );
+                    true
+                }
+                None => {
+                    println!("Group {} not found", group_id);
+                    false
+                }
+            }
+        }
+
+        Commands::SetGroupScoutFeature {
+            group_id,
+            feature_id,
+        } => match db.get_group_mut(&group_id) {
             Some(g) => {
                 g.scout_feature_id = feature_id.clone();
-                println!("{} scout_feature={}", group_id, feature_id.as_deref().unwrap_or("none"));
+                println!(
+                    "{} scout_feature={}",
+                    group_id,
+                    feature_id.as_deref().unwrap_or("none")
+                );
                 true
             }
-            None => { println!("Group {} not found", group_id); false }
-        },
-
-        Commands::AddParallelGroup { group_id, group_name, feature_ids } => match db.get_group_mut(&group_id) {
-            Some(g) => {
-                g.parallel_groups.push(ParallelGroup { name: group_name.clone(), feature_ids, depends_on: Vec::new() });
-                println!("Added group '{}' to group {}", group_name, group_id); true
+            None => {
+                println!("Group {} not found", group_id);
+                false
             }
-            None => { println!("Group {} not found", group_id); false }
         },
 
-        Commands::RemoveParallelGroup { group_id, group_name } => match db.get_group_mut(&group_id) {
+        Commands::AddParallelGroup {
+            group_id,
+            group_name,
+            feature_ids,
+        } => match db.get_group_mut(&group_id) {
+            Some(g) => {
+                g.parallel_groups.push(ParallelGroup {
+                    name: group_name.clone(),
+                    feature_ids,
+                    depends_on: Vec::new(),
+                });
+                println!("Added group '{}' to group {}", group_name, group_id);
+                true
+            }
+            None => {
+                println!("Group {} not found", group_id);
+                false
+            }
+        },
+
+        Commands::RemoveParallelGroup {
+            group_id,
+            group_name,
+        } => match db.get_group_mut(&group_id) {
             Some(g) => {
                 let len = g.parallel_groups.len();
                 g.parallel_groups.retain(|pg| pg.name != group_name);
                 if g.parallel_groups.len() == len {
-                    println!("Group {} has no parallel group '{}'", group_id, group_name); false
-                } else { println!("Removed group '{}' from group {}", group_name, group_id); true }
+                    println!("Group {} has no parallel group '{}'", group_id, group_name);
+                    false
+                } else {
+                    println!("Removed group '{}' from group {}", group_name, group_id);
+                    true
+                }
             }
-            None => { println!("Group {} not found", group_id); false }
+            None => {
+                println!("Group {} not found", group_id);
+                false
+            }
         },
 
         Commands::ListGroups => {
             for (id, group) in &db.groups {
                 let done = db.group_complete(id);
                 let blocked = !db.group_blocked(id).is_empty();
-                let status = if done { "DONE" } else if blocked { "BLOCKED" } else { "OPEN" };
-                let deps = if group.depends_on.is_empty() { String::new() }
-                    else { format!(" deps=[{}]", group.depends_on.join(",")) };
-                println!("{} [{}] {} ({} children){}", id, status, group.name, group.children.len(), deps);
+                let status = if done {
+                    "DONE"
+                } else if blocked {
+                    "BLOCKED"
+                } else {
+                    "OPEN"
+                };
+                let deps = if group.depends_on.is_empty() {
+                    String::new()
+                } else {
+                    format!(" deps=[{}]", group.depends_on.join(","))
+                };
+                println!(
+                    "{} [{}] {} ({} children){}",
+                    id,
+                    status,
+                    group.name,
+                    group.children.len(),
+                    deps
+                );
             }
             false
         }
@@ -977,44 +1459,81 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(g) => {
                 let done = db.group_complete(&id);
                 let blocked = db.group_blocked(&id);
-                let status = if done { "DONE" } else if !blocked.is_empty() { "BLOCKED" } else { "OPEN" };
+                let status = if done {
+                    "DONE"
+                } else if !blocked.is_empty() {
+                    "BLOCKED"
+                } else {
+                    "OPEN"
+                };
                 println!("Group: {} ({})", g.id, g.name);
                 println!("  Goal: {}", g.goal);
                 println!("  Completion: {:?}", g.completion);
-                println!("  Status: {} | Parallelizable: {}", status, g.parallelizable);
-                if !blocked.is_empty() { println!("  Blocked by: {}", blocked.join(", ")); }
-                if !g.depends_on.is_empty() { println!("  Depends on: {}", g.depends_on.join(", ")); }
+                println!(
+                    "  Status: {} | Parallelizable: {}",
+                    status, g.parallelizable
+                );
+                if !blocked.is_empty() {
+                    println!("  Blocked by: {}", blocked.join(", "));
+                }
+                if !g.depends_on.is_empty() {
+                    println!("  Depends on: {}", g.depends_on.join(", "));
+                }
                 let parents = db.group_parents(&id);
-                println!("  Parents: {}", if parents.is_empty() { "none".to_string() } else { parents.join(", ") });
-                if let Some(ref reason) = g.serialization_reason { println!("  Serialization reason: {}", reason); }
-                if let Some(ref sid) = g.scout_feature_id { println!("  Scout feature: {}", sid); }
+                println!(
+                    "  Parents: {}",
+                    if parents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        parents.join(", ")
+                    }
+                );
+                if let Some(ref reason) = g.serialization_reason {
+                    println!("  Serialization reason: {}", reason);
+                }
+                if let Some(ref sid) = g.scout_feature_id {
+                    println!("  Scout feature: {}", sid);
+                }
                 println!("  Children ({}):", g.children.len());
                 for child in &g.children {
                     match child {
                         GroupChild::Feature(fid) => {
-                            let status = db.features.get(fid).map_or("?".to_string(), |f| f.status.to_string());
+                            let status = db
+                                .features
+                                .get(fid)
+                                .map_or("?".to_string(), |f| f.status.to_string());
                             println!("    feature {} [{}]", fid, status);
                         }
                         GroupChild::Group(gid) => {
-                            let status = if db.group_complete(gid) { "DONE" } else { "OPEN" };
+                            let status = if db.group_complete(gid) {
+                                "DONE"
+                            } else {
+                                "OPEN"
+                            };
                             println!("    group {} [{}]", gid, status);
                         }
                     }
                 }
                 if !g.parallel_groups.is_empty() {
                     println!("  Parallel groups:");
-                    for pg in &g.parallel_groups { println!("    {}: {}", pg.name, pg.feature_ids.join(", ")); }
+                    for pg in &g.parallel_groups {
+                        println!("    {}: {}", pg.name, pg.feature_ids.join(", "));
+                    }
                 }
                 false
             }
-            None => { println!("Group {} not found", id); false }
+            None => {
+                println!("Group {} not found", id);
+                false
+            }
         },
 
         Commands::ShowReady => {
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
             let ready = db.ready_features_for(Some(caller), now);
-            if ready.is_empty() { println!("No features ready to develop."); }
-            else {
+            if ready.is_empty() {
+                println!("No features ready to develop.");
+            } else {
                 for id in &ready {
                     let f = &db.features[id];
                     println!("{} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
@@ -1026,27 +1545,43 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         Commands::ShowWaterfall => {
             // Roots: groups no other group lists as a Group child.
             let all_ids: Vec<String> = db.groups.keys().cloned().collect();
-            let contained: HashSet<String> = db.groups.values()
-                .flat_map(|g| g.children.iter().filter_map(|c| match c {
-                    GroupChild::Group(gid) => Some(gid.clone()),
-                    GroupChild::Feature(_) => None,
-                }))
+            let contained: HashSet<String> = db
+                .groups
+                .values()
+                .flat_map(|g| {
+                    g.children.iter().filter_map(|c| match c {
+                        GroupChild::Group(gid) => Some(gid.clone()),
+                        GroupChild::Feature(_) => None,
+                    })
+                })
                 .collect();
-            let roots: Vec<String> = all_ids.iter().filter(|id| !contained.contains(*id)).cloned().collect();
+            let roots: Vec<String> = all_ids
+                .iter()
+                .filter(|id| !contained.contains(*id))
+                .cloned()
+                .collect();
 
             let mut sorted_roots: Vec<String> = Vec::new();
             let mut visited: HashSet<String> = HashSet::new();
             let mut in_stack: HashSet<String> = HashSet::new();
 
-            fn visit(group_id: &str, groups: &HashMap<String, Group>,
-                visited: &mut HashSet<String>, in_stack: &mut HashSet<String>,
-                sorted: &mut Vec<String>) -> Result<(), String> {
-                if !visited.insert(group_id.to_string()) { return Ok(()); }
+            fn visit(
+                group_id: &str,
+                groups: &HashMap<String, Group>,
+                visited: &mut HashSet<String>,
+                in_stack: &mut HashSet<String>,
+                sorted: &mut Vec<String>,
+            ) -> Result<(), String> {
+                if !visited.insert(group_id.to_string()) {
+                    return Ok(());
+                }
                 if !in_stack.insert(group_id.to_string()) {
                     return Err(format!("cycle detected involving group {}", group_id));
                 }
                 if let Some(group) = groups.get(group_id) {
-                    for dep in &group.depends_on { visit(dep, groups, visited, in_stack, sorted)?; }
+                    for dep in &group.depends_on {
+                        visit(dep, groups, visited, in_stack, sorted)?;
+                    }
                 }
                 in_stack.remove(group_id);
                 sorted.push(group_id.to_string());
@@ -1054,28 +1589,59 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
 
             for gid in &roots {
-                if let Err(e) = visit(gid, &db.groups, &mut visited, &mut in_stack, &mut sorted_roots) {
-                    println!("Error: {}", e); return false;
+                if let Err(e) = visit(
+                    gid,
+                    &db.groups,
+                    &mut visited,
+                    &mut in_stack,
+                    &mut sorted_roots,
+                ) {
+                    println!("Error: {}", e);
+                    return false;
                 }
             }
 
             fn print_group(db: &Database, group_id: &str, depth: usize) {
                 let indent = "  ".repeat(depth);
-                let group = match db.groups.get(group_id) { Some(g) => g, None => return };
+                let group = match db.groups.get(group_id) {
+                    Some(g) => g,
+                    None => return,
+                };
                 let done = db.group_complete(group_id);
                 let blocked = db.group_blocked(group_id);
-                let status = if done { "DONE" } else if !blocked.is_empty() { "BLOCKED" } else { "OPEN" };
+                let status = if done {
+                    "DONE"
+                } else if !blocked.is_empty() {
+                    "BLOCKED"
+                } else {
+                    "OPEN"
+                };
                 println!("{}{} [{}] {}", indent, group.name, status, group.goal);
-                if !blocked.is_empty() { println!("{}  blocked by: {}", indent, blocked.join(", ")); }
+                if !blocked.is_empty() {
+                    println!("{}  blocked by: {}", indent, blocked.join(", "));
+                }
                 for child in &group.children {
                     match child {
                         GroupChild::Feature(fid) => {
                             let f = match db.features.get(fid) {
-                                Some(f) => f, None => { println!("{}  ? {} [missing]", indent, fid); continue; }
+                                Some(f) => f,
+                                None => {
+                                    println!("{}  ? {} [missing]", indent, fid);
+                                    continue;
+                                }
                             };
                             let deps_closed = db.feature_deps_closed(fid);
-                            let marker = if f.status.is_done() { "✓" } else if deps_closed && blocked.is_empty() { "→" } else { "·" };
-                            println!("{}  {} {} [{}] {}", indent, marker, fid, f.status, f.problem);
+                            let marker = if f.status.is_done() {
+                                "✓"
+                            } else if deps_closed && blocked.is_empty() {
+                                "→"
+                            } else {
+                                "·"
+                            };
+                            println!(
+                                "{}  {} {} [{}] {}",
+                                indent, marker, fid, f.status, f.problem
+                            );
                         }
                         GroupChild::Group(gid) => print_group(db, gid, depth + 1),
                     }
@@ -1083,7 +1649,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
 
             for (i, gid) in sorted_roots.iter().enumerate() {
-                if i > 0 { println!(); }
+                if i > 0 {
+                    println!();
+                }
                 print_group(db, gid, 0);
             }
             println!();
@@ -1093,23 +1661,38 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
 
         Commands::CheckMergeReady { id } => {
             let reasons = db.check_merge_ready(&id);
-            if reasons.is_empty() { println!("{}: READY to merge", id); }
-            else { println!("{}: NOT ready — {}", id, reasons.join(", ")); }
+            if reasons.is_empty() {
+                println!("{}: READY to merge", id);
+            } else {
+                println!("{}: NOT ready — {}", id, reasons.join(", "));
+            }
             false
         }
 
         Commands::CheckGroupComplete { id } => {
-            if db.group_complete(&id) { println!("{}: COMPLETE", id); }
-            else {
-                let incomplete: Vec<String> = db.groups.get(&id).map(|g| {
-                    g.children.iter().filter(|c| match c {
-                        GroupChild::Feature(fid) => db.features.get(fid.as_str()).is_some_and(|f| !f.status.is_done()),
-                        GroupChild::Group(gid) => !db.group_complete(gid),
-                    }).map(|c| match c {
-                        GroupChild::Feature(fid) => fid.clone(),
-                        GroupChild::Group(gid) => gid.clone(),
-                    }).collect()
-                }).unwrap_or_default();
+            if db.group_complete(&id) {
+                println!("{}: COMPLETE", id);
+            } else {
+                let incomplete: Vec<String> = db
+                    .groups
+                    .get(&id)
+                    .map(|g| {
+                        g.children
+                            .iter()
+                            .filter(|c| match c {
+                                GroupChild::Feature(fid) => db
+                                    .features
+                                    .get(fid.as_str())
+                                    .is_some_and(|f| !f.status.is_done()),
+                                GroupChild::Group(gid) => !db.group_complete(gid),
+                            })
+                            .map(|c| match c {
+                                GroupChild::Feature(fid) => fid.clone(),
+                                GroupChild::Group(gid) => gid.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 println!("{}: INCOMPLETE — open: {}", id, incomplete.join(", "));
             }
             false
@@ -1124,56 +1707,87 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             false
         }
 
-        Commands::Import { .. } => unreachable!("import is handled by run() before the database loads"),
+        Commands::Import { .. } => {
+            unreachable!("import is handled by run() before the database loads")
+        }
 
         Commands::Shell => unreachable!("shell is handled by main"),
 
         // --- Tier 1: Local sync ---
-
         Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         Commands::SyncAll { id } => {
-            for msg in forge_workflow::sync_all_feature(db, &id) { println!("{}", msg); }
+            for msg in forge_workflow::sync_all_feature(db, &id) {
+                println!("{}", msg);
+            }
             true
         }
 
         Commands::SyncAllFeatures => {
-            let ids: Vec<String> = db.features.keys()
+            let ids: Vec<String> = db
+                .features
+                .keys()
                 .filter(|id| !db.features[*id].status.is_done())
-                .cloned().collect();
+                .cloned()
+                .collect();
             for id in &ids {
-                for msg in forge_workflow::sync_all_feature(db, id) { println!("{}", msg); }
+                for msg in forge_workflow::sync_all_feature(db, id) {
+                    println!("{}", msg);
+                }
             }
             true
         }
 
         // --- Worktree lifecycle ---
-
         Commands::EnsureWorktree { id, allow_dirty } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
                 return false;
             }
             let f = match db.features.get(&id) {
                 Some(f) => f.clone(),
-                None => { println!("Feature {} not found", id); return false; }
+                None => {
+                    println!("Feature {} not found", id);
+                    return false;
+                }
             };
             let wt_path = format!("../wt-{}", id);
             let existing = forge_git::git_worktree_list();
             if existing.iter().any(|(_, b)| b == &f.branch_name) {
-                println!("{}: worktree already exists for branch '{}'", id, f.branch_name);
+                println!(
+                    "{}: worktree already exists for branch '{}'",
+                    id, f.branch_name
+                );
                 return false;
             }
             let trunk = db.effective_default_branch();
@@ -1195,7 +1809,10 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         Commands::FindWorktree { id } => {
             let f = match db.features.get(&id) {
                 Some(f) => f,
-                None => { println!("Feature {} not found", id); return false; }
+                None => {
+                    println!("Feature {} not found", id);
+                    return false;
+                }
             };
             let worktrees = forge_git::git_worktree_list();
             match worktrees.iter().find(|(_, b)| b == &f.branch_name) {
@@ -1209,7 +1826,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let worktrees = forge_git::git_worktree_list();
             let mut cleaned = 0;
             for (path, branch) in &worktrees {
-                let feature_id = db.features.iter()
+                let feature_id = db
+                    .features
+                    .iter()
                     .find(|(_, f)| &f.branch_name == branch)
                     .map(|(id, _)| id.clone());
                 match feature_id {
@@ -1238,15 +1857,33 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 return false;
             }
             for (path, branch) in &worktrees {
-                let feature_id = db.features.iter()
+                let feature_id = db
+                    .features
+                    .iter()
                     .find(|(_, f)| &f.branch_name == branch)
                     .map(|(id, _)| id.as_str())
                     .unwrap_or("?");
-                let clean = forge_git::run("git", &["-C", path, "status", "--porcelain"]).stdout.is_empty();
-                let head = forge_git::run("git", &["-C", path, "rev-parse", "--short", "HEAD"]).stdout.trim().to_string();
-                let detached = forge_git::run("git", &["-C", path, "symbolic-ref", "HEAD"]).stdout.is_empty();
-                let status = if detached { "DETACHED" } else if clean { "clean" } else { "dirty" };
-                println!("  {} [{}] branch={} head={} {}", path, feature_id, branch, head, status);
+                let clean = forge_git::run("git", &["-C", path, "status", "--porcelain"])
+                    .stdout
+                    .is_empty();
+                let head = forge_git::run("git", &["-C", path, "rev-parse", "--short", "HEAD"])
+                    .stdout
+                    .trim()
+                    .to_string();
+                let detached = forge_git::run("git", &["-C", path, "symbolic-ref", "HEAD"])
+                    .stdout
+                    .is_empty();
+                let status = if detached {
+                    "DETACHED"
+                } else if clean {
+                    "clean"
+                } else {
+                    "dirty"
+                };
+                println!(
+                    "  {} [{}] branch={} head={} {}",
+                    path, feature_id, branch, head, status
+                );
             }
             false
         }
@@ -1279,8 +1916,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             match &selected {
                 Some(id) => {
                     let f = &db.features[id];
-                    println!("Next: {} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
-                    if let Some(pos) = db.group_position(id) { println!("  {}", pos); }
+                    println!(
+                        "Next: {} [{}] {} (risk={})",
+                        id, f.status, f.problem, f.risk
+                    );
+                    if let Some(pos) = db.group_position(id) {
+                        println!("  {}", pos);
+                    }
                 }
                 None => println!("No features ready to develop."),
             }
@@ -1294,7 +1936,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
         }
 
-        Commands::SelectBatch { max_speculative, allow_dirty, claim } => {
+        Commands::SelectBatch {
+            max_speculative,
+            allow_dirty,
+            claim,
+        } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
                 return false;
             }
@@ -1307,7 +1953,10 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             for (i, id) in batch.iter().enumerate() {
                 let f = &db.features[id];
                 let label = if i == 0 { "PRIMARY" } else { "SPEC" };
-                println!("  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
+                println!(
+                    "  {} {} [{}] {} (risk={})",
+                    label, id, f.status, f.problem, f.risk
+                );
             }
             // Only the primary is claimed: the speculative picks stay open
             // for whoever actually runs select-next/select-batch on them —
@@ -1324,8 +1973,14 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::PlanPosition { id } => match db.group_position(&id) {
-            Some(pos) => { println!("{}: {}", id, pos); false }
-            None => { println!("{}: not found or not in any group", id); false }
+            Some(pos) => {
+                println!("{}: {}", id, pos);
+                false
+            }
+            None => {
+                println!("{}: not found or not in any group", id);
+                false
+            }
         },
 
         Commands::StatusSummary => {
@@ -1344,22 +1999,28 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // unsaved is worse than one that says nothing.
             if let Some(dirt) = trunk_dirt(db) {
                 if !dirt.is_empty() {
-                    println!("Trunk: {} uncommitted path(s) — fctl check-clean",  dirt.len());
+                    println!(
+                        "Trunk: {} uncommitted path(s) — fctl check-clean",
+                        dirt.len()
+                    );
                 }
             }
 
             let by_status = |s: FeatureStatus| -> usize {
                 db.features.values().filter(|f| f.status == s).count()
             };
-            println!("  proposed: {}  specced: {}  in-progress: {}  coded: {}  qa: {}",
-                by_status(FeatureStatus::Proposed), by_status(FeatureStatus::Specced),
-                by_status(FeatureStatus::InProgress), by_status(FeatureStatus::Coded),
-                by_status(FeatureStatus::Qa));
+            println!(
+                "  proposed: {}  specced: {}  in-progress: {}  coded: {}  qa: {}",
+                by_status(FeatureStatus::Proposed),
+                by_status(FeatureStatus::Specced),
+                by_status(FeatureStatus::InProgress),
+                by_status(FeatureStatus::Coded),
+                by_status(FeatureStatus::Qa)
+            );
             false
         }
 
         // --- Tier 3: Mutation workflows ---
-
         Commands::MergeFeature { id, no_push } => {
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
@@ -1369,18 +2030,29 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
             let branch = match db.features.get(&id) {
                 Some(f) => f.branch_name.clone(),
-                None => { println!("Feature {} not found", id); return false; }
+                None => {
+                    println!("Feature {} not found", id);
+                    return false;
+                }
             };
             let trunk = db.effective_default_branch().to_string();
             let current = forge_git::git_current_branch().unwrap_or_default();
             if current != trunk {
                 let r = forge_git::run("git", &["checkout", &trunk]);
-                if !r.exit_ok { println!("Failed to checkout {}: {}", trunk, r.stderr); return false; }
+                if !r.exit_ok {
+                    println!("Failed to checkout {}: {}", trunk, r.stderr);
+                    return false;
+                }
             }
-            let r = forge_git::run("git", &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)]);
+            let r = forge_git::run(
+                "git",
+                &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
+            );
             if !r.exit_ok {
                 println!("Merge failed: {}", r.stderr);
-                if current != trunk { let _ = forge_git::run("git", &["checkout", &current]); }
+                if current != trunk {
+                    let _ = forge_git::run("git", &["checkout", &current]);
+                }
                 return false;
             }
             if let Some(f) = db.features.get_mut(&id) {
@@ -1415,21 +2087,34 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if issues.is_empty() {
                 println!("{}: validated OK", id);
             } else {
-                for i in &issues { println!("  {}: {}", id, i); }
+                for i in &issues {
+                    println!("  {}: {}", id, i);
+                }
             }
             false
         }
 
         // --- Priority management ---
-
         Commands::Bump { id } => match db.bump_to_soonest(&id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         Commands::BumpNow { id } => match db.bump_now(&id) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         Commands::ClearBumpNow { id } => {
@@ -1439,8 +2124,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         // --- Adhoc work ---
-
-        Commands::Capture { id, message, push, dry_run, pathspecs } => {
+        Commands::Capture {
+            id,
+            message,
+            push,
+            dry_run,
+            pathspecs,
+        } => {
             let trunk = db.effective_default_branch().to_string();
             let branch = format!("feature/{}", id);
 
@@ -1453,7 +2143,10 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 return false;
             }
             if forge_git::git_is_linked_worktree() {
-                println!("Error: this is a linked worktree, not the {} checkout.", trunk);
+                println!(
+                    "Error: this is a linked worktree, not the {} checkout.",
+                    trunk
+                );
                 println!("  Capture commits trunk's working tree; run it from the main checkout.");
                 return false;
             }
@@ -1465,12 +2158,18 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             match forge_git::git_current_branch() {
                 Some(b) if b == trunk => {}
                 Some(b) => {
-                    println!("Error: HEAD is on '{}', not the configured trunk '{}'.", b, trunk);
+                    println!(
+                        "Error: HEAD is on '{}', not the configured trunk '{}'.",
+                        b, trunk
+                    );
                     println!("  Work on a feature branch is already captured — commit it there.");
                     return false;
                 }
                 None => {
-                    println!("Error: HEAD is detached; capture needs to be on '{}'.", trunk);
+                    println!(
+                        "Error: HEAD is detached; capture needs to be on '{}'.",
+                        trunk
+                    );
                     return false;
                 }
             }
@@ -1495,7 +2194,8 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("Nothing to capture: no dirty path matches the given pathspecs.");
                 return false;
             }
-            let subject = message.clone()
+            let subject = message
+                .clone()
                 .unwrap_or_else(|| format!("Capture in-flight work as {}", id));
             let commit_msg = format!("{}\n\nforgectl-feature: {}\n", subject, id);
 
@@ -1522,7 +2222,10 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let restore = |why: &str| -> bool {
                 println!("Error: {}", why);
                 if !forge_git::git_checkout(&trunk) {
-                    println!("  and could not switch back to '{}' — you are on '{}'", trunk, branch);
+                    println!(
+                        "  and could not switch back to '{}' — you are on '{}'",
+                        trunk, branch
+                    );
                 } else {
                     forge_git::git_delete_branch(&branch);
                 }
@@ -1536,11 +2239,17 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
             let sha = forge_git::git_head_sha(&branch);
             if !forge_git::git_checkout(&trunk) {
-                println!("Warning: committed to '{}' but could not switch back to '{}'", branch, trunk);
+                println!(
+                    "Warning: committed to '{}' but could not switch back to '{}'",
+                    branch, trunk
+                );
             }
 
             if let Err(e) = db.adhoc_start(&id, &branch) {
-                println!("Warning: work is committed on '{}' but the ledger rejected it: {}", branch, e);
+                println!(
+                    "Warning: work is committed on '{}' but the ledger rejected it: {}",
+                    branch, e
+                );
                 return false;
             }
             if let Some(f) = db.features.get_mut(&id) {
@@ -1552,10 +2261,18 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 f.expected_touchpoints = captured.clone();
             }
 
-            println!("{}: captured {} path(s) onto '{}'", id, captured.len(), branch);
+            println!(
+                "{}: captured {} path(s) onto '{}'",
+                id,
+                captured.len(),
+                branch
+            );
             let left = forge_git::git_dirty_paths().len();
             if left > 0 {
-                println!("  {} path(s) still dirty on {} — capture them separately", left, trunk);
+                println!(
+                    "  {} path(s) still dirty on {} — capture them separately",
+                    left, trunk
+                );
             }
             if let Some(sha) = sha {
                 println!("  commit {}", &sha[..sha.len().min(8)]);
@@ -1571,8 +2288,14 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::AdhocStart { id, branch } => match db.adhoc_start(&id, &branch) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         Commands::AdhocStatus => {
@@ -1581,19 +2304,27 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("No adhoc features.");
             } else {
                 for f in &adhoc {
-                    println!("{} [{}] {} branch={}", f.id, f.status, f.problem, f.branch_name);
+                    println!(
+                        "{} [{}] {} branch={}",
+                        f.id, f.status, f.problem, f.branch_name
+                    );
                 }
             }
             false
         }
 
         Commands::AdhocIntegrate { id, group } => match db.adhoc_integrate(&id, &group) {
-            Ok(msg) => { println!("{}", msg); true }
-            Err(e) => { println!("Error: {}", e); false }
+            Ok(msg) => {
+                println!("{}", msg);
+                true
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                false
+            }
         },
 
         // --- Tier 4: Auto loop ---
-
         Commands::Tick { allow_dirty } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "tick") {
                 return false;
@@ -1602,13 +2333,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let worktrees = forge_git::git_worktree_list();
             let mut cleaned = 0;
             for (path, branch) in &worktrees {
-                let feature_id = db.features.iter()
+                let feature_id = db
+                    .features
+                    .iter()
                     .find(|(_, f)| &f.branch_name == branch)
                     .map(|(id, _)| id.clone());
                 if let Some(fid) = feature_id {
-                    if db.features[&fid].status.is_done()
-                        && forge_git::git_worktree_remove(path)
-                    {
+                    if db.features[&fid].status.is_done() && forge_git::git_worktree_remove(path) {
                         cleaned += 1;
                     }
                 }
@@ -1619,14 +2350,19 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
 
             // Phase 2: Sync all non-terminal features
-            let ids: Vec<String> = db.features.keys()
+            let ids: Vec<String> = db
+                .features
+                .keys()
                 .filter(|id| !db.features[*id].status.is_done())
-                .cloned().collect();
+                .cloned()
+                .collect();
 
             if !ids.is_empty() {
                 println!("Syncing {} features...", ids.len());
                 for id in &ids {
-                    for msg in forge_workflow::sync_all_feature(db, id) { println!("  {}", msg); }
+                    for msg in forge_workflow::sync_all_feature(db, id) {
+                        println!("  {}", msg);
+                    }
                 }
             }
 
@@ -1640,7 +2376,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if batch.is_empty() {
                 // Phase 6: Idle — suggest what to unblock
                 println!("\nNo features ready to develop.");
-                let open: Vec<(&String, &Feature)> = db.features.iter()
+                let open: Vec<(&String, &Feature)> = db
+                    .features
+                    .iter()
                     .filter(|(_, f)| !f.status.is_done())
                     .collect();
                 if open.is_empty() {
@@ -1648,7 +2386,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 } else {
                     let mut blocked_features: Vec<(&String, Vec<&String>)> = Vec::new();
                     for (id, f) in &open {
-                        let missing: Vec<&String> = f.dependencies.iter()
+                        let missing: Vec<&String> = f
+                            .dependencies
+                            .iter()
                             .filter(|dep| db.features.get(*dep).is_none_or(|d| !d.status.is_done()))
                             .collect();
                         if !missing.is_empty() {
@@ -1668,8 +2408,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 for (i, id) in batch.iter().enumerate() {
                     let f = &db.features[id];
                     let label = if i == 0 { "PRIMARY" } else { "SPEC" };
-                    println!("\n  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
-                    if let Some(pos) = db.group_position(id) { println!("    {}", pos); }
+                    println!(
+                        "\n  {} {} [{}] {} (risk={})",
+                        label, id, f.status, f.problem, f.risk
+                    );
+                    if let Some(pos) = db.group_position(id) {
+                        println!("    {}", pos);
+                    }
                     let reasons = db.check_merge_ready(id);
                     if !reasons.is_empty() {
                         println!("    merge-blocked: {}", reasons.join(", "));
@@ -1688,22 +2433,32 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let mut count = 0;
             loop {
                 count += 1;
-                if max > 0 && count > max { break; }
+                if max > 0 && count > max {
+                    break;
+                }
                 println!("=== tick {} ===", count);
                 execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
-                if max == 0 { std::thread::sleep(std::time::Duration::from_secs(5)); }
+                if max == 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
             }
             false
         }
 
         Commands::RetryStalled => {
-            let stalled: Vec<String> = db.features.keys()
+            let stalled: Vec<String> = db
+                .features
+                .keys()
                 .filter(|id| {
                     let f = &db.features[*id];
                     !f.status.is_done() && !f.ci_checks_green && f.branch_sha.is_some()
                 })
-                .cloned().collect();
-            if stalled.is_empty() { println!("No stalled features."); return false; }
+                .cloned()
+                .collect();
+            if stalled.is_empty() {
+                println!("No stalled features.");
+                return false;
+            }
             for id in &stalled {
                 match forge_workflow::run_ci(db, id) {
                     Ok(msg) => println!("  {}", msg),
@@ -1723,29 +2478,46 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let max_attempts = 3;
             let attempts = db.remediation_attempts(&id);
             if attempts >= max_attempts {
-                println!("{}: max remediation attempts ({}) reached, needs human intervention", id, max_attempts);
+                println!(
+                    "{}: max remediation attempts ({}) reached, needs human intervention",
+                    id, max_attempts
+                );
                 return false;
             }
-            println!("{}: remediation attempt {}/{}", id, attempts + 1, max_attempts);
+            println!(
+                "{}: remediation attempt {}/{}",
+                id,
+                attempts + 1,
+                max_attempts
+            );
             for reason in &reasons {
                 match *reason {
                     "checks-not-green" => {
                         println!("  re-running CI...");
-                        if let Ok(msg) = forge_workflow::run_ci(db, &id) { println!("    {}", msg); }
+                        if let Ok(msg) = forge_workflow::run_ci(db, &id) {
+                            println!("    {}", msg);
+                        }
                     }
                     "review-stale" | "review-fail" => {
                         println!("  re-running review...");
-                        if let Ok(msg) = forge_workflow::sync_review(db, &id) { println!("    {}", msg); }
+                        if let Ok(msg) = forge_workflow::sync_review(db, &id) {
+                            println!("    {}", msg);
+                        }
                     }
                     "branch-not-mergeable" | "branch-behind" => {
                         println!("  attempting rebase...");
-                        let f = match db.features.get(&id) { Some(f) => f, None => continue };
+                        let f = match db.features.get(&id) {
+                            Some(f) => f,
+                            None => continue,
+                        };
                         let branch = f.branch_name.clone();
                         let trunk = db.effective_default_branch().to_string();
                         let r = forge_git::run("git", &["checkout", &branch]);
                         if r.exit_ok {
                             let r2 = forge_git::run("git", &["rebase", &trunk]);
-                            if !r2.exit_ok { let _ = forge_git::run("git", &["rebase", "--abort"]); }
+                            if !r2.exit_ok {
+                                let _ = forge_git::run("git", &["rebase", "--abort"]);
+                            }
                             let _ = forge_git::run("git", &["checkout", &trunk]);
                         }
                     }
@@ -1767,23 +2539,34 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 return false;
             }
 
-            let open: Vec<(&String, &Feature)> = db.features.iter()
+            let open: Vec<(&String, &Feature)> = db
+                .features
+                .iter()
                 .filter(|(_, f)| !f.status.is_done())
                 .collect();
-            if open.is_empty() { println!("No open features."); return false; }
+            if open.is_empty() {
+                println!("No open features.");
+                return false;
+            }
 
             let mut blockers: Vec<(&String, Vec<&String>)> = Vec::new();
             for (id, f) in &open {
-                let missing: Vec<&String> = f.dependencies.iter()
+                let missing: Vec<&String> = f
+                    .dependencies
+                    .iter()
                     .filter(|dep| db.features.get(*dep).is_none_or(|d| !d.status.is_done()))
                     .collect();
-                if !missing.is_empty() { blockers.push((id, missing)); }
+                if !missing.is_empty() {
+                    blockers.push((id, missing));
+                }
             }
 
             if blockers.is_empty() {
                 println!("Nothing ready but no obvious blockers. Check phase dependencies:");
                 for (id, _) in &open {
-                    if let Some(pos) = db.group_position(id) { println!("  {}: {}", id, pos); }
+                    if let Some(pos) = db.group_position(id) {
+                        println!("  {}: {}", id, pos);
+                    }
                 }
             } else {
                 println!("Features blocked by open dependencies:");
@@ -1796,25 +2579,39 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         // --- Tier 5: Audit ---
-
         Commands::AuditFeatures => {
             let issues = db.audit_features_pure();
-            if issues.is_empty() { println!("All features OK."); }
-            else { for i in &issues { println!("  {}", i); } }
+            if issues.is_empty() {
+                println!("All features OK.");
+            } else {
+                for i in &issues {
+                    println!("  {}", i);
+                }
+            }
             false
         }
 
         Commands::AuditGroups => {
             let issues = db.audit_groups();
-            if issues.is_empty() { println!("All groups OK."); }
-            else { for i in &issues { println!("  {}", i); } }
+            if issues.is_empty() {
+                println!("All groups OK.");
+            } else {
+                for i in &issues {
+                    println!("  {}", i);
+                }
+            }
             false
         }
 
         Commands::AuditGates => {
             let issues = db.audit_gates();
-            if issues.is_empty() { println!("All gates fresh."); }
-            else { for i in &issues { println!("  {}", i); } }
+            if issues.is_empty() {
+                println!("All gates fresh.");
+            } else {
+                for i in &issues {
+                    println!("  {}", i);
+                }
+            }
             false
         }
 
@@ -1896,8 +2693,15 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
         _ => return false,
     };
     let trunk = db.effective_default_branch();
-    println!("Refusing to {}: {} has {} uncommitted path(s).", what, trunk, dirt.len());
-    println!("  Starting work on a dirty base strands those edits where no branch will carry them.");
+    println!(
+        "Refusing to {}: {} has {} uncommitted path(s).",
+        what,
+        trunk,
+        dirt.len()
+    );
+    println!(
+        "  Starting work on a dirty base strands those edits where no branch will carry them."
+    );
     println!("  Capture them first:  fctl capture <id>");
     println!("  Or override:         fctl {} --allow-dirty", what);
     true
@@ -1938,15 +2742,20 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
     loop {
         print!("> ");
         if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
-            eprintln!("I/O error: {}", e); break;
+            eprintln!("I/O error: {}", e);
+            break;
         }
         line.clear();
         match stdin.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
                 let trimmed = line.trim();
-                if trimmed.is_empty() { continue; }
-                if trimmed == "exit" || trimmed == "quit" { break; }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == "exit" || trimmed == "quit" {
+                    break;
+                }
                 if trimmed == "help" {
                     println!("Commands:");
                     println!("  add-feature <id> <problem> <branch> [opts]");
@@ -1968,7 +2777,9 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                     println!("  add-group <id> --name <name> --goal <goal> [--completion all|any] [--n-of-m N]");
                     println!("  group-add-feature <group> <feature>");
                     println!("  group-remove-feature <group> <feature>");
-                    println!("  group-add-child <parent> <child> / group-remove-child <parent> <child>");
+                    println!(
+                        "  group-add-child <parent> <child> / group-remove-child <parent> <child>"
+                    );
                     println!("  set-group-depends <group> --depends-on <dep>");
                     println!("  remove-group-depends <group> --depends-on <dep>");
                     println!("  set-group-parallel <group> --parallel <true|false>");
@@ -2000,7 +2811,10 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                 }
                 let args = match shlex::split(trimmed) {
                     Some(args) => args,
-                    None => { println!("Invalid quoting"); continue; }
+                    None => {
+                        println!("Invalid quoting");
+                        continue;
+                    }
                 };
                 match Cli::try_parse_from(
                     std::iter::once("forgectl".to_string())
@@ -2008,7 +2822,10 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                         .chain(args),
                 ) {
                     Ok(cli) => {
-                        if matches!(cli.command, Commands::Shell) { println!("Already in shell"); continue; }
+                        if matches!(cli.command, Commands::Shell) {
+                            println!("Already in shell");
+                            continue;
+                        }
                         // The shell inherits the process's capabilities: entering it
                         // is not an escape hatch around the gate.
                         if let Err(msg) = check_capability(&cli.command, granted, agent) {
@@ -2017,13 +2834,18 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                         }
                         let dirty = execute_command(db, cli.command, agent, now_secs());
                         if dirty {
-                            if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
+                            if let Err(e) = db.save(db_path) {
+                                eprintln!("Failed to save: {}", e);
+                            }
                         }
                     }
                     Err(e) => println!("{}", e),
                 }
             }
-            Err(e) => { eprintln!("I/O error: {}", e); break; }
+            Err(e) => {
+                eprintln!("I/O error: {}", e);
+                break;
+            }
         }
     }
 }
@@ -2051,8 +2873,9 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
     let version = envelope
         .get("schema_version")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| "no `schema_version` field — this doesn't look like `fctl export` output.".to_string())?
-        as u32;
+        .ok_or_else(|| {
+            "no `schema_version` field — this doesn't look like `fctl export` output.".to_string()
+        })? as u32;
 
     // A version mismatch is not refused outright: an export taken on the
     // binary just rebuilt from is exactly the case this exists for, and it is
@@ -2062,10 +2885,9 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
     // `#[serde(default)]`. Whether it actually succeeds is left to
     // deserialization below; the caller is told the version differed either
     // way, since that is worth knowing even on success.
-    let db_value = envelope
-        .get("db")
-        .cloned()
-        .ok_or_else(|| "no `db` field — this doesn't look like `fctl export` output.".to_string())?;
+    let db_value = envelope.get("db").cloned().ok_or_else(|| {
+        "no `db` field — this doesn't look like `fctl export` output.".to_string()
+    })?;
     let db: Database = serde_json::from_value(db_value).map_err(|e| {
         if version != SCHEMA_VERSION {
             format!(
@@ -2079,7 +2901,8 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
     })?;
 
     let counts = (db.features.len(), db.groups.len(), version);
-    db.save(db_path).map_err(|e| format!("failed to write {}: {}", db_path.display(), e))?;
+    db.save(db_path)
+        .map_err(|e| format!("failed to write {}: {}", db_path.display(), e))?;
     Ok(counts)
 }
 
@@ -2116,7 +2939,9 @@ fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
             }
             println!(
                 "Imported {} feature(s), {} group(s) into {}.",
-                features, groups, db_path.display()
+                features,
+                groups,
+                db_path.display()
             );
         }
         Err(e) => {
@@ -2165,7 +2990,10 @@ pub fn run() {
 
     let db_path = resolve_db_path(cli.db);
     if !db_path.exists() {
-        eprintln!("No database found at {} — starting from an empty one.", db_path.display());
+        eprintln!(
+            "No database found at {} — starting from an empty one.",
+            db_path.display()
+        );
     }
     // A missing file already loads as an empty database, so any error here means
     // the file exists and cannot be read. Continuing would hand back an empty
@@ -2175,8 +3003,10 @@ pub fn run() {
         Ok(db) => db,
         Err(e) => {
             eprintln!("Error: {}", e);
-            eprintln!("Refusing to continue: proceeding would overwrite {} with an empty database.",
-                db_path.display());
+            eprintln!(
+                "Refusing to continue: proceeding would overwrite {} with an empty database.",
+                db_path.display()
+            );
             std::process::exit(1);
         }
     };
@@ -2189,7 +3019,9 @@ pub fn run() {
         let now = now_secs();
         let dirty = execute_command(&mut db, cli.command, agent.as_deref(), now);
         if dirty {
-            if let Err(e) = db.save(&db_path) { eprintln!("Failed to save: {}", e); }
+            if let Err(e) = db.save(&db_path) {
+                eprintln!("Failed to save: {}", e);
+            }
         }
     }
 }
@@ -2202,16 +3034,36 @@ mod tests {
 
     fn make_feature(id: &str) -> Feature {
         Feature {
-            id: id.to_string(), problem: format!("problem {}", id),
-            branch_name: format!("feature/{}", id), status: FeatureStatus::Proposed,
-            acceptance_criteria: vec!["crit 1".to_string()], test_plan: vec!["test 1".to_string()],
-            agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
-            parallel_group: None, kind: FeatureKind::Feature, risk: 5,
-            expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
-            branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
+            id: id.to_string(),
+            problem: format!("problem {}", id),
+            branch_name: format!("feature/{}", id),
+            status: FeatureStatus::Proposed,
+            acceptance_criteria: vec!["crit 1".to_string()],
+            test_plan: vec!["test 1".to_string()],
+            agent_handoff: "do stuff".to_string(),
+            dependencies: Vec::new(),
+            parallel_safe: false,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 5,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+            ci_output: None,
         }
     }
 
@@ -2234,10 +3086,15 @@ mod tests {
 
     fn make_group(id: &str) -> Group {
         Group {
-            id: id.to_string(), name: format!("Group {}", id), goal: format!("goal {}", id),
-            children: Vec::new(), depends_on: Vec::new(),
+            id: id.to_string(),
+            name: format!("Group {}", id),
+            goal: format!("goal {}", id),
+            children: Vec::new(),
+            depends_on: Vec::new(),
             completion: CompletionRule::AllChildrenDone,
-            parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
+            parallelizable: true,
+            serialization_reason: None,
+            parallel_groups: Vec::new(),
             scout_feature_id: None,
         }
     }
@@ -2333,7 +3190,10 @@ mod tests {
 
         let (features, _, version) = import_database(&path, raw, false).unwrap();
         assert_eq!(features, 1);
-        assert_eq!(version, 999, "the reported version should be the export's, not this binary's");
+        assert_eq!(
+            version, 999,
+            "the reported version should be the export's, not this binary's"
+        );
 
         let loaded = Database::load(&path).unwrap();
         assert_eq!(loaded.features["x"].problem, "problem x");
@@ -2400,25 +3260,38 @@ mod tests {
     fn cmd_set_criteria_updates_a_blocking_gate() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let dirty = execute_command(&mut db, Commands::SetCriteria {
-            id: "a".to_string(),
-            criteria: vec![
-                "returns Hello, <name>!".to_string(),
-                "handles an empty name".to_string(),
-            ],
-        }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetCriteria {
+                id: "a".to_string(),
+                criteria: vec![
+                    "returns Hello, <name>!".to_string(),
+                    "handles an empty name".to_string(),
+                ],
+            },
+            None,
+            0,
+        );
         assert!(dirty);
         assert_eq!(db.features["a"].acceptance_criteria.len(), 2);
-        assert_eq!(db.features["a"].acceptance_criteria[0], "returns Hello, <name>!",
-            "a comma inside a criterion must survive");
+        assert_eq!(
+            db.features["a"].acceptance_criteria[0], "returns Hello, <name>!",
+            "a comma inside a criterion must survive"
+        );
     }
 
     #[test]
     fn cmd_set_criteria_reports_a_missing_feature() {
         let mut db = Database::new();
-        let dirty = execute_command(&mut db, Commands::SetCriteria {
-            id: "nope".to_string(), criteria: vec!["x".to_string()],
-        }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetCriteria {
+                id: "nope".to_string(),
+                criteria: vec!["x".to_string()],
+            },
+            None,
+            0,
+        );
         assert!(!dirty);
     }
 
@@ -2426,9 +3299,15 @@ mod tests {
     fn cmd_set_test_plan_updates_the_feature() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let dirty = execute_command(&mut db, Commands::SetTestPlan {
-            id: "a".to_string(), steps: vec!["unit, then integration".to_string()],
-        }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetTestPlan {
+                id: "a".to_string(),
+                steps: vec!["unit, then integration".to_string()],
+            },
+            None,
+            0,
+        );
         assert!(dirty);
         assert_eq!(db.features["a"].test_plan, vec!["unit, then integration"]);
     }
@@ -2436,11 +3315,19 @@ mod tests {
     #[test]
     fn cmd_add_dependency_rejects_cycle() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.dependencies = vec!["b".to_string()]; db.add_feature(a);
+        let mut a = make_feature("a");
+        a.dependencies = vec!["b".to_string()];
+        db.add_feature(a);
         db.add_feature(make_feature("b"));
-        let dirty = execute_command(&mut db, Commands::AddDependency {
-            feature: "b".to_string(), depends_on: "a".to_string(),
-        }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddDependency {
+                feature: "b".to_string(),
+                depends_on: "a".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(!dirty);
         assert!(db.features["b"].dependencies.is_empty());
     }
@@ -2448,10 +3335,18 @@ mod tests {
     #[test]
     fn cmd_set_status_backward_rejected() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Qa; db.add_feature(a);
-        let dirty = execute_command(&mut db, Commands::SetStatus {
-            id: "a".to_string(), status: FeatureStatus::Coded,
-        }, None, 0);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Qa;
+        db.add_feature(a);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetStatus {
+                id: "a".to_string(),
+                status: FeatureStatus::Coded,
+            },
+            None,
+            0,
+        );
         assert!(!dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Qa);
     }
@@ -2461,14 +3356,26 @@ mod tests {
     #[test]
     fn cmd_set_status_rejects_everything_but_wontfix() {
         for status in [
-            FeatureStatus::Proposed, FeatureStatus::Specced, FeatureStatus::InProgress,
-            FeatureStatus::Coded, FeatureStatus::Qa, FeatureStatus::Merged,
+            FeatureStatus::Proposed,
+            FeatureStatus::Specced,
+            FeatureStatus::InProgress,
+            FeatureStatus::Coded,
+            FeatureStatus::Qa,
+            FeatureStatus::Merged,
         ] {
             let mut db = Database::new();
-            let mut a = make_feature("a"); a.status = FeatureStatus::Proposed; db.add_feature(a);
-            let dirty = execute_command(&mut db, Commands::SetStatus {
-                id: "a".to_string(), status,
-            }, None, 0);
+            let mut a = make_feature("a");
+            a.status = FeatureStatus::Proposed;
+            db.add_feature(a);
+            let dirty = execute_command(
+                &mut db,
+                Commands::SetStatus {
+                    id: "a".to_string(),
+                    status,
+                },
+                None,
+                0,
+            );
             assert!(!dirty, "{:?} must be rejected", status);
             assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
         }
@@ -2477,14 +3384,25 @@ mod tests {
     #[test]
     fn cmd_set_status_wontfix_still_works_from_any_non_terminal_status() {
         for status in [
-            FeatureStatus::Proposed, FeatureStatus::Specced, FeatureStatus::InProgress,
-            FeatureStatus::Coded, FeatureStatus::Qa,
+            FeatureStatus::Proposed,
+            FeatureStatus::Specced,
+            FeatureStatus::InProgress,
+            FeatureStatus::Coded,
+            FeatureStatus::Qa,
         ] {
             let mut db = Database::new();
-            let mut a = make_feature("a"); a.status = status; db.add_feature(a);
-            let dirty = execute_command(&mut db, Commands::SetStatus {
-                id: "a".to_string(), status: FeatureStatus::Wontfix,
-            }, None, 0);
+            let mut a = make_feature("a");
+            a.status = status;
+            db.add_feature(a);
+            let dirty = execute_command(
+                &mut db,
+                Commands::SetStatus {
+                    id: "a".to_string(),
+                    status: FeatureStatus::Wontfix,
+                },
+                None,
+                0,
+            );
             assert!(dirty, "wontfix from {:?} should be accepted", status);
             assert_eq!(db.features["a"].status, FeatureStatus::Wontfix);
         }
@@ -2492,20 +3410,38 @@ mod tests {
 
     #[test]
     fn cmd_set_branch_resets_draft() {
-        let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetBranch {
-            id: "a".to_string(), sha: "abc123".to_string(),
-        }, None, 0);
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetBranch {
+                id: "a".to_string(),
+                sha: "abc123".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(!db.features["a"].draft);
     }
 
     #[test]
     fn cmd_set_ci_partial_update() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.ci_checks_green = true; a.ci_tests_executed = 5; db.add_feature(a);
-        execute_command(&mut db, Commands::SetCi {
-            id: "a".to_string(), green: None, collected: Some(10), executed: None,
-        }, None, 0);
+        let mut a = make_feature("a");
+        a.ci_checks_green = true;
+        a.ci_tests_executed = 5;
+        db.add_feature(a);
+        execute_command(
+            &mut db,
+            Commands::SetCi {
+                id: "a".to_string(),
+                green: None,
+                collected: Some(10),
+                executed: None,
+            },
+            None,
+            0,
+        );
         assert!(db.features["a"].ci_checks_green);
         assert_eq!(db.features["a"].ci_tests_collected, 10);
         assert_eq!(db.features["a"].ci_tests_executed, 5);
@@ -2514,12 +3450,24 @@ mod tests {
     #[test]
     fn cmd_add_feature_invalid_risk() {
         let mut db = Database::new();
-        let dirty = execute_command(&mut db, Commands::AddFeature {
-            id: "a".to_string(), problem: "p".to_string(), branch_name: "b".to_string(),
-            status: FeatureStatus::Proposed, acceptance_criteria: Vec::new(), test_plan: Vec::new(),
-            agent_handoff: String::new(), kind: FeatureKind::Feature, risk: 0,
-            touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "a".to_string(),
+                problem: "p".to_string(),
+                branch_name: "b".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: Vec::new(),
+                test_plan: Vec::new(),
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 0,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
         assert!(!dirty);
         assert!(!db.features.contains_key("a"));
     }
@@ -2528,10 +3476,18 @@ mod tests {
     fn cmd_group_remove_feature() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut g = make_group("p1"); g.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(g);
-        let dirty = execute_command(&mut db, Commands::GroupRemoveFeature {
-            group_id: "p1".to_string(), feature_id: "a".to_string(),
-        }, None, 0);
+        let mut g = make_group("p1");
+        g.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(g);
+        let dirty = execute_command(
+            &mut db,
+            Commands::GroupRemoveFeature {
+                group_id: "p1".to_string(),
+                feature_id: "a".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(dirty);
         assert!(db.groups["p1"].children.is_empty());
     }
@@ -2541,11 +3497,19 @@ mod tests {
         let mut db = Database::new();
         db.add_group(make_group("p1"));
         db.add_group(make_group("r1"));
-        let dirty = execute_command(&mut db, Commands::GroupAddChild {
-            parent_id: "r1".to_string(), child_id: "p1".to_string(),
-        }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::GroupAddChild {
+                parent_id: "r1".to_string(),
+                child_id: "p1".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(dirty);
-        assert!(db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
+        assert!(db.groups["r1"]
+            .children
+            .contains(&GroupChild::Group("p1".to_string())));
         // No stored back-pointer: the parent is derived, not a field on p1.
         assert_eq!(db.group_parents("p1"), vec!["r1".to_string()]);
     }
@@ -2554,37 +3518,80 @@ mod tests {
     fn cmd_group_remove_child() {
         let mut db = Database::new();
         db.add_group(make_group("p1"));
-        let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
-        let dirty = execute_command(&mut db, Commands::GroupRemoveChild {
-            parent_id: "r1".to_string(), child_id: "p1".to_string(),
-        }, None, 0);
+        let mut r = make_group("r1");
+        r.children = vec![GroupChild::Group("p1".to_string())];
+        db.add_group(r);
+        let dirty = execute_command(
+            &mut db,
+            Commands::GroupRemoveChild {
+                parent_id: "r1".to_string(),
+                child_id: "p1".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(dirty);
-        assert!(!db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
+        assert!(!db.groups["r1"]
+            .children
+            .contains(&GroupChild::Group("p1".to_string())));
         assert!(db.group_parents("p1").is_empty());
     }
 
     #[test]
     fn cmd_set_parallel_safe() {
-        let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetParallelSafe { id: "a".to_string(), safe: true }, None, 0);
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetParallelSafe {
+                id: "a".to_string(),
+                safe: true,
+            },
+            None,
+            0,
+        );
         assert!(db.features["a"].parallel_safe);
     }
 
     #[test]
     fn cmd_set_kind() {
-        let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetKind { id: "a".to_string(), kind: FeatureKind::DevScout }, None, 0);
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetKind {
+                id: "a".to_string(),
+                kind: FeatureKind::DevScout,
+            },
+            None,
+            0,
+        );
         assert_eq!(db.features["a"].kind, FeatureKind::DevScout);
     }
 
     #[test]
     fn cmd_set_spec_quality() {
-        let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetSpecQuality {
-            id: "a".to_string(), quality: Some("complete".to_string()),
-        }, None, 0);
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        execute_command(
+            &mut db,
+            Commands::SetSpecQuality {
+                id: "a".to_string(),
+                quality: Some("complete".to_string()),
+            },
+            None,
+            0,
+        );
         assert_eq!(db.features["a"].spec_quality.as_deref(), Some("complete"));
-        execute_command(&mut db, Commands::SetSpecQuality { id: "a".to_string(), quality: None }, None, 0);
+        execute_command(
+            &mut db,
+            Commands::SetSpecQuality {
+                id: "a".to_string(),
+                quality: None,
+            },
+            None,
+            0,
+        );
         assert!(db.features["a"].spec_quality.is_none());
     }
 
@@ -2592,7 +3599,14 @@ mod tests {
     fn cmd_set_ci_command() {
         let mut db = Database::new();
         assert!(db.ci_command.is_empty());
-        execute_command(&mut db, Commands::SetCiCommand { command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string() }, None, 0);
+        execute_command(
+            &mut db,
+            Commands::SetCiCommand {
+                command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string(),
+            },
+            None,
+            0,
+        );
         assert_eq!(db.ci_command, "docker run --rm -v .:/w -w /w myimage ci.sh");
     }
 
@@ -2600,7 +3614,14 @@ mod tests {
     fn cmd_set_default_branch() {
         let mut db = Database::new();
         assert_eq!(db.effective_default_branch(), "main");
-        let dirty = execute_command(&mut db, Commands::SetDefaultBranch { branch: "master".to_string() }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetDefaultBranch {
+                branch: "master".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(dirty);
         assert_eq!(db.effective_default_branch(), "master");
     }
@@ -2608,27 +3629,59 @@ mod tests {
     #[test]
     fn cmd_add_feature_rejects_duplicate() {
         let mut db = Database::new();
-        execute_command(&mut db, Commands::AddFeature {
-            id: "a".to_string(), problem: "p".to_string(), branch_name: "b".to_string(),
-            status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
-            test_plan: vec!["t".to_string()], agent_handoff: String::new(),
-            kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        }, None, 0);
-        let dirty = execute_command(&mut db, Commands::AddFeature {
-            id: "a".to_string(), problem: "p2".to_string(), branch_name: "b2".to_string(),
-            status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
-            test_plan: vec!["t".to_string()], agent_handoff: String::new(),
-            kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        }, None, 0);
+        execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "a".to_string(),
+                problem: "p".to_string(),
+                branch_name: "b".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec!["c".to_string()],
+                test_plan: vec!["t".to_string()],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "a".to_string(),
+                problem: "p2".to_string(),
+                branch_name: "b2".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec!["c".to_string()],
+                test_plan: vec!["t".to_string()],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
         assert!(!dirty);
     }
 
     #[test]
     fn cmd_validate_feature_catches_missing_deps() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.dependencies = vec!["missing".to_string()];
+        let mut a = make_feature("a");
+        a.dependencies = vec!["missing".to_string()];
         db.add_feature(a);
-        let dirty = execute_command(&mut db, Commands::ValidateFeature { id: "a".to_string() }, None, 0);
+        let dirty = execute_command(
+            &mut db,
+            Commands::ValidateFeature {
+                id: "a".to_string(),
+            },
+            None,
+            0,
+        );
         assert!(!dirty);
     }
 
@@ -2678,9 +3731,15 @@ mod tests {
     fn cmd_select_next_claim_advances_proposed_to_in_progress() {
         let mut db = Database::new();
         db.add_feature(make_feature("a")); // starts proposed, no branch
-        let dirty = execute_command(&mut db, Commands::SelectNext {
-            allow_dirty: false, claim: true,
-        }, Some("agent-1"), 1_000);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SelectNext {
+                allow_dirty: false,
+                claim: true,
+            },
+            Some("agent-1"),
+            1_000,
+        );
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert_eq!(db.features["a"].claimed_at, Some(1_000));
@@ -2695,23 +3754,41 @@ mod tests {
         f.branch_sha = Some("abc".to_string());
         f.draft = false;
         db.add_feature(f);
-        let dirty = execute_command(&mut db, Commands::SelectNext {
-            allow_dirty: false, claim: true,
-        }, Some("agent-1"), 1_000);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SelectNext {
+                allow_dirty: false,
+                claim: true,
+            },
+            Some("agent-1"),
+            1_000,
+        );
         assert!(dirty);
-        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"),
-            "claiming still records who resumed it");
-        assert_eq!(db.features["a"].status, FeatureStatus::Coded,
-            "resuming a feature already past in-progress must not regress its status");
+        assert_eq!(
+            db.features["a"].claimed_by.as_deref(),
+            Some("agent-1"),
+            "claiming still records who resumed it"
+        );
+        assert_eq!(
+            db.features["a"].status,
+            FeatureStatus::Coded,
+            "resuming a feature already past in-progress must not regress its status"
+        );
     }
 
     #[test]
     fn cmd_select_next_without_claim_never_mutates() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let dirty = execute_command(&mut db, Commands::SelectNext {
-            allow_dirty: false, claim: false,
-        }, Some("agent-1"), 1_000);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SelectNext {
+                allow_dirty: false,
+                claim: false,
+            },
+            Some("agent-1"),
+            1_000,
+        );
         assert!(!dirty, "a plain select must stay a pure read");
         assert!(db.features["a"].claimed_by.is_none());
         assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
@@ -2725,17 +3802,27 @@ mod tests {
         let mut db = Database::new();
         db.add_group_simple("p1", "P1");
         let a = make_feature("a");
-        let mut b = make_feature("b"); b.parallel_safe = true;
+        let mut b = make_feature("b");
+        b.parallel_safe = true;
         db.add_feature(a);
         db.add_feature(b);
         db.assign_feature("a", "p1").unwrap();
-        let dirty = execute_command(&mut db, Commands::SelectBatch {
-            max_speculative: 2, allow_dirty: false, claim: true,
-        }, Some("agent-1"), 1_000);
+        let dirty = execute_command(
+            &mut db,
+            Commands::SelectBatch {
+                max_speculative: 2,
+                allow_dirty: false,
+                claim: true,
+            },
+            Some("agent-1"),
+            1_000,
+        );
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
-        assert!(db.features["b"].claimed_by.is_none(),
-            "speculative picks must stay unclaimed so another caller can take them");
+        assert!(
+            db.features["b"].claimed_by.is_none(),
+            "speculative picks must stay unclaimed so another caller can take them"
+        );
     }
 
     /// End-to-end: `--claim` actually reaches the parsed command and the
@@ -2744,7 +3831,7 @@ mod tests {
     fn select_next_claim_flag_end_to_end() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let cli = Cli::try_parse_from(&["fctl", "select-next", "--claim"]).expect("parse");
+        let cli = Cli::try_parse_from(["fctl", "select-next", "--claim"]).expect("parse");
         match &cli.command {
             Commands::SelectNext { claim, .. } => assert!(*claim),
             other => panic!("wrong command: {}", command_name(other)),
@@ -2793,7 +3880,9 @@ mod tests {
         let result = db.adhoc_integrate("adhoc1", "phase1");
         assert!(result.is_ok());
         assert!(!db.features["adhoc1"].adhoc);
-        assert!(db.groups["phase1"].children.contains(&GroupChild::Feature("adhoc1".to_string())));
+        assert!(db.groups["phase1"]
+            .children
+            .contains(&GroupChild::Feature("adhoc1".to_string())));
     }
 
     #[test]
@@ -2841,7 +3930,10 @@ mod tests {
     #[test]
     fn caps_parse_accepts_commas_spaces_and_case() {
         let caps = parse_caps(Some("Spec, REPLAN plan")).unwrap();
-        assert_eq!(caps, vec![Capability::Spec, Capability::Plan, Capability::Replan]);
+        assert_eq!(
+            caps,
+            vec![Capability::Spec, Capability::Plan, Capability::Replan]
+        );
     }
 
     #[test]
@@ -2856,30 +3948,80 @@ mod tests {
     fn caps_replan_commands_are_gated() {
         let default = parse_caps(None).unwrap();
         let replan_cmds = vec![
-            Commands::AddDependency { feature: "a".into(), depends_on: "b".into() },
-            Commands::RemoveDependency { feature: "a".into(), depends_on: "b".into() },
-            Commands::SetParallelSafe { id: "a".into(), safe: true },
-            Commands::SetParallelGroup { id: "a".into(), group: None },
-            Commands::GroupRemoveFeature { group_id: "g".into(), feature_id: "a".into() },
-            Commands::GroupRemoveChild { parent_id: "g".into(), child_id: "h".into() },
-            Commands::SetGroupDepends { group_id: "g".into(), depends_on: "h".into() },
-            Commands::RemoveGroupDepends { group_id: "g".into(), depends_on: "h".into() },
-            Commands::SetGroupParallel { group_id: "g".into(), parallel: true },
-            Commands::SetGroupScoutFeature { group_id: "g".into(), feature_id: None },
-            Commands::AddParallelGroup { group_id: "g".into(), group_name: "p".into(), feature_ids: vec![] },
-            Commands::RemoveParallelGroup { group_id: "g".into(), group_name: "p".into() },
+            Commands::AddDependency {
+                feature: "a".into(),
+                depends_on: "b".into(),
+            },
+            Commands::RemoveDependency {
+                feature: "a".into(),
+                depends_on: "b".into(),
+            },
+            Commands::SetParallelSafe {
+                id: "a".into(),
+                safe: true,
+            },
+            Commands::SetParallelGroup {
+                id: "a".into(),
+                group: None,
+            },
+            Commands::GroupRemoveFeature {
+                group_id: "g".into(),
+                feature_id: "a".into(),
+            },
+            Commands::GroupRemoveChild {
+                parent_id: "g".into(),
+                child_id: "h".into(),
+            },
+            Commands::SetGroupDepends {
+                group_id: "g".into(),
+                depends_on: "h".into(),
+            },
+            Commands::RemoveGroupDepends {
+                group_id: "g".into(),
+                depends_on: "h".into(),
+            },
+            Commands::SetGroupParallel {
+                group_id: "g".into(),
+                parallel: true,
+            },
+            Commands::SetGroupScoutFeature {
+                group_id: "g".into(),
+                feature_id: None,
+            },
+            Commands::AddParallelGroup {
+                group_id: "g".into(),
+                group_name: "p".into(),
+                feature_ids: vec![],
+            },
+            Commands::RemoveParallelGroup {
+                group_id: "g".into(),
+                group_name: "p".into(),
+            },
             Commands::Bump { id: "a".into() },
             Commands::BumpNow { id: "a".into() },
             Commands::ClearBumpNow { id: "a".into() },
-            Commands::AdhocIntegrate { id: "a".into(), group: "g".into() },
+            Commands::AdhocIntegrate {
+                id: "a".into(),
+                group: "g".into(),
+            },
         ];
         for cmd in &replan_cmds {
-            assert_eq!(required_capability(cmd), Some(Capability::Replan),
-                "{:?} should require replan", cmd);
-            assert!(check_capability(cmd, &default, None).is_err(),
-                "{:?} should be refused by default", cmd);
-            assert!(check_capability(cmd, ALL_CAPS, None).is_ok(),
-                "{:?} should pass with all caps", cmd);
+            assert_eq!(
+                required_capability(cmd),
+                Some(Capability::Replan),
+                "{:?} should require replan",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, &default, None).is_err(),
+                "{:?} should be refused by default",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, ALL_CAPS, None).is_ok(),
+                "{:?} should pass with all caps",
+                cmd
+            );
         }
     }
 
@@ -2887,20 +4029,53 @@ mod tests {
     fn caps_plan_and_spec_commands_pass_by_default() {
         let default = parse_caps(None).unwrap();
         let cmds = vec![
-            Commands::AddGroup { id: "g".into(), name: "G".into(), goal: "goal".into(),
-                completion: "all".into(), n_of_m: None },
-            Commands::GroupAddFeature { group_id: "g".into(), feature_id: "a".into() },
-            Commands::GroupAddChild { parent_id: "g".into(), child_id: "h".into() },
-            Commands::AdhocStart { id: "a".into(), branch: "feature/a".into() },
-            Commands::SetCriteria { id: "a".into(), criteria: vec!["c".into()] },
-            Commands::SetTestPlan { id: "a".into(), steps: vec!["t".into()] },
-            Commands::SetRisk { id: "a".into(), risk: 3 },
-            Commands::SetHandoff { id: "a".into(), handoff: "h".into() },
+            Commands::AddGroup {
+                id: "g".into(),
+                name: "G".into(),
+                goal: "goal".into(),
+                completion: "all".into(),
+                n_of_m: None,
+            },
+            Commands::GroupAddFeature {
+                group_id: "g".into(),
+                feature_id: "a".into(),
+            },
+            Commands::GroupAddChild {
+                parent_id: "g".into(),
+                child_id: "h".into(),
+            },
+            Commands::AdhocStart {
+                id: "a".into(),
+                branch: "feature/a".into(),
+            },
+            Commands::SetCriteria {
+                id: "a".into(),
+                criteria: vec!["c".into()],
+            },
+            Commands::SetTestPlan {
+                id: "a".into(),
+                steps: vec!["t".into()],
+            },
+            Commands::SetRisk {
+                id: "a".into(),
+                risk: 3,
+            },
+            Commands::SetHandoff {
+                id: "a".into(),
+                handoff: "h".into(),
+            },
         ];
         for cmd in &cmds {
-            assert!(check_capability(cmd, &default, None).is_ok(), "{:?} refused", cmd);
-            assert!(check_capability(cmd, &[], None).is_err(),
-                "{:?} should be refused in the read-only posture", cmd);
+            assert!(
+                check_capability(cmd, &default, None).is_ok(),
+                "{:?} refused",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, &[], None).is_err(),
+                "{:?} should be refused in the read-only posture",
+                cmd
+            );
         }
     }
 
@@ -2912,24 +4087,46 @@ mod tests {
             Commands::ShowReady,
             Commands::StatusSummary,
             Commands::ShowFeature { id: "a".into() },
-            Commands::SelectNext { allow_dirty: false, claim: false },
+            Commands::SelectNext {
+                allow_dirty: false,
+                claim: false,
+            },
             Commands::CheckClean,
             Commands::SyncAll { id: "a".into() },
-            Commands::SetBranch { id: "a".into(), sha: "abc".into() },
-            Commands::MergeFeature { id: "a".into(), no_push: false },
+            Commands::SetBranch {
+                id: "a".into(),
+                sha: "abc".into(),
+            },
+            Commands::MergeFeature {
+                id: "a".into(),
+                no_push: false,
+            },
             Commands::CheckMergeReady { id: "a".into() },
             Commands::IdleWork,
         ];
         for cmd in &ungated {
-            assert_eq!(required_capability(cmd), None, "{:?} should be ungated", cmd);
-            assert!(check_capability(cmd, &[], None).is_ok(), "{:?} refused", cmd);
+            assert_eq!(
+                required_capability(cmd),
+                None,
+                "{:?} should be ungated",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, &[], None).is_ok(),
+                "{:?} refused",
+                cmd
+            );
         }
     }
 
     #[test]
     fn caps_refusal_message_names_command_agent_and_fix() {
-        let cmd = Commands::AddDependency { feature: "f12".into(), depends_on: "f7".into() };
-        let msg = check_capability(&cmd, &parse_caps(None).unwrap(), Some("implementer")).unwrap_err();
+        let cmd = Commands::AddDependency {
+            feature: "f12".into(),
+            depends_on: "f7".into(),
+        };
+        let msg =
+            check_capability(&cmd, &parse_caps(None).unwrap(), Some("implementer")).unwrap_err();
         assert!(msg.contains("'add-dependency'"), "{}", msg);
         assert!(msg.contains("'replan'"), "{}", msg);
         assert!(msg.contains("implementer"), "{}", msg);
@@ -2954,36 +4151,86 @@ mod tests {
     fn free_text_args_accept_values_beginning_with_a_dash() {
         let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|c| c.command);
 
-        match parse(&["fctl", "set-criteria", "f", "--criterion", "--push mirrors the branch"]) {
-            Ok(Commands::SetCriteria { criteria, .. }) =>
-                assert_eq!(criteria, vec!["--push mirrors the branch".to_string()]),
-            other => panic!("set-criteria rejected a dash-leading criterion: {:?}", other.map(|c| command_name(&c))),
+        match parse(&[
+            "fctl",
+            "set-criteria",
+            "f",
+            "--criterion",
+            "--push mirrors the branch",
+        ]) {
+            Ok(Commands::SetCriteria { criteria, .. }) => {
+                assert_eq!(criteria, vec!["--push mirrors the branch".to_string()])
+            }
+            other => panic!(
+                "set-criteria rejected a dash-leading criterion: {:?}",
+                other.map(|c| command_name(&c))
+            ),
         }
 
-        match parse(&["fctl", "set-test-plan", "f", "--step", "-v output is checked"]) {
-            Ok(Commands::SetTestPlan { steps, .. }) =>
-                assert_eq!(steps, vec!["-v output is checked".to_string()]),
-            other => panic!("set-test-plan rejected a dash-leading step: {:?}", other.map(|c| command_name(&c))),
+        match parse(&[
+            "fctl",
+            "set-test-plan",
+            "f",
+            "--step",
+            "-v output is checked",
+        ]) {
+            Ok(Commands::SetTestPlan { steps, .. }) => {
+                assert_eq!(steps, vec!["-v output is checked".to_string()])
+            }
+            other => panic!(
+                "set-test-plan rejected a dash-leading step: {:?}",
+                other.map(|c| command_name(&c))
+            ),
         }
 
-        match parse(&["fctl", "set-handoff", "f", "--dry-run prints and mutates nothing"]) {
-            Ok(Commands::SetHandoff { handoff, .. }) =>
-                assert_eq!(handoff, "--dry-run prints and mutates nothing"),
-            other => panic!("set-handoff rejected a dash-leading handoff: {:?}", other.map(|c| command_name(&c))),
+        match parse(&[
+            "fctl",
+            "set-handoff",
+            "f",
+            "--dry-run prints and mutates nothing",
+        ]) {
+            Ok(Commands::SetHandoff { handoff, .. }) => {
+                assert_eq!(handoff, "--dry-run prints and mutates nothing")
+            }
+            other => panic!(
+                "set-handoff rejected a dash-leading handoff: {:?}",
+                other.map(|c| command_name(&c))
+            ),
         }
 
-        match parse(&["fctl", "add-feature", "f", "--push is unsupported today", "feature/f"]) {
-            Ok(Commands::AddFeature { problem, .. }) =>
-                assert_eq!(problem, "--push is unsupported today"),
-            other => panic!("add-feature rejected a dash-leading problem: {:?}", other.map(|c| command_name(&c))),
+        match parse(&[
+            "fctl",
+            "add-feature",
+            "f",
+            "--push is unsupported today",
+            "feature/f",
+        ]) {
+            Ok(Commands::AddFeature { problem, .. }) => {
+                assert_eq!(problem, "--push is unsupported today")
+            }
+            other => panic!(
+                "add-feature rejected a dash-leading problem: {:?}",
+                other.map(|c| command_name(&c))
+            ),
         }
 
-        match parse(&["fctl", "add-group", "g", "--name", "-- the group", "--goal", "--all children"]) {
+        match parse(&[
+            "fctl",
+            "add-group",
+            "g",
+            "--name",
+            "-- the group",
+            "--goal",
+            "--all children",
+        ]) {
             Ok(Commands::AddGroup { name, goal, .. }) => {
                 assert_eq!(name, "-- the group");
                 assert_eq!(goal, "--all children");
             }
-            other => panic!("add-group rejected dash-leading text: {:?}", other.map(|c| command_name(&c))),
+            other => panic!(
+                "add-group rejected dash-leading text: {:?}",
+                other.map(|c| command_name(&c))
+            ),
         }
     }
 
@@ -2992,15 +4239,26 @@ mod tests {
     /// it swallows the rest of the command line, so pin that it does not.
     #[test]
     fn hyphen_values_do_not_swallow_following_options() {
-        let cli = Cli::try_parse_from(&[
-            "fctl", "--db", "/tmp/x.db", "set-criteria", "f",
-            "--criterion", "--push mirrors it", "--criterion", "plain one",
-        ]).expect("parse");
+        let cli = Cli::try_parse_from([
+            "fctl",
+            "--db",
+            "/tmp/x.db",
+            "set-criteria",
+            "f",
+            "--criterion",
+            "--push mirrors it",
+            "--criterion",
+            "plain one",
+        ])
+        .expect("parse");
         assert_eq!(cli.db, Some(PathBuf::from("/tmp/x.db")));
         match cli.command {
             Commands::SetCriteria { id, criteria } => {
                 assert_eq!(id, "f");
-                assert_eq!(criteria, vec!["--push mirrors it".to_string(), "plain one".to_string()]);
+                assert_eq!(
+                    criteria,
+                    vec!["--push mirrors it".to_string(), "plain one".to_string()]
+                );
             }
             other => panic!("wrong command: {}", command_name(&other)),
         }
@@ -3009,10 +4267,20 @@ mod tests {
     #[test]
     fn command_name_matches_the_clap_spelling() {
         assert_eq!(command_name(&Commands::ShowReady), "show-ready");
-        assert_eq!(command_name(&Commands::AddDependency {
-            feature: "a".into(), depends_on: "b".into() }), "add-dependency");
-        assert_eq!(command_name(&Commands::SetGroupScoutFeature {
-            group_id: "g".into(), feature_id: None }), "set-group-scout-feature");
+        assert_eq!(
+            command_name(&Commands::AddDependency {
+                feature: "a".into(),
+                depends_on: "b".into()
+            }),
+            "add-dependency"
+        );
+        assert_eq!(
+            command_name(&Commands::SetGroupScoutFeature {
+                group_id: "g".into(),
+                feature_id: None
+            }),
+            "set-group-scout-feature"
+        );
     }
 
     // --- resolve_db_path ---
@@ -3031,7 +4299,12 @@ mod tests {
             .current_dir(dir)
             .output()
             .expect("failed to run shell");
-        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "`{}` failed: {}",
+            script,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A git repo with one commit, ready to have a linked worktree added onto it.
@@ -3039,8 +4312,14 @@ mod tests {
         let root = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        sh(&root, "git init -qb main && git config user.email t@t.t && git config user.name t");
-        sh(&root, "echo one > tracked.txt && git add -A && git commit -qm init");
+        sh(
+            &root,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
+        sh(
+            &root,
+            "echo one > tracked.txt && git add -A && git commit -qm init",
+        );
         root
     }
 
@@ -3059,7 +4338,9 @@ mod tests {
     fn explicit_db_wins_over_git_resolution() {
         let _guard = lock_cwd();
         let repo = init_repo("forgectl-lib-explicit-db-test");
-        let resolved = in_dir(&repo, || resolve_db_path(Some(PathBuf::from("/tmp/explicit.db"))));
+        let resolved = in_dir(&repo, || {
+            resolve_db_path(Some(PathBuf::from("/tmp/explicit.db")))
+        });
         assert_eq!(resolved, PathBuf::from("/tmp/explicit.db"));
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -3072,15 +4353,24 @@ mod tests {
     fn linked_worktree_resolves_to_the_main_checkouts_database() {
         let _guard = lock_cwd();
         let repo = init_repo("forgectl-lib-worktree-db-test");
-        sh(&repo, "git worktree add -q ../forgectl-lib-worktree-db-test-wt -b feature/w main");
-        let wt = repo.parent().unwrap().join("forgectl-lib-worktree-db-test-wt");
+        sh(
+            &repo,
+            "git worktree add -q ../forgectl-lib-worktree-db-test-wt -b feature/w main",
+        );
+        let wt = repo
+            .parent()
+            .unwrap()
+            .join("forgectl-lib-worktree-db-test-wt");
 
         let from_main = in_dir(&repo, || resolve_db_path(None));
         let from_wt = in_dir(&wt, || resolve_db_path(None));
 
         let expected = std::fs::canonicalize(&repo).unwrap().join(".forgectl.db");
         assert_eq!(from_main, expected);
-        assert_eq!(from_wt, expected, "the worktree must resolve to the main checkout's db, not its own");
+        assert_eq!(
+            from_wt, expected,
+            "the worktree must resolve to the main checkout's db, not its own"
+        );
 
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&repo);
@@ -3104,8 +4394,10 @@ mod tests {
 
         let expected = std::fs::canonicalize(&bare).unwrap().join(".forgectl.db");
         let from_wt = in_dir(&wt, || resolve_db_path(None));
-        assert_eq!(from_wt, expected,
-            "must anchor inside the bare repo, not one level above it");
+        assert_eq!(
+            from_wt, expected,
+            "must anchor inside the bare repo, not one level above it"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3151,18 +4443,35 @@ mod tests {
     fn merge_feature_pushes_trunk_when_origin_is_configured() {
         let _guard = lock_cwd();
         let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-push-test", "a");
-        let origin = repo.parent().unwrap().join("forgectl-lib-merge-push-test-origin.git");
+        let origin = repo
+            .parent()
+            .unwrap()
+            .join("forgectl-lib-merge-push-test-origin.git");
         sh(&repo, &format!("git init -q --bare {}", origin.display()));
-        sh(&repo, &format!("git remote add origin {}", origin.display()));
+        sh(
+            &repo,
+            &format!("git remote add origin {}", origin.display()),
+        );
 
-        let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::MergeFeature {
+                    id: "a".to_string(),
+                    no_push: false,
+                },
+                None,
+                0,
+            )
+        });
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
         let remote_main = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
-        assert!(remote_main.exit_ok && !remote_main.stdout.trim().is_empty(),
-            "origin should have received the pushed main branch");
+        assert!(
+            remote_main.exit_ok && !remote_main.stdout.trim().is_empty(),
+            "origin should have received the pushed main branch"
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&origin);
@@ -3176,8 +4485,17 @@ mod tests {
         let _guard = lock_cwd();
         let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-noorigin-test", "a");
 
-        let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::MergeFeature {
+                    id: "a".to_string(),
+                    no_push: false,
+                },
+                None,
+                0,
+            )
+        });
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
@@ -3194,18 +4512,36 @@ mod tests {
     fn merge_feature_no_push_flag_skips_push_even_with_origin() {
         let _guard = lock_cwd();
         let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-nopush-test", "a");
-        let origin = repo.parent().unwrap().join("forgectl-lib-merge-nopush-test-origin.git");
+        let origin = repo
+            .parent()
+            .unwrap()
+            .join("forgectl-lib-merge-nopush-test-origin.git");
         sh(&repo, &format!("git init -q --bare {}", origin.display()));
-        sh(&repo, &format!("git remote add origin {}", origin.display()));
+        sh(
+            &repo,
+            &format!("git remote add origin {}", origin.display()),
+        );
 
-        let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: true }, None, 0));
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::MergeFeature {
+                    id: "a".to_string(),
+                    no_push: true,
+                },
+                None,
+                0,
+            )
+        });
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
         let remote_refs = forge_git::run("git", &["ls-remote", origin.to_str().unwrap()]);
-        assert!(remote_refs.exit_ok && remote_refs.stdout.trim().is_empty(),
-            "--no-push must not push anything, but origin has: {}", remote_refs.stdout);
+        assert!(
+            remote_refs.exit_ok && remote_refs.stdout.trim().is_empty(),
+            "--no-push must not push anything, but origin has: {}",
+            remote_refs.stdout
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&origin);
@@ -3218,17 +4554,31 @@ mod tests {
     fn merge_feature_survives_a_push_failure() {
         let _guard = lock_cwd();
         let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-pushfail-test", "a");
-        sh(&repo, "git remote add origin /nonexistent/does-not-exist.git");
+        sh(
+            &repo,
+            "git remote add origin /nonexistent/does-not-exist.git",
+        );
 
-        let dirty = in_dir(&repo, || execute_command(
-            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::MergeFeature {
+                    id: "a".to_string(),
+                    no_push: false,
+                },
+                None,
+                0,
+            )
+        });
 
         assert!(dirty, "the local merge must still count as a change");
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
         let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
-        assert!(branch_gone, "feature branch should still be deleted despite the push failure");
+        assert!(
+            branch_gone,
+            "feature branch should still be deleted despite the push failure"
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }
-
 }

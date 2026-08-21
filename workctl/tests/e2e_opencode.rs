@@ -55,13 +55,16 @@ fn require_prerequisites() {
         docker.map(|o| o.status.success()).unwrap_or(false),
         "docker is not usable; these tests run agents in containers."
     );
-    let image = Command::new("docker").args(["image", "inspect", IMAGE]).output();
+    let image = Command::new("docker")
+        .args(["image", "inspect", IMAGE])
+        .output();
     assert!(
         image.map(|o| o.status.success()).unwrap_or(false),
         "the image `{}` is missing. Build it:\n  \
          docker build -f docker/opencode.Dockerfile -t {} .\n  \
          (or run ./scripts/e2e.sh, which builds it for you)",
-        IMAGE, IMAGE
+        IMAGE,
+        IMAGE
     );
 }
 
@@ -84,7 +87,11 @@ fn forgectl() -> PathBuf {
         dir.pop();
     }
     let path = dir.join("forgectl");
-    assert!(path.exists(), "forgectl not found at {} — build the workspace first", path.display());
+    assert!(
+        path.exists(),
+        "forgectl not found at {} — build the workspace first",
+        path.display()
+    );
     path
 }
 
@@ -102,53 +109,74 @@ impl Fixture {
         // Unique per process: a crashed run leaves its tree behind, and reusing
         // a half-built repository produces failures that look like agent bugs
         // rather than stale state.
-        let root = std::env::temp_dir()
-            .join(format!("forge-e2e-{}-{}", name, std::process::id()));
+        let root = std::env::temp_dir().join(format!("forge-e2e-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        assert!(!root.exists(),
+        assert!(
+            !root.exists(),
             "could not clear {} — remove it and retry (files owned by another user \
              need `docker run --rm -v /tmp:/t alpine rm -rf /t/forge-e2e-*`)",
-            root.display());
+            root.display()
+        );
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).expect("create repo dir");
 
-        let fx = Fixture { root: root.clone(), repo: repo.clone(), db: repo.join("forge.db") };
+        let fx = Fixture {
+            root: root.clone(),
+            repo: repo.clone(),
+            db: repo.join("forge.db"),
+        };
         fx.sh("git init -qb main && git config user.email t@t.t && git config user.name t");
         fx.sh("echo '# fixture' > README.md && git add -A && git commit -qm init");
 
         let flow = repo.join("impl.yaml");
-        std::fs::write(&flow, concat!(
-            "name: impl\n",
-            "steps:\n",
-            "  - id: build\n",
-            "    prompt: |\n",
-            "      You are working in the current directory.\n",
-            "\n",
-            "      Task: {{feature.handoff}}\n",
-            "\n",
-            "      Acceptance criteria:\n",
-            "      {{feature.criteria}}\n",
-            "\n",
-            "      Do the work now, then stage and commit it with:\n",
-            "        git add -A && git commit -m \"feat: {{feature.id}}\"\n",
-            "      Finally reply with one short sentence describing what you did.\n",
-            "    expect: text\n",
-            "    output: report\n",
-        )).expect("write flow");
+        std::fs::write(
+            &flow,
+            concat!(
+                "name: impl\n",
+                "steps:\n",
+                "  - id: build\n",
+                "    prompt: |\n",
+                "      You are working in the current directory.\n",
+                "\n",
+                "      Task: {{feature.handoff}}\n",
+                "\n",
+                "      Acceptance criteria:\n",
+                "      {{feature.criteria}}\n",
+                "\n",
+                "      Do the work now, then stage and commit it with:\n",
+                "        git add -A && git commit -m \"feat: {{feature.id}}\"\n",
+                "      Finally reply with one short sentence describing what you did.\n",
+                "    expect: text\n",
+                "    output: report\n",
+            ),
+        )
+        .expect("write flow");
 
         fx.workctl(&["flow", "register", "impl", "--file", flow.to_str().unwrap()]);
         fx.workctl(&[
-            "vendor", "register", "opencode",
-            "--binary", "opencode",
+            "vendor",
+            "register",
+            "opencode",
+            "--binary",
+            "opencode",
             &format!("--args=run,--auto,-m,{},{{prompt}}", model()),
-            "--prompt-via", "arg",
-            "--output", "text",
+            "--prompt-via",
+            "arg",
+            "--output",
+            "text",
         ]);
         // Forward the key only when the caller actually has one. Listing a name
         // that is unset would warn on every run about a credential the free
         // models do not need.
         if std::env::var("OPENCODE_API_KEY").is_ok() {
-            fx.workctl(&["sandbox", "set", "--image", IMAGE, "--env", "OPENCODE_API_KEY"]);
+            fx.workctl(&[
+                "sandbox",
+                "set",
+                "--image",
+                IMAGE,
+                "--env",
+                "OPENCODE_API_KEY",
+            ]);
         } else {
             fx.workctl(&["sandbox", "set", "--image", IMAGE]);
         }
@@ -156,20 +184,32 @@ impl Fixture {
     }
 
     fn sh(&self, script: &str) {
-        let out = Command::new("sh").args(["-c", script]).current_dir(&self.repo)
-            .output().expect("run shell");
-        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&self.repo)
+            .output()
+            .expect("run shell");
+        assert!(
+            out.status.success(),
+            "`{}` failed: {}",
+            script,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn run(&self, bin: &Path, args: &[&str]) -> (bool, String) {
         let out = Command::new(bin)
-            .arg("--db").arg(&self.db)
+            .arg("--db")
+            .arg(&self.db)
             .args(args)
             .current_dir(&self.repo)
             .output()
             .unwrap_or_else(|e| panic!("failed to run {}: {}", bin.display(), e));
-        let text = format!("{}{}",
-            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         (out.status.success(), text)
     }
 
@@ -187,8 +227,16 @@ impl Fixture {
 
     /// Add a feature the forge will select, with everything the merge gate wants.
     fn add_feature(&self, id: &str, problem: &str, handoff: &str, criterion: &str, ci: &str) {
-        self.forge(&["add-feature", id, problem, &format!("feature/{}", id),
-                     "--risk", "1", "--agent-handoff", handoff]);
+        self.forge(&[
+            "add-feature",
+            id,
+            problem,
+            &format!("feature/{}", id),
+            "--risk",
+            "1",
+            "--agent-handoff",
+            handoff,
+        ]);
         self.forge(&["set-criteria", id, "--criterion", criterion]);
         self.forge(&["set-status", id, "specced"]);
         self.forge(&["set-ci-command", ci]);
@@ -228,14 +276,30 @@ fn agent_writes_into_the_host_worktree_from_inside_the_container() {
     );
 
     let out = fx.workctl(&[
-        "work", "--vendor", "opencode", "--flow", "impl", "--feature", "greet",
-        "--forge", forgectl().to_str().unwrap(),
-        "--timeout", &AGENT_TIMEOUT_SECS.to_string(),
+        "work",
+        "--vendor",
+        "opencode",
+        "--flow",
+        "impl",
+        "--feature",
+        "greet",
+        "--forge",
+        forgectl().to_str().unwrap(),
+        "--timeout",
+        &AGENT_TIMEOUT_SECS.to_string(),
     ]);
-    assert!(out.contains("sandbox: docker"), "the run must be confined:\n{}", out);
+    assert!(
+        out.contains("sandbox: docker"),
+        "the run must be confined:\n{}",
+        out
+    );
 
     let written = fx.worktree("greet").join("greet.py");
-    assert!(written.exists(), "the agent's file never reached the host worktree.\n{}", out);
+    assert!(
+        written.exists(),
+        "the agent's file never reached the host worktree.\n{}",
+        out
+    );
     let body = std::fs::read_to_string(&written).expect("read greet.py");
     assert!(body.contains("def greet"), "unexpected content: {}", body);
 }
@@ -258,12 +322,22 @@ fn the_forge_verifies_work_a_real_agent_did() {
 
     // No --feature: the forge decides what to work on.
     let out = fx.workctl(&[
-        "work", "--vendor", "opencode", "--flow", "impl",
-        "--forge", forgectl().to_str().unwrap(),
+        "work",
+        "--vendor",
+        "opencode",
+        "--flow",
+        "impl",
+        "--forge",
+        forgectl().to_str().unwrap(),
         "--sync",
-        "--timeout", &AGENT_TIMEOUT_SECS.to_string(),
+        "--timeout",
+        &AGENT_TIMEOUT_SECS.to_string(),
     ]);
-    assert!(out.contains("=== work: adder ==="), "the forge should have selected adder:\n{}", out);
+    assert!(
+        out.contains("=== work: adder ==="),
+        "the forge should have selected adder:\n{}",
+        out
+    );
 
     // CI is the forge's own judgement, run against the committed branch.
     let sync = fx.forge(&["sync-all", "adder"]);
@@ -272,8 +346,11 @@ fn the_forge_verifies_work_a_real_agent_did() {
         sync, out);
 
     let ready = fx.forge(&["check-merge-ready", "adder"]);
-    assert!(ready.contains("READY to merge"),
-        "every gate should be satisfied, got:\n{}", ready);
+    assert!(
+        ready.contains("READY to merge"),
+        "every gate should be satisfied, got:\n{}",
+        ready
+    );
 }
 
 /// The full autonomous cycle, with a live agent: select, work, verify, merge.
@@ -291,22 +368,40 @@ fn the_loop_merges_work_a_real_agent_did() {
     );
 
     let out = fx.workctl(&[
-        "loop", "--vendor", "opencode", "--flow", "impl",
-        "--forge", forgectl().to_str().unwrap(),
+        "loop",
+        "--vendor",
+        "opencode",
+        "--flow",
+        "impl",
+        "--forge",
+        forgectl().to_str().unwrap(),
         "--merge",
-        "--max-iterations", "2",
-        "--timeout", &AGENT_TIMEOUT_SECS.to_string(),
+        "--max-iterations",
+        "2",
+        "--timeout",
+        &AGENT_TIMEOUT_SECS.to_string(),
     ]);
-    assert!(out.contains("is merge-ready"), "nothing became merge-ready:\n{}", out);
+    assert!(
+        out.contains("is merge-ready"),
+        "nothing became merge-ready:\n{}",
+        out
+    );
     assert!(out.contains("into main"), "nothing was merged:\n{}", out);
 
     // The work is on main, and the forge agrees the feature is done.
-    let on_main = Command::new("git").args(["show", "main:slug.py"])
-        .current_dir(&fx.repo).output().expect("git show");
+    let on_main = Command::new("git")
+        .args(["show", "main:slug.py"])
+        .current_dir(&fx.repo)
+        .output()
+        .expect("git show");
     assert!(on_main.status.success(), "slug.py is not on main:\n{}", out);
 
     let features = fx.forge(&["list-features"]);
-    assert!(features.contains("[merged]"), "the feature is not marked merged:\n{}", features);
+    assert!(
+        features.contains("[merged]"),
+        "the feature is not marked merged:\n{}",
+        features
+    );
 }
 
 /// Confinement holds against a real agent, not just a scripted one: a file the
@@ -328,20 +423,47 @@ fn the_container_cannot_reach_the_main_checkout() {
 
     // Ask the container directly what it can reach, using the same wrapper the
     // harness builds — no model needed to prove a mount is absent.
-    let shown = fx.workctl(&["sandbox", "show", "--workdir", fx.worktree("probe").to_str().unwrap_or("/")]);
+    let shown = fx.workctl(&[
+        "sandbox",
+        "show",
+        "--workdir",
+        fx.worktree("probe").to_str().unwrap_or("/"),
+    ]);
     let _ = shown;
 
-    fx.workctl(&["vendor", "register", "lister",
-        "--binary", "sh",
+    fx.workctl(&[
+        "vendor",
+        "register",
+        "lister",
+        "--binary",
+        "sh",
         &format!("--args=-c,ls {} 2>&1 || echo ABSENT", protected.display()),
-        "--prompt-via", "stdin", "--output", "text"]);
-    let out = fx.workctl(&[
-        "work", "--vendor", "lister", "--flow", "impl", "--feature", "probe",
-        "--forge", forgectl().to_str().unwrap(),
-        "--timeout", "120",
+        "--prompt-via",
+        "stdin",
+        "--output",
+        "text",
     ]);
-    assert!(out.contains("ABSENT") || out.contains("No such file"),
-        "the main checkout should not be visible inside the container:\n{}", out);
-    assert_eq!(std::fs::read_to_string(&protected).unwrap(), "protected",
-        "the protected file was modified");
+    let out = fx.workctl(&[
+        "work",
+        "--vendor",
+        "lister",
+        "--flow",
+        "impl",
+        "--feature",
+        "probe",
+        "--forge",
+        forgectl().to_str().unwrap(),
+        "--timeout",
+        "120",
+    ]);
+    assert!(
+        out.contains("ABSENT") || out.contains("No such file"),
+        "the main checkout should not be visible inside the container:\n{}",
+        out
+    );
+    assert_eq!(
+        std::fs::read_to_string(&protected).unwrap(),
+        "protected",
+        "the protected file was modified"
+    );
 }

@@ -1,4 +1,4 @@
-use crate::types::{Flow, FlowStep, FlowBranch, FlowExpect};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep};
 use serde::Deserialize;
 use std::str::FromStr;
 
@@ -39,15 +39,22 @@ impl TryFrom<FlowYaml> for Flow {
     type Error = String;
 
     fn try_from(yaml: FlowYaml) -> Result<Self, Self::Error> {
-        let steps: Result<Vec<FlowStep>, _> = yaml.steps.into_iter()
+        let steps: Result<Vec<FlowStep>, _> = yaml
+            .steps
+            .into_iter()
             .map(|s| {
                 let expect = FlowExpect::from_str(&s.expect)?;
                 Ok::<FlowStep, String>(FlowStep {
                     id: s.id,
                     prompt: s.prompt,
                     expect,
-                    branches: s.branches.into_iter()
-                        .map(|b| FlowBranch { condition: b.condition, goto: b.goto })
+                    branches: s
+                        .branches
+                        .into_iter()
+                        .map(|b| FlowBranch {
+                            condition: b.condition,
+                            goto: b.goto,
+                        })
                         .collect(),
                     default: s.default,
                     output: s.output,
@@ -55,13 +62,17 @@ impl TryFrom<FlowYaml> for Flow {
             })
             .collect();
 
-        Ok(Flow { name: yaml.name, steps: steps?, vendor: yaml.vendor })
+        Ok(Flow {
+            name: yaml.name,
+            steps: steps?,
+            vendor: yaml.vendor,
+        })
     }
 }
 
 pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
-    let parsed: FlowYaml = serde_yaml::from_str(yaml_text)
-        .map_err(|e| format!("YAML parse error: {}", e))?;
+    let parsed: FlowYaml =
+        serde_yaml::from_str(yaml_text).map_err(|e| format!("YAML parse error: {}", e))?;
 
     if parsed.steps.is_empty() {
         return Err("Flow must have at least one step".to_string());
@@ -78,15 +89,76 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     for step in &parsed.steps {
         for branch in &step.branches {
             if !step_ids.contains(branch.goto.as_str()) {
-                return Err(format!("Step '{}' branch goto references unknown step: {}", step.id, branch.goto));
+                return Err(format!(
+                    "Step '{}' branch goto references unknown step: {}",
+                    step.id, branch.goto
+                ));
             }
         }
         if let Some(ref default) = step.default {
             if !step_ids.contains(default.as_str()) {
-                return Err(format!("Step '{}' default references unknown step: {}", step.id, default));
+                return Err(format!(
+                    "Step '{}' default references unknown step: {}",
+                    step.id, default
+                ));
             }
         }
     }
 
     parsed.try_into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_minimal_single_step_flow() {
+        let flow = parse_flow_yaml("name: test\nsteps:\n  - id: a\n    prompt: hello\n").unwrap();
+        assert_eq!(flow.name, "test");
+        assert_eq!(flow.steps.len(), 1);
+        assert_eq!(flow.steps[0].id, "a");
+        assert_eq!(flow.steps[0].expect, FlowExpect::Text);
+    }
+
+    #[test]
+    fn rejects_a_flow_with_no_steps() {
+        let err = parse_flow_yaml("name: empty\nsteps: []\n").unwrap_err();
+        assert!(err.contains("at least one step"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_duplicate_step_ids() {
+        let yaml = "name: dup\nsteps:\n  - id: a\n    prompt: x\n  - id: a\n    prompt: y\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("Duplicate step ID: a"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_a_branch_goto_to_an_unknown_step() {
+        let yaml = "name: badgoto\nsteps:\n  - id: a\n    prompt: x\n    branches:\n      - condition: '.ok == true'\n        goto: nowhere\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("unknown step: nowhere"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_a_default_pointing_at_an_unknown_step() {
+        let yaml = "name: baddefault\nsteps:\n  - id: a\n    prompt: x\n    default: nowhere\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("unknown step: nowhere"), "{}", err);
+    }
+
+    #[test]
+    fn accepts_a_branch_goto_that_matches_a_real_step() {
+        let yaml = "name: ok\nsteps:\n  - id: a\n    prompt: x\n    branches:\n      - condition: '.ok == true'\n        goto: b\n  - id: b\n    prompt: y\n";
+        let flow = parse_flow_yaml(yaml).unwrap();
+        assert_eq!(flow.steps[0].branches[0].goto, "b");
+    }
+
+    #[test]
+    fn parses_json_expect() {
+        let flow = parse_flow_yaml("name: t\nsteps:\n  - id: a\n    prompt: x\n    expect: json\n")
+            .unwrap();
+        assert_eq!(flow.steps[0].expect, FlowExpect::Json);
+    }
 }

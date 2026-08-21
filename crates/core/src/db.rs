@@ -5,14 +5,14 @@ use std::path::Path;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::model::{FeatureStatus, FeatureKind, GateVerdict};
-use crate::types::{
-    Feature, Group, GroupChild, SelectRecord, RegisteredFlow, FlowExecution, FlowStep,
-    FlowVersion, VersionStatus, VersionOrigin, FeedbackOutcome, HumanFeedback,
-    Budget, Spend, HaltReason, SpinCheckConfig,
-    RegisteredVendor, PromptDelivery, VendorOutput, SandboxConfig,
-};
 use crate::dag;
+use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
+use crate::types::{
+    Budget, Feature, FeedbackOutcome, FlowExecution, FlowStep, FlowVersion, Group, GroupChild,
+    HaltReason, HumanFeedback, NewVersionMeta, PromptDelivery, RegisteredFlow, RegisteredVendor,
+    SandboxConfig, SelectRecord, Spend, SpinCheckConfig, VendorOutput, VersionOrigin,
+    VersionStatus,
+};
 
 /// Marks a file as a forge database. Present so a file written before schema
 /// versioning is recognised as legacy rather than decoded as garbage.
@@ -32,8 +32,11 @@ type FileStamp = (u128, u64);
 
 fn stamp_of(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?
-        .duration_since(std::time::UNIX_EPOCH).ok()?
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
         .as_nanos();
     Some((modified, meta.len()))
 }
@@ -75,7 +78,9 @@ pub struct Database {
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 /// Governance/rewrite-target settings for a new flow execution. All optional —
@@ -96,7 +101,11 @@ impl Database {
     }
 
     pub fn effective_default_branch(&self) -> &str {
-        if self.default_branch.is_empty() { "main" } else { &self.default_branch }
+        if self.default_branch.is_empty() {
+            "main"
+        } else {
+            &self.default_branch
+        }
     }
 
     pub fn add_feature(&mut self, feature: Feature) {
@@ -172,7 +181,9 @@ impl Database {
 
     pub fn remove_child_group(&mut self, parent_id: &str, child_id: &str) {
         if let Some(parent) = self.groups.get_mut(parent_id) {
-            parent.children.retain(|c| c != &GroupChild::Group(child_id.to_string()));
+            parent
+                .children
+                .retain(|c| c != &GroupChild::Group(child_id.to_string()));
         }
     }
 
@@ -218,15 +229,25 @@ impl Database {
         let start = SCHEMA_MAGIC.len();
         let end = start + 4;
         if bytes.len() < end {
-            return Err(format!("{} is truncated: no schema version", path.display()));
+            return Err(format!(
+                "{} is truncated: no schema version",
+                path.display()
+            ));
         }
-        let version = u32::from_le_bytes([bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]]);
+        let version = u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]);
         match version.cmp(&SCHEMA_VERSION) {
             std::cmp::Ordering::Equal => Ok(&bytes[end..]),
             std::cmp::Ordering::Greater => Err(format!(
                 "{} is schema v{}, but this forgectl only understands v{}. \
                  Upgrade forgectl.",
-                path.display(), version, SCHEMA_VERSION
+                path.display(),
+                version,
+                SCHEMA_VERSION
             )),
             // No migrations exist yet. When one is added, dispatch on `version`
             // here rather than refusing.
@@ -234,7 +255,11 @@ impl Database {
                 "{} is schema v{}, but this forgectl expects v{}, and no migration \
                  from v{} exists. Recreate the database, or use a forgectl built \
                  for v{}.",
-                path.display(), version, SCHEMA_VERSION, version, version
+                path.display(),
+                version,
+                SCHEMA_VERSION,
+                version,
+                version
             )),
         }
     }
@@ -262,8 +287,7 @@ impl Database {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SCHEMA_MAGIC);
         bytes.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
-        let payload =
-            bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
+        let payload = bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
         bytes.extend_from_slice(&payload);
         {
             let mut f = std::fs::File::create(&tmp)
@@ -307,7 +331,9 @@ impl Database {
     pub fn validate_group(&self, group_id: &str) -> Vec<String> {
         let mut errs = Vec::new();
         match self.groups.get(group_id) {
-            None => { errs.push(format!("group '{}' not found", group_id)); }
+            None => {
+                errs.push(format!("group '{}' not found", group_id));
+            }
             Some(g) => {
                 if g.goal.is_empty() {
                     errs.push("missing goal".to_string());
@@ -344,9 +370,11 @@ impl Database {
 
     pub fn feature_deps_closed(&self, feature_id: &str) -> bool {
         self.features.get(feature_id).is_some_and(|f| {
-            f.dependencies
-                .iter()
-                .all(|dep_id| self.features.get(dep_id).is_some_and(|d| d.status.is_done()))
+            f.dependencies.iter().all(|dep_id| {
+                self.features
+                    .get(dep_id)
+                    .is_some_and(|d| d.status.is_done())
+            })
         })
     }
 
@@ -377,18 +405,41 @@ impl Database {
     }
 
     pub fn select_next(&self, caller: Option<&str>, now: u64) -> Option<String> {
-        dag::select_next(&self.features, &self.groups, &self.select_history, caller, now)
+        dag::select_next(
+            &self.features,
+            &self.groups,
+            &self.select_history,
+            caller,
+            now,
+        )
     }
 
-    pub fn select_batch(&self, caller: Option<&str>, now: u64, max_speculative: usize) -> Vec<String> {
-        dag::select_batch(&self.features, &self.groups, &self.select_history, caller, now, max_speculative)
+    pub fn select_batch(
+        &self,
+        caller: Option<&str>,
+        now: u64,
+        max_speculative: usize,
+    ) -> Vec<String> {
+        dag::select_batch(
+            &self.features,
+            &self.groups,
+            &self.select_history,
+            caller,
+            now,
+            max_speculative,
+        )
     }
 
     pub fn record_select(&mut self, feature_id: &str) {
-        let sha = self.features.get(feature_id)
+        let sha = self
+            .features
+            .get(feature_id)
             .and_then(|f| f.branch_sha.clone())
             .unwrap_or_default();
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         self.select_history.push(SelectRecord {
             feature_id: feature_id.to_string(),
             branch_sha: sha,
@@ -402,7 +453,9 @@ impl Database {
     }
 
     pub fn is_spinning(&self, feature_id: &str, threshold: usize) -> bool {
-        let recent: Vec<&SelectRecord> = self.select_history.iter()
+        let recent: Vec<&SelectRecord> = self
+            .select_history
+            .iter()
             .rev()
             .filter(|r| r.feature_id == feature_id)
             .take(threshold)
@@ -415,11 +468,17 @@ impl Database {
     }
 
     pub fn remediation_attempts(&self, feature_id: &str) -> u32 {
-        self.remediation_attempts.get(feature_id).copied().unwrap_or(0)
+        self.remediation_attempts
+            .get(feature_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn record_remediation(&mut self, feature_id: &str) -> u32 {
-        let attempts = self.remediation_attempts.entry(feature_id.to_string()).or_insert(0);
+        let attempts = self
+            .remediation_attempts
+            .entry(feature_id.to_string())
+            .or_insert(0);
         *attempts += 1;
         *attempts
     }
@@ -431,7 +490,9 @@ impl Database {
     pub fn validate_feature(&self, feature_id: &str) -> Vec<String> {
         let mut errs = Vec::new();
         match self.features.get(feature_id) {
-            None => { errs.push(format!("feature '{}' not found", feature_id)); }
+            None => {
+                errs.push(format!("feature '{}' not found", feature_id));
+            }
             Some(f) => {
                 if f.risk == 0 || f.risk > 10 {
                     errs.push(format!("risk {} out of range 1-10", f.risk));
@@ -471,7 +532,12 @@ impl Database {
 
     pub fn bump_to_soonest(&mut self, feature_id: &str) -> Result<String, String> {
         let target_group = dag::bump_to_soonest(&self.features, &self.groups, feature_id)
-            .ok_or_else(|| format!("{}: no sooner group available (deps not closed or already in earliest)", feature_id))?;
+            .ok_or_else(|| {
+                format!(
+                    "{}: no sooner group available (deps not closed or already in earliest)",
+                    feature_id
+                )
+            })?;
         let fid = feature_id.to_string();
         let gid = target_group.clone();
         let child = GroupChild::Feature(fid.clone());
@@ -487,7 +553,9 @@ impl Database {
     }
 
     pub fn bump_now(&mut self, feature_id: &str) -> Result<String, String> {
-        let f = self.features.get_mut(feature_id)
+        let f = self
+            .features
+            .get_mut(feature_id)
             .ok_or_else(|| format!("feature {} not found", feature_id))?;
         if f.status.is_done() {
             return Err(format!("{}: already done", feature_id));
@@ -539,11 +607,16 @@ impl Database {
             ci_output: None,
         };
         self.add_feature(feature);
-        Ok(format!("adhoc feature {} created (branch: {})", feature_id, branch_name))
+        Ok(format!(
+            "adhoc feature {} created (branch: {})",
+            feature_id, branch_name
+        ))
     }
 
     pub fn adhoc_integrate(&mut self, feature_id: &str, group_id: &str) -> Result<String, String> {
-        let f = self.features.get(feature_id)
+        let f = self
+            .features
+            .get(feature_id)
             .ok_or_else(|| format!("feature {} not found", feature_id))?;
         if !f.adhoc {
             return Err(format!("{}: not an adhoc feature", feature_id));
@@ -578,8 +651,26 @@ impl Database {
     /// `vendor` is the flow's own default vendor override (used when another
     /// flow nest-runs this one via `@skill:<id>`); `None` means "inherit
     /// whatever vendor the referencing execution is already using".
-    pub fn register_flow(&mut self, id: &str, name: &str, vendor: Option<String>, raw_yaml: &str, steps: Vec<FlowStep>) -> u32 {
-        let version = self.flow_apply_version(id, name, raw_yaml, steps, VersionStatus::Live, VersionOrigin::Human, None)
+    pub fn register_flow(
+        &mut self,
+        id: &str,
+        name: &str,
+        vendor: Option<String>,
+        raw_yaml: &str,
+        steps: Vec<FlowStep>,
+    ) -> u32 {
+        let version = self
+            .flow_apply_version(
+                id,
+                name,
+                raw_yaml,
+                steps,
+                NewVersionMeta {
+                    status: VersionStatus::Live,
+                    origin: VersionOrigin::Human,
+                    note: None,
+                },
+            )
             .expect("registering a flow can never fail the way a rewrite proposal can");
         if let Some(flow) = self.flows.get_mut(id) {
             flow.vendor = vendor;
@@ -598,26 +689,42 @@ impl Database {
     /// A `Pending` version for an id that doesn't exist yet is rejected — a
     /// rewrite can only revise a flow that's already registered, never invent
     /// one.
-    pub fn flow_apply_version(&mut self, id: &str, name: &str, raw_yaml: &str,
-        steps: Vec<FlowStep>, status: VersionStatus, origin: VersionOrigin,
-        note: Option<String>) -> Result<u32, String> {
+    pub fn flow_apply_version(
+        &mut self,
+        id: &str,
+        name: &str,
+        raw_yaml: &str,
+        steps: Vec<FlowStep>,
+        meta: NewVersionMeta,
+    ) -> Result<u32, String> {
+        let NewVersionMeta {
+            status,
+            origin,
+            note,
+        } = meta;
         if status != VersionStatus::Live && !self.flows.contains_key(id) {
-            return Err(format!("flow {} not found; a draft can only revise an existing flow", id));
+            return Err(format!(
+                "flow {} not found; a draft can only revise an existing flow",
+                id
+            ));
         }
         let now = now_secs();
-        let flow = self.flows.entry(id.to_string()).or_insert_with(|| RegisteredFlow {
-            id: id.to_string(),
-            name: name.to_string(),
-            steps: Vec::new(),
-            description: String::new(),
-            tags: Vec::new(),
-            vendor: None,
-            raw_yaml: String::new(),
-            live_version: 0,
-            versions: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        });
+        let flow = self
+            .flows
+            .entry(id.to_string())
+            .or_insert_with(|| RegisteredFlow {
+                id: id.to_string(),
+                name: name.to_string(),
+                steps: Vec::new(),
+                description: String::new(),
+                tags: Vec::new(),
+                vendor: None,
+                raw_yaml: String::new(),
+                live_version: 0,
+                versions: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            });
         let version = flow.versions.iter().map(|v| v.version).max().unwrap_or(0) + 1;
         flow.versions.push(FlowVersion {
             version,
@@ -647,7 +754,10 @@ impl Database {
     /// denormalized fields from it. Shared primitive behind promote/rollback —
     /// they differ only in which source status they accept.
     fn flow_set_live(&mut self, id: &str, version: u32) -> Result<String, String> {
-        let flow = self.flows.get_mut(id).ok_or_else(|| format!("flow {} not found", id))?;
+        let flow = self
+            .flows
+            .get_mut(id)
+            .ok_or_else(|| format!("flow {} not found", id))?;
         let Some(target) = flow.versions.iter().find(|v| v.version == version).cloned() else {
             return Err(format!("flow {} has no version {}", id, version));
         };
@@ -672,12 +782,18 @@ impl Database {
     /// `Pending` so an already-live or superseded version can't be
     /// "re-approved" by mistake.
     pub fn flow_promote(&mut self, id: &str, version: u32) -> Result<String, String> {
-        let flow = self.flows.get(id).ok_or_else(|| format!("flow {} not found", id))?;
+        let flow = self
+            .flows
+            .get(id)
+            .ok_or_else(|| format!("flow {} not found", id))?;
         let Some(target) = flow.versions.iter().find(|v| v.version == version) else {
             return Err(format!("flow {} has no version {}", id, version));
         };
         if target.status != VersionStatus::Pending {
-            return Err(format!("flow {} version {} is not pending (status: {:?})", id, version, target.status));
+            return Err(format!(
+                "flow {} version {} is not pending (status: {:?})",
+                id, version, target.status
+            ));
         }
         self.flow_set_live(id, version)
     }
@@ -686,13 +802,18 @@ impl Database {
     /// `flow_promote` instead); rolling back to the version that's already
     /// live is a harmless no-op.
     pub fn flow_rollback(&mut self, id: &str, version: u32) -> Result<String, String> {
-        let flow = self.flows.get(id).ok_or_else(|| format!("flow {} not found", id))?;
+        let flow = self
+            .flows
+            .get(id)
+            .ok_or_else(|| format!("flow {} not found", id))?;
         let Some(target) = flow.versions.iter().find(|v| v.version == version) else {
             return Err(format!("flow {} has no version {}", id, version));
         };
         match target.status {
             VersionStatus::Pending => Err(format!(
-                "flow {} version {} is pending, not previously live — use `flow approve` instead", id, version)),
+                "flow {} version {} is pending, not previously live — use `flow approve` instead",
+                id, version
+            )),
             VersionStatus::Live => Ok(format!("flow {} version {} is already live", id, version)),
             VersionStatus::Superseded => self.flow_set_live(id, version),
         }
@@ -706,48 +827,69 @@ impl Database {
         self.flow_start_with_options(flow_id, StartOptions::default())
     }
 
-    pub fn flow_start_with_options(&mut self, flow_id: &str, opts: StartOptions) -> Result<String, String> {
-        let flow = self.flows.get(flow_id)
+    pub fn flow_start_with_options(
+        &mut self,
+        flow_id: &str,
+        opts: StartOptions,
+    ) -> Result<String, String> {
+        let flow = self
+            .flows
+            .get(flow_id)
             .ok_or_else(|| format!("flow {} not found", flow_id))?;
-        let start_step = flow.steps.first()
+        let start_step = flow
+            .steps
+            .first()
             .ok_or_else(|| format!("flow {} has no steps", flow_id))?;
         // A millisecond stamp alone collides: starting several executions in the
         // same millisecond — routine when a batch of features begins together —
         // produced one id, so each insert silently overwrote the last. Suffix
         // until the id is free.
         let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
         let mut exec_id = format!("{}-{}", flow_id, stamp);
         let mut suffix = 1;
         while self.flow_executions.contains_key(&exec_id) {
             exec_id = format!("{}-{}-{}", flow_id, stamp, suffix);
             suffix += 1;
         }
-        self.flow_executions.insert(exec_id.clone(), FlowExecution {
-            flow_id: flow_id.to_string(),
-            state: crate::types::FlowState {
-                current_step: start_step.id.clone(),
-                variables: HashMap::new(),
-                executed: Vec::new(),
-                done: false,
+        self.flow_executions.insert(
+            exec_id.clone(),
+            FlowExecution {
+                flow_id: flow_id.to_string(),
+                state: crate::types::FlowState {
+                    current_step: start_step.id.clone(),
+                    variables: HashMap::new(),
+                    executed: Vec::new(),
+                    done: false,
+                },
+                feedback: None,
+                budget: opts.budget,
+                spend: Spend::default(),
+                spin_check: opts.spin_check,
+                halted: None,
+                apply_to: opts.apply_to,
+                apply_var: opts.apply_var,
+                apply_draft: opts.apply_draft,
             },
-            feedback: None,
-            budget: opts.budget,
-            spend: Spend::default(),
-            spin_check: opts.spin_check,
-            halted: None,
-            apply_to: opts.apply_to,
-            apply_var: opts.apply_var,
-            apply_draft: opts.apply_draft,
-        });
+        );
         Ok(exec_id)
     }
 
     /// Record (overwriting any prior verdict) whether a human judges this
     /// execution to have succeeded. Deliberately not gated on `state.done` — a
     /// human watching the real world can flag a stalled or incomplete run too.
-    pub fn flow_record_feedback(&mut self, exec_id: &str, outcome: FeedbackOutcome, note: &str, recorded_by: Option<&str>) -> Result<String, String> {
-        let exec = self.flow_executions.get_mut(exec_id)
+    pub fn flow_record_feedback(
+        &mut self,
+        exec_id: &str,
+        outcome: FeedbackOutcome,
+        note: &str,
+        recorded_by: Option<&str>,
+    ) -> Result<String, String> {
+        let exec = self
+            .flow_executions
+            .get_mut(exec_id)
             .ok_or_else(|| format!("execution {} not found", exec_id))?;
         exec.feedback = Some(HumanFeedback {
             outcome,
@@ -760,7 +902,9 @@ impl Database {
 
     /// Executions of `flow_id` that carry feedback, oldest first.
     pub fn flow_feedback_for(&self, flow_id: &str) -> Vec<(&String, &FlowExecution)> {
-        let mut v: Vec<(&String, &FlowExecution)> = self.flow_executions.iter()
+        let mut v: Vec<(&String, &FlowExecution)> = self
+            .flow_executions
+            .iter()
             .filter(|(_, e)| e.flow_id == flow_id && e.feedback.is_some())
             .collect();
         v.sort_by_key(|(_, e)| e.feedback.as_ref().map(|f| f.recorded_at).unwrap_or(0));
@@ -775,15 +919,23 @@ impl Database {
         let Some(exec) = self.flow_executions.get(root_exec_id) else {
             return Err(format!("execution {} not found", root_exec_id));
         };
-        let Some(budget) = exec.budget else { return Ok(()) };
+        let Some(budget) = exec.budget else {
+            return Ok(());
+        };
         if let Some(max_tokens) = budget.max_tokens {
             if exec.spend.tokens >= max_tokens {
-                return Err(format!("budget exhausted: {} of {} tokens used", exec.spend.tokens, max_tokens));
+                return Err(format!(
+                    "budget exhausted: {} of {} tokens used",
+                    exec.spend.tokens, max_tokens
+                ));
             }
         }
         if let Some(max_usd) = budget.max_usd {
             if exec.spend.usd >= max_usd {
-                return Err(format!("budget exhausted: ${:.4} of ${:.4} used", exec.spend.usd, max_usd));
+                return Err(format!(
+                    "budget exhausted: ${:.4} of ${:.4} used",
+                    exec.spend.usd, max_usd
+                ));
             }
         }
         Ok(())
@@ -803,13 +955,24 @@ impl Database {
     }
 
     pub fn flow_current_prompt(&self, exec_id: &str) -> Result<String, String> {
-        let exec = self.flow_executions.get(exec_id)
+        let exec = self
+            .flow_executions
+            .get(exec_id)
             .ok_or_else(|| format!("execution {} not found", exec_id))?;
-        let flow = self.flows.get(&exec.flow_id)
+        let flow = self
+            .flows
+            .get(&exec.flow_id)
             .ok_or_else(|| format!("flow {} not found", exec.flow_id))?;
-        let step = flow.steps.iter()
+        let step = flow
+            .steps
+            .iter()
             .find(|s| s.id == exec.state.current_step)
-            .ok_or_else(|| format!("step {} not found in flow {}", exec.state.current_step, exec.flow_id))?;
+            .ok_or_else(|| {
+                format!(
+                    "step {} not found in flow {}",
+                    exec.state.current_step, exec.flow_id
+                )
+            })?;
 
         let mut prompt = step.prompt.clone();
         for (name, value) in &exec.state.variables {
@@ -819,8 +982,14 @@ impl Database {
         Ok(prompt)
     }
 
-    pub fn flow_advance(&mut self, exec_id: &str, response: &str) -> Result<Option<String>, String> {
-        let exec = self.flow_executions.get_mut(exec_id)
+    pub fn flow_advance(
+        &mut self,
+        exec_id: &str,
+        response: &str,
+    ) -> Result<Option<String>, String> {
+        let exec = self
+            .flow_executions
+            .get_mut(exec_id)
             .ok_or_else(|| format!("execution {} not found", exec_id))?;
         if exec.state.done {
             return Err("flow already done".to_string());
@@ -833,17 +1002,20 @@ impl Database {
             return Err(format!("flow halted ({:?}); cannot advance", reason));
         }
 
-        let flow = self.flows.get(&exec.flow_id)
+        let flow = self
+            .flows
+            .get(&exec.flow_id)
             .ok_or_else(|| format!("flow {} not found", exec.flow_id))?;
-        let step = flow.steps.iter()
+        let step = flow
+            .steps
+            .iter()
             .find(|s| s.id == exec.state.current_step)
             .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
 
         let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => {
-                Some(serde_json::from_str(response)
-                    .map_err(|e| format!("JSON parse error: {}", e))?)
-            }
+            crate::types::FlowExpect::Json => Some(
+                serde_json::from_str(response).map_err(|e| format!("JSON parse error: {}", e))?,
+            ),
             crate::types::FlowExpect::Text => None,
         };
 
@@ -851,13 +1023,19 @@ impl Database {
         let mut variables = Vec::new();
         if let Some(ref output_name) = step.output {
             let value = if let Some(ref json) = parsed {
-                json.as_str().map(|s| s.to_string())
-                    .unwrap_or_else(|| serde_json::to_string(json).unwrap_or_else(|_| response.to_string()))
+                json.as_str().map(|s| s.to_string()).unwrap_or_else(|| {
+                    serde_json::to_string(json).unwrap_or_else(|_| response.to_string())
+                })
             } else {
                 response.to_string()
             };
-            exec.state.variables.insert(output_name.clone(), value.clone());
-            variables.push(crate::types::FlowVariable { name: output_name.clone(), value });
+            exec.state
+                .variables
+                .insert(output_name.clone(), value.clone());
+            variables.push(crate::types::FlowVariable {
+                name: output_name.clone(),
+                value,
+            });
         }
 
         // Record execution
@@ -873,7 +1051,9 @@ impl Database {
             crate::dag::evaluate_condition_on(json, &step.branches)
                 .or_else(|| step.default.as_ref().cloned())
         } else {
-            step.default.as_ref().cloned()
+            step.default
+                .as_ref()
+                .cloned()
                 .or_else(|| step.branches.first().map(|b| b.goto.clone()))
         };
 
@@ -891,8 +1071,12 @@ impl Database {
         }
     }
 
-    pub fn flow_list_executions(&self, flow_id: &str) -> Vec<(&String, &crate::types::FlowExecution)> {
-        self.flow_executions.iter()
+    pub fn flow_list_executions(
+        &self,
+        flow_id: &str,
+    ) -> Vec<(&String, &crate::types::FlowExecution)> {
+        self.flow_executions
+            .iter()
             .filter(|(_, exec)| exec.flow_id == flow_id)
             .collect()
     }
@@ -925,10 +1109,14 @@ impl Database {
         let mut rest = prompt;
         while let Some(pos) = rest.find(PREFIX) {
             let after = &rest[pos + PREFIX.len()..];
-            let end = after.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            let end = after
+                .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
                 .unwrap_or(after.len());
             let id = &after[..end];
-            if !id.is_empty() && self.flows.contains_key(id) && !ids.iter().any(|i: &String| i == id) {
+            if !id.is_empty()
+                && self.flows.contains_key(id)
+                && !ids.iter().any(|i: &String| i == id)
+            {
                 ids.push(id.to_string());
             }
             rest = &after[end..];
@@ -950,27 +1138,28 @@ impl Database {
         if self.vendors.contains_key(id) {
             return Err(format!("vendor {} already exists", id));
         }
-        if prompt_delivery == PromptDelivery::Arg
-            && !args.iter().any(|a| a.contains("{prompt}"))
-        {
+        if prompt_delivery == PromptDelivery::Arg && !args.iter().any(|a| a.contains("{prompt}")) {
             return Err(
                 "arg delivery needs a {prompt} placeholder in --args (or use --prompt-via stdin)"
                     .to_string(),
             );
         }
         let now = now_secs();
-        self.vendors.insert(id.to_string(), RegisteredVendor {
-            id: id.to_string(),
-            binary: binary.to_string(),
-            args,
-            prompt_delivery,
-            output,
-            error_field,
-            usage_tokens_field: None,
-            usage_cost_field: None,
-            created_at: now,
-            updated_at: now,
-        });
+        self.vendors.insert(
+            id.to_string(),
+            RegisteredVendor {
+                id: id.to_string(),
+                binary: binary.to_string(),
+                args,
+                prompt_delivery,
+                output,
+                error_field,
+                usage_tokens_field: None,
+                usage_cost_field: None,
+                created_at: now,
+                updated_at: now,
+            },
+        );
         Ok(format!("vendor {} registered", id))
     }
 
@@ -978,8 +1167,16 @@ impl Database {
     /// `flow_check_budget`/`flow_record_spend` can track spend for this
     /// vendor. Separate from `vendor_register` so existing registrations
     /// (including every built-in preset) don't need to change shape.
-    pub fn vendor_set_usage_fields(&mut self, id: &str, tokens_field: Option<String>, cost_field: Option<String>) -> Result<String, String> {
-        let vendor = self.vendors.get_mut(id).ok_or_else(|| format!("vendor {} not found", id))?;
+    pub fn vendor_set_usage_fields(
+        &mut self,
+        id: &str,
+        tokens_field: Option<String>,
+        cost_field: Option<String>,
+    ) -> Result<String, String> {
+        let vendor = self
+            .vendors
+            .get_mut(id)
+            .ok_or_else(|| format!("vendor {} not found", id))?;
         vendor.usage_tokens_field = tokens_field;
         vendor.usage_cost_field = cost_field;
         vendor.updated_at = now_secs();
@@ -1003,7 +1200,6 @@ impl Database {
             Err(format!("vendor {} not found", id))
         }
     }
-
 
     // --- Audit (pure, no I/O) ---
 
@@ -1030,7 +1226,10 @@ impl Database {
 
         let r = crate::git_cmd("git", &["rev-parse", "--verify", &branch]);
         if !r.exit_ok {
-            return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
+            return Ok(format!(
+                "{}: branch '{}' does not exist",
+                feature_id, branch
+            ));
         }
 
         let sha = crate::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
@@ -1049,7 +1248,12 @@ impl Database {
 
         Ok(format!(
             "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
-            feature_id, branch, &sha[..8], merged, ahead, mergeable
+            feature_id,
+            branch,
+            &sha[..8],
+            merged,
+            ahead,
+            mergeable
         ))
     }
 
@@ -1062,7 +1266,10 @@ impl Database {
 
         let r = crate::git_cmd("git", &["rev-parse", "--verify", &branch]);
         if !r.exit_ok {
-            return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
+            return Ok(format!(
+                "{}: branch '{}' does not exist",
+                feature_id, branch
+            ));
         }
 
         let r = crate::git_cmd("git", &["checkout", &branch]);
@@ -1115,7 +1322,12 @@ impl Database {
         f.review_verdict = verdict;
         f.review_head_sha = Some(sha.clone());
 
-        Ok(format!("{}: review={} sha={}", feature_id, verdict, &sha[..8]))
+        Ok(format!(
+            "{}: review={} sha={}",
+            feature_id,
+            verdict,
+            &sha[..8]
+        ))
     }
 
     pub fn sync_all_feature(&mut self, feature_id: &str) -> Vec<String> {
@@ -1193,8 +1405,14 @@ pub(crate) fn run_ci_suite() -> CiResult {
     let tests_collected = if check.exit_ok {
         let test_r = git_cmd("cargo", &["test", "--", "--list"]);
         if test_r.exit_ok {
-            test_r.stdout.lines().filter(|l| l.contains("test result:"))
-                .filter_map(|l| l.split_whitespace().find(|w| w.chars().all(|c| c.is_ascii_digit())))
+            test_r
+                .stdout
+                .lines()
+                .filter(|l| l.contains("test result:"))
+                .filter_map(|l| {
+                    l.split_whitespace()
+                        .find(|w| w.chars().all(|c| c.is_ascii_digit()))
+                })
                 .next()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0)
@@ -1207,9 +1425,14 @@ pub(crate) fn run_ci_suite() -> CiResult {
 
     let test_r = git_cmd("cargo", &["test"]);
     let tests_executed: u32 = if test_r.exit_ok {
-        test_r.stdout.lines()
+        test_r
+            .stdout
+            .lines()
             .filter(|l| l.contains("test result:"))
-            .filter_map(|l| l.split_whitespace().find(|w| w.chars().all(|c| c.is_ascii_digit())))
+            .filter_map(|l| {
+                l.split_whitespace()
+                    .find(|w| w.chars().all(|c| c.is_ascii_digit()))
+            })
             .next()
             .and_then(|n| n.parse().ok())
             .unwrap_or(0)
@@ -1242,25 +1465,50 @@ mod tests {
 
     fn make_feature(id: &str) -> Feature {
         Feature {
-            id: id.to_string(), problem: format!("problem {}", id),
-            branch_name: format!("feature/{}", id), status: FeatureStatus::Proposed,
-            acceptance_criteria: vec!["crit 1".to_string()], test_plan: vec!["test 1".to_string()],
-            agent_handoff: "do stuff".to_string(), dependencies: Vec::new(), parallel_safe: false,
-            parallel_group: None, kind: FeatureKind::Feature, risk: 5,
-            expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
-            branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-            review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
+            id: id.to_string(),
+            problem: format!("problem {}", id),
+            branch_name: format!("feature/{}", id),
+            status: FeatureStatus::Proposed,
+            acceptance_criteria: vec!["crit 1".to_string()],
+            test_plan: vec!["test 1".to_string()],
+            agent_handoff: "do stuff".to_string(),
+            dependencies: Vec::new(),
+            parallel_safe: false,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 5,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+            ci_output: None,
         }
     }
 
     fn make_group(id: &str) -> Group {
         Group {
-            id: id.to_string(), name: format!("Group {}", id), goal: format!("goal {}", id),
-            children: Vec::new(), depends_on: Vec::new(),
+            id: id.to_string(),
+            name: format!("Group {}", id),
+            goal: format!("goal {}", id),
+            children: Vec::new(),
+            depends_on: Vec::new(),
             completion: crate::types::CompletionRule::AllChildrenDone,
-            parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
+            parallelizable: true,
+            serialization_reason: None,
+            parallel_groups: Vec::new(),
             scout_feature_id: None,
         }
     }
@@ -1295,7 +1543,15 @@ mod tests {
 
     #[test]
     fn status_parse_roundtrip() {
-        for s in &["proposed", "specced", "wontfix", "in-progress", "coded", "qa", "merged"] {
+        for s in &[
+            "proposed",
+            "specced",
+            "wontfix",
+            "in-progress",
+            "coded",
+            "qa",
+            "merged",
+        ] {
             let parsed: FeatureStatus = s.parse().unwrap();
             assert_eq!(parsed.to_string(), *s);
         }
@@ -1308,24 +1564,54 @@ mod tests {
 
     #[test]
     fn valid_forward_transitions() {
-        assert!(Database::status_transition_valid(FeatureStatus::Proposed, FeatureStatus::Specced));
-        assert!(Database::status_transition_valid(FeatureStatus::Specced, FeatureStatus::InProgress));
-        assert!(Database::status_transition_valid(FeatureStatus::InProgress, FeatureStatus::Coded));
-        assert!(Database::status_transition_valid(FeatureStatus::Coded, FeatureStatus::Qa));
-        assert!(Database::status_transition_valid(FeatureStatus::Qa, FeatureStatus::Merged));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Proposed,
+            FeatureStatus::Specced
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Specced,
+            FeatureStatus::InProgress
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::InProgress,
+            FeatureStatus::Coded
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Coded,
+            FeatureStatus::Qa
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Qa,
+            FeatureStatus::Merged
+        ));
     }
 
     #[test]
     fn backward_transitions_rejected() {
-        assert!(!Database::status_transition_valid(FeatureStatus::Merged, FeatureStatus::Proposed));
-        assert!(!Database::status_transition_valid(FeatureStatus::Qa, FeatureStatus::Coded));
-        assert!(!Database::status_transition_valid(FeatureStatus::Coded, FeatureStatus::Specced));
+        assert!(!Database::status_transition_valid(
+            FeatureStatus::Merged,
+            FeatureStatus::Proposed
+        ));
+        assert!(!Database::status_transition_valid(
+            FeatureStatus::Qa,
+            FeatureStatus::Coded
+        ));
+        assert!(!Database::status_transition_valid(
+            FeatureStatus::Coded,
+            FeatureStatus::Specced
+        ));
     }
 
     #[test]
     fn wontfix_allowed_from_any() {
-        assert!(Database::status_transition_valid(FeatureStatus::Proposed, FeatureStatus::Wontfix));
-        assert!(Database::status_transition_valid(FeatureStatus::Qa, FeatureStatus::Wontfix));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Proposed,
+            FeatureStatus::Wontfix
+        ));
+        assert!(Database::status_transition_valid(
+            FeatureStatus::Qa,
+            FeatureStatus::Wontfix
+        ));
     }
 
     // --- Feature dependencies ---
@@ -1340,8 +1626,12 @@ mod tests {
     #[test]
     fn feature_deps_closed_all_done() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut b = make_feature("b"); b.dependencies = vec!["a".to_string()]; db.add_feature(b);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
         assert!(db.feature_deps_closed("b"));
     }
 
@@ -1349,16 +1639,24 @@ mod tests {
     fn feature_deps_closed_one_open() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut b = make_feature("b"); b.dependencies = vec!["a".to_string()]; db.add_feature(b);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
         assert!(!db.feature_deps_closed("b"));
     }
 
     #[test]
     fn feature_deps_closed_transitive() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut b = make_feature("b"); b.dependencies = vec!["a".to_string()]; db.add_feature(b);
-        let mut c = make_feature("c"); c.dependencies = vec!["b".to_string()]; db.add_feature(c);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        let mut c = make_feature("c");
+        c.dependencies = vec!["b".to_string()];
+        db.add_feature(c);
         assert!(!db.feature_deps_closed("c"));
         db.features.get_mut("b").unwrap().status = FeatureStatus::Wontfix;
         assert!(db.feature_deps_closed("c"));
@@ -1367,7 +1665,9 @@ mod tests {
     #[test]
     fn feature_deps_closed_missing_dep() {
         let mut db = Database::new();
-        let mut b = make_feature("b"); b.dependencies = vec!["nonexistent".to_string()]; db.add_feature(b);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["nonexistent".to_string()];
+        db.add_feature(b);
         assert!(!db.feature_deps_closed("b"));
     }
 
@@ -1376,7 +1676,8 @@ mod tests {
     #[test]
     fn no_cycle_direct() {
         let mut db = Database::new();
-        db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
         assert!(!db.has_cycle("a", "b"));
     }
 
@@ -1390,8 +1691,12 @@ mod tests {
     #[test]
     fn cycle_indirect() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.dependencies = vec!["b".to_string()]; db.add_feature(a);
-        let mut b = make_feature("b"); b.dependencies = vec!["c".to_string()]; db.add_feature(b);
+        let mut a = make_feature("a");
+        a.dependencies = vec!["b".to_string()];
+        db.add_feature(a);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["c".to_string()];
+        db.add_feature(b);
         db.add_feature(make_feature("c"));
         assert!(db.has_cycle("c", "a"));
     }
@@ -1400,32 +1705,48 @@ mod tests {
 
     #[test]
     fn group_complete_empty() {
-        let mut db = Database::new(); db.add_group(make_group("p1"));
+        let mut db = Database::new();
+        db.add_group(make_group("p1"));
         assert!(db.group_complete("p1"));
     }
 
     #[test]
     fn group_complete_all_done() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p = make_group("p1");
+        p.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p);
         assert!(db.group_complete("p1"));
     }
 
     #[test]
     fn group_complete_one_open() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
         db.add_feature(make_feature("b"));
-        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string()), GroupChild::Feature("b".to_string())]; db.add_group(p);
+        let mut p = make_group("p1");
+        p.children = vec![
+            GroupChild::Feature("a".to_string()),
+            GroupChild::Feature("b".to_string()),
+        ];
+        db.add_group(p);
         assert!(!db.group_complete("p1"));
     }
 
     #[test]
     fn group_complete_wontfix_counts() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Wontfix; db.add_feature(a);
-        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Wontfix;
+        db.add_feature(a);
+        let mut p = make_group("p1");
+        p.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p);
         assert!(db.group_complete("p1"));
     }
 
@@ -1439,7 +1760,8 @@ mod tests {
 
     #[test]
     fn group_blocked_no_deps() {
-        let mut db = Database::new(); db.add_group(make_group("p1"));
+        let mut db = Database::new();
+        db.add_group(make_group("p1"));
         assert!(db.group_blocked("p1").is_empty());
     }
 
@@ -1447,28 +1769,46 @@ mod tests {
     fn group_blocked_dep_not_complete() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
-        let mut p2 = make_group("p2"); p2.depends_on = vec!["p1".to_string()]; db.add_group(p2);
+        let mut p1 = make_group("p1");
+        p1.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p1);
+        let mut p2 = make_group("p2");
+        p2.depends_on = vec!["p1".to_string()];
+        db.add_group(p2);
         assert_eq!(db.group_blocked("p2"), vec!["p1"]);
     }
 
     #[test]
     fn group_blocked_dep_complete() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
-        let mut p2 = make_group("p2"); p2.depends_on = vec!["p1".to_string()]; db.add_group(p2);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p1 = make_group("p1");
+        p1.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p1);
+        let mut p2 = make_group("p2");
+        p2.depends_on = vec!["p1".to_string()];
+        db.add_group(p2);
         assert!(db.group_blocked("p2").is_empty());
     }
 
     #[test]
     fn group_blocked_multiple_deps() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p1 = make_group("p1");
+        p1.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p1);
         db.add_feature(make_feature("x"));
-        let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("x".to_string())]; db.add_group(p2);
-        let mut p3 = make_group("p3"); p3.depends_on = vec!["p1".to_string(), "p2".to_string()]; db.add_group(p3);
+        let mut p2 = make_group("p2");
+        p2.children = vec![GroupChild::Feature("x".to_string())];
+        db.add_group(p2);
+        let mut p3 = make_group("p3");
+        p3.depends_on = vec!["p1".to_string(), "p2".to_string()];
+        db.add_group(p3);
         assert_eq!(db.group_blocked("p3"), vec!["p2"]);
     }
 
@@ -1478,24 +1818,33 @@ mod tests {
     fn ready_features_none_when_deps_open() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut b = make_feature("b"); b.dependencies = vec!["a".to_string()]; db.add_feature(b);
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
         assert_eq!(db.ready_features(), vec!["a"]);
     }
 
     #[test]
     fn ready_features_excludes_done() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
         assert!(db.ready_features().is_empty());
     }
 
     #[test]
     fn ready_features_respects_phase_blocking() {
         let mut db = Database::new();
-        db.add_feature(make_feature("a")); db.add_feature(make_feature("x"));
-        let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("x".to_string())]; db.add_group(p2);
-        let mut p1 = make_group("p1"); p1.depends_on = vec!["p2".to_string()];
-        p1.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p1);
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("x"));
+        let mut p2 = make_group("p2");
+        p2.children = vec![GroupChild::Feature("x".to_string())];
+        db.add_group(p2);
+        let mut p1 = make_group("p1");
+        p1.depends_on = vec!["p2".to_string()];
+        p1.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p1);
         let ready = db.ready_features();
         assert!(!ready.contains(&"a".to_string()));
         assert!(ready.contains(&"x".to_string()));
@@ -1504,7 +1853,8 @@ mod tests {
     #[test]
     fn ready_features_includes_eligible() {
         let mut db = Database::new();
-        db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
         let ready = db.ready_features();
         assert!(ready.contains(&"a".to_string()));
         assert!(ready.contains(&"b".to_string()));
@@ -1520,14 +1870,17 @@ mod tests {
 
     #[test]
     fn merge_ready_clean() {
-        let mut db = Database::new(); db.add_feature(make_mergeable_feature("a"));
+        let mut db = Database::new();
+        db.add_feature(make_mergeable_feature("a"));
         assert!(db.check_merge_ready("a").is_empty());
     }
 
     #[test]
     fn merge_ready_already_done() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.status = FeatureStatus::Merged; db.add_feature(f);
+        let mut f = make_mergeable_feature("a");
+        f.status = FeatureStatus::Merged;
+        db.add_feature(f);
         assert_eq!(db.check_merge_ready("a"), vec!["already-done"]);
     }
 
@@ -1544,14 +1897,18 @@ mod tests {
     #[test]
     fn merge_ready_pr_not_mergeable() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.mergeable = false; db.add_feature(f);
+        let mut f = make_mergeable_feature("a");
+        f.mergeable = false;
+        db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"branch-not-mergeable"));
     }
 
     #[test]
     fn merge_ready_no_branch_not_mergeable_skipped() {
         let mut db = Database::new();
-        let mut f = make_mergeable_feature("a"); f.branch_sha = None; f.mergeable = false;
+        let mut f = make_mergeable_feature("a");
+        f.branch_sha = None;
+        f.mergeable = false;
         f.review_head_sha = None;
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
@@ -1564,7 +1921,8 @@ mod tests {
     fn merge_ready_tests_collected_but_none_executed_blocks() {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
-        f.ci_tests_collected = 12; f.ci_tests_executed = 0;
+        f.ci_tests_collected = 12;
+        f.ci_tests_executed = 0;
         db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"tests-did-not-execute"));
     }
@@ -1576,7 +1934,8 @@ mod tests {
     fn merge_ready_absent_test_counts_do_not_block() {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
-        f.ci_tests_collected = 0; f.ci_tests_executed = 0;
+        f.ci_tests_collected = 0;
+        f.ci_tests_executed = 0;
         db.add_feature(f);
         assert!(!db.check_merge_ready("a").contains(&"tests-did-not-execute"));
     }
@@ -1586,7 +1945,8 @@ mod tests {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
         f.branch_sha = None;
-        f.review_head_sha = None; db.add_feature(f);
+        f.review_head_sha = None;
+        db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"no-branch"));
     }
 
@@ -1599,12 +1959,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test.db");
         let mut db = Database::new();
-        let mut f = make_feature("auth"); f.status = FeatureStatus::Coded;
-        f.dependencies = vec!["scout".to_string()]; f.branch_sha = Some("abc123".to_string());
-        f.ci_checks_green = true; db.add_feature(f);
-        let mut p = make_group("foundation"); p.children = vec![GroupChild::Feature("auth".to_string())];
-        p.depends_on = vec!["setup".to_string()]; db.add_group(p);
-        let mut r = make_group("0.1.0"); r.children = vec![GroupChild::Group("foundation".to_string())];
+        let mut f = make_feature("auth");
+        f.status = FeatureStatus::Coded;
+        f.dependencies = vec!["scout".to_string()];
+        f.branch_sha = Some("abc123".to_string());
+        f.ci_checks_green = true;
+        db.add_feature(f);
+        let mut p = make_group("foundation");
+        p.children = vec![GroupChild::Feature("auth".to_string())];
+        p.depends_on = vec!["setup".to_string()];
+        db.add_group(p);
+        let mut r = make_group("0.1.0");
+        r.children = vec![GroupChild::Group("foundation".to_string())];
         db.add_group(r);
         db.save(&db_path).unwrap();
         let loaded = Database::load(&db_path).unwrap();
@@ -1627,14 +1993,20 @@ mod tests {
     #[test]
     fn flow_start_gives_every_execution_a_distinct_id() {
         let mut db = Database::new();
-        db.register_flow("f", "f", None, "name: f\nsteps: []", vec![crate::types::FlowStep {
-            id: "only".to_string(),
-            prompt: "go".to_string(),
-            expect: crate::types::FlowExpect::Text,
-            branches: Vec::new(),
-            default: None,
-            output: None,
-        }]);
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![crate::types::FlowStep {
+                id: "only".to_string(),
+                prompt: "go".to_string(),
+                expect: crate::types::FlowExpect::Text,
+                branches: Vec::new(),
+                default: None,
+                output: None,
+            }],
+        );
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
         let mut unique = ids.clone();
         unique.sort();
@@ -1651,27 +2023,33 @@ mod tests {
         let db_path = dir.join("test.db");
 
         let mut db = Database::new();
-        db.register_flow("triage", "triage", None, "name: triage\nsteps: []", vec![
-            crate::types::FlowStep {
-                id: "classify".to_string(),
-                prompt: "Classify.".to_string(),
-                expect: crate::types::FlowExpect::Json,
-                branches: vec![crate::types::FlowBranch {
-                    condition: ".novel == true".to_string(),
-                    goto: "research".to_string(),
-                }],
-                default: None,
-                output: Some("verdict".to_string()),
-            },
-            crate::types::FlowStep {
-                id: "research".to_string(),
-                prompt: "Research.".to_string(),
-                expect: crate::types::FlowExpect::Text,
-                branches: Vec::new(),
-                default: None,
-                output: None,
-            },
-        ]);
+        db.register_flow(
+            "triage",
+            "triage",
+            None,
+            "name: triage\nsteps: []",
+            vec![
+                crate::types::FlowStep {
+                    id: "classify".to_string(),
+                    prompt: "Classify.".to_string(),
+                    expect: crate::types::FlowExpect::Json,
+                    branches: vec![crate::types::FlowBranch {
+                        condition: ".novel == true".to_string(),
+                        goto: "research".to_string(),
+                    }],
+                    default: None,
+                    output: Some("verdict".to_string()),
+                },
+                crate::types::FlowStep {
+                    id: "research".to_string(),
+                    prompt: "Research.".to_string(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                },
+            ],
+        );
         let exec_id = db.flow_start("triage").unwrap();
         let next = db.flow_advance(&exec_id, r#"{"novel": true}"#).unwrap();
         assert_eq!(next, Some("research".to_string()));
@@ -1681,7 +2059,11 @@ mod tests {
         let exec = &loaded.flow_executions[&exec_id];
         assert_eq!(exec.state.current_step, "research");
         assert_eq!(exec.state.executed.len(), 1);
-        assert!(exec.state.executed[0].parsed.as_ref().unwrap().contains("novel"));
+        assert!(exec.state.executed[0]
+            .parsed
+            .as_ref()
+            .unwrap()
+            .contains("novel"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1726,22 +2108,47 @@ mod tests {
     fn flow_apply_version_pending_does_not_change_live_fields() {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
-        let pending = db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
-            VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+        let pending = db
+            .flow_apply_version(
+                "f",
+                "F",
+                "v2-draft",
+                vec![simple_step("b")],
+                NewVersionMeta {
+                    status: VersionStatus::Pending,
+                    origin: VersionOrigin::Human,
+                    note: None,
+                },
+            )
+            .unwrap();
         assert_eq!(pending, 2);
         let flow = db.flow_get("f").unwrap();
         assert_eq!(flow.live_version, 1, "a pending draft must not become live");
         assert_eq!(flow.raw_yaml, "v1");
         let exec_id = db.flow_start("f").unwrap();
-        assert_eq!(db.flow_current_prompt(&exec_id).unwrap(), "step a",
-            "flow_start/current_prompt must still serve the live version, not the draft");
+        assert_eq!(
+            db.flow_current_prompt(&exec_id).unwrap(),
+            "step a",
+            "flow_start/current_prompt must still serve the live version, not the draft"
+        );
     }
 
     #[test]
     fn flow_apply_version_pending_for_unknown_flow_is_rejected() {
         let mut db = Database::new();
-        let err = db.flow_apply_version("ghost", "F", "v1", vec![simple_step("a")],
-            VersionStatus::Pending, VersionOrigin::Human, None).unwrap_err();
+        let err = db
+            .flow_apply_version(
+                "ghost",
+                "F",
+                "v1",
+                vec![simple_step("a")],
+                NewVersionMeta {
+                    status: VersionStatus::Pending,
+                    origin: VersionOrigin::Human,
+                    note: None,
+                },
+            )
+            .unwrap_err();
         assert!(err.contains("not found"), "got: {}", err);
     }
 
@@ -1749,8 +2156,18 @@ mod tests {
     fn flow_promote_moves_pending_to_live_and_supersedes_old_live() {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
-        db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
-            VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+        db.flow_apply_version(
+            "f",
+            "F",
+            "v2-draft",
+            vec![simple_step("b")],
+            NewVersionMeta {
+                status: VersionStatus::Pending,
+                origin: VersionOrigin::Human,
+                note: None,
+            },
+        )
+        .unwrap();
         db.flow_promote("f", 2).unwrap();
         let flow = db.flow_get("f").unwrap();
         assert_eq!(flow.live_version, 2);
@@ -1784,8 +2201,18 @@ mod tests {
     fn flow_rollback_rejects_pending() {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
-        db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
-            VersionStatus::Pending, VersionOrigin::Human, None).unwrap();
+        db.flow_apply_version(
+            "f",
+            "F",
+            "v2-draft",
+            vec![simple_step("b")],
+            NewVersionMeta {
+                status: VersionStatus::Pending,
+                origin: VersionOrigin::Human,
+                note: None,
+            },
+        )
+        .unwrap();
         let err = db.flow_rollback("f", 2).unwrap_err();
         assert!(err.contains("approve"), "got: {}", err);
     }
@@ -1808,7 +2235,13 @@ mod tests {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
         let exec_id = db.flow_start("f").unwrap();
-        db.flow_record_feedback(&exec_id, FeedbackOutcome::Success, "worked great", Some("lucas")).unwrap();
+        db.flow_record_feedback(
+            &exec_id,
+            FeedbackOutcome::Success,
+            "worked great",
+            Some("lucas"),
+        )
+        .unwrap();
         db.save(&db_path).unwrap();
 
         let loaded = Database::load(&db_path).unwrap();
@@ -1824,8 +2257,10 @@ mod tests {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
         let exec_id = db.flow_start("f").unwrap();
-        db.flow_record_feedback(&exec_id, FeedbackOutcome::Success, "first", None).unwrap();
-        db.flow_record_feedback(&exec_id, FeedbackOutcome::Failure, "actually no", None).unwrap();
+        db.flow_record_feedback(&exec_id, FeedbackOutcome::Success, "first", None)
+            .unwrap();
+        db.flow_record_feedback(&exec_id, FeedbackOutcome::Failure, "actually no", None)
+            .unwrap();
         let fb = db.flow_executions[&exec_id].feedback.as_ref().unwrap();
         assert_eq!(fb.outcome, FeedbackOutcome::Failure);
         assert_eq!(fb.note, "actually no");
@@ -1834,17 +2269,27 @@ mod tests {
     #[test]
     fn flow_record_feedback_unknown_execution_errors() {
         let mut db = Database::new();
-        let err = db.flow_record_feedback("ghost", FeedbackOutcome::Success, "", None).unwrap_err();
+        let err = db
+            .flow_record_feedback("ghost", FeedbackOutcome::Success, "", None)
+            .unwrap_err();
         assert!(err.contains("not found"), "got: {}", err);
     }
 
     #[test]
     fn flow_record_feedback_does_not_require_done() {
         let mut db = Database::new();
-        db.register_flow("f", "F", None, "v1", vec![simple_step("a"), simple_step("b")]);
+        db.register_flow(
+            "f",
+            "F",
+            None,
+            "v1",
+            vec![simple_step("a"), simple_step("b")],
+        );
         let exec_id = db.flow_start("f").unwrap();
         assert!(!db.flow_executions[&exec_id].state.done);
-        assert!(db.flow_record_feedback(&exec_id, FeedbackOutcome::Failure, "stalled", None).is_ok());
+        assert!(db
+            .flow_record_feedback(&exec_id, FeedbackOutcome::Failure, "stalled", None)
+            .is_ok());
     }
 
     #[test]
@@ -1857,12 +2302,19 @@ mod tests {
         let e3 = db.flow_start("g").unwrap();
         // Recorded out of order; flow_feedback_for must sort by recorded_at.
         db.flow_executions.get_mut(&e2).unwrap().feedback = Some(HumanFeedback {
-            outcome: FeedbackOutcome::Success, note: "second".into(), recorded_at: 200, recorded_by: None,
+            outcome: FeedbackOutcome::Success,
+            note: "second".into(),
+            recorded_at: 200,
+            recorded_by: None,
         });
         db.flow_executions.get_mut(&e1).unwrap().feedback = Some(HumanFeedback {
-            outcome: FeedbackOutcome::Success, note: "first".into(), recorded_at: 100, recorded_by: None,
+            outcome: FeedbackOutcome::Success,
+            note: "first".into(),
+            recorded_at: 100,
+            recorded_by: None,
         });
-        db.flow_record_feedback(&e3, FeedbackOutcome::Success, "other flow", None).unwrap();
+        db.flow_record_feedback(&e3, FeedbackOutcome::Success, "other flow", None)
+            .unwrap();
 
         let fb = db.flow_feedback_for("f");
         assert_eq!(fb.len(), 2);
@@ -1874,12 +2326,26 @@ mod tests {
     fn flow_check_budget_rejects_once_spend_exceeds_max() {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
-        let exec_id = db.flow_start_with_options("f", StartOptions {
-            budget: Some(Budget { max_tokens: Some(100), max_usd: None }),
-            ..Default::default()
-        }).unwrap();
+        let exec_id = db
+            .flow_start_with_options(
+                "f",
+                StartOptions {
+                    budget: Some(Budget {
+                        max_tokens: Some(100),
+                        max_usd: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(db.flow_check_budget(&exec_id).is_ok());
-        db.flow_record_spend(&exec_id, Spend { tokens: 100, usd: 0.0 });
+        db.flow_record_spend(
+            &exec_id,
+            Spend {
+                tokens: 100,
+                usd: 0.0,
+            },
+        );
         let err = db.flow_check_budget(&exec_id).unwrap_err();
         assert!(err.contains("budget exhausted"), "got: {}", err);
     }
@@ -1889,8 +2355,20 @@ mod tests {
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
         let exec_id = db.flow_start("f").unwrap();
-        db.flow_record_spend(&exec_id, Spend { tokens: 10, usd: 0.5 });
-        db.flow_record_spend(&exec_id, Spend { tokens: 5, usd: 0.25 });
+        db.flow_record_spend(
+            &exec_id,
+            Spend {
+                tokens: 10,
+                usd: 0.5,
+            },
+        );
+        db.flow_record_spend(
+            &exec_id,
+            Spend {
+                tokens: 5,
+                usd: 0.25,
+            },
+        );
         let exec = &db.flow_executions[&exec_id];
         assert_eq!(exec.spend.tokens, 15);
         assert_eq!(exec.spend.usd, 0.75);
@@ -1936,8 +2414,20 @@ mod tests {
 
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
-        db.flow_apply_version("f", "F", "v2-draft", vec![simple_step("b")],
-            VersionStatus::Pending, VersionOrigin::Rewrite { vendor_id: "claude".into() }, Some("try this".into())).unwrap();
+        db.flow_apply_version(
+            "f",
+            "F",
+            "v2-draft",
+            vec![simple_step("b")],
+            NewVersionMeta {
+                status: VersionStatus::Pending,
+                origin: VersionOrigin::Rewrite {
+                    vendor_id: "claude".into(),
+                },
+                note: Some("try this".into()),
+            },
+        )
+        .unwrap();
         db.save(&db_path).unwrap();
 
         let loaded = Database::load(&db_path).unwrap();
@@ -1991,7 +2481,11 @@ mod tests {
 
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.starts_with(SCHEMA_MAGIC));
-        let v = u32::from_le_bytes(bytes[SCHEMA_MAGIC.len()..SCHEMA_MAGIC.len() + 4].try_into().unwrap());
+        let v = u32::from_le_bytes(
+            bytes[SCHEMA_MAGIC.len()..SCHEMA_MAGIC.len() + 4]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(v, SCHEMA_VERSION);
         // And it still round-trips.
         assert!(Database::load(&path).is_ok());
@@ -2028,7 +2522,11 @@ mod tests {
 
         let err = Database::load(&path).unwrap_err();
         assert!(err.contains("Upgrade forgectl"), "got: {}", err);
-        assert!(err.contains(&format!("v{}", SCHEMA_VERSION + 7)), "got: {}", err);
+        assert!(
+            err.contains(&format!("v{}", SCHEMA_VERSION + 7)),
+            "got: {}",
+            err
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2094,8 +2592,11 @@ mod tests {
         assert!(err.contains("changed on disk"), "got: {}", err);
 
         let on_disk = Database::load(&path).unwrap();
-        assert_eq!(on_disk.features["a"].status, FeatureStatus::Coded,
-            "the concurrent write must survive");
+        assert_eq!(
+            on_disk.features["a"].status,
+            FeatureStatus::Coded,
+            "the concurrent write must survive"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2113,11 +2614,19 @@ mod tests {
         db.add_feature(make_feature("a"));
         db.save(&path).unwrap();
         let mut db = Database::load(&path).unwrap();
-        for status in [FeatureStatus::Specced, FeatureStatus::Coded, FeatureStatus::Qa] {
+        for status in [
+            FeatureStatus::Specced,
+            FeatureStatus::Coded,
+            FeatureStatus::Qa,
+        ] {
             db.get_feature_mut("a").unwrap().status = status;
-            db.save(&path).expect("a process must be able to save its own work repeatedly");
+            db.save(&path)
+                .expect("a process must be able to save its own work repeatedly");
         }
-        assert_eq!(Database::load(&path).unwrap().features["a"].status, FeatureStatus::Qa);
+        assert_eq!(
+            Database::load(&path).unwrap().features["a"].status,
+            FeatureStatus::Qa
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2129,7 +2638,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.db");
-        Database::new().save(&path).expect("a fresh database should save");
+        Database::new()
+            .save(&path)
+            .expect("a fresh database should save");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2173,16 +2684,31 @@ mod tests {
     #[test]
     fn full_scenario_waterfall_ordering() {
         let mut db = Database::new();
-        let mut scout = make_feature("scout"); scout.kind = FeatureKind::DevScout;
-        scout.status = FeatureStatus::Merged; db.add_feature(scout);
-        let mut auth = make_feature("auth"); auth.dependencies = vec!["scout".to_string()]; db.add_feature(auth);
+        let mut scout = make_feature("scout");
+        scout.kind = FeatureKind::DevScout;
+        scout.status = FeatureStatus::Merged;
+        db.add_feature(scout);
+        let mut auth = make_feature("auth");
+        auth.dependencies = vec!["scout".to_string()];
+        db.add_feature(auth);
         db.add_feature(make_feature("db"));
-        let mut api = make_feature("api"); api.dependencies = vec!["auth".to_string(), "db".to_string()]; db.add_feature(api);
-        let mut p_foundation = make_group("foundation"); p_foundation.children = vec![GroupChild::Feature("scout".to_string())]; db.add_group(p_foundation);
-        let mut p_core = make_group("core"); p_core.depends_on = vec!["foundation".to_string()];
-        p_core.children = vec![GroupChild::Feature("auth".to_string()), GroupChild::Feature("db".to_string())]; db.add_group(p_core);
-        let mut p_api = make_group("api"); p_api.depends_on = vec!["core".to_string()];
-        p_api.children = vec![GroupChild::Feature("api".to_string())]; db.add_group(p_api);
+        let mut api = make_feature("api");
+        api.dependencies = vec!["auth".to_string(), "db".to_string()];
+        db.add_feature(api);
+        let mut p_foundation = make_group("foundation");
+        p_foundation.children = vec![GroupChild::Feature("scout".to_string())];
+        db.add_group(p_foundation);
+        let mut p_core = make_group("core");
+        p_core.depends_on = vec!["foundation".to_string()];
+        p_core.children = vec![
+            GroupChild::Feature("auth".to_string()),
+            GroupChild::Feature("db".to_string()),
+        ];
+        db.add_group(p_core);
+        let mut p_api = make_group("api");
+        p_api.depends_on = vec!["core".to_string()];
+        p_api.children = vec![GroupChild::Feature("api".to_string())];
+        db.add_group(p_api);
         assert!(db.group_complete("foundation"));
         assert!(db.group_blocked("core").is_empty());
         assert_eq!(db.group_blocked("api"), vec!["core"]);
@@ -2200,9 +2726,11 @@ mod tests {
     #[test]
     fn add_duplicate_dep_idempotent() {
         let mut db = Database::new();
-        db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
         let b = db.features.get_mut("b").unwrap();
-        b.dependencies.push("a".to_string()); b.dependencies.push("a".to_string());
+        b.dependencies.push("a".to_string());
+        b.dependencies.push("a".to_string());
         db.features.get_mut("a").unwrap().status = FeatureStatus::Merged;
         assert!(db.feature_deps_closed("b"));
     }
@@ -2212,9 +2740,15 @@ mod tests {
     #[test]
     fn group_complete_release_ready_when_all_phases_complete() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
-        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
-        let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
+        let mut p = make_group("p1");
+        p.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p);
+        let mut r = make_group("r1");
+        r.children = vec![GroupChild::Group("p1".to_string())];
+        db.add_group(r);
         // No separate "release readiness" check needed: the same group_complete
         // that answers "is this phase done" recurses into "is this release done".
         assert!(db.group_complete("r1"));
@@ -2224,8 +2758,12 @@ mod tests {
     fn group_complete_release_not_ready() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut p = make_group("p1"); p.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p);
-        let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
+        let mut p = make_group("p1");
+        p.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p);
+        let mut r = make_group("r1");
+        r.children = vec![GroupChild::Group("p1".to_string())];
+        db.add_group(r);
         assert!(!db.group_complete("r1"));
     }
 
@@ -2235,7 +2773,9 @@ mod tests {
         db.add_group(make_group("p1"));
         db.add_group(make_group("r1"));
         db.add_child_group("r1", "p1").unwrap();
-        assert!(db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
+        assert!(db.groups["r1"]
+            .children
+            .contains(&GroupChild::Group("p1".to_string())));
         // No stored back-pointer: the parent link is derived by scanning for it.
         assert_eq!(db.group_parents("p1"), vec!["r1".to_string()]);
         assert!(db.group_parents("r1").is_empty());
@@ -2251,7 +2791,10 @@ mod tests {
         db.add_child_group("parent-b", "child").unwrap();
         let mut parents = db.group_parents("child");
         parents.sort();
-        assert_eq!(parents, vec!["parent-a".to_string(), "parent-b".to_string()]);
+        assert_eq!(
+            parents,
+            vec!["parent-a".to_string(), "parent-b".to_string()]
+        );
     }
 
     #[test]
@@ -2265,18 +2808,30 @@ mod tests {
     fn validate_group_catches_depends_and_containment_cycles() {
         let mut db = Database::new();
         db.add_group(make_group("a"));
-        let mut b = make_group("b"); b.depends_on = vec!["a".to_string()]; db.add_group(b);
+        let mut b = make_group("b");
+        b.depends_on = vec!["a".to_string()];
+        db.add_group(b);
         db.get_group_mut("a").unwrap().depends_on = vec!["b".to_string()];
         let errs = db.validate_group("a");
-        assert!(errs.iter().any(|e| e.contains("creates a cycle")), "errs: {:?}", errs);
+        assert!(
+            errs.iter().any(|e| e.contains("creates a cycle")),
+            "errs: {:?}",
+            errs
+        );
     }
 
     #[test]
     fn remove_dependency() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let mut b = make_feature("b"); b.dependencies = vec!["a".to_string()]; db.add_feature(b);
-        db.features.get_mut("b").unwrap().dependencies.retain(|d| d != "a");
+        let mut b = make_feature("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(b);
+        db.features
+            .get_mut("b")
+            .unwrap()
+            .dependencies
+            .retain(|d| d != "a");
         assert!(db.feature_deps_closed("b"));
     }
 
@@ -2290,7 +2845,8 @@ mod tests {
     #[test]
     fn select_next_returns_ready() {
         let mut db = Database::new();
-        db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
         let next = db.select_next(None, 0);
         assert!(next.is_some());
     }
@@ -2298,16 +2854,23 @@ mod tests {
     #[test]
     fn select_next_none_when_all_done() {
         let mut db = Database::new();
-        let mut a = make_feature("a"); a.status = FeatureStatus::Merged; db.add_feature(a);
+        let mut a = make_feature("a");
+        a.status = FeatureStatus::Merged;
+        db.add_feature(a);
         assert!(db.select_next(None, 0).is_none());
     }
 
     #[test]
     fn select_next_respects_phase_order() {
         let mut db = Database::new();
-        db.add_feature(make_feature("a")); db.add_feature(make_feature("b"));
-        let mut p1 = make_group("p1"); p1.children = vec![GroupChild::Feature("b".to_string())]; db.add_group(p1);
-        let mut p2 = make_group("p2"); p2.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(p2);
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
+        let mut p1 = make_group("p1");
+        p1.children = vec![GroupChild::Feature("b".to_string())];
+        db.add_group(p1);
+        let mut p2 = make_group("p2");
+        p2.children = vec![GroupChild::Feature("a".to_string())];
+        db.add_group(p2);
         let next = db.select_next(None, 0).unwrap();
         assert_eq!(next, "b");
     }
@@ -2323,12 +2886,21 @@ mod tests {
         a.claimed_at = Some(1_000);
         db.add_feature(a);
 
-        assert_eq!(db.select_next(Some("agent-2"), 1_000), None,
-            "another caller must not be handed a freshly claimed feature");
-        assert_eq!(db.select_next(Some("agent-1"), 1_000), Some("a".to_string()),
-            "the same caller must still be able to reclaim its own feature");
-        assert_eq!(db.select_next(None, 1_000 + 4 * 3600), Some("a".to_string()),
-            "an expired lease must stop blocking other callers");
+        assert_eq!(
+            db.select_next(Some("agent-2"), 1_000),
+            None,
+            "another caller must not be handed a freshly claimed feature"
+        );
+        assert_eq!(
+            db.select_next(Some("agent-1"), 1_000),
+            Some("a".to_string()),
+            "the same caller must still be able to reclaim its own feature"
+        );
+        assert_eq!(
+            db.select_next(None, 1_000 + 4 * 3600),
+            Some("a".to_string()),
+            "an expired lease must stop blocking other callers"
+        );
     }
 
     // --- Audit ---
@@ -2336,7 +2908,9 @@ mod tests {
     #[test]
     fn audit_features_catches_empty_criteria() {
         let mut db = Database::new();
-        let mut f = make_feature("a"); f.acceptance_criteria = Vec::new(); db.add_feature(f);
+        let mut f = make_feature("a");
+        f.acceptance_criteria = Vec::new();
+        db.add_feature(f);
         let issues = db.audit_features_pure();
         assert!(issues.iter().any(|i| i.contains("acceptance_criteria")));
     }
@@ -2344,7 +2918,9 @@ mod tests {
     #[test]
     fn audit_groups_catches_missing_goal() {
         let mut db = Database::new();
-        let mut p = make_group("p1"); p.goal = String::new(); db.add_group(p);
+        let mut p = make_group("p1");
+        p.goal = String::new();
+        db.add_group(p);
         let issues = db.audit_groups();
         assert!(issues.iter().any(|i| i.contains("goal")));
     }

@@ -46,7 +46,11 @@ impl Default for SupervisorConfig {
             tick_timeout_secs: 600,
             memory_limit_bytes: None,
             vendor_binary: "forgectl".to_string(),
-            vendor_args: vec!["auto-loop".to_string(), "--max".to_string(), "0".to_string()],
+            vendor_args: vec![
+                "auto-loop".to_string(),
+                "--max".to_string(),
+                "0".to_string(),
+            ],
         }
     }
 }
@@ -82,10 +86,21 @@ pub enum RunOutcome {
 pub enum SupervisorEvent {
     /// A vendor process is now running. `pid` lets the caller track or kill it;
     /// it changes on every restart.
-    Started { attempt: u32, pid: u32 },
-    Exited { outcome: RunOutcome, ran_for: Duration },
-    Restarting { attempt: u32, backoff: Duration },
-    GaveUp { restarts: u32 },
+    Started {
+        attempt: u32,
+        pid: u32,
+    },
+    Exited {
+        outcome: RunOutcome,
+        ran_for: Duration,
+    },
+    Restarting {
+        attempt: u32,
+        backoff: Duration,
+    },
+    GaveUp {
+        restarts: u32,
+    },
 }
 
 pub struct Supervisor {
@@ -97,7 +112,11 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn new(config: SupervisorConfig) -> Self {
         let current_backoff_secs = config.initial_backoff_secs;
-        Self { config, restart_count: 0, current_backoff_secs }
+        Self {
+            config,
+            restart_count: 0,
+            current_backoff_secs,
+        }
     }
 
     pub fn status(&self, running: bool, uptime_secs: u64) -> SupervisorStatus {
@@ -118,28 +137,44 @@ impl Supervisor {
     /// the supervisor relies on the child sharing its process group, so a Ctrl+C
     /// in an interactive shell reaches both. A supervisor killed outright leaves
     /// its child running.
-    pub fn run<F: FnMut(SupervisorEvent)>(&mut self, mut on_event: F) -> Result<SupervisorOutcome, String> {
+    pub fn run<F: FnMut(SupervisorEvent)>(
+        &mut self,
+        mut on_event: F,
+    ) -> Result<SupervisorOutcome, String> {
         loop {
             let started = Instant::now();
             let mut child = self.spawn()?;
-            on_event(SupervisorEvent::Started { attempt: self.restart_count, pid: child.id() });
+            on_event(SupervisorEvent::Started {
+                attempt: self.restart_count,
+                pid: child.id(),
+            });
             let outcome = self.wait_for(&mut child)?;
             let ran_for = started.elapsed();
 
-            on_event(SupervisorEvent::Exited { outcome: outcome.clone(), ran_for });
+            on_event(SupervisorEvent::Exited {
+                outcome: outcome.clone(),
+                ran_for,
+            });
 
             if outcome == RunOutcome::Success {
                 return Ok(SupervisorOutcome::Completed);
             }
 
             if self.restart_count >= self.config.max_restarts {
-                on_event(SupervisorEvent::GaveUp { restarts: self.restart_count });
-                return Ok(SupervisorOutcome::RestartsExhausted { restarts: self.restart_count });
+                on_event(SupervisorEvent::GaveUp {
+                    restarts: self.restart_count,
+                });
+                return Ok(SupervisorOutcome::RestartsExhausted {
+                    restarts: self.restart_count,
+                });
             }
 
             self.restart_count += 1;
             let backoff = Duration::from_secs(self.current_backoff_secs);
-            on_event(SupervisorEvent::Restarting { attempt: self.restart_count, backoff });
+            on_event(SupervisorEvent::Restarting {
+                attempt: self.restart_count,
+                backoff,
+            });
             std::thread::sleep(backoff);
             self.current_backoff_secs =
                 (self.current_backoff_secs.saturating_mul(2)).min(self.config.max_backoff_secs);
@@ -163,9 +198,16 @@ impl Supervisor {
         };
 
         loop {
-            match child.try_wait().map_err(|e| format!("failed to poll child: {}", e))? {
+            match child
+                .try_wait()
+                .map_err(|e| format!("failed to poll child: {}", e))?
+            {
                 Some(status) if status.success() => return Ok(RunOutcome::Success),
-                Some(status) => return Ok(RunOutcome::Failed { code: status.code() }),
+                Some(status) => {
+                    return Ok(RunOutcome::Failed {
+                        code: status.code(),
+                    })
+                }
                 None => {}
             }
 
@@ -200,7 +242,9 @@ mod tests {
         }
     }
 
-    fn run_collecting(config: SupervisorConfig) -> (Result<SupervisorOutcome, String>, Vec<SupervisorEvent>) {
+    fn run_collecting(
+        config: SupervisorConfig,
+    ) -> (Result<SupervisorOutcome, String>, Vec<SupervisorEvent>) {
         let mut events = Vec::new();
         let mut sup = Supervisor::new(config);
         let result = sup.run(|e| events.push(e));
@@ -211,20 +255,36 @@ mod tests {
     fn successful_vendor_run_completes_without_restarting() {
         let (result, events) = run_collecting(sh_config("exit 0"));
         assert_eq!(result.unwrap(), SupervisorOutcome::Completed);
-        assert!(!events.iter().any(|e| matches!(e, SupervisorEvent::Restarting { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, SupervisorEvent::Restarting { .. })));
     }
 
     #[test]
     fn failing_vendor_exhausts_restart_budget() {
         let (result, events) = run_collecting(sh_config("exit 3"));
-        assert_eq!(result.unwrap(), SupervisorOutcome::RestartsExhausted { restarts: 2 });
+        assert_eq!(
+            result.unwrap(),
+            SupervisorOutcome::RestartsExhausted { restarts: 2 }
+        );
 
         // Initial attempt plus one per restart.
-        let starts = events.iter().filter(|e| matches!(e, SupervisorEvent::Started { .. })).count();
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, SupervisorEvent::Started { .. }))
+            .count();
         assert_eq!(starts, 3);
-        assert!(events.iter().any(|e| matches!(e, SupervisorEvent::GaveUp { restarts: 2 })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SupervisorEvent::GaveUp { restarts: 2 })));
         assert!(events.iter().any(|e| {
-            matches!(e, SupervisorEvent::Exited { outcome: RunOutcome::Failed { code: Some(3) }, .. })
+            matches!(
+                e,
+                SupervisorEvent::Exited {
+                    outcome: RunOutcome::Failed { code: Some(3) },
+                    ..
+                }
+            )
         }));
     }
 
@@ -239,7 +299,10 @@ mod tests {
         );
         let (result, events) = run_collecting(sh_config(&script));
         assert_eq!(result.unwrap(), SupervisorOutcome::Completed);
-        let restarts = events.iter().filter(|e| matches!(e, SupervisorEvent::Restarting { .. })).count();
+        let restarts = events
+            .iter()
+            .filter(|e| matches!(e, SupervisorEvent::Restarting { .. }))
+            .count();
         assert_eq!(restarts, 1);
         let _ = std::fs::remove_file(&marker);
     }
@@ -251,9 +314,18 @@ mod tests {
         config.max_restarts = 0;
         let started = Instant::now();
         let (result, events) = run_collecting(config);
-        assert_eq!(result.unwrap(), SupervisorOutcome::RestartsExhausted { restarts: 0 });
+        assert_eq!(
+            result.unwrap(),
+            SupervisorOutcome::RestartsExhausted { restarts: 0 }
+        );
         assert!(events.iter().any(|e| {
-            matches!(e, SupervisorEvent::Exited { outcome: RunOutcome::TimedOut, .. })
+            matches!(
+                e,
+                SupervisorEvent::Exited {
+                    outcome: RunOutcome::TimedOut,
+                    ..
+                }
+            )
         }));
         // Killed at the timeout rather than running the full 30s.
         assert!(started.elapsed() < Duration::from_secs(10));

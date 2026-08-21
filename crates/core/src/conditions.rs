@@ -108,9 +108,15 @@ fn matches_simple(val: Option<&Value>, expected: &str) -> bool {
         (Some(Value::Bool(b)), "false") => !*b,
         (Some(Value::String(s)), other) => s == other,
         (Some(Value::Number(n)), other) => {
-            n.as_i64().map(|ni| ni.to_string() == other).unwrap_or(false)
-                || n.as_u64().map(|nu| nu.to_string() == other).unwrap_or(false)
-                || n.as_f64().map(|nf| nf.to_string() == other).unwrap_or(false)
+            n.as_i64()
+                .map(|ni| ni.to_string() == other)
+                .unwrap_or(false)
+                || n.as_u64()
+                    .map(|nu| nu.to_string() == other)
+                    .unwrap_or(false)
+                || n.as_f64()
+                    .map(|nf| nf.to_string() == other)
+                    .unwrap_or(false)
         }
         (Some(Value::Null), "null") => true,
         (None, "null") => true,

@@ -19,7 +19,10 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     let branch = f.branch_name.clone();
 
     if !forge_git::git_branch_exists(&branch) {
-        return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
+        return Ok(format!(
+            "{}: branch '{}' does not exist",
+            feature_id, branch
+        ));
     }
 
     let sha = forge_git::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
@@ -59,7 +62,13 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
 
     Ok(format!(
         "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}",
-        feature_id, branch, &sha[..8], merged, ahead, mergeable, status_note
+        feature_id,
+        branch,
+        &sha[..8],
+        merged,
+        ahead,
+        mergeable,
+        status_note
     ))
 }
 
@@ -77,7 +86,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let trunk = db.effective_default_branch().to_string();
 
     if !forge_git::git_branch_exists(&branch) {
-        return Ok(format!("{}: branch '{}' does not exist", feature_id, branch));
+        return Ok(format!(
+            "{}: branch '{}' does not exist",
+            feature_id, branch
+        ));
     }
 
     // If the branch lives in a worktree, run CI *there*. Git refuses to check
@@ -116,7 +128,11 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
     f.ci_head_sha = f.branch_sha.clone();
-    f.ci_output = if combined.is_empty() { None } else { Some(truncate(&combined, CI_OUTPUT_LIMIT)) };
+    f.ci_output = if combined.is_empty() {
+        None
+    } else {
+        Some(truncate(&combined, CI_OUTPUT_LIMIT))
+    };
 
     let status_label = if ci.green { "PASS" } else { "FAIL" };
     let where_label = match &worktree {
@@ -147,7 +163,12 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
     f.review_verdict = verdict;
     f.review_head_sha = Some(sha.clone());
 
-    Ok(format!("{}: review={} sha={}", feature_id, verdict, &sha[..8]))
+    Ok(format!(
+        "{}: review={} sha={}",
+        feature_id,
+        verdict,
+        &sha[..8]
+    ))
 }
 
 /// Run every gate for a feature, reporting what each one said.
@@ -175,7 +196,10 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     if let Some(f) = db.features.get_mut(feature_id) {
         let old_status = f.status;
         if recompute_status(f, now_secs()) {
-            msgs.push(format!("{}: status: {} -> {}", feature_id, old_status, f.status));
+            msgs.push(format!(
+                "{}: status: {} -> {}",
+                feature_id, old_status, f.status
+            ));
         }
     }
     msgs
@@ -217,7 +241,12 @@ mod tests {
             .current_dir(dir)
             .output()
             .expect("failed to run shell");
-        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "`{}` failed: {}",
+            script,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn feature(id: &str, branch: &str) -> Feature {
@@ -262,8 +291,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        sh(&repo, "git init -qb main && git config user.email t@t.t && git config user.name t");
-        sh(&repo, "echo ok > marker.txt && git add -A && git commit -qm init");
+        sh(
+            &repo,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
+        sh(
+            &repo,
+            "echo ok > marker.txt && git add -A && git commit -qm init",
+        );
         sh(&repo, "git worktree add -q ../wt-x -b feature/x main");
         repo
     }
@@ -282,14 +317,25 @@ mod tests {
         let mut db = Database::new();
         db.add_feature(feature("x", "feature/x"));
         // Passes only in the worktree: the file exists solely on feature/x.
-        sh(&repo.join("../wt-x"), "echo hi > only-in-worktree.txt && git add -A && git commit -qm wt");
+        sh(
+            &repo.join("../wt-x"),
+            "echo hi > only-in-worktree.txt && git add -A && git commit -qm wt",
+        );
         db.ci_command = "test -f only-in-worktree.txt".to_string();
 
         let msg = run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
-        assert!(msg.contains("ci=PASS"), "CI should have run in the worktree, got: {}", msg);
-        assert!(msg.contains("in="), "should report where it ran, got: {}", msg);
+        assert!(
+            msg.contains("ci=PASS"),
+            "CI should have run in the worktree, got: {}",
+            msg
+        );
+        assert!(
+            msg.contains("in="),
+            "should report where it ran, got: {}",
+            msg
+        );
         assert!(db.features["x"].ci_checks_green);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
@@ -314,7 +360,10 @@ mod tests {
         assert!(db.features["x"].draft, "an empty branch is still a draft");
 
         // The agent commits something.
-        sh(&repo.join("../wt-x"), "echo work > done.txt && git add -A && git commit -qm work");
+        sh(
+            &repo.join("../wt-x"),
+            "echo work > done.txt && git add -A && git commit -qm work",
+        );
         sync_branch(&mut db, "x").unwrap();
         let draft = db.features["x"].draft;
         std::env::set_current_dir(&previous).unwrap();
@@ -341,9 +390,16 @@ mod tests {
         let msg = sync_branch(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
-        assert_eq!(db.features["x"].status, FeatureStatus::InProgress,
-            "a linked branch means work has started, even before it has commits");
-        assert!(msg.contains("status: specced -> in-progress"), "got: {}", msg);
+        assert_eq!(
+            db.features["x"].status,
+            FeatureStatus::InProgress,
+            "a linked branch means work has started, even before it has commits"
+        );
+        assert!(
+            msg.contains("status: specced -> in-progress"),
+            "got: {}",
+            msg
+        );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -365,7 +421,11 @@ mod tests {
         std::env::set_current_dir(&previous).unwrap();
 
         let out = db.features["x"].ci_output.as_deref().unwrap_or("");
-        assert!(out.contains("expected 200"), "CI output was not kept: {:?}", out);
+        assert!(
+            out.contains("expected 200"),
+            "CI output was not kept: {:?}",
+            out
+        );
         assert!(!db.features["x"].ci_checks_green);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
@@ -398,8 +458,12 @@ mod tests {
         std::env::set_current_dir(&previous).unwrap();
 
         assert_eq!(msgs.len(), 3, "every gate should report: {:?}", msgs);
-        assert!(msgs.iter().any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
-            "the CI failure should be visible, got: {:?}", msgs);
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
+            "the CI failure should be visible, got: {:?}",
+            msgs
+        );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -423,8 +487,10 @@ mod tests {
         std::env::set_current_dir(&previous).unwrap();
 
         assert!(db.features["x"].ci_checks_green);
-        assert_eq!(db.features["x"].ci_head_sha, branch_sha,
-            "ci_head_sha should record the commit CI actually ran against");
+        assert_eq!(
+            db.features["x"].ci_head_sha, branch_sha,
+            "ci_head_sha should record the commit CI actually ran against"
+        );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -449,15 +515,22 @@ mod tests {
 
         // A new commit lands on the branch (e.g. a rebase), but CI is not
         // re-run — only the branch sync happens.
-        sh(&repo.join("../wt-x"), "echo more > more.txt && git add -A && git commit -qm more");
+        sh(
+            &repo.join("../wt-x"),
+            "echo more > more.txt && git add -A && git commit -qm more",
+        );
         sync_branch(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
         let branch_sha_after = db.features["x"].branch_sha.clone();
-        assert_ne!(branch_sha_after, ci_head_sha_before,
-            "the new commit should have moved branch_sha");
-        assert_eq!(db.features["x"].ci_head_sha, ci_head_sha_before,
-            "ci_head_sha must not move without CI actually running again");
+        assert_ne!(
+            branch_sha_after, ci_head_sha_before,
+            "the new commit should have moved branch_sha"
+        );
+        assert_eq!(
+            db.features["x"].ci_head_sha, ci_head_sha_before,
+            "ci_head_sha must not move without CI actually running again"
+        );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

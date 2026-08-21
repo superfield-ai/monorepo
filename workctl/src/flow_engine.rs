@@ -119,15 +119,24 @@ fn run_flow_to_completion_at_depth(
     let mut steps: u32 = 0;
     loop {
         let (done, flow_id, step_name) = {
-            let exec = db.flow_executions.get(exec_id)
+            let exec = db
+                .flow_executions
+                .get(exec_id)
                 .ok_or_else(|| format!("execution {} not found", exec_id))?;
-            (exec.state.done || exec.halted.is_some(), exec.flow_id.clone(), exec.state.current_step.clone())
+            (
+                exec.state.done || exec.halted.is_some(),
+                exec.flow_id.clone(),
+                exec.state.current_step.clone(),
+            )
         };
         if done {
             break;
         }
         if steps >= cfg.max_steps {
-            println!("[{}] stopped at the --max-steps limit of {}. Resume with:", exec_id, cfg.max_steps);
+            println!(
+                "[{}] stopped at the --max-steps limit of {}. Resume with:",
+                exec_id, cfg.max_steps
+            );
             println!("  workctl flow auto {} --vendor {}", exec_id, cfg.vendor_id);
             break;
         }
@@ -139,18 +148,27 @@ fn run_flow_to_completion_at_depth(
         }
         steps += 1;
 
-        let vendor_id = db.flow_get(&flow_id).and_then(|f| f.vendor.clone())
+        let vendor_id = db
+            .flow_get(&flow_id)
+            .and_then(|f| f.vendor.clone())
             .unwrap_or_else(|| cfg.vendor_id.clone());
         let Some(vendor) = db.vendor_get(&vendor_id).cloned() else {
-            return Err(RunError::Other(format!("vendor not found: {} (flow {})", vendor_id, flow_id)));
+            return Err(RunError::Other(format!(
+                "vendor not found: {} (flow {})",
+                vendor_id, flow_id
+            )));
         };
 
         let raw_prompt = db.flow_current_prompt(exec_id)?;
-        let prompt = resolve_flow_references_at_depth(db, db_path, &raw_prompt, root_exec_id, cfg, depth)?;
+        let prompt =
+            resolve_flow_references_at_depth(db, db_path, &raw_prompt, root_exec_id, cfg, depth)?;
         let prompt = interpolate_target(&prompt, cfg.target.as_ref())?;
 
         if cfg.verbose {
-            println!("\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n", exec_id, steps, step_name, prompt);
+            println!(
+                "\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n",
+                exec_id, steps, step_name, prompt
+            );
         } else {
             println!("\n=== [{}] step {}: {} ===", exec_id, steps, step_name);
         }
@@ -169,12 +187,23 @@ fn run_flow_to_completion_at_depth(
         let redact_names = db.sandbox.env.clone();
         let reply = redact_secrets(&run.reply, &redact_names);
         if cfg.verbose {
-            println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), reply);
+            println!(
+                "--- reply ({:.1}s) ---\n{}",
+                run.duration.as_secs_f64(),
+                reply
+            );
         } else {
-            println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), crate::first_line(&reply, 100));
+            println!(
+                "reply ({:.1}s): {}",
+                run.duration.as_secs_f64(),
+                crate::first_line(&reply, 100)
+            );
         }
 
-        let delta = Spend { tokens: run.tokens_used.unwrap_or(0), usd: run.cost_usd.unwrap_or(0.0) };
+        let delta = Spend {
+            tokens: run.tokens_used.unwrap_or(0),
+            usd: run.cost_usd.unwrap_or(0.0),
+        };
         if delta.tokens > 0 || delta.usd > 0.0 {
             db.flow_record_spend(root_exec_id, delta);
         }
@@ -191,7 +220,11 @@ fn run_flow_to_completion_at_depth(
         // that finishes it would ask the judge to read a now-static,
         // completed transcript — a plausible "not progressing" verdict on a
         // run that actually succeeded, retroactively marking it halted.
-        let still_running = db.flow_executions.get(exec_id).map(|e| !e.state.done).unwrap_or(false);
+        let still_running = db
+            .flow_executions
+            .get(exec_id)
+            .map(|e| !e.state.done)
+            .unwrap_or(false);
         if still_running {
             maybe_spin_check(db, db_path, exec_id, cfg);
         }
@@ -238,19 +271,33 @@ fn resolve_flow_references_at_depth(
 
     let mut outputs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for id in ids {
-        let nested_exec = db.flow_start(&id)
-            .map_err(|e| RunError::Other(format!("could not start referenced flow {}: {}", id, e)))?;
+        let nested_exec = db.flow_start(&id).map_err(|e| {
+            RunError::Other(format!("could not start referenced flow {}: {}", id, e))
+        })?;
         run_flow_to_completion_at_depth(db, db_path, &nested_exec, root_exec_id, cfg, depth + 1)?;
 
-        let exec = db.flow_executions.get(&nested_exec)
+        let exec = db
+            .flow_executions
+            .get(&nested_exec)
             .ok_or_else(|| RunError::Other(format!("nested execution {} vanished", nested_exec)))?;
         if let Some(reason) = &exec.halted {
             // A stalled/budget-exhausted sub-flow's half-finished output must
             // not be silently spliced in as if it were a real answer.
-            return Err(RunError::Other(format!("referenced flow {} (execution {}) halted before finishing: {:?}", id, nested_exec, reason)));
+            return Err(RunError::Other(format!(
+                "referenced flow {} (execution {}) halted before finishing: {:?}",
+                id, nested_exec, reason
+            )));
         }
-        let output = exec.state.executed.last()
-            .map(|s| s.variables.first().map(|v| v.value.clone()).unwrap_or_else(|| s.response.clone()))
+        let output = exec
+            .state
+            .executed
+            .last()
+            .map(|s| {
+                s.variables
+                    .first()
+                    .map(|v| v.value.clone())
+                    .unwrap_or_else(|| s.response.clone())
+            })
             .unwrap_or_default();
         outputs.insert(id, output);
     }
@@ -265,19 +312,26 @@ fn resolve_flow_references_at_depth(
 /// whole token, and only one present in `outputs`; anything else (an
 /// unregistered id, whose token never made it into `outputs`) is left as
 /// literal text.
-fn substitute_skill_tokens(text: &str, outputs: &std::collections::HashMap<String, String>) -> String {
+fn substitute_skill_tokens(
+    text: &str,
+    outputs: &std::collections::HashMap<String, String>,
+) -> String {
     const PREFIX: &str = "@skill:";
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find(PREFIX) {
         result.push_str(&rest[..pos]);
         let after = &rest[pos + PREFIX.len()..];
-        let end = after.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        let end = after
+            .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
             .unwrap_or(after.len());
         let id = &after[..end];
         match outputs.get(id) {
             Some(output) => result.push_str(output),
-            None => { result.push_str(PREFIX); result.push_str(id); }
+            None => {
+                result.push_str(PREFIX);
+                result.push_str(id);
+            }
         }
         rest = &after[end..];
     }
@@ -296,7 +350,9 @@ fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<St
     }
     let Some(t) = target else {
         return Err(RunError::Other(
-            "prompt uses {{target.*}} but no target flow is bound — pass --apply-to <flow-id>".to_string()));
+            "prompt uses {{target.*}} but no target flow is bound — pass --apply-to <flow-id>"
+                .to_string(),
+        ));
     };
 
     // Scan every {{target.*}} occurrence and reject an unrecognized key, same
@@ -333,25 +389,41 @@ fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<St
 /// must not be able to kill otherwise-healthy work, so any failure here just
 /// logs and continues.
 fn maybe_spin_check(db: &mut Database, db_path: &Path, exec_id: &str, cfg: &RunConfig) {
-    let Some(exec) = db.flow_executions.get(exec_id) else { return };
-    let Some(spin) = exec.spin_check.clone() else { return };
+    let Some(exec) = db.flow_executions.get(exec_id) else {
+        return;
+    };
+    let Some(spin) = exec.spin_check.clone() else {
+        return;
+    };
     if spin.every_n_steps == 0 {
         return;
     }
     let done_steps = exec.state.executed.len() as u32;
-    if done_steps == 0 || done_steps % spin.every_n_steps != 0 {
+    if done_steps == 0 || !done_steps.is_multiple_of(spin.every_n_steps) {
         return;
     }
     let Some(vendor) = db.vendor_get(&spin.vendor_id).cloned() else {
-        println!("[{}] spin-check vendor {} not found; skipping check", exec_id, spin.vendor_id);
+        println!(
+            "[{}] spin-check vendor {} not found; skipping check",
+            exec_id, spin.vendor_id
+        );
         return;
     };
 
     let window_start = exec.state.executed.len().saturating_sub(5);
-    let transcript: String = exec.state.executed[window_start..].iter()
-        .map(|s| format!("- step {}: {}", s.step_id, crate::first_line(&s.response, 200)))
-        .collect::<Vec<_>>().join("\n");
-    let prompt = format!(
+    let transcript: String = exec.state.executed[window_start..]
+        .iter()
+        .map(|s| {
+            format!(
+                "- step {}: {}",
+                s.step_id,
+                crate::first_line(&s.response, 200)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt =
+        format!(
         "Given this transcript of recent steps in an automated task, is it making progress, or is \
          it stuck/repeating without progress? Reply with ONLY JSON: {{\"progressing\": true|false, \
          \"reason\": \"...\"}}\n\n{}", transcript);
@@ -359,17 +431,32 @@ fn maybe_spin_check(db: &mut Database, db_path: &Path, exec_id: &str, cfg: &RunC
     let opts = forge_agent::InvokeOptions::with_timeout(Duration::from_secs(cfg.timeout));
     let run = match forge_agent::invoke(&vendor, &prompt, &opts) {
         Ok(run) if !run.timed_out => run,
-        Ok(_) => { println!("[{}] spin-check vendor timed out; continuing", exec_id); return; }
-        Err(e) => { println!("[{}] spin-check vendor error ({}); continuing", exec_id, e); return; }
+        Ok(_) => {
+            println!("[{}] spin-check vendor timed out; continuing", exec_id);
+            return;
+        }
+        Err(e) => {
+            println!("[{}] spin-check vendor error ({}); continuing", exec_id, e);
+            return;
+        }
     };
     let Ok(verdict) = serde_json::from_str::<serde_json::Value>(run.reply.trim()) else {
-        println!("[{}] spin-check reply was not valid JSON; continuing", exec_id);
+        println!(
+            "[{}] spin-check reply was not valid JSON; continuing",
+            exec_id
+        );
         return;
     };
-    let progressing = verdict.get("progressing").and_then(|p| p.as_bool()).unwrap_or(true);
+    let progressing = verdict
+        .get("progressing")
+        .and_then(|p| p.as_bool())
+        .unwrap_or(true);
     if !progressing {
-        let reason = verdict.get("reason").and_then(|r| r.as_str())
-            .unwrap_or("judged not progressing").to_string();
+        let reason = verdict
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .unwrap_or("judged not progressing")
+            .to_string();
         println!("[{}] halted by spin-check: {}", exec_id, reason);
         db.flow_set_halted(exec_id, HaltReason::JudgedStalled { reason });
         let _ = db.save(db_path);
