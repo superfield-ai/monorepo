@@ -1,8 +1,15 @@
-use forge_core::Database;
+use forge_core::{recompute_status, Database};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
 const CI_OUTPUT_LIMIT: usize = 4000;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
@@ -40,9 +47,19 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     f.mergeable = mergeable;
     f.branch_behind = behind;
 
+    // Enough is known here (branch existence, draft-ness) to tell
+    // proposed/specced/in-progress apart; reaching coded/qa needs CI and
+    // review too, which is why `sync_all_feature` recomputes again at the end.
+    let old_status = f.status;
+    let status_note = if recompute_status(f, now_secs()) {
+        format!(" status: {} -> {}", old_status, f.status)
+    } else {
+        String::new()
+    };
+
     Ok(format!(
-        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
-        feature_id, branch, &sha[..8], merged, ahead, mergeable
+        "{}: branch='{}' sha={} merged={} ahead={} mergeable={}{}",
+        feature_id, branch, &sha[..8], merged, ahead, mergeable, status_note
     ))
 }
 
@@ -95,6 +112,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
+    // Stamp which commit CI actually ran against, so a later rebase can be
+    // told apart from the commit this verdict is about — see "ci-stale" in
+    // check_merge_ready.
+    f.ci_head_sha = f.branch_sha.clone();
     f.ci_output = if combined.is_empty() { None } else { Some(truncate(&combined, CI_OUTPUT_LIMIT)) };
 
     let status_label = if ci.green { "PASS" } else { "FAIL" };
@@ -160,7 +181,7 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
 /// false forever with nothing in the output to explain why.
 pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     // Order matters: sync_branch records the SHA the later gates report against.
-    [
+    let mut msgs: Vec<String> = [
         ("sync-branch", sync_branch(db, feature_id)),
         ("ci", run_ci(db, feature_id)),
         ("compliance", sync_compliance(db, feature_id)),
@@ -171,7 +192,18 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
         Ok(m) => m,
         Err(e) => format!("{}: {} FAILED: {}", feature_id, gate, e),
     })
-    .collect()
+    .collect();
+
+    // Recomputed again here, not just inside sync_branch above: only once CI
+    // and review have also run does the feature have enough fresh state to
+    // potentially reach `coded` or `qa`.
+    if let Some(f) = db.features.get_mut(feature_id) {
+        let old_status = f.status;
+        if recompute_status(f, now_secs()) {
+            msgs.push(format!("{}: status: {} -> {}", feature_id, old_status, f.status));
+        }
+    }
+    msgs
 }
 
 /// Truncate to `max` characters.
@@ -235,9 +267,12 @@ mod tests {
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_head_sha: None,
             compliance_verdict: GateVerdict::None,
             compliance_head_sha: None,
             review_verdict: GateVerdict::None,
@@ -316,6 +351,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// `sync_branch` derives status as it goes, and reports the change in its
+    /// own message: linking a branch (even an empty, draft one) is enough to
+    /// tell `specced` apart from `in-progress`.
+    #[test]
+    fn sync_branch_derives_status_and_reports_the_change() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-derive-status-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        assert_eq!(db.features["x"].status, FeatureStatus::Specced);
+
+        let msg = sync_branch(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_eq!(db.features["x"].status, FeatureStatus::InProgress,
+            "a linked branch means work has started, even before it has commits");
+        assert!(msg.contains("status: specced -> in-progress"), "got: {}", msg);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// CI output is kept so a failure can be handed back to the agent that
     /// caused it. Without it, a retry prompt is byte-identical to the first.
     #[test]
@@ -368,6 +427,64 @@ mod tests {
         assert_eq!(msgs.len(), 4, "every gate should report: {:?}", msgs);
         assert!(msgs.iter().any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
             "the CI failure should be visible, got: {:?}", msgs);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// `run_ci` must stamp which commit it actually ran against, so a later
+    /// rebase can be told apart from the commit the green verdict is about.
+    #[test]
+    fn run_ci_stamps_ci_head_sha_to_branch_sha() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-head-sha-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.ci_command = "true".to_string();
+
+        sync_branch(&mut db, "x").unwrap();
+        let branch_sha = db.features["x"].branch_sha.clone();
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(db.features["x"].ci_checks_green);
+        assert_eq!(db.features["x"].ci_head_sha, branch_sha,
+            "ci_head_sha should record the commit CI actually ran against");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The gap this closes: a rebase moves `branch_sha` forward, but until CI
+    /// runs again `ci_head_sha` still points at the old commit — that mismatch
+    /// is what makes the staleness detectable by `check_merge_ready`.
+    #[test]
+    fn sync_branch_alone_leaves_ci_head_sha_pointing_at_the_old_commit() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-stale-sync-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.ci_command = "true".to_string();
+
+        sync_branch(&mut db, "x").unwrap();
+        run_ci(&mut db, "x").unwrap();
+        let ci_head_sha_before = db.features["x"].ci_head_sha.clone();
+
+        // A new commit lands on the branch (e.g. a rebase), but CI is not
+        // re-run — only the branch sync happens.
+        sh(&repo.join("../wt-x"), "echo more > more.txt && git add -A && git commit -qm more");
+        sync_branch(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        let branch_sha_after = db.features["x"].branch_sha.clone();
+        assert_ne!(branch_sha_after, ci_head_sha_before,
+            "the new commit should have moved branch_sha");
+        assert_eq!(db.features["x"].ci_head_sha, ci_head_sha_before,
+            "ci_head_sha must not move without CI actually running again");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

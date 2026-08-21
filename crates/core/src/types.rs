@@ -28,9 +28,16 @@ pub struct Feature {
     pub adhoc: bool,
     pub bumped_now: bool,
 
+    /// Who currently holds this feature, and when they took it — the lease
+    /// that keeps two sessions from being handed the same feature. `None`
+    /// means unclaimed; see `CLAIM_LEASE_SECS` for how long a claim holds.
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<u64>,
+
     pub ci_checks_green: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
+    pub ci_head_sha: Option<String>,
 
     pub compliance_verdict: GateVerdict,
     pub compliance_head_sha: Option<String>,

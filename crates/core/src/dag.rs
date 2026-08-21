@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::model::FeatureStatus;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
 pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &str) -> bool {
@@ -154,6 +155,21 @@ pub fn ready_features(features: &HashMap<String, Feature>, groups: &HashMap<Stri
     ready
 }
 
+/// `ready_features`, filtered to exclude anything currently claimed by someone
+/// else. `ready_features` itself stays claim-blind — it's used elsewhere for
+/// plain existence checks that have no caller identity to filter by.
+pub fn ready_features_for(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    caller: Option<&str>,
+    now: u64,
+) -> Vec<String> {
+    ready_features(features, groups)
+        .into_iter()
+        .filter(|id| features.get(id).is_some_and(|f| !is_claim_blocking(f, caller, now)))
+        .collect()
+}
+
 /// Why a feature is not ready to merge; empty means ready.
 ///
 /// `compliance_configured` says whether a compliance command exists at all. An
@@ -190,6 +206,12 @@ pub fn check_merge_ready(
     if f.ci_tests_collected > 0 && f.ci_tests_executed == 0 {
         reasons.push("tests-did-not-execute");
     }
+    // Only meaningful once CI has actually run against some commit: a feature
+    // that has never had CI run yet already gets "checks-not-green", and
+    // flagging staleness on top of that would just be noise.
+    if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
+        reasons.push("ci-stale");
+    }
     if compliance_configured {
         if !f.compliance_verdict.is_acceptable() {
             reasons.push("compliance-fail");
@@ -213,6 +235,43 @@ pub fn check_merge_ready(
     reasons
 }
 
+/// Derive `f.status` from what's actually true of it right now, and apply the
+/// change if it moved. Returns whether it changed.
+///
+/// Deliberately does not go through `status_transition_valid`'s forward-only
+/// check: that check exists to stop an agent hand-stepping status ahead of
+/// reality, but this function *is* reality being read back — it may
+/// legitimately move a feature backward (e.g. a rebase making CI stale drops
+/// a `Qa` feature back to `Coded`) as readily as forward.
+pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
+    if f.status.is_done() {
+        return false;
+    }
+    let held = claim_active(f, now);
+    let derived = if f.acceptance_criteria.is_empty() && f.branch_sha.is_none() {
+        FeatureStatus::Proposed
+    } else if f.branch_sha.is_none() && !held {
+        FeatureStatus::Specced
+    } else if held || (f.branch_sha.is_some() && f.draft) {
+        FeatureStatus::InProgress
+    } else if f.branch_sha.is_some()
+        && !f.draft
+        && !(f.ci_checks_green
+            && f.ci_head_sha.as_deref() == f.branch_sha.as_deref()
+            && f.review_verdict.is_acceptable()
+            && f.review_head_sha.as_deref() == f.branch_sha.as_deref())
+    {
+        FeatureStatus::Coded
+    } else {
+        FeatureStatus::Qa
+    };
+    if derived == f.status {
+        return false;
+    }
+    f.status = derived;
+    true
+}
+
 /// Consecutive selections of one feature at an unchanged branch SHA before it
 /// counts as spinning. Shared so the two selectors cannot disagree about it.
 const SPIN_THRESHOLD: usize = 3;
@@ -221,6 +280,25 @@ const SPIN_THRESHOLD: usize = 3;
 /// real group index: ungrouped work sorts last, because grouped work is planned
 /// work. It is still selectable when nothing grouped is ready.
 const UNGROUPED_ORDER: u32 = 99;
+
+/// How long a claim blocks other callers from selecting the same feature.
+/// Long enough for a real single-session agent run to finish; short enough
+/// that a crashed or abandoned session does not block a feature indefinitely.
+const CLAIM_LEASE_SECS: u64 = 4 * 3600;
+
+/// Whether `f` is currently held by anyone, lease still unexpired — claim
+/// facts without regard to who's asking. `is_claim_blocking` and
+/// `recompute_status` each add their own "who" question on top of this.
+fn claim_active(f: &Feature, now: u64) -> bool {
+    f.claimed_by.is_some() && now.saturating_sub(f.claimed_at.unwrap_or(0)) < CLAIM_LEASE_SECS
+}
+
+/// Whether `f`'s claim should keep `caller` from selecting it: someone else
+/// holds it, and their lease has not yet expired. The same caller reclaiming
+/// or resuming its own feature is never blocked.
+fn is_claim_blocking(f: &Feature, caller: Option<&str>, now: u64) -> bool {
+    claim_active(f, now) && f.claimed_by.as_deref() != caller
+}
 
 fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
     let recent: Vec<&SelectRecord> = history
@@ -243,7 +321,12 @@ fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
 /// written twice — honoured in `select_batch`, absent from `select_next` — so
 /// `bump-now` reported "marked for immediate execution" and then changed
 /// nothing about what `select-next` returned.
-fn bumped_ready(features: &HashMap<String, Feature>, history: &[SelectRecord]) -> Vec<String> {
+fn bumped_ready(
+    features: &HashMap<String, Feature>,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+) -> Vec<String> {
     let mut ids: Vec<String> = features
         .iter()
         .filter(|(id, f)| {
@@ -251,6 +334,7 @@ fn bumped_ready(features: &HashMap<String, Feature>, history: &[SelectRecord]) -
                 && !f.status.is_done()
                 && feature_deps_closed(features, id)
                 && !is_spinning(history, id)
+                && !is_claim_blocking(f, caller, now)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -287,14 +371,16 @@ pub fn select_next(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
     history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
 ) -> Option<String> {
     // A bump overrides plan order, never correctness: `bumped_ready` still
     // requires closed dependencies and still respects spin detection.
-    if let Some(bumped) = bumped_ready(features, history).into_iter().next() {
+    if let Some(bumped) = bumped_ready(features, history, caller, now).into_iter().next() {
         return Some(bumped);
     }
 
-    let ready = ready_features(features, groups);
+    let ready = ready_features_for(features, groups, caller, now);
     if ready.is_empty() {
         return None;
     }
@@ -313,6 +399,8 @@ pub fn select_batch(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
     history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
     max_speculative: usize,
 ) -> Vec<String> {
     let mut result = Vec::new();
@@ -321,7 +409,7 @@ pub fn select_batch(
     let is_spin = |fid: &str| -> bool { is_spinning(history, fid) };
 
     // Immediately: any feature marked for immediate execution and eligible.
-    for fid in bumped_ready(features, history) {
+    for fid in bumped_ready(features, history, caller, now) {
         result.push(fid);
     }
 
@@ -336,6 +424,7 @@ pub fn select_batch(
                 if f.status.is_done() { continue; }
                 if !feature_deps_closed(features, fid) { continue; }
                 if is_spin(fid) { continue; }
+                if is_claim_blocking(f, caller, now) { continue; }
                 result.push(fid.clone());
                 break;
             }
@@ -353,6 +442,7 @@ pub fn select_batch(
             if !feature_deps_closed(features, id) { return None; }
             if result.contains(id) { return None; }
             if is_spin(id) { return None; }
+            if is_claim_blocking(f, caller, now) { return None; }
             // Speculative features must be in an unblocked group
             let group_id = direct_parent(groups, id).map(|g| g.id.clone());
             if let Some(ref gid) = group_id {
@@ -543,8 +633,8 @@ mod tests {
             parallel_group: None, kind: crate::model::FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
+            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
@@ -595,10 +685,10 @@ mod tests {
         groups.insert("z".to_string(), { let mut g = make_group("z");
             g.children.push(GroupChild::Feature("late".to_string())); g });
 
-        assert_eq!(select_next(&features, &groups, &[]), Some("early".to_string()));
+        assert_eq!(select_next(&features, &groups, &[], None, 0), Some("early".to_string()));
 
         features.get_mut("late").unwrap().bumped_now = true;
-        assert_eq!(select_next(&features, &groups, &[]), Some("late".to_string()),
+        assert_eq!(select_next(&features, &groups, &[], None, 0), Some("late".to_string()),
             "bump_now must override plan order");
     }
 
@@ -614,7 +704,7 @@ mod tests {
             f
         });
         let groups = HashMap::new();
-        assert_ne!(select_next(&features, &groups, &[]), Some("bumped".to_string()),
+        assert_ne!(select_next(&features, &groups, &[], None, 0), Some("bumped".to_string()),
             "a bumped feature with an open dependency must not be selected");
     }
 
@@ -632,7 +722,7 @@ mod tests {
         features.insert("other".to_string(), make_feature("other"));
         let groups = HashMap::new();
         let history = vec![sel("stuck", "deadbeef"), sel("stuck", "deadbeef"), sel("stuck", "deadbeef")];
-        assert_ne!(select_next(&features, &groups, &history), Some("stuck".to_string()),
+        assert_ne!(select_next(&features, &groups, &history, None, 0), Some("stuck".to_string()),
             "a spinning bumped feature must not be selected");
     }
 
@@ -648,8 +738,8 @@ mod tests {
             g.children.push(GroupChild::Feature("a".to_string()));
             g.children.push(GroupChild::Feature("b".to_string())); g });
 
-        let next = select_next(&features, &groups, &[]).unwrap();
-        let batch = select_batch(&features, &groups, &[], 2);
+        let next = select_next(&features, &groups, &[], None, 0).unwrap();
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
         assert_eq!(next, "b");
         assert_eq!(batch.first(), Some(&"b".to_string()),
             "select_batch and select_next must pick the same bumped feature first");
@@ -673,7 +763,7 @@ mod tests {
         let s26 = plan_score(&features, &groups, &ids, "f26").unwrap();
         let s29 = plan_score(&features, &groups, &ids, "f29").unwrap();
         assert!(s26 < s29, "scores must keep separating past group 25: {} vs {}", s26, s29);
-        assert_eq!(select_next(&features, &groups, &[]), Some("f00".to_string()));
+        assert_eq!(select_next(&features, &groups, &[], None, 0), Some("f00".to_string()));
     }
 
     #[test]
@@ -689,6 +779,24 @@ mod tests {
         assert_eq!(ready_features(&features, &groups), vec!["a"]);
     }
 
+    /// `ready_features` itself must stay claim-blind (it backs plain existence
+    /// checks elsewhere); `ready_features_for` is what `show-ready` uses to
+    /// hide work someone else currently holds.
+    #[test]
+    fn ready_features_for_hides_a_claim_held_by_someone_else() {
+        let mut features = HashMap::new();
+        let mut a = make_feature("a");
+        a.claimed_by = Some("agent-1".to_string());
+        a.claimed_at = Some(1_000);
+        features.insert("a".to_string(), a);
+        let groups = HashMap::new();
+
+        assert_eq!(ready_features(&features, &groups), vec!["a"],
+            "the claim-blind query must still see it");
+        assert!(ready_features_for(&features, &groups, Some("agent-2"), 1_000).is_empty());
+        assert_eq!(ready_features_for(&features, &groups, Some("agent-1"), 1_000), vec!["a"]);
+    }
+
     #[test]
     fn check_merge_ready_test() {
         let mut features = HashMap::new();
@@ -699,6 +807,7 @@ mod tests {
         f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
@@ -717,6 +826,7 @@ mod tests {
         f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
@@ -737,6 +847,52 @@ mod tests {
     }
 
     #[test]
+    fn check_merge_ready_ci_stale() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        // Rebase landed a new commit; CI's verdict is still against the old one.
+        f.branch_sha = Some("def".to_string());
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"ci-stale"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_not_stale_when_shas_match() {
+        let mut features = HashMap::new();
+        let f = make_merge_ready_feature("a");
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(!reasons.contains(&"ci-stale"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_never_run_emits_no_ci_stale() {
+        // ci_head_sha still None: CI has simply never run. That must surface
+        // as "checks-not-green" only — not an extra, redundant "ci-stale".
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.ci_checks_green = false;
+        f.ci_head_sha = None;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"checks-not-green"));
+        assert!(!reasons.contains(&"ci-stale"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_stale_combines_with_other_reasons() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.branch_sha = Some("def".to_string());
+        f.branch_behind = true;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"ci-stale"));
+        assert!(reasons.contains(&"branch-behind"));
+    }
+
+    #[test]
     fn select_batch_returns_primary_and_speculative() {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
@@ -750,7 +906,7 @@ mod tests {
         let mut g2 = make_group("p2"); g2.children = vec![GroupChild::Feature("b".to_string()), GroupChild::Feature("c".to_string())];
         groups.insert("p1".to_string(), g1);
         groups.insert("p2".to_string(), g2);
-        let batch = select_batch(&features, &groups, &[], 2);
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
         assert_eq!(batch.len(), 3);
         assert_eq!(batch[0], "a");
     }
@@ -767,7 +923,7 @@ mod tests {
         let history: Vec<SelectRecord> = (0..3).map(|i| SelectRecord {
             feature_id: "a".to_string(), branch_sha: "sha1".to_string(), timestamp: i,
         }).collect();
-        let batch = select_batch(&features, &groups, &history, 2);
+        let batch = select_batch(&features, &groups, &history, None, 0, 2);
         assert!(batch.is_empty());
     }
 
@@ -969,10 +1125,184 @@ mod tests {
         f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         f
+    }
+
+    // --- Claim/lease ---
+
+    #[test]
+    fn claim_blocks_other_callers_within_the_lease() {
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(is_claim_blocking(&f, Some("agent-2"), 1_000));
+        assert!(is_claim_blocking(&f, None, 1_000));
+    }
+
+    #[test]
+    fn claim_never_blocks_the_same_caller() {
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(!is_claim_blocking(&f, Some("agent-1"), 1_000),
+            "the caller that holds a feature must be able to reclaim/resume it");
+    }
+
+    #[test]
+    fn claim_stops_blocking_once_the_lease_expires() {
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(is_claim_blocking(&f, Some("agent-2"), 1_000 + CLAIM_LEASE_SECS - 1));
+        assert!(!is_claim_blocking(&f, Some("agent-2"), 1_000 + CLAIM_LEASE_SECS),
+            "a lease that has fully elapsed must stop blocking other callers");
+    }
+
+    #[test]
+    fn select_next_excludes_a_feature_claimed_by_someone_else() {
+        let mut features = HashMap::new();
+        let mut a = make_feature("a");
+        a.claimed_by = Some("agent-1".to_string());
+        a.claimed_at = Some(1_000);
+        features.insert("a".to_string(), a);
+        let groups = HashMap::new();
+
+        assert_eq!(select_next(&features, &groups, &[], Some("agent-2"), 1_000), None);
+        assert_eq!(select_next(&features, &groups, &[], Some("agent-1"), 1_000), Some("a".to_string()));
+        assert_eq!(select_next(&features, &groups, &[], Some("agent-2"), 1_000 + CLAIM_LEASE_SECS), Some("a".to_string()));
+    }
+
+    #[test]
+    fn select_batch_excludes_a_feature_claimed_by_someone_else() {
+        let mut features = HashMap::new();
+        let mut a = make_feature("a");
+        a.parallel_safe = true;
+        a.claimed_by = Some("agent-1".to_string());
+        a.claimed_at = Some(1_000);
+        features.insert("a".to_string(), a);
+        let mut g = make_group("p1");
+        g.children = vec![GroupChild::Feature("a".to_string())];
+        let mut groups = HashMap::new();
+        groups.insert("p1".to_string(), g);
+
+        assert!(select_batch(&features, &groups, &[], Some("agent-2"), 1_000, 2).is_empty(),
+            "a feature claimed by someone else must not appear as primary or speculative");
+        assert_eq!(select_batch(&features, &groups, &[], Some("agent-1"), 1_000, 2), vec!["a".to_string()]);
+        assert_eq!(select_batch(&features, &groups, &[], Some("agent-2"), 1_000 + CLAIM_LEASE_SECS, 2), vec!["a".to_string()]);
+    }
+
+    // --- recompute_status ---
+
+    #[test]
+    fn recompute_status_leaves_terminal_statuses_alone() {
+        for terminal in [crate::model::FeatureStatus::Merged, crate::model::FeatureStatus::Wontfix] {
+            let mut f = make_feature("a");
+            f.status = terminal;
+            assert!(!recompute_status(&mut f, 0), "{:?} must never be recomputed", terminal);
+            assert_eq!(f.status, terminal);
+        }
+    }
+
+    #[test]
+    fn recompute_status_no_criteria_no_branch_is_proposed() {
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::Specced;
+        f.acceptance_criteria = Vec::new();
+        f.branch_sha = None;
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Proposed);
+    }
+
+    #[test]
+    fn recompute_status_criteria_no_branch_unclaimed_is_specced() {
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::Proposed;
+        f.branch_sha = None;
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Specced);
+    }
+
+    #[test]
+    fn recompute_status_expired_claim_falls_through_to_specced() {
+        // A lease that has fully elapsed must not keep pinning the feature at
+        // in-progress; it falls through to whatever the branch facts alone say.
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::InProgress;
+        f.branch_sha = None;
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(0);
+        assert!(recompute_status(&mut f, CLAIM_LEASE_SECS));
+        assert_eq!(f.status, crate::model::FeatureStatus::Specced);
+    }
+
+    #[test]
+    fn recompute_status_active_claim_is_in_progress_even_without_a_branch() {
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::Specced;
+        f.branch_sha = None;
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(recompute_status(&mut f, 1_000));
+        assert_eq!(f.status, crate::model::FeatureStatus::InProgress);
+    }
+
+    #[test]
+    fn recompute_status_draft_branch_is_in_progress() {
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::Specced;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = true;
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::InProgress);
+    }
+
+    #[test]
+    fn recompute_status_branch_with_commits_but_gates_not_green_is_coded() {
+        let mut f = make_merge_ready_feature("a");
+        f.status = crate::model::FeatureStatus::InProgress;
+        f.ci_checks_green = false;
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Coded);
+    }
+
+    #[test]
+    fn recompute_status_ci_green_but_stale_stays_coded_not_qa() {
+        let mut f = make_merge_ready_feature("a");
+        f.status = crate::model::FeatureStatus::InProgress;
+        // CI is green, but against an old commit — branch has since moved on.
+        f.ci_head_sha = Some("old-sha".to_string());
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Coded,
+            "stale-but-green CI must not be enough to reach qa");
+    }
+
+    #[test]
+    fn recompute_status_review_stale_stays_coded_not_qa() {
+        let mut f = make_merge_ready_feature("a");
+        f.status = crate::model::FeatureStatus::InProgress;
+        f.review_head_sha = Some("old-sha".to_string());
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Coded,
+            "a stale review verdict must not be enough to reach qa");
+    }
+
+    #[test]
+    fn recompute_status_everything_green_and_fresh_is_qa() {
+        let mut f = make_merge_ready_feature("a");
+        f.status = crate::model::FeatureStatus::Coded;
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Qa);
+    }
+
+    #[test]
+    fn recompute_status_returns_false_when_nothing_changed() {
+        let mut f = make_merge_ready_feature("a"); // already qa
+        assert!(!recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Qa);
     }
 }

@@ -52,7 +52,7 @@ The two binaries are loosely coupled, Unix-tool style: each is useful alone, and
 If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
 
 - **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl "skill" (a registered flow, run — not spliced as text — wherever another flow references it) — see [Skills are flows](#skills-are-flows) below.
-- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`claude-plugin/forgectl`](claude-plugin/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review), `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup` commands, and a `PostToolUse` hook that pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` automatically after `merge-feature` runs, so GitHub stays a backup mirror rather than a review gate. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`claude-plugin/forgectl`](claude-plugin/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review) and `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup` commands. `merge-feature` itself pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` after a successful merge (opt out with `--no-push`), so GitHub stays a backup mirror rather than a review gate — this used to be a separate plugin `PostToolUse` hook, folded into `merge-feature` so it fires for every caller (including `workctl` subprocesses), not just Bash commands Claude runs directly. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
 - **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
 
 ### workctl standalone — a flow/vendor harness with no forge involved
@@ -174,6 +174,10 @@ Feature
    bumped_now:             bool             // bypass group ordering for selection
    adhoc:                  bool             // created from adhoc exploration, not yet integrated
 
+  -- claim/lease --
+  claimed_by:              Option<String>   // caller currently holding this feature
+  claimed_at:              Option<u64>      // unix seconds; lease expires after CLAIM_LEASE_SECS
+
   -- CI state --
   ci_checks_green:        bool
   ci_tests_collected:     u32
@@ -259,7 +263,25 @@ proposed -> specced -> in-progress -> coded -> qa -> merged
                                            \-> wontfix
 ```
 
-Transitions only move forward (validated). `wontfix` and `merged` are terminal and reachable from any state. A feature is "done" when status is `merged` or `wontfix`. A group is done per its `CompletionRule` evaluated over its direct children, recursively — a `Feature` child is done via its status, a `Group` child is done via its own completion rule. This is what used to be two separate rules ("a phase is complete when all its features are done", "a release is complete when all its phases are done") — the same `AllChildrenDone` rule, now expressed once and applying at any depth.
+`merged` and `wontfix` are terminal, reachable from any non-terminal state, and are the only statuses ever hand-set — `merged` by `merge-feature`, `wontfix` by `set-status <id> wontfix` (the *only* status `set-status` still accepts; every other target is rejected with a pointer at what to run instead). A feature is "done" when status is `merged` or `wontfix`.
+
+Every non-terminal status is **derived**, not hand-advanced. `dag::recompute_status(feature, now)` re-evaluates it from the feature's own fields, first match wins:
+
+1. `acceptance_criteria` empty and no `branch_sha` yet -> `proposed`.
+2. No `branch_sha`, and not currently claimed (or the claim's lease has expired) -> `specced`.
+3. Claimed with an unexpired lease, **or** a `branch_sha` exists but the branch is still `draft` (no commits of its own) -> `in-progress`.
+4. A `branch_sha` with real commits (`!draft`), but CI/review aren't both green *and* fresh against that exact SHA -> `coded`.
+5. Otherwise (commits exist, CI is green and fresh, review is acceptable and fresh) -> `qa`.
+
+This deliberately does **not** go through the forward-only transition check: it's reading reality back, not an agent hand-stepping status, so it may legitimately move a feature backward too (a rebase that makes CI stale can drop a `qa` feature back to `coded`). It runs at the end of `sync-branch` (enough is known there to separate proposed/specced/in-progress) and again at the end of `sync-all`/`sync-all-features`, after CI, compliance, and review have all run — only then is there enough fresh state to potentially reach `coded` or `qa`. Either call reports a `status: X -> Y` line when it actually changes something.
+
+A group is done per its `CompletionRule` evaluated over its direct children, recursively — a `Feature` child is done via its status, a `Group` child is done via its own completion rule. This is what used to be two separate rules ("a phase is complete when all its features are done", "a release is complete when all its phases are done") — the same `AllChildrenDone` rule, now expressed once and applying at any depth.
+
+### Claims and leases
+
+`claimed_by`/`claimed_at` record who currently holds a feature and when they took it — what keeps two concurrent sessions (or a human and an agent) from being handed the same feature by `select-next`/`select-batch`. A claim blocks every caller except the one holding it; it stops blocking once its lease (`CLAIM_LEASE_SECS`, 4 hours — long enough for a real single-session run, short enough that a crashed or abandoned session doesn't block a feature indefinitely) has elapsed, at which point it's selectable by anyone again, including the original caller.
+
+`select-next --claim` and `select-batch --claim` (only the primary pick, not the speculative ones — those stay open for whoever actually selects them) are how a caller actually takes a feature: on a successful selection they stamp `claimed_by`/`claimed_at` for the resolved caller (`$FORGECTL_AGENT`, or `unidentified` if unset) and advance status to `in-progress` — but only if the feature hasn't started yet (`proposed`/`specced`); reclaiming or resuming a feature already at `coded` or further never regresses it. A plain select (no `--claim`) stays a pure read, same as before. `show-ready` filters out anything currently claimed by someone else, so a feature another caller holds doesn't look available; `status-summary`'s raw ready count does not filter by claim — it's meant to answer "how much is left", not "what can I personally start right now".
 
 ### Dependency cycles
 
@@ -365,7 +387,7 @@ Never gated: every read-only query, and everything that records what git, CI, or
 | Command | Mutates | Description |
 |---|---|---|
 | `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated) |
-| `set-status <id> <status>` | yes | Update feature status (forward-only transitions) |
+| `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)) |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
 | `set-compliance <id> <verdict>` | yes | Record compliance gate result |
@@ -424,7 +446,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 
 | Command | Mutates | Description |
 |---|---|---|
-| `show-ready` | no | Show features ready to develop (deps closed, group unblocked) |
+| `show-ready` | no | Show features ready to develop (deps closed, group unblocked, not claimed by someone else) |
 | `show-waterfall` | no | Show root groups in topological order, recursing into children, with feature readiness |
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
@@ -447,13 +469,15 @@ Selection and [merge readiness](#merge-readiness-checks) are the two halves of o
 
 | Command | Mutates | Description |
 |---|---|---|
-| `select-next [--allow-dirty]` | no | Pick the best feature (bumped first, then plan-order, deps-closed) |
-| `select-batch [--max-spec N] [--allow-dirty]` | no | Pick primary + N speculative features (parallel_safe, cross-group) |
+| `select-next [--allow-dirty] [--claim]` | with `--claim` | Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
+| `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
 | `status-summary` | no | Dashboard: counts by status, group completion, uncommitted trunk paths |
 | `check-clean` | no | List uncommitted trunk paths and who claims them; exits non-zero when dirty |
 
 Plan order is `group_index * 10 + risk`, where `group_index` is the position of the feature's group in the sorted list of leaf group ids — so **group ids are load-bearing**: renaming a group reorders the queue. A feature in no group sorts after every grouped one.
+
+`--claim` is how a caller actually takes a feature: it stamps `claimed_by`/`claimed_at` and, if the feature hasn't started yet, advances it to `in-progress` — see [Claims and leases](#claims-and-leases). Without `--claim`, selection stays a pure read, as before.
 
 `bump-now` jumps the queue: `select_next` and `select_batch` both consult one `bumped_ready` predicate, which still requires closed dependencies and still applies spin detection. A bump reorders work; it does not make ineligible work eligible.
 
@@ -477,11 +501,12 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | Reason code | Meaning |
 |-------------|---------|
 | `already-done` | Status is `merged` or `wontfix` (short-circuits) |
-| `branch-is-draft` | `draft == true` |
+| `branch-has-no-commits` | `draft == true` (branch has no commits of its own yet) |
 | `acceptance-criteria-empty` | `acceptance_criteria` is empty |
 | `branch-behind` | `branch_behind == true` (feature branch is behind main) |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
+| `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once) |
 | `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` |
 | `compliance-stale` | `compliance_head_sha != branch_sha` |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` |

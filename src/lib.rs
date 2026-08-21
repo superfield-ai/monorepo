@@ -9,11 +9,79 @@ use std::path::{Path, PathBuf};
 #[command(name = "forgectl")]
 #[command(about = "Local forge for engineering project coordination")]
 struct Cli {
-    #[arg(long, default_value = ".forgectl.db", global = true)]
-    db: PathBuf,
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Resolve the database path to use for this invocation.
+///
+/// An explicit `--db` always wins. Otherwise, `fctl ensure-worktree` checks
+/// out features into linked git worktrees whose cwd never contains
+/// `.forgectl.db` (it's gitignored, so it exists only in the main checkout) —
+/// resolving the bare default there used to load as an empty database and let
+/// the next mutating command silently fork a second, disconnected plan. Going
+/// through git's common dir finds the main checkout root from any worktree, so
+/// every worktree shares the one real database.
+fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    let result = forge_git::run("git", &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if result.exit_ok {
+        let common_dir = result.stdout.trim();
+        if !common_dir.is_empty() {
+            let common_path = Path::new(common_dir);
+            // A non-bare checkout's common-dir is a ".git" directory one level
+            // under the repo root, so climb out of it. A bare repo (the shared
+            // object store in a `clone --bare` + `worktree add` layout) has no
+            // such subdirectory to climb out of — its common-dir *is* the repo
+            // root already. Taking `.parent()` unconditionally would anchor
+            // bare-repo worktrees one level too high, next to whatever sibling
+            // bare repos happen to share that parent directory, and collide
+            // `.forgectl.db` across unrelated projects.
+            let anchor = if common_path.file_name().is_some_and(|n| n == ".git") {
+                common_path.parent()
+            } else {
+                Some(common_path)
+            };
+            if let Some(root) = anchor {
+                return root.join(".forgectl.db");
+            }
+        }
+    }
+    PathBuf::from(".forgectl.db")
+}
+
+/// Current unix time for claim stamps and lease checks. `dag`/`db` stay pure
+/// and take this as a plain `u64` rather than calling `SystemTime::now()`
+/// themselves — this is the one place in the CLI layer that does.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Stand-in caller identity when `$FORGECTL_AGENT` is unset. Same term the
+/// capability-refusal message already uses for this case, kept consistent
+/// rather than inventing a second name for the same situation.
+const UNIDENTIFIED_CALLER: &str = "unidentified";
+
+/// Record `caller` as holding `feature_id`, refreshing the lease. Advances
+/// status to `in-progress` only if the feature hasn't started yet —
+/// reclaiming an already-`coded`-or-further feature to resume it must not
+/// regress it back to square one.
+fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+    if let Some(f) = db.get_feature_mut(feature_id) {
+        f.claimed_by = Some(caller.to_string());
+        f.claimed_at = Some(now);
+        if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
+            f.status = FeatureStatus::InProgress;
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -163,11 +231,20 @@ enum Commands {
         /// Hand out work even though trunk has uncommitted changes.
         #[arg(long)]
         allow_dirty: bool,
+        /// Take the selected feature: record this caller as `claimed_by` and
+        /// advance it to `in-progress` if it hasn't started yet.
+        #[arg(long)]
+        claim: bool,
     },
     /// Pick primary + speculative features
     SelectBatch {
         #[arg(long, default_value = "2")] max_speculative: usize,
         #[arg(long)] allow_dirty: bool,
+        /// Claim the primary pick (not the speculative ones — those stay
+        /// available for whoever actually calls select-next/select-batch on
+        /// them next).
+        #[arg(long)]
+        claim: bool,
     },
     /// Show where a feature sits in the execution queue
     PlanPosition { id: String },
@@ -176,7 +253,13 @@ enum Commands {
 
     // --- Tier 3: Mutation workflows ---
     /// Merge a ready feature's branch into main
-    MergeFeature { id: String },
+    MergeFeature {
+        id: String,
+        /// Keep the merge local; skip the push to origin that otherwise
+        /// follows a successful merge automatically.
+        #[arg(long)]
+        no_push: bool,
+    },
     /// Validate a feature (check deps, phase assignment, criteria)
     ValidateFeature { id: String },
 
@@ -506,7 +589,11 @@ fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&s
 
 // --- Command execution ---
 
-fn execute_command(db: &mut Database, command: Commands) -> bool {
+/// `agent`/`now` are only consulted by the handful of arms that touch claims
+/// or selection (`SelectNext`, `SelectBatch`, `Tick`, `AutoLoop`) — threaded
+/// through here rather than re-read per arm so every arm in one dispatch
+/// agrees on who's asking and what time it is.
+fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, now: u64) -> bool {
     match command {
         Commands::AddFeature {
             id, problem, branch_name, status, acceptance_criteria, test_plan,
@@ -525,8 +612,9 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 test_plan, agent_handoff, dependencies: Vec::new(), parallel_safe: false,
                 parallel_group: None, kind, risk, expected_touchpoints: touchpoints,
                 test_surfaces, branch_sha: None, draft: true, mergeable: false,
-                branch_behind: false, adhoc: false, bumped_now: false,
-                ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+                branch_behind: false,
+                adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
+                ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
                 compliance_verdict: GateVerdict::None, compliance_head_sha: None,
                 review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
             };
@@ -535,18 +623,28 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             true
         }
 
-        Commands::SetStatus { id, status } => match db.get_feature_mut(&id) {
-            Some(f) => {
-                if !Database::status_transition_valid(f.status, status) {
-                    println!("Invalid transition: {} -> {} (status can only move forward)", f.status, status);
-                    return false;
-                }
-                f.status = status;
-                println!("Updated {} status to {}", id, f.status);
-                true
+        Commands::SetStatus { id, status } => {
+            if status != FeatureStatus::Wontfix {
+                println!(
+                    "set-status now only accepts wontfix — every other status is derived \
+                     automatically by sync-branch/sync-all, or set by merge-feature. To mark \
+                     this out of scope: fctl set-status {} wontfix.", id
+                );
+                return false;
             }
-            None => { println!("Feature {} not found", id); false }
-        },
+            match db.get_feature_mut(&id) {
+                Some(f) => {
+                    if !Database::status_transition_valid(f.status, status) {
+                        println!("Invalid transition: {} -> {} (status can only move forward)", f.status, status);
+                        return false;
+                    }
+                    f.status = status;
+                    println!("Updated {} status to {}", id, f.status);
+                    true
+                }
+                None => { println!("Feature {} not found", id); false }
+            }
+        }
 
         Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
             Some(f) => {
@@ -735,11 +833,16 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                     Some(ref sha) => println!("  Branch: {} (sha={}, draft={}, mergeable={})", f.branch_name, &sha[..8], f.draft, f.mergeable),
                     None => println!("  Branch: {} (not linked)", f.branch_name),
                 }
-                println!("  CI: green={} collected={} executed={}", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed);
+                println!("  CI: green={} collected={} executed={} (sha={})", f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed,
+                    f.ci_head_sha.as_deref().unwrap_or("none"));
                 println!("  Compliance: {} (sha={})", f.compliance_verdict,
                     f.compliance_head_sha.as_deref().unwrap_or("none"));
                 println!("  Review: {} (sha={})", f.review_verdict,
                     f.review_head_sha.as_deref().unwrap_or("none"));
+                match (&f.claimed_by, f.claimed_at) {
+                    (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
+                    _ => println!("  Claimed by: none"),
+                }
                 false
             }
             None => { println!("Feature {} not found", id); false }
@@ -918,7 +1021,8 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         },
 
         Commands::ShowReady => {
-            let ready = db.ready_features();
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let ready = db.ready_features_for(Some(caller), now);
             if ready.is_empty() { println!("No features ready to develop."); }
             else {
                 for id in &ready {
@@ -1178,36 +1282,57 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             std::process::exit(1);
         }
 
-        Commands::SelectNext { allow_dirty } => {
+        Commands::SelectNext { allow_dirty, claim } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
                 return false;
             }
-            match db.select_next() {
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let selected = db.select_next(Some(caller), now);
+            match &selected {
                 Some(id) => {
-                    let f = &db.features[&id];
+                    let f = &db.features[id];
                     println!("Next: {} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
-                    if let Some(pos) = db.group_position(&id) { println!("  {}", pos); }
+                    if let Some(pos) = db.group_position(id) { println!("  {}", pos); }
                 }
                 None => println!("No features ready to develop."),
             }
-            false
+            match selected {
+                Some(id) if claim => {
+                    claim_feature(db, &id, caller, now);
+                    println!("Claimed {} for {}", id, caller);
+                    true
+                }
+                _ => false,
+            }
         }
 
-        Commands::SelectBatch { max_speculative, allow_dirty } => {
+        Commands::SelectBatch { max_speculative, allow_dirty, claim } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
                 return false;
             }
-            let batch = db.select_batch(max_speculative);
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let batch = db.select_batch(Some(caller), now, max_speculative);
             if batch.is_empty() {
                 println!("No features ready to develop.");
-            } else {
-                for (i, id) in batch.iter().enumerate() {
-                    let f = &db.features[id];
-                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
-                    println!("  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
-                }
+                return false;
             }
-            false
+            for (i, id) in batch.iter().enumerate() {
+                let f = &db.features[id];
+                let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                println!("  {} {} [{}] {} (risk={})", label, id, f.status, f.problem, f.risk);
+            }
+            // Only the primary is claimed: the speculative picks stay open
+            // for whoever actually runs select-next/select-batch on them —
+            // claiming every candidate here would lock out the very
+            // parallelism speculative selection exists for.
+            match batch.first() {
+                Some(id) if claim => {
+                    claim_feature(db, id, caller, now);
+                    println!("Claimed {} for {}", id, caller);
+                    true
+                }
+                _ => false,
+            }
         }
 
         Commands::PlanPosition { id } => match db.group_position(&id) {
@@ -1247,7 +1372,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Tier 3: Mutation workflows ---
 
-        Commands::MergeFeature { id } => {
+        Commands::MergeFeature { id, no_push } => {
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 println!("{}: NOT ready — {}", id, reasons.join(", "));
@@ -1275,6 +1400,25 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             }
             let _ = forge_git::run("git", &["branch", "-d", &branch]);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            // A failed push must never undo or fail the merge: the merge
+            // already happened locally, and that has to stay true regardless
+            // of network state. This is also why the push runs after the
+            // branch delete above rather than gating it.
+            if no_push {
+                // Silent: --no-push is an explicit request to stay local.
+            } else if !forge_git::git_has_remote("origin") {
+                println!("no 'origin' remote — merge stayed local");
+            } else {
+                let push = forge_git::run("git", &["push", "-u", "origin", &trunk]);
+                if push.exit_ok {
+                    println!("pushed origin/{}", trunk);
+                } else {
+                    println!(
+                        "push failed — local merge is intact; retry with git push or /forgectl:backup: {}",
+                        push.stderr.trim()
+                    );
+                }
+            }
             true
         }
 
@@ -1498,8 +1642,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 }
             }
 
-            // Phase 3: Select — primary + speculative
-            let batch = db.select_batch(2);
+            // Phase 3: Select — primary + speculative. Normalized the same way
+            // select-next/select-batch/show-ready are: an unset $FORGECTL_AGENT
+            // must resolve to the same "unidentified" caller everywhere, or a
+            // feature claimed via `select-next --claim` with no agent set reads
+            // here as held by someone else instead of the same caller resuming.
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let batch = db.select_batch(Some(caller), now, 2);
             if batch.is_empty() {
                 // Phase 6: Idle — suggest what to unblock
                 println!("\nNo features ready to develop.");
@@ -1553,7 +1702,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 count += 1;
                 if max > 0 && count > max { break; }
                 println!("=== tick {} ===", count);
-                execute_command(db, Commands::Tick { allow_dirty });
+                execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
                 if max == 0 { std::thread::sleep(std::time::Duration::from_secs(5)); }
             }
             false
@@ -1896,7 +2045,7 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                             println!("{}", msg);
                             continue;
                         }
-                        let dirty = execute_command(db, cli.command);
+                        let dirty = execute_command(db, cli.command, agent, now_secs());
                         if dirty {
                             if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
                         }
@@ -1940,26 +2089,33 @@ pub fn run() {
         print_capabilities(&granted, agent.as_deref(), raw_caps.as_deref());
         return;
     }
+    let db_path = resolve_db_path(cli.db);
+    if !db_path.exists() {
+        eprintln!("No database found at {} — starting from an empty one.", db_path.display());
+    }
     // A missing file already loads as an empty database, so any error here means
     // the file exists and cannot be read. Continuing would hand back an empty
     // database that the next mutating command would save straight over the top
     // of the user's real one.
-    let mut db = match Database::load(&cli.db) {
+    let mut db = match Database::load(&db_path) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("Error: {}", e);
             eprintln!("Refusing to continue: proceeding would overwrite {} with an empty database.",
-                cli.db.display());
+                db_path.display());
             std::process::exit(1);
         }
     };
 
     if matches!(cli.command, Commands::Shell) {
-        run_shell(&mut db, &cli.db, &granted, agent.as_deref());
+        run_shell(&mut db, &db_path, &granted, agent.as_deref());
     } else {
-        let dirty = execute_command(&mut db, cli.command);
+        // Computed once here rather than re-read per command: every arm in
+        // one dispatch should agree on who's asking and what time it is.
+        let now = now_secs();
+        let dirty = execute_command(&mut db, cli.command, agent.as_deref(), now);
         if dirty {
-            if let Err(e) = db.save(&cli.db) { eprintln!("Failed to save: {}", e); }
+            if let Err(e) = db.save(&db_path) { eprintln!("Failed to save: {}", e); }
         }
     }
 }
@@ -1979,11 +2135,28 @@ mod tests {
             parallel_group: None, kind: FeatureKind::Feature, risk: 5,
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
-            adhoc: false, bumped_now: false,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+            adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
+            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
+    }
+
+    /// A feature `check_merge_ready` accepts outright, for tests that exercise
+    /// what `merge-feature` does once readiness is no longer in question.
+    fn make_mergeable_feature(id: &str) -> Feature {
+        let mut f = make_feature(id);
+        f.status = FeatureStatus::Qa;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        f.mergeable = true;
+        f.branch_behind = false;
+        f.ci_checks_green = true;
+        f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("abc".to_string());
+        f
     }
 
     fn make_group(id: &str) -> Group {
@@ -2008,7 +2181,7 @@ mod tests {
                 "returns Hello, <name>!".to_string(),
                 "handles an empty name".to_string(),
             ],
-        });
+        }, None, 0);
         assert!(dirty);
         assert_eq!(db.features["a"].acceptance_criteria.len(), 2);
         assert_eq!(db.features["a"].acceptance_criteria[0], "returns Hello, <name>!",
@@ -2020,7 +2193,7 @@ mod tests {
         let mut db = Database::new();
         let dirty = execute_command(&mut db, Commands::SetCriteria {
             id: "nope".to_string(), criteria: vec!["x".to_string()],
-        });
+        }, None, 0);
         assert!(!dirty);
     }
 
@@ -2030,7 +2203,7 @@ mod tests {
         db.add_feature(make_feature("a"));
         let dirty = execute_command(&mut db, Commands::SetTestPlan {
             id: "a".to_string(), steps: vec!["unit, then integration".to_string()],
-        });
+        }, None, 0);
         assert!(dirty);
         assert_eq!(db.features["a"].test_plan, vec!["unit, then integration"]);
     }
@@ -2042,7 +2215,7 @@ mod tests {
         db.add_feature(make_feature("b"));
         let dirty = execute_command(&mut db, Commands::AddDependency {
             feature: "b".to_string(), depends_on: "a".to_string(),
-        });
+        }, None, 0);
         assert!(!dirty);
         assert!(db.features["b"].dependencies.is_empty());
     }
@@ -2053,9 +2226,43 @@ mod tests {
         let mut a = make_feature("a"); a.status = FeatureStatus::Qa; db.add_feature(a);
         let dirty = execute_command(&mut db, Commands::SetStatus {
             id: "a".to_string(), status: FeatureStatus::Coded,
-        });
+        }, None, 0);
         assert!(!dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Qa);
+    }
+
+    /// Status is derived now; `set-status` is only a route to the one thing
+    /// derivation can't decide on its own — that a feature is out of scope.
+    #[test]
+    fn cmd_set_status_rejects_everything_but_wontfix() {
+        for status in [
+            FeatureStatus::Proposed, FeatureStatus::Specced, FeatureStatus::InProgress,
+            FeatureStatus::Coded, FeatureStatus::Qa, FeatureStatus::Merged,
+        ] {
+            let mut db = Database::new();
+            let mut a = make_feature("a"); a.status = FeatureStatus::Proposed; db.add_feature(a);
+            let dirty = execute_command(&mut db, Commands::SetStatus {
+                id: "a".to_string(), status,
+            }, None, 0);
+            assert!(!dirty, "{:?} must be rejected", status);
+            assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
+        }
+    }
+
+    #[test]
+    fn cmd_set_status_wontfix_still_works_from_any_non_terminal_status() {
+        for status in [
+            FeatureStatus::Proposed, FeatureStatus::Specced, FeatureStatus::InProgress,
+            FeatureStatus::Coded, FeatureStatus::Qa,
+        ] {
+            let mut db = Database::new();
+            let mut a = make_feature("a"); a.status = status; db.add_feature(a);
+            let dirty = execute_command(&mut db, Commands::SetStatus {
+                id: "a".to_string(), status: FeatureStatus::Wontfix,
+            }, None, 0);
+            assert!(dirty, "wontfix from {:?} should be accepted", status);
+            assert_eq!(db.features["a"].status, FeatureStatus::Wontfix);
+        }
     }
 
     #[test]
@@ -2063,7 +2270,7 @@ mod tests {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
         execute_command(&mut db, Commands::SetBranch {
             id: "a".to_string(), sha: "abc123".to_string(),
-        });
+        }, None, 0);
         assert!(!db.features["a"].draft);
     }
 
@@ -2073,7 +2280,7 @@ mod tests {
         let mut a = make_feature("a"); a.ci_checks_green = true; a.ci_tests_executed = 5; db.add_feature(a);
         execute_command(&mut db, Commands::SetCi {
             id: "a".to_string(), green: None, collected: Some(10), executed: None,
-        });
+        }, None, 0);
         assert!(db.features["a"].ci_checks_green);
         assert_eq!(db.features["a"].ci_tests_collected, 10);
         assert_eq!(db.features["a"].ci_tests_executed, 5);
@@ -2087,7 +2294,7 @@ mod tests {
             status: FeatureStatus::Proposed, acceptance_criteria: Vec::new(), test_plan: Vec::new(),
             agent_handoff: String::new(), kind: FeatureKind::Feature, risk: 0,
             touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        });
+        }, None, 0);
         assert!(!dirty);
         assert!(!db.features.contains_key("a"));
     }
@@ -2099,7 +2306,7 @@ mod tests {
         let mut g = make_group("p1"); g.children = vec![GroupChild::Feature("a".to_string())]; db.add_group(g);
         let dirty = execute_command(&mut db, Commands::GroupRemoveFeature {
             group_id: "p1".to_string(), feature_id: "a".to_string(),
-        });
+        }, None, 0);
         assert!(dirty);
         assert!(db.groups["p1"].children.is_empty());
     }
@@ -2111,7 +2318,7 @@ mod tests {
         db.add_group(make_group("r1"));
         let dirty = execute_command(&mut db, Commands::GroupAddChild {
             parent_id: "r1".to_string(), child_id: "p1".to_string(),
-        });
+        }, None, 0);
         assert!(dirty);
         assert!(db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
         // No stored back-pointer: the parent is derived, not a field on p1.
@@ -2125,7 +2332,7 @@ mod tests {
         let mut r = make_group("r1"); r.children = vec![GroupChild::Group("p1".to_string())]; db.add_group(r);
         let dirty = execute_command(&mut db, Commands::GroupRemoveChild {
             parent_id: "r1".to_string(), child_id: "p1".to_string(),
-        });
+        }, None, 0);
         assert!(dirty);
         assert!(!db.groups["r1"].children.contains(&GroupChild::Group("p1".to_string())));
         assert!(db.group_parents("p1").is_empty());
@@ -2134,14 +2341,14 @@ mod tests {
     #[test]
     fn cmd_set_parallel_safe() {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetParallelSafe { id: "a".to_string(), safe: true });
+        execute_command(&mut db, Commands::SetParallelSafe { id: "a".to_string(), safe: true }, None, 0);
         assert!(db.features["a"].parallel_safe);
     }
 
     #[test]
     fn cmd_set_kind() {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
-        execute_command(&mut db, Commands::SetKind { id: "a".to_string(), kind: FeatureKind::DevScout });
+        execute_command(&mut db, Commands::SetKind { id: "a".to_string(), kind: FeatureKind::DevScout }, None, 0);
         assert_eq!(db.features["a"].kind, FeatureKind::DevScout);
     }
 
@@ -2150,9 +2357,9 @@ mod tests {
         let mut db = Database::new(); db.add_feature(make_feature("a"));
         execute_command(&mut db, Commands::SetSpecQuality {
             id: "a".to_string(), quality: Some("complete".to_string()),
-        });
+        }, None, 0);
         assert_eq!(db.features["a"].spec_quality.as_deref(), Some("complete"));
-        execute_command(&mut db, Commands::SetSpecQuality { id: "a".to_string(), quality: None });
+        execute_command(&mut db, Commands::SetSpecQuality { id: "a".to_string(), quality: None }, None, 0);
         assert!(db.features["a"].spec_quality.is_none());
     }
 
@@ -2160,7 +2367,7 @@ mod tests {
     fn cmd_set_ci_command() {
         let mut db = Database::new();
         assert!(db.ci_command.is_empty());
-        execute_command(&mut db, Commands::SetCiCommand { command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string() });
+        execute_command(&mut db, Commands::SetCiCommand { command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string() }, None, 0);
         assert_eq!(db.ci_command, "docker run --rm -v .:/w -w /w myimage ci.sh");
     }
 
@@ -2168,7 +2375,7 @@ mod tests {
     fn cmd_set_compliance_command() {
         let mut db = Database::new();
         assert!(db.compliance_command.is_empty());
-        execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() });
+        execute_command(&mut db, Commands::SetComplianceCommand { command: "make lint".to_string() }, None, 0);
         assert_eq!(db.compliance_command, "make lint");
     }
 
@@ -2176,7 +2383,7 @@ mod tests {
     fn cmd_set_default_branch() {
         let mut db = Database::new();
         assert_eq!(db.effective_default_branch(), "main");
-        let dirty = execute_command(&mut db, Commands::SetDefaultBranch { branch: "master".to_string() });
+        let dirty = execute_command(&mut db, Commands::SetDefaultBranch { branch: "master".to_string() }, None, 0);
         assert!(dirty);
         assert_eq!(db.effective_default_branch(), "master");
     }
@@ -2189,13 +2396,13 @@ mod tests {
             status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
             test_plan: vec!["t".to_string()], agent_handoff: String::new(),
             kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        });
+        }, None, 0);
         let dirty = execute_command(&mut db, Commands::AddFeature {
             id: "a".to_string(), problem: "p2".to_string(), branch_name: "b2".to_string(),
             status: FeatureStatus::Proposed, acceptance_criteria: vec!["c".to_string()],
             test_plan: vec!["t".to_string()], agent_handoff: String::new(),
             kind: FeatureKind::Feature, risk: 5, touchpoints: Vec::new(), test_surfaces: Vec::new(),
-        });
+        }, None, 0);
         assert!(!dirty);
     }
 
@@ -2204,7 +2411,7 @@ mod tests {
         let mut db = Database::new();
         let mut a = make_feature("a"); a.dependencies = vec!["missing".to_string()];
         db.add_feature(a);
-        let dirty = execute_command(&mut db, Commands::ValidateFeature { id: "a".to_string() });
+        let dirty = execute_command(&mut db, Commands::ValidateFeature { id: "a".to_string() }, None, 0);
         assert!(!dirty);
     }
 
@@ -2243,9 +2450,119 @@ mod tests {
         db.add_feature(f);
         db.assign_feature("feat1", "phase1").unwrap();
         db.bump_now("feat1").unwrap();
-        let batch = db.select_batch(2);
+        let batch = db.select_batch(None, 0, 2);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0], "feat1");
+    }
+
+    // --- Claim/lease ---
+
+    #[test]
+    fn cmd_select_next_claim_advances_proposed_to_in_progress() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a")); // starts proposed, no branch
+        let dirty = execute_command(&mut db, Commands::SelectNext {
+            allow_dirty: false, claim: true,
+        }, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+        assert_eq!(db.features["a"].claimed_at, Some(1_000));
+        assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
+    }
+
+    #[test]
+    fn cmd_select_next_claim_does_not_regress_a_coded_feature() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Coded;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = false;
+        db.add_feature(f);
+        let dirty = execute_command(&mut db, Commands::SelectNext {
+            allow_dirty: false, claim: true,
+        }, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"),
+            "claiming still records who resumed it");
+        assert_eq!(db.features["a"].status, FeatureStatus::Coded,
+            "resuming a feature already past in-progress must not regress its status");
+    }
+
+    #[test]
+    fn cmd_select_next_without_claim_never_mutates() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(&mut db, Commands::SelectNext {
+            allow_dirty: false, claim: false,
+        }, Some("agent-1"), 1_000);
+        assert!(!dirty, "a plain select must stay a pure read");
+        assert!(db.features["a"].claimed_by.is_none());
+        assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
+    }
+
+    /// `--claim` on select-batch only claims the primary pick — claiming
+    /// every speculative candidate too would lock out the parallelism
+    /// speculative selection exists for.
+    #[test]
+    fn cmd_select_batch_claim_claims_only_the_primary() {
+        let mut db = Database::new();
+        db.add_group_simple("p1", "P1");
+        let a = make_feature("a");
+        let mut b = make_feature("b"); b.parallel_safe = true;
+        db.add_feature(a);
+        db.add_feature(b);
+        db.assign_feature("a", "p1").unwrap();
+        let dirty = execute_command(&mut db, Commands::SelectBatch {
+            max_speculative: 2, allow_dirty: false, claim: true,
+        }, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+        assert!(db.features["b"].claimed_by.is_none(),
+            "speculative picks must stay unclaimed so another caller can take them");
+    }
+
+    /// End-to-end: `--claim` actually reaches the parsed command and the
+    /// handler that acts on it, not just the handler in isolation.
+    #[test]
+    fn select_next_claim_flag_end_to_end() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let cli = Cli::try_parse_from(&["fctl", "select-next", "--claim"]).expect("parse");
+        match &cli.command {
+            Commands::SelectNext { claim, .. } => assert!(*claim),
+            other => panic!("wrong command: {}", command_name(other)),
+        }
+        let dirty = execute_command(&mut db, cli.command, Some("agent-1"), 1_000);
+        assert!(dirty);
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+        assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
+    }
+
+    /// `tick` used to pass the raw, unnormalized `agent` straight to
+    /// `select_batch`, while `select-next`/`select-batch`/`show-ready` all
+    /// normalize an unset `$FORGECTL_AGENT` to `UNIDENTIFIED_CALLER` first.
+    /// With `$FORGECTL_AGENT` unset, a feature `select-next --claim`ed by
+    /// that same normalized caller would read inside `tick` as blocked by
+    /// someone else (`None != Some("unidentified")`), even though it is the
+    /// identical caller resuming its own claim. `db.record_select` is the
+    /// observable proxy here: it only fires for features `tick` actually
+    /// judged selectable.
+    #[test]
+    fn tick_agrees_with_select_next_about_the_unidentified_caller() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some(UNIDENTIFIED_CALLER.to_string());
+        f.claimed_at = Some(1_000);
+        // Ungrouped, non-parallel-safe features are only ever selected via
+        // `bumped_now` — irrelevant to what's under test, just what makes
+        // this feature reach the claim check at all without a group fixture.
+        f.bumped_now = true;
+        db.add_feature(f);
+
+        execute_command(&mut db, Commands::Tick { allow_dirty: true }, None, 1_000);
+
+        assert!(db.select_history.iter().any(|r| r.feature_id == "a"),
+            "tick must treat an unset $FORGECTL_AGENT as the same caller that already holds the claim");
     }
 
     #[test]
@@ -2378,11 +2695,11 @@ mod tests {
             Commands::ShowReady,
             Commands::StatusSummary,
             Commands::ShowFeature { id: "a".into() },
-            Commands::SelectNext { allow_dirty: false },
+            Commands::SelectNext { allow_dirty: false, claim: false },
             Commands::CheckClean,
             Commands::SyncAll { id: "a".into() },
             Commands::SetBranch { id: "a".into(), sha: "abc".into() },
-            Commands::MergeFeature { id: "a".into() },
+            Commands::MergeFeature { id: "a".into(), no_push: false },
             Commands::CheckMergeReady { id: "a".into() },
             Commands::IdleWork,
         ];
@@ -2462,7 +2779,7 @@ mod tests {
             "fctl", "--db", "/tmp/x.db", "set-criteria", "f",
             "--criterion", "--push mirrors it", "--criterion", "plain one",
         ]).expect("parse");
-        assert_eq!(cli.db, PathBuf::from("/tmp/x.db"));
+        assert_eq!(cli.db, Some(PathBuf::from("/tmp/x.db")));
         match cli.command {
             Commands::SetCriteria { id, criteria } => {
                 assert_eq!(id, "f");
@@ -2479,6 +2796,222 @@ mod tests {
             feature: "a".into(), depends_on: "b".into() }), "add-dependency");
         assert_eq!(command_name(&Commands::SetGroupScoutFeature {
             group_id: "g".into(), feature_id: None }), "set-group-scout-feature");
+    }
+
+    // --- resolve_db_path ---
+
+    // These tests move the process's current directory, so they have to run
+    // one at a time even under parallel test execution.
+    static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
+        CWD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sh(dir: &Path, script: &str) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .output()
+            .expect("failed to run shell");
+        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A git repo with one commit, ready to have a linked worktree added onto it.
+    fn init_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(&root, "git init -qb main && git config user.email t@t.t && git config user.name t");
+        sh(&root, "echo one > tracked.txt && git add -A && git commit -qm init");
+        root
+    }
+
+    fn in_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        let out = f();
+        std::env::set_current_dir(previous).unwrap();
+        out
+    }
+
+    /// An explicit `--db` must never be second-guessed by git resolution —
+    /// every existing caller that already passes `--db` has to keep working
+    /// exactly as before, worktree or not.
+    #[test]
+    fn explicit_db_wins_over_git_resolution() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-explicit-db-test");
+        let resolved = in_dir(&repo, || resolve_db_path(Some(PathBuf::from("/tmp/explicit.db"))));
+        assert_eq!(resolved, PathBuf::from("/tmp/explicit.db"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The failure this fix targets: `fctl ensure-worktree` checks a feature
+    /// out into a linked worktree whose cwd never has `.forgectl.db` (it's
+    /// gitignored), so resolving the bare default there must still land on
+    /// the main checkout's database rather than forking a new, empty one.
+    #[test]
+    fn linked_worktree_resolves_to_the_main_checkouts_database() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-worktree-db-test");
+        sh(&repo, "git worktree add -q ../forgectl-lib-worktree-db-test-wt -b feature/w main");
+        let wt = repo.parent().unwrap().join("forgectl-lib-worktree-db-test-wt");
+
+        let from_main = in_dir(&repo, || resolve_db_path(None));
+        let from_wt = in_dir(&wt, || resolve_db_path(None));
+
+        let expected = std::fs::canonicalize(&repo).unwrap().join(".forgectl.db");
+        assert_eq!(from_main, expected);
+        assert_eq!(from_wt, expected, "the worktree must resolve to the main checkout's db, not its own");
+
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A `git clone --bare` + `git worktree add` layout: the shared object
+    /// store has no ".git" subdirectory to climb out of, so anchoring there
+    /// must use the bare repo's own directory rather than its parent — two
+    /// sibling bare repos (`~/repos/a.git`, `~/repos/b.git`) sharing a parent
+    /// directory must not collide on the same `.forgectl.db`.
+    #[test]
+    fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
+        let _guard = lock_cwd();
+        let root = std::env::temp_dir().join("forgectl-lib-bare-db-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bare = root.join("proj.git");
+        sh(&root, "git init -qb main --bare proj.git");
+        sh(&bare, "git worktree add -q ../wt -b main-checkout");
+        let wt = root.join("wt");
+
+        let expected = std::fs::canonicalize(&bare).unwrap().join(".forgectl.db");
+        let from_wt = in_dir(&wt, || resolve_db_path(None));
+        assert_eq!(from_wt, expected,
+            "must anchor inside the bare repo, not one level above it");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Outside any git repo there is no common dir to anchor on, so
+    /// resolution has to fall back to today's plain relative path rather
+    /// than erroring out.
+    #[test]
+    fn non_git_directory_falls_back_to_the_relative_default() {
+        let _guard = lock_cwd();
+        let dir = std::env::temp_dir().join("forgectl-lib-non-git-db-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolved = in_dir(&dir, || resolve_db_path(None));
+        assert_eq!(resolved, PathBuf::from(".forgectl.db"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- merge-feature: push behavior ---
+    //
+    // These exercise merge-feature's own push of trunk, the behavior moved
+    // in from the plugin's PostToolUse hook so it fires for every caller
+    // (workctl subprocesses included), not just Bash commands Claude runs
+    // directly.
+
+    /// A repo on trunk `main` with a ready `feature/<id>` branch one commit
+    /// ahead, plus a `Database` whose "id" feature is merge-ready. Mirrors
+    /// what `merge-feature` expects to find in both git and the plan.
+    fn repo_with_ready_feature(name: &str, id: &str) -> (PathBuf, Database) {
+        let repo = init_repo(name);
+        sh(&repo, &format!(
+            "git checkout -qb feature/{id} && echo work > work.txt && git add -A && git commit -qm work && git checkout -q main"
+        ));
+        let mut db = Database::new();
+        db.add_feature(make_mergeable_feature(id));
+        (repo, db)
+    }
+
+    /// The motivating fix: with an `origin` configured, a successful merge
+    /// pushes trunk itself — true for any caller, not just Bash commands run
+    /// directly by Claude Code, which is what the old plugin hook was blind to.
+    #[test]
+    fn merge_feature_pushes_trunk_when_origin_is_configured() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-push-test", "a");
+        let origin = repo.parent().unwrap().join("forgectl-lib-merge-push-test-origin.git");
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(&repo, &format!("git remote add origin {}", origin.display()));
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let remote_main = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
+        assert!(remote_main.exit_ok && !remote_main.stdout.trim().is_empty(),
+            "origin should have received the pushed main branch");
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// No `origin` at all must not be silent about it (the old hook's silent
+    /// skip was part of why "did it push or not" was confusing) but it must
+    /// still leave the merge itself fully succeeded.
+    #[test]
+    fn merge_feature_with_no_origin_skips_push_but_still_merges() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-noorigin-test", "a");
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
+        assert!(branch_gone, "feature branch should be deleted after merge");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `--no-push` must keep a merge fully local even when a perfectly good
+    /// origin exists — otherwise there would be no way to merge without
+    /// touching the network.
+    #[test]
+    fn merge_feature_no_push_flag_skips_push_even_with_origin() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-nopush-test", "a");
+        let origin = repo.parent().unwrap().join("forgectl-lib-merge-nopush-test-origin.git");
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(&repo, &format!("git remote add origin {}", origin.display()));
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: true }, None, 0));
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let remote_refs = forge_git::run("git", &["ls-remote", origin.to_str().unwrap()]);
+        assert!(remote_refs.exit_ok && remote_refs.stdout.trim().is_empty(),
+            "--no-push must not push anything, but origin has: {}", remote_refs.stdout);
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// A push that fails (origin pointing nowhere real) must not undo the
+    /// merge: the merge already happened locally, and that has to stay true
+    /// regardless of network state.
+    #[test]
+    fn merge_feature_survives_a_push_failure() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-pushfail-test", "a");
+        sh(&repo, "git remote add origin /nonexistent/does-not-exist.git");
+
+        let dirty = in_dir(&repo, || execute_command(
+            &mut db, Commands::MergeFeature { id: "a".to_string(), no_push: false }, None, 0));
+
+        assert!(dirty, "the local merge must still count as a change");
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
+        assert!(branch_gone, "feature branch should still be deleted despite the push failure");
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
 }

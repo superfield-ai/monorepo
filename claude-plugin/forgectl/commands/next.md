@@ -7,7 +7,7 @@ Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/
 
 First run `<bin> check-clean`. If it reports uncommitted paths, say so before selecting anything and offer `/forgectl:capture` — `select-next` refuses on a dirty trunk, and its refusal is the answer to report rather than something to work around with `--allow-dirty`.
 
-If `$ARGUMENTS` is empty: run `<bin> select-next` and report the chosen feature (id, problem, risk) plus its plan position.
+If `$ARGUMENTS` is empty: run `<bin> select-next --claim` and report the chosen feature (id, problem, risk) plus its plan position. `--claim` records you as the one taking the feature (`claimed_by`/`claimed_at`) and advances it to `in-progress` if it hasn't started yet, so a concurrent session isn't handed the same feature — leave it off only if you're just looking, not about to start work.
 
 If `$ARGUMENTS` names a feature id: run `<bin> show-feature $ARGUMENTS` and `<bin> plan-position $ARGUMENTS` and report both — this is "show me this specific feature," not a fresh selection.
 

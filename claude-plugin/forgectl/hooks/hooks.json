@@ -1,18 +1,6 @@
 {
-  "description": "Push the trunk branch to origin after forgectl merges a feature locally, and refuse to end a session with work stranded in the trunk working tree.",
+  "description": "Refuse to end a session with work stranded in the trunk working tree.",
   "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/backup-push.sh",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
     "Stop": [
       {
         "hooks": [

@@ -6,8 +6,8 @@ It bundles:
 
 - **A skill** (`skills/forgectl-workflow`) that teaches Claude to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow.
 - **Commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup`.
-- **A backup-push hook** (`PostToolUse`) that pushes the configured trunk branch to `origin` right after any Bash command matching `forgectl merge-feature`/`fctl merge-feature` succeeds as a *process* — see `scripts/backup-push.sh` for why it always attempts the push rather than trying to detect whether the merge actually happened (short version: the push is idempotent, so it doesn't need to). It mirrors **trunk commits, and only those**: an unmerged feature branch, and the `.forgectl.db` plan file itself (gitignored by design), are not covered by it.
-- **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `fctl check-clean` and, when trunk is dirty, asks Claude to `fctl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. Like the backup hook it never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
+- **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `fctl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the `.forgectl.db` plan file itself (gitignored by design), are not covered by it.
+- **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `fctl check-clean` and, when trunk is dirty, asks Claude to `fctl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. It never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
 
 ## Installing
 
@@ -25,7 +25,7 @@ Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time
 claude --plugin-dir claude-plugin/forgectl
 ```
 
-Either way, the repo you run Claude Code in needs a `.forgectl.db` (see the root `architecture.md` for how `forgectl` itself is used) and an `origin` git remote for the backup push to have somewhere to go.
+Either way, the repo you run Claude Code in needs a `.forgectl.db` (see the root `architecture.md` for how `forgectl` itself is used) and an `origin` git remote for `merge-feature`'s automatic push to have somewhere to go.
 
 ## Finding the binary
 
@@ -53,5 +53,4 @@ FORGECTL_CAPS=all fctl add-dependency f12 --depends-on f7
 
 ## Scope
 
-- Only covers the "forgectl alone" workflow — a `workctl`-supervised loop shells out to `forgectl merge-feature` as a subprocess of `workctl` itself, which is invisible to this plugin's hook (the hook only sees Bash commands Claude runs directly).
-- The backup push targets whatever `fctl show-default-branch`/`forgectl show-default-branch` reports (falling back to `main` if neither binary is resolvable, or `$FORGECTL_BACKUP_BRANCH` if explicitly set) — it asks forgectl itself rather than hardcoding a branch name, so it stays correct even though this repo's own trunk is `master`, not `main`.
+- The automatic push targets whatever `fctl show-default-branch`/`forgectl show-default-branch` would report — `merge-feature` asks its own database for the configured trunk rather than hardcoding a branch name, so it stays correct even though this repo's own trunk is `master`, not `main`.

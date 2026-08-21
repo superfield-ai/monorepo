@@ -3,12 +3,12 @@
 # trunk working tree.
 #
 # The failure this exists for: work gets done directly on trunk, no feature
-# ever tracks it, `merge-feature` never runs so the backup hook never fires,
-# and the session ends. Nothing in the loop notices, because forgectl's own
+# ever tracks it, `merge-feature` never runs so nothing ever pushes it, and
+# the session ends. Nothing in the loop notices, because forgectl's own
 # workflow only has a path for work that is registered as a feature. That is
 # how 612 uncommitted lines came to sit on master.
 #
-# Like backup-push.sh, this must never fail the session: every exit path is 0.
+# This must never fail the session: every exit path is 0.
 # When trunk is dirty it asks Claude to keep going via the Stop hook's JSON
 # `decision: block` channel rather than a non-zero exit, so a hook that is
 # misconfigured, or a Claude Code that does not understand the payload, is a
@@ -52,9 +52,9 @@ cd "$cwd" 2>/dev/null || exit 0
 
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
 
-# Resolution order matches the forgectl-workflow skill and backup-push.sh: the
-# repo-local cargo build outranks PATH, because in the forgectl repo itself that
-# is the build under test.
+# Resolution order matches the forgectl-workflow skill: the repo-local cargo
+# build outranks PATH, because in the forgectl repo itself that is the build
+# under test.
 resolve_fctl() {
   if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
     printf '%s' "$FORGECTL_BIN"; return 0
