@@ -2324,7 +2324,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn cmd_set_default_branch() {
         let mut db = Database::new();
         assert_eq!(db.effective_default_branch(), "main");
