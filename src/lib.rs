@@ -16,7 +16,7 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Commands {
     // --- Feature commands ---
     AddFeature {
@@ -63,7 +63,9 @@ enum Commands {
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
     },
-    SetParallelSafe { id: String, #[arg(long)] safe: bool },
+    /// `--safe` takes an explicit true/false: clearing the flag has to be
+    /// expressible, and clap's default `bool` action is a valueless SetTrue.
+    SetParallelSafe { id: String, #[arg(long, action = clap::ArgAction::Set)] safe: bool },
     SetParallelGroup { id: String, #[arg(long)] group: Option<String> },
     SetKind { id: String, kind: FeatureKind },
     SetRisk { id: String, risk: u8 },
@@ -105,7 +107,7 @@ enum Commands {
     GroupRemoveChild { parent_id: String, child_id: String },
     SetGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
     RemoveGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
-    SetGroupParallel { group_id: String, parallel: bool },
+    SetGroupParallel { group_id: String, #[arg(long, action = clap::ArgAction::Set)] parallel: bool },
     SetGroupSerializationReason { group_id: String, reason: Option<String> },
     SetGroupScoutFeature { group_id: String, feature_id: Option<String> },
     AddParallelGroup { group_id: String, group_name: String, #[arg(value_delimiter = ',')] feature_ids: Vec<String> },
@@ -210,6 +212,257 @@ enum Commands {
     SetDefaultBranch { branch: String },
     /// Show the effective trunk branch (main if unset)
     ShowDefaultBranch,
+    /// Show which capabilities this caller holds and what they unlock
+    ShowCapabilities,
+}
+
+// --- Capabilities ---
+//
+// Some commands re-wire the plan itself rather than record what happened to it.
+// Those are gated behind a capability the caller has to present, so that an
+// agent handed a single feature to implement cannot quietly reorder the DAG it
+// was handed a slice of.
+//
+// Capabilities come from $FORGECTL_CAPS (comma- or space-separated). The value
+// `all` grants everything. Leaving the variable UNSET grants the default set
+// (`spec` + `plan`) so ordinary work needs no setup; setting it to the empty
+// string grants nothing, which is the read-only posture.
+//
+// This is a guardrail, not a security boundary: any caller that can set its own
+// environment can grant itself `replan`. The point is that doing so is an
+// explicit, greppable act rather than an accident. $FORGECTL_AGENT, if set, is
+// carried into the refusal message so the log says who was refused.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Capability {
+    /// Edit a feature's specification: criteria, test plan, handoff, risk, kind,
+    /// touchpoints, test surfaces, spec quality.
+    Spec,
+    /// Add work to the plan: new features, new groups, placing them in the tree.
+    Plan,
+    /// Re-wire existing work: dependency edges, group nesting and dependencies,
+    /// parallelism, and anything that forces execution order (bump/bump-now).
+    Replan,
+}
+
+impl Capability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Spec => "spec",
+            Capability::Plan => "plan",
+            Capability::Replan => "replan",
+        }
+    }
+
+    fn parse(token: &str) -> Option<Capability> {
+        match token {
+            "spec" => Some(Capability::Spec),
+            "plan" => Some(Capability::Plan),
+            "replan" => Some(Capability::Replan),
+            _ => None,
+        }
+    }
+}
+
+/// The capabilities granted when $FORGECTL_CAPS is unset. `replan` is
+/// deliberately absent: reorganizing the plan is the thing that has to be
+/// asked for.
+const DEFAULT_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan];
+
+const ALL_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan, Capability::Replan];
+
+/// Parse a $FORGECTL_CAPS value. `None` (variable unset) yields the default set.
+/// Unknown tokens are reported so a typo like `re-plan` fails loudly instead of
+/// silently granting nothing.
+pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
+    let raw = match raw {
+        None => return Ok(DEFAULT_CAPS.to_vec()),
+        Some(raw) => raw,
+    };
+    let mut caps = Vec::new();
+    let mut unknown = Vec::new();
+    for token in raw.split([',', ' ', '\t']).filter(|t| !t.is_empty()) {
+        let token = token.trim().to_ascii_lowercase();
+        if token == "all" {
+            return Ok(ALL_CAPS.to_vec());
+        }
+        match Capability::parse(&token) {
+            Some(cap) => {
+                if !caps.contains(&cap) {
+                    caps.push(cap);
+                }
+            }
+            None => unknown.push(token),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "FORGECTL_CAPS contains unknown capabilit{}: {} (known: spec, plan, replan, all)",
+            if unknown.len() == 1 { "y" } else { "ies" },
+            unknown.join(", "),
+        ));
+    }
+    caps.sort();
+    Ok(caps)
+}
+
+/// The capability a command requires, or `None` if it is ungated.
+///
+/// Ungated by design: every read-only query, and everything that records what
+/// git/CI/review actually did. Those describe reality; they don't reshape the
+/// plan, and gating them would only push agents into editing the DB by hand.
+fn required_capability(command: &Commands) -> Option<Capability> {
+    match command {
+        // --- Re-wiring the DAG ---
+        Commands::AddDependency { .. }
+        | Commands::RemoveDependency { .. }
+        | Commands::SetParallelSafe { .. }
+        | Commands::SetParallelGroup { .. }
+        | Commands::GroupRemoveFeature { .. }
+        | Commands::GroupRemoveChild { .. }
+        | Commands::SetGroupDepends { .. }
+        | Commands::RemoveGroupDepends { .. }
+        | Commands::SetGroupParallel { .. }
+        | Commands::SetGroupScoutFeature { .. }
+        | Commands::AddParallelGroup { .. }
+        | Commands::RemoveParallelGroup { .. }
+        | Commands::Bump { .. }
+        | Commands::BumpNow { .. }
+        | Commands::ClearBumpNow { .. }
+        | Commands::AdhocIntegrate { .. } => Some(Capability::Replan),
+
+        // --- Adding work to the plan ---
+        Commands::AddFeature { .. }
+        | Commands::AddGroup { .. }
+        | Commands::GroupAddFeature { .. }
+        | Commands::GroupAddChild { .. }
+        | Commands::AdhocStart { .. }
+        | Commands::SetGroupSerializationReason { .. } => Some(Capability::Plan),
+
+        // --- Specifying work already in the plan ---
+        Commands::SetCriteria { .. }
+        | Commands::SetTestPlan { .. }
+        | Commands::SetHandoff { .. }
+        | Commands::SetKind { .. }
+        | Commands::SetRisk { .. }
+        | Commands::SetSpecQuality { .. }
+        | Commands::SetTouchpoints { .. }
+        | Commands::SetTestSurfaces { .. } => Some(Capability::Spec),
+
+        // --- Ungated ---
+        //
+        // Listed one by one rather than caught by a `_` arm on purpose: with a
+        // catch-all, a newly added command silently defaults to ungated, and
+        // the one command most likely to be added here is another way to
+        // reshape the plan. Exhaustiveness turns that into a compile error, so
+        // the decision has to be made rather than defaulted into.
+        Commands::SetStatus { .. }
+        | Commands::SetBranch { .. }
+        | Commands::SetCi { .. }
+        | Commands::SetCompliance { .. }
+        | Commands::SetReview { .. }
+        | Commands::ListFeatures { .. }
+        | Commands::ShowFeature { .. }
+        | Commands::ListGroups { .. }
+        | Commands::ShowGroup { .. }
+        | Commands::ShowReady { .. }
+        | Commands::ShowWaterfall { .. }
+        | Commands::CheckMergeReady { .. }
+        | Commands::CheckGroupComplete { .. }
+        | Commands::Export { .. }
+        | Commands::Shell { .. }
+        | Commands::SyncBranch { .. }
+        | Commands::RunCi { .. }
+        | Commands::SyncCompliance { .. }
+        | Commands::SyncReview { .. }
+        | Commands::SyncAll { .. }
+        | Commands::SyncAllFeatures { .. }
+        | Commands::EnsureWorktree { .. }
+        | Commands::FindWorktree { .. }
+        | Commands::CleanupWorktrees { .. }
+        | Commands::WorktreeStatus { .. }
+        | Commands::SelectNext { .. }
+        | Commands::SelectBatch { .. }
+        | Commands::PlanPosition { .. }
+        | Commands::StatusSummary { .. }
+        | Commands::MergeFeature { .. }
+        | Commands::ValidateFeature { .. }
+        | Commands::Tick { .. }
+        | Commands::AutoLoop { .. }
+        | Commands::RetryStalled { .. }
+        | Commands::Remediate { .. }
+        | Commands::IdleWork { .. }
+        | Commands::AuditFeatures { .. }
+        | Commands::AuditGroups { .. }
+        | Commands::AuditGates { .. }
+        | Commands::AdhocStatus { .. }
+        | Commands::SetCiCommand { .. }
+        | Commands::ShowCiCommand { .. }
+        | Commands::SetComplianceCommand { .. }
+        | Commands::ShowComplianceCommand { .. }
+        | Commands::SetDefaultBranch { .. }
+        | Commands::ShowDefaultBranch { .. }
+        | Commands::ShowCapabilities { .. } => None,
+    }
+}
+
+/// The subcommand name as the user typed it, for error messages.
+///
+/// Taken from the derived `Debug` variant name and kebab-cased the way clap
+/// does, rather than a second hand-maintained match that would silently drift
+/// out of sync the first time a command is renamed.
+fn command_name(command: &Commands) -> String {
+    let debug = format!("{:?}", command);
+    let variant = debug
+        .split([' ', '(', '{'])
+        .next()
+        .unwrap_or("<unknown>");
+    let mut out = String::new();
+    for (i, ch) in variant.char_indices() {
+        if ch.is_ascii_uppercase() {
+            if i != 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Check `command` against the caller's capabilities. Returns the refusal
+/// message to print when it is not permitted.
+fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&str>) -> Result<(), String> {
+    let required = match required_capability(command) {
+        None => return Ok(()),
+        Some(cap) => cap,
+    };
+    if granted.contains(&required) {
+        return Ok(());
+    }
+    let granted_list = if granted.is_empty() {
+        "none".to_string()
+    } else {
+        granted.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    let caller = match agent {
+        Some(name) if !name.is_empty() => format!("agent '{}' (from $FORGECTL_AGENT)", name),
+        _ => "unidentified caller ($FORGECTL_AGENT unset)".to_string(),
+    };
+    let grant_value = {
+        let mut all: Vec<&str> = granted.iter().map(|c| c.as_str()).collect();
+        all.push(required.as_str());
+        all.join(",")
+    };
+    Err(format!(
+        "error: '{}' requires the '{}' capability\n  caller: {}\n  granted: {}\n  grant with: FORGECTL_CAPS={} <command>",
+        command_name(command),
+        required.as_str(),
+        caller,
+        granted_list,
+        grant_value,
+    ))
 }
 
 // --- Command execution ---
@@ -1261,12 +1514,39 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             println!("{}", db.effective_default_branch());
             false
         }
+        Commands::ShowCapabilities => unreachable!("show-capabilities is handled by main"),
     }
+}
+
+/// Print the caller's capabilities and what each one gates. Lives outside
+/// `execute_command` because the granted set comes from the environment, not
+/// the database, and `execute_command` only ever sees the database.
+fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&str>) {
+    match agent {
+        Some(name) if !name.is_empty() => println!("Caller: agent '{}'", name),
+        _ => println!("Caller: unidentified ($FORGECTL_AGENT unset)"),
+    }
+    match raw {
+        None => println!("FORGECTL_CAPS: unset (default grant)"),
+        Some("") => println!("FORGECTL_CAPS: set but empty (no grants — read-only)"),
+        Some(v) => println!("FORGECTL_CAPS: {}", v),
+    }
+    println!();
+    for cap in ALL_CAPS {
+        let held = if granted.contains(cap) { "yes" } else { "NO " };
+        println!("  [{}] {:<7} {}", held, cap.as_str(), match cap {
+            Capability::Spec => "edit a feature's spec (criteria, test plan, handoff, risk, kind, touchpoints, surfaces)",
+            Capability::Plan => "add work (add-feature, add-group, place it in the tree)",
+            Capability::Replan => "re-wire the DAG (dependencies, nesting, parallelism, bump)",
+        });
+    }
+    println!();
+    println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
 }
 
 // --- Shell ---
 
-fn run_shell(db: &mut Database, db_path: &Path) {
+fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: Option<&str>) {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
     let stdin = std::io::stdin();
     let mut line = String::new();
@@ -1307,7 +1587,7 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  group-add-child <parent> <child> / group-remove-child <parent> <child>");
                     println!("  set-group-depends <group> --depends-on <dep>");
                     println!("  remove-group-depends <group> --depends-on <dep>");
-                    println!("  set-group-parallel <group> <true|false>");
+                    println!("  set-group-parallel <group> --parallel <true|false>");
                     println!("  set-group-serialization-reason <group> <reason|none>");
                     println!("  set-group-scout-feature <group> <feature|none>");
                     println!("  add-parallel-group <group> <group-name> <ids,comma-separated>");
@@ -1327,7 +1607,11 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  remediate <id> / idle-work");
                     println!("  audit-features / audit-groups / audit-gates");
                     println!("  export");
+                    println!("  show-capabilities");
                     println!("  exit / quit");
+                    println!();
+                    println!("Plan-rewiring commands (dependencies, nesting, parallelism, bump)");
+                    println!("need the 'replan' capability; run show-capabilities to see yours.");
                     continue;
                 }
                 let args = match shlex::split(trimmed) {
@@ -1341,6 +1625,12 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                 ) {
                     Ok(cli) => {
                         if matches!(cli.command, Commands::Shell) { println!("Already in shell"); continue; }
+                        // The shell inherits the process's capabilities: entering it
+                        // is not an escape hatch around the gate.
+                        if let Err(msg) = check_capability(&cli.command, granted, agent) {
+                            println!("{}", msg);
+                            continue;
+                        }
                         let dirty = execute_command(db, cli.command);
                         if dirty {
                             if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
@@ -1362,6 +1652,29 @@ fn run_shell(db: &mut Database, db_path: &Path) {
 /// this, so the CLI has a single implementation and its tests build once.
 pub fn run() {
     let cli = Cli::parse();
+    let raw_caps = std::env::var("FORGECTL_CAPS").ok();
+    let granted = match parse_caps(raw_caps.as_deref()) {
+        Ok(caps) => caps,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+    };
+    let agent = std::env::var("FORGECTL_AGENT").ok();
+    // Checked before the database is loaded: a refused command must not create
+    // or touch .forgectl.db, so that a capability-less caller leaves no trace.
+    if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
+        eprintln!("{}", msg);
+        std::process::exit(3);
+    }
+
+    // Answered before the database is touched: "what am I allowed to do?" is a
+    // question about the environment, and it should still answer on a repo whose
+    // database is missing or unreadable.
+    if matches!(cli.command, Commands::ShowCapabilities) {
+        print_capabilities(&granted, agent.as_deref(), raw_caps.as_deref());
+        return;
+    }
     // A missing file already loads as an empty database, so any error here means
     // the file exists and cannot be read. Continuing would hand back an empty
     // database that the next mutating command would save straight over the top
@@ -1377,7 +1690,7 @@ pub fn run() {
     };
 
     if matches!(cli.command, Commands::Shell) {
-        run_shell(&mut db, &cli.db);
+        run_shell(&mut db, &cli.db, &granted, agent.as_deref());
     } else {
         let dirty = execute_command(&mut db, cli.command);
         if dirty {
@@ -1700,6 +2013,146 @@ mod tests {
         db.adhoc_start("feat1", "feature/test").unwrap();
         let result = db.adhoc_start("feat1", "feature/test");
         assert!(result.is_err());
+    }
+
+    // --- Capabilities ---
+
+    #[test]
+    fn caps_unset_grants_spec_and_plan_but_not_replan() {
+        let caps = parse_caps(None).unwrap();
+        assert!(caps.contains(&Capability::Spec));
+        assert!(caps.contains(&Capability::Plan));
+        assert!(!caps.contains(&Capability::Replan));
+    }
+
+    #[test]
+    fn caps_set_but_empty_grants_nothing() {
+        // Distinct from unset: an explicit empty value is the read-only posture,
+        // not "I forgot to configure this".
+        assert_eq!(parse_caps(Some("")).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn caps_all_grants_everything() {
+        assert_eq!(parse_caps(Some("all")).unwrap(), ALL_CAPS.to_vec());
+        // `all` wins wherever it appears in the list.
+        assert_eq!(parse_caps(Some("spec,all")).unwrap(), ALL_CAPS.to_vec());
+    }
+
+    #[test]
+    fn caps_parse_accepts_commas_spaces_and_case() {
+        let caps = parse_caps(Some("Spec, REPLAN plan")).unwrap();
+        assert_eq!(caps, vec![Capability::Spec, Capability::Plan, Capability::Replan]);
+    }
+
+    #[test]
+    fn caps_parse_rejects_unknown_token() {
+        let err = parse_caps(Some("spec,re-plan")).unwrap_err();
+        assert!(err.contains("re-plan"), "{}", err);
+        // A typo must not silently degrade to a partial grant.
+        assert!(parse_caps(Some("replan,bogus")).is_err());
+    }
+
+    #[test]
+    fn caps_replan_commands_are_gated() {
+        let default = parse_caps(None).unwrap();
+        let replan_cmds = vec![
+            Commands::AddDependency { feature: "a".into(), depends_on: "b".into() },
+            Commands::RemoveDependency { feature: "a".into(), depends_on: "b".into() },
+            Commands::SetParallelSafe { id: "a".into(), safe: true },
+            Commands::SetParallelGroup { id: "a".into(), group: None },
+            Commands::GroupRemoveFeature { group_id: "g".into(), feature_id: "a".into() },
+            Commands::GroupRemoveChild { parent_id: "g".into(), child_id: "h".into() },
+            Commands::SetGroupDepends { group_id: "g".into(), depends_on: "h".into() },
+            Commands::RemoveGroupDepends { group_id: "g".into(), depends_on: "h".into() },
+            Commands::SetGroupParallel { group_id: "g".into(), parallel: true },
+            Commands::SetGroupScoutFeature { group_id: "g".into(), feature_id: None },
+            Commands::AddParallelGroup { group_id: "g".into(), group_name: "p".into(), feature_ids: vec![] },
+            Commands::RemoveParallelGroup { group_id: "g".into(), group_name: "p".into() },
+            Commands::Bump { id: "a".into() },
+            Commands::BumpNow { id: "a".into() },
+            Commands::ClearBumpNow { id: "a".into() },
+            Commands::AdhocIntegrate { id: "a".into(), group: "g".into() },
+        ];
+        for cmd in &replan_cmds {
+            assert_eq!(required_capability(cmd), Some(Capability::Replan),
+                "{:?} should require replan", cmd);
+            assert!(check_capability(cmd, &default, None).is_err(),
+                "{:?} should be refused by default", cmd);
+            assert!(check_capability(cmd, ALL_CAPS, None).is_ok(),
+                "{:?} should pass with all caps", cmd);
+        }
+    }
+
+    #[test]
+    fn caps_plan_and_spec_commands_pass_by_default() {
+        let default = parse_caps(None).unwrap();
+        let cmds = vec![
+            Commands::AddGroup { id: "g".into(), name: "G".into(), goal: "goal".into(),
+                completion: "all".into(), n_of_m: None },
+            Commands::GroupAddFeature { group_id: "g".into(), feature_id: "a".into() },
+            Commands::GroupAddChild { parent_id: "g".into(), child_id: "h".into() },
+            Commands::AdhocStart { id: "a".into(), branch: "feature/a".into() },
+            Commands::SetCriteria { id: "a".into(), criteria: vec!["c".into()] },
+            Commands::SetTestPlan { id: "a".into(), steps: vec!["t".into()] },
+            Commands::SetRisk { id: "a".into(), risk: 3 },
+            Commands::SetHandoff { id: "a".into(), handoff: "h".into() },
+        ];
+        for cmd in &cmds {
+            assert!(check_capability(cmd, &default, None).is_ok(), "{:?} refused", cmd);
+            assert!(check_capability(cmd, &[], None).is_err(),
+                "{:?} should be refused in the read-only posture", cmd);
+        }
+    }
+
+    #[test]
+    fn caps_queries_and_reality_recording_are_ungated() {
+        // Read-only queries and "what git/CI actually did" are never gated:
+        // they describe reality rather than reshaping the plan.
+        let ungated = vec![
+            Commands::ShowReady,
+            Commands::StatusSummary,
+            Commands::ShowFeature { id: "a".into() },
+            Commands::SelectNext,
+            Commands::SyncAll { id: "a".into() },
+            Commands::SetBranch { id: "a".into(), sha: "abc".into() },
+            Commands::MergeFeature { id: "a".into() },
+            Commands::CheckMergeReady { id: "a".into() },
+            Commands::IdleWork,
+        ];
+        for cmd in &ungated {
+            assert_eq!(required_capability(cmd), None, "{:?} should be ungated", cmd);
+            assert!(check_capability(cmd, &[], None).is_ok(), "{:?} refused", cmd);
+        }
+    }
+
+    #[test]
+    fn caps_refusal_message_names_command_agent_and_fix() {
+        let cmd = Commands::AddDependency { feature: "f12".into(), depends_on: "f7".into() };
+        let msg = check_capability(&cmd, &parse_caps(None).unwrap(), Some("implementer")).unwrap_err();
+        assert!(msg.contains("'add-dependency'"), "{}", msg);
+        assert!(msg.contains("'replan'"), "{}", msg);
+        assert!(msg.contains("implementer"), "{}", msg);
+        assert!(msg.contains("granted: spec, plan"), "{}", msg);
+        // The suggested grant preserves what the caller already holds.
+        assert!(msg.contains("FORGECTL_CAPS=spec,plan,replan"), "{}", msg);
+    }
+
+    #[test]
+    fn caps_refusal_message_handles_unidentified_caller() {
+        let cmd = Commands::BumpNow { id: "a".into() };
+        let msg = check_capability(&cmd, &[], None).unwrap_err();
+        assert!(msg.contains("unidentified"), "{}", msg);
+        assert!(msg.contains("granted: none"), "{}", msg);
+    }
+
+    #[test]
+    fn command_name_matches_the_clap_spelling() {
+        assert_eq!(command_name(&Commands::ShowReady), "show-ready");
+        assert_eq!(command_name(&Commands::AddDependency {
+            feature: "a".into(), depends_on: "b".into() }), "add-dependency");
+        assert_eq!(command_name(&Commands::SetGroupScoutFeature {
+            group_id: "g".into(), feature_id: None }), "set-group-scout-feature");
     }
 
 }

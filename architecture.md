@@ -28,7 +28,7 @@ The two binaries are loosely coupled, Unix-tool style: each is useful alone, and
 If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
 
 - **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl "skill" (a registered flow, run — not spliced as text — wherever another flow references it) — see [Skills are flows](#skills-are-flows) below.
-- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`claude-plugin/forgectl`](claude-plugin/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review), `/forgectl:status`/`next`/`done`/`backup` commands, and a `PostToolUse` hook that pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` automatically after `merge-feature` runs, so GitHub stays a backup mirror rather than a review gate. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`claude-plugin/forgectl`](claude-plugin/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review), `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup` commands, and a `PostToolUse` hook that pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` automatically after `merge-feature` runs, so GitHub stays a backup mirror rather than a review gate. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
 - **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
 
 ### workctl standalone — a flow/vendor harness with no forge involved
@@ -306,6 +306,36 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 ## Commands
 
+### Capabilities
+
+Commands that **re-wire the plan** are gated behind a capability the caller has to present. The motivating case is an agent handed one feature to implement: it needs to specify and record work, but it must not be able to quietly reorder the DAG it was handed a slice of. "The agent reprioritized the project" is both plausible and very hard to spot after the fact, so the commands that could do it are opt-in.
+
+Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space-separated, case-insensitive; `all` grants everything.
+
+| Capability | Gates |
+|---|---|
+| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
+| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `set-group-serialization-reason` |
+| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` |
+
+Three states, deliberately distinct:
+
+- **Unset** — the default grant, `spec` + `plan`. Ordinary work needs no setup; only reorganization is withheld.
+- **Set and non-empty** — exactly what it lists, replacing the default rather than adding to it.
+- **Set and empty** (`FORGECTL_CAPS=`) — nothing granted. The read-only posture, and the reason empty isn't folded into unset.
+
+An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAPS=re-plan` failing loudly beats it quietly granting nothing and refusing everything downstream for a reason nobody can see. A refusal exits 3 and names the command, the required capability, what the caller currently holds, and the `FORGECTL_CAPS` value that would fix it — preserving the existing grants rather than telling the caller to overwrite them with the one missing capability.
+
+The gate runs in `run()` **before the database is loaded**, so a refused command cannot create or touch `.forgectl.db`. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
+
+Never gated: every read-only query, and everything that records what git, CI, or a review gate actually did (`sync-*`, `set-branch`, `set-ci`, `set-compliance`, `set-review`, `merge-feature`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
+
+`FORGECTL_AGENT`, if set, names the caller in refusal messages. It grants nothing — it is a label for the log, not an identity check.
+
+`show-capabilities` reports the caller's grants and what each one unlocks. Like the gate itself it runs before the database load, so it still answers in a repo whose database is missing or unreadable.
+
+**This is a guardrail, not a security boundary.** Any caller that can set its own environment can grant itself `replan`. What the mechanism buys is that doing so becomes an explicit, greppable act instead of an accident — the same reasoning as `git push --force-with-lease` over a server-side hook. A real boundary would need the OS-level confinement described under [Sandboxing](#sandboxing), not an environment variable.
+
 ### Feature commands
 
 | Command | Mutates | Description |
@@ -358,7 +388,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `group-remove-child <parent> <child>` | yes | Un-nest a child group |
 | `set-group-depends <group> --depends-on <dep>` | yes | Declare group dependency |
 | `remove-group-depends <group> --depends-on <dep>` | yes | Remove a group dependency |
-| `set-group-parallel <group> <true|false>` | yes | Toggle group parallelizability |
+| `set-group-parallel <group> --parallel <true|false>` | yes | Toggle group parallelizability |
 | `set-group-serialization-reason <group> <reason|none>` | yes | Set why group is serialized |
 | `set-group-scout-feature <group> <feature|none>` | yes | Set scout feature for group |
 | `add-parallel-group <group> <group-name> <feature-ids>` | yes | Add a parallel group |
@@ -375,6 +405,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
 | `export` | no | Dump full DB as JSON to stdout |
+| `show-capabilities` | no | Report the caller's `FORGECTL_CAPS` grants and what each unlocks |
 | `shell` | n/a | Enter interactive mode |
 
 ### Worktree lifecycle
