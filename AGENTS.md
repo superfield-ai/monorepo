@@ -33,8 +33,9 @@ in one session — a stale release binary fails outright on the command files
 that use them). Too eager and you promote a binary you have not actually
 exercised.
 
-Until `plugin-uses-stable-binary` ships, the plugin still prefers
-`target/debug/fctl`. Point it at the stable one for a dogfooding session with:
+The plugin no longer looks in `target/` at all: it resolves `$FORGECTL_BIN`,
+then `fctl` on `PATH`, then `forgectl` on `PATH`. Which build it gets is your
+call, so make it explicitly at the start of a dogfooding session:
 
 ```sh
 export FORGECTL_BIN="$PWD/target/release/fctl"
@@ -42,12 +43,20 @@ export FORGECTL_BIN="$PWD/target/release/fctl"
 
 Never point `FORGECTL_BIN` at a debug binary you are mid-way through changing.
 
+Every command prints its version and the commit it was built from, so if the
+plugin is behaving oddly, the banner tells you which build you are actually
+talking to.
+
 ## The plan lives in forgectl, not in issues
 
 There are no GitHub Issues, no pull requests, and no code-review gate. `fctl`
 is the source of truth for what to work on and what is done — do not propose a
 PR-based workflow, and do not decide priority from the git log or from what
-looks urgent. The forgectl plugin's skill teaches the loop.
+looks urgent.
+
+Run `fctl show-plan` first. It prints the whole DAG, the next feature, what is
+ready now, and the command loop — enough to work correctly with nothing else
+installed.
 
 ## Two hazards that have actually bitten
 
