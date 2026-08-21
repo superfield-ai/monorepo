@@ -88,7 +88,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 
 | Crate | Path | Purpose |
 |---|---|---|
-| `forge-core` | `crates/core` | Pure data model, persistence, DAG algorithms, condition evaluation — zero I/O |
+| `forge-core` | `crates/core` | Pure data model, persistence, DAG algorithms, condition evaluation — zero *process* I/O (file persistence of its own database is in scope; spawning git, CI, or any other external command is not) |
 | `forge-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
 | `forge-ci` | `crates/ci` | CI suite, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |

@@ -1214,246 +1214,6 @@ impl Database {
     pub fn audit_gates(&self) -> Vec<String> {
         dag::audit_gates(&self.features)
     }
-
-    // --- Sync methods (I/O — will move to workflow) ---
-
-    pub fn sync_branch(&mut self, feature_id: &str) -> Result<String, String> {
-        let f = self
-            .features
-            .get(feature_id)
-            .ok_or_else(|| format!("feature {} not found", feature_id))?;
-        let branch = f.branch_name.clone();
-
-        let r = crate::git_cmd("git", &["rev-parse", "--verify", &branch]);
-        if !r.exit_ok {
-            return Ok(format!(
-                "{}: branch '{}' does not exist",
-                feature_id, branch
-            ));
-        }
-
-        let sha = crate::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
-        let merged = crate::git_is_ancestor(&branch, "main");
-        let ahead = crate::git_branch_ahead(&branch, "main");
-        let mergeable = if merged {
-            true
-        } else {
-            crate::git_merge_dry_run(&branch)
-        };
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.branch_sha = Some(sha.clone());
-        f.draft = ahead > 0 && !merged;
-        f.mergeable = mergeable;
-
-        Ok(format!(
-            "{}: branch='{}' sha={} merged={} ahead={} mergeable={}",
-            feature_id,
-            branch,
-            &sha[..8],
-            merged,
-            ahead,
-            mergeable
-        ))
-    }
-
-    pub fn run_ci(&mut self, feature_id: &str) -> Result<String, String> {
-        let f = self
-            .features
-            .get(feature_id)
-            .ok_or_else(|| format!("feature {} not found", feature_id))?;
-        let branch = f.branch_name.clone();
-
-        let r = crate::git_cmd("git", &["rev-parse", "--verify", &branch]);
-        if !r.exit_ok {
-            return Ok(format!(
-                "{}: branch '{}' does not exist",
-                feature_id, branch
-            ));
-        }
-
-        let r = crate::git_cmd("git", &["checkout", &branch]);
-        if !r.exit_ok {
-            return Err(format!("failed to checkout {}: {}", branch, r.stderr));
-        }
-
-        let ci = crate::run_ci_suite();
-
-        let r = crate::git_cmd("git", &["checkout", "main"]);
-        if !r.exit_ok {
-            eprintln!("warning: failed to checkout main: {}", r.stderr);
-        }
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.ci_checks_green = ci.green;
-        f.ci_tests_collected = ci.tests_collected;
-        f.ci_tests_executed = ci.tests_executed;
-
-        Ok(format!(
-            "{}: green={} collected={} executed={}",
-            feature_id, ci.green, ci.tests_collected, ci.tests_executed
-        ))
-    }
-
-    pub fn sync_review(&mut self, feature_id: &str) -> Result<String, String> {
-        let sha = self
-            .features
-            .get(feature_id)
-            .and_then(|f| f.branch_sha.clone())
-            .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
-
-        let f = self.features.get(feature_id).unwrap();
-        let tests_ok = f.ci_tests_executed > 0 || f.status == FeatureStatus::Proposed;
-        let coverage_ok = if f.ci_tests_collected > 0 {
-            f.ci_tests_executed as f64 / f.ci_tests_collected as f64 >= 0.8
-        } else {
-            true
-        };
-
-        let verdict = if tests_ok && coverage_ok {
-            GateVerdict::Pass
-        } else if tests_ok {
-            GateVerdict::Advisory
-        } else {
-            GateVerdict::Fail
-        };
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.review_verdict = verdict;
-        f.review_head_sha = Some(sha.clone());
-
-        Ok(format!(
-            "{}: review={} sha={}",
-            feature_id,
-            verdict,
-            &sha[..8]
-        ))
-    }
-
-    pub fn sync_all_feature(&mut self, feature_id: &str) -> Vec<String> {
-        let mut msgs = Vec::new();
-        if let Ok(m) = self.sync_branch(feature_id) {
-            msgs.push(m);
-        }
-        if let Ok(m) = self.sync_review(feature_id) {
-            msgs.push(m);
-        }
-        msgs
-    }
-}
-
-// --- Thin git/CI wrappers used by sync methods ---
-// These will move to ps-git and ps-ci crates later.
-
-pub(crate) struct CmdResult {
-    pub exit_ok: bool,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-pub(crate) fn git_cmd(cmd: &str, args: &[&str]) -> CmdResult {
-    let output = std::process::Command::new(cmd)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to run {} {}: {}", cmd, args.join(" "), e));
-    match output {
-        Ok(o) => CmdResult {
-            exit_ok: o.status.success(),
-            stdout: String::from_utf8_lossy(&o.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&o.stderr).to_string(),
-        },
-        Err(e) => CmdResult {
-            exit_ok: false,
-            stdout: String::new(),
-            stderr: e,
-        },
-    }
-}
-
-pub(crate) fn git_head_sha(branch: &str) -> Option<String> {
-    let r = git_cmd("git", &["rev-parse", branch]);
-    if r.exit_ok {
-        Some(r.stdout.trim().to_string())
-    } else {
-        None
-    }
-}
-
-pub(crate) fn git_is_ancestor(branch: &str, base: &str) -> bool {
-    git_cmd("git", &["merge-base", "--is-ancestor", branch, base]).exit_ok
-}
-
-pub(crate) fn git_branch_ahead(branch: &str, base: &str) -> u32 {
-    let r = git_cmd(
-        "git",
-        &["rev-list", "--count", &format!("{}..{}", base, branch)],
-    );
-    if r.exit_ok {
-        r.stdout.trim().parse().unwrap_or(0)
-    } else {
-        0
-    }
-}
-
-pub(crate) fn git_merge_dry_run(branch: &str) -> bool {
-    let r = git_cmd("git", &["merge-tree", "HEAD", branch]);
-    r.exit_ok && !r.stdout.contains("CONFLICT")
-}
-
-pub(crate) fn run_ci_suite() -> CiResult {
-    let check = git_cmd("cargo", &["check"]);
-    let tests_collected = if check.exit_ok {
-        let test_r = git_cmd("cargo", &["test", "--", "--list"]);
-        if test_r.exit_ok {
-            test_r
-                .stdout
-                .lines()
-                .filter(|l| l.contains("test result:"))
-                .filter_map(|l| {
-                    l.split_whitespace()
-                        .find(|w| w.chars().all(|c| c.is_ascii_digit()))
-                })
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let test_r = git_cmd("cargo", &["test"]);
-    let tests_executed: u32 = if test_r.exit_ok {
-        test_r
-            .stdout
-            .lines()
-            .filter(|l| l.contains("test result:"))
-            .filter_map(|l| {
-                l.split_whitespace()
-                    .find(|w| w.chars().all(|c| c.is_ascii_digit()))
-            })
-            .next()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let clippy = git_cmd("cargo", &["clippy"]);
-    let fmt = git_cmd("cargo", &["fmt", "--", "--check"]);
-
-    CiResult {
-        green: check.exit_ok && clippy.exit_ok && fmt.exit_ok && test_r.exit_ok,
-        tests_collected,
-        tests_executed,
-    }
-}
-
-pub(crate) struct CiResult {
-    pub green: bool,
-    pub tests_collected: u32,
-    pub tests_executed: u32,
 }
 
 // --- Tests ---
@@ -2934,5 +2694,43 @@ mod tests {
         db.add_feature(f);
         let issues = db.audit_gates();
         assert!(issues.iter().any(|i| i.contains("review SHA stale")));
+    }
+
+    /// Makes the crate's own zero-*process*-I/O boundary (see architecture.md's
+    /// Overview table) an executable check rather than a claim nobody
+    /// verifies. This is exactly the class of drift that let a second, dead,
+    /// hardcoded-"main" copy of sync_branch/run_ci/sync_review sit undetected
+    /// in this file — spawning `git`/`cargo`/CI commands belongs in
+    /// forge-git/forge-ci/forge-workflow, never in forge-core.
+    ///
+    /// Deliberately crude (source-text grep, not an AST walk): a false
+    /// positive here just means writing `std::process::Command` in a comment
+    /// or string literal, which is rare and easy to reword; a false negative
+    /// (missing a real violation) is the actual risk, and grepping the raw
+    /// text of every source file catches everything short of deliberate
+    /// obfuscation.
+    #[test]
+    fn forge_core_never_spawns_a_process_outside_its_own_tests() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&path).unwrap();
+            // Everything from `#[cfg(test)]` onward is exempt: test helpers
+            // spawning `sh`/`git` to build a fixture repo are fine, and every
+            // file in this crate puts its test module last, by convention.
+            let production_code = contents
+                .split_once("#[cfg(test)]")
+                .map(|(before, _)| before)
+                .unwrap_or(&contents);
+            assert!(
+                !production_code.contains("std::process::Command"),
+                "{} spawns a process outside its own tests — that belongs in \
+                 forge-git, forge-ci, or forge-workflow, not forge-core",
+                path.display()
+            );
+        }
     }
 }
