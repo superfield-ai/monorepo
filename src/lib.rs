@@ -21,23 +21,25 @@ enum Commands {
     // --- Feature commands ---
     AddFeature {
         id: String,
+        #[arg(allow_hyphen_values = true)]
         problem: String,
+        #[arg(allow_hyphen_values = true)]
         branch_name: String,
         #[arg(long, default_value = "proposed")]
         status: FeatureStatus,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         acceptance_criteria: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_plan: Vec<String>,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         agent_handoff: String,
         #[arg(long, default_value = "feature")]
         kind: FeatureKind,
         #[arg(long, default_value = "5")]
         risk: u8,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         touchpoints: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_surfaces: Vec<String>,
     },
     SetStatus { id: String, status: FeatureStatus },
@@ -69,20 +71,22 @@ enum Commands {
     SetParallelGroup { id: String, #[arg(long)] group: Option<String> },
     SetKind { id: String, kind: FeatureKind },
     SetRisk { id: String, risk: u8 },
-    SetHandoff { id: String, handoff: String },
-    SetSpecQuality { id: String, quality: Option<String> },
-    SetTouchpoints { id: String, #[arg(value_delimiter = ',')] touchpoints: Vec<String> },
-    SetTestSurfaces { id: String, #[arg(value_delimiter = ',')] surfaces: Vec<String> },
-    /// Set acceptance criteria (repeat --criterion for values containing commas)
+    SetHandoff { id: String, #[arg(allow_hyphen_values = true)] handoff: String },
+    SetSpecQuality { id: String, #[arg(allow_hyphen_values = true)] quality: Option<String> },
+    SetTouchpoints { id: String, #[arg(value_delimiter = ',', allow_hyphen_values = true)] touchpoints: Vec<String> },
+    SetTestSurfaces { id: String, #[arg(value_delimiter = ',', allow_hyphen_values = true)] surfaces: Vec<String> },
+    /// Set acceptance criteria (repeat --criterion for values containing commas).
+    /// A criterion may begin with a dash — describing a flag is the common case.
     SetCriteria {
         id: String,
-        #[arg(long = "criterion")]
+        #[arg(long = "criterion", allow_hyphen_values = true)]
         criteria: Vec<String>,
     },
-    /// Set the test plan (repeat --step for values containing commas)
+    /// Set the test plan (repeat --step for values containing commas). A step
+    /// may begin with a dash, same as a criterion.
     SetTestPlan {
         id: String,
-        #[arg(long = "step")]
+        #[arg(long = "step", allow_hyphen_values = true)]
         steps: Vec<String>,
     },
     ListFeatures,
@@ -94,8 +98,8 @@ enum Commands {
     /// N children done" (overrides --completion).
     AddGroup {
         id: String,
-        #[arg(long)] name: String,
-        #[arg(long)] goal: String,
+        #[arg(long, allow_hyphen_values = true)] name: String,
+        #[arg(long, allow_hyphen_values = true)] goal: String,
         #[arg(long, default_value = "all")] completion: String,
         #[arg(long)] n_of_m: Option<u32>,
     },
@@ -108,7 +112,7 @@ enum Commands {
     SetGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
     RemoveGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
     SetGroupParallel { group_id: String, #[arg(long, action = clap::ArgAction::Set)] parallel: bool },
-    SetGroupSerializationReason { group_id: String, reason: Option<String> },
+    SetGroupSerializationReason { group_id: String, #[arg(allow_hyphen_values = true)] reason: Option<String> },
     SetGroupScoutFeature { group_id: String, feature_id: Option<String> },
     AddParallelGroup { group_id: String, group_name: String, #[arg(value_delimiter = ',')] feature_ids: Vec<String> },
     RemoveParallelGroup { group_id: String, group_name: String },
@@ -201,11 +205,11 @@ enum Commands {
 
     // --- Configuration ---
     /// Set the CI command (shell command run on feature branch)
-    SetCiCommand { command: String },
+    SetCiCommand { #[arg(allow_hyphen_values = true)] command: String },
     /// Show the current CI command
     ShowCiCommand,
     /// Set the compliance command (shell command for compliance gate)
-    SetComplianceCommand { command: String },
+    SetComplianceCommand { #[arg(allow_hyphen_values = true)] command: String },
     /// Show the current compliance command
     ShowComplianceCommand,
     /// Set the trunk branch (default: main) worktrees/merge/sync target
@@ -2144,6 +2148,66 @@ mod tests {
         let msg = check_capability(&cmd, &[], None).unwrap_err();
         assert!(msg.contains("unidentified"), "{}", msg);
         assert!(msg.contains("granted: none"), "{}", msg);
+    }
+
+    /// A spec that documents CLI surface has to be able to name a flag. Every
+    /// free-text argument therefore accepts a value beginning with a dash;
+    /// without `allow_hyphen_values` clap reads it as an unknown option and
+    /// fails with "unexpected argument", which is opaque at the call site.
+    #[test]
+    fn free_text_args_accept_values_beginning_with_a_dash() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|c| c.command);
+
+        match parse(&["fctl", "set-criteria", "f", "--criterion", "--push mirrors the branch"]) {
+            Ok(Commands::SetCriteria { criteria, .. }) =>
+                assert_eq!(criteria, vec!["--push mirrors the branch".to_string()]),
+            other => panic!("set-criteria rejected a dash-leading criterion: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "set-test-plan", "f", "--step", "-v output is checked"]) {
+            Ok(Commands::SetTestPlan { steps, .. }) =>
+                assert_eq!(steps, vec!["-v output is checked".to_string()]),
+            other => panic!("set-test-plan rejected a dash-leading step: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "set-handoff", "f", "--dry-run prints and mutates nothing"]) {
+            Ok(Commands::SetHandoff { handoff, .. }) =>
+                assert_eq!(handoff, "--dry-run prints and mutates nothing"),
+            other => panic!("set-handoff rejected a dash-leading handoff: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "add-feature", "f", "--push is unsupported today", "feature/f"]) {
+            Ok(Commands::AddFeature { problem, .. }) =>
+                assert_eq!(problem, "--push is unsupported today"),
+            other => panic!("add-feature rejected a dash-leading problem: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "add-group", "g", "--name", "-- the group", "--goal", "--all children"]) {
+            Ok(Commands::AddGroup { name, goal, .. }) => {
+                assert_eq!(name, "-- the group");
+                assert_eq!(goal, "--all children");
+            }
+            other => panic!("add-group rejected dash-leading text: {:?}", other.map(|c| command_name(&c))),
+        }
+    }
+
+    /// Repeated flags still repeat, and later options still parse, once
+    /// hyphen values are allowed — the risk of `allow_hyphen_values` is that
+    /// it swallows the rest of the command line, so pin that it does not.
+    #[test]
+    fn hyphen_values_do_not_swallow_following_options() {
+        let cli = Cli::try_parse_from(&[
+            "fctl", "--db", "/tmp/x.db", "set-criteria", "f",
+            "--criterion", "--push mirrors it", "--criterion", "plain one",
+        ]).expect("parse");
+        assert_eq!(cli.db, PathBuf::from("/tmp/x.db"));
+        match cli.command {
+            Commands::SetCriteria { id, criteria } => {
+                assert_eq!(id, "f");
+                assert_eq!(criteria, vec!["--push mirrors it".to_string(), "plain one".to_string()]);
+            }
+            other => panic!("wrong command: {}", command_name(&other)),
+        }
     }
 
     #[test]
