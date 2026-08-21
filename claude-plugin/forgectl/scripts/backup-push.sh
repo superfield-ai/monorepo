@@ -43,6 +43,15 @@ if [ -z "$cmd" ]; then
   exit 0
 fi
 
+# `capture --push` pushes its own feature branch from inside forgectl, so this
+# hook must not treat it as a merge and push the trunk on top of it: the two
+# would be pushing different branches for different reasons, and the trunk push
+# would be a no-op that only muddies the log. A capture without `--push` is
+# purely local and equally none of this hook's business.
+if printf '%s' "$cmd" | grep -Eq '(forgectl|fctl|\$\{?[A-Za-z_][A-Za-z_0-9]*\}?)"?'"'"'?[[:space:]]+capture[[:space:]]'; then
+  exit 0
+fi
+
 # Match on the `merge-feature` subcommand and whatever immediately precedes it.
 # Three shapes have to hit: a bare `fctl`/`forgectl`, a resolved absolute path
 # (`/repo/target/debug/fctl`, possibly quoted), and a shell variable holding
