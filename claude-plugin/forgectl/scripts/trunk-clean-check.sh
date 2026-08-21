@@ -6,7 +6,7 @@
 # ever tracks it, `merge-feature` never runs so nothing ever pushes it, and
 # the session ends. Nothing in the loop notices, because forgectl's own
 # workflow only has a path for work that is registered as a feature. That is
-# how 612 uncommitted lines came to sit on master.
+# how 612 uncommitted lines came to sit on trunk.
 #
 # This must never fail the session: every exit path is 0.
 # When trunk is dirty it asks Claude to keep going via the Stop hook's JSON

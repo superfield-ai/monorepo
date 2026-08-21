@@ -56,4 +56,4 @@ FORGECTL_CAPS=all fctl add-dependency f12 --depends-on f7
 
 ## Scope
 
-- The automatic push targets whatever `fctl show-default-branch`/`forgectl show-default-branch` would report — `merge-feature` asks its own database for the configured trunk rather than hardcoding a branch name, so it stays correct even though this repo's own trunk is `master`, not `main`.
+- The automatic push targets whatever `fctl show-default-branch`/`forgectl show-default-branch` would report — `merge-feature` asks its own database for the configured trunk rather than hardcoding a branch name, so it stays correct whatever a project calls its trunk.

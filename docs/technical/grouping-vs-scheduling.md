@@ -34,7 +34,7 @@ other.
 
 ## How the three are currently fused
 
-All line references verified against `master` at the time of writing.
+All line references verified against trunk at the time of writing.
 
 **Semantic identity drives merge priority.** `plan_score`
 (`crates/core/src/dag.rs:266-284`) computes a feature's queue priority as
