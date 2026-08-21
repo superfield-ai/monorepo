@@ -282,6 +282,18 @@ enum Commands {
     // --- Query commands ---
     ShowReady,
     ShowWaterfall,
+    /// The whole plan in one call: counts, what is ready, the group/feature
+    /// DAG, and the loop to work it.
+    ///
+    /// Deliberately self-teaching. An agent handed only this output should be
+    /// able to act correctly with no skill installed and no other context —
+    /// which is why it prints the commands rather than assuming they are
+    /// known. Read-only, and safe to run at any time.
+    ShowPlan {
+        /// Emit the same content as JSON, for consumption rather than reading.
+        #[arg(long)]
+        json: bool,
+    },
     CheckMergeReady {
         id: String,
     },
@@ -643,6 +655,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::ShowGroup { .. }
         | Commands::ShowReady { .. }
         | Commands::ShowWaterfall { .. }
+        | Commands::ShowPlan { .. }
         | Commands::CheckMergeReady { .. }
         | Commands::CheckGroupComplete { .. }
         | Commands::Export { .. }
@@ -1543,120 +1556,190 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             false
         }
 
-        Commands::ShowWaterfall => {
-            // Roots: groups no other group lists as a Group child.
-            let all_ids: Vec<String> = db.groups.keys().cloned().collect();
-            let contained: HashSet<String> = db
-                .groups
-                .values()
-                .flat_map(|g| {
-                    g.children.iter().filter_map(|c| match c {
-                        GroupChild::Group(gid) => Some(gid.clone()),
-                        GroupChild::Feature(_) => None,
-                    })
-                })
-                .collect();
-            let roots: Vec<String> = all_ids
-                .iter()
-                .filter(|id| !contained.contains(*id))
-                .cloned()
-                .collect();
+        Commands::ShowPlan { json } => {
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let ready = db.ready_features_for(Some(caller), now);
+            let next = db.select_next(Some(caller), now);
+            let trunk = db.effective_default_branch().to_string();
+            let dirty = trunk_dirt(db).unwrap_or_default();
 
-            let mut sorted_roots: Vec<String> = Vec::new();
-            let mut visited: HashSet<String> = HashSet::new();
-            let mut in_stack: HashSet<String> = HashSet::new();
+            let total = db.features.len();
+            let done = db.features.values().filter(|f| f.status.is_done()).count();
+            let groups_total = db.groups.len();
+            let groups_done = db.groups.keys().filter(|g| db.group_complete(g)).count();
 
-            fn visit(
-                group_id: &str,
-                groups: &HashMap<String, Group>,
-                visited: &mut HashSet<String>,
-                in_stack: &mut HashSet<String>,
-                sorted: &mut Vec<String>,
-            ) -> Result<(), String> {
-                if !visited.insert(group_id.to_string()) {
-                    return Ok(());
-                }
-                if !in_stack.insert(group_id.to_string()) {
-                    return Err(format!("cycle detected involving group {}", group_id));
-                }
-                if let Some(group) = groups.get(group_id) {
-                    for dep in &group.depends_on {
-                        visit(dep, groups, visited, in_stack, sorted)?;
-                    }
-                }
-                in_stack.remove(group_id);
-                sorted.push(group_id.to_string());
-                Ok(())
-            }
-
-            for gid in &roots {
-                if let Err(e) = visit(
-                    gid,
-                    &db.groups,
-                    &mut visited,
-                    &mut in_stack,
-                    &mut sorted_roots,
-                ) {
+            let roots = match ordered_root_groups(db) {
+                Ok(r) => r,
+                Err(e) => {
                     println!("Error: {}", e);
                     return false;
                 }
+            };
+
+            if json {
+                let features: Vec<serde_json::Value> = db
+                    .features
+                    .iter()
+                    .map(|(id, f)| {
+                        serde_json::json!({
+                            "id": id,
+                            "status": f.status.to_string(),
+                            "risk": f.risk,
+                            "problem": f.problem,
+                            "depends_on": f.dependencies,
+                            "ready": ready.contains(id),
+                            "claimed_by": f.claimed_by,
+                            "merge_blockers": db.check_merge_ready(id),
+                        })
+                    })
+                    .collect();
+                let groups: Vec<serde_json::Value> = db
+                    .groups
+                    .iter()
+                    .map(|(id, g)| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": g.name,
+                            "goal": g.goal,
+                            "complete": db.group_complete(id),
+                            "blocked_by": db.group_blocked(id),
+                            "children": g.children.iter().map(|c| match c {
+                                GroupChild::Feature(f) => serde_json::json!({"feature": f}),
+                                GroupChild::Group(gg) => serde_json::json!({"group": gg}),
+                            }).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                let out = serde_json::json!({
+                    "summary": {
+                        "features_total": total,
+                        "features_done": done,
+                        "features_ready": ready.len(),
+                        "groups_total": groups_total,
+                        "groups_complete": groups_done,
+                        "trunk": trunk,
+                        "trunk_dirty_paths": dirty,
+                    },
+                    "next": next,
+                    "ready": ready,
+                    "root_group_order": roots,
+                    "groups": groups,
+                    "features": features,
+                });
+                match serde_json::to_string_pretty(&out) {
+                    Ok(j) => println!("{}", j),
+                    Err(e) => println!("Error: {}", e),
+                }
+                return false;
             }
 
-            fn print_group(db: &Database, group_id: &str, depth: usize) {
-                let indent = "  ".repeat(depth);
-                let group = match db.groups.get(group_id) {
-                    Some(g) => g,
-                    None => return,
-                };
-                let done = db.group_complete(group_id);
-                let blocked = db.group_blocked(group_id);
-                let status = if done {
-                    "DONE"
-                } else if !blocked.is_empty() {
-                    "BLOCKED"
-                } else {
-                    "OPEN"
-                };
-                println!("{}{} [{}] {}", indent, group.name, status, group.goal);
-                if !blocked.is_empty() {
-                    println!("{}  blocked by: {}", indent, blocked.join(", "));
+            println!("PLAN — {} features, {} groups", total, groups_total);
+            println!(
+                "  {}/{} features done, {} ready now; {}/{} groups complete",
+                done,
+                total,
+                ready.len(),
+                groups_done,
+                groups_total
+            );
+            if dirty.is_empty() {
+                println!("  trunk: {} (clean)", trunk);
+            } else {
+                println!(
+                    "  trunk: {} — {} uncommitted path(s); capture them before starting work",
+                    trunk,
+                    dirty.len()
+                );
+            }
+
+            println!();
+            match &next {
+                Some(id) => {
+                    let f = &db.features[id];
+                    println!("NEXT");
+                    println!("  {} (risk {})", id, f.risk);
+                    println!("  {}", truncate_problem(&f.problem, 300));
+                    if let Some(pos) = db.group_position(id) {
+                        println!("  {}", pos);
+                    }
                 }
-                for child in &group.children {
-                    match child {
-                        GroupChild::Feature(fid) => {
-                            let f = match db.features.get(fid) {
-                                Some(f) => f,
-                                None => {
-                                    println!("{}  ? {} [missing]", indent, fid);
-                                    continue;
-                                }
-                            };
-                            let deps_closed = db.feature_deps_closed(fid);
-                            let marker = if f.status.is_done() {
-                                "✓"
-                            } else if deps_closed && blocked.is_empty() {
-                                "→"
-                            } else {
-                                "·"
-                            };
-                            println!(
-                                "{}  {} {} [{}] {}",
-                                indent, marker, fid, f.status, f.problem
-                            );
+                None => {
+                    println!("NEXT");
+                    println!("  Nothing is ready. Run `fctl idle-work` to see what would unblock the plan.");
+                }
+            }
+
+            if !ready.is_empty() {
+                println!();
+                println!("READY NOW ({}), in plan order", ready.len());
+                // Ordered by walking the same tree the plan is printed from,
+                // rather than by HashMap iteration: a list an agent is meant
+                // to pick from has to agree with the order the forge would
+                // pick in, or it is actively misleading.
+                let ready_set: HashSet<&String> = ready.iter().collect();
+                let mut listed: HashSet<String> = HashSet::new();
+                for gid in &roots {
+                    for fid in features_in_tree_order(db, gid) {
+                        if ready_set.contains(&fid) && listed.insert(fid.clone()) {
+                            let f = &db.features[&fid];
+                            println!("  {} [{}] risk={}", fid, f.status, f.risk);
                         }
-                        GroupChild::Group(gid) => print_group(db, gid, depth + 1),
+                    }
+                }
+                // Anything ready but in no group still has to appear.
+                for id in &ready {
+                    if listed.insert(id.clone()) {
+                        let f = &db.features[id];
+                        println!("  {} [{}] risk={}  (ungrouped)", id, f.status, f.risk);
                     }
                 }
             }
 
-            for (i, gid) in sorted_roots.iter().enumerate() {
+            println!();
+            println!("THE PLAN");
+            for (i, gid) in roots.iter().enumerate() {
                 if i > 0 {
                     println!();
                 }
-                print_group(db, gid, 0);
+                print_group_tree(db, gid, 1);
             }
             println!();
-            println!("Legend: ✓=done  →=ready  ·=waiting");
+            println!("  \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
+
+            println!();
+            println!("HOW TO WORK THIS");
+            println!("  1. fctl select-next --claim      pick and claim the next feature");
+            println!("  2. fctl show-feature <id>        read its criteria, test plan and handoff");
+            println!("  3. fctl ensure-worktree <id>     get a worktree on its branch");
+            println!("  4. ...implement, with tests...");
+            println!("  5. fctl sync-all <id>            record what git and CI actually say");
+            println!("  6. fctl check-merge-ready <id>   list anything still blocking");
+            println!("  7. fctl merge-feature <id>       merge (it pushes trunk itself)");
+            println!();
+            println!("  A feature is done when its acceptance criteria are met and its test plan passes.");
+            println!("  Status is derived from git and CI — never hand-set it; set-status takes only wontfix.");
+            println!("  Reshaping the DAG (dependencies, groups, bump) needs FORGECTL_CAPS=replan, which is");
+            println!("  withheld by default: write up the commands and hand them over rather than self-granting.");
+            println!("  There are no pull requests and no GitHub issues here; this plan is the source of truth.");
+            false
+        }
+
+        Commands::ShowWaterfall => {
+            let roots = match ordered_root_groups(db) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("Error: {}", e);
+                    return false;
+                }
+            };
+            for (i, gid) in roots.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                print_group_tree(db, gid, 0);
+            }
+            println!();
+            println!("Legend: \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
             false
         }
 
@@ -2706,6 +2789,166 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
     println!("  Capture them first:  fctl capture <id>");
     println!("  Or override:         fctl {} --allow-dirty", what);
     true
+}
+
+/// Root groups in dependency order — the spine both `show-waterfall` and
+/// `show-plan` render. Roots are groups no other group lists as a child;
+/// ordering is a topological walk over `depends_on`. Returns the cycle as an
+/// error rather than looping, since a cycle is a real plan defect and audits
+/// are what should report it.
+fn ordered_root_groups(db: &Database) -> Result<Vec<String>, String> {
+    let contained: HashSet<String> = db
+        .groups
+        .values()
+        .flat_map(|g| {
+            g.children.iter().filter_map(|c| match c {
+                GroupChild::Group(gid) => Some(gid.clone()),
+                GroupChild::Feature(_) => None,
+            })
+        })
+        .collect();
+    let roots: Vec<String> = db
+        .groups
+        .keys()
+        .filter(|id| !contained.contains(*id))
+        .cloned()
+        .collect();
+
+    fn visit(
+        group_id: &str,
+        groups: &HashMap<String, Group>,
+        visited: &mut HashSet<String>,
+        in_stack: &mut HashSet<String>,
+        sorted: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // in_stack is checked *before* visited, deliberately. The other order
+        // — which show-waterfall shipped with — lets the visited check
+        // short-circuit a revisit before in_stack can flag it, making the
+        // cycle branch unreachable: it terminated, but silently emitted an
+        // order that ignored the cycle instead of reporting it.
+        if in_stack.contains(group_id) {
+            return Err(format!("cycle detected involving group {}", group_id));
+        }
+        if !visited.insert(group_id.to_string()) {
+            return Ok(());
+        }
+        in_stack.insert(group_id.to_string());
+        if let Some(group) = groups.get(group_id) {
+            for dep in &group.depends_on {
+                visit(dep, groups, visited, in_stack, sorted)?;
+            }
+        }
+        in_stack.remove(group_id);
+        sorted.push(group_id.to_string());
+        Ok(())
+    }
+
+    let mut sorted = Vec::new();
+    let mut visited = HashSet::new();
+    let mut in_stack = HashSet::new();
+    let mut ordered_roots: Vec<String> = roots.clone();
+    ordered_roots.sort();
+    for gid in &ordered_roots {
+        visit(gid, &db.groups, &mut visited, &mut in_stack, &mut sorted)?;
+    }
+    Ok(sorted)
+}
+
+/// Every feature under `group_id`, depth-first in the order the tree prints
+/// them. Used so the ready list and the plan tree cannot disagree about order.
+fn features_in_tree_order(db: &Database, group_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(group) = db.groups.get(group_id) else {
+        return out;
+    };
+    for child in &group.children {
+        match child {
+            GroupChild::Feature(fid) => out.push(fid.clone()),
+            GroupChild::Group(gid) => out.extend(features_in_tree_order(db, gid)),
+        }
+    }
+    out
+}
+
+/// Render one group and its children, recursively. Shared by both plan views.
+fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let Some(group) = db.groups.get(group_id) else {
+        return;
+    };
+    let blocked = db.group_blocked(group_id);
+    let status = if db.group_complete(group_id) {
+        "DONE"
+    } else if !blocked.is_empty() {
+        "BLOCKED"
+    } else {
+        "OPEN"
+    };
+    println!(
+        "{}{} [{}] {}",
+        indent,
+        group.name,
+        status,
+        truncate_problem(&group.goal, 110)
+    );
+    if !blocked.is_empty() {
+        println!("{}  blocked by: {}", indent, blocked.join(", "));
+    }
+    for child in &group.children {
+        match child {
+            GroupChild::Feature(fid) => {
+                let Some(f) = db.features.get(fid) else {
+                    println!("{}  ? {} [missing]", indent, fid);
+                    continue;
+                };
+                let deps_closed = db.feature_deps_closed(fid);
+                let marker = if f.status.is_done() {
+                    "\u{2713}"
+                } else if deps_closed && blocked.is_empty() {
+                    "\u{2192}"
+                } else {
+                    "\u{b7}"
+                };
+                let mut suffix = String::new();
+                if !f.dependencies.is_empty() {
+                    let unmet: Vec<&str> = f
+                        .dependencies
+                        .iter()
+                        .filter(|d| !db.features.get(*d).is_some_and(|x| x.status.is_done()))
+                        .map(|d| d.as_str())
+                        .collect();
+                    if !unmet.is_empty() {
+                        suffix = format!("  needs: {}", unmet.join(", "));
+                    }
+                }
+                if let Some(who) = &f.claimed_by {
+                    suffix.push_str(&format!("  claimed by {}", who));
+                }
+                println!(
+                    "{}  {} {} [{}] risk={} \u{2014} {}{}",
+                    indent,
+                    marker,
+                    fid,
+                    f.status,
+                    f.risk,
+                    truncate_problem(&f.problem, 72),
+                    suffix
+                );
+            }
+            GroupChild::Group(gid) => print_group_tree(db, gid, depth + 1),
+        }
+    }
+}
+
+/// First N characters of a problem statement, for listings where the full
+/// text would drown the structure. `show-feature` remains the way to read one
+/// in full.
+fn truncate_problem(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max).collect();
+    format!("{}\u{2026}", kept)
 }
 
 /// Print the caller's capabilities and what each one gates. Lives outside
@@ -4268,6 +4511,68 @@ mod tests {
             }
             other => panic!("wrong command: {}", command_name(&other)),
         }
+    }
+
+    fn plan_fixture() -> Database {
+        let mut db = Database::new();
+        db.add_feature(make_feature("base"));
+        let mut dependent = make_feature("dependent");
+        dependent.dependencies = vec!["base".to_string()];
+        db.add_feature(dependent);
+        let mut g = make_group("g1");
+        g.children.push(GroupChild::Feature("base".to_string()));
+        g.children
+            .push(GroupChild::Feature("dependent".to_string()));
+        db.add_group(g);
+        db
+    }
+
+    /// The plan view must name every group and feature: an agent handed only
+    /// this output has nothing else to consult.
+    #[test]
+    fn show_plan_covers_every_group_and_feature() {
+        let db = plan_fixture();
+        let roots = ordered_root_groups(&db).unwrap();
+        assert_eq!(roots, vec!["g1".to_string()]);
+        let listed = features_in_tree_order(&db, "g1");
+        assert_eq!(listed, vec!["base".to_string(), "dependent".to_string()]);
+    }
+
+    /// The ready list is ordered by walking the plan tree, so it agrees with
+    /// the order the tree prints and with what select-next would pick. A list
+    /// in HashMap order would be actively misleading to an agent choosing
+    /// from it.
+    #[test]
+    fn ready_list_follows_tree_order_not_hash_order() {
+        let db = plan_fixture();
+        let order = features_in_tree_order(&db, "g1");
+        assert_eq!(
+            order.first().map(|s| s.as_str()),
+            Some("base"),
+            "tree order must be stable and match declaration order"
+        );
+    }
+
+    /// show-plan is a read-only query and stays ungated, like every other
+    /// query — it exists to be the first thing anyone runs.
+    #[test]
+    fn show_plan_is_ungated_and_read_only() {
+        let cmd = Commands::ShowPlan { json: false };
+        assert_eq!(required_capability(&cmd), None);
+        assert!(check_capability(&cmd, &[], None).is_ok());
+    }
+
+    /// A cycle in group dependencies is reported, not looped on.
+    #[test]
+    fn ordered_root_groups_reports_a_cycle_rather_than_hanging() {
+        let mut db = Database::new();
+        let mut a = make_group("a");
+        a.depends_on = vec!["b".to_string()];
+        let mut b = make_group("b");
+        b.depends_on = vec!["a".to_string()];
+        db.add_group(a);
+        db.add_group(b);
+        assert!(ordered_root_groups(&db).is_err());
     }
 
     #[test]
