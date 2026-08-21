@@ -16,20 +16,18 @@ Run `git rev-parse --show-toplevel` and check for a `.forgectl.db` file there (t
 Resolve the binary **once** at the start of the session and reuse that path — don't re-derive it per command. Take the first of these that exists and is executable:
 
 1. `$FORGECTL_BIN` — explicit override, always wins.
-2. `<repo-root>/target/debug/fctl` — the local cargo dev build.
-3. `<repo-root>/target/release/fctl` — the local cargo release build.
-4. `fctl` on `PATH`.
-5. `forgectl` on `PATH`.
-
-`<repo-root>` is `git rev-parse --show-toplevel`. One line that does the whole thing:
+2. `fctl` on `PATH`.
+3. `forgectl` on `PATH`.
 
 ```bash
-FCTL="${FORGECTL_BIN:-}"; [ -x "$FCTL" ] || { R=$(git rev-parse --show-toplevel 2>/dev/null); for c in "$R/target/debug/fctl" "$R/target/release/fctl"; do [ -x "$c" ] && FCTL="$c" && break; done; }; [ -x "$FCTL" ] || FCTL=$(command -v fctl || command -v forgectl); echo "$FCTL"
+FCTL="${FORGECTL_BIN:-}"; [ -x "$FCTL" ] || FCTL=$(command -v fctl || command -v forgectl); echo "$FCTL"
 ```
 
-**The repo-local cargo build deliberately outranks `PATH`.** When the repo you're in *is* forgectl, `target/debug/fctl` is the build under test — running a stale copy installed on `PATH` would silently test the wrong binary. In any other repo those paths don't exist, so resolution falls through to `PATH` as normal.
+**This plugin does not know or care how the binary got there.** It looks in exactly two places and builds nothing. Which build to run — a release build, an installed one, one you just compiled — is the operator's choice, expressed by putting it on `PATH` or pointing `$FORGECTL_BIN` at it.
 
-If nothing resolves, say so and suggest `cargo build` (in the forgectl repo) or `cargo install --path .` — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
+That matters most in the one repo that *is* forgectl. This plugin used to prefer `<repo-root>/target/debug/fctl` so that dogfooding picked up local changes automatically; the effect was that the tool driving the workflow was the tool being edited, so a half-built binary took `next` and `done` down with it and left no way to recover. Pointing `$FORGECTL_BIN` at a build you have decided is good enough is the same convenience without that failure.
+
+If nothing resolves, say so and name `$FORGECTL_BIN` and `PATH` as the two fixes (`cargo install --path .` is the usual way onto `PATH`) — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
 
 ## The loop
 

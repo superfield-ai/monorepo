@@ -52,18 +52,13 @@ cd "$cwd" 2>/dev/null || exit 0
 
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
 
-# Resolution order matches the forgectl-workflow skill: the repo-local cargo
-# build outranks PATH, because in the forgectl repo itself that is the build
-# under test.
+# Resolution matches the forgectl-workflow skill: $FORGECTL_BIN, then PATH.
+# Deliberately no cargo paths — the plugin does not assume the repo it is
+# installed in is a Rust project, and preferring a repo-local build is what
+# made a half-built binary able to break the very workflow used to fix it.
 resolve_fctl() {
   if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
     printf '%s' "$FORGECTL_BIN"; return 0
-  fi
-  root="$(git rev-parse --show-toplevel 2>/dev/null)"
-  if [ -n "$root" ]; then
-    for candidate in "$root/target/debug/fctl" "$root/target/release/fctl"; do
-      [ -x "$candidate" ] && { printf '%s' "$candidate"; return 0; }
-    done
   fi
   for name in fctl forgectl; do
     command -v "$name" >/dev/null 2>&1 && { command -v "$name"; return 0; }
