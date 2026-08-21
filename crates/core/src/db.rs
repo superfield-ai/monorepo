@@ -373,7 +373,7 @@ impl Database {
     }
 
     pub fn select_next(&self) -> Option<String> {
-        dag::select_next(&self.features, &self.groups)
+        dag::select_next(&self.features, &self.groups, &self.select_history)
     }
 
     pub fn select_batch(&self, max_speculative: usize) -> Vec<String> {

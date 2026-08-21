@@ -213,7 +213,87 @@ pub fn check_merge_ready(
     reasons
 }
 
-pub fn select_next(features: &HashMap<String, Feature>, groups: &HashMap<String, Group>) -> Option<String> {
+/// Consecutive selections of one feature at an unchanged branch SHA before it
+/// counts as spinning. Shared so the two selectors cannot disagree about it.
+const SPIN_THRESHOLD: usize = 3;
+
+/// Plan order for a feature that belongs to no group. Deliberately far past any
+/// real group index: ungrouped work sorts last, because grouped work is planned
+/// work. It is still selectable when nothing grouped is ready.
+const UNGROUPED_ORDER: u32 = 99;
+
+fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
+    let recent: Vec<&SelectRecord> = history
+        .iter()
+        .rev()
+        .filter(|r| r.feature_id == feature_id)
+        .take(SPIN_THRESHOLD)
+        .collect();
+    if recent.len() < SPIN_THRESHOLD {
+        return false;
+    }
+    let sha = &recent[0].branch_sha;
+    recent.iter().all(|r| r.branch_sha == *sha)
+}
+
+/// Features flagged `bumped_now` that are actually eligible to run, sorted for
+/// a stable pick.
+///
+/// This is the single definition both selectors consult. The rule used to be
+/// written twice — honoured in `select_batch`, absent from `select_next` — so
+/// `bump-now` reported "marked for immediate execution" and then changed
+/// nothing about what `select-next` returned.
+fn bumped_ready(features: &HashMap<String, Feature>, history: &[SelectRecord]) -> Vec<String> {
+    let mut ids: Vec<String> = features
+        .iter()
+        .filter(|(id, f)| {
+            f.bumped_now
+                && !f.status.is_done()
+                && feature_deps_closed(features, id)
+                && !is_spinning(history, id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Plan-order score: earlier group wins, risk breaks ties within a group.
+///
+/// `u32` rather than `u8`: at 26 leaf groups `order * 10` passes 255, so a
+/// `u8` saturated and every group from the 26th onward tied at the same score
+/// with risk no longer able to separate them.
+fn plan_score(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    sorted_leaf_ids: &[&str],
+    feature_id: &str,
+) -> Option<u32> {
+    let f = features.get(feature_id)?;
+    let group_order = sorted_leaf_ids
+        .iter()
+        .position(|gid| {
+            groups
+                .get(*gid)
+                .map(|g| g.children.contains(&GroupChild::Feature(feature_id.to_string())))
+                .unwrap_or(false)
+        })
+        .map(|p| p as u32)
+        .unwrap_or(UNGROUPED_ORDER);
+    Some(group_order * 10 + f.risk as u32)
+}
+
+pub fn select_next(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    history: &[SelectRecord],
+) -> Option<String> {
+    // A bump overrides plan order, never correctness: `bumped_ready` still
+    // requires closed dependencies and still respects spin detection.
+    if let Some(bumped) = bumped_ready(features, history).into_iter().next() {
+        return Some(bumped);
+    }
+
     let ready = ready_features(features, groups);
     if ready.is_empty() {
         return None;
@@ -221,22 +301,11 @@ pub fn select_next(features: &HashMap<String, Feature>, groups: &HashMap<String,
 
     let sorted_leaf_ids = sorted_leaf_group_ids(groups);
 
-    let mut scored: Vec<(String, u8)> = ready
+    let mut scored: Vec<(String, u32)> = ready
         .into_iter()
-        .filter_map(|id| {
-            let f = features.get(&id)?;
-            let group_order = sorted_leaf_ids
-                .iter()
-                .position(|gid| {
-                    groups.get(*gid)
-                        .map(|g| g.children.contains(&GroupChild::Feature(id.clone())))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(99) as u8;
-            Some((id, group_order.saturating_mul(10).saturating_add(f.risk)))
-        })
+        .filter_map(|id| plan_score(features, groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
         .collect();
-    scored.sort_by_key(|(_, score)| *score);
+    scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     scored.into_iter().next().map(|(id, _)| id)
 }
 
@@ -249,27 +318,11 @@ pub fn select_batch(
     let mut result = Vec::new();
     let sorted_leaf_ids = sorted_leaf_group_ids(groups);
 
-    let is_spin = |fid: &str| -> bool {
-        let recent: Vec<&SelectRecord> = history.iter()
-            .rev()
-            .filter(|r| r.feature_id == fid)
-            .take(3)
-            .collect();
-        if recent.len() < 3 { return false; }
-        let sha = &recent[0].branch_sha;
-        recent.iter().all(|r| r.branch_sha == *sha)
-    };
+    let is_spin = |fid: &str| -> bool { is_spinning(history, fid) };
 
-    // Immediately: any feature with bumped_now=true, deps closed, not done
-    let mut immediate: Vec<&str> = features.iter()
-        .filter(|(id, f)| {
-            f.bumped_now && !f.status.is_done() && feature_deps_closed(features, id) && !is_spin(id)
-        })
-        .map(|(id, _)| id.as_str())
-        .collect();
-    immediate.sort();
-    for fid in immediate {
-        result.push(fid.to_string());
+    // Immediately: any feature marked for immediate execution and eligible.
+    for fid in bumped_ready(features, history) {
+        result.push(fid);
     }
 
     // Primary: first feature in plan order with deps closed, group unblocked, not spinning
@@ -293,7 +346,7 @@ pub fn select_batch(
     // Speculative: any feature with deps closed, parallel_safe, not in primary's group, not spinning
     let primary_group = result.first().and_then(|fid| direct_parent(groups, fid)).map(|g| g.id.clone());
 
-    let mut candidates: Vec<(String, u8)> = features.iter()
+    let mut candidates: Vec<(String, u32)> = features.iter()
         .filter_map(|(id, f)| {
             if f.status.is_done() { return None; }
             if !f.parallel_safe { return None; }
@@ -307,10 +360,7 @@ pub fn select_batch(
                 // Skip features in the same group as primary (those should have been picked as primary)
                 if primary_group.as_ref() == Some(gid) { return None; }
             }
-            let group_order = sorted_leaf_ids.iter()
-                .position(|gid| groups.get(*gid).map(|g| g.children.contains(&GroupChild::Feature(id.clone()))).unwrap_or(false))
-                .unwrap_or(99) as u8;
-            Some((id.clone(), group_order.saturating_mul(10).saturating_add(f.risk)))
+            Some((id.clone(), plan_score(features, groups, &sorted_leaf_ids, id)?))
         })
         .collect();
     candidates.sort_by_key(|(_, score)| *score);
@@ -524,6 +574,106 @@ mod tests {
             parallelizable: true, serialization_reason: None,
             parallel_groups: Vec::new(), scout_feature_id: None,
         }
+    }
+
+    fn sel(fid: &str, sha: &str) -> SelectRecord {
+        SelectRecord { feature_id: fid.to_string(), branch_sha: sha.to_string(), timestamp: 0 }
+    }
+
+    /// The regression this fixes: `bump-now` set the flag, `select_batch`
+    /// honoured it, and `select_next` never read it — so prioritising a
+    /// feature printed success and changed nothing.
+    #[test]
+    fn select_next_honours_bump_now() {
+        let mut features = HashMap::new();
+        // `early` wins on plan order (group "a" sorts first) and on risk.
+        features.insert("early".to_string(), { let mut f = make_feature("early"); f.risk = 1; f });
+        features.insert("late".to_string(), { let mut f = make_feature("late"); f.risk = 9; f });
+        let mut groups = HashMap::new();
+        groups.insert("a".to_string(), { let mut g = make_group("a");
+            g.children.push(GroupChild::Feature("early".to_string())); g });
+        groups.insert("z".to_string(), { let mut g = make_group("z");
+            g.children.push(GroupChild::Feature("late".to_string())); g });
+
+        assert_eq!(select_next(&features, &groups, &[]), Some("early".to_string()));
+
+        features.get_mut("late").unwrap().bumped_now = true;
+        assert_eq!(select_next(&features, &groups, &[]), Some("late".to_string()),
+            "bump_now must override plan order");
+    }
+
+    /// A bump reorders work; it never makes ineligible work eligible.
+    #[test]
+    fn bump_now_does_not_override_open_dependencies() {
+        let mut features = HashMap::new();
+        features.insert("blocker".to_string(), make_feature("blocker"));
+        features.insert("bumped".to_string(), {
+            let mut f = make_feature("bumped");
+            f.dependencies = vec!["blocker".to_string()];
+            f.bumped_now = true;
+            f
+        });
+        let groups = HashMap::new();
+        assert_ne!(select_next(&features, &groups, &[]), Some("bumped".to_string()),
+            "a bumped feature with an open dependency must not be selected");
+    }
+
+    /// Spin detection applies to bumped features too, so a bump cannot pin the
+    /// loop to a feature that is making no progress.
+    #[test]
+    fn bump_now_still_respects_spin_detection() {
+        let mut features = HashMap::new();
+        features.insert("stuck".to_string(), {
+            let mut f = make_feature("stuck");
+            f.bumped_now = true;
+            f.branch_sha = Some("deadbeef".to_string());
+            f
+        });
+        features.insert("other".to_string(), make_feature("other"));
+        let groups = HashMap::new();
+        let history = vec![sel("stuck", "deadbeef"), sel("stuck", "deadbeef"), sel("stuck", "deadbeef")];
+        assert_ne!(select_next(&features, &groups, &history), Some("stuck".to_string()),
+            "a spinning bumped feature must not be selected");
+    }
+
+    /// Both selectors must agree on what "bumped and eligible" means; they
+    /// disagreed before because the rule was written out twice.
+    #[test]
+    fn both_selectors_agree_on_bumped_features() {
+        let mut features = HashMap::new();
+        features.insert("a".to_string(), make_feature("a"));
+        features.insert("b".to_string(), { let mut f = make_feature("b"); f.bumped_now = true; f });
+        let mut groups = HashMap::new();
+        groups.insert("g".to_string(), { let mut g = make_group("g");
+            g.children.push(GroupChild::Feature("a".to_string()));
+            g.children.push(GroupChild::Feature("b".to_string())); g });
+
+        let next = select_next(&features, &groups, &[]).unwrap();
+        let batch = select_batch(&features, &groups, &[], 2);
+        assert_eq!(next, "b");
+        assert_eq!(batch.first(), Some(&"b".to_string()),
+            "select_batch and select_next must pick the same bumped feature first");
+    }
+
+    /// Plan order is `group_index * 10 + risk`. Held in a u8 that arithmetic
+    /// saturated at 255, so from the 26th leaf group onward every feature tied
+    /// and risk stopped discriminating.
+    #[test]
+    fn plan_order_does_not_saturate_past_twenty_five_groups() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        for i in 0..30 {
+            let fid = format!("f{:02}", i);
+            features.insert(fid.clone(), { let mut f = make_feature(&fid); f.risk = 5; f });
+            let gid = format!("g{:02}", i);
+            groups.insert(gid.clone(), { let mut g = make_group(&gid);
+                g.children.push(GroupChild::Feature(fid)); g });
+        }
+        let ids = sorted_leaf_group_ids(&groups);
+        let s26 = plan_score(&features, &groups, &ids, "f26").unwrap();
+        let s29 = plan_score(&features, &groups, &ids, "f29").unwrap();
+        assert!(s26 < s29, "scores must keep separating past group 25: {} vs {}", s26, s29);
+        assert_eq!(select_next(&features, &groups, &[]), Some("f00".to_string()));
     }
 
     #[test]
