@@ -1,4 +1,5 @@
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 
 pub struct CmdResult {
     pub exit_ok: bool,
@@ -8,6 +9,38 @@ pub struct CmdResult {
 
 pub fn run(cmd: &str, args: &[&str]) -> CmdResult {
     run_in(cmd, args, None)
+}
+
+/// Ceiling on how much of one command's stdout/stderr this reads into
+/// memory. Most calls here are small git plumbing (`rev-parse`, branch
+/// checks); the exception is `forge-ci` shelling the user's arbitrary CI
+/// command through this same function (`sh -c "$ci_command"`) — a verbose
+/// test run could genuinely be large, and this exists to stop that (or a
+/// runaway/hostile command) from exhausting memory before the caller's own
+/// truncation ever gets a chance to run.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read from `reader` into a `String`, capped at `cap` bytes — keeps reading
+/// (and discarding) past the cap rather than stopping outright, so a command
+/// writing more than a pipe buffer past the cap still can't deadlock this
+/// waiting on it to exit. Returns the captured text, lossily decoded since a
+/// cutoff can land mid-codepoint.
+fn read_bounded(mut reader: impl Read, cap: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Run a command, optionally in a specific directory.
@@ -21,20 +54,49 @@ pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
     if let Some(d) = dir {
         command.current_dir(d);
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("failed to run {} {}: {}", cmd, args.join(" "), e));
-    match output {
-        Ok(o) => CmdResult {
-            exit_ok: o.status.success(),
-            stdout: String::from_utf8_lossy(&o.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&o.stderr).to_string(),
-        },
-        Err(e) => CmdResult {
-            exit_ok: false,
-            stdout: String::new(),
-            stderr: e,
-        },
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CmdResult {
+                exit_ok: false,
+                stdout: String::new(),
+                stderr: format!("failed to run {} {}: {}", cmd, args.join(" "), e),
+            };
+        }
+    };
+
+    // Drain both pipes on their own threads, same reason `Command::output()`
+    // does internally: a command that writes more than a pipe buffer would
+    // otherwise deadlock waiting for it to exit while it waits for the pipe
+    // to be read.
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let out_thread =
+        out.map(|o| std::thread::spawn(move || read_bounded(o, MAX_CAPTURED_OUTPUT_BYTES)));
+    let err_thread =
+        err.map(|e| std::thread::spawn(move || read_bounded(e, MAX_CAPTURED_OUTPUT_BYTES)));
+
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => {
+            return CmdResult {
+                exit_ok: false,
+                stdout: String::new(),
+                stderr: format!("failed to wait for {} {}: {}", cmd, args.join(" "), e),
+            };
+        }
+    };
+
+    CmdResult {
+        exit_ok: status.success(),
+        stdout: out_thread
+            .map(|t| t.join().unwrap_or_default())
+            .unwrap_or_default(),
+        stderr: err_thread
+            .map(|t| t.join().unwrap_or_default())
+            .unwrap_or_default(),
     }
 }
 
@@ -530,6 +592,47 @@ mod tests {
         assert!(!without, "a fresh repo has no origin remote");
         assert!(with, "a configured origin should be detected");
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_bounded_returns_full_content_under_the_cap() {
+        assert_eq!(
+            read_bounded(std::io::Cursor::new(b"hello".to_vec()), 1024),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn read_bounded_caps_captured_bytes() {
+        let s = read_bounded(std::io::Cursor::new(vec![b'x'; 200]), 100);
+        assert_eq!(s.len(), 100, "captured content must not exceed the cap");
+    }
+
+    /// `run_in` shells out `forge-ci`'s CI command via `sh -c`, so a verbose
+    /// or runaway CI command producing output past a pipe buffer must neither
+    /// deadlock (the reason both pipes are drained on their own threads) nor
+    /// grow this process's memory without bound (the reason that draining is
+    /// capped).
+    #[test]
+    fn run_in_does_not_deadlock_or_unbound_memory_on_large_output() {
+        let r = run(
+            "sh",
+            &[
+                "-c",
+                "for i in $(seq 1 20000); do echo 'padding line for pipe buffer'; done",
+            ],
+        );
+        assert!(r.exit_ok);
+        assert!(
+            r.stdout.len() > 65_536,
+            "expected output past a pipe buffer, got {}",
+            r.stdout.len()
+        );
+        assert!(
+            r.stdout.len() <= MAX_CAPTURED_OUTPUT_BYTES,
+            "captured output must respect the cap, got {}",
+            r.stdout.len()
+        );
     }
 
     /// The main checkout and a linked worktree must be distinguishable: capture
