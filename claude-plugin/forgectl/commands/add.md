@@ -1,0 +1,22 @@
+---
+description: Add a new feature to forgectl, with a complete spec rather than a bare stub
+argument-hint: <feature-id> [one-line problem statement]
+---
+
+Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/target/debug/fctl`, `<repo-root>/target/release/fctl`, `fctl` on `PATH`, `forgectl` on `PATH` — where `<repo-root>` is `git rev-parse --show-toplevel`. The repo-local cargo build deliberately wins over `PATH`: when working *on* forgectl, that's the build under test.
+
+Creating a feature needs the `plan` capability, which is granted by default. Placing it in the DAG (dependencies, parallel groups) needs `replan` — see `/forgectl:replan`.
+
+1. **Get the id and problem.** `$ARGUMENTS` may carry both, one, or neither. A feature id must be unique — check `<bin> list-features` before choosing. If the problem statement is missing, ask; don't invent one from the id.
+2. **Draft the spec before creating anything.** A feature added as a bare stub tends to stay a stub, and `<bin> audit-features` will flag it later. Decide, and say out loud what you decided:
+   - `--kind` (feature / bug / chore / … — `<bin> add-feature --help` lists the accepted values)
+   - `--risk` 1-10
+   - `--acceptance-criteria` — what must be observably true for this to be done
+   - `--test-plan` — how each criterion gets verified
+   - `--agent-handoff` — what an agent picking this up cold needs to know
+   - `--touchpoints` / `--test-surfaces` — files and test areas you expect to be involved
+3. **Create it**: `<bin> add-feature <id> "<problem>" <branch-name>` plus the flags above. Branch names in this repo follow the existing convention — check `<bin> list-features` for the pattern in use rather than assuming one.
+4. **Place it**: `<bin> group-add-feature <group> <id>` if it belongs to an existing group. Use `<bin> list-groups` to pick. If no group fits, say so and leave it ungrouped rather than inventing a group.
+5. **Verify**: run `<bin> validate-feature <id>` and report what it says. If it reports missing metadata, fix it now — that's cheaper than discovering it at merge time.
+
+Dependencies are deliberately **not** part of this command. Adding an edge is a re-plan, and it's gated separately: use `/forgectl:replan` for that.

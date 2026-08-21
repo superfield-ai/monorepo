@@ -1,0 +1,20 @@
+---
+description: Commit uncommitted trunk work onto a feature branch and register it in the forgectl ledger
+argument-hint: <feature-id> [-- <paths>]
+---
+
+Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/target/debug/fctl`, `<repo-root>/target/release/fctl`, `fctl` on `PATH`, `forgectl` on `PATH` — where `<repo-root>` is `git rev-parse --show-toplevel`. The repo-local cargo build deliberately wins over `PATH`: when working *on* forgectl, that's the build under test.
+
+Capture creates a feature, so it needs the `plan` capability, which is granted by default.
+
+Use this when work exists in the trunk working tree that no feature tracks — the case forgectl otherwise has no route for, since `merge-feature` merges a *branch* and never commits a working tree.
+
+1. **Look before capturing**: `<bin> check-clean` lists the uncommitted paths and names any feature whose declared touchpoints cover them. If a path belongs to a feature that already exists, the work probably belongs on that feature's branch instead — say so rather than inventing a second feature for it.
+2. **Decide whether it is one change or several.** A tree holding two unrelated concerns should become two features. `<bin> capture <id> -- <paths>` captures only the paths given and leaves the rest dirty for a second capture. One blob commit spanning unrelated work is the thing to avoid.
+3. **Preview**: `<bin> capture <id> --dry-run` prints exactly what would be committed and to which branch, and changes nothing.
+4. **Capture**: `<bin> capture <id> -m "<what this work is>"`. The message becomes the commit subject and the feature's problem statement, so write it as a problem statement, not "wip". Add `--push` to mirror the branch to `origin` immediately rather than waiting for a merge.
+5. **Report** what it printed: the branch, the commit, and any paths still dirty on trunk.
+
+Capture refuses — without staging or switching anything — when the tree is clean, HEAD is off the configured trunk, the current directory is a linked worktree, a merge/rebase/revert/cherry-pick is in progress, the feature id or branch already exists, or the pathspecs match nothing. Report the refusal as-is; each one names a different thing to fix.
+
+Afterwards the captured feature is adhoc and minimally specced. Give it a real spec with `/forgectl:spec <id>`, and place it in the plan with `/forgectl:replan` if it belongs to a group.

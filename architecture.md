@@ -17,6 +17,30 @@ The boundary matters: anything that assumes an LLM is in the loop belongs in `wo
 
 **Why forgectl instead of `gh`?** Coordinating work through `gh` — issues, PRs, labels, status checks — means every read and write goes through GitHub's API, and in an agent loop it often means an LLM call just to answer something mechanical: is this ready to merge, what's next in the queue. That's slow, and it spends inference on questions that have a deterministic answer. What agent-driven development actually needs from a forge, at this point, is narrower than what `gh` provides: **worker lanes** (what can run in parallel right now), **a ledger** of what's planned and what's done, and **CI gates**. All three are computable locally and deterministically from git and a small dependency DAG — no server round trip, no model call to find out what's ready. forgectl is that minimum coordination layer, running against a local file instead of a hosted API.
 
+### The DAG is a merge queue, extended backwards
+
+The closest existing thing to what `forgectl` does is a **merge queue** — GitHub's, or bors/Zuul/Graphite before it. A merge queue exists because two pull requests can each be green in isolation and broken once both land, so it refuses to trust a green check taken against a stale base: it serializes candidate merges, re-tests each against the trunk it will actually land on, admits them in order, and evicts the ones that fail.
+
+`forgectl` runs that same loop, and the pieces line up almost one to one:
+
+| Merge queue | forgectl | Where |
+|---|---|---|
+| Queue of candidates | Ready features, in plan order | `dag::ready_features`, `dag::select_next` |
+| Admission gate ("is this landable?") | `check-merge-ready` reason codes | [Merge readiness checks](#merge-readiness-checks) |
+| Land the head of the queue | `merge-feature` | trunk from `show-default-branch` |
+| "Tested against a stale base" | `branch-behind` reason code | rebase before the gate passes |
+| Batching non-conflicting entries | `parallel_safe`, parallel groups | `dag::select_batch` |
+| Priority insertion / queue jump | `bump-now` | overrides plan order, never dependencies |
+| Evicting an entry that keeps failing | Spin detection | `dag::is_spinning`, `SPIN_THRESHOLD` |
+
+Two differences are the point of the thing rather than incidental.
+
+**It is ordered by declared dependencies, not arrival order.** A merge queue is FIFO over whoever finished first, which makes the order an accident of timing. forgectl's order comes from the dependency DAG plus group plan order, so it is the same on every machine and every run, and it is knowable before any of the work starts. That is what makes it answerable without an LLM call: "what is next" is a graph query, not a judgement.
+
+**It extends the queue backwards past the code.** A merge queue only ever orders *finished* work waiting to land. The same ordering machinery here runs from before the work exists — `select-next` hands out what to *build*, and `check-merge-ready` gates what may *land*, off one graph. `fctl capture` is the on-ramp for work that got started without a queue entry at all; the [trunk guard](#trunk-hygiene) is the refusal to hand out a new entry while the last one is still loose in the working tree.
+
+The practical consequence is that "worker lanes" and "merge queue" stop being two systems. A conventional setup needs a planner to decide what to work on and a merge queue to decide what may land, and the two share no state, so nothing prevents four agents being handed four features that all edit the same file. Here both answers are derived from one DAG, so the parallelism that gets handed out is the parallelism the queue can actually absorb.
+
 **Why workctl on top of forgectl?** forgectl deliberately doesn't know an LLM exists. Everything that follows from actually running an agent against the plan it derives needs its own layer: **scripted skills**, so a procedure runs the same way every time instead of the agent improvising it — this is what makes evaluation less stochastic; **isolation stronger than a worktree**, since a worktree scopes where an agent *starts*, not what it can touch (see [Sandboxing](#sandboxing) below) — containers are the actual boundary; **multi-model routing and failover**, since one hardcoded vendor means one bad model or one outage stalls the whole loop; and **integration with the local, offline forge** itself, rather than re-deriving readiness and dependency logic inside the harness. workctl is that layer.
 
 ## Usage modes
@@ -28,7 +52,7 @@ The two binaries are loosely coupled, Unix-tool style: each is useful alone, and
 If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
 
 - **a) Custom skills that shell out to `forgectl`/`fctl`.** A Claude Code skill's actions are just shell commands, so a skill can call `fctl show-ready`, `fctl select-next`, `fctl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl "skill" (a registered flow, run — not spliced as text — wherever another flow references it) — see [Skills are flows](#skills-are-flows) below.
-- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`claude-plugin/forgectl`](claude-plugin/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review), `/forgectl:status`/`next`/`done`/`backup` commands, and a `PostToolUse` hook that pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` automatically after `merge-feature` runs, so GitHub stays a backup mirror rather than a review gate. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`claude-plugin/forgectl`](claude-plugin/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review), `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup` commands, and a `PostToolUse` hook that pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` automatically after `merge-feature` runs, so GitHub stays a backup mirror rather than a review gate. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
 - **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
 
 ### workctl standalone — a flow/vendor harness with no forge involved
@@ -306,6 +330,36 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 ## Commands
 
+### Capabilities
+
+Commands that **re-wire the plan** are gated behind a capability the caller has to present. The motivating case is an agent handed one feature to implement: it needs to specify and record work, but it must not be able to quietly reorder the DAG it was handed a slice of. "The agent reprioritized the project" is both plausible and very hard to spot after the fact, so the commands that could do it are opt-in.
+
+Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space-separated, case-insensitive; `all` grants everything.
+
+| Capability | Gates |
+|---|---|
+| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
+| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `set-group-serialization-reason` |
+| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` |
+
+Three states, deliberately distinct:
+
+- **Unset** — the default grant, `spec` + `plan`. Ordinary work needs no setup; only reorganization is withheld.
+- **Set and non-empty** — exactly what it lists, replacing the default rather than adding to it.
+- **Set and empty** (`FORGECTL_CAPS=`) — nothing granted. The read-only posture, and the reason empty isn't folded into unset.
+
+An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAPS=re-plan` failing loudly beats it quietly granting nothing and refusing everything downstream for a reason nobody can see. A refusal exits 3 and names the command, the required capability, what the caller currently holds, and the `FORGECTL_CAPS` value that would fix it — preserving the existing grants rather than telling the caller to overwrite them with the one missing capability.
+
+The gate runs in `run()` **before the database is loaded**, so a refused command cannot create or touch `.forgectl.db`. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
+
+Never gated: every read-only query, and everything that records what git, CI, or a review gate actually did (`sync-*`, `set-branch`, `set-ci`, `set-compliance`, `set-review`, `merge-feature`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
+
+`FORGECTL_AGENT`, if set, names the caller in refusal messages. It grants nothing — it is a label for the log, not an identity check.
+
+`show-capabilities` reports the caller's grants and what each one unlocks. Like the gate itself it runs before the database load, so it still answers in a repo whose database is missing or unreadable.
+
+**This is a guardrail, not a security boundary.** Any caller that can set its own environment can grant itself `replan`. What the mechanism buys is that doing so becomes an explicit, greppable act instead of an accident — the same reasoning as `git push --force-with-lease` over a server-side hook. A real boundary would need the OS-level confinement described under [Sandboxing](#sandboxing), not an environment variable.
+
 ### Feature commands
 
 | Command | Mutates | Description |
@@ -358,7 +412,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `group-remove-child <parent> <child>` | yes | Un-nest a child group |
 | `set-group-depends <group> --depends-on <dep>` | yes | Declare group dependency |
 | `remove-group-depends <group> --depends-on <dep>` | yes | Remove a group dependency |
-| `set-group-parallel <group> <true|false>` | yes | Toggle group parallelizability |
+| `set-group-parallel <group> --parallel <true|false>` | yes | Toggle group parallelizability |
 | `set-group-serialization-reason <group> <reason|none>` | yes | Set why group is serialized |
 | `set-group-scout-feature <group> <feature|none>` | yes | Set scout feature for group |
 | `add-parallel-group <group> <group-name> <feature-ids>` | yes | Add a parallel group |
@@ -375,6 +429,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
 | `export` | no | Dump full DB as JSON to stdout |
+| `show-capabilities` | no | Report the caller's `FORGECTL_CAPS` grants and what each unlocks |
 | `shell` | n/a | Enter interactive mode |
 
 ### Worktree lifecycle
@@ -388,12 +443,32 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 
 ### Selection
 
+Selection and [merge readiness](#merge-readiness-checks) are the two halves of one queue — see [The DAG is a merge queue, extended backwards](#the-dag-is-a-merge-queue-extended-backwards) for how the pieces map onto a conventional merge queue.
+
 | Command | Mutates | Description |
 |---|---|---|
-| `select-next` | no | Pick the best feature (primary, plan-order, deps-closed) |
-| `select-batch [--max-spec N]` | no | Pick primary + N speculative features (parallel_safe, cross-group) |
+| `select-next [--allow-dirty]` | no | Pick the best feature (bumped first, then plan-order, deps-closed) |
+| `select-batch [--max-spec N] [--allow-dirty]` | no | Pick primary + N speculative features (parallel_safe, cross-group) |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
-| `status-summary` | no | Dashboard: counts by status, group completion |
+| `status-summary` | no | Dashboard: counts by status, group completion, uncommitted trunk paths |
+| `check-clean` | no | List uncommitted trunk paths and who claims them; exits non-zero when dirty |
+
+Plan order is `group_index * 10 + risk`, where `group_index` is the position of the feature's group in the sorted list of leaf group ids — so **group ids are load-bearing**: renaming a group reorders the queue. A feature in no group sorts after every grouped one.
+
+`bump-now` jumps the queue: `select_next` and `select_batch` both consult one `bumped_ready` predicate, which still requires closed dependencies and still applies spin detection. A bump reorders work; it does not make ineligible work eligible.
+
+### Trunk hygiene
+
+Work is supposed to reach trunk through a feature branch, never by accumulating in trunk's working tree. Two commands enforce that mechanically:
+
+| Command | Mutates | Description |
+|---|---|---|
+| `capture <id> [-m msg] [--push] [--dry-run] [-- <paths>]` | yes | Commit trunk's working tree onto a new branch, register it as an adhoc feature, leave trunk clean |
+| `check-clean` | no | Report uncommitted trunk paths, attributed to the features whose touchpoints cover them |
+
+`select-next`, `select-batch`, `ensure-worktree`, `tick` and `auto-loop` refuse to hand out work while trunk is dirty, naming `capture` as the way out; `--allow-dirty` overrides. The guard fires only in the main checkout with HEAD on the configured trunk — a dirty *feature* worktree is work in progress, not a problem.
+
+`capture` runs `git add`, which makes it the most destructive thing forgectl does, so every refusal path returns before anything is staged or switched: clean tree, HEAD off trunk, linked worktree, in-progress merge/rebase/revert/cherry-pick, existing feature id or branch, or pathspecs matching nothing. Ignored files never reach the commit.
 
 ### Merge readiness checks
 

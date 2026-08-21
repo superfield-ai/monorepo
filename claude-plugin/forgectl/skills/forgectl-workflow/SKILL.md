@@ -1,6 +1,6 @@
 ---
 description: Use forgectl/fctl as the source of truth for planning and status in a repo that has adopted it instead of GitHub Issues/Projects for task tracking. Covers picking what to work on, recording progress, and merging finished work.
-when_to_use: the user asks what to work on next, wants a status/progress summary, wants to plan or add a feature or group, or wants to finish/merge a feature, in a repo that uses forgectl
+when_to_use: the user asks what to work on next, wants a status/progress summary, wants to plan/add a feature or group, wants to write or update a feature's spec, wants to reprioritize or reorganize the feature DAG, or wants to finish/merge a feature, in a repo that uses forgectl
 ---
 
 # Working with forgectl
@@ -13,19 +13,46 @@ Run `git rev-parse --show-toplevel` and check for a `.forgectl.db` file there (t
 
 ## Binary resolution
 
-Prefer `fctl` (the short alias) if it's on `PATH`; otherwise use `forgectl`. Both are the same binary — commands below are written as `fctl <command>` for brevity.
+Resolve the binary **once** at the start of the session and reuse that path — don't re-derive it per command. Take the first of these that exists and is executable:
+
+1. `$FORGECTL_BIN` — explicit override, always wins.
+2. `<repo-root>/target/debug/fctl` — the local cargo dev build.
+3. `<repo-root>/target/release/fctl` — the local cargo release build.
+4. `fctl` on `PATH`.
+5. `forgectl` on `PATH`.
+
+`<repo-root>` is `git rev-parse --show-toplevel`. One line that does the whole thing:
+
+```bash
+FCTL="${FORGECTL_BIN:-}"; [ -x "$FCTL" ] || { R=$(git rev-parse --show-toplevel 2>/dev/null); for c in "$R/target/debug/fctl" "$R/target/release/fctl"; do [ -x "$c" ] && FCTL="$c" && break; done; }; [ -x "$FCTL" ] || FCTL=$(command -v fctl || command -v forgectl); echo "$FCTL"
+```
+
+**The repo-local cargo build deliberately outranks `PATH`.** When the repo you're in *is* forgectl, `target/debug/fctl` is the build under test — running a stale copy installed on `PATH` would silently test the wrong binary. In any other repo those paths don't exist, so resolution falls through to `PATH` as normal.
+
+If nothing resolves, say so and suggest `cargo build` (in the forgectl repo) or `cargo install --path .` — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
 
 ## The loop
 
+0. **Check the tree is clean**: `fctl check-clean`. If trunk is dirty, `fctl capture <id>` it first — the selection commands refuse on a dirty trunk anyway, and starting new work on top of stray edits strands them.
 1. **Pick work**: `fctl show-ready` to see what's unblocked, or `fctl select-next` to have forgectl pick the single best next feature (plan order + risk). `fctl show-group <id>` and `fctl plan-position <id>` give context on where a feature sits.
 2. **Do the work** on the feature's branch (`fctl show-feature <id>` has the branch name, acceptance criteria, and test plan).
 3. **Record git/CI reality as it changes** — `fctl set-branch <id> --sha <sha>`, `fctl sync-all <id>` (re-derives status from git + CI). **Never hand-set a feature's status from your own judgment of "I finished it."** forgectl derives readiness from git and CI, not from a model's claim — that's the whole point of using it instead of freeform tracking. If something needs a status nudge that isn't git/CI-derived (e.g. `set-status`), be explicit that you're doing so and why.
 4. **Check before merging**: `fctl check-merge-ready <id>` lists every blocking reason (draft branch, missing criteria, CI not green, stale/failing compliance or review, not mergeable, …). Don't merge past a reason you haven't actually resolved.
 5. **Merge**: `fctl merge-feature <id>`. This does a local `git merge --no-ff` into the configured trunk branch (`fctl show-default-branch`) and deletes the feature branch — it does **not** push anywhere.
 
-## Backup pushes are automatic — don't do them yourself
+## Work that isn't a feature yet
 
-This plugin's hook pushes the trunk branch to `origin` automatically right after `merge-feature` runs, so `origin` stays a mirror of local work. **Don't run `git push` yourself after a merge** — it's redundant with the hook and can produce a confusing double-push message. If you genuinely need an out-of-band push (e.g. backing up a long-running feature branch before it's ready to merge), say so and use `/forgectl:backup`, or push the specific branch explicitly rather than assuming it's called `main`.
+Sometimes work happens in the trunk working tree before any feature tracks it — a quick fix, an exploration that grew, edits made before anyone thought to plan them. forgectl has no route for that on its own: `merge-feature` merges a *branch*, and never commits a working tree. Left alone those edits are tracked by nothing, merged by nothing, and pushed by nothing.
+
+`fctl capture <id>` is the on-ramp. It commits trunk's working tree onto a new branch, registers it as an adhoc feature with its branch SHA recorded, and leaves trunk clean. `fctl capture <id> -- <paths>` captures only some paths, so a tree holding two unrelated concerns becomes two features rather than one blob commit. `/forgectl:capture` walks the whole shape.
+
+`fctl check-clean` reports what is currently stranded, attributed to the features whose touchpoints cover each path. `select-next`, `select-batch`, `ensure-worktree` and `tick` refuse to hand out new work while trunk is dirty — starting on a dirty base strands those edits where no branch will carry them. `--allow-dirty` overrides when the dirt is genuinely unrelated.
+
+## Pushing: automatic after a merge, yours the rest of the time
+
+This plugin's hook pushes the trunk branch to `origin` automatically right after `merge-feature` runs. **After a merge, don't push yourself** — it's redundant with the hook and produces a confusing double-push message.
+
+At any other time pushing is yours to do, and the hook will not cover it. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `/forgectl:backup` for the trunk, `fctl capture <id> --push` when capturing, or push the specific branch explicitly — don't assume the trunk is called `main`, ask `fctl show-default-branch`.
 
 ## No PRs, no GitHub-side review
 
@@ -33,8 +60,41 @@ Don't propose opening a pull request, requesting a GitHub review, or waiting on 
 
 ## Explicit commands
 
-For direct control instead of conversational flow, this plugin also provides `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:done <feature-id>`, and `/forgectl:backup`.
+For direct control instead of conversational flow, this plugin provides:
+
+| Command | Does |
+| --- | --- |
+| `/forgectl:status` | Dashboard: counts, group completion, what's ready |
+| `/forgectl:next [feature-id]` | Pick the next feature, or show a specific one |
+| `/forgectl:add <id> [problem]` | Create a feature with a full spec |
+| `/forgectl:spec <id>` | Add or update a feature's spec fields |
+| `/forgectl:replan [change]` | Inspect or reorganize the DAG (needs `replan`) |
+| `/forgectl:capture <id>` | Commit stray trunk work onto a branch and into the ledger |
+| `/forgectl:done <feature-id>` | Sync, check merge-readiness, merge |
+| `/forgectl:backup` | Manual trunk push (the normal path is automatic) |
 
 ## Planning new work
 
 To add work rather than pick it up: `fctl add-feature <id> <problem> <branch>`, `fctl add-group <id> --name <name> --goal <goal>` (a group's children can be features or other groups — see `fctl show-group`/`fctl list-groups` for the current tree), `fctl group-add-feature <group> <feature>`, `fctl group-add-child <parent> <child>` to nest groups. `fctl validate-feature <id>` and `fctl audit-groups` catch missing metadata before it becomes a problem later.
+
+Give a new feature a real spec at creation time — `--acceptance-criteria`, `--test-plan`, `--agent-handoff`, `--risk`, `--kind`, `--touchpoints`, `--test-surfaces`. A stub added now is a stub `audit-features` complains about later, and an agent that picks it up cold has nothing to work from. `/forgectl:add` walks the whole shape; `/forgectl:spec` updates it afterwards.
+
+**Every spec setter replaces the entire field.** `set-criteria` with one `--criterion` drops the other three. Always `fctl show-feature <id>` first and re-supply what you're keeping.
+
+## Capabilities: who may reshape the plan
+
+Commands that **re-wire the DAG** are gated behind a `replan` capability that is *not* granted by default. The reason is structural: an agent handed a single feature to implement should not be able to reorder the plan it was handed a slice of, and "the agent decided to reprioritize the project" is a failure mode that's very hard to notice after the fact.
+
+Capabilities come from `$FORGECTL_CAPS` (comma- or space-separated; `all` grants everything):
+
+| Capability | Gates | Default |
+| --- | --- | --- |
+| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` | granted |
+| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start` | granted |
+| `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` | **denied** |
+
+Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI/review reality (`sync-*`, `set-branch`, `set-ci`, `merge-feature`, …) are never gated: they describe reality rather than reshaping the plan.
+
+Run `fctl show-capabilities` to see what the current caller holds. A refusal exits 3 and names the command, the capability, and what to grant.
+
+**Do not set `$FORGECTL_CAPS` to get past a refusal.** It's trivially self-granted — that's exactly why granting it must be the user's deliberate act, not an agent's convenience. When you hit the gate, write up the exact commands you would run and hand them to the user. `$FORGECTL_AGENT`, if set, only labels the caller in refusal messages; it grants nothing.

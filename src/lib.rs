@@ -16,28 +16,30 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Commands {
     // --- Feature commands ---
     AddFeature {
         id: String,
+        #[arg(allow_hyphen_values = true)]
         problem: String,
+        #[arg(allow_hyphen_values = true)]
         branch_name: String,
         #[arg(long, default_value = "proposed")]
         status: FeatureStatus,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         acceptance_criteria: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_plan: Vec<String>,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         agent_handoff: String,
         #[arg(long, default_value = "feature")]
         kind: FeatureKind,
         #[arg(long, default_value = "5")]
         risk: u8,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         touchpoints: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_surfaces: Vec<String>,
     },
     SetStatus { id: String, status: FeatureStatus },
@@ -63,24 +65,28 @@ enum Commands {
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
     },
-    SetParallelSafe { id: String, #[arg(long)] safe: bool },
+    /// `--safe` takes an explicit true/false: clearing the flag has to be
+    /// expressible, and clap's default `bool` action is a valueless SetTrue.
+    SetParallelSafe { id: String, #[arg(long, action = clap::ArgAction::Set)] safe: bool },
     SetParallelGroup { id: String, #[arg(long)] group: Option<String> },
     SetKind { id: String, kind: FeatureKind },
     SetRisk { id: String, risk: u8 },
-    SetHandoff { id: String, handoff: String },
-    SetSpecQuality { id: String, quality: Option<String> },
-    SetTouchpoints { id: String, #[arg(value_delimiter = ',')] touchpoints: Vec<String> },
-    SetTestSurfaces { id: String, #[arg(value_delimiter = ',')] surfaces: Vec<String> },
-    /// Set acceptance criteria (repeat --criterion for values containing commas)
+    SetHandoff { id: String, #[arg(allow_hyphen_values = true)] handoff: String },
+    SetSpecQuality { id: String, #[arg(allow_hyphen_values = true)] quality: Option<String> },
+    SetTouchpoints { id: String, #[arg(value_delimiter = ',', allow_hyphen_values = true)] touchpoints: Vec<String> },
+    SetTestSurfaces { id: String, #[arg(value_delimiter = ',', allow_hyphen_values = true)] surfaces: Vec<String> },
+    /// Set acceptance criteria (repeat --criterion for values containing commas).
+    /// A criterion may begin with a dash — describing a flag is the common case.
     SetCriteria {
         id: String,
-        #[arg(long = "criterion")]
+        #[arg(long = "criterion", allow_hyphen_values = true)]
         criteria: Vec<String>,
     },
-    /// Set the test plan (repeat --step for values containing commas)
+    /// Set the test plan (repeat --step for values containing commas). A step
+    /// may begin with a dash, same as a criterion.
     SetTestPlan {
         id: String,
-        #[arg(long = "step")]
+        #[arg(long = "step", allow_hyphen_values = true)]
         steps: Vec<String>,
     },
     ListFeatures,
@@ -92,8 +98,8 @@ enum Commands {
     /// N children done" (overrides --completion).
     AddGroup {
         id: String,
-        #[arg(long)] name: String,
-        #[arg(long)] goal: String,
+        #[arg(long, allow_hyphen_values = true)] name: String,
+        #[arg(long, allow_hyphen_values = true)] goal: String,
         #[arg(long, default_value = "all")] completion: String,
         #[arg(long)] n_of_m: Option<u32>,
     },
@@ -105,8 +111,8 @@ enum Commands {
     GroupRemoveChild { parent_id: String, child_id: String },
     SetGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
     RemoveGroupDepends { group_id: String, #[arg(short = 'd', long = "depends-on")] depends_on: String },
-    SetGroupParallel { group_id: String, parallel: bool },
-    SetGroupSerializationReason { group_id: String, reason: Option<String> },
+    SetGroupParallel { group_id: String, #[arg(long, action = clap::ArgAction::Set)] parallel: bool },
+    SetGroupSerializationReason { group_id: String, #[arg(allow_hyphen_values = true)] reason: Option<String> },
     SetGroupScoutFeature { group_id: String, feature_id: Option<String> },
     AddParallelGroup { group_id: String, group_name: String, #[arg(value_delimiter = ',')] feature_ids: Vec<String> },
     RemoveParallelGroup { group_id: String, group_name: String },
@@ -137,7 +143,7 @@ enum Commands {
 
     // --- Worktree lifecycle ---
     /// Create worktree + branch from main if not exists
-    EnsureWorktree { id: String },
+    EnsureWorktree { id: String, #[arg(long)] allow_dirty: bool },
     /// Show worktree path for a feature
     FindWorktree { id: String },
     /// Remove worktrees for merged/wontfix features
@@ -146,10 +152,23 @@ enum Commands {
     WorktreeStatus,
 
     // --- Tier 2: Selection ---
+    /// Report uncommitted work sitting in the trunk working tree.
+    ///
+    /// Exits non-zero when the tree is dirty, so a script or hook can branch
+    /// on it. Names the feature whose declared touchpoints each path falls in,
+    /// so the report says where the work probably belongs.
+    CheckClean,
     /// Pick the best feature to develop next
-    SelectNext,
+    SelectNext {
+        /// Hand out work even though trunk has uncommitted changes.
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     /// Pick primary + speculative features
-    SelectBatch { #[arg(long, default_value = "2")] max_speculative: usize },
+    SelectBatch {
+        #[arg(long, default_value = "2")] max_speculative: usize,
+        #[arg(long)] allow_dirty: bool,
+    },
     /// Show where a feature sits in the execution queue
     PlanPosition { id: String },
     /// Dashboard: counts by status, group completion
@@ -163,9 +182,9 @@ enum Commands {
 
     // --- Tier 4: Auto loop ---
     /// One iteration of the auto loop
-    Tick,
+    Tick { #[arg(long)] allow_dirty: bool },
     /// Run auto loop for N iterations (default: forever)
-    AutoLoop { #[arg(long, default_value = "0")] max: u32 },
+    AutoLoop { #[arg(long, default_value = "0")] max: u32, #[arg(long)] allow_dirty: bool },
     /// Re-run CI on stalled features
     RetryStalled,
     /// Auto-fix based on merge-ready reasons
@@ -190,6 +209,26 @@ enum Commands {
     ClearBumpNow { id: String },
 
     // --- Adhoc work ---
+    /// Capture uncommitted trunk work as a feature branch.
+    ///
+    /// The path back into the plan for work that was done before anyone
+    /// registered a feature for it: commits the working tree onto a new
+    /// branch, leaves trunk clean, and records the result in the ledger.
+    Capture {
+        id: String,
+        /// Commit subject. Defaults to one naming the feature.
+        #[arg(long, short = 'm', allow_hyphen_values = true)]
+        message: Option<String>,
+        /// Push the new branch to origin. Off by default: capture is local.
+        #[arg(long)]
+        push: bool,
+        /// Report what would be captured and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Limit the capture to these paths; the rest stays dirty on trunk.
+        #[arg(last = true, allow_hyphen_values = true)]
+        pathspecs: Vec<String>,
+    },
     /// Create adhoc feature (no phase, minimal metadata, for exploration)
     AdhocStart { id: String, branch: String },
     /// List all adhoc features
@@ -199,17 +238,270 @@ enum Commands {
 
     // --- Configuration ---
     /// Set the CI command (shell command run on feature branch)
-    SetCiCommand { command: String },
+    SetCiCommand { #[arg(allow_hyphen_values = true)] command: String },
     /// Show the current CI command
     ShowCiCommand,
     /// Set the compliance command (shell command for compliance gate)
-    SetComplianceCommand { command: String },
+    SetComplianceCommand { #[arg(allow_hyphen_values = true)] command: String },
     /// Show the current compliance command
     ShowComplianceCommand,
     /// Set the trunk branch (default: main) worktrees/merge/sync target
     SetDefaultBranch { branch: String },
     /// Show the effective trunk branch (main if unset)
     ShowDefaultBranch,
+    /// Show which capabilities this caller holds and what they unlock
+    ShowCapabilities,
+}
+
+// --- Capabilities ---
+//
+// Some commands re-wire the plan itself rather than record what happened to it.
+// Those are gated behind a capability the caller has to present, so that an
+// agent handed a single feature to implement cannot quietly reorder the DAG it
+// was handed a slice of.
+//
+// Capabilities come from $FORGECTL_CAPS (comma- or space-separated). The value
+// `all` grants everything. Leaving the variable UNSET grants the default set
+// (`spec` + `plan`) so ordinary work needs no setup; setting it to the empty
+// string grants nothing, which is the read-only posture.
+//
+// This is a guardrail, not a security boundary: any caller that can set its own
+// environment can grant itself `replan`. The point is that doing so is an
+// explicit, greppable act rather than an accident. $FORGECTL_AGENT, if set, is
+// carried into the refusal message so the log says who was refused.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Capability {
+    /// Edit a feature's specification: criteria, test plan, handoff, risk, kind,
+    /// touchpoints, test surfaces, spec quality.
+    Spec,
+    /// Add work to the plan: new features, new groups, placing them in the tree.
+    Plan,
+    /// Re-wire existing work: dependency edges, group nesting and dependencies,
+    /// parallelism, and anything that forces execution order (bump/bump-now).
+    Replan,
+}
+
+impl Capability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Spec => "spec",
+            Capability::Plan => "plan",
+            Capability::Replan => "replan",
+        }
+    }
+
+    fn parse(token: &str) -> Option<Capability> {
+        match token {
+            "spec" => Some(Capability::Spec),
+            "plan" => Some(Capability::Plan),
+            "replan" => Some(Capability::Replan),
+            _ => None,
+        }
+    }
+}
+
+/// The capabilities granted when $FORGECTL_CAPS is unset. `replan` is
+/// deliberately absent: reorganizing the plan is the thing that has to be
+/// asked for.
+const DEFAULT_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan];
+
+const ALL_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan, Capability::Replan];
+
+/// Parse a $FORGECTL_CAPS value. `None` (variable unset) yields the default set.
+/// Unknown tokens are reported so a typo like `re-plan` fails loudly instead of
+/// silently granting nothing.
+pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
+    let raw = match raw {
+        None => return Ok(DEFAULT_CAPS.to_vec()),
+        Some(raw) => raw,
+    };
+    let mut caps = Vec::new();
+    let mut unknown = Vec::new();
+    for token in raw.split([',', ' ', '\t']).filter(|t| !t.is_empty()) {
+        let token = token.trim().to_ascii_lowercase();
+        if token == "all" {
+            return Ok(ALL_CAPS.to_vec());
+        }
+        match Capability::parse(&token) {
+            Some(cap) => {
+                if !caps.contains(&cap) {
+                    caps.push(cap);
+                }
+            }
+            None => unknown.push(token),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "FORGECTL_CAPS contains unknown capabilit{}: {} (known: spec, plan, replan, all)",
+            if unknown.len() == 1 { "y" } else { "ies" },
+            unknown.join(", "),
+        ));
+    }
+    caps.sort();
+    Ok(caps)
+}
+
+/// The capability a command requires, or `None` if it is ungated.
+///
+/// Ungated by design: every read-only query, and everything that records what
+/// git/CI/review actually did. Those describe reality; they don't reshape the
+/// plan, and gating them would only push agents into editing the DB by hand.
+fn required_capability(command: &Commands) -> Option<Capability> {
+    match command {
+        // --- Re-wiring the DAG ---
+        Commands::AddDependency { .. }
+        | Commands::RemoveDependency { .. }
+        | Commands::SetParallelSafe { .. }
+        | Commands::SetParallelGroup { .. }
+        | Commands::GroupRemoveFeature { .. }
+        | Commands::GroupRemoveChild { .. }
+        | Commands::SetGroupDepends { .. }
+        | Commands::RemoveGroupDepends { .. }
+        | Commands::SetGroupParallel { .. }
+        | Commands::SetGroupScoutFeature { .. }
+        | Commands::AddParallelGroup { .. }
+        | Commands::RemoveParallelGroup { .. }
+        | Commands::Bump { .. }
+        | Commands::BumpNow { .. }
+        | Commands::ClearBumpNow { .. }
+        | Commands::AdhocIntegrate { .. } => Some(Capability::Replan),
+
+        // --- Adding work to the plan ---
+        Commands::AddFeature { .. }
+        | Commands::AddGroup { .. }
+        | Commands::GroupAddFeature { .. }
+        | Commands::GroupAddChild { .. }
+        | Commands::AdhocStart { .. }
+        | Commands::Capture { .. }
+        | Commands::SetGroupSerializationReason { .. } => Some(Capability::Plan),
+
+        // --- Specifying work already in the plan ---
+        Commands::SetCriteria { .. }
+        | Commands::SetTestPlan { .. }
+        | Commands::SetHandoff { .. }
+        | Commands::SetKind { .. }
+        | Commands::SetRisk { .. }
+        | Commands::SetSpecQuality { .. }
+        | Commands::SetTouchpoints { .. }
+        | Commands::SetTestSurfaces { .. } => Some(Capability::Spec),
+
+        // --- Ungated ---
+        //
+        // Listed one by one rather than caught by a `_` arm on purpose: with a
+        // catch-all, a newly added command silently defaults to ungated, and
+        // the one command most likely to be added here is another way to
+        // reshape the plan. Exhaustiveness turns that into a compile error, so
+        // the decision has to be made rather than defaulted into.
+        Commands::SetStatus { .. }
+        | Commands::SetBranch { .. }
+        | Commands::SetCi { .. }
+        | Commands::SetCompliance { .. }
+        | Commands::SetReview { .. }
+        | Commands::ListFeatures { .. }
+        | Commands::ShowFeature { .. }
+        | Commands::ListGroups { .. }
+        | Commands::ShowGroup { .. }
+        | Commands::ShowReady { .. }
+        | Commands::ShowWaterfall { .. }
+        | Commands::CheckMergeReady { .. }
+        | Commands::CheckGroupComplete { .. }
+        | Commands::Export { .. }
+        | Commands::Shell { .. }
+        | Commands::SyncBranch { .. }
+        | Commands::RunCi { .. }
+        | Commands::SyncCompliance { .. }
+        | Commands::SyncReview { .. }
+        | Commands::SyncAll { .. }
+        | Commands::SyncAllFeatures { .. }
+        | Commands::EnsureWorktree { .. }
+        | Commands::FindWorktree { .. }
+        | Commands::CleanupWorktrees { .. }
+        | Commands::WorktreeStatus { .. }
+        | Commands::CheckClean { .. }
+        | Commands::SelectNext { .. }
+        | Commands::SelectBatch { .. }
+        | Commands::PlanPosition { .. }
+        | Commands::StatusSummary { .. }
+        | Commands::MergeFeature { .. }
+        | Commands::ValidateFeature { .. }
+        | Commands::Tick { .. }
+        | Commands::AutoLoop { .. }
+        | Commands::RetryStalled { .. }
+        | Commands::Remediate { .. }
+        | Commands::IdleWork { .. }
+        | Commands::AuditFeatures { .. }
+        | Commands::AuditGroups { .. }
+        | Commands::AuditGates { .. }
+        | Commands::AdhocStatus { .. }
+        | Commands::SetCiCommand { .. }
+        | Commands::ShowCiCommand { .. }
+        | Commands::SetComplianceCommand { .. }
+        | Commands::ShowComplianceCommand { .. }
+        | Commands::SetDefaultBranch { .. }
+        | Commands::ShowDefaultBranch { .. }
+        | Commands::ShowCapabilities { .. } => None,
+    }
+}
+
+/// The subcommand name as the user typed it, for error messages.
+///
+/// Taken from the derived `Debug` variant name and kebab-cased the way clap
+/// does, rather than a second hand-maintained match that would silently drift
+/// out of sync the first time a command is renamed.
+fn command_name(command: &Commands) -> String {
+    let debug = format!("{:?}", command);
+    let variant = debug
+        .split([' ', '(', '{'])
+        .next()
+        .unwrap_or("<unknown>");
+    let mut out = String::new();
+    for (i, ch) in variant.char_indices() {
+        if ch.is_ascii_uppercase() {
+            if i != 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Check `command` against the caller's capabilities. Returns the refusal
+/// message to print when it is not permitted.
+fn check_capability(command: &Commands, granted: &[Capability], agent: Option<&str>) -> Result<(), String> {
+    let required = match required_capability(command) {
+        None => return Ok(()),
+        Some(cap) => cap,
+    };
+    if granted.contains(&required) {
+        return Ok(());
+    }
+    let granted_list = if granted.is_empty() {
+        "none".to_string()
+    } else {
+        granted.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    let caller = match agent {
+        Some(name) if !name.is_empty() => format!("agent '{}' (from $FORGECTL_AGENT)", name),
+        _ => "unidentified caller ($FORGECTL_AGENT unset)".to_string(),
+    };
+    let grant_value = {
+        let mut all: Vec<&str> = granted.iter().map(|c| c.as_str()).collect();
+        all.push(required.as_str());
+        all.join(",")
+    };
+    Err(format!(
+        "error: '{}' requires the '{}' capability\n  caller: {}\n  granted: {}\n  grant with: FORGECTL_CAPS={} <command>",
+        command_name(command),
+        required.as_str(),
+        caller,
+        granted_list,
+        grant_value,
+    ))
 }
 
 // --- Command execution ---
@@ -778,7 +1070,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Worktree lifecycle ---
 
-        Commands::EnsureWorktree { id } => {
+        Commands::EnsureWorktree { id, allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
+                return false;
+            }
             let f = match db.features.get(&id) {
                 Some(f) => f.clone(),
                 None => { println!("Feature {} not found", id); return false; }
@@ -865,7 +1160,28 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         }
 
         // --- Tier 2: Selection ---
-        Commands::SelectNext => {
+        Commands::CheckClean => {
+            let trunk = db.effective_default_branch().to_string();
+            let dirt = trunk_dirt(db).unwrap_or_default();
+            if dirt.is_empty() {
+                println!("{} is clean.", trunk);
+                return false;
+            }
+            println!("{} has {} uncommitted path(s):", trunk, dirt.len());
+            for path in &dirt {
+                match features_claiming(db, path).as_slice() {
+                    [] => println!("  {}", path),
+                    ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
+                }
+            }
+            println!("Capture them with: fctl capture <id> [-- <paths>]");
+            std::process::exit(1);
+        }
+
+        Commands::SelectNext { allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
+                return false;
+            }
             match db.select_next() {
                 Some(id) => {
                     let f = &db.features[&id];
@@ -877,7 +1193,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             false
         }
 
-        Commands::SelectBatch { max_speculative } => {
+        Commands::SelectBatch { max_speculative, allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
+                return false;
+            }
             let batch = db.select_batch(max_speculative);
             if batch.is_empty() {
                 println!("No features ready to develop.");
@@ -908,6 +1227,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             // were the same AllChildrenDone check at two fixed levels, and
             // group_complete now answers it recursively at any depth.
             println!("Groups: {}/{} complete", complete_groups, total_groups);
+            // A dashboard that reports a tidy plan while real work sits
+            // unsaved is worse than one that says nothing.
+            if let Some(dirt) = trunk_dirt(db) {
+                if !dirt.is_empty() {
+                    println!("Trunk: {} uncommitted path(s) — fctl check-clean",  dirt.len());
+                }
+            }
 
             let by_status = |s: FeatureStatus| -> usize {
                 db.features.values().filter(|f| f.status == s).count()
@@ -982,6 +1308,136 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Adhoc work ---
 
+        Commands::Capture { id, message, push, dry_run, pathspecs } => {
+            let trunk = db.effective_default_branch().to_string();
+            let branch = format!("feature/{}", id);
+
+            // Every refusal below returns before anything is staged, switched
+            // or written: capture runs `git add`, which makes it the most
+            // destructive thing forgectl does, so a bad invocation has to be a
+            // no-op rather than a partial one.
+            if db.features.contains_key(&id) {
+                println!("Error: feature {} already exists — pick another id", id);
+                return false;
+            }
+            if forge_git::git_is_linked_worktree() {
+                println!("Error: this is a linked worktree, not the {} checkout.", trunk);
+                println!("  Capture commits trunk's working tree; run it from the main checkout.");
+                return false;
+            }
+            if let Some(op) = forge_git::git_operation_in_progress() {
+                println!("Error: a {} is in progress — finish or abort it first.", op);
+                println!("  Capturing now would commit its intermediate state.");
+                return false;
+            }
+            match forge_git::git_current_branch() {
+                Some(b) if b == trunk => {}
+                Some(b) => {
+                    println!("Error: HEAD is on '{}', not the configured trunk '{}'.", b, trunk);
+                    println!("  Work on a feature branch is already captured — commit it there.");
+                    return false;
+                }
+                None => {
+                    println!("Error: HEAD is detached; capture needs to be on '{}'.", trunk);
+                    return false;
+                }
+            }
+            if forge_git::git_branch_exists(&branch) {
+                println!("Error: branch '{}' already exists", branch);
+                return false;
+            }
+            if forge_git::git_is_worktree_clean() {
+                println!("Nothing to capture: {} is clean.", trunk);
+                return false;
+            }
+
+            // Ignored files never appear here — `git status --porcelain` omits
+            // them — which is what keeps a deliberately ignored .forgectl.db
+            // out of the commit.
+            // Ask git which paths the pathspecs actually select, rather than
+            // matching them here: a prefix match gets globs, directories and
+            // renames wrong, and capture would then report a different set
+            // than the one it committed.
+            let captured = forge_git::git_dirty_paths_for(&pathspecs);
+            if captured.is_empty() {
+                println!("Nothing to capture: no dirty path matches the given pathspecs.");
+                return false;
+            }
+            let subject = message.clone()
+                .unwrap_or_else(|| format!("Capture in-flight work as {}", id));
+            let commit_msg = format!("{}\n\nforgectl-feature: {}\n", subject, id);
+
+            if dry_run {
+                println!("Would capture onto '{}' from '{}':", branch, trunk);
+                for path in &captured {
+                    println!("  {}", path);
+                }
+                let untouched = forge_git::git_dirty_paths().len() - captured.len();
+                if untouched > 0 {
+                    println!("Leaving {} other dirty path(s) on {}.", untouched, trunk);
+                }
+                println!("Commit subject: {}", subject);
+                println!("Nothing was changed.");
+                return false;
+            }
+
+            if !forge_git::git_switch_new_branch(&branch) {
+                println!("Error: could not create branch '{}'", branch);
+                return false;
+            }
+            // From here a failure must put HEAD back on trunk, or the caller is
+            // left on a branch they did not ask to be on.
+            let restore = |why: &str| -> bool {
+                println!("Error: {}", why);
+                if !forge_git::git_checkout(&trunk) {
+                    println!("  and could not switch back to '{}' — you are on '{}'", trunk, branch);
+                } else {
+                    forge_git::git_delete_branch(&branch);
+                }
+                false
+            };
+            if !forge_git::git_add(&pathspecs) {
+                return restore("git add failed; nothing was committed");
+            }
+            if !forge_git::git_commit(&commit_msg) {
+                return restore("git commit failed (nothing staged?); nothing was committed");
+            }
+            let sha = forge_git::git_head_sha(&branch);
+            if !forge_git::git_checkout(&trunk) {
+                println!("Warning: committed to '{}' but could not switch back to '{}'", branch, trunk);
+            }
+
+            if let Err(e) = db.adhoc_start(&id, &branch) {
+                println!("Warning: work is committed on '{}' but the ledger rejected it: {}", branch, e);
+                return false;
+            }
+            if let Some(f) = db.features.get_mut(&id) {
+                f.branch_sha = sha.clone();
+                f.draft = false;
+                if let Some(m) = message {
+                    f.problem = m;
+                }
+                f.expected_touchpoints = captured.clone();
+            }
+
+            println!("{}: captured {} path(s) onto '{}'", id, captured.len(), branch);
+            let left = forge_git::git_dirty_paths().len();
+            if left > 0 {
+                println!("  {} path(s) still dirty on {} — capture them separately", left, trunk);
+            }
+            if let Some(sha) = sha {
+                println!("  commit {}", &sha[..sha.len().min(8)]);
+            }
+            if push {
+                if forge_git::git_push(&branch) {
+                    println!("  pushed to origin/{}", branch);
+                } else {
+                    println!("  push failed — the work is committed locally; retry with git push");
+                }
+            }
+            true
+        }
+
         Commands::AdhocStart { id, branch } => match db.adhoc_start(&id, &branch) {
             Ok(msg) => { println!("{}", msg); true }
             Err(e) => { println!("Error: {}", e); false }
@@ -1006,7 +1462,10 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
 
         // --- Tier 4: Auto loop ---
 
-        Commands::Tick => {
+        Commands::Tick { allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "tick") {
+                return false;
+            }
             // Phase 1: Cleanup — remove worktrees for merged features
             let worktrees = forge_git::git_worktree_list();
             let mut cleaned = 0;
@@ -1088,13 +1547,13 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             true
         }
 
-        Commands::AutoLoop { max } => {
+        Commands::AutoLoop { max, allow_dirty } => {
             let mut count = 0;
             loop {
                 count += 1;
                 if max > 0 && count > max { break; }
                 println!("=== tick {} ===", count);
-                execute_command(db, Commands::Tick);
+                execute_command(db, Commands::Tick { allow_dirty });
                 if max == 0 { std::thread::sleep(std::time::Duration::from_secs(5)); }
             }
             false
@@ -1261,12 +1720,98 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
             println!("{}", db.effective_default_branch());
             false
         }
+        Commands::ShowCapabilities => unreachable!("show-capabilities is handled by main"),
     }
+}
+
+/// Uncommitted paths in the trunk working tree, or `None` when there is
+/// nothing to complain about.
+///
+/// Deliberately narrow. It fires only in the main checkout with HEAD on the
+/// configured trunk, because that is the actual hazard: work stranded where no
+/// branch will ever carry it. A dirty *feature* worktree is just work in
+/// progress, and a guard that fired there would be noise.
+fn trunk_dirt(db: &Database) -> Option<Vec<String>> {
+    if forge_git::git_is_worktree_clean() {
+        return None;
+    }
+    if forge_git::git_is_linked_worktree() {
+        return None;
+    }
+    let trunk = db.effective_default_branch();
+    match forge_git::git_current_branch() {
+        Some(b) if b == trunk => Some(forge_git::git_dirty_paths()),
+        _ => None,
+    }
+}
+
+/// Features whose declared touchpoints cover `path`.
+///
+/// "trunk is dirty" is a nag; "these edits are in capture-work's territory" is
+/// something the reader can act on.
+fn features_claiming(db: &Database, path: &str) -> Vec<String> {
+    let mut ids: Vec<String> = db
+        .features
+        .iter()
+        .filter(|(_, f)| {
+            f.expected_touchpoints.iter().any(|t| {
+                let t = t.trim_end_matches('/');
+                path == t || path.starts_with(&format!("{}/", t))
+            })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Refuse to hand out new work on a dirty trunk, unless told not to care.
+/// Returns true when the caller should stop.
+fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
+    if allow_dirty {
+        return false;
+    }
+    let dirt = match trunk_dirt(db) {
+        Some(d) if !d.is_empty() => d,
+        _ => return false,
+    };
+    let trunk = db.effective_default_branch();
+    println!("Refusing to {}: {} has {} uncommitted path(s).", what, trunk, dirt.len());
+    println!("  Starting work on a dirty base strands those edits where no branch will carry them.");
+    println!("  Capture them first:  fctl capture <id>");
+    println!("  Or override:         fctl {} --allow-dirty", what);
+    true
+}
+
+/// Print the caller's capabilities and what each one gates. Lives outside
+/// `execute_command` because the granted set comes from the environment, not
+/// the database, and `execute_command` only ever sees the database.
+fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&str>) {
+    match agent {
+        Some(name) if !name.is_empty() => println!("Caller: agent '{}'", name),
+        _ => println!("Caller: unidentified ($FORGECTL_AGENT unset)"),
+    }
+    match raw {
+        None => println!("FORGECTL_CAPS: unset (default grant)"),
+        Some("") => println!("FORGECTL_CAPS: set but empty (no grants — read-only)"),
+        Some(v) => println!("FORGECTL_CAPS: {}", v),
+    }
+    println!();
+    for cap in ALL_CAPS {
+        let held = if granted.contains(cap) { "yes" } else { "NO " };
+        println!("  [{}] {:<7} {}", held, cap.as_str(), match cap {
+            Capability::Spec => "edit a feature's spec (criteria, test plan, handoff, risk, kind, touchpoints, surfaces)",
+            Capability::Plan => "add work (add-feature, add-group, place it in the tree)",
+            Capability::Replan => "re-wire the DAG (dependencies, nesting, parallelism, bump)",
+        });
+    }
+    println!();
+    println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
 }
 
 // --- Shell ---
 
-fn run_shell(db: &mut Database, db_path: &Path) {
+fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: Option<&str>) {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
     let stdin = std::io::stdin();
     let mut line = String::new();
@@ -1307,7 +1852,7 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  group-add-child <parent> <child> / group-remove-child <parent> <child>");
                     println!("  set-group-depends <group> --depends-on <dep>");
                     println!("  remove-group-depends <group> --depends-on <dep>");
-                    println!("  set-group-parallel <group> <true|false>");
+                    println!("  set-group-parallel <group> --parallel <true|false>");
                     println!("  set-group-serialization-reason <group> <reason|none>");
                     println!("  set-group-scout-feature <group> <feature|none>");
                     println!("  add-parallel-group <group> <group-name> <ids,comma-separated>");
@@ -1327,7 +1872,11 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                     println!("  remediate <id> / idle-work");
                     println!("  audit-features / audit-groups / audit-gates");
                     println!("  export");
+                    println!("  show-capabilities");
                     println!("  exit / quit");
+                    println!();
+                    println!("Plan-rewiring commands (dependencies, nesting, parallelism, bump)");
+                    println!("need the 'replan' capability; run show-capabilities to see yours.");
                     continue;
                 }
                 let args = match shlex::split(trimmed) {
@@ -1341,6 +1890,12 @@ fn run_shell(db: &mut Database, db_path: &Path) {
                 ) {
                     Ok(cli) => {
                         if matches!(cli.command, Commands::Shell) { println!("Already in shell"); continue; }
+                        // The shell inherits the process's capabilities: entering it
+                        // is not an escape hatch around the gate.
+                        if let Err(msg) = check_capability(&cli.command, granted, agent) {
+                            println!("{}", msg);
+                            continue;
+                        }
                         let dirty = execute_command(db, cli.command);
                         if dirty {
                             if let Err(e) = db.save(db_path) { eprintln!("Failed to save: {}", e); }
@@ -1362,6 +1917,29 @@ fn run_shell(db: &mut Database, db_path: &Path) {
 /// this, so the CLI has a single implementation and its tests build once.
 pub fn run() {
     let cli = Cli::parse();
+    let raw_caps = std::env::var("FORGECTL_CAPS").ok();
+    let granted = match parse_caps(raw_caps.as_deref()) {
+        Ok(caps) => caps,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+    };
+    let agent = std::env::var("FORGECTL_AGENT").ok();
+    // Checked before the database is loaded: a refused command must not create
+    // or touch .forgectl.db, so that a capability-less caller leaves no trace.
+    if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
+        eprintln!("{}", msg);
+        std::process::exit(3);
+    }
+
+    // Answered before the database is touched: "what am I allowed to do?" is a
+    // question about the environment, and it should still answer on a repo whose
+    // database is missing or unreadable.
+    if matches!(cli.command, Commands::ShowCapabilities) {
+        print_capabilities(&granted, agent.as_deref(), raw_caps.as_deref());
+        return;
+    }
     // A missing file already loads as an empty database, so any error here means
     // the file exists and cannot be read. Continuing would hand back an empty
     // database that the next mutating command would save straight over the top
@@ -1377,7 +1955,7 @@ pub fn run() {
     };
 
     if matches!(cli.command, Commands::Shell) {
-        run_shell(&mut db, &cli.db);
+        run_shell(&mut db, &cli.db, &granted, agent.as_deref());
     } else {
         let dirty = execute_command(&mut db, cli.command);
         if dirty {
@@ -1700,6 +2278,207 @@ mod tests {
         db.adhoc_start("feat1", "feature/test").unwrap();
         let result = db.adhoc_start("feat1", "feature/test");
         assert!(result.is_err());
+    }
+
+    // --- Capabilities ---
+
+    #[test]
+    fn caps_unset_grants_spec_and_plan_but_not_replan() {
+        let caps = parse_caps(None).unwrap();
+        assert!(caps.contains(&Capability::Spec));
+        assert!(caps.contains(&Capability::Plan));
+        assert!(!caps.contains(&Capability::Replan));
+    }
+
+    #[test]
+    fn caps_set_but_empty_grants_nothing() {
+        // Distinct from unset: an explicit empty value is the read-only posture,
+        // not "I forgot to configure this".
+        assert_eq!(parse_caps(Some("")).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn caps_all_grants_everything() {
+        assert_eq!(parse_caps(Some("all")).unwrap(), ALL_CAPS.to_vec());
+        // `all` wins wherever it appears in the list.
+        assert_eq!(parse_caps(Some("spec,all")).unwrap(), ALL_CAPS.to_vec());
+    }
+
+    #[test]
+    fn caps_parse_accepts_commas_spaces_and_case() {
+        let caps = parse_caps(Some("Spec, REPLAN plan")).unwrap();
+        assert_eq!(caps, vec![Capability::Spec, Capability::Plan, Capability::Replan]);
+    }
+
+    #[test]
+    fn caps_parse_rejects_unknown_token() {
+        let err = parse_caps(Some("spec,re-plan")).unwrap_err();
+        assert!(err.contains("re-plan"), "{}", err);
+        // A typo must not silently degrade to a partial grant.
+        assert!(parse_caps(Some("replan,bogus")).is_err());
+    }
+
+    #[test]
+    fn caps_replan_commands_are_gated() {
+        let default = parse_caps(None).unwrap();
+        let replan_cmds = vec![
+            Commands::AddDependency { feature: "a".into(), depends_on: "b".into() },
+            Commands::RemoveDependency { feature: "a".into(), depends_on: "b".into() },
+            Commands::SetParallelSafe { id: "a".into(), safe: true },
+            Commands::SetParallelGroup { id: "a".into(), group: None },
+            Commands::GroupRemoveFeature { group_id: "g".into(), feature_id: "a".into() },
+            Commands::GroupRemoveChild { parent_id: "g".into(), child_id: "h".into() },
+            Commands::SetGroupDepends { group_id: "g".into(), depends_on: "h".into() },
+            Commands::RemoveGroupDepends { group_id: "g".into(), depends_on: "h".into() },
+            Commands::SetGroupParallel { group_id: "g".into(), parallel: true },
+            Commands::SetGroupScoutFeature { group_id: "g".into(), feature_id: None },
+            Commands::AddParallelGroup { group_id: "g".into(), group_name: "p".into(), feature_ids: vec![] },
+            Commands::RemoveParallelGroup { group_id: "g".into(), group_name: "p".into() },
+            Commands::Bump { id: "a".into() },
+            Commands::BumpNow { id: "a".into() },
+            Commands::ClearBumpNow { id: "a".into() },
+            Commands::AdhocIntegrate { id: "a".into(), group: "g".into() },
+        ];
+        for cmd in &replan_cmds {
+            assert_eq!(required_capability(cmd), Some(Capability::Replan),
+                "{:?} should require replan", cmd);
+            assert!(check_capability(cmd, &default, None).is_err(),
+                "{:?} should be refused by default", cmd);
+            assert!(check_capability(cmd, ALL_CAPS, None).is_ok(),
+                "{:?} should pass with all caps", cmd);
+        }
+    }
+
+    #[test]
+    fn caps_plan_and_spec_commands_pass_by_default() {
+        let default = parse_caps(None).unwrap();
+        let cmds = vec![
+            Commands::AddGroup { id: "g".into(), name: "G".into(), goal: "goal".into(),
+                completion: "all".into(), n_of_m: None },
+            Commands::GroupAddFeature { group_id: "g".into(), feature_id: "a".into() },
+            Commands::GroupAddChild { parent_id: "g".into(), child_id: "h".into() },
+            Commands::AdhocStart { id: "a".into(), branch: "feature/a".into() },
+            Commands::SetCriteria { id: "a".into(), criteria: vec!["c".into()] },
+            Commands::SetTestPlan { id: "a".into(), steps: vec!["t".into()] },
+            Commands::SetRisk { id: "a".into(), risk: 3 },
+            Commands::SetHandoff { id: "a".into(), handoff: "h".into() },
+        ];
+        for cmd in &cmds {
+            assert!(check_capability(cmd, &default, None).is_ok(), "{:?} refused", cmd);
+            assert!(check_capability(cmd, &[], None).is_err(),
+                "{:?} should be refused in the read-only posture", cmd);
+        }
+    }
+
+    #[test]
+    fn caps_queries_and_reality_recording_are_ungated() {
+        // Read-only queries and "what git/CI actually did" are never gated:
+        // they describe reality rather than reshaping the plan.
+        let ungated = vec![
+            Commands::ShowReady,
+            Commands::StatusSummary,
+            Commands::ShowFeature { id: "a".into() },
+            Commands::SelectNext { allow_dirty: false },
+            Commands::CheckClean,
+            Commands::SyncAll { id: "a".into() },
+            Commands::SetBranch { id: "a".into(), sha: "abc".into() },
+            Commands::MergeFeature { id: "a".into() },
+            Commands::CheckMergeReady { id: "a".into() },
+            Commands::IdleWork,
+        ];
+        for cmd in &ungated {
+            assert_eq!(required_capability(cmd), None, "{:?} should be ungated", cmd);
+            assert!(check_capability(cmd, &[], None).is_ok(), "{:?} refused", cmd);
+        }
+    }
+
+    #[test]
+    fn caps_refusal_message_names_command_agent_and_fix() {
+        let cmd = Commands::AddDependency { feature: "f12".into(), depends_on: "f7".into() };
+        let msg = check_capability(&cmd, &parse_caps(None).unwrap(), Some("implementer")).unwrap_err();
+        assert!(msg.contains("'add-dependency'"), "{}", msg);
+        assert!(msg.contains("'replan'"), "{}", msg);
+        assert!(msg.contains("implementer"), "{}", msg);
+        assert!(msg.contains("granted: spec, plan"), "{}", msg);
+        // The suggested grant preserves what the caller already holds.
+        assert!(msg.contains("FORGECTL_CAPS=spec,plan,replan"), "{}", msg);
+    }
+
+    #[test]
+    fn caps_refusal_message_handles_unidentified_caller() {
+        let cmd = Commands::BumpNow { id: "a".into() };
+        let msg = check_capability(&cmd, &[], None).unwrap_err();
+        assert!(msg.contains("unidentified"), "{}", msg);
+        assert!(msg.contains("granted: none"), "{}", msg);
+    }
+
+    /// A spec that documents CLI surface has to be able to name a flag. Every
+    /// free-text argument therefore accepts a value beginning with a dash;
+    /// without `allow_hyphen_values` clap reads it as an unknown option and
+    /// fails with "unexpected argument", which is opaque at the call site.
+    #[test]
+    fn free_text_args_accept_values_beginning_with_a_dash() {
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|c| c.command);
+
+        match parse(&["fctl", "set-criteria", "f", "--criterion", "--push mirrors the branch"]) {
+            Ok(Commands::SetCriteria { criteria, .. }) =>
+                assert_eq!(criteria, vec!["--push mirrors the branch".to_string()]),
+            other => panic!("set-criteria rejected a dash-leading criterion: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "set-test-plan", "f", "--step", "-v output is checked"]) {
+            Ok(Commands::SetTestPlan { steps, .. }) =>
+                assert_eq!(steps, vec!["-v output is checked".to_string()]),
+            other => panic!("set-test-plan rejected a dash-leading step: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "set-handoff", "f", "--dry-run prints and mutates nothing"]) {
+            Ok(Commands::SetHandoff { handoff, .. }) =>
+                assert_eq!(handoff, "--dry-run prints and mutates nothing"),
+            other => panic!("set-handoff rejected a dash-leading handoff: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "add-feature", "f", "--push is unsupported today", "feature/f"]) {
+            Ok(Commands::AddFeature { problem, .. }) =>
+                assert_eq!(problem, "--push is unsupported today"),
+            other => panic!("add-feature rejected a dash-leading problem: {:?}", other.map(|c| command_name(&c))),
+        }
+
+        match parse(&["fctl", "add-group", "g", "--name", "-- the group", "--goal", "--all children"]) {
+            Ok(Commands::AddGroup { name, goal, .. }) => {
+                assert_eq!(name, "-- the group");
+                assert_eq!(goal, "--all children");
+            }
+            other => panic!("add-group rejected dash-leading text: {:?}", other.map(|c| command_name(&c))),
+        }
+    }
+
+    /// Repeated flags still repeat, and later options still parse, once
+    /// hyphen values are allowed — the risk of `allow_hyphen_values` is that
+    /// it swallows the rest of the command line, so pin that it does not.
+    #[test]
+    fn hyphen_values_do_not_swallow_following_options() {
+        let cli = Cli::try_parse_from(&[
+            "fctl", "--db", "/tmp/x.db", "set-criteria", "f",
+            "--criterion", "--push mirrors it", "--criterion", "plain one",
+        ]).expect("parse");
+        assert_eq!(cli.db, PathBuf::from("/tmp/x.db"));
+        match cli.command {
+            Commands::SetCriteria { id, criteria } => {
+                assert_eq!(id, "f");
+                assert_eq!(criteria, vec!["--push mirrors it".to_string(), "plain one".to_string()]);
+            }
+            other => panic!("wrong command: {}", command_name(&other)),
+        }
+    }
+
+    #[test]
+    fn command_name_matches_the_clap_spelling() {
+        assert_eq!(command_name(&Commands::ShowReady), "show-ready");
+        assert_eq!(command_name(&Commands::AddDependency {
+            feature: "a".into(), depends_on: "b".into() }), "add-dependency");
+        assert_eq!(command_name(&Commands::SetGroupScoutFeature {
+            group_id: "g".into(), feature_id: None }), "set-group-scout-feature");
     }
 
 }

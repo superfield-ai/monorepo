@@ -1,5 +1,5 @@
 {
-  "description": "Push the trunk branch to origin after forgectl merges a feature locally, so origin stays a backup mirror.",
+  "description": "Push the trunk branch to origin after forgectl merges a feature locally, and refuse to end a session with work stranded in the trunk working tree.",
   "hooks": {
     "PostToolUse": [
       {
@@ -9,6 +9,17 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/backup-push.sh",
             "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/trunk-clean-check.sh",
+            "timeout": 15
           }
         ]
       }

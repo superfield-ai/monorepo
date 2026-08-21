@@ -43,7 +43,23 @@ if [ -z "$cmd" ]; then
   exit 0
 fi
 
-if ! printf '%s' "$cmd" | grep -Eq '(forgectl|fctl)[[:space:]]+merge-feature'; then
+# `capture --push` pushes its own feature branch from inside forgectl, so this
+# hook must not treat it as a merge and push the trunk on top of it: the two
+# would be pushing different branches for different reasons, and the trunk push
+# would be a no-op that only muddies the log. A capture without `--push` is
+# purely local and equally none of this hook's business.
+if printf '%s' "$cmd" | grep -Eq '(forgectl|fctl|\$\{?[A-Za-z_][A-Za-z_0-9]*\}?)"?'"'"'?[[:space:]]+capture[[:space:]]'; then
+  exit 0
+fi
+
+# Match on the `merge-feature` subcommand and whatever immediately precedes it.
+# Three shapes have to hit: a bare `fctl`/`forgectl`, a resolved absolute path
+# (`/repo/target/debug/fctl`, possibly quoted), and a shell variable holding
+# either (`"$FCTL" merge-feature`) — the last matters because binary resolution
+# now prefers the repo-local cargo build, which the model may hold in a var.
+# The variable branch is broad, but `merge-feature` is forgectl-specific enough
+# to carry it, and a false positive costs only a redundant push of the trunk.
+if ! printf '%s' "$cmd" | grep -Eq '((forgectl|fctl)|\$\{?[A-Za-z_][A-Za-z_0-9]*\}?)"?'"'"'?[[:space:]]+merge-feature'; then
   exit 0
 fi
 
@@ -68,13 +84,40 @@ fi
 # ask forgectl itself what its configured trunk is (`set-default-branch`) —
 # querying it here avoids a second, easily-stale copy of that same setting
 # living only in this script. Falls back to "main" (forgectl's own default)
-# if neither binary is on PATH or the query fails for any reason.
+# if no binary can be resolved or the query fails for any reason.
+#
+# Resolution order matches the forgectl-workflow skill: $FORGECTL_BIN, then the
+# repo-local cargo builds, then PATH. The local build outranks PATH on purpose
+# — in the forgectl repo itself, target/debug/fctl is the build under test, and
+# a stale installed copy could report a different trunk than the one the merge
+# just used. In any other repo those paths don't exist and this falls through.
+resolve_fctl() {
+  if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
+    printf '%s' "$FORGECTL_BIN"
+    return 0
+  fi
+  root="$(git rev-parse --show-toplevel 2>/dev/null)"
+  if [ -n "$root" ]; then
+    for candidate in "$root/target/debug/fctl" "$root/target/release/fctl"; do
+      if [ -x "$candidate" ]; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    done
+  fi
+  for name in fctl forgectl; do
+    if command -v "$name" >/dev/null 2>&1; then
+      command -v "$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
 branch="${FORGECTL_BACKUP_BRANCH:-}"
 if [ -z "$branch" ]; then
-  if command -v fctl >/dev/null 2>&1; then
-    branch="$(fctl show-default-branch 2>/dev/null)"
-  elif command -v forgectl >/dev/null 2>&1; then
-    branch="$(forgectl show-default-branch 2>/dev/null)"
+  if fctl_bin="$(resolve_fctl)"; then
+    branch="$("$fctl_bin" show-default-branch 2>/dev/null)"
   fi
   branch="${branch:-main}"
 fi
