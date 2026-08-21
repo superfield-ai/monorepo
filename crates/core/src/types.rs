@@ -31,6 +31,7 @@ pub struct Feature {
     pub ci_checks_green: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
+    pub ci_head_sha: Option<String>,
 
     pub compliance_verdict: GateVerdict,
     pub compliance_head_sha: Option<String>,

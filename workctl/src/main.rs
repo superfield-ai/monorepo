@@ -2807,6 +2807,7 @@ steps:
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_head_sha: None,
             compliance_verdict: forge_core::GateVerdict::None,
             compliance_head_sha: None,
             review_verdict: forge_core::GateVerdict::None,

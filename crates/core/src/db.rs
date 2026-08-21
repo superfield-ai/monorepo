@@ -22,7 +22,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Identity of a database file at a point in time: (modified, length).
 ///
@@ -526,6 +526,7 @@ impl Database {
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_head_sha: None,
             compliance_verdict: GateVerdict::None,
             compliance_head_sha: None,
             review_verdict: GateVerdict::None,
@@ -1272,7 +1273,7 @@ mod tests {
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
             adhoc: false, bumped_now: false,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
@@ -1297,6 +1298,7 @@ mod tests {
         f.branch_behind = false;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;

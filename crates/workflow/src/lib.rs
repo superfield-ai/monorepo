@@ -95,6 +95,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
+    // Stamp which commit CI actually ran against, so a later rebase can be
+    // told apart from the commit this verdict is about — see "ci-stale" in
+    // check_merge_ready.
+    f.ci_head_sha = f.branch_sha.clone();
     f.ci_output = if combined.is_empty() { None } else { Some(truncate(&combined, CI_OUTPUT_LIMIT)) };
 
     let status_label = if ci.green { "PASS" } else { "FAIL" };
@@ -238,6 +242,7 @@ mod tests {
             ci_checks_green: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_head_sha: None,
             compliance_verdict: GateVerdict::None,
             compliance_head_sha: None,
             review_verdict: GateVerdict::None,
@@ -368,6 +373,64 @@ mod tests {
         assert_eq!(msgs.len(), 4, "every gate should report: {:?}", msgs);
         assert!(msgs.iter().any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
             "the CI failure should be visible, got: {:?}", msgs);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// `run_ci` must stamp which commit it actually ran against, so a later
+    /// rebase can be told apart from the commit the green verdict is about.
+    #[test]
+    fn run_ci_stamps_ci_head_sha_to_branch_sha() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-head-sha-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.ci_command = "true".to_string();
+
+        sync_branch(&mut db, "x").unwrap();
+        let branch_sha = db.features["x"].branch_sha.clone();
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(db.features["x"].ci_checks_green);
+        assert_eq!(db.features["x"].ci_head_sha, branch_sha,
+            "ci_head_sha should record the commit CI actually ran against");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The gap this closes: a rebase moves `branch_sha` forward, but until CI
+    /// runs again `ci_head_sha` still points at the old commit — that mismatch
+    /// is what makes the staleness detectable by `check_merge_ready`.
+    #[test]
+    fn sync_branch_alone_leaves_ci_head_sha_pointing_at_the_old_commit() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-stale-sync-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.ci_command = "true".to_string();
+
+        sync_branch(&mut db, "x").unwrap();
+        run_ci(&mut db, "x").unwrap();
+        let ci_head_sha_before = db.features["x"].ci_head_sha.clone();
+
+        // A new commit lands on the branch (e.g. a rebase), but CI is not
+        // re-run — only the branch sync happens.
+        sh(&repo.join("../wt-x"), "echo more > more.txt && git add -A && git commit -qm more");
+        sync_branch(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        let branch_sha_after = db.features["x"].branch_sha.clone();
+        assert_ne!(branch_sha_after, ci_head_sha_before,
+            "the new commit should have moved branch_sha");
+        assert_eq!(db.features["x"].ci_head_sha, ci_head_sha_before,
+            "ci_head_sha must not move without CI actually running again");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

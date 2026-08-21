@@ -551,7 +551,7 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
                 parallel_group: None, kind, risk, expected_touchpoints: touchpoints,
                 test_surfaces, branch_sha: None, draft: true, mergeable: false,
                 branch_behind: false, adhoc: false, bumped_now: false,
-                ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+                ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
                 compliance_verdict: GateVerdict::None, compliance_head_sha: None,
                 review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
             };
@@ -2009,7 +2009,7 @@ mod tests {
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
             adhoc: false, bumped_now: false,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }

@@ -477,11 +477,12 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | Reason code | Meaning |
 |-------------|---------|
 | `already-done` | Status is `merged` or `wontfix` (short-circuits) |
-| `branch-is-draft` | `draft == true` |
+| `branch-has-no-commits` | `draft == true` (branch has no commits of its own yet) |
 | `acceptance-criteria-empty` | `acceptance_criteria` is empty |
 | `branch-behind` | `branch_behind == true` (feature branch is behind main) |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
+| `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once) |
 | `compliance-fail` | `compliance_verdict` is not `pass` or `advisory` |
 | `compliance-stale` | `compliance_head_sha != branch_sha` |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` |

@@ -190,6 +190,12 @@ pub fn check_merge_ready(
     if f.ci_tests_collected > 0 && f.ci_tests_executed == 0 {
         reasons.push("tests-did-not-execute");
     }
+    // Only meaningful once CI has actually run against some commit: a feature
+    // that has never had CI run yet already gets "checks-not-green", and
+    // flagging staleness on top of that would just be noise.
+    if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
+        reasons.push("ci-stale");
+    }
     if compliance_configured {
         if !f.compliance_verdict.is_acceptable() {
             reasons.push("compliance-fail");
@@ -544,7 +550,7 @@ mod tests {
             expected_touchpoints: Vec::new(), test_surfaces: Vec::new(),
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
             adhoc: false, bumped_now: false,
-            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0,
+            ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
             compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
@@ -699,6 +705,7 @@ mod tests {
         f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
@@ -717,6 +724,7 @@ mod tests {
         f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
@@ -733,6 +741,52 @@ mod tests {
         f.branch_behind = true;
         features.insert("a".to_string(), f);
         let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"branch-behind"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_stale() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        // Rebase landed a new commit; CI's verdict is still against the old one.
+        f.branch_sha = Some("def".to_string());
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"ci-stale"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_not_stale_when_shas_match() {
+        let mut features = HashMap::new();
+        let f = make_merge_ready_feature("a");
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(!reasons.contains(&"ci-stale"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_never_run_emits_no_ci_stale() {
+        // ci_head_sha still None: CI has simply never run. That must surface
+        // as "checks-not-green" only — not an extra, redundant "ci-stale".
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.ci_checks_green = false;
+        f.ci_head_sha = None;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"checks-not-green"));
+        assert!(!reasons.contains(&"ci-stale"));
+    }
+
+    #[test]
+    fn check_merge_ready_ci_stale_combines_with_other_reasons() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.branch_sha = Some("def".to_string());
+        f.branch_behind = true;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", false);
+        assert!(reasons.contains(&"ci-stale"));
         assert!(reasons.contains(&"branch-behind"));
     }
 
@@ -969,6 +1023,7 @@ mod tests {
         f.mergeable = true;
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
+        f.ci_head_sha = Some("abc".to_string());
         f.compliance_verdict = GateVerdict::Pass;
         f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
