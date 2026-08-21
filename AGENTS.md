@@ -33,15 +33,20 @@ in one session — a stale release binary fails outright on the command files
 that use them). Too eager and you promote a binary you have not actually
 exercised.
 
-The plugin no longer looks in `target/` at all: it resolves `$FORGECTL_BIN`,
-then `fctl` on `PATH`, then `forgectl` on `PATH`. Which build it gets is your
-call, so make it explicitly at the start of a dogfooding session:
+The plugin resolves `$FORGECTL_BIN`, then `<repo-root>/target/release/fctl`,
+then `fctl` on `PATH`, then `forgectl` on `PATH` — and never `target/debug`.
+So in this repo a release build is picked up with nothing exported and nothing
+installed: **keeping `target/release/fctl` current is the whole setup.**
+
+Override only to point at something else deliberately:
 
 ```sh
-export FORGECTL_BIN="$PWD/target/release/fctl"
+export FORGECTL_BIN=/some/other/fctl
 ```
 
-Never point `FORGECTL_BIN` at a debug binary you are mid-way through changing.
+Never point `FORGECTL_BIN` at a debug binary you are mid-way through changing —
+that reintroduces exactly the failure the `target/debug` exclusion exists to
+prevent.
 
 Every command prints its version and the commit it was built from, so if the
 plugin is behaving oddly, the banner tells you which build you are actually
