@@ -9,11 +9,36 @@ use std::path::{Path, PathBuf};
 #[command(name = "forgectl")]
 #[command(about = "Local forge for engineering project coordination")]
 struct Cli {
-    #[arg(long, default_value = ".forgectl.db", global = true)]
-    db: PathBuf,
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Resolve the database path to use for this invocation.
+///
+/// An explicit `--db` always wins. Otherwise, `fctl ensure-worktree` checks
+/// out features into linked git worktrees whose cwd never contains
+/// `.forgectl.db` (it's gitignored, so it exists only in the main checkout) —
+/// resolving the bare default there used to load as an empty database and let
+/// the next mutating command silently fork a second, disconnected plan. Going
+/// through git's common dir finds the main checkout root from any worktree, so
+/// every worktree shares the one real database.
+fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    let result = forge_git::run("git", &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if result.exit_ok {
+        let common_dir = result.stdout.trim();
+        if !common_dir.is_empty() {
+            if let Some(root) = Path::new(common_dir).parent() {
+                return root.join(".forgectl.db");
+            }
+        }
+    }
+    PathBuf::from(".forgectl.db")
 }
 
 #[derive(Subcommand, Debug)]
@@ -1940,26 +1965,30 @@ pub fn run() {
         print_capabilities(&granted, agent.as_deref(), raw_caps.as_deref());
         return;
     }
+    let db_path = resolve_db_path(cli.db);
+    if !db_path.exists() {
+        eprintln!("No database found at {} — starting from an empty one.", db_path.display());
+    }
     // A missing file already loads as an empty database, so any error here means
     // the file exists and cannot be read. Continuing would hand back an empty
     // database that the next mutating command would save straight over the top
     // of the user's real one.
-    let mut db = match Database::load(&cli.db) {
+    let mut db = match Database::load(&db_path) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("Error: {}", e);
             eprintln!("Refusing to continue: proceeding would overwrite {} with an empty database.",
-                cli.db.display());
+                db_path.display());
             std::process::exit(1);
         }
     };
 
     if matches!(cli.command, Commands::Shell) {
-        run_shell(&mut db, &cli.db, &granted, agent.as_deref());
+        run_shell(&mut db, &db_path, &granted, agent.as_deref());
     } else {
         let dirty = execute_command(&mut db, cli.command);
         if dirty {
-            if let Err(e) = db.save(&cli.db) { eprintln!("Failed to save: {}", e); }
+            if let Err(e) = db.save(&db_path) { eprintln!("Failed to save: {}", e); }
         }
     }
 }
@@ -2462,7 +2491,7 @@ mod tests {
             "fctl", "--db", "/tmp/x.db", "set-criteria", "f",
             "--criterion", "--push mirrors it", "--criterion", "plain one",
         ]).expect("parse");
-        assert_eq!(cli.db, PathBuf::from("/tmp/x.db"));
+        assert_eq!(cli.db, Some(PathBuf::from("/tmp/x.db")));
         match cli.command {
             Commands::SetCriteria { id, criteria } => {
                 assert_eq!(id, "f");
@@ -2479,6 +2508,91 @@ mod tests {
             feature: "a".into(), depends_on: "b".into() }), "add-dependency");
         assert_eq!(command_name(&Commands::SetGroupScoutFeature {
             group_id: "g".into(), feature_id: None }), "set-group-scout-feature");
+    }
+
+    // --- resolve_db_path ---
+
+    // These tests move the process's current directory, so they have to run
+    // one at a time even under parallel test execution.
+    static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
+        CWD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sh(dir: &Path, script: &str) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .output()
+            .expect("failed to run shell");
+        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A git repo with one commit, ready to have a linked worktree added onto it.
+    fn init_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(&root, "git init -qb main && git config user.email t@t.t && git config user.name t");
+        sh(&root, "echo one > tracked.txt && git add -A && git commit -qm init");
+        root
+    }
+
+    fn in_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        let out = f();
+        std::env::set_current_dir(previous).unwrap();
+        out
+    }
+
+    /// An explicit `--db` must never be second-guessed by git resolution —
+    /// every existing caller that already passes `--db` has to keep working
+    /// exactly as before, worktree or not.
+    #[test]
+    fn explicit_db_wins_over_git_resolution() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-explicit-db-test");
+        let resolved = in_dir(&repo, || resolve_db_path(Some(PathBuf::from("/tmp/explicit.db"))));
+        assert_eq!(resolved, PathBuf::from("/tmp/explicit.db"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The failure this fix targets: `fctl ensure-worktree` checks a feature
+    /// out into a linked worktree whose cwd never has `.forgectl.db` (it's
+    /// gitignored), so resolving the bare default there must still land on
+    /// the main checkout's database rather than forking a new, empty one.
+    #[test]
+    fn linked_worktree_resolves_to_the_main_checkouts_database() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-worktree-db-test");
+        sh(&repo, "git worktree add -q ../forgectl-lib-worktree-db-test-wt -b feature/w main");
+        let wt = repo.parent().unwrap().join("forgectl-lib-worktree-db-test-wt");
+
+        let from_main = in_dir(&repo, || resolve_db_path(None));
+        let from_wt = in_dir(&wt, || resolve_db_path(None));
+
+        let expected = std::fs::canonicalize(&repo).unwrap().join(".forgectl.db");
+        assert_eq!(from_main, expected);
+        assert_eq!(from_wt, expected, "the worktree must resolve to the main checkout's db, not its own");
+
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Outside any git repo there is no common dir to anchor on, so
+    /// resolution has to fall back to today's plain relative path rather
+    /// than erroring out.
+    #[test]
+    fn non_git_directory_falls_back_to_the_relative_default() {
+        let _guard = lock_cwd();
+        let dir = std::env::temp_dir().join("forgectl-lib-non-git-db-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolved = in_dir(&dir, || resolve_db_path(None));
+        assert_eq!(resolved, PathBuf::from(".forgectl.db"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
