@@ -32,12 +32,12 @@ Either way, the repo you run Claude Code in needs a `.forgectl.db` (see the root
 Every command resolves `fctl` the same way, first hit wins:
 
 1. `$FORGECTL_BIN`
-2. `<repo-root>/target/debug/fctl`
-3. `<repo-root>/target/release/fctl`
-4. `fctl` on `PATH`
-5. `forgectl` on `PATH`
+2. `fctl` on `PATH`
+3. `forgectl` on `PATH`
 
-The repo-local cargo build outranks `PATH` on purpose. When the repo you're in *is* forgectl, `target/debug/fctl` is the build under test, and running a stale installed copy would silently exercise the wrong binary — while remembering to `cargo install` after every change is exactly the step that gets forgotten. In any other repo those paths don't exist and resolution falls through to `PATH` as normal.
+The plugin builds nothing and knows nothing about project layout — it does not look for cargo output, because it has no business assuming the repo it is installed in is a Rust project. Which build to run is the operator's choice: put it on `PATH`, or point `$FORGECTL_BIN` at it.
+
+It used to prefer `<repo-root>/target/debug/fctl` ahead of `PATH`, so that working *on* forgectl automatically exercised local changes. That made the tool driving the workflow the same tool being edited, so a broken build took the plugin down with it. `$FORGECTL_BIN` gives the same convenience deliberately rather than by default.
 
 ## Replanning is capability-gated
 

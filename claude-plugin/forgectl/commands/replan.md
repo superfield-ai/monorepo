@@ -3,7 +3,7 @@ description: Inspect or reorganize the feature DAG — dependencies, group nesti
 argument-hint: [what to change, in plain english]
 ---
 
-Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/target/debug/fctl`, `<repo-root>/target/release/fctl`, `fctl` on `PATH`, `forgectl` on `PATH` — where `<repo-root>` is `git rev-parse --show-toplevel`. The repo-local cargo build deliberately wins over `PATH`: when working *on* forgectl, that's the build under test.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH`. If none resolves, say so and name those two as the fix — don't guess at a path. Building or choosing which build to use is the operator's job, not this plugin's.
 
 ## This command is capability-gated
 

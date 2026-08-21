@@ -3,7 +3,7 @@ description: Sync, check merge-readiness, and merge a forgectl feature into the 
 argument-hint: <feature-id>
 ---
 
-Resolve the binary in this order, first hit wins: `$FORGECTL_BIN`, `<repo-root>/target/debug/fctl`, `<repo-root>/target/release/fctl`, `fctl` on `PATH`, `forgectl` on `PATH` — where `<repo-root>` is `git rev-parse --show-toplevel`. The repo-local cargo build deliberately wins over `PATH`: when working *on* forgectl, that's the build under test. Require a feature id in `$ARGUMENTS` — if it's missing, ask for one rather than guessing which feature is meant.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH`. If none resolves, say so and name those two as the fix — don't guess at a path. Building or choosing which build to use is the operator's job, not this plugin's. Require a feature id in `$ARGUMENTS` — if it's missing, ask for one rather than guessing which feature is meant.
 
 0. Run `<bin> check-clean`. Merging with work stranded in the trunk working tree means the merge commit lands on top of edits nothing tracks; capture them first with `/forgectl:capture`.
 1. Run `<bin> sync-all $ARGUMENTS` to refresh git/CI/review state from reality.
