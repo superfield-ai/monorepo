@@ -27,19 +27,6 @@ pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
     }
 }
 
-pub fn run_compliance_script(command: &str) -> GateVerdict {
-    run_compliance_script_in(command, None)
-}
-
-/// Run the compliance command, optionally inside a specific directory.
-pub fn run_compliance_script_in(command: &str, dir: Option<&str>) -> GateVerdict {
-    if command.is_empty() {
-        return GateVerdict::None;
-    }
-    let r = forge_git::run_in("sh", &["-c", command], dir);
-    if r.exit_ok { GateVerdict::Pass } else { GateVerdict::Fail }
-}
-
 /// Judge a feature's test signal.
 ///
 /// Zero executed tests means **unknown**, not failed. The CI command is an

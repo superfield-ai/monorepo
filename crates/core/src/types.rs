@@ -39,8 +39,6 @@ pub struct Feature {
     pub ci_tests_executed: u32,
     pub ci_head_sha: Option<String>,
 
-    pub compliance_verdict: GateVerdict,
-    pub compliance_head_sha: Option<String>,
     pub review_verdict: GateVerdict,
     pub review_head_sha: Option<String>,
     pub spec_quality: Option<String>,
@@ -339,9 +337,9 @@ pub struct FlowExecution {
 /// write anywhere it has permission to. Confinement has to come from the OS, so
 /// the vendor runs inside a container.
 ///
-/// Docker is the only mechanism, deliberately. This project already runs CI and
-/// compliance commands in containers, so it is the convention here, and one
-/// mechanism that is actually exercised beats several that are not.
+/// Docker is the only mechanism, deliberately. This project already runs CI
+/// commands in containers, so it is the convention here, and one mechanism
+/// that is actually exercised beats several that are not.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxConfig {
     /// Image the agent runs in. It must contain the agent CLI — a

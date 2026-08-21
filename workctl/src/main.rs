@@ -1018,9 +1018,9 @@ struct WorkArgs {
 
 // --- Sandboxing ---
 //
-// Docker is the only mechanism, deliberately. This project already runs CI and
-// compliance commands in containers, so it is the established convention, and
-// one mechanism that is actually exercised beats several that are not.
+// Docker is the only mechanism, deliberately. This project already runs CI
+// commands in containers, so it is the established convention, and one
+// mechanism that is actually exercised beats several that are not.
 
 /// Build the `docker run` argv that confines one agent invocation.
 ///
@@ -1609,8 +1609,7 @@ fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) 
             Ok(fresh) => {
                 *db = fresh;
                 if let Some(f) = db.features.get(feature_id) {
-                    println!("now: status={} ci_green={} compliance={}",
-                        f.status, f.ci_checks_green, f.compliance_verdict);
+                    println!("now: status={} ci_green={}", f.status, f.ci_checks_green);
                 }
             }
             Err(e) => eprintln!("Warning: could not reload after sync: {}", e),
@@ -1651,7 +1650,6 @@ struct Progress {
     status: String,
     branch_sha: Option<String>,
     ci_green: bool,
-    compliance: String,
     review: String,
 }
 
@@ -1661,7 +1659,6 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
         status: f.status.to_string(),
         branch_sha: f.branch_sha.clone(),
         ci_green: f.ci_checks_green,
-        compliance: f.compliance_verdict.to_string(),
         review: f.review_verdict.to_string(),
     })
 }
@@ -2875,8 +2872,6 @@ steps:
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
-            compliance_verdict: forge_core::GateVerdict::None,
-            compliance_head_sha: None,
             review_verdict: forge_core::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,

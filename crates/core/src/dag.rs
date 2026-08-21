@@ -171,15 +171,9 @@ pub fn ready_features_for(
 }
 
 /// Why a feature is not ready to merge; empty means ready.
-///
-/// `compliance_configured` says whether a compliance command exists at all. An
-/// optional gate nobody turned on must not block a merge: its verdict sits at
-/// `None`, which `is_acceptable()` rejects, so without this every feature was
-/// permanently blocked by a check that never ran.
 pub fn check_merge_ready(
     features: &HashMap<String, Feature>,
     feature_id: &str,
-    compliance_configured: bool,
 ) -> Vec<&'static str> {
     let f = match features.get(feature_id) {
         Some(f) => f,
@@ -211,14 +205,6 @@ pub fn check_merge_ready(
     // flagging staleness on top of that would just be noise.
     if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
         reasons.push("ci-stale");
-    }
-    if compliance_configured {
-        if !f.compliance_verdict.is_acceptable() {
-            reasons.push("compliance-fail");
-        }
-        if f.compliance_head_sha.as_deref() != f.branch_sha.as_deref() {
-            reasons.push("compliance-stale");
-        }
     }
     if !f.review_verdict.is_acceptable() {
         reasons.push("review-fail");
@@ -586,14 +572,6 @@ pub fn audit_gates(features: &HashMap<String, Feature>) -> Vec<String> {
             continue;
         }
         if f.branch_sha.is_some() {
-            if f.compliance_head_sha.as_deref() != f.branch_sha.as_deref() {
-                issues.push(format!(
-                    "{}: compliance SHA stale (compliance={}, branch={})",
-                    id,
-                    f.compliance_head_sha.as_deref().unwrap_or("none"),
-                    f.branch_sha.as_deref().unwrap_or("none")
-                ));
-            }
             if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
                 issues.push(format!(
                     "{}: review SHA stale (review={}, branch={})",
@@ -635,7 +613,6 @@ mod tests {
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
             adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-            compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
     }
@@ -808,12 +785,10 @@ mod tests {
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.compliance_verdict = GateVerdict::Pass;
-        f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        assert!(check_merge_ready(&features, "a", false).is_empty());
+        assert!(check_merge_ready(&features, "a").is_empty());
     }
 
     #[test]
@@ -827,12 +802,10 @@ mod tests {
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.compliance_verdict = GateVerdict::Pass;
-        f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a");
         assert!(reasons.contains(&"acceptance-criteria-empty"));
     }
 
@@ -842,7 +815,7 @@ mod tests {
         let mut f = make_merge_ready_feature("a");
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a");
         assert!(reasons.contains(&"branch-behind"));
     }
 
@@ -853,7 +826,7 @@ mod tests {
         // Rebase landed a new commit; CI's verdict is still against the old one.
         f.branch_sha = Some("def".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a");
         assert!(reasons.contains(&"ci-stale"));
     }
 
@@ -862,7 +835,7 @@ mod tests {
         let mut features = HashMap::new();
         let f = make_merge_ready_feature("a");
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a");
         assert!(!reasons.contains(&"ci-stale"));
     }
 
@@ -875,7 +848,7 @@ mod tests {
         f.ci_checks_green = false;
         f.ci_head_sha = None;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a");
         assert!(reasons.contains(&"checks-not-green"));
         assert!(!reasons.contains(&"ci-stale"));
     }
@@ -887,7 +860,7 @@ mod tests {
         f.branch_sha = Some("def".to_string());
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a");
         assert!(reasons.contains(&"ci-stale"));
         assert!(reasons.contains(&"branch-behind"));
     }
@@ -1126,8 +1099,6 @@ mod tests {
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.compliance_verdict = GateVerdict::Pass;
-        f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         f

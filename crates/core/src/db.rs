@@ -22,7 +22,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// Identity of a database file at a point in time: (modified, length).
 ///
@@ -44,13 +44,10 @@ pub struct Database {
     pub groups: HashMap<String, Group>,
     #[serde(default)]
     pub ci_command: String,
-    #[serde(default)]
-    pub compliance_command: String,
     /// The trunk branch worktree creation, `merge-feature`, and sync target.
     /// Empty means unset — same "empty string means not configured"
-    /// convention `ci_command`/`compliance_command` already use — and falls
-    /// back to `"main"` via `effective_default_branch()`, the historical
-    /// hardcoded value.
+    /// convention `ci_command` already uses — and falls back to `"main"` via
+    /// `effective_default_branch()`, the historical hardcoded value.
     #[serde(default)]
     pub default_branch: String,
     #[serde(default)]
@@ -376,7 +373,7 @@ impl Database {
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
-        dag::check_merge_ready(&self.features, feature_id, !self.compliance_command.is_empty())
+        dag::check_merge_ready(&self.features, feature_id)
     }
 
     pub fn select_next(&self, caller: Option<&str>, now: u64) -> Option<String> {
@@ -536,8 +533,6 @@ impl Database {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
-            compliance_verdict: GateVerdict::None,
-            compliance_head_sha: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -1093,30 +1088,6 @@ impl Database {
         ))
     }
 
-    pub fn sync_compliance(&mut self, feature_id: &str) -> Result<String, String> {
-        let sha = self
-            .features
-            .get(feature_id)
-            .and_then(|f| f.branch_sha.clone())
-            .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
-
-        let check = crate::git_cmd("cargo", &["check"]);
-        let clippy = crate::git_cmd("cargo", &["clippy", "--", "-D", "warnings"]);
-        let fmt = crate::git_cmd("cargo", &["fmt", "--", "--check"]);
-
-        let verdict = if check.exit_ok && clippy.exit_ok && fmt.exit_ok {
-            GateVerdict::Pass
-        } else {
-            GateVerdict::Fail
-        };
-
-        let f = self.features.get_mut(feature_id).unwrap();
-        f.compliance_verdict = verdict;
-        f.compliance_head_sha = Some(sha.clone());
-
-        Ok(format!("{}: compliance={} sha={}", feature_id, verdict, &sha[..8]))
-    }
-
     pub fn sync_review(&mut self, feature_id: &str) -> Result<String, String> {
         let sha = self
             .features
@@ -1150,9 +1121,6 @@ impl Database {
     pub fn sync_all_feature(&mut self, feature_id: &str) -> Vec<String> {
         let mut msgs = Vec::new();
         if let Ok(m) = self.sync_branch(feature_id) {
-            msgs.push(m);
-        }
-        if let Ok(m) = self.sync_compliance(feature_id) {
             msgs.push(m);
         }
         if let Ok(m) = self.sync_review(feature_id) {
@@ -1283,7 +1251,6 @@ mod tests {
             branch_sha: None, draft: true, mergeable: false, branch_behind: false,
             adhoc: false, bumped_now: false, claimed_by: None, claimed_at: None,
             ci_checks_green: false, ci_tests_collected: 0, ci_tests_executed: 0, ci_head_sha: None,
-            compliance_verdict: GateVerdict::None, compliance_head_sha: None,
             review_verdict: GateVerdict::None, review_head_sha: None, spec_quality: None, ci_output: None,
         }
     }
@@ -1308,8 +1275,6 @@ mod tests {
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.compliance_verdict = GateVerdict::Pass;
-        f.compliance_head_sha = Some("abc".to_string());
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         f
@@ -1567,62 +1532,12 @@ mod tests {
     }
 
     #[test]
-    fn merge_ready_none_verdict_blocks_when_compliance_is_configured() {
-        let mut db = Database::new();
-        db.compliance_command = "./compliance.sh".to_string();
-        let mut f = make_mergeable_feature("a");
-        f.compliance_verdict = GateVerdict::None; f.review_verdict = GateVerdict::None; db.add_feature(f);
-        let reasons = db.check_merge_ready("a");
-        assert!(reasons.contains(&"compliance-fail"));
-        assert!(reasons.contains(&"review-fail"));
-    }
-
-    #[test]
-    fn merge_ready_fail_verdict_blocks_when_compliance_is_configured() {
-        let mut db = Database::new();
-        db.compliance_command = "./compliance.sh".to_string();
-        let mut f = make_mergeable_feature("a");
-        f.compliance_verdict = GateVerdict::Fail; f.review_verdict = GateVerdict::Fail; db.add_feature(f);
-        let reasons = db.check_merge_ready("a");
-        assert!(reasons.contains(&"compliance-fail"));
-        assert!(reasons.contains(&"review-fail"));
-    }
-
-    /// An optional gate nobody turned on must not block a merge. Without this,
-    /// every feature was permanently blocked by a check that never ran.
-    #[test]
-    fn merge_ready_ignores_compliance_when_it_is_not_configured() {
-        let mut db = Database::new();
-        assert!(db.compliance_command.is_empty(), "precondition: no compliance command");
-        let mut f = make_mergeable_feature("a");
-        f.compliance_verdict = GateVerdict::None;
-        f.compliance_head_sha = None; // would otherwise read as stale
-        db.add_feature(f);
-        let reasons = db.check_merge_ready("a");
-        assert!(!reasons.contains(&"compliance-fail"), "got: {:?}", reasons);
-        assert!(!reasons.contains(&"compliance-stale"), "got: {:?}", reasons);
-    }
-
-    /// A configured compliance gate still blocks on a stale verdict.
-    #[test]
-    fn merge_ready_still_catches_stale_compliance_when_configured() {
-        let mut db = Database::new();
-        db.compliance_command = "./compliance.sh".to_string();
-        let mut f = make_mergeable_feature("a");
-        f.compliance_verdict = GateVerdict::Pass;
-        f.compliance_head_sha = Some("an-older-sha".to_string());
-        db.add_feature(f);
-        assert!(db.check_merge_ready("a").contains(&"compliance-stale"));
-    }
-
-    #[test]
     fn merge_ready_advisory_ok() {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
-        f.compliance_verdict = GateVerdict::Advisory; f.review_verdict = GateVerdict::Advisory;
+        f.review_verdict = GateVerdict::Advisory;
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
-        assert!(!reasons.contains(&"compliance-fail"));
         assert!(!reasons.contains(&"review-fail"));
     }
 
@@ -1637,7 +1552,7 @@ mod tests {
     fn merge_ready_no_branch_not_mergeable_skipped() {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a"); f.branch_sha = None; f.mergeable = false;
-        f.compliance_head_sha = None; f.review_head_sha = None;
+        f.review_head_sha = None;
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
         assert!(reasons.contains(&"no-branch"));
@@ -1671,7 +1586,7 @@ mod tests {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
         f.branch_sha = None;
-        f.compliance_head_sha = None; f.review_head_sha = None; db.add_feature(f);
+        f.review_head_sha = None; db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"no-branch"));
     }
 
@@ -1686,7 +1601,7 @@ mod tests {
         let mut db = Database::new();
         let mut f = make_feature("auth"); f.status = FeatureStatus::Coded;
         f.dependencies = vec!["scout".to_string()]; f.branch_sha = Some("abc123".to_string());
-        f.ci_checks_green = true; f.compliance_verdict = GateVerdict::Pass; db.add_feature(f);
+        f.ci_checks_green = true; db.add_feature(f);
         let mut p = make_group("foundation"); p.children = vec![GroupChild::Feature("auth".to_string())];
         p.depends_on = vec!["setup".to_string()]; db.add_group(p);
         let mut r = make_group("0.1.0"); r.children = vec![GroupChild::Group("foundation".to_string())];
@@ -1699,7 +1614,6 @@ mod tests {
         assert_eq!(lf.dependencies, vec!["scout"]);
         assert_eq!(lf.branch_sha, Some("abc123".to_string()));
         assert!(lf.ci_checks_green);
-        assert_eq!(lf.compliance_verdict, GateVerdict::Pass);
         assert_eq!(loaded.groups.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2440,9 +2354,9 @@ mod tests {
         let mut db = Database::new();
         let mut f = make_feature("a");
         f.branch_sha = Some("abc".to_string());
-        f.compliance_head_sha = Some("xyz".to_string());
+        f.review_head_sha = Some("xyz".to_string());
         db.add_feature(f);
         let issues = db.audit_gates();
-        assert!(issues.iter().any(|i| i.contains("compliance SHA stale")));
+        assert!(issues.iter().any(|i| i.contains("review SHA stale")));
     }
 }
