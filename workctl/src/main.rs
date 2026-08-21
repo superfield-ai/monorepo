@@ -15,6 +15,7 @@ use flow_engine::RunConfig;
 #[derive(Parser)]
 #[command(name = "workctl")]
 #[command(about = "Harness for driving inference agents against a forge plan")]
+#[command(version = forge_core::version_static(env!("CARGO_PKG_VERSION")))]
 struct Cli {
     #[arg(long, default_value = ".forgectl.db", global = true)]
     db: PathBuf,
@@ -2932,6 +2933,8 @@ fn convert_step(step: forge_flow::FlowStep) -> FlowStep {
 }
 
 fn main() {
+    // Stderr, for the same reason forgectl does it: callers parse stdout.
+    forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
     // A missing file already loads as an empty database, so any error here means
     // the file exists and cannot be read. Continuing would hand back an empty

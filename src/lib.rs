@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Parser)]
 #[command(name = "forgectl")]
 #[command(about = "Local forge for engineering project coordination")]
+#[command(version = forge_core::version_static(env!("CARGO_PKG_VERSION")))]
 struct Cli {
     #[arg(long, global = true)]
     db: Option<PathBuf>,
@@ -2956,6 +2957,11 @@ fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
 /// Both the `forgectl` binary and its `fctl` alias are thin wrappers around
 /// this, so the CLI has a single implementation and its tests build once.
 pub fn run() {
+    // Before anything else, and on stderr: several consumers parse this
+    // binary's stdout (the plugin's Stop hook, `export` redirected to a file,
+    // scripts capturing `show-default-branch`), so the banner must never
+    // land there.
+    forge_core::print_version_banner("forgectl", env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
     let raw_caps = std::env::var("FORGECTL_CAPS").ok();
     let granted = match parse_caps(raw_caps.as_deref()) {
