@@ -1031,11 +1031,13 @@ Backoff starts at `initial_backoff_secs` and doubles per restart, capped at `max
 
 ### Process tracking
 
-`workctl run` runs in the foreground, so `status` and `stop` in another terminal read a PID file written beside the DB (`<db>.supervisor.pid`). It holds the supervisor's PID on line 1 and the current vendor child's PID on line 2, rewritten on each restart.
+`workctl run` runs in the foreground, so `status` and `stop` in another terminal read a PID file written beside the DB (`<db>.supervisor.pid`). It holds `pid:started` for the supervisor on line 1 and, once one has spawned, the current vendor child on line 2 — `started` is that process's start time as `ps -o lstart=` reports it, an opaque identity token rather than a parsed timestamp. Rewritten on each restart.
 
 `stop` terminates the vendor **before** the supervisor, so killing the supervisor cannot orphan a forge process. Liveness checks and signals shell out to `kill`, which avoids a `libc` dependency and matches how `forge-git` and `forge-ci` already invoke external tools.
 
-Because SIGTERM kills the supervisor without unwinding, a stopped supervisor leaves its PID file behind. `status` detects that the recorded PID is gone and removes the stale file.
+**A live PID is not on its own proof of identity.** The OS reuses PIDs, and on a long-running host a stale record's PID can end up pointing at some unrelated process. Before signaling, `process_matches` checks the live process's current start time against what was recorded — a mismatch means "alive, but not the process we tracked," and both `status` and `stop` refuse to treat it as the real supervisor/vendor rather than silently signaling whatever now holds that number. A record with no start time (written before this check existed, or from a host where `ps` was unavailable) falls back to the plain aliveness check, since there is nothing to verify against.
+
+Because SIGTERM kills the supervisor without unwinding, a stopped supervisor leaves its PID file behind. `status` detects that the recorded process is gone (or no longer matches) and removes the stale file.
 
 ### Known limits
 

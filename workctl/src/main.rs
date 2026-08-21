@@ -2498,17 +2498,34 @@ fn pid_file_path(db_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// PIDs recorded for a running supervisor.
+/// PIDs recorded for a running supervisor, each with the start time it had
+/// when recorded — the identity check that keeps a stale record from
+/// signaling whatever unrelated process the OS has since handed that PID to.
 struct SupervisorPids {
     supervisor: u32,
+    supervisor_started: Option<String>,
     vendor: Option<u32>,
+    vendor_started: Option<String>,
 }
 
+/// Each line is `pid:started`, `started` empty when unavailable. A bare `pid`
+/// with no colon (the pre-identity-check format) still parses: `splitn`
+/// yields it whole as the first field either way.
 fn write_pid_file(path: &Path, pids: &SupervisorPids) {
-    let contents = match pids.vendor {
-        Some(vendor) => format!("{}\n{}\n", pids.supervisor, vendor),
-        None => format!("{}\n", pids.supervisor),
-    };
+    let mut contents = format!(
+        "{}:{}
+",
+        pids.supervisor,
+        pids.supervisor_started.as_deref().unwrap_or("")
+    );
+    if let Some(vendor) = pids.vendor {
+        contents.push_str(&format!(
+            "{}:{}
+",
+            vendor,
+            pids.vendor_started.as_deref().unwrap_or("")
+        ));
+    }
     if let Err(e) = std::fs::write(path, contents) {
         eprintln!("Warning: could not write {}: {}", path.display(), e);
     }
@@ -2517,9 +2534,34 @@ fn write_pid_file(path: &Path, pids: &SupervisorPids) {
 fn read_pid_file(path: &Path) -> Option<SupervisorPids> {
     let contents = std::fs::read_to_string(path).ok()?;
     let mut lines = contents.lines();
-    let supervisor = lines.next()?.trim().parse().ok()?;
-    let vendor = lines.next().and_then(|l| l.trim().parse().ok());
-    Some(SupervisorPids { supervisor, vendor })
+
+    let mut sup_parts = lines.next()?.trim().splitn(2, ':');
+    let supervisor = sup_parts.next()?.parse().ok()?;
+    let supervisor_started = sup_parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (vendor, vendor_started) = match lines.next() {
+        Some(line) => {
+            let mut parts = line.trim().splitn(2, ':');
+            match parts.next().and_then(|p| p.parse().ok()) {
+                Some(pid) => (
+                    Some(pid),
+                    parts.next().filter(|s| !s.is_empty()).map(str::to_string),
+                ),
+                None => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+
+    Some(SupervisorPids {
+        supervisor,
+        supervisor_started,
+        vendor,
+        vendor_started,
+    })
 }
 
 /// Whether a PID is alive, via `kill -0` (no signal sent).
@@ -2534,6 +2576,45 @@ fn process_alive(pid: u32) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// A live PID's start time, as `ps` reports it — an opaque identity token,
+/// not parsed into a real timestamp. Used only for exact-match comparison
+/// against what was recorded when the PID was first tracked.
+fn process_start_time(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Whether `pid` is both alive and still the process we recorded — not just
+/// some unrelated process the OS has since handed the same PID to. A PID
+/// space wraps around on a long-running host; `process_alive` alone cannot
+/// tell "the process we tracked" from "a different process that happens to
+/// have this number now".
+///
+/// `expected_started: None` means no start time was ever recorded (`ps` was
+/// unavailable, or this is a pre-identity-check PID file) — identity can't be
+/// verified in that case, so this falls back to the plain aliveness check
+/// rather than refusing to ever signal a legitimately-tracked process.
+fn process_matches(pid: u32, expected_started: Option<&str>) -> bool {
+    if !process_alive(pid) {
+        return false;
+    }
+    match expected_started {
+        None => true,
+        Some(expected) => process_start_time(pid).as_deref() == Some(expected),
+    }
 }
 
 /// Send SIGTERM to a PID. Returns whether the signal was delivered.
@@ -2574,11 +2655,14 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
 
     let pid_path = pid_file_path(db_path);
     let own_pid = std::process::id();
+    let own_started = process_start_time(own_pid);
     write_pid_file(
         &pid_path,
         &SupervisorPids {
             supervisor: own_pid,
+            supervisor_started: own_started.clone(),
             vendor: None,
+            vendor_started: None,
         },
     );
 
@@ -2589,7 +2673,9 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
                 &pid_path,
                 &SupervisorPids {
                     supervisor: own_pid,
+                    supervisor_started: own_started.clone(),
                     vendor: Some(pid),
+                    vendor_started: process_start_time(pid),
                 },
             );
             if attempt == 0 {
@@ -2713,23 +2799,35 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
         SupervisorCommands::Status => {
             match pids {
                 None => println!("No supervisor running (no {}).", pid_path.display()),
-                Some(pids) if !process_alive(pids.supervisor) => {
-                    println!("No supervisor running.");
-                    println!(
-                        "Stale PID file at {} (pid {} is gone) — removing.",
-                        pid_path.display(),
-                        pids.supervisor
-                    );
+                Some(pids)
+                    if !process_matches(pids.supervisor, pids.supervisor_started.as_deref()) =>
+                {
+                    if process_alive(pids.supervisor) {
+                        println!(
+                            "No supervisor running: pid {} is alive but is not the process that \
+                             was recorded (a stale record, reused after that supervisor exited) \
+                             — removing.",
+                            pids.supervisor
+                        );
+                    } else {
+                        println!("No supervisor running.");
+                        println!(
+                            "Stale PID file at {} (pid {} is gone) — removing.",
+                            pid_path.display(),
+                            pids.supervisor
+                        );
+                    }
                     let _ = std::fs::remove_file(&pid_path);
                 }
                 Some(pids) => {
                     println!("Supervisor running (pid {}).", pids.supervisor);
                     match pids.vendor {
-                        Some(vendor) if process_alive(vendor) => {
+                        Some(vendor) if process_matches(vendor, pids.vendor_started.as_deref()) => {
                             println!("Forge running (pid {}).", vendor)
                         }
                         Some(vendor) => println!(
-                            "Forge not running (pid {} exited; supervisor may be backing off).",
+                            "Forge not running (pid {} exited, or was reused by another process; \
+                             supervisor may be backing off).",
                             vendor
                         ),
                         None => println!("Forge not started yet."),
@@ -2744,15 +2842,30 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
                 println!("No supervisor running (no {}).", pid_path.display());
                 return false;
             };
-            if !process_alive(pids.supervisor) {
-                println!("No supervisor running; removing stale PID file.");
+            if !process_matches(pids.supervisor, pids.supervisor_started.as_deref()) {
+                if process_alive(pids.supervisor) {
+                    println!(
+                        "Not stopping: pid {} is alive but is not the supervisor that was \
+                         recorded — refusing to signal an unrelated process. Removing the stale \
+                         PID file.",
+                        pids.supervisor
+                    );
+                } else {
+                    println!("No supervisor running; removing stale PID file.");
+                }
                 let _ = std::fs::remove_file(&pid_path);
                 return false;
             }
             // Stop the forge first so killing the supervisor cannot orphan it.
             if let Some(vendor) = pids.vendor {
-                if process_alive(vendor) && terminate(vendor) {
+                if process_matches(vendor, pids.vendor_started.as_deref()) && terminate(vendor) {
                     println!("Sent SIGTERM to forge (pid {}).", vendor);
+                } else if process_alive(vendor) {
+                    println!(
+                        "Not signaling forge pid {}: alive but not the process that was \
+                         recorded.",
+                        vendor
+                    );
                 }
             }
             if terminate(pids.supervisor) {
@@ -5103,23 +5216,37 @@ steps:
             &path,
             &SupervisorPids {
                 supervisor: 111,
+                supervisor_started: Some("Thu Jan  1 00:00:00 1970".to_string()),
                 vendor: None,
+                vendor_started: None,
             },
         );
         let read = read_pid_file(&path).unwrap();
         assert_eq!(read.supervisor, 111);
+        assert_eq!(
+            read.supervisor_started.as_deref(),
+            Some("Thu Jan  1 00:00:00 1970")
+        );
         assert_eq!(read.vendor, None);
+        assert_eq!(read.vendor_started, None);
 
         write_pid_file(
             &path,
             &SupervisorPids {
                 supervisor: 111,
+                supervisor_started: None,
                 vendor: Some(222),
+                vendor_started: Some("Fri Jan  2 00:00:00 1970".to_string()),
             },
         );
         let read = read_pid_file(&path).unwrap();
         assert_eq!(read.supervisor, 111);
+        assert_eq!(read.supervisor_started, None);
         assert_eq!(read.vendor, Some(222));
+        assert_eq!(
+            read.vendor_started.as_deref(),
+            Some("Fri Jan  2 00:00:00 1970")
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -5163,6 +5290,90 @@ steps:
     }
 
     #[test]
+    fn process_start_time_is_stable_for_the_same_process() {
+        let pid = std::process::id();
+        let a = process_start_time(pid);
+        let b = process_start_time(pid);
+        assert!(
+            a.is_some(),
+            "ps should report a start time for this process"
+        );
+        assert_eq!(
+            a, b,
+            "the same live process must report the same start time twice"
+        );
+    }
+
+    #[test]
+    fn process_matches_requires_the_recorded_start_time_to_agree() {
+        let pid = std::process::id();
+        let real_started = process_start_time(pid);
+
+        // The recorded identity actually matches: this is the process we
+        // tracked, not just some process with the same PID.
+        assert!(process_matches(pid, real_started.as_deref()));
+
+        // A wrong recorded start time means the PID has been reused since —
+        // must refuse to treat it as a match, alive or not.
+        assert!(!process_matches(pid, Some("Mon Jan  1 00:00:00 1900")));
+
+        // No recorded start time at all (pre-identity-check PID file, or `ps`
+        // was unavailable when it was written) falls back to alive-only,
+        // since there is nothing to verify against.
+        assert!(process_matches(pid, None));
+    }
+
+    #[test]
+    fn process_matches_is_false_for_a_dead_pid_regardless_of_started() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_matches(pid, None));
+        assert!(!process_matches(pid, Some("whatever")));
+    }
+
+    /// The scenario this whole feature exists for: a PID file says "process
+    /// 111 with this start time", but 111 is alive as an unrelated process
+    /// now (started at a different time) — stop must refuse to signal it.
+    #[test]
+    fn stop_refuses_to_signal_a_pid_whose_identity_does_not_match() {
+        let dir = std::env::temp_dir().join("workctl-reused-pid-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("reused.db");
+        let pid_path = pid_file_path(&db_path);
+
+        // Record THIS test process's PID, but with a start time that cannot
+        // possibly be correct — simulating the PID having been reused by an
+        // unrelated (and, here, very much alive) process since it was
+        // recorded.
+        write_pid_file(
+            &pid_path,
+            &SupervisorPids {
+                supervisor: std::process::id(),
+                supervisor_started: Some("Mon Jan  1 00:00:00 1900".to_string()),
+                vendor: None,
+                vendor_started: None,
+            },
+        );
+
+        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop);
+        assert!(!dirty);
+        assert!(
+            !pid_path.exists(),
+            "the stale/mismatched record should be removed"
+        );
+        // The strongest assertion here is what did NOT happen: this test
+        // process is still running to make it, which it would not be if
+        // `terminate` had actually been sent to std::process::id().
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn status_removes_a_stale_pid_file() {
         let dir = std::env::temp_dir().join("workctl-stale-pid-test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -5181,7 +5392,9 @@ steps:
             &pid_path,
             &SupervisorPids {
                 supervisor: dead_pid,
+                supervisor_started: None,
                 vendor: None,
+                vendor_started: None,
             },
         );
         assert!(pid_path.exists());
