@@ -77,11 +77,17 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "claude",
         binary: "claude",
-        // `-p` is print (headless) mode. Deliberately no `--bare`: that skips
-        // hook/skill/plugin/MCP discovery but requires ANTHROPIC_API_KEY, so it
-        // breaks the common OAuth login. Add it yourself for API-key setups.
-        args: &["-p", "{prompt}", "--output-format", "json"],
-        prompt_delivery: PromptDelivery::Arg,
+        // `-p` is print (headless) mode. With no positional prompt argument,
+        // it reads the prompt from stdin instead — confirmed by an actual
+        // run (`echo "..." | claude -p --output-format json`), not just
+        // documentation: argv is visible to any other process on the host
+        // via the process table (`ps`, /proc), which a prompt carrying task
+        // or repo context should not be. Deliberately no `--bare`: that
+        // skips hook/skill/plugin/MCP discovery but requires
+        // ANTHROPIC_API_KEY, so it breaks the common OAuth login. Add it
+        // yourself for API-key setups.
+        args: &["-p", "--output-format", "json"],
+        prompt_delivery: PromptDelivery::Stdin,
         json_field: Some("result"),
         error_field: Some("is_error"),
         // Claude Code's `-p --output-format json` envelope exposes a
@@ -89,6 +95,7 @@ pub const PRESETS: &[Preset] = &[
         usage_cost_field: Some("total_cost_usd"),
         confidence: Confidence::Verified,
         note: "Claude Code. BILLS YOUR ACCOUNT — there is no free tier; pin --model to control cost. \
+               Prompt is delivered on stdin, not argv, so it will not appear in `ps`/process listings. \
                Add --allowedTools/--permission-mode as your setup needs, or --bare \
                (needs ANTHROPIC_API_KEY) to skip hook/plugin/MCP discovery.",
     },
@@ -97,14 +104,20 @@ pub const PRESETS: &[Preset] = &[
         binary: "codex",
         // `--skip-git-repo-check` keeps it usable outside a git repo. All the
         // session chrome goes to stderr, so stdout is just the final message.
-        args: &["exec", "--skip-git-repo-check", "{prompt}"],
-        prompt_delivery: PromptDelivery::Arg,
+        // `codex exec --help` documents the prompt argument explicitly:
+        // "If not provided as an argument..., instructions are read from
+        // stdin" — omitting it (rather than passing `-`) is the plain form
+        // of that. Moved off argv so the prompt is not visible in `ps`/
+        // process listings on the host.
+        args: &["exec", "--skip-git-repo-check"],
+        prompt_delivery: PromptDelivery::Stdin,
         json_field: None,
         error_field: None,
         usage_cost_field: None,
         confidence: Confidence::PartiallyVerified,
         note: "OpenAI Codex CLI. BILLS YOUR ACCOUNT. Confirmed: `exec` is non-interactive, banner/logs go to stderr, \
-               and failures exit non-zero. A successful reply was not observed (usage limit), so \
+               and failures exit non-zero; stdin delivery is documented behavior (`codex exec --help`), not \
+               guessed. A successful reply was not observed (usage limit), so \
                confirm stdout carries only the final message. Note --json emits JSONL events, not \
                one object — do not point --output json at it. Add -s/--sandbox as your policy needs.",
     },
@@ -121,14 +134,20 @@ pub const PRESETS: &[Preset] = &[
         //
         // Keep any replacement on `opencode/` and `-free`. Override with
         // `vendor register` if you deliberately want a paid model.
-        args: &["run", "--auto", "-m", "opencode/nemotron-3.5-lightning-free", "{prompt}"],
+        args: &["run", "--auto", "-m", "opencode/nemotron-3.5-lightning-free"],
         binary: "opencode",
-        prompt_delivery: PromptDelivery::Arg,
+        // `opencode run`'s help does not document stdin delivery the way
+        // claude/codex's do — its `message` positional just defaults to an
+        // empty array, nothing more. Confirmed by an actual run instead:
+        // `echo "..." | opencode run --auto -m ...` with no message argument
+        // reads and answers the piped prompt correctly.
+        prompt_delivery: PromptDelivery::Stdin,
         json_field: None,
         error_field: None,
         usage_cost_field: None,
         confidence: Confidence::Verified,
         note: "OpenCode, pinned to a free model. No API key needed for free models. \
+               Prompt is delivered on stdin, not argv, so it will not appear in `ps`/process listings. \
                --auto auto-approves permissions (dangerous but needed unattended); \
                drop it if you want approval prompts. --format json emits JSONL events, not one object.",
     },
@@ -156,6 +175,43 @@ mod tests {
                 assert!(
                     p.args.iter().any(|a| a.contains(crate::PROMPT_PLACEHOLDER)),
                     "preset {} takes its prompt as an arg but has no {{prompt}}",
+                    p.id
+                );
+            }
+        }
+    }
+
+    /// A prompt on argv is visible to any other process on the host through
+    /// the process table (`ps`, /proc) — a real exposure for prompts that
+    /// carry task or repo context. All three shipped presets moved to stdin
+    /// once each vendor's actual stdin support was confirmed (claude/codex by
+    /// a real invocation or documented CLI behavior, opencode by a real
+    /// invocation — see the notes on each Preset). This pins that state so a
+    /// future edit reverting one to Arg has to do so deliberately.
+    #[test]
+    fn no_shipped_preset_delivers_its_prompt_via_argv() {
+        for p in PRESETS {
+            assert_eq!(
+                p.prompt_delivery,
+                PromptDelivery::Stdin,
+                "preset {} delivers its prompt via argv, exposing it in `ps`/process listings",
+                p.id
+            );
+        }
+    }
+
+    /// `PromptDelivery::Stdin` args are used verbatim with no substitution
+    /// (see `render_args` in `crates/agent/src/lib.rs`) — a leftover
+    /// `{prompt}` token in a stdin-delivery preset's static args would be
+    /// passed to the vendor as a literal, meaningless argument rather than
+    /// being replaced.
+    #[test]
+    fn stdin_delivery_presets_have_no_leftover_prompt_placeholder() {
+        for p in PRESETS {
+            if p.prompt_delivery == PromptDelivery::Stdin {
+                assert!(
+                    !p.args.iter().any(|a| a.contains(crate::PROMPT_PLACEHOLDER)),
+                    "preset {} delivers its prompt via stdin but still has a literal {{prompt}} in args",
                     p.id
                 );
             }
