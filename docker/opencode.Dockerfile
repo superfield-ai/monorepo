@@ -15,28 +15,46 @@
 # caller's environment at run time (`docker run -e OPENCODE_API_KEY`), which
 # OpenCode accepts in place of an on-disk auth.json.
 
-FROM debian:bookworm-slim
+# debian:bookworm-slim, pinned by digest rather than a mutable tag so a rebuild
+# months from now uses the exact same base — re-resolve with:
+#   docker pull debian:bookworm-slim && docker inspect --format='{{index .RepoDigests 0}}' debian:bookworm-slim
+FROM debian@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
 
 # git is required, not optional: the agent commits its work, and the forge reads
 # those commits to decide whether anything actually happened. python3 is here as
-# a stand-in project toolchain for the fixtures the suite builds.
+# a stand-in project toolchain for the fixtures the suite builds. tar unpacks
+# the pinned OpenCode release below.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git \
         ca-certificates \
         curl \
-        unzip \
+        tar \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# OpenCode ships a native binary rather than an npm package. The installer
-# ignores any install-dir hint and always writes to $HOME/.opencode/bin, so move
-# the binary onto the global PATH afterwards — leaving it under /root would make
-# it unreachable whenever the container runs as another uid (--arg=--user).
-RUN curl -fsSL https://opencode.ai/install | bash \
-    && mv "$HOME/.opencode/bin/opencode" /usr/local/bin/opencode \
+# OpenCode ships a native binary, downloaded and verified directly rather than
+# through `curl | bash` — the installer at opencode.ai/install always resolves
+# "latest" unless pinned, and does not verify a checksum either way (confirmed:
+# its release assets carry no published SHA256SUMS/checksums file for the CLI
+# tarball — only the desktop app's electron-builder manifest is signed, which
+# is a different artifact). Pinning both the version and a checksum recorded
+# from a real download turns "whatever curl fetches at build time" into an
+# exact, auditable byte sequence — not upstream-signed, since nothing here is,
+# but reproducible and tamper-evident against this Dockerfile's own history.
+#
+# To bump the version: download the new release's linux-x64 tarball, compute
+# `sha256sum`, and update both ARGs.
+#   curl -fsSLO https://github.com/anomalyco/opencode/releases/download/v<VERSION>/opencode-linux-x64.tar.gz
+#   sha256sum opencode-linux-x64.tar.gz
+ARG OPENCODE_VERSION=1.18.21
+ARG OPENCODE_LINUX_X64_SHA256=d910c3ed7613bb5791a328904615d41cc25b7d3a6b470e3199ab0426a995b38a
+RUN curl -fsSL -o /tmp/opencode.tar.gz \
+        "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
+    && echo "${OPENCODE_LINUX_X64_SHA256}  /tmp/opencode.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/opencode.tar.gz -C /usr/local/bin opencode \
     && chmod 0755 /usr/local/bin/opencode \
-    && rm -rf "$HOME/.opencode" \
+    && rm -f /tmp/opencode.tar.gz \
     && opencode --version
 
 # git refuses to operate on a repository owned by a different user, which is
