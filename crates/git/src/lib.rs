@@ -180,3 +180,269 @@ pub fn git_worktree_create(path: &str, branch: &str, base: &str) -> bool {
 pub fn git_commit_empty(msg: &str) -> bool {
     run("git", &["commit", "--allow-empty", "-m", msg]).exit_ok
 }
+
+// --- Capture: bringing working-tree work into a branch ---
+//
+// `git_commit_empty` above exists for gate bookkeeping and deliberately stays
+// as it is; committing real content is a separate operation with separate
+// failure modes, so it gets its own functions rather than a widened flag.
+
+/// Working-tree changes as porcelain lines (`XY path`), empty when clean.
+///
+/// Ignored files are absent: `git status --porcelain` omits them without
+/// `--ignored`, which is what keeps a deliberately ignored `.forgectl.db` out
+/// of anything built on top of this.
+pub fn git_status_porcelain() -> Vec<String> {
+    git_status_porcelain_for(&[])
+}
+
+/// As above, limited to `pathspecs`. Empty means the whole tree.
+///
+/// Asking git to apply the pathspecs is the point: matching them by string
+/// prefix in the caller gets renames, directories and globs subtly wrong, and
+/// the caller would then report a different set than the one it committed.
+pub fn git_status_porcelain_for(pathspecs: &[String]) -> Vec<String> {
+    let mut args: Vec<&str> = vec!["status", "--porcelain"];
+    if !pathspecs.is_empty() {
+        args.push("--");
+        for p in pathspecs {
+            args.push(p);
+        }
+    }
+    let r = run("git", &args);
+    if !r.exit_ok {
+        return Vec::new();
+    }
+    r.stdout.lines().map(|l| l.to_string()).collect()
+}
+
+/// Paths git would stage, derived from porcelain output. Rename entries
+/// (`R  old -> new`) report the destination, which is the path that exists.
+pub fn git_dirty_paths() -> Vec<String> {
+    git_dirty_paths_for(&[])
+}
+
+pub fn git_dirty_paths_for(pathspecs: &[String]) -> Vec<String> {
+    git_status_porcelain_for(pathspecs)
+        .iter()
+        .filter_map(|line| line.get(3..))
+        .map(|path| match path.split_once(" -> ") {
+            Some((_, dest)) => dest.to_string(),
+            None => path.trim_matches('"').to_string(),
+        })
+        .collect()
+}
+
+/// Stage changes. Empty `pathspecs` stages everything tracked *and* untracked;
+/// otherwise only the paths given. `.gitignore` is honoured either way — this
+/// never passes `--force`.
+pub fn git_add(pathspecs: &[String]) -> bool {
+    let mut args: Vec<&str> = vec!["add", "--"];
+    if pathspecs.is_empty() {
+        args = vec!["add", "-A", "--", "."];
+    } else {
+        for p in pathspecs {
+            args.push(p);
+        }
+    }
+    run("git", &args).exit_ok
+}
+
+/// Commit what is staged. Fails when nothing is staged, rather than creating an
+/// empty commit — that is `git_commit_empty`'s job and conflating them would
+/// let a no-op capture report success.
+pub fn git_commit(msg: &str) -> bool {
+    run("git", &["commit", "-m", msg]).exit_ok
+}
+
+/// Create `branch` at HEAD and switch to it, carrying uncommitted changes.
+pub fn git_switch_new_branch(branch: &str) -> bool {
+    run("git", &["switch", "-c", branch]).exit_ok
+}
+
+/// True when the current directory is a linked worktree rather than the main
+/// checkout. `--git-dir` and `--git-common-dir` agree only in the main one.
+pub fn git_is_linked_worktree() -> bool {
+    let dir = run("git", &["rev-parse", "--absolute-git-dir"]);
+    let common = run("git", &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if !dir.exit_ok || !common.exit_ok {
+        return false;
+    }
+    dir.stdout.trim() != common.stdout.trim()
+}
+
+/// The multi-step git operation currently in progress, if any. Capturing on
+/// top of a half-finished merge or rebase would commit conflict markers and
+/// strand the operation, so callers refuse instead.
+pub fn git_operation_in_progress() -> Option<&'static str> {
+    let git_dir = run("git", &["rev-parse", "--absolute-git-dir"]);
+    if !git_dir.exit_ok {
+        return None;
+    }
+    let dir = std::path::PathBuf::from(git_dir.stdout.trim());
+    for (marker, name) in [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+    ] {
+        if dir.join(marker).exists() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+pub fn git_push(branch: &str) -> bool {
+    run("git", &["push", "-u", "origin", branch]).exit_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    // These functions read the process's current directory, so tests that move
+    // it have to run one at a time.
+    static CWD: Mutex<()> = Mutex::new(());
+
+    fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
+        CWD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sh(dir: &Path, script: &str) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .output()
+            .expect("failed to run shell");
+        assert!(out.status.success(), "`{}` failed: {}", script, String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repo on `main` with one commit, a .gitignore covering `*.db`, and a
+    /// dirty working tree: one modified tracked file, one untracked file, and
+    /// one ignored file.
+    fn dirty_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(&root, "git init -qb main && git config user.email t@t.t && git config user.name t");
+        sh(&root, "echo one > tracked.txt && echo '*.db' > .gitignore && git add -A && git commit -qm init");
+        sh(&root, "echo two >> tracked.txt && echo new > untracked.txt && echo x > ignored.db");
+        root
+    }
+
+    fn in_repo<T>(repo: &Path, f: impl FnOnce() -> T) -> T {
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(repo).unwrap();
+        let out = f();
+        std::env::set_current_dir(previous).unwrap();
+        out
+    }
+
+    /// An ignored file must never reach a commit. The motivating case is a
+    /// deliberately ignored `.forgectl.db`: staging it would commit local plan
+    /// state that the repo has decided not to track.
+    #[test]
+    fn dirty_paths_and_add_skip_ignored_files() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-ignored-test");
+        let (paths, committed) = in_repo(&repo, || {
+            let paths = git_dirty_paths();
+            assert!(git_add(&[]), "git add failed");
+            assert!(git_commit("capture\n\nforgectl-feature: t\n"), "git commit failed");
+            let listed = run("git", &["show", "--name-only", "--format=", "HEAD"]).stdout;
+            (paths, listed)
+        });
+        assert!(paths.contains(&"tracked.txt".to_string()), "got {:?}", paths);
+        assert!(paths.contains(&"untracked.txt".to_string()), "got {:?}", paths);
+        assert!(!paths.iter().any(|p| p.ends_with(".db")), "ignored file leaked: {:?}", paths);
+        assert!(!committed.contains("ignored.db"), "ignored file was committed: {}", committed);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Pathspec filtering is git's job: matching by string prefix in the caller
+    /// gets directories and globs wrong, and the caller would then report a
+    /// different set than the one it staged.
+    #[test]
+    fn dirty_paths_for_applies_pathspecs() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-pathspec-test");
+        let (all, only) = in_repo(&repo, || {
+            (git_dirty_paths(), git_dirty_paths_for(&["untracked.txt".to_string()]))
+        });
+        assert_eq!(all.len(), 2, "got {:?}", all);
+        assert_eq!(only, vec!["untracked.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `git_commit` must fail rather than produce an empty commit when nothing
+    /// is staged — conflating the two would let a no-op capture report success.
+    #[test]
+    fn commit_fails_when_nothing_is_staged() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-empty-commit-test");
+        let ok = in_repo(&repo, || {
+            sh(&repo, "git stash -q -u");
+            let ok = git_commit("nothing here");
+            sh(&repo, "git stash pop -q");
+            ok
+        });
+        assert!(!ok, "committing with nothing staged should fail");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Switching with `-c` carries uncommitted changes onto the new branch,
+    /// which is what lets capture move work off trunk without a stash dance.
+    #[test]
+    fn switch_new_branch_carries_uncommitted_changes() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-switch-test");
+        let (branch, still_dirty) = in_repo(&repo, || {
+            assert!(git_switch_new_branch("feature/x"), "switch failed");
+            (git_current_branch(), git_dirty_paths())
+        });
+        assert_eq!(branch.as_deref(), Some("feature/x"));
+        assert_eq!(still_dirty.len(), 2, "changes should have come along: {:?}", still_dirty);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Capturing on top of a half-finished merge would commit its intermediate
+    /// state and strand the operation, so it has to be detectable.
+    #[test]
+    fn operation_in_progress_detects_a_conflicted_merge() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-inprogress-test");
+        let (clean_state, merging) = in_repo(&repo, || {
+            sh(&repo, "git checkout -q -- . && git clean -qfd");
+            let clean_state = git_operation_in_progress();
+            sh(&repo, "git switch -qc other && echo other > tracked.txt && git commit -qam other");
+            sh(&repo, "git switch -qc main2 main && echo main > tracked.txt && git commit -qam main");
+            let _ = std::process::Command::new("git").args(["merge", "other"])
+                .current_dir(&repo).output();
+            (clean_state, git_operation_in_progress())
+        });
+        assert_eq!(clean_state, None, "a clean repo has no operation in progress");
+        assert_eq!(merging, Some("merge"), "a conflicted merge should be detected");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The main checkout and a linked worktree must be distinguishable: capture
+    /// commits trunk's working tree, which only exists in the main checkout.
+    #[test]
+    fn linked_worktree_is_distinguishable_from_the_main_checkout() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-worktree-test");
+        sh(&repo, "git stash -q -u && git worktree add -q ../forge-git-worktree-test-wt -b feature/w main");
+        let main_says = in_repo(&repo, git_is_linked_worktree);
+        let wt = repo.parent().unwrap().join("forge-git-worktree-test-wt");
+        let wt_says = in_repo(&wt, git_is_linked_worktree);
+        assert!(!main_says, "the main checkout is not a linked worktree");
+        assert!(wt_says, "a linked worktree should report as one");
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+}

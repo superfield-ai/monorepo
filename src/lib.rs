@@ -196,6 +196,26 @@ enum Commands {
     ClearBumpNow { id: String },
 
     // --- Adhoc work ---
+    /// Capture uncommitted trunk work as a feature branch.
+    ///
+    /// The path back into the plan for work that was done before anyone
+    /// registered a feature for it: commits the working tree onto a new
+    /// branch, leaves trunk clean, and records the result in the ledger.
+    Capture {
+        id: String,
+        /// Commit subject. Defaults to one naming the feature.
+        #[arg(long, short = 'm', allow_hyphen_values = true)]
+        message: Option<String>,
+        /// Push the new branch to origin. Off by default: capture is local.
+        #[arg(long)]
+        push: bool,
+        /// Report what would be captured and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Limit the capture to these paths; the rest stays dirty on trunk.
+        #[arg(last = true, allow_hyphen_values = true)]
+        pathspecs: Vec<String>,
+    },
     /// Create adhoc feature (no phase, minimal metadata, for exploration)
     AdhocStart { id: String, branch: String },
     /// List all adhoc features
@@ -341,6 +361,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::GroupAddFeature { .. }
         | Commands::GroupAddChild { .. }
         | Commands::AdhocStart { .. }
+        | Commands::Capture { .. }
         | Commands::SetGroupSerializationReason { .. } => Some(Capability::Plan),
 
         // --- Specifying work already in the plan ---
@@ -1238,6 +1259,136 @@ fn execute_command(db: &mut Database, command: Commands) -> bool {
         }
 
         // --- Adhoc work ---
+
+        Commands::Capture { id, message, push, dry_run, pathspecs } => {
+            let trunk = db.effective_default_branch().to_string();
+            let branch = format!("feature/{}", id);
+
+            // Every refusal below returns before anything is staged, switched
+            // or written: capture runs `git add`, which makes it the most
+            // destructive thing forgectl does, so a bad invocation has to be a
+            // no-op rather than a partial one.
+            if db.features.contains_key(&id) {
+                println!("Error: feature {} already exists — pick another id", id);
+                return false;
+            }
+            if forge_git::git_is_linked_worktree() {
+                println!("Error: this is a linked worktree, not the {} checkout.", trunk);
+                println!("  Capture commits trunk's working tree; run it from the main checkout.");
+                return false;
+            }
+            if let Some(op) = forge_git::git_operation_in_progress() {
+                println!("Error: a {} is in progress — finish or abort it first.", op);
+                println!("  Capturing now would commit its intermediate state.");
+                return false;
+            }
+            match forge_git::git_current_branch() {
+                Some(b) if b == trunk => {}
+                Some(b) => {
+                    println!("Error: HEAD is on '{}', not the configured trunk '{}'.", b, trunk);
+                    println!("  Work on a feature branch is already captured — commit it there.");
+                    return false;
+                }
+                None => {
+                    println!("Error: HEAD is detached; capture needs to be on '{}'.", trunk);
+                    return false;
+                }
+            }
+            if forge_git::git_branch_exists(&branch) {
+                println!("Error: branch '{}' already exists", branch);
+                return false;
+            }
+            if forge_git::git_is_worktree_clean() {
+                println!("Nothing to capture: {} is clean.", trunk);
+                return false;
+            }
+
+            // Ignored files never appear here — `git status --porcelain` omits
+            // them — which is what keeps a deliberately ignored .forgectl.db
+            // out of the commit.
+            // Ask git which paths the pathspecs actually select, rather than
+            // matching them here: a prefix match gets globs, directories and
+            // renames wrong, and capture would then report a different set
+            // than the one it committed.
+            let captured = forge_git::git_dirty_paths_for(&pathspecs);
+            if captured.is_empty() {
+                println!("Nothing to capture: no dirty path matches the given pathspecs.");
+                return false;
+            }
+            let subject = message.clone()
+                .unwrap_or_else(|| format!("Capture in-flight work as {}", id));
+            let commit_msg = format!("{}\n\nforgectl-feature: {}\n", subject, id);
+
+            if dry_run {
+                println!("Would capture onto '{}' from '{}':", branch, trunk);
+                for path in &captured {
+                    println!("  {}", path);
+                }
+                let untouched = forge_git::git_dirty_paths().len() - captured.len();
+                if untouched > 0 {
+                    println!("Leaving {} other dirty path(s) on {}.", untouched, trunk);
+                }
+                println!("Commit subject: {}", subject);
+                println!("Nothing was changed.");
+                return false;
+            }
+
+            if !forge_git::git_switch_new_branch(&branch) {
+                println!("Error: could not create branch '{}'", branch);
+                return false;
+            }
+            // From here a failure must put HEAD back on trunk, or the caller is
+            // left on a branch they did not ask to be on.
+            let restore = |why: &str| -> bool {
+                println!("Error: {}", why);
+                if !forge_git::git_checkout(&trunk) {
+                    println!("  and could not switch back to '{}' — you are on '{}'", trunk, branch);
+                } else {
+                    forge_git::git_delete_branch(&branch);
+                }
+                false
+            };
+            if !forge_git::git_add(&pathspecs) {
+                return restore("git add failed; nothing was committed");
+            }
+            if !forge_git::git_commit(&commit_msg) {
+                return restore("git commit failed (nothing staged?); nothing was committed");
+            }
+            let sha = forge_git::git_head_sha(&branch);
+            if !forge_git::git_checkout(&trunk) {
+                println!("Warning: committed to '{}' but could not switch back to '{}'", branch, trunk);
+            }
+
+            if let Err(e) = db.adhoc_start(&id, &branch) {
+                println!("Warning: work is committed on '{}' but the ledger rejected it: {}", branch, e);
+                return false;
+            }
+            if let Some(f) = db.features.get_mut(&id) {
+                f.branch_sha = sha.clone();
+                f.draft = false;
+                if let Some(m) = message {
+                    f.problem = m;
+                }
+                f.expected_touchpoints = captured.clone();
+            }
+
+            println!("{}: captured {} path(s) onto '{}'", id, captured.len(), branch);
+            let left = forge_git::git_dirty_paths().len();
+            if left > 0 {
+                println!("  {} path(s) still dirty on {} — capture them separately", left, trunk);
+            }
+            if let Some(sha) = sha {
+                println!("  commit {}", &sha[..sha.len().min(8)]);
+            }
+            if push {
+                if forge_git::git_push(&branch) {
+                    println!("  pushed to origin/{}", branch);
+                } else {
+                    println!("  push failed — the work is committed locally; retry with git push");
+                }
+            }
+            true
+        }
 
         Commands::AdhocStart { id, branch } => match db.adhoc_start(&id, &branch) {
             Ok(msg) => { println!("{}", msg); true }
