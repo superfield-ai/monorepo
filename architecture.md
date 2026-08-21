@@ -17,6 +17,30 @@ The boundary matters: anything that assumes an LLM is in the loop belongs in `wo
 
 **Why forgectl instead of `gh`?** Coordinating work through `gh` — issues, PRs, labels, status checks — means every read and write goes through GitHub's API, and in an agent loop it often means an LLM call just to answer something mechanical: is this ready to merge, what's next in the queue. That's slow, and it spends inference on questions that have a deterministic answer. What agent-driven development actually needs from a forge, at this point, is narrower than what `gh` provides: **worker lanes** (what can run in parallel right now), **a ledger** of what's planned and what's done, and **CI gates**. All three are computable locally and deterministically from git and a small dependency DAG — no server round trip, no model call to find out what's ready. forgectl is that minimum coordination layer, running against a local file instead of a hosted API.
 
+### The DAG is a merge queue, extended backwards
+
+The closest existing thing to what `forgectl` does is a **merge queue** — GitHub's, or bors/Zuul/Graphite before it. A merge queue exists because two pull requests can each be green in isolation and broken once both land, so it refuses to trust a green check taken against a stale base: it serializes candidate merges, re-tests each against the trunk it will actually land on, admits them in order, and evicts the ones that fail.
+
+`forgectl` runs that same loop, and the pieces line up almost one to one:
+
+| Merge queue | forgectl | Where |
+|---|---|---|
+| Queue of candidates | Ready features, in plan order | `dag::ready_features`, `dag::select_next` |
+| Admission gate ("is this landable?") | `check-merge-ready` reason codes | [Merge readiness checks](#merge-readiness-checks) |
+| Land the head of the queue | `merge-feature` | trunk from `show-default-branch` |
+| "Tested against a stale base" | `branch-behind` reason code | rebase before the gate passes |
+| Batching non-conflicting entries | `parallel_safe`, parallel groups | `dag::select_batch` |
+| Priority insertion / queue jump | `bump-now` | overrides plan order, never dependencies |
+| Evicting an entry that keeps failing | Spin detection | `dag::is_spinning`, `SPIN_THRESHOLD` |
+
+Two differences are the point of the thing rather than incidental.
+
+**It is ordered by declared dependencies, not arrival order.** A merge queue is FIFO over whoever finished first, which makes the order an accident of timing. forgectl's order comes from the dependency DAG plus group plan order, so it is the same on every machine and every run, and it is knowable before any of the work starts. That is what makes it answerable without an LLM call: "what is next" is a graph query, not a judgement.
+
+**It extends the queue backwards past the code.** A merge queue only ever orders *finished* work waiting to land. The same ordering machinery here runs from before the work exists — `select-next` hands out what to *build*, and `check-merge-ready` gates what may *land*, off one graph. `fctl capture` is the on-ramp for work that got started without a queue entry at all; the [trunk guard](#trunk-hygiene) is the refusal to hand out a new entry while the last one is still loose in the working tree.
+
+The practical consequence is that "worker lanes" and "merge queue" stop being two systems. A conventional setup needs a planner to decide what to work on and a merge queue to decide what may land, and the two share no state, so nothing prevents four agents being handed four features that all edit the same file. Here both answers are derived from one DAG, so the parallelism that gets handed out is the parallelism the queue can actually absorb.
+
 **Why workctl on top of forgectl?** forgectl deliberately doesn't know an LLM exists. Everything that follows from actually running an agent against the plan it derives needs its own layer: **scripted skills**, so a procedure runs the same way every time instead of the agent improvising it — this is what makes evaluation less stochastic; **isolation stronger than a worktree**, since a worktree scopes where an agent *starts*, not what it can touch (see [Sandboxing](#sandboxing) below) — containers are the actual boundary; **multi-model routing and failover**, since one hardcoded vendor means one bad model or one outage stalls the whole loop; and **integration with the local, offline forge** itself, rather than re-deriving readiness and dependency logic inside the harness. workctl is that layer.
 
 ## Usage modes
@@ -419,12 +443,32 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 
 ### Selection
 
+Selection and [merge readiness](#merge-readiness-checks) are the two halves of one queue — see [The DAG is a merge queue, extended backwards](#the-dag-is-a-merge-queue-extended-backwards) for how the pieces map onto a conventional merge queue.
+
 | Command | Mutates | Description |
 |---|---|---|
-| `select-next` | no | Pick the best feature (primary, plan-order, deps-closed) |
-| `select-batch [--max-spec N]` | no | Pick primary + N speculative features (parallel_safe, cross-group) |
+| `select-next [--allow-dirty]` | no | Pick the best feature (bumped first, then plan-order, deps-closed) |
+| `select-batch [--max-spec N] [--allow-dirty]` | no | Pick primary + N speculative features (parallel_safe, cross-group) |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
-| `status-summary` | no | Dashboard: counts by status, group completion |
+| `status-summary` | no | Dashboard: counts by status, group completion, uncommitted trunk paths |
+| `check-clean` | no | List uncommitted trunk paths and who claims them; exits non-zero when dirty |
+
+Plan order is `group_index * 10 + risk`, where `group_index` is the position of the feature's group in the sorted list of leaf group ids — so **group ids are load-bearing**: renaming a group reorders the queue. A feature in no group sorts after every grouped one.
+
+`bump-now` jumps the queue: `select_next` and `select_batch` both consult one `bumped_ready` predicate, which still requires closed dependencies and still applies spin detection. A bump reorders work; it does not make ineligible work eligible.
+
+### Trunk hygiene
+
+Work is supposed to reach trunk through a feature branch, never by accumulating in trunk's working tree. Two commands enforce that mechanically:
+
+| Command | Mutates | Description |
+|---|---|---|
+| `capture <id> [-m msg] [--push] [--dry-run] [-- <paths>]` | yes | Commit trunk's working tree onto a new branch, register it as an adhoc feature, leave trunk clean |
+| `check-clean` | no | Report uncommitted trunk paths, attributed to the features whose touchpoints cover them |
+
+`select-next`, `select-batch`, `ensure-worktree`, `tick` and `auto-loop` refuse to hand out work while trunk is dirty, naming `capture` as the way out; `--allow-dirty` overrides. The guard fires only in the main checkout with HEAD on the configured trunk — a dirty *feature* worktree is work in progress, not a problem.
+
+`capture` runs `git add`, which makes it the most destructive thing forgectl does, so every refusal path returns before anything is staged or switched: clean tree, HEAD off trunk, linked worktree, in-progress merge/rebase/revert/cherry-pick, existing feature id or branch, or pathspecs matching nothing. Ignored files never reach the commit.
 
 ### Merge readiness checks
 
