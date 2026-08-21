@@ -31,12 +31,22 @@ pub struct Feature {
     /// Who currently holds this feature, and when they took it — the lease
     /// that keeps two sessions from being handed the same feature. `None`
     /// means unclaimed; see `CLAIM_LEASE_SECS` for how long a claim holds.
+    ///
+    /// `#[serde(default)]` on these three (and nowhere else on this struct
+    /// gratuitously) is deliberate: it is what lets `fctl import` accept a
+    /// JSON export taken before these fields existed — the values default to
+    /// unclaimed/unset rather than failing to parse. Bincode's own on-disk
+    /// format is unaffected (it is positional, not key-based), so this is
+    /// purely about keeping older JSON exports importable.
+    #[serde(default)]
     pub claimed_by: Option<String>,
+    #[serde(default)]
     pub claimed_at: Option<u64>,
 
     pub ci_checks_green: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
+    #[serde(default)]
     pub ci_head_sha: Option<String>,
 
     pub review_verdict: GateVerdict,

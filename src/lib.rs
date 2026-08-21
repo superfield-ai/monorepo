@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use forge_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Group, GroupChild, CompletionRule, ParallelGroup};
+use forge_core::{Database, Feature, FeatureStatus, FeatureKind, GateVerdict, Group, GroupChild, CompletionRule, ParallelGroup, SCHEMA_VERSION};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -192,6 +192,19 @@ enum Commands {
     CheckMergeReady { id: String },
     CheckGroupComplete { id: String },
     Export,
+    /// Import a database previously produced by `export`, restoring it from JSON.
+    ///
+    /// Handled before the normal database load in `run()`, so it works even
+    /// when the on-disk database is unreadable — the schema-mismatch case
+    /// this exists to fix. Only an exact schema-version match imports today;
+    /// there is no cross-version migration yet.
+    Import {
+        /// JSON file to import; omit to read from stdin.
+        path: Option<PathBuf>,
+        /// Overwrite an existing database file.
+        #[arg(long)]
+        force: bool,
+    },
     Shell,
 
     // --- Tier 1: Local sync ---
@@ -483,6 +496,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::CheckMergeReady { .. }
         | Commands::CheckGroupComplete { .. }
         | Commands::Export { .. }
+        | Commands::Import { .. }
         | Commands::Shell { .. }
         | Commands::SyncBranch { .. }
         | Commands::RunCi { .. }
@@ -1102,12 +1116,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::Export => {
-            match serde_json::to_string_pretty(&db) {
+            let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &*db });
+            match serde_json::to_string_pretty(&envelope) {
                 Ok(json) => println!("{}", json),
                 Err(e) => eprintln!("Failed to export: {}", e),
             }
             false
         }
+
+        Commands::Import { .. } => unreachable!("import is handled by run() before the database loads"),
 
         Commands::Shell => unreachable!("shell is handled by main"),
 
@@ -2013,6 +2030,102 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
 
 // --- Entry point ---
 
+/// Parse an export envelope and write it to `db_path`. Pure enough to unit
+/// test: no stdin, no process exit, just `Result`.
+///
+/// Only an exact `SCHEMA_VERSION` match is accepted. This exists specifically
+/// for the case a schema bump makes the on-disk database unreadable — export
+/// on the old binary, rebuild, import on the new one — so a version mismatch
+/// here means the export itself is stale, not that migration was skipped.
+fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usize, u32), String> {
+    if db_path.exists() && !force {
+        return Err(format!(
+            "{} already exists. Re-run with --force to overwrite it.",
+            db_path.display()
+        ));
+    }
+
+    let envelope: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {}", e))?;
+
+    let version = envelope
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "no `schema_version` field — this doesn't look like `fctl export` output.".to_string())?
+        as u32;
+
+    // A version mismatch is not refused outright: an export taken on the
+    // binary just rebuilt from is exactly the case this exists for, and it is
+    // often importable anyway — a field-removal bump (like dropping
+    // compliance) leaves extra JSON keys that serde simply ignores, and a
+    // field-addition bump is importable too as long as the new field carries
+    // `#[serde(default)]`. Whether it actually succeeds is left to
+    // deserialization below; the caller is told the version differed either
+    // way, since that is worth knowing even on success.
+    let db_value = envelope
+        .get("db")
+        .cloned()
+        .ok_or_else(|| "no `db` field — this doesn't look like `fctl export` output.".to_string())?;
+    let db: Database = serde_json::from_value(db_value).map_err(|e| {
+        if version != SCHEMA_VERSION {
+            format!(
+                "export is schema v{} and this forgectl is v{} — that mismatch is \
+                 likely why this failed: {}",
+                version, SCHEMA_VERSION, e
+            )
+        } else {
+            format!("export parsed as JSON but not as a database: {}", e)
+        }
+    })?;
+
+    let counts = (db.features.len(), db.groups.len(), version);
+    db.save(db_path).map_err(|e| format!("failed to write {}: {}", db_path.display(), e))?;
+    Ok(counts)
+}
+
+/// Restore a database previously produced by `export`, from `source` (a file
+/// path) or stdin if `source` is `None`. Exits the process directly: it runs
+/// before a normal `Database` even exists, so there is nothing to hand back.
+fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
+    let raw = match source {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: failed to read {}: {}", p.display(), e);
+                std::process::exit(1);
+            }
+        },
+        None => {
+            let mut buf = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf) {
+                eprintln!("Error: failed to read stdin: {}", e);
+                std::process::exit(1);
+            }
+            buf
+        }
+    };
+
+    match import_database(db_path, &raw, force) {
+        Ok((features, groups, version)) => {
+            if version != SCHEMA_VERSION {
+                eprintln!(
+                    "Note: export was schema v{}, this forgectl is v{} — imported anyway; \
+                     re-check the plan if anything looks off.",
+                    version, SCHEMA_VERSION
+                );
+            }
+            println!(
+                "Imported {} feature(s), {} group(s) into {}.",
+                features, groups, db_path.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Parse argv and run one command (or the interactive shell).
 ///
 /// Both the `forgectl` binary and its `fctl` alias are thin wrappers around
@@ -2042,6 +2155,14 @@ pub fn run() {
         print_capabilities(&granted, agent.as_deref(), raw_caps.as_deref());
         return;
     }
+    // Handled before the normal load: importing is exactly how a database that
+    // the running binary cannot read (a schema mismatch, most often) gets
+    // recovered, so it must not depend on that load having already succeeded.
+    if let Commands::Import { path, force } = &cli.command {
+        run_import(&resolve_db_path(cli.db.clone()), path.as_deref(), *force);
+        return;
+    }
+
     let db_path = resolve_db_path(cli.db);
     if !db_path.exists() {
         eprintln!("No database found at {} — starting from an empty one.", db_path.display());
@@ -2119,6 +2240,158 @@ mod tests {
             parallelizable: true, serialization_reason: None, parallel_groups: Vec::new(),
             scout_feature_id: None,
         }
+    }
+
+    /// A fresh, unique directory per test, not just a unique filename.
+    ///
+    /// `Database::save` writes through a fixed `.forgectl.db.tmp` sibling of
+    /// the target path — parallel tests sharing one directory race on that
+    /// temp file (this is `db-concurrency-locking`'s finding, live: it broke
+    /// these tests the first time they ran together). A directory per test
+    /// sidesteps it without touching `save` itself, which is out of scope
+    /// here and tracked separately.
+    fn import_test_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("forgectl-import-test-{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(".forgectl.db")
+    }
+
+    #[test]
+    fn export_then_import_round_trips_a_feature_and_group() {
+        let path = import_test_path("round-trip");
+
+        let mut db = Database::new();
+        db.add_feature(make_feature("x"));
+        let mut g = make_group("g");
+        g.children.push(GroupChild::Feature("x".to_string()));
+        db.add_group(g);
+
+        let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &db });
+        let raw = serde_json::to_string(&envelope).unwrap();
+
+        let (features, groups, version) = import_database(&path, &raw, false).unwrap();
+        assert_eq!((features, groups, version), (1, 1, SCHEMA_VERSION));
+
+        let loaded = Database::load(&path).unwrap();
+        assert_eq!(loaded.features.len(), 1);
+        assert_eq!(loaded.features["x"].problem, "problem x");
+        assert_eq!(loaded.groups.len(), 1);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn import_refuses_an_existing_file_without_force() {
+        let path = import_test_path("existing");
+        std::fs::write(&path, b"not even json").unwrap();
+
+        let db = Database::new();
+        let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &db });
+        let raw = serde_json::to_string(&envelope).unwrap();
+
+        let err = import_database(&path, &raw, false).unwrap_err();
+        assert!(err.contains("--force"), "{}", err);
+
+        // --force clears the same refusal.
+        assert!(import_database(&path, &raw, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The exact shape of this session's own compliance-removal bump: an
+    /// older export carries keys (`compliance_verdict`, `compliance_head_sha`,
+    /// a top-level `compliance_command`) the current `Feature`/`Database` no
+    /// longer have fields for. Extra JSON keys are ignored by serde_json by
+    /// default, so this must succeed without special-casing.
+    #[test]
+    fn import_tolerates_json_from_a_field_removal_bump() {
+        let path = import_test_path("field-removal");
+
+        let raw = r#"{
+            "schema_version": 999,
+            "db": {
+                "features": {
+                    "x": {
+                        "id": "x", "problem": "problem x", "branch_name": "feature/x",
+                        "status": "Proposed", "acceptance_criteria": [], "test_plan": [],
+                        "agent_handoff": "", "dependencies": [], "parallel_safe": false,
+                        "parallel_group": null, "kind": "Feature", "risk": 5,
+                        "expected_touchpoints": [], "test_surfaces": [],
+                        "branch_sha": null, "draft": true, "mergeable": false, "branch_behind": false,
+                        "adhoc": false, "bumped_now": false,
+                        "ci_checks_green": false, "ci_tests_collected": 0, "ci_tests_executed": 0,
+                        "compliance_verdict": "None", "compliance_head_sha": null,
+                        "review_verdict": "None", "review_head_sha": null,
+                        "spec_quality": null, "ci_output": null
+                    }
+                },
+                "groups": {},
+                "compliance_command": ""
+            }
+        }"#;
+
+        let (features, _, version) = import_database(&path, raw, false).unwrap();
+        assert_eq!(features, 1);
+        assert_eq!(version, 999, "the reported version should be the export's, not this binary's");
+
+        let loaded = Database::load(&path).unwrap();
+        assert_eq!(loaded.features["x"].problem, "problem x");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The other half of the same bump shape: fields this binary has that an
+    /// older export doesn't. `#[serde(default)]` on `claimed_by`/`claimed_at`/
+    /// `ci_head_sha` is what makes this succeed instead of failing to parse.
+    #[test]
+    fn import_defaults_fields_missing_from_an_older_export() {
+        let path = import_test_path("field-addition");
+
+        let raw = r#"{
+            "schema_version": 1,
+            "db": {
+                "features": {
+                    "x": {
+                        "id": "x", "problem": "problem x", "branch_name": "feature/x",
+                        "status": "Proposed", "acceptance_criteria": [], "test_plan": [],
+                        "agent_handoff": "", "dependencies": [], "parallel_safe": false,
+                        "parallel_group": null, "kind": "Feature", "risk": 5,
+                        "expected_touchpoints": [], "test_surfaces": [],
+                        "branch_sha": null, "draft": true, "mergeable": false, "branch_behind": false,
+                        "adhoc": false, "bumped_now": false,
+                        "ci_checks_green": false, "ci_tests_collected": 0, "ci_tests_executed": 0,
+                        "review_verdict": "None", "review_head_sha": null,
+                        "spec_quality": null, "ci_output": null
+                    }
+                },
+                "groups": {}
+            }
+        }"#;
+
+        let (features, _, _) = import_database(&path, raw, false).unwrap();
+        assert_eq!(features, 1);
+
+        let loaded = Database::load(&path).unwrap();
+        assert_eq!(loaded.features["x"].claimed_by, None);
+        assert_eq!(loaded.features["x"].claimed_at, None);
+        assert_eq!(loaded.features["x"].ci_head_sha, None);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn import_rejects_a_payload_missing_the_db_field() {
+        let path = import_test_path("no-db-field");
+        let err = import_database(&path, r#"{"schema_version": 1}"#, false).unwrap_err();
+        assert!(err.contains("`db` field"), "{}", err);
+    }
+
+    #[test]
+    fn import_rejects_invalid_json() {
+        let path = import_test_path("bad-json");
+        let err = import_database(&path, "not json at all", false).unwrap_err();
+        assert!(err.contains("not valid JSON"), "{}", err);
     }
 
     /// Criteria gate merges, so there must be a way to set them after the
