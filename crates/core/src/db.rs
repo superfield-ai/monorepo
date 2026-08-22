@@ -22,7 +22,7 @@ pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
 /// a new field, a changed field type, a renamed variant. Bincode is positional
 /// and not self-describing, so a mismatched build does not fail cleanly on its
 /// own; this integer is what makes it fail cleanly.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
 /// in characters. Every step of every flow execution appends one of these
@@ -613,6 +613,7 @@ impl Database {
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
+            merge_commit: None,
             draft: true,
             mergeable: false,
             branch_behind: false,
@@ -1267,6 +1268,7 @@ mod tests {
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
+            merge_commit: None,
             draft: true,
             mergeable: false,
             branch_behind: false,

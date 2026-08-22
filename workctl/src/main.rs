@@ -3977,6 +3977,7 @@ steps:
             expected_touchpoints: vec!["src/auth.rs".into()],
             test_surfaces: Vec::new(),
             branch_sha: None,
+            merge_commit: None,
             draft: true,
             mergeable: false,
             branch_behind: false,

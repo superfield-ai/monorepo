@@ -249,6 +249,28 @@ pub fn check_merge_ready(
 /// legitimately move a feature backward (e.g. a rebase making CI stale drops
 /// a `Qa` feature back to `Coded`) as readily as forward.
 pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
+    // Wontfix is a human decision: no fact about git may overturn it, so it is
+    // checked before the merge derivation below.
+    if f.status == FeatureStatus::Wontfix {
+        return false;
+    }
+    // Merged-ness outranks everything below it, and is read from a fact git
+    // established rather than inferred from spec shape. Without this branch a
+    // feature whose branch was merged and deleted fell all the way through to
+    // Proposed — which is exactly how merged features came to read as
+    // unstarted.
+    if f.merge_commit.is_some() {
+        if f.status == FeatureStatus::Merged {
+            return false;
+        }
+        f.status = FeatureStatus::Merged;
+        return true;
+    }
+    // Merged with no marker recorded stays merged. The derivation may promote
+    // a feature *to* merged on evidence, but absence of evidence must never
+    // demote one: a row predating the marker, or a merge git can no longer
+    // show, would otherwise fall through the ladder below and come back out as
+    // Proposed — destroying exactly the fact this function exists to protect.
     if f.status.is_done() {
         return false;
     }
@@ -719,6 +741,7 @@ mod tests {
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
+            merge_commit: None,
             draft: true,
             mergeable: false,
             branch_behind: false,
@@ -1444,6 +1467,78 @@ mod tests {
     }
 
     // --- recompute_status ---
+
+    /// The whole point of the feature: a recorded merge commit *is* merged-ness,
+    /// so a feature that lost the status to a schema wipe recovers it rather
+    /// than falling through to Proposed.
+    #[test]
+    fn recompute_status_derives_merged_from_a_recorded_merge_commit() {
+        let mut f = make_feature("x");
+        f.status = crate::model::FeatureStatus::Proposed;
+        f.merge_commit = Some("abc123".to_string());
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Merged);
+    }
+
+    /// Merged outranks every spec-shape signal below it. Without this, a merged
+    /// feature with no criteria and no branch derives Proposed — which is
+    /// exactly how seven merged features came to read as unstarted.
+    #[test]
+    fn merged_outranks_an_empty_spec() {
+        let mut f = make_feature("x");
+        f.acceptance_criteria.clear();
+        f.branch_sha = None;
+        f.merge_commit = Some("abc123".to_string());
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Merged);
+    }
+
+    /// No merge commit, no merged status — the derivation must not be able to
+    /// promote work that has not landed.
+    #[test]
+    fn recompute_status_without_a_merge_commit_never_derives_merged() {
+        let mut f = make_feature("x");
+        f.merge_commit = None;
+        f.branch_sha = Some("deadbeef".to_string());
+        recompute_status(&mut f, 0);
+        assert_ne!(f.status, crate::model::FeatureStatus::Merged);
+    }
+
+    /// Wontfix is a human decision and outranks the derivation; nothing about
+    /// git should be able to reopen it.
+    #[test]
+    fn wontfix_is_never_overridden_by_a_merge_commit() {
+        let mut f = make_feature("x");
+        f.status = crate::model::FeatureStatus::Wontfix;
+        f.merge_commit = Some("abc123".to_string());
+        assert!(!recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Wontfix);
+    }
+
+    /// Already-merged is a no-op, not a spurious change — callers report on the
+    /// return value.
+    #[test]
+    fn recompute_status_on_an_already_merged_feature_reports_no_change() {
+        let mut f = make_feature("x");
+        f.status = crate::model::FeatureStatus::Merged;
+        f.merge_commit = Some("abc123".to_string());
+        assert!(!recompute_status(&mut f, 0));
+    }
+
+    /// Absence of evidence must not demote. A feature merged before the marker
+    /// existed — or whose merge git can no longer show — has to stay merged;
+    /// falling through the ladder would hand back Proposed and destroy the very
+    /// fact this derivation exists to protect.
+    #[test]
+    fn merged_without_a_recorded_marker_is_never_demoted() {
+        let mut f = make_feature("x");
+        f.status = crate::model::FeatureStatus::Merged;
+        f.merge_commit = None;
+        f.acceptance_criteria.clear();
+        f.branch_sha = None;
+        assert!(!recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Merged);
+    }
 
     #[test]
     fn recompute_status_leaves_terminal_statuses_alone() {

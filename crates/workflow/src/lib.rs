@@ -1,4 +1,4 @@
-use forge_core::{recompute_status, Database};
+use forge_core::{recompute_status, Database, FeatureStatus};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -18,7 +18,41 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
         .ok_or_else(|| format!("feature {} not found", feature_id))?;
     let branch = f.branch_name.clone();
 
+    // The commit `merge-feature` writes is the authoritative signal, and it is
+    // checked whether or not the branch still exists. Ancestry cannot stand in
+    // for it: a fully merged branch reports `ahead == 0` exactly as a branch
+    // freshly cut from trunk does, so ancestry alone cannot tell "landed" from
+    // "nothing on it yet".
+    let trunk = db.effective_default_branch().to_string();
+    let merge_marker =
+        forge_git::git_commit_with_subject(&trunk, &format!("merge: {}", feature_id));
+
     if !forge_git::git_branch_exists(&branch) {
+        // A missing branch is not the same as no information. `merge-feature`
+        // deletes the branch it merged, so the common reason a branch is gone
+        // is that the work landed — and trunk still carries the commit it
+        // wrote. Look for it before reporting nothing, which is what left
+        // merged features reading as proposed.
+        let subject = format!("merge: {}", feature_id);
+        if let Some(sha) = merge_marker {
+            let f = db.features.get_mut(feature_id).unwrap();
+            f.merge_commit = Some(sha.clone());
+            let old_status = f.status;
+            let changed = recompute_status(f, now_secs());
+            return Ok(format!(
+                "{}: branch '{}' gone; found '{}' in {} at {}{}",
+                feature_id,
+                branch,
+                subject,
+                trunk,
+                &sha[..8],
+                if changed {
+                    format!(" status: {} -> {}", old_status, FeatureStatus::Merged)
+                } else {
+                    String::new()
+                }
+            ));
+        }
         return Ok(format!(
             "{}: branch '{}' does not exist",
             feature_id, branch
@@ -26,7 +60,6 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     }
 
     let sha = forge_git::git_head_sha(&branch).ok_or("failed to get HEAD SHA")?;
-    let trunk = db.effective_default_branch().to_string();
     let merged = forge_git::git_is_ancestor(&branch, &trunk);
     let ahead = forge_git::git_branch_ahead(&branch, &trunk);
     let behind = forge_git::git_branch_behind(&branch, &trunk) > 0;
@@ -49,6 +82,19 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     f.draft = ahead == 0;
     f.mergeable = mergeable;
     f.branch_behind = behind;
+    if f.merge_commit.is_none() {
+        if let Some(marker) = merge_marker {
+            // merge-feature merged this and left the branch in place.
+            f.merge_commit = Some(marker);
+        } else if merged && ahead > 0 {
+            // Merged by some route that left no marker — a fast-forward, or a
+            // merge done by hand. The branch tip is in trunk and is what
+            // landed, so record that. `ahead > 0` matters only on this path:
+            // without a marker it is the one thing separating a merged branch
+            // from one freshly cut off trunk with nothing on it.
+            f.merge_commit = Some(sha.clone());
+        }
+    }
 
     // Enough is known here (branch existence, draft-ness) to tell
     // proposed/specced/in-progress apart; reaching coded/qa needs CI and
@@ -266,6 +312,7 @@ mod tests {
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
+            merge_commit: None,
             draft: true,
             mergeable: false,
             branch_behind: false,
@@ -345,6 +392,100 @@ mod tests {
     /// earned "draft" precisely by having the commits that make it worth
     /// merging — and it was this very sync that set it, so the merge gate could
     /// never pass. A branch is a draft only while it has no work of its own.
+    /// A merged branch reports `ahead == 0` exactly as a branch freshly cut
+    /// from trunk does, so ancestry alone cannot tell them apart. The
+    /// `merge: <id>` commit is what distinguishes them, and it must be
+    /// consulted even while the branch still exists — an earlier version only
+    /// looked for it once the branch was deleted, and left a merged feature
+    /// reading as in-progress.
+    #[test]
+    fn a_merged_branch_that_still_exists_derives_merged() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-merged-live-branch");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        sh(
+            &repo.join("../wt-x"),
+            "echo work > done.txt && git add -A && git commit -qm work",
+        );
+        // Merge the way merge-feature does, but leave the branch in place.
+        sh(&repo, "git merge feature/x --no-ff -m 'merge: x'");
+
+        sync_branch(&mut db, "x").unwrap();
+        let (status, marker) = (
+            db.features["x"].status,
+            db.features["x"].merge_commit.clone(),
+        );
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_eq!(status, FeatureStatus::Merged, "merged branch not derived");
+        assert!(marker.is_some(), "merge commit not recorded");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The inverse, and the reason `ahead > 0` guards the ancestry fallback: a
+    /// branch sitting on trunk with nothing on it is an ancestor of trunk, and
+    /// must not be mistaken for merged work.
+    #[test]
+    fn an_empty_branch_on_trunk_is_never_merged() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-empty-branch-not-merged");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        sync_branch(&mut db, "x").unwrap();
+        let (status, marker) = (
+            db.features["x"].status,
+            db.features["x"].merge_commit.clone(),
+        );
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_ne!(status, FeatureStatus::Merged);
+        assert!(marker.is_none(), "recorded a merge for an empty branch");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The backfill path: merge-feature deleted the branch, and trunk is the
+    /// only remaining record. This is what recovers a status a schema wipe ate.
+    #[test]
+    fn a_deleted_branch_recovers_merged_from_the_trunk_commit() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-deleted-branch-backfill");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        sh(
+            &repo.join("../wt-x"),
+            "echo work > done.txt && git add -A && git commit -qm work",
+        );
+        sh(&repo, "git merge feature/x --no-ff -m 'merge: x'");
+        sh(
+            &repo,
+            "git worktree remove ../wt-x --force && git branch -D feature/x",
+        );
+
+        let report = sync_branch(&mut db, "x").unwrap();
+        let (status, marker) = (
+            db.features["x"].status,
+            db.features["x"].merge_commit.clone(),
+        );
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_eq!(status, FeatureStatus::Merged, "{}", report);
+        assert!(marker.is_some(), "merge commit not recovered from trunk");
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     #[test]
     fn a_branch_with_commits_is_not_a_draft() {
         let _guard = lock_cwd();

@@ -814,6 +814,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 expected_touchpoints: touchpoints,
                 test_surfaces,
                 branch_sha: None,
+                merge_commit: None,
                 draft: true,
                 mergeable: false,
                 branch_behind: false,
@@ -2160,7 +2161,14 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
                 return false;
             }
+            // Record the commit just written, so merged-ness is a fact from
+            // here on rather than a status someone set. The grep fallback in
+            // sync_branch is a backfill for rows predating this; this is the
+            // real answer going forward, and it survives a schema wipe because
+            // it can be re-derived from trunk.
+            let merge_sha = forge_git::git_head_sha(&trunk);
             if let Some(f) = db.features.get_mut(&id) {
+                f.merge_commit = merge_sha;
                 f.status = FeatureStatus::Merged;
             }
             let _ = forge_git::run("git", &["branch", "-d", &branch]);
@@ -3498,6 +3506,7 @@ mod tests {
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
+            merge_commit: None,
             draft: true,
             mergeable: false,
             branch_behind: false,

@@ -22,6 +22,24 @@ pub struct Feature {
     pub test_surfaces: Vec<String>,
 
     pub branch_sha: Option<String>,
+    /// A commit on trunk that carries this feature's work, once one exists.
+    ///
+    /// This is the fact that makes merged-ness *derivable* rather than a value
+    /// someone wrote down. It had been neither recorded nor derived: three
+    /// SCHEMA_VERSION wipes erased the `Merged` status outright, and with
+    /// `set-status` accepting only `wontfix` there was no verb left that could
+    /// put it back — seven genuinely-merged features read as `proposed` with no
+    /// way to correct them.
+    ///
+    /// Set from git, never by hand, in three ways: `merge-feature` records the
+    /// merge commit it just wrote; a sync whose branch is an ancestor of trunk
+    /// records that branch head (a fast-forward leaves no merge commit, but the
+    /// branch tip is in trunk and is the thing that landed); and for a branch
+    /// already deleted, trunk is searched for the `merge: <id>` commit
+    /// `merge-feature` wrote, which is reliable because `merge-feature` owns
+    /// that subject format.
+    #[serde(default)]
+    pub merge_commit: Option<String>,
     pub draft: bool,
     pub mergeable: bool,
     pub branch_behind: bool,
