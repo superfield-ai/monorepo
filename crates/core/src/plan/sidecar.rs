@@ -446,6 +446,32 @@ pub struct Baseline {
     pub local: LocalState,
 }
 
+/// What the two sidecars hold on disk right now, hydrating nothing into a
+/// `Database`.
+///
+/// The reader for a caller that is about to *replace* the store rather than
+/// continue from it: `fctl import --force` builds its database from a JSON
+/// envelope, so it never loads, so its baseline would otherwise say "this
+/// process knows nothing about any entry" — and [`write`]'s merge would then
+/// keep every flow, vendor and derived record the export deliberately does not
+/// contain. Adopting what is on disk as the baseline is what turns that merge
+/// back into the replacement the command's own message promises.
+///
+/// The two files are treated exactly as they are everywhere else, and the
+/// asymmetry is the same one the module header explains. A `derived.json` that
+/// will not parse is a cache we are about to overwrite anyway, so it reads as
+/// empty and silently — this is not a load, so nobody is about to be told that
+/// branch and CI status went missing. A `local.json` that exists and will not
+/// parse still refuses, because this file is its own only copy and "replace
+/// the store" is not consent to destroy the one thing on disk that nothing
+/// rebuilds.
+pub fn baseline_of(store: &Path) -> Result<Baseline, String> {
+    Ok(Baseline {
+        derived: read_json(&derived_path(store)).unwrap_or_default(),
+        local: read_local(&local_path(store))?.unwrap_or_default(),
+    })
+}
+
 /// Hydrate both sidecars into `db`, and hand back what they held.
 ///
 /// Ordering note for the caller: this must happen before

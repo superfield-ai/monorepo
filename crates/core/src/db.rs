@@ -258,6 +258,27 @@ impl Database {
         crate::plan::save(path, self, &mut state)
     }
 
+    /// Make the next [`save`](Self::save) to `path` *replace* what is there
+    /// rather than merge into it.
+    ///
+    /// A save deletes the files its baseline holds and its projection does
+    /// not, so a database that never loaded — an import's, built from a JSON
+    /// envelope — has nothing to delete and leaves every entity already on
+    /// disk in place. That is a merge wearing the word "overwrite", and on the
+    /// one command that exists for disaster recovery it silently resurrects
+    /// whatever the backup was taken to be rid of.
+    ///
+    /// `&self` for the same reason `save` takes it: which bytes the store held
+    /// a moment ago is bookkeeping about the file, not a change to the model.
+    /// Deliberately **not** folded into `save`: a save that adopted the disk
+    /// as its own baseline would be a save with no concurrency check left in
+    /// it, since the check is precisely a comparison against what this
+    /// database read. Replacing is a thing a caller asks for out loud.
+    pub fn adopt_store_baseline(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.store.borrow_mut();
+        crate::plan::adopt_baseline(path, &mut state)
+    }
+
     // --- DAG queries ---
 
     pub fn group_complete(&self, group_id: &str) -> bool {

@@ -3310,6 +3310,17 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
     })?;
 
     let counts = (db.features.len(), db.groups.len(), version);
+    // `--force` has to mean what its own refusal message says it means:
+    // *overwrite* the plan, not merge the export into it. A database built by
+    // `serde_json` never loaded anything, so it knows of no file on disk and
+    // its save computes no deletions — every feature and group already in the
+    // store would survive an import of an export that deliberately omits them.
+    // On the one command that exists for disaster recovery that is the wrong
+    // way round: restoring a backup taken after a feature was deleted brought
+    // the feature back. Adopting the store as this database's baseline first
+    // is what makes the deletions honest.
+    db.adopt_store_baseline(db_path)
+        .map_err(|e| format!("failed to read {}: {}", db_path.display(), e))?;
     db.save(db_path)
         .map_err(|e| format!("failed to write {}: {}", db_path.display(), e))?;
     Ok(counts)
@@ -3680,6 +3691,118 @@ mod tests {
         assert_eq!(loaded.features["x"].ci_head_sha, None);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `--force` says "overwrite it", and it has to mean it.
+    ///
+    /// The regression it guards is the one that matters most on this command,
+    /// because `import` is the disaster-recovery hatch: a database built from
+    /// a JSON envelope has never read the store, so its save used to compute
+    /// no deletions at all and every entity already on disk survived. Restoring
+    /// a backup taken *after* a feature was deleted brought that feature back,
+    /// silently, while the command printed a success line and the refusal it
+    /// had just been forced past promised an overwrite.
+    ///
+    /// All three trees are asserted, because they are removed by three
+    /// different halves of the projection: an active feature, a group, and a
+    /// feature filed under `archive/<YYYY>/<MM>/` — the last one being the
+    /// tree a merged-then-deleted feature actually lives in.
+    #[test]
+    fn import_force_replaces_the_plan_rather_than_merging_into_it() {
+        let path = import_test_path("force-replaces");
+
+        let mut full = Database::new();
+        full.add_feature(make_feature("a"));
+        full.add_feature(make_feature("b"));
+        let mut archived = make_feature("gone");
+        archived.status = FeatureStatus::Merged;
+        full.add_feature(archived);
+        full.add_group(make_group("g"));
+        full.save(&path).unwrap();
+        let archived_file = find_one_archived(&path);
+
+        let mut smaller = Database::new();
+        smaller.add_feature(make_feature("a"));
+        let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &smaller });
+        let raw = serde_json::to_string(&envelope).unwrap();
+
+        import_database(&path, &raw, true).unwrap();
+
+        let loaded = Database::load(&path).unwrap();
+        let ids: Vec<&String> = loaded.features.keys().collect();
+        assert_eq!(ids, vec!["a"], "the import merged instead of replacing");
+        assert!(
+            loaded.groups.is_empty(),
+            "a group the export omits survived"
+        );
+        assert!(
+            !path.join("features/b.yaml").exists(),
+            "features/b.yaml survived a replace"
+        );
+        assert!(
+            !archived_file.exists(),
+            "{} survived a replace",
+            archived_file.display()
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The same replacement, on the half of the ledger that is not committed.
+    ///
+    /// `local.json` holds the flows, vendors, sandbox and remediation counts —
+    /// collections that are fields of `Database` and therefore travel in the
+    /// export like everything else — and it is written by a per-entry merge
+    /// against what is on disk, so a baseline that knows of no entry keeps
+    /// every entry. That is the right answer for an ordinary save and the wrong
+    /// one for a replace: the import would leave behind a vendor registration
+    /// the restored backup never had.
+    #[test]
+    fn import_force_replaces_the_node_local_state_too() {
+        let path = import_test_path("force-replaces-local");
+
+        let mut full = Database::new();
+        full.remediation_attempts.insert("stale".to_string(), 3);
+        full.save(&path).unwrap();
+        assert_eq!(Database::load(&path).unwrap().remediation_attempts.len(), 1);
+
+        let envelope =
+            serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &Database::new() });
+        let raw = serde_json::to_string(&envelope).unwrap();
+        import_database(&path, &raw, true).unwrap();
+
+        assert!(
+            Database::load(&path)
+                .unwrap()
+                .remediation_attempts
+                .is_empty(),
+            "node-local state the imported export does not contain survived the replace"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The single file under `archive/<YYYY>/<MM>/features/`, whatever month
+    /// the run happens to fall in.
+    fn find_one_archived(store: &Path) -> PathBuf {
+        let mut found = Vec::new();
+        let mut stack = vec![store.join("archive")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        assert_eq!(
+            found.len(),
+            1,
+            "expected exactly one archived file: {found:?}"
+        );
+        found.pop().unwrap()
     }
 
     #[test]

@@ -389,6 +389,44 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
     Ok((db, state))
 }
 
+/// Adopt whatever is at `store` right now as `state`'s baseline, so that the
+/// save which follows **replaces** the store instead of merging into it.
+///
+/// A save writes the files its projection wants and deletes the ones the
+/// baseline holds and the projection does not. That second half is the whole
+/// of "replace", and it is why a database which never loaded — whose baseline
+/// is therefore empty — cannot express one: it computes zero deletes, so every
+/// entity already on disk survives whatever it is asked to write over it.
+/// `fctl import --force` is exactly that database, built by `serde_json` from
+/// an export envelope, and it is the one command that exists for disaster
+/// recovery: restoring a backup taken after a feature was deleted used to
+/// silently resurrect that feature, while the command's own refusal message
+/// promised to "overwrite" the store.
+///
+/// **This reads bytes, not plan files.** No YAML is parsed, no format version
+/// is judged, no id is checked. The store this runs against is by definition
+/// one somebody is trying to recover — half-written, at a version this build
+/// cannot read, corrupt in a file that has nothing to do with the export — and
+/// a replacement that first insists on understanding what it is replacing is
+/// no recovery at all. Every file the projection can produce is enumerated the
+/// same way [`load`] enumerates them, so the delete set is exactly the set of
+/// files this writer owns; anything else in the checkout is somebody else's
+/// and is left alone.
+///
+/// The sidecars are adopted too, for the same reason and with the same effect:
+/// see [`sidecar::baseline_of`].
+pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String> {
+    state.baseline.clear();
+    read_into_baseline(store, Path::new("plan.yaml"), state)?;
+    for kind in ["features", "groups"] {
+        for slot in index(store, kind)? {
+            read_into_baseline(store, &slot.relative, state)?;
+        }
+    }
+    state.sidecars = sidecar::baseline_of(store)?;
+    Ok(())
+}
+
 /// One entity file the index found.
 struct Slot {
     /// Where the file sits relative to the store. Also its baseline key, and
