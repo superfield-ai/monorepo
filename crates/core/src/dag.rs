@@ -397,6 +397,40 @@ fn plan_score(
     Some(group_order * 10 + f.risk as u32)
 }
 
+/// The ready set in the order the forge would actually pick from it: bumped
+/// and eligible first, then plan score, tie-broken by id.
+///
+/// This exists so "what comes next" has exactly one definition. It had two —
+/// `select_next` consulted bumps, while `show-plan`'s READY NOW walked the
+/// group tree — and the moment anything was bumped they disagreed, with
+/// `select-next` handing out a feature the list showed tenth. That is the
+/// second time this rule drifted by being written twice; see `bumped_ready`
+/// for the first.
+///
+/// A bump overrides plan order, never correctness: bumped entries still require
+/// closed dependencies, still respect spin detection, and still honour claims.
+pub fn ready_ordered(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+) -> Vec<String> {
+    let bumped = bumped_ready(features, history, caller, now);
+    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+
+    let mut scored: Vec<(String, u32)> = ready_features_for(features, groups, caller, now)
+        .into_iter()
+        .filter(|id| !bumped.contains(id))
+        .filter_map(|id| plan_score(features, groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
+        .collect();
+    scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut out = bumped;
+    out.extend(scored.into_iter().map(|(id, _)| id));
+    out
+}
+
 pub fn select_next(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -404,28 +438,10 @@ pub fn select_next(
     caller: Option<&str>,
     now: u64,
 ) -> Option<String> {
-    // A bump overrides plan order, never correctness: `bumped_ready` still
-    // requires closed dependencies and still respects spin detection.
-    if let Some(bumped) = bumped_ready(features, history, caller, now)
+    // The head of the ordering, by definition — not a second computation of it.
+    ready_ordered(features, groups, history, caller, now)
         .into_iter()
         .next()
-    {
-        return Some(bumped);
-    }
-
-    let ready = ready_features_for(features, groups, caller, now);
-    if ready.is_empty() {
-        return None;
-    }
-
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
-
-    let mut scored: Vec<(String, u32)> = ready
-        .into_iter()
-        .filter_map(|id| plan_score(features, groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
-        .collect();
-    scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    scored.into_iter().next().map(|(id, _)| id)
 }
 
 pub fn select_batch(
@@ -912,6 +928,81 @@ mod tests {
             Some(&"b".to_string()),
             "select_batch and select_next must pick the same bumped feature first"
         );
+    }
+
+    /// Two groups, three ready features, in the style the other selector tests
+    /// use. `g1` sorts before `g2`, so plan order is deterministic.
+    fn two_group_fixture() -> (HashMap<String, Feature>, HashMap<String, Group>) {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        for (gid, fids) in [("g1", ["a", "b"]), ("g2", ["c", "d"])] {
+            let mut g = make_group(gid);
+            for fid in fids {
+                features.insert(fid.to_string(), make_feature(fid));
+                g.children.push(GroupChild::Feature(fid.to_string()));
+            }
+            groups.insert(gid.to_string(), g);
+        }
+        (features, groups)
+    }
+
+    /// The property the whole feature is for: the head of the ordering is what
+    /// select_next hands out, bump or no bump. If these ever disagree, an agent
+    /// reading the list picks something different from what the forge picks.
+    #[test]
+    fn ready_ordered_head_always_equals_select_next() {
+        let (mut features, groups) = two_group_fixture();
+        let history: Vec<SelectRecord> = Vec::new();
+
+        let ordered = ready_ordered(&features, &groups, &history, None, 0);
+        let picked = select_next(&features, &groups, &history, None, 0);
+        assert_eq!(ordered.first().cloned(), picked, "unbumped");
+
+        // Bump the feature that plan order puts last.
+        let last = ordered.last().cloned().expect("no ready features");
+        features.get_mut(&last).unwrap().bumped_now = true;
+
+        let ordered = ready_ordered(&features, &groups, &history, None, 0);
+        let picked = select_next(&features, &groups, &history, None, 0);
+        assert_eq!(ordered.first().cloned(), picked, "bumped");
+        assert_eq!(
+            ordered.first(),
+            Some(&last),
+            "a bumped feature must lead the list, not sit where plan order left it"
+        );
+    }
+
+    /// A bump reorders; it must not admit work that is not actually runnable.
+    #[test]
+    fn a_bumped_feature_with_unmet_dependencies_does_not_jump_the_queue() {
+        let (mut features, groups) = two_group_fixture();
+        let mut blocked = make_feature("blocked");
+        blocked.dependencies = vec!["nonexistent-and-unmet".to_string()];
+        blocked.bumped_now = true;
+        features.insert("blocked".to_string(), blocked);
+
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_ne!(
+            ordered.first().map(|s| s.as_str()),
+            Some("blocked"),
+            "a bump must not override dependency correctness"
+        );
+    }
+
+    /// With nothing bumped the ordering is plain plan order, so this change is
+    /// not a behavioural one for the ordinary case.
+    #[test]
+    fn ready_ordered_with_no_bumps_is_plan_order() {
+        let (features, groups) = two_group_fixture();
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        let sorted_leaf_ids = sorted_leaf_group_ids(&groups);
+        let mut expected: Vec<(String, u32)> = ready_features_for(&features, &groups, None, 0)
+            .into_iter()
+            .filter_map(|id| plan_score(&features, &groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
+            .collect();
+        expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let expected: Vec<String> = expected.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ordered, expected);
     }
 
     /// Plan order is `group_index * 10 + risk`. Held in a u8 that arithmetic

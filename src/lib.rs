@@ -1570,7 +1570,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
 
         Commands::ShowPlan { json } => {
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
-            let ready = db.ready_features_for(Some(caller), now);
+            let ready = db.ready_ordered(Some(caller), now);
             let next = db.select_next(Some(caller), now);
             let trunk = db.effective_default_branch().to_string();
             let dirty = trunk_dirt(db).unwrap_or_default();
@@ -1683,27 +1683,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
 
             if !ready.is_empty() {
                 println!();
-                println!("READY NOW ({}), in plan order", ready.len());
-                // Ordered by walking the same tree the plan is printed from,
-                // rather than by HashMap iteration: a list an agent is meant
-                // to pick from has to agree with the order the forge would
-                // pick in, or it is actively misleading.
-                let ready_set: HashSet<&String> = ready.iter().collect();
-                let mut listed: HashSet<String> = HashSet::new();
-                for gid in &roots {
-                    for fid in features_in_tree_order(db, gid) {
-                        if ready_set.contains(&fid) && listed.insert(fid.clone()) {
-                            let f = &db.features[&fid];
-                            println!("  {} [{}] risk={}", fid, f.status, f.risk);
-                        }
-                    }
-                }
-                // Anything ready but in no group still has to appear.
+                println!("READY NOW ({}), in pick order", ready.len());
+                // The forge's own ordering, not a re-derivation of it. Walking
+                // the group tree looked equivalent and was not: it knew nothing
+                // about bumps, so the instant anything was bumped this list
+                // disagreed with what select-next would hand out — the exact
+                // failure it exists to prevent.
                 for id in &ready {
-                    if listed.insert(id.clone()) {
-                        let f = &db.features[id];
-                        println!("  {} [{}] risk={}  (ungrouped)", id, f.status, f.risk);
-                    }
+                    let f = &db.features[id];
+                    let mark = if f.bumped_now { "  (bumped)" } else { "" };
+                    println!("  {} [{}] risk={}{}", id, f.status, f.risk, mark);
                 }
             }
 
@@ -3046,22 +3035,6 @@ fn ordered_root_groups(db: &Database) -> Result<Vec<String>, String> {
         visit(gid, &db.groups, &mut visited, &mut in_stack, &mut sorted)?;
     }
     Ok(sorted)
-}
-
-/// Every feature under `group_id`, depth-first in the order the tree prints
-/// them. Used so the ready list and the plan tree cannot disagree about order.
-fn features_in_tree_order(db: &Database, group_id: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(group) = db.groups.get(group_id) else {
-        return out;
-    };
-    for child in &group.children {
-        match child {
-            GroupChild::Feature(fid) => out.push(fid.clone()),
-            GroupChild::Group(gid) => out.extend(features_in_tree_order(db, gid)),
-        }
-    }
-    out
 }
 
 /// Render one group and its children, recursively. Shared by both plan views.
@@ -4743,22 +4716,31 @@ mod tests {
         let db = plan_fixture();
         let roots = ordered_root_groups(&db).unwrap();
         assert_eq!(roots, vec!["g1".to_string()]);
-        let listed = features_in_tree_order(&db, "g1");
+        let listed: Vec<String> = db.groups["g1"]
+            .children
+            .iter()
+            .filter_map(|c| match c {
+                GroupChild::Feature(f) => Some(f.clone()),
+                GroupChild::Group(_) => None,
+            })
+            .collect();
         assert_eq!(listed, vec!["base".to_string(), "dependent".to_string()]);
     }
 
-    /// The ready list is ordered by walking the plan tree, so it agrees with
-    /// the order the tree prints and with what select-next would pick. A list
-    /// in HashMap order would be actively misleading to an agent choosing
-    /// from it.
+    /// READY NOW renders the forge's own ordering rather than re-deriving one.
+    /// It used to walk the group tree, which looked equivalent and was not: the
+    /// tree knows nothing about bumps, so a bumped feature was handed out by
+    /// select-next while the list still showed it in plan position. The
+    /// ordering itself is tested in forge-core; what matters here is that this
+    /// view asks for it instead of computing its own.
     #[test]
-    fn ready_list_follows_tree_order_not_hash_order() {
+    fn ready_list_is_the_forges_ordering_not_a_local_one() {
         let db = plan_fixture();
-        let order = features_in_tree_order(&db, "g1");
+        let ordered = db.ready_ordered(None, 0);
         assert_eq!(
-            order.first().map(|s| s.as_str()),
-            Some("base"),
-            "tree order must be stable and match declaration order"
+            ordered.first().cloned(),
+            db.select_next(None, 0),
+            "the list an agent picks from must lead with what select-next returns"
         );
     }
 

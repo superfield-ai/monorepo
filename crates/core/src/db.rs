@@ -427,6 +427,17 @@ impl Database {
         dag::check_merge_ready(&self.features, feature_id)
     }
 
+    /// The ready set in pick order. See `dag::ready_ordered`.
+    pub fn ready_ordered(&self, caller: Option<&str>, now: u64) -> Vec<String> {
+        crate::dag::ready_ordered(
+            &self.features,
+            &self.groups,
+            &self.select_history,
+            caller,
+            now,
+        )
+    }
+
     pub fn select_next(&self, caller: Option<&str>, now: u64) -> Option<String> {
         dag::select_next(
             &self.features,
