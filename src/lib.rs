@@ -20,46 +20,23 @@ struct Cli {
     command: Commands,
 }
 
-/// Resolve the database path to use for this invocation.
+/// Resolve the plan store to use for this invocation.
 ///
-/// An explicit `--db` always wins. Otherwise, `fctl ensure-worktree` checks
-/// out features into linked git worktrees whose cwd never contains
-/// `.forgectl.db` (it's gitignored, so it exists only in the main checkout) —
-/// resolving the bare default there used to load as an empty database and let
-/// the next mutating command silently fork a second, disconnected plan. Going
-/// through git's common dir finds the main checkout root from any worktree, so
-/// every worktree shares the one real database.
+/// `--db` still names the store; the store is now a directory — the plan
+/// checkout, a sibling of the code repo's root named `<stem>.plan`. An
+/// explicit `--db` always wins.
+///
+/// The resolution itself lives in `forge_core::plan::resolve_plan_path` so
+/// that `fctl` and `workctl` cannot disagree about which ledger they are
+/// editing. It performs the same git-common-dir walk that used to live here,
+/// bare-repo anchor branch and all: `fctl ensure-worktree` checks features out
+/// into linked git worktrees whose cwd holds no store of its own, and
+/// resolving a bare relative default there used to load as an empty database
+/// and let the next mutating command silently fork a second, disconnected
+/// plan. Going through git's common dir finds the main checkout root from any
+/// worktree, so every worktree shares the one real store.
 fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
-    }
-    let result = forge_git::run(
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    if result.exit_ok {
-        let common_dir = result.stdout.trim();
-        if !common_dir.is_empty() {
-            let common_path = Path::new(common_dir);
-            // A non-bare checkout's common-dir is a ".git" directory one level
-            // under the repo root, so climb out of it. A bare repo (the shared
-            // object store in a `clone --bare` + `worktree add` layout) has no
-            // such subdirectory to climb out of — its common-dir *is* the repo
-            // root already. Taking `.parent()` unconditionally would anchor
-            // bare-repo worktrees one level too high, next to whatever sibling
-            // bare repos happen to share that parent directory, and collide
-            // `.forgectl.db` across unrelated projects.
-            let anchor = if common_path.file_name().is_some_and(|n| n == ".git") {
-                common_path.parent()
-            } else {
-                Some(common_path)
-            };
-            if let Some(root) = anchor {
-                return root.join(".forgectl.db");
-            }
-        }
-    }
-    PathBuf::from(".forgectl.db")
+    forge_core::plan::resolve_plan_path(explicit)
 }
 
 /// Current unix time for claim stamps and lease checks. `dag`/`db` stay pure
@@ -4949,16 +4926,16 @@ mod tests {
         let _guard = lock_cwd();
         let repo = init_repo("forgectl-lib-explicit-db-test");
         let resolved = in_dir(&repo, || {
-            resolve_db_path(Some(PathBuf::from("/tmp/explicit.db")))
+            resolve_db_path(Some(PathBuf::from("/tmp/explicit.plan")))
         });
-        assert_eq!(resolved, PathBuf::from("/tmp/explicit.db"));
+        assert_eq!(resolved, PathBuf::from("/tmp/explicit.plan"));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// The failure this fix targets: `fctl ensure-worktree` checks a feature
-    /// out into a linked worktree whose cwd never has `.forgectl.db` (it's
-    /// gitignored), so resolving the bare default there must still land on
-    /// the main checkout's database rather than forking a new, empty one.
+    /// out into a linked worktree that has no store of its own, so resolving
+    /// the default there must still land on the main checkout's store rather
+    /// than forking a new, empty one.
     #[test]
     fn linked_worktree_resolves_to_the_main_checkouts_database() {
         let _guard = lock_cwd();
@@ -4975,11 +4952,13 @@ mod tests {
         let from_main = in_dir(&repo, || resolve_db_path(None));
         let from_wt = in_dir(&wt, || resolve_db_path(None));
 
-        let expected = std::fs::canonicalize(&repo).unwrap().join(".forgectl.db");
+        let expected = std::fs::canonicalize(repo.parent().unwrap())
+            .unwrap()
+            .join("forgectl-lib-worktree-db-test.plan");
         assert_eq!(from_main, expected);
         assert_eq!(
             from_wt, expected,
-            "the worktree must resolve to the main checkout's db, not its own"
+            "the worktree must resolve to the main checkout's store, not its own"
         );
 
         let _ = std::fs::remove_dir_all(&wt);
@@ -4990,7 +4969,8 @@ mod tests {
     /// store has no ".git" subdirectory to climb out of, so anchoring there
     /// must use the bare repo's own directory rather than its parent — two
     /// sibling bare repos (`~/repos/a.git`, `~/repos/b.git`) sharing a parent
-    /// directory must not collide on the same `.forgectl.db`.
+    /// directory must not collide on the same store. The trailing `.git` then
+    /// comes off the stem, so `proj.git` anchors `proj.plan`.
     #[test]
     fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
         let _guard = lock_cwd();
@@ -5002,19 +4982,24 @@ mod tests {
         sh(&bare, "git worktree add -q ../wt -b main-checkout");
         let wt = root.join("wt");
 
-        let expected = std::fs::canonicalize(&bare).unwrap().join(".forgectl.db");
+        let expected = std::fs::canonicalize(&root).unwrap().join("proj.plan");
         let from_wt = in_dir(&wt, || resolve_db_path(None));
         assert_eq!(
             from_wt, expected,
-            "must anchor inside the bare repo, not one level above it"
+            "must anchor on the bare repo itself, not one level above it"
+        );
+        assert_ne!(
+            from_wt,
+            std::fs::canonicalize(&root).unwrap().join("proj.git.plan"),
+            "the trailing .git must come off the stem"
         );
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Outside any git repo there is no common dir to anchor on, so
-    /// resolution has to fall back to today's plain relative path rather
-    /// than erroring out.
+    /// resolution has to fall back to a plain relative path rather than
+    /// erroring out.
     #[test]
     fn non_git_directory_falls_back_to_the_relative_default() {
         let _guard = lock_cwd();
@@ -5022,7 +5007,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let resolved = in_dir(&dir, || resolve_db_path(None));
-        assert_eq!(resolved, PathBuf::from(".forgectl.db"));
+        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
