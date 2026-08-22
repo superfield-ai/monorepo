@@ -1,91 +1,86 @@
 # Working in this repo
 
-Short, and deliberately so. Anything forgectl already tells you at the moment
-it matters — why a command refused, which capability it needed, what to run
-instead — is not repeated here. This file is only the things the tools cannot
-tell you themselves.
+Only what the tools cannot tell you at the moment it matters. Everything
+forgectl already prints — why a command refused, what to run instead — is not
+repeated here.
 
-## We dogfood this repo with its own binary
+## Start here
 
-forgectl manages its own plan. That means **the tool driving your workflow is
-the tool you are modifying**, which is a bootstrapping hazard: a broken or
-half-built `target/debug/fctl` takes the workflow down with it, and you cannot
-run `/forgectl:next` or `/forgectl:done` to recover.
+- Run `fctl show-plan` before anything else. It prints the DAG, the next
+  feature, what is ready now, and the command loop.
+- `fctl` is the source of truth for what to work on and what is done.
+- There are no GitHub Issues, no pull requests, no code-review gate. Do not
+  propose a PR-based workflow.
+- Do not pick priority from the git log, from `TODO`s, or from what looks
+  urgent — take it from the plan.
 
-So keep two binaries with two jobs:
+## Two binaries, two jobs
 
-| Binary | Job | When it changes |
-|---|---|---|
-| `target/debug/fctl` | the build **under test** — what your changes go into | every `cargo build` |
-| `target/release/fctl` | the build **you dogfood with** — drives the plan | only when you decide it is good enough |
+This repo dogfoods its own binary: the tool driving your workflow is the tool
+you are modifying. A broken `target/debug/fctl` takes the workflow down with
+it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 
-**Rebuild the release binary when the tree is worth trusting** — after merging
-a feature, with `cargo test --workspace`, `cargo clippy --workspace
---all-targets -- -D warnings`, and `cargo fmt --all -- --check` all clean:
+- `target/debug/fctl` — the build **under test**. Changes go here. Rebuilt by
+  every `cargo build`.
+- `target/release/fctl` — the build **you dogfood with**. Drives the plan.
+  Rebuilt only when you decide the tree is good enough.
+- Binary resolution order: `$FORGECTL_BIN`, then
+  `<repo-root>/target/release/fctl`, then `fctl` on `PATH`, then `forgectl` on
+  `PATH`. Never `target/debug`.
+- So keeping `target/release/fctl` current is the whole setup — nothing to
+  export, nothing to install.
+- Every command prints its version and build commit. If the plugin misbehaves,
+  the banner tells you which build you are actually talking to.
 
-```sh
-cargo build --release
-```
+### When to rebuild the release binary
 
-This is a judgement call, not a ritual. Too rare and the plugin misses commands
-you have already merged (this repo added `capture`, `check-clean` and `import`
-in one session — a stale release binary fails outright on the command files
-that use them). Too eager and you promote a binary you have not actually
-exercised.
+- After merging a feature, once all three gates below are clean:
+  ```sh
+  cargo build --release
+  ```
+- This is a judgement call, not a ritual.
+- Too rare: the plugin misses commands you already merged. A stale release
+  binary fails outright on command files using new subcommands (`capture`,
+  `check-clean`, `import` all landed in one session).
+- Too eager: you promote a binary you have not exercised.
 
-The plugin resolves `$FORGECTL_BIN`, then `<repo-root>/target/release/fctl`,
-then `fctl` on `PATH`, then `forgectl` on `PATH` — and never `target/debug`.
-So in this repo a release build is picked up with nothing exported and nothing
-installed: **keeping `target/release/fctl` current is the whole setup.**
+### FORGECTL_BIN
 
-Override only to point at something else deliberately:
+- Override only to point somewhere else deliberately:
+  ```sh
+  export FORGECTL_BIN=/some/other/fctl
+  ```
+- Never point it at a debug binary you are mid-way through changing. That
+  reintroduces exactly the failure the `target/debug` exclusion prevents.
 
-```sh
-export FORGECTL_BIN=/some/other/fctl
-```
+## Where the plan lives
 
-Never point `FORGECTL_BIN` at a debug binary you are mid-way through changing —
-that reintroduces exactly the failure the `target/debug` exclusion exists to
-prevent.
+- The plan is a sibling git repository, not a file in this one. `--db` names a
+  plan store: `../ctl.plan`, a working checkout of branch `plan`, whose bare
+  repo is `../ctl.plan.git`.
+- One readable YAML file per feature and per group. Every mutating `fctl`
+  command writes those files and makes exactly one commit.
+- Syncs and agent loops touch only node-local caches in
+  `../ctl.plan.git/forgectl/`, and commit nothing.
+- Cloning this repo does not bring the plan with it. `fctl export > backup.json`
+  and `fctl import backup.json` are how a plan moves between machines.
+- The plan's own history is the backup: a bad edit is a `git -C ../ctl.plan
+  show` away rather than gone.
+- A plan file written by a newer binary than yours loads and upgrades forward
+  instead of refusing. `SCHEMA_VERSION` now versions only the export envelope.
+- This retired the hazard that had bitten hardest: the single-file store became
+  unreadable on every `SCHEMA_VERSION` bump, which destroyed the plan three
+  times, each recovery losing detail.
 
-Every command prints its version and the commit it was built from, so if the
-plugin is behaving oddly, the banner tells you which build you are actually
-talking to.
+## The hazard that still bites
 
-## The plan lives in forgectl, not in issues
+### The Claude Code plugin is served from a version-keyed cache
 
-There are no GitHub Issues, no pull requests, and no code-review gate. `fctl`
-is the source of truth for what to work on and what is done — do not propose a
-PR-based workflow, and do not decide priority from the git log or from what
-looks urgent.
-
-Run `fctl show-plan` first. It prints the whole DAG, the next feature, what is
-ready now, and the command loop — enough to work correctly with nothing else
-installed.
-
-## Two hazards that have actually bitten
-
-**The plan lives in a sibling git repository, not in this one.** `--db` names
-a plan store: `../ctl.plan`, a working checkout of branch `plan` whose bare
-repo is `../ctl.plan.git`, holding one readable YAML file per feature and
-group. Every mutating `fctl` command writes those files and commits exactly
-one commit; syncs and agent loops touch only node-local caches in
-`../ctl.plan.git/forgectl/` and commit nothing. Two consequences. Cloning this
-repo does not bring the plan with it — `fctl export > backup.json` and `fctl
-import` are how it moves between machines. And the plan's own history is now
-the backup: a bad edit is a `git -C ../ctl.plan show` away rather than gone,
-and a plan file written by a newer binary than yours loads and upgrades
-forward instead of refusing. That is what retired the old hazard here — the
-single-file store became unreadable on any `SCHEMA_VERSION` bump, which
-destroyed the plan three times, each recovery losing detail. `SCHEMA_VERSION`
-now versions only the export envelope.
-
-**The Claude Code plugin is served from a version-keyed cache.** Editing
-anything under `claude-plugin/` without bumping `version` in
-`.claude-plugin/plugin.json` means your edits are invisible — the cache never
-turns over. This produced two separate bugs before it was diagnosed: a hook
-firing for a script deleted hours earlier, and a command file serving
-pre-edit content.
+- Editing anything under `claude-plugin/` **requires** bumping `version` in
+  `.claude-plugin/plugin.json`.
+- Without the bump the cache never turns over and your edits are invisible.
+- This produced two separate bugs before diagnosis: a hook firing for a script
+  deleted hours earlier, and a command file serving pre-edit content.
 
 ## Gates
 
@@ -98,5 +93,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`cargo test --workspace` is also the configured CI command, so a red suite
-blocks the merge gate rather than merely being untidy.
+- `cargo test --workspace` is also the configured CI command, so a red suite
+  blocks the merge gate rather than merely being untidy.
+- Tests must cover the behaviour, not just compile alongside it.
