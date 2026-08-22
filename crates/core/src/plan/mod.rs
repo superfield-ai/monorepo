@@ -753,7 +753,7 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
     }
 
     if let Err(failure) = write_and_commit(store, db, &change, &desired, state) {
-        return Err(rollback(store, &change, &before, state, failure));
+        return Err(rollback(store, &change, &desired, &before, state, failure));
     }
 
     if before.contested.is_empty() {
@@ -953,6 +953,24 @@ struct Inspection {
     /// The paths another process has moved underneath us, and how. A
     /// `BTreeMap` so a refusal names them in a stable order.
     contested: BTreeMap<PathBuf, Contest>,
+    /// The blob the plan branch held for each touched path at the moment this
+    /// save started, absent for a path the branch did not track.
+    ///
+    /// Read once here so that a rollback can answer one question it cannot
+    /// answer any other way: *did the branch move under this path while we
+    /// ran?* Comparing the branch against [`prior`](Self::prior) at rollback
+    /// time does not answer it, because the two legitimately differ whenever a
+    /// human has an uncommitted edit in the checkout — which is the entire
+    /// reason `prior` exists. Only a before-and-after of the branch itself
+    /// distinguishes "the branch always said something else" from "another
+    /// forgectl process committed this path while we were working", and those
+    /// two want opposite undos: the first wants `prior` back, the second must
+    /// not have `prior` written over a commit that has already landed.
+    ///
+    /// One `ls-tree` for the whole change set, on the save path only — a
+    /// change set that is empty (every sync, every claim) returns long before
+    /// this runs, so no read-only invocation pays for it.
+    branch: BTreeMap<PathBuf, String>,
 }
 
 impl Inspection {
@@ -1005,7 +1023,12 @@ impl Inspection {
             }
             prior.insert(relative.clone(), current);
         }
-        Inspection { prior, contested }
+        let branch = branch_blobs(store, change.touched());
+        Inspection {
+            prior,
+            contested,
+            branch,
+        }
     }
 
     /// The message for the entities that were left alone.
@@ -1173,6 +1196,67 @@ fn branch_tip(store: &Path) -> Option<Tip> {
         }),
         _ => None,
     }
+}
+
+/// What the plan branch holds, right now, for each of `paths`: the blob id,
+/// for the ones it tracks at all.
+///
+/// The identity that matters is the blob's, not the commit's. A save cares
+/// whether *its own paths* moved on the branch while it ran, and the branch
+/// tip moves constantly for reasons that have nothing to do with them — every
+/// other feature anybody else saves. Comparing tips would make every busy
+/// store look like a conflict on every path; comparing blobs asks the actual
+/// question, and answers it identically when another process committed a
+/// byte-identical file, which is a non-event and should read as one.
+///
+/// `-z` because it turns off git's path quoting entirely: the ids that reach
+/// here are already restricted to plain file names, but a parser that is only
+/// correct for the inputs the validator lets through is a parser waiting for
+/// the validator to relax.
+///
+/// A branch that cannot be read — unborn, or a repository broken in some way
+/// the commands after this will report properly — answers "the branch tracks
+/// none of these". That is the safe direction to be wrong in: everything
+/// downstream treats an unknown-then-known blob as "the branch moved", whose
+/// consequence is deferring to the branch's own content, never deleting a file
+/// and never writing over a commit that has landed.
+fn branch_blobs<'a>(
+    store: &Path,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> BTreeMap<PathBuf, String> {
+    let specs: Vec<&str> = paths.filter_map(|path| git::arg(path).ok()).collect();
+    if specs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut args = vec!["ls-tree", "-z", "HEAD", "--"];
+    args.extend(specs);
+    let read = git::run(store, &args);
+    if !read.ok {
+        return BTreeMap::new();
+    }
+    read.stdout
+        .split('\0')
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            // `<mode> SP <type> SP <object> TAB <path>`
+            let (meta, path) = record.split_once('\t')?;
+            let blob = meta.split_whitespace().nth(2)?;
+            Some((PathBuf::from(path), blob.to_string()))
+        })
+        .collect()
+}
+
+/// The text the plan branch holds for one path, or `None` if it does not track
+/// it (or cannot be read).
+///
+/// A plan file is UTF-8 by construction at both ends — the writer emits UTF-8
+/// YAML and the loader `read_to_string`s it, refusing the store outright
+/// otherwise — so going through git's stdout as a `String` cannot mangle
+/// anything that this store put on the branch in the first place.
+fn branch_content(store: &Path, relative: &Path) -> Option<String> {
+    let spec = git::arg(relative).ok()?;
+    let read = git::run(store, &["cat-file", "blob", &format!("HEAD:{spec}")]);
+    read.ok.then_some(read.stdout)
 }
 
 /// A git index that belongs to one save and to nothing else.
@@ -1527,7 +1611,9 @@ fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
 /// nothing was left behind. What was there before is what this save read a
 /// moment ago: [`Inspection::prior`], captured by the same pass that checked
 /// for concurrent writes. So that is what goes back — the bytes for a path
-/// that had them, and nothing at all for a path this save created.
+/// that had them, and nothing at all for a path this save created — with one
+/// exception, spelled out under *Whose file is it now* below, which is the
+/// case where the branch itself has moved under the path while we ran.
 ///
 /// Since the commit moved to a private index there is no index work left in
 /// here at all, and removing it was a fix rather than a tidy-up. The call was
@@ -1549,61 +1635,186 @@ fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
 /// the checkout's index, because it never staged there; so it has no business
 /// writing to it.
 ///
-/// The baseline is restored alongside the files, because [`Changes::apply`]
-/// moved it forward per path as it wrote. Leaving it forward while the files
-/// went back would make this process's next save see its own undo as somebody
-/// else's write, and refuse for as long as the process lives.
+/// **Whose file is it now.** The undo above is stated as though this save were
+/// the only writer, and it is not: between the write and the failure another
+/// forgectl process can write the same path, commit it, or both. Undoing
+/// unconditionally there is not an undo, it is a revert of somebody else's
+/// work — and the destructive shape is not hypothetical. Four processes adding
+/// the same feature id at once: the one that wins writes and commits
+/// `features/dup.yaml`, the ones that fail have `prior[features/dup.yaml] =
+/// None`, because their inspection ran before the winner's write, and their
+/// rollback calls `remove_file` on the winner's committed file. The branch
+/// keeps it, the checkout does not, `git status` shows ` D`, nothing ever
+/// reconciles that, and the documented recovery — delete the checkout,
+/// re-attach it from the bare repo — resolves it in the branch's favour on a
+/// good day and in the checkout's on a bad one, at which point a live feature
+/// is gone from the ledger for good.
+///
+/// So every path is undone only as far as this save still owns it, and
+/// ownership is a fact read off the disk rather than assumed:
+///
+/// 1. **The file is as this save found it** — our write never reached it, or
+///    somebody has already put it back. There is nothing to undo; say nothing.
+/// 2. **The file holds neither what we wrote nor what we found.** Somebody
+///    else is writing this path right now. Leave it exactly as it is and name
+///    it in the message.
+/// 3. **The file still holds what we wrote, and the branch's blob for it has
+///    not moved since we started.** The ordinary case: put back what we found,
+///    or remove the file if we created it.
+/// 4. **The file still holds what we wrote, and the branch's blob for it has
+///    moved.** Another process committed this path while we ran. Restoring
+///    what *we* found would write over a commit that has already landed and
+///    leave the checkout permanently disagreeing with `refs/heads/plan`, which
+///    nothing reconciles, so the branch's own content goes back instead — and
+///    that is not the `git checkout HEAD --` this function refuses, because
+///    the bytes being replaced are provably this save's own write and not a
+///    human's uncommitted edit. If the branch dropped the path, the file goes
+///    with it.
+///
+/// The baseline goes back to what the inspection read in **all four**, because
+/// [`Changes::apply`] moved it forward per path as it wrote: leaving it
+/// forward while the files went back would make this process's next save see
+/// its own undo as somebody else's write, and refuse for as long as the
+/// process lives. It goes back even in the arms where the file on disk now
+/// holds something else entirely, and that is the conservative choice rather
+/// than an oversight — a baseline that disagrees with the disk makes this
+/// process's next save call that entity contested and refuse it by name, which
+/// is exactly right when another process has taken the file over. Adopting the
+/// new content as our own instead would let a long-lived `workctl loop` render
+/// its in-memory version straight over the commit that displaced it, without a
+/// word.
 fn rollback(
     store: &Path,
     change: &Changes,
+    desired: &BTreeMap<PathBuf, String>,
     before: &Inspection,
     state: &mut StoreState,
     failure: String,
 ) -> String {
+    // Things that went wrong while undoing, and things that were deliberately
+    // not undone. They read very differently to a human and they must not be
+    // pooled: the first says the store may need a hand, the second says the
+    // store is fine and somebody else got there first.
     let mut trouble = Vec::new();
+    let mut overtaken = Vec::new();
+    let branch_now = branch_blobs(store, change.touched());
 
     for relative in change.touched() {
         let path = store.join(relative);
-        match before.prior.get(relative) {
-            Some(Some(text)) => match write_atomically(&path, text) {
-                Ok(()) => {
-                    state.baseline.insert(relative.clone(), text.clone());
-                }
-                Err(e) => trouble.push(e),
-            },
-            Some(None) => {
-                state.baseline.remove(relative);
-                if let Err(e) = std::fs::remove_file(&path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        trouble.push(format!("could not remove {}: {}", path.display(), e));
-                    }
-                }
-            }
+        let Some(prior) = before.prior.get(relative) else {
             // Unreachable: the inspection reads every path in the change set
             // this rollback is undoing. If it ever happens, not knowing what
             // was in a file is the one state in which touching it is worse
             // than leaving it, so say so and leave it.
-            None => trouble.push(format!(
+            trouble.push(format!(
                 "{} was written by this save and nothing recorded what it held \
                  beforehand, so it has been left exactly as it is",
                 path.display()
-            )),
+            ));
+            continue;
+        };
+        match prior {
+            Some(text) => state.baseline.insert(relative.clone(), text.clone()),
+            None => state.baseline.remove(relative),
+        };
+
+        // What this save left on this path: the projected bytes for a write,
+        // nothing at all for a delete.
+        let ours = desired.get(relative).cloned();
+        let on_disk = std::fs::read_to_string(&path).ok();
+        // Arm 1. Either our write never reached this path — `apply` can fail
+        // part way through the set — or somebody has already put it back.
+        // Nothing to undo, and nothing to say about it.
+        if on_disk == *prior {
+            continue;
+        }
+        if on_disk != ours {
+            overtaken.push(format!(
+                "{} no longer holds what this save wrote, so another forgectl or workctl \
+                 process has written it since — it has been left exactly as it is",
+                path.display()
+            ));
+            continue;
+        }
+
+        let moved = branch_now.get(relative) != before.branch.get(relative);
+        // What goes back, and — for the two arms where the answer is not
+        // simply "what we found" — the line the report owes the human. The
+        // note is held rather than pushed so that it is only ever said once
+        // the file actually holds what it claims to.
+        let (restore, note) = if !moved {
+            (prior.clone(), None)
+        } else if branch_now.contains_key(relative) {
+            match branch_content(store, relative) {
+                Some(text) => (
+                    Some(text),
+                    Some(format!(
+                        "{} was committed to the plan branch by another process while this \
+                         save was running, so the checkout has been put back to the \
+                         branch's copy of it rather than to the bytes this save found",
+                        path.display()
+                    )),
+                ),
+                None => {
+                    trouble.push(format!(
+                        "{} was committed to the plan branch by another process while this \
+                         save was running and that copy could not be read back, so the file \
+                         has been left holding what this save wrote",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            (
+                None,
+                Some(format!(
+                    "{} was removed from the plan branch by another process while this save \
+                     was running, so it has been removed from the checkout to match rather \
+                     than put back",
+                    path.display()
+                )),
+            )
+        };
+
+        let failed = match restore {
+            Some(text) => write_atomically(&path, &text).err(),
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(format!("could not remove {}: {}", path.display(), e)),
+            },
+        };
+        match failed {
+            Some(e) => trouble.push(e),
+            None => overtaken.extend(note),
         }
     }
-    if trouble.is_empty() {
-        return format!(
-            "{}\nNothing was left behind: every file this save wrote has been put back \
-             the way it was.",
-            failure
-        );
+
+    let mut report = failure;
+    if !overtaken.is_empty() {
+        report.push_str(&format!(
+            "\nAnother process reached some of the files this save wrote before the undo \
+             did, so the undo deferred to it:\n{}",
+            overtaken.join("\n")
+        ));
     }
-    format!(
-        "{}\nWorse, undoing it did not fully work either, so {} may hold files this save \
+    if trouble.is_empty() {
+        report.push_str(if overtaken.is_empty() {
+            "\nNothing was left behind: every file this save wrote has been put back the \
+             way it was."
+        } else {
+            "\nEverything else this save wrote has been put back the way it was."
+        });
+        return report;
+    }
+    report.push_str(&format!(
+        "\nWorse, undoing it did not fully work either, so {} may hold files this save \
          wrote:\n{}",
-        failure,
         store.display(),
         trouble.join("\n")
-    )
+    ));
+    report
 }
 
 /// The commit's subject, built from this process's own argv.
@@ -4522,6 +4733,281 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Everything a save does between reading the store and calling
+    /// [`rollback`], performed exactly as `save` performs it, so that a test
+    /// can put a concurrent event in the middle of it.
+    ///
+    /// The alternative is to reach the same states through `Database::save`,
+    /// and for two of the four arms below there is no way to do that from
+    /// outside: they need another process to act *between* this save's write
+    /// and its failure, a window that is a millisecond wide and has no seam a
+    /// test can hold open. What is simulated here is only the timing; every
+    /// byte, file and git object involved is real, and the sequence is the
+    /// one `save` runs, in order.
+    struct HalfDoneSave {
+        desired: BTreeMap<PathBuf, String>,
+        change: Changes,
+        before: Inspection,
+    }
+
+    impl HalfDoneSave {
+        /// Render `db`, work out what changed, inspect the paths and put the
+        /// projection on disk — stopping where `write_and_commit` would go on
+        /// to the sidecars and the commit.
+        fn upto_the_commit(store: &Path, db: &Database, state: &mut StoreState) -> Self {
+            let desired = schema::render(db, &completion_dates(store, db, state))
+                .expect("the projection must render");
+            let change = Changes::between(&state.baseline, &desired);
+            let before = Inspection::of(&change, store, &state.baseline);
+            assert!(
+                before.contested.is_empty(),
+                "this fixture is for uncontested paths; the contest guard is tested elsewhere"
+            );
+            change
+                .apply(store, &desired, state)
+                .expect("the projection must reach the disk");
+            HalfDoneSave {
+                desired,
+                change,
+                before,
+            }
+        }
+
+        /// The undo, with the failure a real commit would have reported.
+        fn rolled_back(&self, store: &Path, state: &mut StoreState) -> String {
+            rollback(
+                store,
+                &self.change,
+                &self.desired,
+                &self.before,
+                state,
+                "the plan commit failed".to_string(),
+            )
+        }
+    }
+
+    /// Move `relative` on the plan branch — to `text`, or out of the tree
+    /// entirely — without touching the working file, and without needing the
+    /// branch's ref lock.
+    ///
+    /// This is what another forgectl process looks like from the outside at
+    /// the moment its commit lands: the branch has moved, the checkout has not
+    /// caught up yet. It writes the loose ref by hand rather than calling
+    /// `update-ref` so that it works even while a test is holding
+    /// `refs/heads/plan.lock` to keep somebody else's commit from succeeding —
+    /// which is exactly the situation
+    /// `a_failed_save_does_not_delete_a_file_another_process_committed` needs.
+    fn another_process_commits(store: &Path, relative: &str, text: Option<&str>) -> String {
+        let tip = git::output(store, &["rev-parse", "HEAD"]).expect("the branch must have a tip");
+        match text {
+            Some(text) => {
+                // `hash-object` reads a file rather than stdin, because the
+                // shim gives every git it spawns `/dev/null` for stdin.
+                let scratch = store.join(".another-process");
+                std::fs::write(&scratch, text).unwrap();
+                let blob = git::output(store, &["hash-object", "-w", "--", ".another-process"])
+                    .expect("the blob must be writable");
+                std::fs::remove_file(&scratch).unwrap();
+                git::output(
+                    store,
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("100644,{blob},{relative}"),
+                    ],
+                )
+                .expect("the index must take the blob");
+            }
+            None => {
+                git::output(store, &["update-index", "--force-remove", "--", relative])
+                    .expect("the index must drop the path");
+            }
+        }
+        let tree = git::output(store, &["write-tree"]).expect("the tree must be writable");
+        let commit = git::output(
+            store,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &tip,
+                "-m",
+                "another process gets there first",
+            ],
+        )
+        .expect("the commit must be writable");
+        std::fs::write(
+            paths::bare_dir(store).join("refs/heads/plan"),
+            format!("{commit}\n"),
+        )
+        .expect("the branch must be movable");
+        commit
+    }
+
+    /// A rollback must not revert a file another process has taken over.
+    ///
+    /// The window is real and small: this save read the path, wrote it, and
+    /// then failed — and in between, somebody else wrote it too. Their bytes
+    /// are on disk now. Putting *our* remembered version back over them is not
+    /// an undo of our work, it is a silent revert of theirs, and the message
+    /// underneath used to call it "nothing was left behind". Three concurrent
+    /// `set-handoff` commands on one feature ended with two processes
+    /// reporting clean success and the final value on disk being neither of
+    /// theirs but a third process's rollback bytes.
+    #[test]
+    fn a_rollback_leaves_a_file_another_process_has_rewritten_alone() {
+        let _guard = lock_process_env();
+        let root = save_scratch("rollback-defers-on-disk");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("x"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let (mut db, mut state) = load(&store).expect("the store must load");
+        db.get_feature_mut("x").unwrap().problem = "ours".to_string();
+        let half = HalfDoneSave::upto_the_commit(&store, &db, &mut state);
+
+        // Another process, writing the same path after we did.
+        let theirs = std::fs::read_to_string(store.join("features/x.yaml"))
+            .unwrap()
+            .replace("problem: 'ours'", "problem: 'theirs'");
+        put(&store, "features/x.yaml", &theirs);
+
+        let report = half.rolled_back(&store, &mut state);
+
+        assert_eq!(
+            std::fs::read_to_string(store.join("features/x.yaml")).unwrap(),
+            theirs,
+            "the rollback reverted another process's write"
+        );
+        assert!(
+            report.contains("no longer holds what this save wrote"),
+            "the rollback must say which file it left alone: {report}"
+        );
+        assert!(
+            !report.contains("Nothing was left behind"),
+            "the rollback claimed an undo it did not do: {report}"
+        );
+        assert_eq!(
+            Database::load(&store).unwrap().features["x"].problem,
+            "theirs"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A rollback must not write over a commit that has already landed.
+    ///
+    /// Same window as above, one step further along: the other process wrote
+    /// *and committed* — and then our disk write landed on top of theirs, so
+    /// by content the file is still ours to undo. Restoring what we found
+    /// would leave the checkout holding one thing and `refs/heads/plan`
+    /// another, for ever: no later save reconciles them, because every save
+    /// diffs its projection against what it read from *disk* and never against
+    /// the branch, and the documented recovery — delete the checkout,
+    /// re-attach it from the bare repo — then resolves it in the branch's
+    /// favour, resurrecting a value the user was told had been rolled back.
+    ///
+    /// So the branch wins, and it is allowed to win only because the bytes
+    /// being replaced are provably this save's own write. Compare
+    /// `a_rollback_restores_the_disk_not_the_last_commit`, where the branch
+    /// also disagrees with `prior` — because a human has an uncommitted edit
+    /// in the checkout — and the branch must emphatically *not* win. What
+    /// tells the two apart is a before-and-after of the branch's own blob,
+    /// which is why [`Inspection`] records it.
+    #[test]
+    fn a_rollback_defers_to_a_commit_that_landed_while_it_ran() {
+        let _guard = lock_process_env();
+        let root = save_scratch("rollback-defers-to-branch");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("x"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+        let committed = std::fs::read_to_string(store.join("features/x.yaml")).unwrap();
+
+        let (mut db, mut state) = load(&store).expect("the store must load");
+        db.get_feature_mut("x").unwrap().problem = "ours".to_string();
+        let half = HalfDoneSave::upto_the_commit(&store, &db, &mut state);
+
+        // Another process commits its own version of the same file. Our write
+        // is still the one on disk, so by content the file is ours.
+        let theirs = committed.replace("problem: 'the problem with x'", "problem: 'theirs'");
+        another_process_commits(&store, "features/x.yaml", Some(&theirs));
+
+        let report = half.rolled_back(&store, &mut state);
+
+        assert_eq!(
+            std::fs::read_to_string(store.join("features/x.yaml")).unwrap(),
+            theirs,
+            "the checkout was left disagreeing with the plan branch"
+        );
+        assert!(
+            report.contains("was committed to the plan branch by another process"),
+            "the rollback must say it deferred to the branch: {report}"
+        );
+        assert!(
+            !report.contains("Nothing was left behind"),
+            "the rollback claimed an undo it did not do: {report}"
+        );
+
+        // And the next save from this same database is refused for that
+        // entity rather than quietly rendering our version over theirs.
+        db.get_feature_mut("x").unwrap().problem = "ours again".to_string();
+        let err = crate::plan::save(&store, &db, &mut state)
+            .expect_err("the entity another process took over must be contested");
+        assert!(
+            err.contains("features/x.yaml"),
+            "the refusal must name the file: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same rule when the other process's commit *removed* the file: the
+    /// checkout follows the branch rather than resurrecting a path the branch
+    /// no longer has.
+    ///
+    /// This is the archive move seen from the losing side — another process
+    /// archived the entity, so `features/x.yaml` is gone from the branch and
+    /// its content lives under `archive/`. Putting the file back here would
+    /// leave the same id in two places at once, which is precisely the state
+    /// `Changes::minus_contested` exists to prevent on the way in.
+    #[test]
+    fn a_rollback_follows_the_branch_when_another_process_removed_the_file() {
+        let _guard = lock_process_env();
+        let root = save_scratch("rollback-follows-a-removal");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("x"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let (mut db, mut state) = load(&store).expect("the store must load");
+        db.get_feature_mut("x").unwrap().problem = "ours".to_string();
+        let half = HalfDoneSave::upto_the_commit(&store, &db, &mut state);
+
+        another_process_commits(&store, "features/x.yaml", None);
+
+        let report = half.rolled_back(&store, &mut state);
+
+        assert!(
+            !store.join("features/x.yaml").exists(),
+            "the rollback put back a file the branch no longer has"
+        );
+        assert!(
+            report.contains("was removed from the plan branch by another process"),
+            "the rollback must say why the file is gone: {report}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A rollback does not touch the checkout's index, because a human's
     /// staging lives there and none of this save's does.
     ///
@@ -4576,6 +5062,166 @@ mod tests {
             std::fs::read_to_string(store.join("features/a.yaml")).unwrap(),
             committed,
             "the working file must still be back the way this save found it"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The environment variable that turns a re-run of this test binary into
+    /// the save that loses. See
+    /// [`a_failed_save_does_not_delete_a_file_another_process_committed`].
+    const OVERTAKEN_SAVE: &str = "FORGECTL_TEST_OVERTAKEN_SAVE";
+
+    /// A save that fails must not delete the file another process just
+    /// committed — in a real process, against a real branch.
+    ///
+    /// This is the shape the reviewer reproduced ten times out of ten: four
+    /// concurrent `fctl add-feature dup`, every round ending with
+    /// `features/dup.yaml` absent from both the working tree and the ledger
+    /// while an average of 1.7 of the four processes printed "Added feature
+    /// dup" and exited 0. The mechanism is `prior[features/dup.yaml] = None` —
+    /// this save's inspection ran before the winner's write, so as far as it
+    /// knows it created that file out of nothing — and a rollback that
+    /// believed it therefore called `remove_file` on the winner's committed
+    /// work. The branch kept the file, the checkout lost it, `git status`
+    /// showed ` D` for ever, and re-attaching the checkout from the bare
+    /// repo — the documented recovery — could as easily settle it the
+    /// checkout's way, at which point a live feature is gone from the ledger
+    /// permanently.
+    ///
+    /// The choreography is the fiddly part, and every piece of it is load
+    /// bearing:
+    ///
+    /// - The child is a real process, because that is the shape this has in
+    ///   the field, and because the two saves must genuinely overlap: the
+    ///   child's inspection has to run before the branch moves and its
+    ///   rollback after.
+    /// - `refs/heads/plan.lock` is planted *before* the child starts, with
+    ///   `core.filesRefLockTimeout` set high, so the child cannot possibly
+    ///   commit before this test has had its turn — it parks in `update-ref`
+    ///   waiting for a lock that is never released.
+    /// - The parent waits for `features/dup.yaml` to appear, which is the one
+    ///   externally visible signal that the child is past its inspection and
+    ///   its write.
+    /// - The winner's commit moves the branch by writing the loose ref
+    ///   directly, because the ref lock is deliberately still held.
+    /// - `core.filesRefLockTimeout` then drops to zero so the child's rebuilt
+    ///   second attempt fails at once instead of waiting again.
+    ///
+    /// The winner's file content differs from the child's on purpose, twice
+    /// over: it proves the checkout ends up holding the *branch's* bytes
+    /// rather than merely surviving, and it keeps the child's second attempt
+    /// from noticing that the branch already holds its exact tree and
+    /// reporting success.
+    #[test]
+    fn a_failed_save_does_not_delete_a_file_another_process_committed() {
+        // Child mode: the save that loses. It must fail — its commit is
+        // blocked — and it must fail honestly.
+        if let Ok(store) = std::env::var(OVERTAKEN_SAVE) {
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.add_feature(feature("dup"));
+            db.default_branch = NO_TRUNK.to_string();
+
+            let go = store.with_extension("go");
+            for _ in 0..2_000 {
+                if go.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            let err = db
+                .save(&store)
+                .expect_err("the child's commit is blocked and its save must fail");
+            assert!(
+                err.contains("was committed to the plan branch by another process"),
+                "the rollback must report what it deferred to: {err}"
+            );
+            assert!(
+                !err.contains("Nothing was left behind"),
+                "the rollback claimed an undo it did not do: {err}"
+            );
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("overtaken-rollback");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("seed"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        // Park the child's commit rather than failing it outright, so that
+        // this test owns the moment the branch moves.
+        git::output(&store, &["config", "core.filesRefLockTimeout", "2000"])
+            .expect("the store's config must be writable");
+        refuse_every_commit(&store);
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let child = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "plan::tests::a_failed_save_does_not_delete_a_file_another_process_committed",
+                "--test-threads",
+                "1",
+            ])
+            .env(OVERTAKEN_SAVE, store.to_str().unwrap())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test binary must be re-runnable");
+        std::fs::write(store.with_extension("go"), "").unwrap();
+
+        // The child's projection reaching the disk is the signal that its
+        // inspection is behind it and its commit is ahead of it.
+        let written = store.join("features/dup.yaml");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+        while !written.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never wrote its feature file"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let theirs = std::fs::read_to_string(&written)
+            .unwrap()
+            .replace("the problem with dup", "the winner got here first");
+        another_process_commits(&store, "features/dup.yaml", Some(&theirs));
+        git::output(&store, &["config", "core.filesRefLockTimeout", "0"])
+            .expect("the store's config must be writable");
+
+        let out = child.wait_with_output().expect("a child must be waitable");
+        allow_commits_again(&store);
+        assert!(
+            out.status.success(),
+            "the losing save did not behave:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            theirs,
+            "the failed save deleted or reverted the file the winner committed"
+        );
+        assert_eq!(
+            porcelain(&store),
+            "",
+            "the checkout must agree with the branch afterwards"
+        );
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(
+            back.features["dup"].problem, "the winner got here first",
+            "the winner's feature is not the one the ledger holds"
+        );
+        assert!(
+            back.features.contains_key("seed"),
+            "the seed feature was lost as well"
         );
 
         let _ = std::fs::remove_dir_all(&root);
