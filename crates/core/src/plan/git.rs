@@ -25,6 +25,34 @@ use std::cell::Cell;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The environment variables git reads *instead of* obeying `-C <dir>`.
+///
+/// Every one of these is stronger than the directory we point git at, and
+/// every one of them is set for us, without asking, by the ordinary ways a
+/// forgectl command gets run: a `pre-commit`/`post-commit` hook, `git rebase
+/// -x`, `git bisect run`, `git filter-branch`, an agent driven from a
+/// `commit-msg` hook. Inheriting them turned `git -C <store> add` into an
+/// operation on the **code** repository: the reviewer ran one `fctl set-risk`
+/// with `GIT_DIR`/`GIT_INDEX_FILE` pointing at a code repo — exactly what a
+/// hook provides — and the code repo gained a commit named after an fctl
+/// command and was left holding a plan path it believed it tracked and could
+/// not find, while the plan store kept the write and never got the commit.
+/// Exit code 0, no diagnostic, and nothing in the plan store's own state
+/// hinting that its history had gone somewhere else.
+///
+/// So the shim clears all six before every spawn, and `-C <dir>` becomes
+/// authoritative. This is deliberately *not* done in `forge-git`: that crate's
+/// calls are meant to see the caller's repository, ambient environment
+/// included.
+const INHERITED_REPOSITORY_ENV: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 thread_local! {
     /// How many `git` processes this thread has spawned against a plan store.
     ///
@@ -71,9 +99,28 @@ pub struct GitOutput {
 /// back as `ok: false` with the spawn failure in `stderr`, so callers have one
 /// shape to handle rather than two.
 pub fn run(dir: &Path, args: &[&str]) -> GitOutput {
+    run_with_index(dir, None, args)
+}
+
+/// [`run`], with the index git should use named explicitly.
+///
+/// `Some(path)` sets `GIT_INDEX_FILE` for this one call — the per-save private
+/// index the save path stages into. See [`crate::plan`]'s `commit` for why a
+/// save never touches the checkout's shared index.
+///
+/// The variable is set *after* the inherited environment is cleared, so an
+/// ambient `GIT_INDEX_FILE` cannot survive into a call that wanted its own,
+/// and cannot leak into a call that wanted the checkout's.
+pub fn run_with_index(dir: &Path, index: Option<&Path>, args: &[&str]) -> GitOutput {
     SPAWNS.with(|c| c.set(c.get() + 1));
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
+    for name in INHERITED_REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -101,7 +148,17 @@ pub fn run(dir: &Path, args: &[&str]) -> GitOutput {
 /// "which of the eight commands broke, and what did git say" is the entire
 /// content of a useful report.
 pub fn output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let result = run(dir, args);
+    output_with_index(dir, None, args)
+}
+
+/// [`output`], with the index git should use named explicitly. See
+/// [`run_with_index`].
+pub fn output_with_index(
+    dir: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+) -> Result<String, String> {
+    let result = run_with_index(dir, index, args);
     if result.ok {
         return Ok(result.stdout.trim().to_string());
     }
@@ -124,9 +181,10 @@ pub fn output(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Whether `git -C <dir> <args...>` exits 0, ignoring what it printed.
 ///
-/// For the plumbing whose whole answer *is* the exit code — `diff --cached
-/// --quiet` on the save path being the one that matters, since exit 0 there
-/// means "nothing is staged" and must never read as a failure.
+/// For the plumbing whose whole answer *is* the exit code — `rev-parse
+/// --verify --quiet <ref>` on the bootstrap path being the one that matters,
+/// since a ref that does not resolve is a state to branch on rather than a
+/// failure to report.
 pub fn succeeds(dir: &Path, args: &[&str]) -> bool {
     run(dir, args).ok
 }
@@ -201,6 +259,50 @@ mod tests {
         let before = spawn_count();
         let _ = arg(Path::new("/tmp/plain"));
         assert_eq!(spawn_count(), before);
+    }
+
+    /// `-C <dir>` is not enough on its own, and the environment that proves it
+    /// is the one a git hook hands us.
+    ///
+    /// `GIT_DIR` and friends override `-C`, so a forgectl mutation run from a
+    /// `post-commit` hook, a `git rebase -x` or a `git bisect run` used to
+    /// stage and commit the *plan store's* files into the **code**
+    /// repository — leaving that repo with a commit named after an fctl
+    /// command and a plan path it believed it tracked and could not find, and
+    /// leaving the plan store's own change written but never committed. Exit
+    /// code 0, no diagnostic.
+    ///
+    /// The assertion is deliberately about `--absolute-git-dir` rather than
+    /// about any forgectl behaviour: it is the shortest question that has a
+    /// different answer before and after, and it is the exact question every
+    /// other call in this module implicitly asks.
+    #[test]
+    fn an_inherited_git_dir_cannot_redirect_a_call() {
+        let _guard = crate::plan::test_support::lock_process_env();
+        let root = std::env::temp_dir().join("forgectl-plan-git-shim-env");
+        let _ = std::fs::remove_dir_all(&root);
+        let aimed_at = root.join("aimed-at");
+        let inherited = root.join("inherited");
+        for dir in [&aimed_at, &inherited] {
+            std::fs::create_dir_all(dir).unwrap();
+            output(dir, &["init", "-q", "."]).unwrap();
+        }
+
+        std::env::set_var("GIT_DIR", inherited.join(".git"));
+        std::env::set_var("GIT_WORK_TREE", &inherited);
+        std::env::set_var("GIT_INDEX_FILE", inherited.join(".git/index"));
+        let answered = output(&aimed_at, &["rev-parse", "--absolute-git-dir"]);
+        std::env::remove_var("GIT_DIR");
+        std::env::remove_var("GIT_WORK_TREE");
+        std::env::remove_var("GIT_INDEX_FILE");
+
+        let answered = answered.expect("rev-parse must work in a repository");
+        assert!(
+            answered.starts_with(aimed_at.to_str().unwrap()),
+            "`-C` was overridden by the inherited environment: {answered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
