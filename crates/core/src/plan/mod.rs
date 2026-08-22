@@ -636,6 +636,20 @@ fn now_secs() -> u64 {
 /// that renders a subject truncate somewhere; 72 is where they agree.
 const SUBJECT_LIMIT: usize = 72;
 
+/// The longest the argv echoed into a commit body may be.
+///
+/// A bound rather than a taste: the body is the value of a single `-m`
+/// argument, and one `exec` argument over `MAX_ARG_STRLEN` — 128 KiB on Linux
+/// — fails the whole `git commit` with `E2BIG`. 4 KiB is far under that and
+/// far over any command a human types, so the cap is invisible in practice and
+/// the failure it prevents is total. See [`body_of`].
+const BODY_LIMIT: usize = 4_096;
+
+/// The flag every forgectl process uses to hand the store to the next one, and
+/// the one thing a commit subject is better off not repeating. See
+/// [`subject_of`].
+const STORE_FLAG: &str = "--db";
+
 /// Write a whole plan store.
 ///
 /// `Database::save` is a delegation to this, and the shape of it is the one
@@ -1268,24 +1282,45 @@ fn rollback(
 /// The result is a plan history a human can read without cross-referencing
 /// anything, and it costs no plumbing anywhere else — no caller passes a
 /// message down, so no caller changes.
-///
-/// Control characters are flattened to spaces because an argument may hold
-/// one and a subject with a newline in it is two subjects to git.
 fn commit_subject() -> String {
-    let mut words: Vec<String> = Vec::new();
-    for (position, argument) in std::env::args().enumerate() {
-        // argv[0] is a path; its last component is the name a human knows.
-        words.push(if position == 0 {
-            Path::new(&argument)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("forgectl")
-                .to_string()
-        } else {
-            argument
-        });
-    }
-    let line = printable(&words.join(" "));
+    subject_of(std::env::args())
+}
+
+/// The commit's body: the argv, and the format version so a future reader of
+/// this history knows which writer wrote it without opening a file.
+fn commit_body() -> String {
+    body_of(std::env::args())
+}
+
+/// [`commit_subject`] over any argv, so that the rules below can be stated as
+/// tests rather than as claims.
+///
+/// Two things are dropped, and only two:
+///
+/// - **argv[0]'s directory.** `/home/l/superfield/ctl/target/debug/fctl` is
+///   the same tool as `fctl` and forty characters more of it.
+/// - **`--db <store>` and `--db=<store>`.** This is the one that made the
+///   subject useless. Every hand-off between forgectl processes passes the
+///   store explicitly — all six of workctl's subprocess boundaries, the
+///   supervisor spawn, and `fctl shell`, which re-injects `--db <path>` in
+///   front of every line a human types — so an absolute store path sat between
+///   the binary's name and the subcommand, and 72 characters ran out inside it.
+///   `git log --oneline` on a store driven that way was a wall of identical
+///   lines reading `fctl --db /tmp/claude-1003/-drive2-home-lucas-superfie`,
+///   with the actual command never visible. The store is not worth naming in a
+///   commit *to that store* in any case; it stays in the body, where the width
+///   is not the scarce thing.
+///
+/// The flag is matched positionally rather than parsed, because this module
+/// cannot see the CLI's clap definition. `--db` is a global flag that always
+/// takes a value, so "drop it and the word after it" agrees with clap
+/// everywhere except behind a `--` terminator — where the cost is one
+/// cosmetically shortened subject, and never a wrong file written.
+///
+/// Control characters are flattened to spaces because an argument may hold one
+/// and a subject with a newline in it is two subjects to git.
+fn subject_of(argv: impl IntoIterator<Item = String>) -> String {
+    let line = printable(&meaningful_argv(argv).join(" "));
     let subject: String = line.trim().chars().take(SUBJECT_LIMIT).collect();
     let subject = subject.trim_end().to_string();
     if subject.is_empty() {
@@ -1294,16 +1329,63 @@ fn commit_subject() -> String {
     subject
 }
 
-/// The commit's body: the argv in full, since the subject is truncated, and
-/// the format version, so a future reader of this history knows which reader
-/// wrote it without opening a file.
-fn commit_body() -> String {
-    let argv: Vec<String> = std::env::args().map(|a| printable(&a)).collect();
-    format!(
-        "{}\n\nPlan-Format: {}",
-        argv.join(" "),
-        schema::PLAN_FORMAT_VERSION
-    )
+/// This process's argv with the noise taken out: argv[0] reduced to the name a
+/// human knows it by, and the store-naming flag removed with its value.
+fn meaningful_argv(argv: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut skip_next = false;
+    for (position, argument) in argv.into_iter().enumerate() {
+        if position == 0 {
+            // argv[0] is a path; its last component is the name a human knows.
+            words.push(
+                Path::new(&argument)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("forgectl")
+                    .to_string(),
+            );
+            continue;
+        }
+        if std::mem::replace(&mut skip_next, false) {
+            continue;
+        }
+        if argument == STORE_FLAG {
+            skip_next = true;
+            continue;
+        }
+        if argument.starts_with(&format!("{STORE_FLAG}=")) {
+            continue;
+        }
+        words.push(argument);
+    }
+    words
+}
+
+/// [`commit_body`] over any argv.
+///
+/// The body carries the argv *in full* — the store path included, since the
+/// subject no longer names it and "which store, from which directory" is the
+/// question a forensic reader of this history actually has — but bounded, and
+/// the bound is not tidiness. A single `exec` argument over Linux's
+/// `MAX_ARG_STRLEN` (128 KiB) fails with `E2BIG`, and the body is one
+/// argument: `-m <the whole argv>`. Three `--criterion` values of 60,000
+/// characters each are individually far under the limit, so `fctl` itself
+/// starts happily, and their concatenation is over it — so `git commit` failed,
+/// the save rolled back, and a change every layer above had accepted was lost
+/// at the last step. `fctl add-feature` takes a whole problem statement as an
+/// argv value, so this is reachable by typing, not only by fuzzing.
+///
+/// Truncation is at a character boundary and is announced, because a body that
+/// silently ends mid-word reads as a corrupted commit rather than as a long
+/// command. The `Plan-Format` trailer is appended after the cap, never inside
+/// it: it is the one part of this message another program may one day read.
+fn body_of(argv: impl IntoIterator<Item = String>) -> String {
+    let joined = printable(&argv.into_iter().collect::<Vec<_>>().join(" "));
+    let mut body: String = joined.chars().take(BODY_LIMIT).collect();
+    if body.chars().count() < joined.chars().count() {
+        body.push_str(" … (argv truncated)");
+    }
+    format!("{}\n\nPlan-Format: {}", body, schema::PLAN_FORMAT_VERSION)
 }
 
 fn printable(text: &str) -> String {
@@ -3426,6 +3508,129 @@ mod tests {
             before,
             "neither save touched a plan file, so neither may commit"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The subject has to name the command, and under a `--db` hand-off it
+    /// named a path instead.
+    ///
+    /// Every boundary between forgectl processes passes the store explicitly,
+    /// and `fctl shell` re-injects `--db <path>` in front of every line a human
+    /// types, so an absolute path sat between the binary's name and the
+    /// subcommand and 72 characters ran out inside it. `git log --oneline` on
+    /// such a store was a wall of identical lines with the actual command never
+    /// visible on any of them.
+    #[test]
+    fn the_commit_subject_names_the_command_not_the_store() {
+        let argv = |extra: &[&str]| -> Vec<String> {
+            let mut v = vec!["/home/l/superfield/ctl/target/debug/fctl".to_string()];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let store = "/tmp/claude-1003/-drive2-home-lucas-superfield-ctl/9152fa1a/scratch.plan";
+
+        assert_eq!(
+            subject_of(argv(&["--db", store, "set-risk", "plan-write-lock", "9"])),
+            "fctl set-risk plan-write-lock 9",
+            "the subcommand must survive the store path"
+        );
+        assert_eq!(
+            subject_of(argv(&[
+                &format!("--db={store}"),
+                "merge-feature",
+                "plan-file-format"
+            ])),
+            "fctl merge-feature plan-file-format",
+            "the `--db=<path>` spelling must be dropped too"
+        );
+        // `--db` is global, so clap accepts it after the subcommand as well.
+        assert_eq!(
+            subject_of(argv(&["import", "ledger-v12.json", "--db", store])),
+            "fctl import ledger-v12.json"
+        );
+        // And a command that never mentions a store is unchanged.
+        assert_eq!(
+            subject_of(argv(&["bump", "plan-file-format"])),
+            "fctl bump plan-file-format"
+        );
+
+        // The body is where the store still gets named: the subject dropped it
+        // to buy width, not to hide it.
+        let body = body_of(argv(&["--db", store, "set-risk", "plan-write-lock", "9"]));
+        assert!(
+            body.contains(store),
+            "the body must still name the store: {body}"
+        );
+    }
+
+    /// A body big enough to fail `execve` must not be built.
+    ///
+    /// The body is the value of a single `-m` argument, and one argument over
+    /// Linux's `MAX_ARG_STRLEN` (128 KiB) fails the whole `git commit` with
+    /// `E2BIG` — so three `--criterion` values of 60,000 characters each, every
+    /// one of them individually acceptable to `fctl` and to `exec`, together
+    /// killed the commit, rolled the save back and lost a change every layer
+    /// above had already accepted. `fctl add-feature` takes a whole problem
+    /// statement as an argv value, so this is reachable by typing.
+    ///
+    /// The second half of the test is the one that would have caught it: it
+    /// hands the body to a real `git commit`, which is the thing that used to
+    /// refuse it.
+    #[test]
+    fn a_commit_body_too_big_for_exec_is_never_built() {
+        let _guard = lock_process_env();
+        let root = save_scratch("huge-argv");
+        let store = root.join("proj.plan");
+
+        let criterion = "c".repeat(60_000);
+        let argv: Vec<String> = vec![
+            "/usr/local/bin/fctl".to_string(),
+            "--db".to_string(),
+            store.display().to_string(),
+            "set-criteria".to_string(),
+            "plan-write-lock".to_string(),
+            "--criterion".to_string(),
+            criterion.clone(),
+            "--criterion".to_string(),
+            criterion.clone(),
+            "--criterion".to_string(),
+            criterion,
+        ];
+
+        let body = body_of(argv.clone());
+        assert!(
+            body.len() < 8 * 1024,
+            "the body must be bounded, and it is {} bytes",
+            body.len()
+        );
+        assert!(
+            body.contains("(argv truncated)"),
+            "a truncated body must say so: {}",
+            &body[..200.min(body.len())]
+        );
+        assert!(
+            body.ends_with(&format!("Plan-Format: {}", schema::PLAN_FORMAT_VERSION)),
+            "the trailer must survive the cap: {}",
+            &body[body.len().saturating_sub(80)..]
+        );
+        assert!(
+            body.starts_with("/usr/local/bin/fctl --db"),
+            "what is kept must be the beginning of the command, not its tail"
+        );
+
+        // And git itself must take it. This is the half that fails on the
+        // uncapped body, with `Argument list too long (os error 7)`.
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.save(&store).expect("the first save creates the store");
+        put(&store, "features/a.yaml", "format_version: 1\nid: \"a\"\n");
+        git::output(&store, &["add", "-A", "--", "features/a.yaml"]).expect("staging must work");
+        git::output(
+            &store,
+            &["commit", "-q", "-m", &subject_of(argv), "-m", &body],
+        )
+        .expect("git must accept a bounded body");
 
         let _ = std::fs::remove_dir_all(&root);
     }
