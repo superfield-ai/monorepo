@@ -10,13 +10,13 @@ These tools are low-level and unopinionated about workflow — closer to `git` o
 
 forgectl can be driven two ways. Pair it with `workctl` below for an unattended agent loop, or skip workctl entirely and drive it from an interactive Claude Code session via [`claude-plugin/forgectl`](claude-plugin/forgectl) — a plugin that makes forgectl the repo's task-planning source of truth, replacing GitHub-style project management, PR merges, and CI review with `fctl` commands Claude runs itself.
 
-See [`architecture.md`](architecture.md) for the full design.
+See [`docs/architecture.md`](docs/architecture.md) for the full design.
 
 ## workctl
 
 **workctl** is the headless-agent harness built on forgectl's data model — it drives inference by spawning headless agent CLIs (Claude Code, Codex, or another registered vendor) as subprocesses. It owns flows (scripted, repeatable procedures), vendor/model routing and failover, and sandboxing. Where forgectl answers "what should be worked on next?", workctl answers "what prompt do I send the agent now, and what do I do with its response?"
 
-It runs standalone as a flow/vendor runner, or paired with forgectl for unattended, end-to-end automation (`workctl work` / `workctl loop`). See [Usage modes](architecture.md#usage-modes) for details.
+It runs standalone as a flow/vendor runner, or paired with forgectl for unattended, end-to-end automation (`workctl work` / `workctl loop`). See [Usage modes](docs/architecture.md#usage-modes) for details.
 
 ## contextctl (coming soon)
 
