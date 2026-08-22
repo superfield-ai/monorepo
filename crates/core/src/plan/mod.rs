@@ -1417,6 +1417,31 @@ fn completion_dates(store: &Path, db: &Database, state: &StoreState) -> schema::
             .insert(id.clone(), resolver.resolve(id, feature, state));
     }
 
+    // Said once, after the loop, and only about features that were merged: a
+    // date nothing could establish is a date this save is about to invent, and
+    // the archived file it writes pins it forever. A silent guess is the one
+    // outcome a migration must not have.
+    if !resolver.guessed.is_empty() {
+        eprintln!(
+            "No merge date could be found for {}, so {} being filed under a fallback \
+             date — and an archived file keeps the date it was filed under, so this \
+             is the date {} will have from now on. Merge dates live in the code \
+             repository; run this from inside it, or point --db at the store beside \
+             it, if these should be filed under the month they actually shipped in.",
+            resolver.guessed.join(", "),
+            if resolver.guessed.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            if resolver.guessed.len() == 1 {
+                "it"
+            } else {
+                "they"
+            },
+        );
+    }
+
     let ids: Vec<&String> = db.groups.keys().collect();
     for id in ids {
         if let Some(at) = group_completion(db, id, &dates) {
@@ -1511,7 +1536,13 @@ struct Dates<'a> {
     /// yet"; the inner is "looked up, and there was none".
     head: Option<Option<u64>>,
     now: u64,
-    code_repo: PathBuf,
+    /// The code repository both git-backed sources are asked. The outer
+    /// `Option` is "not worked out yet"; the inner is "worked out, and there
+    /// is no code repository to ask". See [`code_repo_for`].
+    code_repo: Option<Option<PathBuf>>,
+    /// Features that were merged and whose merge date nothing could establish,
+    /// so that a run which guessed says so instead of filing them silently.
+    guessed: Vec<String>,
 }
 
 impl<'a> Dates<'a> {
@@ -1522,10 +1553,8 @@ impl<'a> Dates<'a> {
             scanned: None,
             head: None,
             now: now_secs(),
-            // The process is running in the code repository — that is where
-            // its `--db` was resolved from and where every other git command
-            // forgectl runs goes.
-            code_repo: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            code_repo: None,
+            guessed: Vec::new(),
         }
     }
 
@@ -1533,13 +1562,24 @@ impl<'a> Dates<'a> {
         if let Some(at) = archived_completion(state, "features", id) {
             return at;
         }
-        if let Some(sha) = &feature.merge_commit {
-            if let Some(at) = commit_date(&self.code_repo, sha) {
+        if let Some(repo) = self.code_repo() {
+            if let Some(sha) = &feature.merge_commit {
+                if let Some(at) = commit_date(&repo, sha) {
+                    return at;
+                }
+            }
+            if let Some(at) = self.trunk_scan().get(id).copied() {
                 return at;
             }
         }
-        if let Some(at) = self.trunk_scan().get(id).copied() {
-            return at;
+        // Nothing that *knows* answered. A merged feature has a real merge
+        // date somewhere and we did not find it, so the value about to be
+        // written is a guess — and `archived_completion` will pin it forever
+        // on the next save. Say so. A `wontfix` feature is not in that
+        // position: there was never a merge, so a fallback date is the only
+        // honest answer there is and announcing it would be noise.
+        if feature.status == crate::model::FeatureStatus::Merged {
+            self.guessed.push(id.to_string());
         }
         if let Some(at) = self.plan_head() {
             return at;
@@ -1547,13 +1587,20 @@ impl<'a> Dates<'a> {
         self.now
     }
 
+    /// The code repository, worked out once and only when something actually
+    /// needs a date out of it.
+    fn code_repo(&mut self) -> Option<PathBuf> {
+        let store = self.store;
+        self.code_repo
+            .get_or_insert_with(|| code_repo_for(store))
+            .clone()
+    }
+
     fn trunk_scan(&mut self) -> &BTreeMap<String, u64> {
+        let repo = self.code_repo().unwrap_or_else(|| PathBuf::from("."));
         self.scanned.get_or_insert_with(|| {
             let mut found = BTreeMap::new();
-            let result = git::run(
-                &self.code_repo,
-                &["log", "--format=%ct %s", &self.trunk, "--"],
-            );
+            let result = git::run(&repo, &["log", "--format=%ct %s", &self.trunk, "--"]);
             if !result.ok {
                 // No trunk, no repository, a shallow clone: all of them mean
                 // "this source has nothing to say", and the next one answers.
@@ -1582,6 +1629,65 @@ impl<'a> Dates<'a> {
             .head
             .get_or_insert_with(|| commit_date(self.store, "HEAD"))
     }
+}
+
+/// The code repository whose history explains this store's completion dates,
+/// or `None` when there is not one to consult.
+///
+/// Both git-backed date sources — the merge commit a feature carries, and the
+/// scan of trunk for the `merge: <id>` subject `merge-feature` writes — are
+/// questions about the *code* repository, and this used to answer them with
+/// `std::env::current_dir()`. That is right only when forgectl happens to be
+/// run from inside the code repo, and `--db` exists precisely so it need not
+/// be: the supervisor spawn, a cron run, a CI run and every `--db` hand-off
+/// can stand anywhere. Run from an empty directory, both sources fail, and
+/// every feature being archived for the first time collapses onto the plan
+/// repo's own HEAD date — one fabricated timestamp shared by all of them,
+/// indistinguishable in the file and in the `archive/<YYYY>/<MM>` path from a
+/// real completion date, and pinned permanently the moment it is written,
+/// because the next save reads the date back out of the archived file. A
+/// migration of eighteen merged features run from the wrong directory files
+/// all eighteen under the wrong month and cannot be repaired by re-running it
+/// from the right one.
+///
+/// So the store is asked first, because the store knows: `<store>` is
+/// `<repo>.plan` by [`paths::sibling_plan_path`], and that formula inverts.
+/// Both spellings the formula collapses are tried, since `proj` and
+/// `proj.git` both yield `proj.plan`.
+///
+/// The current directory is the fallback rather than the rule, and it is kept
+/// because it is the only thing that can answer for a store which is *not* a
+/// sibling of anything — `fctl --db /tmp/scratch.plan import ledger.json` run
+/// from inside the code repo, which is exactly how a migration is rehearsed.
+/// Its answer is a guess about which repository the caller meant, so it comes
+/// second; the sibling is a derivation.
+///
+/// `None` when neither is a git repository, and the callers treat that as "no
+/// git-backed source has anything to say" rather than running `git log` in a
+/// directory that is not a repository at all.
+fn code_repo_for(store: &Path) -> Option<PathBuf> {
+    if let Some(name) = store.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = name.strip_suffix(".plan").filter(|s| !s.is_empty()) {
+            let parent = store.parent().unwrap_or(Path::new(""));
+            for candidate in [parent.join(stem), parent.join(format!("{stem}.git"))] {
+                if is_git_repo(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let cwd = std::env::current_dir().ok()?;
+    is_git_repo(&cwd).then_some(cwd)
+}
+
+/// Whether `dir` exists and git will talk about it.
+///
+/// The `is_dir` is not redundant: `git -C <missing>` fails with a message
+/// about the directory rather than about the repository, and spawning a
+/// process to learn what `stat` already knows is a subprocess per candidate on
+/// a path that runs during a migration of every archived feature at once.
+fn is_git_repo(dir: &Path) -> bool {
+    dir.is_dir() && git::run(dir, &["rev-parse", "--git-dir"]).ok
 }
 
 /// The committer date of one revision, or `None` if git cannot resolve it.
@@ -3631,6 +3737,104 @@ mod tests {
             &["commit", "-q", "-m", &subject_of(argv), "-m", &body],
         )
         .expect("git must accept a bounded body");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The merge dates live in the code repository, and `--db` exists so that
+    /// forgectl need not be standing in it.
+    ///
+    /// This is the migration hazard, and it is silent in both directions. Run
+    /// from anywhere but the code repo — the supervisor spawn, a cron run, a
+    /// CI run, any `--db` hand-off — both git-backed sources failed, and every
+    /// feature being archived for the first time collapsed onto the plan
+    /// repo's own HEAD date: one fabricated timestamp shared by all of them,
+    /// indistinguishable in the file and in the `archive/<YYYY>/<MM>` path
+    /// from a real completion date. Worse, it is permanent: the next save
+    /// reads the date back out of the archived file, so re-running the
+    /// migration from the right directory repairs nothing.
+    ///
+    /// The store knows where the code repo is — it is `<repo>.plan`, and that
+    /// formula inverts — so the date must come out right from a directory that
+    /// is not a git repository at all.
+    #[test]
+    fn a_merge_date_is_found_from_the_store_not_from_the_current_directory() {
+        let _guard = lock_process_env();
+        let root = save_scratch("dates-from-anywhere");
+        // The store is the sibling of `proj`, which is the whole point: the
+        // code repo is derived from the store's own name.
+        let store = root.join("proj.plan");
+        let code = root.join("proj");
+        std::fs::create_dir_all(&code).unwrap();
+        git::output(&code, &["init", "-q", "."]).unwrap();
+        git::output(&code, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+        git::output(&code, &["config", "user.name", "test"]).unwrap();
+        git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
+        git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
+        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
+        git::output(
+            &code,
+            &["commit", "-q", "--allow-empty", "-m", "merge: moving"],
+        )
+        .unwrap();
+        std::env::remove_var("GIT_AUTHOR_DATE");
+        std::env::remove_var("GIT_COMMITTER_DATE");
+
+        let mut db = Database::new();
+        db.add_feature(feature("moving"));
+        db.save(&store).expect("the first save creates the store");
+
+        // A directory that is not a repository and knows nothing about
+        // anything — the state a supervisor or cron run is in.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&elsewhere).unwrap();
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("moving").unwrap().status = FeatureStatus::Merged;
+        let saved = db.save(&store);
+        std::env::set_current_dir(&previous).unwrap();
+        saved.expect("the store must save");
+
+        assert!(
+            store.join("archive/2021/03/features/moving.yaml").is_file(),
+            "the merge date was invented rather than found; the archive holds: {:?}",
+            std::fs::read_dir(store.join("archive"))
+                .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A date nothing could establish is announced, because the file about to
+    /// be written pins it forever.
+    ///
+    /// Only for a feature that was *merged*: there is a real merge date for it
+    /// somewhere and we failed to find it. A `wontfix` feature was never
+    /// merged, so a fallback date is the only honest answer there is and
+    /// saying so on every save would be noise.
+    #[test]
+    fn a_merged_feature_whose_date_nothing_knows_is_reported_rather_than_filed_quietly() {
+        let _guard = lock_process_env();
+        let root = save_scratch("dates-guessed");
+        let store = root.join("proj.plan");
+        let state = StoreState::default();
+
+        let mut merged = feature("merged");
+        merged.status = FeatureStatus::Merged;
+        let mut abandoned = feature("abandoned");
+        abandoned.status = FeatureStatus::Wontfix;
+
+        let mut resolver = Dates::new(&store, NO_TRUNK);
+        resolver.resolve("merged", &merged, &state);
+        resolver.resolve("abandoned", &abandoned, &state);
+
+        assert_eq!(
+            resolver.guessed,
+            vec!["merged".to_string()],
+            "a merged feature with no findable date must be named, and only it"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
