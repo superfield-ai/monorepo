@@ -2,6 +2,7 @@ mod conditions;
 mod dag;
 mod db;
 mod model;
+pub mod plan;
 mod types;
 
 pub use conditions::*;

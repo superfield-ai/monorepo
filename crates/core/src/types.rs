@@ -177,9 +177,12 @@ pub struct FlowExecutedStep {
     pub step_id: String,
     pub response: String,
     /// Raw JSON text of the parsed response, for audit only. Stored as a string
-    /// rather than `serde_json::Value` because `Value` deserializes via
-    /// `deserialize_any`, which bincode cannot support — persisting one makes
-    /// the whole database undecodable on the next load.
+    /// rather than `serde_json::Value` because the binary codec this database
+    /// used to be written with could not deserialize via `deserialize_any` —
+    /// persisting a `Value` made the whole database undecodable on the next
+    /// load. The runtime sidecar that holds this now is JSON and has no such
+    /// limit, but the field stays a string: widening it is a change to a
+    /// persisted type, and nothing needs it.
     pub parsed: Option<String>,
     pub variables: Vec<FlowVariable>,
 }

@@ -53,20 +53,26 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 - Never point it at a debug binary you are mid-way through changing. That
   reintroduces exactly the failure the `target/debug` exclusion prevents.
 
-## Two hazards that have actually bitten
+## Where the plan lives
 
-### `.forgectl.db` is gitignored and holds the entire plan
+- The plan is a sibling git repository, not a file in this one. `--db` names a
+  plan store: `../ctl.plan`, a working checkout of branch `plan`, whose bare
+  repo is `../ctl.plan.git`.
+- One readable YAML file per feature and per group. Every mutating `fctl`
+  command writes those files and makes exactly one commit.
+- Syncs and agent loops touch only node-local caches in
+  `../ctl.plan.git/forgectl/`, and commit nothing.
+- Cloning this repo does not bring the plan with it. `fctl export > backup.json`
+  and `fctl import backup.json` are how a plan moves between machines.
+- The plan's own history is the backup: a bad edit is a `git -C ../ctl.plan
+  show` away rather than gone.
+- A plan file written by a newer binary than yours loads and upgrades forward
+  instead of refusing. `SCHEMA_VERSION` now versions only the export envelope.
+- This retired the hazard that had bitten hardest: the single-file store became
+  unreadable on every `SCHEMA_VERSION` bump, which destroyed the plan three
+  times, each recovery losing detail.
 
-- Any change that bumps `SCHEMA_VERSION` makes the DB unreadable.
-- Before rebuilding after such a change:
-  ```sh
-  fctl export > backup.json
-  ```
-- After:
-  ```sh
-  fctl import backup.json
-  ```
-- This has destroyed the plan three times; each recovery lost detail.
+## The hazard that still bites
 
 ### The Claude Code plugin is served from a version-keyed cache
 

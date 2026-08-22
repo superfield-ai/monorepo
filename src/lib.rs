@@ -20,46 +20,23 @@ struct Cli {
     command: Commands,
 }
 
-/// Resolve the database path to use for this invocation.
+/// Resolve the plan store to use for this invocation.
 ///
-/// An explicit `--db` always wins. Otherwise, `fctl ensure-worktree` checks
-/// out features into linked git worktrees whose cwd never contains
-/// `.forgectl.db` (it's gitignored, so it exists only in the main checkout) —
-/// resolving the bare default there used to load as an empty database and let
-/// the next mutating command silently fork a second, disconnected plan. Going
-/// through git's common dir finds the main checkout root from any worktree, so
-/// every worktree shares the one real database.
+/// `--db` still names the store; the store is now a directory — the plan
+/// checkout, a sibling of the code repo's root named `<stem>.plan`. An
+/// explicit `--db` always wins.
+///
+/// The resolution itself lives in `forge_core::plan::resolve_plan_path` so
+/// that `fctl` and `workctl` cannot disagree about which ledger they are
+/// editing. It performs the same git-common-dir walk that used to live here,
+/// bare-repo anchor branch and all: `fctl ensure-worktree` checks features out
+/// into linked git worktrees whose cwd holds no store of its own, and
+/// resolving a bare relative default there used to load as an empty database
+/// and let the next mutating command silently fork a second, disconnected
+/// plan. Going through git's common dir finds the main checkout root from any
+/// worktree, so every worktree shares the one real store.
 fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
-    }
-    let result = forge_git::run(
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    if result.exit_ok {
-        let common_dir = result.stdout.trim();
-        if !common_dir.is_empty() {
-            let common_path = Path::new(common_dir);
-            // A non-bare checkout's common-dir is a ".git" directory one level
-            // under the repo root, so climb out of it. A bare repo (the shared
-            // object store in a `clone --bare` + `worktree add` layout) has no
-            // such subdirectory to climb out of — its common-dir *is* the repo
-            // root already. Taking `.parent()` unconditionally would anchor
-            // bare-repo worktrees one level too high, next to whatever sibling
-            // bare repos happen to share that parent directory, and collide
-            // `.forgectl.db` across unrelated projects.
-            let anchor = if common_path.file_name().is_some_and(|n| n == ".git") {
-                common_path.parent()
-            } else {
-                Some(common_path)
-            };
-            if let Some(root) = anchor {
-                return root.join(".forgectl.db");
-            }
-        }
-    }
-    PathBuf::from(".forgectl.db")
+    forge_core::plan::resolve_plan_path(explicit)
 }
 
 /// Current unix time for claim stamps and lease checks. `dag`/`db` stay pure
@@ -790,6 +767,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             touchpoints,
             test_surfaces,
         } => {
+            // The id becomes the name of a file in the plan store, so it is
+            // checked here — before anything is added — to give a human the
+            // message at the moment they can act on it. The save-time check in
+            // `plan::schema::render` is the one that cannot be gone around;
+            // this one is the one that reads well.
+            if let Err(why) = forge_core::plan::schema::validate_entity_id("feature", &id) {
+                println!("{}", why);
+                return false;
+            }
             if risk == 0 || risk > 10 {
                 println!("Risk must be 1-10, got {}", risk);
                 return false;
@@ -1215,6 +1201,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             completion,
             n_of_m,
         } => {
+            // Same reason as `add-feature`: a group id is a file name too.
+            if let Err(why) = forge_core::plan::schema::validate_entity_id("group", &id) {
+                println!("{}", why);
+                return false;
+            }
             let rule = match n_of_m {
                 Some(n) => CompletionRule::NOfM(n),
                 None => match completion.as_str() {
@@ -2285,8 +2276,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
 
             // Ignored files never appear here — `git status --porcelain` omits
-            // them — which is what keeps a deliberately ignored .forgectl.db
-            // out of the commit.
+            // them. The plan store no longer needs that: it is a sibling of
+            // the repo root, outside this worktree entirely, so a capture
+            // structurally cannot see plan churn or commit it.
             // Ask git which paths the pathspecs actually select, rather than
             // matching them here: a prefix match gets globs, directories and
             // renames wrong, and capture would then report a different set
@@ -3146,10 +3138,34 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
 
 // --- Shell ---
 
-fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: Option<&str>) {
+/// Run the interactive shell, and hand back the exit code the process owes.
+///
+/// **Why a shell has an exit code at all.** It reads commands from stdin, and
+/// stdin is not always a human: `fctl shell < script` is a caller that checks
+/// status like any other, and it is the one shape in which a *series* of
+/// mutations can be lost. A single mutating `fctl` invocation now exits
+/// non-zero the moment its save fails, but the shell must not — the session
+/// keeps a `Database` in memory, and killing it on a refusal would throw away
+/// every earlier mutation that did land alongside the one that did not. So the
+/// shell says so on the spot, keeps going, and remembers.
+///
+/// What is remembered is the *last* failed save and nothing else, deliberately.
+/// A refusal that a later command's save resolves — the ordinary shape, since
+/// a save writes the whole projection and not just the last command's part of
+/// it — leaves nothing owed, so the code is cleared on every successful save.
+/// What survives to the exit code is only an unsaved mutation still sitting in
+/// memory when the session ends, which is exactly the thing a scripted caller
+/// needs to hear about.
+fn run_shell(
+    db: &mut Database,
+    db_path: &Path,
+    granted: &[Capability],
+    agent: Option<&str>,
+) -> i32 {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
     let stdin = std::io::stdin();
     let mut line = String::new();
+    let mut unsaved = 0;
     loop {
         print!("> ");
         if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
@@ -3245,8 +3261,22 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                         }
                         let dirty = execute_command(db, cli.command, agent, now_secs());
                         if dirty {
-                            if let Err(e) = db.save(db_path) {
-                                eprintln!("Failed to save: {}", e);
+                            match db.save(db_path) {
+                                Ok(()) => unsaved = 0,
+                                Err(e) => {
+                                    // On stdout, where the rest of this
+                                    // session's conversation is: the command
+                                    // above has just printed that it did
+                                    // something, and a contradiction of that
+                                    // printed to a different stream is a
+                                    // contradiction a human can miss entirely.
+                                    println!("Failed to save: {}", e);
+                                    println!(
+                                        "That change is in this session's memory only. \
+                                         It is NOT on disk."
+                                    );
+                                    unsaved = db.last_save_outcome().failure_exit_code();
+                                }
                             }
                         }
                     }
@@ -3259,6 +3289,7 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
             }
         }
     }
+    unsaved
 }
 
 // --- Entry point ---
@@ -3271,9 +3302,15 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
 /// on the old binary, rebuild, import on the new one — so a version mismatch
 /// here means the export itself is stale, not that migration was skipped.
 fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usize, u32), String> {
-    if db_path.exists() && !force {
+    // `is_managed`, not `exists()`: the store is a directory now, and a
+    // directory that merely exists is not a plan. Bootstrapping leaves an
+    // empty checkout for a moment, and `git worktree add` will happily be
+    // pointed at one — refusing to import into either would refuse the exact
+    // case this command is for. What must not be overwritten is a real plan,
+    // and `<P>/plan.yaml` being a regular file is what says there is one.
+    if forge_core::plan::is_managed(db_path) && !force {
         return Err(format!(
-            "{} already exists. Re-run with --force to overwrite it.",
+            "{} already holds a plan. Re-run with --force to overwrite it.",
             db_path.display()
         ));
     }
@@ -3312,6 +3349,17 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
     })?;
 
     let counts = (db.features.len(), db.groups.len(), version);
+    // `--force` has to mean what its own refusal message says it means:
+    // *overwrite* the plan, not merge the export into it. A database built by
+    // `serde_json` never loaded anything, so it knows of no file on disk and
+    // its save computes no deletions — every feature and group already in the
+    // store would survive an import of an export that deliberately omits them.
+    // On the one command that exists for disaster recovery that is the wrong
+    // way round: restoring a backup taken after a feature was deleted brought
+    // the feature back. Adopting the store as this database's baseline first
+    // is what makes the deletions honest.
+    db.adopt_store_baseline(db_path)
+        .map_err(|e| format!("failed to read {}: {}", db_path.display(), e))?;
     db.save(db_path)
         .map_err(|e| format!("failed to write {}: {}", db_path.display(), e))?;
     Ok(counts)
@@ -3383,7 +3431,8 @@ pub fn run() {
     };
     let agent = std::env::var("FORGECTL_AGENT").ok();
     // Checked before the database is loaded: a refused command must not create
-    // or touch .forgectl.db, so that a capability-less caller leaves no trace.
+    // or touch the plan store, so that a capability-less caller leaves no
+    // trace — no bootstrap, no commit, no store where there was none.
     if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
         eprintln!("{}", msg);
         std::process::exit(3);
@@ -3406,10 +3455,20 @@ pub fn run() {
 
     let db_path = resolve_db_path(cli.db);
     // Answered before the load, like import above: a hook asking "is this repo
-    // forge-managed?" must not first get "No database found" on stderr and then
-    // an answer computed against an empty plan. no-database *is* the answer.
+    // forge-managed?" must not first get "No plan found" on stderr and then an
+    // answer computed against an empty plan. no-database *is* the answer.
+    //
+    // The oracle is `is_managed` — `<P>/plan.yaml` is a regular file — and not
+    // `db_path.exists()`, and the difference is load-bearing rather than
+    // pedantic. The store is a directory now, so `exists()` is true of any
+    // stray or half-built directory sitting at the sibling path, which would
+    // send this down the *applicable* branch and report a dirty trunk: exit 1
+    // instead of exit 128. The Stop hook reads that as stranded work and
+    // refuses to end the session, in every repository on the machine that
+    // happens to have a directory there. "Not forge-managed" has to be the
+    // answer whenever there is no plan to be managed by.
     if let Commands::TreeStatus { porcelain, json } = &cli.command {
-        if !db_path.exists() {
+        if !forge_core::plan::is_managed(&db_path) {
             let report = TreeReport {
                 trunk: Database::new().effective_default_branch().to_string(),
                 branch: forge_git::git_current_branch(),
@@ -3419,16 +3478,16 @@ pub fn run() {
             print_tree_report(&report, *porcelain, *json);
         }
     }
-    if !db_path.exists() {
+    if !forge_core::plan::is_managed(&db_path) {
         eprintln!(
-            "No database found at {} — starting from an empty one.",
+            "No plan found at {} — starting from an empty one.",
             db_path.display()
         );
     }
-    // A missing file already loads as an empty database, so any error here means
-    // the file exists and cannot be read. Continuing would hand back an empty
-    // database that the next mutating command would save straight over the top
-    // of the user's real one.
+    // A missing store already loads as an empty database, so any error here
+    // means the store exists and cannot be read. Continuing would hand back an
+    // empty database that the next mutating command would save straight over
+    // the top of the user's real one.
     let mut db = match Database::load(&db_path) {
         Ok(db) => db,
         Err(e) => {
@@ -3442,15 +3501,23 @@ pub fn run() {
     };
 
     if matches!(cli.command, Commands::Shell) {
-        run_shell(&mut db, &db_path, &granted, agent.as_deref());
+        let code = run_shell(&mut db, &db_path, &granted, agent.as_deref());
+        if code != 0 {
+            std::process::exit(code);
+        }
     } else {
         // Computed once here rather than re-read per command: every arm in
         // one dispatch should agree on who's asking and what time it is.
         let now = now_secs();
         let dirty = execute_command(&mut db, cli.command, agent.as_deref(), now);
         if dirty {
+            // The command reported what it did; this says whether any of it
+            // survived the process. Exiting rather than falling off the end is
+            // the entire point — the mutation is in memory only, and the
+            // process is one statement from throwing that memory away.
             if let Err(e) = db.save(&db_path) {
                 eprintln!("Failed to save: {}", e);
+                std::process::exit(db.last_save_outcome().failure_exit_code());
             }
         }
     }
@@ -3530,19 +3597,18 @@ mod tests {
         }
     }
 
-    /// A fresh, unique directory per test, not just a unique filename.
+    /// A fresh, unique parent directory per test, so each store gets its own.
     ///
-    /// `Database::save` writes through a fixed `.forgectl.db.tmp` sibling of
-    /// the target path — parallel tests sharing one directory race on that
-    /// temp file (this is `db-concurrency-locking`'s finding, live: it broke
-    /// these tests the first time they ran together). A directory per test
-    /// sidesteps it without touching `save` itself, which is out of scope
-    /// here and tracked separately.
+    /// The store itself is a directory (`<parent>/.forgectl.plan`) with its
+    /// bare repo as a sibling (`.forgectl.plan.git`), so removing the parent
+    /// on the way out takes both halves with it. Giving every test its own
+    /// parent is what keeps the ones that run in parallel from bootstrapping
+    /// on top of each other.
     fn import_test_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("forgectl-import-test-{}", name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join(".forgectl.db")
+        dir.join(".forgectl.plan")
     }
 
     #[test]
@@ -3572,7 +3638,10 @@ mod tests {
     #[test]
     fn import_refuses_an_existing_file_without_force() {
         let path = import_test_path("existing");
-        std::fs::write(&path, b"not even json").unwrap();
+        // An existing *store*, since that is what a plan path names now: the
+        // refusal is about not overwriting somebody's plan, and a save into a
+        // stray regular file is not a thing that can happen any more.
+        Database::new().save(&path).unwrap();
 
         let db = Database::new();
         let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &db });
@@ -3669,6 +3738,118 @@ mod tests {
         assert_eq!(loaded.features["x"].ci_head_sha, None);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `--force` says "overwrite it", and it has to mean it.
+    ///
+    /// The regression it guards is the one that matters most on this command,
+    /// because `import` is the disaster-recovery hatch: a database built from
+    /// a JSON envelope has never read the store, so its save used to compute
+    /// no deletions at all and every entity already on disk survived. Restoring
+    /// a backup taken *after* a feature was deleted brought that feature back,
+    /// silently, while the command printed a success line and the refusal it
+    /// had just been forced past promised an overwrite.
+    ///
+    /// All three trees are asserted, because they are removed by three
+    /// different halves of the projection: an active feature, a group, and a
+    /// feature filed under `archive/<YYYY>/<MM>/` — the last one being the
+    /// tree a merged-then-deleted feature actually lives in.
+    #[test]
+    fn import_force_replaces_the_plan_rather_than_merging_into_it() {
+        let path = import_test_path("force-replaces");
+
+        let mut full = Database::new();
+        full.add_feature(make_feature("a"));
+        full.add_feature(make_feature("b"));
+        let mut archived = make_feature("gone");
+        archived.status = FeatureStatus::Merged;
+        full.add_feature(archived);
+        full.add_group(make_group("g"));
+        full.save(&path).unwrap();
+        let archived_file = find_one_archived(&path);
+
+        let mut smaller = Database::new();
+        smaller.add_feature(make_feature("a"));
+        let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &smaller });
+        let raw = serde_json::to_string(&envelope).unwrap();
+
+        import_database(&path, &raw, true).unwrap();
+
+        let loaded = Database::load(&path).unwrap();
+        let ids: Vec<&String> = loaded.features.keys().collect();
+        assert_eq!(ids, vec!["a"], "the import merged instead of replacing");
+        assert!(
+            loaded.groups.is_empty(),
+            "a group the export omits survived"
+        );
+        assert!(
+            !path.join("features/b.yaml").exists(),
+            "features/b.yaml survived a replace"
+        );
+        assert!(
+            !archived_file.exists(),
+            "{} survived a replace",
+            archived_file.display()
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The same replacement, on the half of the ledger that is not committed.
+    ///
+    /// `local.json` holds the flows, vendors, sandbox and remediation counts —
+    /// collections that are fields of `Database` and therefore travel in the
+    /// export like everything else — and it is written by a per-entry merge
+    /// against what is on disk, so a baseline that knows of no entry keeps
+    /// every entry. That is the right answer for an ordinary save and the wrong
+    /// one for a replace: the import would leave behind a vendor registration
+    /// the restored backup never had.
+    #[test]
+    fn import_force_replaces_the_node_local_state_too() {
+        let path = import_test_path("force-replaces-local");
+
+        let mut full = Database::new();
+        full.remediation_attempts.insert("stale".to_string(), 3);
+        full.save(&path).unwrap();
+        assert_eq!(Database::load(&path).unwrap().remediation_attempts.len(), 1);
+
+        let envelope =
+            serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &Database::new() });
+        let raw = serde_json::to_string(&envelope).unwrap();
+        import_database(&path, &raw, true).unwrap();
+
+        assert!(
+            Database::load(&path)
+                .unwrap()
+                .remediation_attempts
+                .is_empty(),
+            "node-local state the imported export does not contain survived the replace"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The single file under `archive/<YYYY>/<MM>/features/`, whatever month
+    /// the run happens to fall in.
+    fn find_one_archived(store: &Path) -> PathBuf {
+        let mut found = Vec::new();
+        let mut stack = vec![store.join("archive")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        assert_eq!(
+            found.len(),
+            1,
+            "expected exactly one archived file: {found:?}"
+        );
+        found.pop().unwrap()
     }
 
     #[test]
@@ -4949,16 +5130,16 @@ mod tests {
         let _guard = lock_cwd();
         let repo = init_repo("forgectl-lib-explicit-db-test");
         let resolved = in_dir(&repo, || {
-            resolve_db_path(Some(PathBuf::from("/tmp/explicit.db")))
+            resolve_db_path(Some(PathBuf::from("/tmp/explicit.plan")))
         });
-        assert_eq!(resolved, PathBuf::from("/tmp/explicit.db"));
+        assert_eq!(resolved, PathBuf::from("/tmp/explicit.plan"));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// The failure this fix targets: `fctl ensure-worktree` checks a feature
-    /// out into a linked worktree whose cwd never has `.forgectl.db` (it's
-    /// gitignored), so resolving the bare default there must still land on
-    /// the main checkout's database rather than forking a new, empty one.
+    /// out into a linked worktree that has no store of its own, so resolving
+    /// the default there must still land on the main checkout's store rather
+    /// than forking a new, empty one.
     #[test]
     fn linked_worktree_resolves_to_the_main_checkouts_database() {
         let _guard = lock_cwd();
@@ -4975,11 +5156,13 @@ mod tests {
         let from_main = in_dir(&repo, || resolve_db_path(None));
         let from_wt = in_dir(&wt, || resolve_db_path(None));
 
-        let expected = std::fs::canonicalize(&repo).unwrap().join(".forgectl.db");
+        let expected = std::fs::canonicalize(repo.parent().unwrap())
+            .unwrap()
+            .join("forgectl-lib-worktree-db-test.plan");
         assert_eq!(from_main, expected);
         assert_eq!(
             from_wt, expected,
-            "the worktree must resolve to the main checkout's db, not its own"
+            "the worktree must resolve to the main checkout's store, not its own"
         );
 
         let _ = std::fs::remove_dir_all(&wt);
@@ -4990,7 +5173,8 @@ mod tests {
     /// store has no ".git" subdirectory to climb out of, so anchoring there
     /// must use the bare repo's own directory rather than its parent — two
     /// sibling bare repos (`~/repos/a.git`, `~/repos/b.git`) sharing a parent
-    /// directory must not collide on the same `.forgectl.db`.
+    /// directory must not collide on the same store. The trailing `.git` then
+    /// comes off the stem, so `proj.git` anchors `proj.plan`.
     #[test]
     fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
         let _guard = lock_cwd();
@@ -5002,19 +5186,24 @@ mod tests {
         sh(&bare, "git worktree add -q ../wt -b main-checkout");
         let wt = root.join("wt");
 
-        let expected = std::fs::canonicalize(&bare).unwrap().join(".forgectl.db");
+        let expected = std::fs::canonicalize(&root).unwrap().join("proj.plan");
         let from_wt = in_dir(&wt, || resolve_db_path(None));
         assert_eq!(
             from_wt, expected,
-            "must anchor inside the bare repo, not one level above it"
+            "must anchor on the bare repo itself, not one level above it"
+        );
+        assert_ne!(
+            from_wt,
+            std::fs::canonicalize(&root).unwrap().join("proj.git.plan"),
+            "the trailing .git must come off the stem"
         );
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Outside any git repo there is no common dir to anchor on, so
-    /// resolution has to fall back to today's plain relative path rather
-    /// than erroring out.
+    /// resolution has to fall back to a plain relative path rather than
+    /// erroring out.
     #[test]
     fn non_git_directory_falls_back_to_the_relative_default() {
         let _guard = lock_cwd();
@@ -5022,8 +5211,293 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let resolved = in_dir(&dir, || resolve_db_path(None));
-        assert_eq!(resolved, PathBuf::from(".forgectl.db"));
+        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- the forge-managed oracle ---
+
+    /// A store directory with a plan in it, at a path nothing else is using.
+    fn scratch_store(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("forgectl-lib-oracle-{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("store.plan")
+    }
+
+    /// Commits on the plan branch of `store`'s bare repo.
+    fn plan_commit_count(store: &Path) -> usize {
+        let bare = forge_core::plan::bare_dir(store);
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["log", "--oneline", "refs/heads/plan"])
+            .output()
+            .expect("failed to run git");
+        assert!(
+            out.status.success(),
+            "git log failed in {}: {}",
+            bare.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+
+    /// The oracle that decides whether this repo is forge-managed at all, and
+    /// the reason it is `is_managed` rather than `Path::exists()`.
+    ///
+    /// `tree-status` answers "not applicable" — exit 128 — when there is no
+    /// plan, and the Stop hook keys off exactly that: a 1 means "trunk is
+    /// dirty, you have stranded work" and blocks the session from ending. The
+    /// store used to be a file, so `exists()` was a fair question. It is a
+    /// directory now, and `exists()` is true of any empty or half-built one,
+    /// which would flip every unrelated repository on the machine from 128 to
+    /// 1 the moment a directory appeared beside it. `<P>/plan.yaml` being a
+    /// regular file is the only thing that means there is a plan here.
+    #[test]
+    fn an_unmanaged_store_path_reports_no_database_and_exit_128() {
+        let store = scratch_store("unmanaged");
+        let parent = store.parent().unwrap().to_path_buf();
+
+        // Nothing there at all: the resolved sibling of a code repo that has
+        // never been forge-managed.
+        assert!(!forge_core::plan::is_managed(&store));
+
+        // The trap `exists()` falls into: a directory sits at the store path
+        // but holds no plan. Bootstrapping passes through this state, and so
+        // does any stray directory a human or another tool left behind.
+        std::fs::create_dir_all(&store).unwrap();
+        assert!(
+            store.exists(),
+            "the fixture is only interesting if it exists"
+        );
+        assert!(
+            !forge_core::plan::is_managed(&store),
+            "an empty directory is not a plan — this is the exists() bug"
+        );
+
+        // A directory whose plan.yaml is itself a directory is not a plan
+        // either: the check is "regular file", not "path present".
+        std::fs::create_dir_all(store.join("plan.yaml")).unwrap();
+        assert!(!forge_core::plan::is_managed(&store));
+        std::fs::remove_dir_all(store.join("plan.yaml")).unwrap();
+
+        // And a real store, written by a real save, is.
+        let _ = std::fs::remove_dir_all(&store);
+        Database::new().save(&store).unwrap();
+        assert!(forge_core::plan::is_managed(&store));
+
+        // The half of the contract that lives in the report: whichever way the
+        // oracle answers, "no database" has to come out as 128 and never 1.
+        let absent = TreeReport {
+            trunk: "main".to_string(),
+            branch: Some("main".to_string()),
+            dirty: Vec::new(),
+            not_applicable: Some(NotApplicable::NoDatabase),
+        };
+        assert_eq!(absent.exit_code(), 128);
+        assert_eq!(absent.state(), "not-applicable");
+        assert_eq!(
+            absent.not_applicable.as_ref().unwrap().token(),
+            "no-database"
+        );
+
+        // A managed repo with uncommitted work is the case 128 must not be
+        // confused with — that one is a 1, and it is the one that blocks.
+        let dirty = TreeReport {
+            trunk: "main".to_string(),
+            branch: Some("main".to_string()),
+            dirty: vec![("src/lib.rs".to_string(), Vec::new())],
+            not_applicable: None,
+        };
+        assert_eq!(dirty.exit_code(), 1);
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// Outside a git repo, and inside one that has no plan, resolution lands
+    /// on a path that is not managed — so `tree-status` takes the 128 branch
+    /// in both, which is what keeps the Stop hook from blocking a session in
+    /// every non-forgectl repository on the machine.
+    #[test]
+    fn neither_a_bare_directory_nor_a_plain_repo_looks_forge_managed() {
+        let _guard = lock_cwd();
+
+        let scratch = std::env::temp_dir().join("forgectl-lib-oracle-scratch");
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let resolved = in_dir(&scratch, || resolve_db_path(None));
+        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
+        assert!(
+            !in_dir(&scratch, || forge_core::plan::is_managed(&resolved)),
+            "a scratch directory is not forge-managed"
+        );
+
+        let repo = init_repo("forgectl-lib-oracle-repo");
+        let resolved = in_dir(&repo, || resolve_db_path(None));
+        assert!(
+            !forge_core::plan::is_managed(&resolved),
+            "a git repo with no plan store is not forge-managed: {}",
+            resolved.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The first mutating command in a repo that has no store bootstraps one
+    /// and records the change as a single commit — not one for the bootstrap's
+    /// contents and another for the feature, and not one per file written.
+    #[test]
+    fn add_feature_with_no_store_bootstraps_it_and_commits_once() {
+        let store = scratch_store("add-feature");
+        let parent = store.parent().unwrap().to_path_buf();
+
+        // Loading a store that is not there creates nothing.
+        let mut db = Database::load(&store).unwrap();
+        assert!(!store.exists());
+
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "a".to_string(),
+                problem: "p".to_string(),
+                branch_name: "feature/a".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec!["c".to_string()],
+                test_plan: vec!["t".to_string()],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
+        assert!(dirty, "add-feature must ask to be saved");
+        db.save(&store).unwrap();
+
+        assert!(forge_core::plan::is_managed(&store));
+        assert!(store.join("features/a.yaml").is_file());
+        // Two: the bootstrap's own empty initial commit, then this one.
+        assert_eq!(plan_commit_count(&store), 2);
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// `add-feature` refuses an id that could not be a file name, before the
+    /// feature is in the database at all.
+    ///
+    /// The id becomes `features/<id>.yaml`, so `../../pwned` used to render a
+    /// path that resolved *above* the store: the file landed outside the
+    /// checkout, `git add -A` saw nothing, the save reported success and the
+    /// feature was gone on the next load. `plan::schema::render` is the
+    /// backstop that no caller can go around; this is the message a human
+    /// actually reads, and it arrives before anything happens.
+    #[test]
+    fn add_feature_refuses_an_id_that_is_not_a_file_name() {
+        let mut db = Database::new();
+        for hostile in ["../../pwned", "sub/nested", "..", ".hidden", "-flag"] {
+            let dirty = execute_command(
+                &mut db,
+                Commands::AddFeature {
+                    id: hostile.to_string(),
+                    problem: "p".to_string(),
+                    branch_name: "feature/x".to_string(),
+                    status: FeatureStatus::Proposed,
+                    acceptance_criteria: vec!["c".to_string()],
+                    test_plan: vec!["t".to_string()],
+                    agent_handoff: String::new(),
+                    kind: FeatureKind::Feature,
+                    risk: 5,
+                    touchpoints: Vec::new(),
+                    test_surfaces: Vec::new(),
+                },
+                None,
+                0,
+            );
+            assert!(!dirty, "'{hostile}' must not ask to be saved");
+            assert!(
+                db.features.is_empty(),
+                "'{hostile}' was added to the database anyway"
+            );
+        }
+
+        // And the ordinary kebab-case id every real feature uses still works.
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "plan-file-format".to_string(),
+                problem: "p".to_string(),
+                branch_name: "feature/plan-file-format".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec!["c".to_string()],
+                test_plan: vec!["t".to_string()],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
+        assert!(dirty);
+        assert!(db.features.contains_key("plan-file-format"));
+    }
+
+    /// The same guard on `add-group`, which reaches the store through a
+    /// different render path.
+    #[test]
+    fn add_group_refuses_an_id_that_is_not_a_file_name() {
+        let mut db = Database::new();
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddGroup {
+                id: "../../pwned".to_string(),
+                name: "Escape".to_string(),
+                goal: "g".to_string(),
+                completion: "all".to_string(),
+                n_of_m: None,
+            },
+            None,
+            0,
+        );
+        assert!(!dirty, "a hostile group id must not ask to be saved");
+        assert!(db.groups.is_empty());
+    }
+
+    /// `fctl status` reads. It must not run a single git process against the
+    /// plan repo — no fetch, no log, no rev-parse — because it is on the hot
+    /// path of every prompt and every hook, and because a read that shells out
+    /// to the plan repo is a read that can fail for reasons that have nothing
+    /// to do with the plan.
+    ///
+    /// Counted on the plan store's own shim, which is why the counter there is
+    /// compiled unconditionally: this assertion lives in a different crate.
+    /// It is thread-local, so the parallel tests bootstrapping their own
+    /// stores alongside this one cannot contribute to it.
+    #[test]
+    fn status_makes_no_git_calls_against_the_plan_repo() {
+        let store = scratch_store("status");
+        let parent = store.parent().unwrap().to_path_buf();
+
+        let mut seed = Database::new();
+        seed.add_feature(make_feature("a"));
+        seed.save(&store).unwrap();
+
+        let before = forge_core::plan::git::spawn_count();
+        let mut db = Database::load(&store).unwrap();
+        let dirty = execute_command(&mut db, Commands::StatusSummary, None, 0);
+        assert!(!dirty, "a status summary must not ask to be saved");
+        assert_eq!(
+            forge_core::plan::git::spawn_count(),
+            before,
+            "loading a store and printing status spawned git against the plan repo"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     // --- merge-feature: push behavior ---

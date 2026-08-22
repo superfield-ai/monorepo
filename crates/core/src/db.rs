@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dag;
@@ -14,14 +12,22 @@ use crate::types::{
     VersionStatus,
 };
 
-/// Marks a file as a forge database. Present so a file written before schema
-/// versioning is recognised as legacy rather than decoded as garbage.
-pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
-
-/// On-disk schema version. **Increment on every change to a persisted type** —
-/// a new field, a changed field type, a renamed variant. Bincode is positional
-/// and not self-describing, so a mismatched build does not fail cleanly on its
-/// own; this integer is what makes it fail cleanly.
+/// Version of the **export envelope** — the JSON `fctl export` writes and
+/// `fctl import` reads. Nothing on disk carries it any more.
+///
+/// It used to be the on-disk schema version, stamped into a positional binary
+/// blob that could not fail cleanly on its own. The plan store replaced that:
+/// every file in it carries its own `format_version`
+/// ([`crate::plan::schema::PLAN_FORMAT_VERSION`]), a newer one loads rather
+/// than refusing, and the store's git history is the backup. What survives
+/// here is the envelope: `src/lib.rs` stamps this into every export, and
+/// `import` reports a mismatch while still attempting the read, because an
+/// export taken on the binary just rebuilt from is exactly the case import
+/// exists for.
+///
+/// So this integer no longer gates anything on the load path, and bumping it
+/// no longer protects anyone from anything — leave it at 12 unless the
+/// envelope's own shape changes.
 pub const SCHEMA_VERSION: u32 = 12;
 
 /// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
@@ -45,23 +51,6 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
     let kept: String = s.chars().take(max).collect();
     format!("{}...", kept)
-}
-
-/// Identity of a database file at a point in time: (modified, length).
-///
-/// Cheap to take and enough to notice that someone else rewrote the file. Not a
-/// hash — the point is to catch a concurrent writer, not to detect corruption.
-type FileStamp = (u128, u64);
-
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some((modified, meta.len()))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -89,14 +78,19 @@ pub struct Database {
     #[serde(default)]
     pub sandbox: SandboxConfig,
 
-    /// What the file looked like when this database was loaded.
+    /// What the plan store looked like when this database was loaded.
     ///
-    /// Every save rewrites the whole file, so a process that loaded, worked for
-    /// a while, and then saved would silently discard anything another process
-    /// wrote in between — and `workctl loop` holds a database open for minutes.
-    /// Comparing against this on save turns that lost update into an error.
+    /// Holds the text of every file the load read, so a save can diff its
+    /// projection against it and write only what actually differs — and can
+    /// re-read a file it means to update and refuse the whole save if another
+    /// process has changed that entity in the meantime. `workctl loop` holds a
+    /// database open for minutes while its own child processes commit to the
+    /// same store, so that lost update is a real event and not a hypothetical.
+    ///
+    /// A `Database::new()` that was never loaded has an empty baseline and
+    /// therefore nothing to conflict with.
     #[serde(skip)]
-    loaded_stamp: std::cell::Cell<Option<FileStamp>>,
+    store: std::cell::RefCell<crate::plan::StoreState>,
 }
 
 fn now_secs() -> u64 {
@@ -221,116 +215,88 @@ impl Database {
             .collect()
     }
 
-    /// Load a database, refusing anything this build cannot read correctly.
+    /// Load a plan store.
     ///
-    /// Bincode is not self-describing: handed bytes from a different schema it
-    /// will happily decode garbage or fail with something cryptic. The header
-    /// makes a mismatch explicit instead of silent.
+    /// A delegation: everything about the on-disk shape lives in
+    /// [`crate::plan`], and this signature is what keeps that true of the
+    /// whole tree above it — no call site knows the ledger stopped being one
+    /// opaque binary blob.
+    ///
+    /// The contract is unchanged from the blob: a `path` that does not exist
+    /// is an empty database and nothing is created, so a read-only invocation
+    /// in an unrelated repository leaves no plan store behind. What is new is
+    /// that a *damaged* store still refuses to load rather than loading
+    /// partially, and that a store written by a newer forgectl loads anyway.
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        let payload = Self::check_header(&bytes, path)?;
-        let db: Self = bincode::deserialize(payload)
-            .map_err(|e| format!("failed to decode {}: {}", path.display(), e))?;
-        db.loaded_stamp.set(stamp_of(path));
+        let (mut db, state) = crate::plan::load(path)?;
+        db.store = std::cell::RefCell::new(state);
         Ok(db)
     }
 
-    /// Validate the header and return the bincode payload after it.
-    fn check_header<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a [u8], String> {
-        if !bytes.starts_with(SCHEMA_MAGIC) {
-            return Err(format!(
-                "{} was written before schema versioning and cannot be read safely. \
-                 Its layout is unknown, and bincode would decode it as garbage rather \
-                 than fail. Recreate it, or keep an older forgectl to export from.",
-                path.display()
-            ));
-        }
-        let start = SCHEMA_MAGIC.len();
-        let end = start + 4;
-        if bytes.len() < end {
-            return Err(format!(
-                "{} is truncated: no schema version",
-                path.display()
-            ));
-        }
-        let version = u32::from_le_bytes([
-            bytes[start],
-            bytes[start + 1],
-            bytes[start + 2],
-            bytes[start + 3],
-        ]);
-        match version.cmp(&SCHEMA_VERSION) {
-            std::cmp::Ordering::Equal => Ok(&bytes[end..]),
-            std::cmp::Ordering::Greater => Err(format!(
-                "{} is schema v{}, but this forgectl only understands v{}. \
-                 Upgrade forgectl.",
-                path.display(),
-                version,
-                SCHEMA_VERSION
-            )),
-            // No migrations exist yet. When one is added, dispatch on `version`
-            // here rather than refusing.
-            std::cmp::Ordering::Less => Err(format!(
-                "{} is schema v{}, but this forgectl expects v{}, and no migration \
-                 from v{} exists. Recreate the database, or use a forgectl built \
-                 for v{}.",
-                path.display(),
-                version,
-                SCHEMA_VERSION,
-                version,
-                version
-            )),
-        }
+    /// Write the database out.
+    ///
+    /// A delegation, like `load`, and the same reason: the whole shape of the
+    /// store lives in [`crate::plan`], so that no caller above this line knows
+    /// the ledger stopped being one blob. All eleven `db.save(...)` sites in
+    /// workctl, the four the flow engine makes after every agent turn, and
+    /// `import_database` are unchanged.
+    ///
+    /// What changed underneath is worth knowing at this level anyway, because
+    /// it is why those unchanged call sites are safe: a save *projects* the
+    /// database onto the bytes each plan file should hold and writes only what
+    /// differs. A command that touched nothing but derived state — every sync,
+    /// every claim — produces no difference, so it writes the node-local
+    /// sidecars and returns without a single git subprocess. A command that
+    /// did change the plan writes what changed and records it as exactly one
+    /// commit.
+    ///
+    /// `&self` with the store state behind a `RefCell` is what keeps the
+    /// signature: the baseline a save adopts afterwards is bookkeeping about
+    /// the file, not a change to the database.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.store.borrow_mut();
+        crate::plan::save(path, self, &mut state)
     }
 
-    /// Write the database out, refusing to clobber a concurrent writer.
+    /// What the most recent [`save`](Self::save) did — and, if it did not
+    /// happen, whether running the same command again would make it happen.
     ///
-    /// Only checked when this database was actually loaded from the file it is
-    /// being written back to: a fresh `Database::new()` has nothing to conflict
-    /// with.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(loaded) = self.loaded_stamp.get() {
-            if let Some(current) = stamp_of(path) {
-                if current != loaded {
-                    return Err(format!(
-                        "{} changed on disk since it was loaded — another forgectl or \
-                         workctl process has written to it. Refusing to save, because \
-                         doing so would discard that work. Re-run this command.",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let tmp = dir.join(".forgectl.db.tmp");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(SCHEMA_MAGIC);
-        bytes.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
-        let payload = bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
-        bytes.extend_from_slice(&payload);
-        {
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
-            f.write_all(&bytes)
-                .map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
-            f.sync_all()
-                .map_err(|e| format!("failed to sync {}: {}", tmp.display(), e))?;
-        }
-        std::fs::rename(&tmp, path).map_err(|e| {
-            format!(
-                "failed to rename {} -> {}: {}",
-                tmp.display(),
-                path.display(),
-                e
-            )
-        })?;
-        // Our own write is not a conflict for the next save.
-        self.loaded_stamp.set(stamp_of(path));
-        Ok(())
+    /// `save` returns `Result<(), String>` and is pinned to that shape, so a
+    /// caller who wants to *act* on a failure rather than print it has nothing
+    /// to branch on but prose. This is the branch. It matters because every
+    /// `fctl` mutation used to print its save failure and exit 0: a refused
+    /// mutation, a store at a format this build must not write, and a clean
+    /// success were one event to the plugin's commands, to `workctl`'s
+    /// subprocess hand-offs and to the supervisor, while the mutation itself
+    /// lived only in the memory of a process about to exit.
+    ///
+    /// See [`plan::SaveOutcome`](crate::plan::SaveOutcome) for where the line
+    /// between the two failing answers is drawn. A database that has never
+    /// been saved answers `Saved`, because "nothing has gone wrong" is the
+    /// truth about it.
+    pub fn last_save_outcome(&self) -> crate::plan::SaveOutcome {
+        self.store.borrow().last_save
+    }
+
+    /// Make the next [`save`](Self::save) to `path` *replace* what is there
+    /// rather than merge into it.
+    ///
+    /// A save deletes the files its baseline holds and its projection does
+    /// not, so a database that never loaded — an import's, built from a JSON
+    /// envelope — has nothing to delete and leaves every entity already on
+    /// disk in place. That is a merge wearing the word "overwrite", and on the
+    /// one command that exists for disaster recovery it silently resurrects
+    /// whatever the backup was taken to be rid of.
+    ///
+    /// `&self` for the same reason `save` takes it: which bytes the store held
+    /// a moment ago is bookkeeping about the file, not a change to the model.
+    /// Deliberately **not** folded into `save`: a save that adopted the disk
+    /// as its own baseline would be a save with no concurrency check left in
+    /// it, since the check is precisely a comparison against what this
+    /// database read. Replacing is a thing a caller asks for out loud.
+    pub fn adopt_store_baseline(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.store.borrow_mut();
+        crate::plan::adopt_baseline(path, &mut state)
     }
 
     // --- DAG queries ---
@@ -1298,6 +1264,26 @@ mod tests {
         }
     }
 
+    /// Lay `db` out as a plan store at `store`, so a persistence test can go
+    /// on testing what it always tested: the round trip back through
+    /// `Database::load`.
+    ///
+    /// Scaffolding, and only on the writing side — `save` renders the same
+    /// projection, but it also bootstraps a git repository, diffs against the
+    /// baseline and commits, none of which any of these tests is about. The
+    /// reading side under test is the real thing.
+    fn seed_store(db: &Database, store: &Path) {
+        let files = crate::plan::schema::render(db, &crate::plan::schema::CompletedAt::default())
+            .expect("the projection must render");
+        for (relative, text) in files {
+            let path = store.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let mut baseline = crate::plan::sidecar::Baseline::default();
+        crate::plan::sidecar::write(store, db, &mut baseline).expect("the sidecars must write");
+    }
+
     fn make_group(id: &str) -> Group {
         Group {
             id: id.to_string(),
@@ -1757,10 +1743,15 @@ mod tests {
         let dir = std::env::temp_dir().join("forgectl-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("test.db");
+        let store = dir.join("plan");
         let mut db = Database::new();
         let mut f = make_feature("auth");
-        f.status = FeatureStatus::Coded;
+        // Status is no longer stored; it is folded back out of these facts on
+        // every load. A pushed branch that is no longer a draft, with nothing
+        // green against its head sha yet, is exactly `Coded` — so setting the
+        // facts is how a test asks for a status now, and asserting the status
+        // below is what checks the facts survived.
+        f.draft = false;
         f.dependencies = vec!["scout".to_string()];
         f.branch_sha = Some("abc123".to_string());
         f.ci_checks_green = true;
@@ -1772,8 +1763,8 @@ mod tests {
         let mut r = make_group("0.1.0");
         r.children = vec![GroupChild::Group("foundation".to_string())];
         db.add_group(r);
-        db.save(&db_path).unwrap();
-        let loaded = Database::load(&db_path).unwrap();
+        seed_store(&db, &store);
+        let loaded = Database::load(&store).unwrap();
         assert_eq!(loaded.features.len(), 1);
         let lf = &loaded.features["auth"];
         assert_eq!(lf.status, FeatureStatus::Coded);
@@ -1784,9 +1775,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A JSON flow step records its parsed response. Regression test: storing a
-    /// `serde_json::Value` there made the whole DB undecodable on the next load,
-    /// because bincode cannot deserialize via `deserialize_any`.
     /// Executions started in the same millisecond must not share an id — a
     /// batch of features starting together did exactly that, and each insert
     /// silently overwrote the previous one.
@@ -1820,7 +1808,7 @@ mod tests {
         let dir = std::env::temp_dir().join("forgectl-test-json-flow");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("test.db");
+        let store = dir.join("plan");
 
         let mut db = Database::new();
         db.register_flow(
@@ -1854,8 +1842,8 @@ mod tests {
         let next = db.flow_advance(&exec_id, r#"{"novel": true}"#).unwrap();
         assert_eq!(next, Some("research".to_string()));
 
-        db.save(&db_path).unwrap();
-        let loaded = Database::load(&db_path).unwrap();
+        seed_store(&db, &store);
+        let loaded = Database::load(&store).unwrap();
         let exec = &loaded.flow_executions[&exec_id];
         assert_eq!(exec.state.current_step, "research");
         assert_eq!(exec.state.executed.len(), 1);
@@ -2076,7 +2064,7 @@ mod tests {
         let dir = std::env::temp_dir().join("forgectl-test-feedback-roundtrip");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("test.db");
+        let store = dir.join("plan");
 
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
@@ -2088,9 +2076,9 @@ mod tests {
             Some("lucas"),
         )
         .unwrap();
-        db.save(&db_path).unwrap();
+        seed_store(&db, &store);
 
-        let loaded = Database::load(&db_path).unwrap();
+        let loaded = Database::load(&store).unwrap();
         let fb = loaded.flow_executions[&exec_id].feedback.as_ref().unwrap();
         assert_eq!(fb.outcome, FeedbackOutcome::Success);
         assert_eq!(fb.note, "worked great");
@@ -2256,7 +2244,7 @@ mod tests {
         let dir = std::env::temp_dir().join("forgectl-test-draft-roundtrip");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("test.db");
+        let store = dir.join("plan");
 
         let mut db = Database::new();
         db.register_flow("f", "F", None, "v1", vec![simple_step("a")]);
@@ -2274,9 +2262,9 @@ mod tests {
             },
         )
         .unwrap();
-        db.save(&db_path).unwrap();
+        seed_store(&db, &store);
 
-        let loaded = Database::load(&db_path).unwrap();
+        let loaded = Database::load(&store).unwrap();
         let flow = loaded.flow_get("f").unwrap();
         assert_eq!(flow.versions.len(), 2);
         assert_eq!(flow.versions[0].status, VersionStatus::Live);
@@ -2306,187 +2294,12 @@ mod tests {
         let dir = std::env::temp_dir().join("forgectl-default-branch-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("d.db");
+        let store = dir.join("plan");
         let mut db = Database::new();
         db.default_branch = "trunk".to_string();
-        db.save(&path).unwrap();
-        let loaded = Database::load(&path).unwrap();
+        seed_store(&db, &store);
+        let loaded = Database::load(&store).unwrap();
         assert_eq!(loaded.effective_default_branch(), "trunk");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- Schema versioning ---
-
-    #[test]
-    fn saved_files_carry_the_magic_and_version() {
-        let dir = std::env::temp_dir().join("forgectl-schema-header-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("h.db");
-        Database::new().save(&path).unwrap();
-
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.starts_with(SCHEMA_MAGIC));
-        let v = u32::from_le_bytes(
-            bytes[SCHEMA_MAGIC.len()..SCHEMA_MAGIC.len() + 4]
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!(v, SCHEMA_VERSION);
-        // And it still round-trips.
-        assert!(Database::load(&path).is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A file from before versioning has an unknown layout. Bincode would decode
-    /// it as garbage rather than fail, so it must be refused by name.
-    #[test]
-    fn a_legacy_unversioned_file_is_refused_clearly() {
-        let dir = std::env::temp_dir().join("forgectl-schema-legacy-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("legacy.db");
-        // Exactly what an older build wrote: bare bincode, no header.
-        std::fs::write(&path, bincode::serialize(&Database::new()).unwrap()).unwrap();
-
-        let err = Database::load(&path).unwrap_err();
-        assert!(err.contains("before schema versioning"), "got: {}", err);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_newer_schema_is_refused_with_an_upgrade_hint() {
-        let dir = std::env::temp_dir().join("forgectl-schema-newer-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("newer.db");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(SCHEMA_MAGIC);
-        bytes.extend_from_slice(&(SCHEMA_VERSION + 7).to_le_bytes());
-        bytes.extend_from_slice(&bincode::serialize(&Database::new()).unwrap());
-        std::fs::write(&path, bytes).unwrap();
-
-        let err = Database::load(&path).unwrap_err();
-        assert!(err.contains("Upgrade forgectl"), "got: {}", err);
-        assert!(
-            err.contains(&format!("v{}", SCHEMA_VERSION + 7)),
-            "got: {}",
-            err
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_older_schema_is_refused_until_a_migration_exists() {
-        let dir = std::env::temp_dir().join("forgectl-schema-older-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("older.db");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(SCHEMA_MAGIC);
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&bincode::serialize(&Database::new()).unwrap());
-        std::fs::write(&path, bytes).unwrap();
-
-        let err = Database::load(&path).unwrap_err();
-        assert!(err.contains("no migration"), "got: {}", err);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_truncated_header_is_reported_rather_than_panicking() {
-        let dir = std::env::temp_dir().join("forgectl-schema-trunc-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("trunc.db");
-        // Magic present, version cut short.
-        let mut bytes = SCHEMA_MAGIC.to_vec();
-        bytes.push(1);
-        std::fs::write(&path, bytes).unwrap();
-
-        let err = Database::load(&path).unwrap_err();
-        assert!(err.contains("truncated"), "got: {}", err);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- Concurrent writers ---
-
-    /// Every save rewrites the whole file, so a process that loaded, worked, and
-    /// then saved would silently discard whatever another process wrote in
-    /// between. `workctl loop` holds a database open for minutes.
-    #[test]
-    fn saving_over_a_concurrent_write_is_refused() {
-        let dir = std::env::temp_dir().join("forgectl-concurrent-write-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("c.db");
-
-        let mut first = Database::new();
-        first.add_feature(make_feature("a"));
-        first.save(&path).unwrap();
-
-        // Two processes load the same database.
-        let long_running = Database::load(&path).unwrap();
-        let mut other = Database::load(&path).unwrap();
-
-        // The second one writes something the user cares about.
-        other.get_feature_mut("a").unwrap().status = FeatureStatus::Coded;
-        other.save(&path).unwrap();
-
-        // The first must not quietly undo it.
-        let err = long_running.save(&path).unwrap_err();
-        assert!(err.contains("changed on disk"), "got: {}", err);
-
-        let on_disk = Database::load(&path).unwrap();
-        assert_eq!(
-            on_disk.features["a"].status,
-            FeatureStatus::Coded,
-            "the concurrent write must survive"
-        );
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Saving repeatedly from one process is normal — `run_flow_auto` saves
-    /// after every step — and must not trip the check on its own writes.
-    #[test]
-    fn repeated_saves_from_one_process_are_fine() {
-        let dir = std::env::temp_dir().join("forgectl-repeat-save-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("r.db");
-
-        let mut db = Database::new();
-        db.add_feature(make_feature("a"));
-        db.save(&path).unwrap();
-        let mut db = Database::load(&path).unwrap();
-        for status in [
-            FeatureStatus::Specced,
-            FeatureStatus::Coded,
-            FeatureStatus::Qa,
-        ] {
-            db.get_feature_mut("a").unwrap().status = status;
-            db.save(&path)
-                .expect("a process must be able to save its own work repeatedly");
-        }
-        assert_eq!(
-            Database::load(&path).unwrap().features["a"].status,
-            FeatureStatus::Qa
-        );
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A database that was never loaded has nothing to conflict with.
-    #[test]
-    fn a_fresh_database_saves_without_a_conflict_check() {
-        let dir = std::env::temp_dir().join("forgectl-fresh-save-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("f.db");
-        Database::new()
-            .save(&path)
-            .expect("a fresh database should save");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

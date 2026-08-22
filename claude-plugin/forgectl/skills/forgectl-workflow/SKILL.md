@@ -9,7 +9,14 @@ This repo plans and tracks work with `forgectl` (or its short alias `fctl`) inst
 
 ## Before doing anything else: confirm forgectl is actually in use
 
-Run `git rev-parse --show-toplevel` and check for a `.forgectl.db` file there (the default DB path; a project may override it with `--db`, in which case ask the user or check `git log`/`README` for the actual path). **If there's no forgectl database, this workflow doesn't apply** — don't assume the repo uses forgectl just because this skill loaded, and don't create a `.forgectl.db` unprompted.
+The plan is not a file inside the repo — it's a sibling git repository. For a checkout at `<root>`, the plan store is `<root>.plan` (a working checkout of branch `plan`, whose bare repo is `<root>.plan.git`), and the file that proves it is `<root>.plan/plan.yaml`:
+
+```bash
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+[ -f "$ROOT.plan/plan.yaml" ] && echo forge-managed || echo "not forge-managed"
+```
+
+Check for the *file*, not the directory — an empty or half-built `<root>.plan` is not a plan. A project may point `--db` somewhere else, in which case ask the user or check `git log`/`README` for the actual path; once you have the binary resolved (next section), `<bin> tree-status --porcelain` answers for whatever path that invocation resolves, printing `reason no-database` when there is none. **If there's no plan store, this workflow doesn't apply** — don't assume the repo uses forgectl just because this skill loaded, and don't create a plan unprompted; the first mutating command creates one, so running `add-feature` "just to see" adopts the repo.
 
 ## Binary resolution
 
@@ -59,9 +66,19 @@ Sometimes work happens in the trunk working tree before any feature tracks it �
 
 At any other time pushing is yours to do — `merge-feature` only pushes as a side effect of an actual merge. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `/forgectl:backup` for the trunk (also the right tool after a `--no-push` merge, or when the automatic push failed), `fctl capture <id> --push` when capturing, or push the specific branch explicitly — don't assume the trunk is called `main`, ask `fctl show-default-branch`.
 
-## Before a change that bumps SCHEMA_VERSION: export first
+## Before a change to the plan's file format: read the history, don't export
 
-A schema bump (a new or removed field on `Feature`/`Database`) makes the *on-disk* database unreadable by the *new* binary until it's recreated — bincode refuses anything that doesn't match `SCHEMA_VERSION` exactly, on purpose, rather than guessing at a decode. If you're about to implement a feature whose acceptance criteria says "SCHEMA_VERSION is bumped," run `fctl export > backup.json` **before** you rebuild, not after you discover the database won't load. Once the new binary is built, `fctl import backup.json` restores it — the import is forward/backward-tolerant of additive or removal-only changes (unknown JSON keys are ignored; missing keys default when the field carries `#[serde(default)]`), so this is usually a clean round-trip, not a manual re-entry.
+A format change no longer risks the plan, and there is no export-before-rebuild dance to remember. Each file in the plan store carries a `format_version`. A file written at an *older* version is upgraded forward when it loads; a file written at a *newer* version still loads, with the keys this build doesn't know about ignored — it just refuses to be rewritten until you're on a build that understands it. Nothing refuses to load because a version number moved, which is exactly what the old single-file store did, three times, each time losing detail.
+
+So if you're implementing a feature whose acceptance criteria change the plan's on-disk shape: change it, rebuild, and load. If something does go wrong, the plan's own git history is the recovery path, because every mutating command commits to it:
+
+```bash
+git -C "$ROOT.plan" log --oneline
+git -C "$ROOT.plan" show <commit>:features/<id>.yaml
+git -C "$ROOT.plan" checkout <commit> -- .      # then re-run the fctl command
+```
+
+`fctl export > backup.json` and `fctl import backup.json` still exist and are still the right tool for moving a plan to another machine or rebuilding one from a JSON dump; the import stays tolerant of additive or removal-only changes (unknown JSON keys ignored, missing keys defaulted). `SCHEMA_VERSION` versions that JSON envelope and nothing else now — bumping it does not make anything on disk unreadable.
 
 ## No PRs, no GitHub-side review
 
@@ -105,5 +122,21 @@ Capabilities come from `$FORGECTL_CAPS` (comma- or space-separated; `all` grants
 Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI/review reality (`sync-*`, `set-branch`, `set-ci`, `merge-feature`, …) are never gated: they describe reality rather than reshaping the plan.
 
 Run `fctl show-capabilities` to see what the current caller holds. A refusal exits 3 and names the command, the capability, and what to grant.
+
+### Exit codes
+
+`fctl` and `workctl` mean the same thing by these, and a mutating command's status is the only place a *lost* mutation shows up — the change reported on stdout lives in the process's memory until the save lands.
+
+| code | meaning |
+| --- | --- |
+| 0 | it worked |
+| 1 | `tree-status`: the trunk working tree is dirty. Elsewhere: an import or a load failed |
+| 2 | `FORGECTL_CAPS` could not be parsed |
+| 3 | the command needs a capability this caller does not hold |
+| 4 | **the mutation was refused**: another forgectl/workctl process reached those entities first, or the plan checkout had to be restored. Nothing was written over — run the same command again |
+| 5 | **the mutation failed**: the store is at a plan format this build must not write, its path is occupied, `local.json` will not parse, or git/the disk said no. Re-running will not help until a human deals with what the message names |
+| 128 | `tree-status`: the question does not apply here (not a repo, not forge-managed, a linked worktree, or HEAD off trunk) |
+
+A 4 is the one worth retrying automatically, and the only one. Retrying a 5 loops.
 
 **Do not set `$FORGECTL_CAPS` to get past a refusal.** It's trivially self-granted — that's exactly why granting it must be the user's deliberate act, not an agent's convenience. When you hit the gate, write up the exact commands you would run and hand them to the user. `$FORGECTL_AGENT`, if set, only labels the caller in refusal messages; it grants nothing.
