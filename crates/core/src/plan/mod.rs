@@ -374,7 +374,7 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         }
     }
 
-    sidecar::hydrate(store, &mut db);
+    sidecar::hydrate(store, &mut db)?;
 
     let now = now_secs();
     for feature in db.features.values_mut() {

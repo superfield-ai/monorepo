@@ -37,13 +37,23 @@
 //! class of failure that `FlowExecutedStep.parsed` being a `String` instead of
 //! a `serde_json::Value` exists to work around.
 //!
-//! **Losing either file is survivable, and that is what makes caching safe.**
-//! Merged-ness and wontfix-ness are *not* here: they are the archive directory
-//! a plan file sits in plus its `outcome` key. Delete `derived.json` and you
-//! lose branch/CI/review freshness for the features still in flight, which one
-//! `fctl sync-all-features` rebuilds; you lose nothing about what shipped. So
-//! a missing or unreadable cache is never an error — it is every field at its
-//! default plus one line on stderr.
+//! **Losing `derived.json` is survivable, and that is what makes caching
+//! safe.** Merged-ness and wontfix-ness are *not* here: they are the archive
+//! directory a plan file sits in plus its `outcome` key. Delete `derived.json`
+//! and you lose branch/CI/review freshness for the features still in flight,
+//! which one `fctl sync-all-features` rebuilds; you lose nothing about what
+//! shipped. So a missing or unreadable cache is never an error — it is every
+//! field at its default plus one line on stderr.
+//!
+//! **`local.json` is not a cache, and the two files are handled differently
+//! because of it.** Nothing anywhere rebuilds a flow execution transcript, a
+//! flow's version log, a vendor registration or the sandbox: this file is
+//! their only copy, and it is in no tree, on no ref and in no commit. So it is
+//! written the same all-or-nothing way a plan file is, and one that exists and
+//! will not parse stops the process instead of quietly becoming an empty one
+//! that the next save then writes over the wreckage. A file that is simply
+//! *absent* stays the ordinary silent case — that is what every store looks
+//! like until a flow is registered.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -326,6 +336,21 @@ impl LocalState {
 
 // --- Reading and writing ---
 
+/// What a `local.json` that exists and will not parse says, after the parse
+/// error that named the file.
+///
+/// A missing one is silent and an unreadable *derived* cache costs one line —
+/// but this file is refused outright, and the asymmetry is the whole point.
+/// `derived.json` is a cache of facts git, CI and review still hold, so losing
+/// it costs one `fctl sync-all-features`. Nothing anywhere rebuilds a flow
+/// execution transcript, a registered flow's version log, a vendor
+/// registration or the sandbox: this file is their only copy, it is in no
+/// tree, on no ref and in no commit. Continuing with an empty `LocalState`
+/// would mean the very next save writes that emptiness over the one copy,
+/// which turns a file we could not read into a file nobody can ever read
+/// again. So a load stops here, and so does a save.
+pub const UNREADABLE_LOCAL_STATE_NOTICE: &str = "This file is this node's only copy of its flows, flow executions, vendors, sandbox and selection history: nothing rebuilds it and it is in no commit, so forgectl will not run against it and overwrite it. Move it aside (or restore it from a backup) to continue.";
+
 /// Read and parse one sidecar, or say why not.
 ///
 /// The error text names the file, because "which of the two sidecars, and
@@ -336,23 +361,23 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     serde_json::from_str(&text).map_err(|e| format!("could not parse {}: {}", path.display(), e))
 }
 
-/// Write one sidecar.
+/// Write one sidecar so that a reader sees either all of it or none of it.
 ///
-/// A plain write, not the tmp-and-rename the plan files get: these two files
-/// are in the git directory where nothing else looks, they are rewritten in
-/// full on every save, and a torn one is rebuilt by the next sync rather than
-/// losing anything that shipped. Pretty-printed because the only reader who
-/// ever opens one by hand is doing so because something has already gone
-/// wrong.
+/// The same tmp + `sync_all` + `rename` the plan files get, and for a stronger
+/// reason than they have. A plan file torn by a crash is one entity, it is on
+/// a ref, and `git checkout` brings it back; `local.json` torn by a crash is
+/// every flow, every execution transcript and the sandbox at once, with no
+/// second copy anywhere. This used to be a bare `std::fs::write`, which
+/// truncates the one inode in place and then writes into it — so a crash, an
+/// OOM kill or an ENOSPC anywhere in the middle of the write that the flow
+/// engine performs after *every agent turn* left a truncated JSON object on
+/// disk. Pretty-printed because the only reader who ever opens one by hand is
+/// doing so because something has already gone wrong.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
-    }
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|e| format!("could not render {}: {}", path.display(), e))?;
     text.push('\n');
-    std::fs::write(path, text).map_err(|e| format!("could not write {}: {}", path.display(), e))
+    super::write_atomically(path, &text)
 }
 
 /// The derived cache for `store`, or every field at its default.
@@ -370,24 +395,30 @@ pub fn load_derived(store: &Path) -> DerivedState {
     }
 }
 
-/// The node-local runtime state for `store`, or empty.
+/// The node-local runtime state for `store`, empty when there is no file, and
+/// an error when there is one that will not parse.
 ///
-/// Also never an error. Unlike the derived cache this one says nothing when
-/// the file is simply absent: an empty `local.json` is what every store looks
-/// like until a flow is registered or a sandbox configured, and a line about
-/// it on every invocation would be noise. A file that *exists* and will not
-/// parse is different — that is a lost transcript, and it says so.
-pub fn load_local(store: &Path) -> LocalState {
-    let path = local_path(store);
+/// The absent case says nothing: an empty `local.json` is what every store
+/// looks like until a flow is registered or a sandbox configured, and a line
+/// about it on every invocation would be noise. That distinction is
+/// deliberate. A file that *exists* and will not parse is the other case
+/// entirely, and it refuses — see [`UNREADABLE_LOCAL_STATE_NOTICE`].
+pub fn load_local(store: &Path) -> Result<LocalState, String> {
+    Ok(read_local(&local_path(store))?.unwrap_or_default())
+}
+
+/// `local.json` as it is on disk right now: absent, or parsed, or a refusal.
+///
+/// One function for both readers — the load and the merge a save does — so
+/// that there is exactly one place where "we will not overwrite what we
+/// cannot read" is decided.
+fn read_local(path: &Path) -> Result<Option<LocalState>, String> {
     if !path.exists() {
-        return LocalState::default();
+        return Ok(None);
     }
-    match read_json(&path) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("{} — continuing with no local runtime state.", e);
-            LocalState::default()
-        }
+    match read_json::<LocalState>(path) {
+        Ok(state) => Ok(Some(state)),
+        Err(e) => Err(format!("{}. {}", e, UNREADABLE_LOCAL_STATE_NOTICE)),
     }
 }
 
@@ -396,9 +427,14 @@ pub fn load_local(store: &Path) -> LocalState {
 /// Ordering note for the caller: this must happen before
 /// `dag::recompute_status` runs over the features, because the claim lease it
 /// restores is the only input that derives `InProgress`.
-pub fn hydrate(store: &Path, db: &mut Database) {
+///
+/// An error means one thing only: `local.json` is there and will not parse.
+/// See [`UNREADABLE_LOCAL_STATE_NOTICE`] for why that stops the process when
+/// an unreadable `derived.json` does not.
+pub fn hydrate(store: &Path, db: &mut Database) -> Result<(), String> {
     load_derived(store).apply(db);
-    load_local(store).apply(db);
+    load_local(store)?.apply(db);
+    Ok(())
 }
 
 /// Write both sidecars from `db`.
@@ -407,8 +443,16 @@ pub fn hydrate(store: &Path, db: &mut Database) {
 /// which is every sync, every claim and all fifteen of workctl's. Those saves
 /// end here: nothing is staged and nothing is committed.
 pub fn write(store: &Path, db: &Database) -> Result<(), String> {
+    // Read `local.json` before writing anything, so that the one refusal this
+    // function has — a `local.json` that exists and will not parse — leaves
+    // both files exactly as it found them, with every byte of the only copy
+    // still there to be recovered from. A save that refuses is a save the
+    // caller will re-run.
+    let local_at = local_path(store);
+    read_local(&local_at)?;
+
     write_json(&derived_path(store), &DerivedState::from_database(db))?;
-    write_json(&local_path(store), &LocalState::from_database(db))
+    write_json(&local_at, &LocalState::from_database(db))
 }
 
 // --- Tests ---
@@ -638,7 +682,7 @@ mod tests {
         write(&path, &db).unwrap();
 
         let mut loaded = Database::new();
-        hydrate(&path, &mut loaded);
+        hydrate(&path, &mut loaded).expect("both sidecars must hydrate");
 
         let flow = &loaded.flows["triage"];
         assert_eq!(flow.name, "Triage");
@@ -756,7 +800,7 @@ mod tests {
         // authored half, and every derived field at its zero.
         let mut loaded = Database::new();
         loaded.add_feature(feature("auth"));
-        hydrate(&path, &mut loaded);
+        hydrate(&path, &mut loaded).expect("both sidecars must hydrate");
 
         let got = &loaded.features["auth"];
         assert_eq!(got.branch_sha.as_deref(), Some("aaaa111"));
@@ -798,11 +842,18 @@ mod tests {
         cleanup(&path);
     }
 
-    /// A store that has never been synced, and one whose cache has been
-    /// truncated by a `git clean` or a full disk. Both must load, both must
-    /// yield every field at its default, and neither may return an error —
-    /// losing the cache costs branch/CI freshness for the features still in
+    /// A store that has never been synced, and one whose *derived cache* has
+    /// been truncated by a `git clean` or a full disk. Both must load, both
+    /// must yield every field at its default, and neither may return an error
+    /// — losing the cache costs branch/CI freshness for the features still in
     /// flight and nothing at all about what has shipped.
+    ///
+    /// The unreadable `local.json` half of this test used to live here and
+    /// asserted the same tolerance. It does not any more: see
+    /// [`a_torn_local_json_refuses_rather_than_emptying_itself`], which is the
+    /// opposite assertion and the one that is right. The two files differ in
+    /// exactly one respect and it is decisive — a derived fact can be derived
+    /// again, and a flow execution transcript cannot.
     #[test]
     fn a_missing_or_corrupt_cache_hydrates_to_defaults() {
         let path = store("forgectl-plan-sidecar-missing-test");
@@ -812,7 +863,7 @@ mod tests {
         db.add_feature(feature("auth"));
 
         assert_eq!(load_derived(&path), DerivedState::default());
-        hydrate(&path, &mut db);
+        hydrate(&path, &mut db).expect("a store with no sidecars at all must hydrate");
         assert_eq!(
             DerivedFeature::from_feature(&db.features["auth"]),
             DerivedFeature::default(),
@@ -822,25 +873,18 @@ mod tests {
         assert!(db.select_history.is_empty());
         assert!(!db.sandbox.is_configured());
 
-        // Now the same store with both sidecars half-written.
+        // Now the same store with a half-written derived cache.
         std::fs::create_dir_all(paths::sidecar_dir(&path)).unwrap();
         std::fs::write(derived_path(&path), "{\"features\": {\"auth\":").unwrap();
-        std::fs::write(local_path(&path), "not json at all").unwrap();
 
         assert_eq!(load_derived(&path), DerivedState::default());
         let mut db = Database::new();
         db.add_feature(feature("auth"));
-        db.remediation_attempts.insert("auth".to_string(), 9);
-        hydrate(&path, &mut db);
+        hydrate(&path, &mut db).expect("an unreadable derived cache is not an error");
         assert_eq!(
             DerivedFeature::from_feature(&db.features["auth"]),
             DerivedFeature::default(),
             "an unreadable cache must cost no more than a missing one"
-        );
-        assert!(
-            db.remediation_attempts.is_empty(),
-            "an unreadable local.json replaces the runtime collections with empty ones, \
-             the same as a missing one"
         );
 
         cleanup(&path);
@@ -872,5 +916,137 @@ mod tests {
         thinned.add_feature(feature("untouched"));
         state.apply(&mut thinned);
         assert!(!thinned.features.contains_key("claimed"));
+    }
+
+    // --- Durability and concurrency ---
+
+    /// A registered flow, as small as the type allows.
+    fn flow(id: &str) -> RegisteredFlow {
+        RegisteredFlow {
+            id: id.to_string(),
+            name: id.to_string(),
+            steps: vec![step("classify")],
+            description: String::new(),
+            tags: Vec::new(),
+            vendor: None,
+            raw_yaml: String::new(),
+            live_version: 1,
+            versions: Vec::new(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        }
+    }
+
+    /// A `local.json` that exists and will not parse must stop the process,
+    /// not empty itself.
+    ///
+    /// The write that produces this state is the one the flow engine performs
+    /// after *every agent turn*, so a crash, an OOM kill or a full disk lands
+    /// in the middle of one routinely. What used to happen next: the load
+    /// printed one line, handed back an empty `LocalState`, and the very next
+    /// save wrote that emptiness over the file — every registered flow, every
+    /// version log, every vendor, the sandbox and every execution transcript,
+    /// gone, with no error, exit 0, and no second copy anywhere, because this
+    /// file is in no tree, on no ref and in no commit.
+    #[test]
+    fn a_torn_local_json_refuses_rather_than_emptying_itself() {
+        let path = store("forgectl-plan-sidecar-torn-local");
+
+        let mut db = Database::new();
+        db.flows.insert("triage".to_string(), flow("triage"));
+        write(&path, &db).expect("the first write lays the file down");
+
+        // Truncated in the middle, which is what a write interrupted half way
+        // through leaves behind.
+        let file = local_path(&path);
+        let whole = std::fs::read_to_string(&file).unwrap();
+        let torn = whole[..whole.len() / 2].to_string();
+        std::fs::write(&file, &torn).unwrap();
+
+        let refusal =
+            load_local(&path).expect_err("a torn local.json must not read as an empty one");
+        assert!(
+            refusal.contains("local.json") && refusal.contains(UNREADABLE_LOCAL_STATE_NOTICE),
+            "the refusal must name the file and say what to do about it: {refusal}"
+        );
+        let mut db = Database::new();
+        assert!(
+            hydrate(&path, &mut db).is_err(),
+            "and a load of the whole store must refuse for the same reason"
+        );
+
+        // The save half matters more than the load half: this is the one that
+        // would have destroyed the file.
+        let mut fresh = Database::new();
+        fresh.flows.insert("other".to_string(), flow("other"));
+        write(&path, &fresh).expect_err("a save must not overwrite a local.json it could not read");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            torn,
+            "every byte must still be there to be recovered from"
+        );
+
+        // A missing file is still the ordinary, silent case — that
+        // distinction is deliberate: an empty local.json is what every store
+        // looks like until a flow is registered.
+        std::fs::remove_file(&file).unwrap();
+        assert!(load_local(&path)
+            .expect("an absent local.json is normal")
+            .flows
+            .is_empty());
+
+        cleanup(&path);
+    }
+
+    /// Both sidecars are replaced, never truncated in place.
+    ///
+    /// `std::fs::write` opens the target with `O_TRUNC` and writes into it, so
+    /// for the length of the write the only copy of the file on disk is a
+    /// prefix of the new one — and every reader in that window, plus every
+    /// reader after a crash in that window, sees a truncated JSON object. The
+    /// atomic write puts the bytes in a temporary, `fsync`s it and renames it
+    /// over the target, so the target's inode is a *new* one every time and
+    /// nothing ever observes a partial file. The inode is what makes that
+    /// testable: a truncating write keeps it, a rename replaces it.
+    #[test]
+    fn both_sidecars_are_written_all_or_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let path = store("forgectl-plan-sidecar-atomic");
+
+        let mut db = Database::new();
+        db.flows.insert("triage".to_string(), flow("triage"));
+        write(&path, &db).unwrap();
+
+        let inodes = |path: &Path| {
+            (
+                std::fs::metadata(derived_path(path)).unwrap().ino(),
+                std::fs::metadata(local_path(path)).unwrap().ino(),
+            )
+        };
+        let before = inodes(&path);
+        db.flows.insert("release".to_string(), flow("release"));
+        write(&path, &db).unwrap();
+        let after = inodes(&path);
+
+        assert_ne!(
+            before.0, after.0,
+            "derived.json must be renamed into place, not truncated and rewritten"
+        );
+        assert_ne!(
+            before.1, after.1,
+            "local.json must be renamed into place, not truncated and rewritten"
+        );
+
+        let leftovers: Vec<String> = std::fs::read_dir(paths::sidecar_dir(&path))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a completed write leaves no temporary behind: {leftovers:?}"
+        );
+
+        cleanup(&path);
     }
 }
