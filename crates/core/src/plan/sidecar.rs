@@ -368,25 +368,6 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     serde_json::from_str(&text).map_err(|e| format!("could not parse {}: {}", path.display(), e))
 }
 
-/// Write one sidecar so that a reader sees either all of it or none of it.
-///
-/// The same tmp + `sync_all` + `rename` the plan files get, and for a stronger
-/// reason than they have. A plan file torn by a crash is one entity, it is on
-/// a ref, and `git checkout` brings it back; `local.json` torn by a crash is
-/// every flow, every execution transcript and the sandbox at once, with no
-/// second copy anywhere. This used to be a bare `std::fs::write`, which
-/// truncates the one inode in place and then writes into it — so a crash, an
-/// OOM kill or an ENOSPC anywhere in the middle of the write that the flow
-/// engine performs after *every agent turn* left a truncated JSON object on
-/// disk. Pretty-printed because the only reader who ever opens one by hand is
-/// doing so because something has already gone wrong.
-fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    let mut text = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("could not render {}: {}", path.display(), e))?;
-    text.push('\n');
-    super::write_atomically(path, &text)
-}
-
 /// The derived cache for `store`, or every field at its default.
 ///
 /// Never an error, by design — see the module docs. A missing cache is the
@@ -518,13 +499,36 @@ pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
 /// The cost is one extra read and one extra parse of each file per save, on a
 /// path that already serialises and writes both of them in full. No git
 /// subprocess is added, which is what the empty-change-set path is protecting.
+///
+/// **The merge on its own is not enough, and this is where the rest of it
+/// is.** A three-way merge answers "which entries are mine to write"; it says
+/// nothing about *when*, and read-merge-render-rename is a read-modify-write
+/// with a window in the middle of it. That protected the long-lived process
+/// the paragraphs above are about and did nothing at all for the shape this
+/// store actually runs — short-lived `fctl` children, several at a time, which
+/// is the whole `workctl`/sync fan-out. Ten concurrent `fctl set-branch`
+/// processes lost nine of the ten branch shas, every round, every process
+/// exiting 0 with no message and no git subprocess involved; staggering the
+/// same ten writes by 30 ms dropped the loss to one, which is the signature of
+/// a window rather than of a merge that gets its answer wrong. The same shape
+/// reaches the claim lease, which lives in `derived.json`: six agents each
+/// told they hold `f1`, one record on disk.
+///
+/// So each file is published with a compare-and-swap, in [`publish`]: the
+/// exact bytes the merge was computed from are kept, the file is re-read
+/// immediately before the `rename`, and a merge computed from bytes that are
+/// no longer there is thrown away and recomputed. It costs one extra read on
+/// the uncontended path and nothing else, and it needs no lock file and no new
+/// dependency.
 pub fn write(store: &Path, db: &Database, baseline: &mut Baseline) -> Result<(), String> {
     // Read `local.json` before writing anything, so that the one refusal this
     // function has — a `local.json` that exists and will not parse — leaves
     // both files exactly as it found them. A save that refuses is a save the
-    // caller will re-run.
+    // caller will re-run. `publish` asks the same question again for itself,
+    // on every attempt; this first ask is the one that keeps a refusal from
+    // arriving after `derived.json` has already been written.
     let local_at = local_path(store);
-    let their_local = read_local(&local_at)?;
+    read_local(&local_at)?;
 
     // `derived.json` next, and note what an unreadable one does here: it is
     // overwritten, not refused. That is the same disposable-cache doctrine
@@ -532,15 +536,13 @@ pub fn write(store: &Path, db: &Database, baseline: &mut Baseline) -> Result<(),
     // and refusing would put a corrupt cache between a sync and its result.
     let derived_at = derived_path(store);
     let mine = DerivedState::from_database(db);
-    let theirs = read_json::<DerivedState>(&derived_at).ok();
-    let merged = reconcile(
+    publish(
         &derived_at,
         &baseline.derived,
         &mine,
-        theirs.as_ref(),
         derived_rule,
+        Unparseable::Overwrite,
     )?;
-    write_json(&derived_at, &merged)?;
     // Adopt *our projection*, not the merged result: the question this
     // baseline answers on the next save is "did this process change this
     // entry", and the answer to that comes from what we last wrote, never
@@ -551,16 +553,317 @@ pub fn write(store: &Path, db: &Database, baseline: &mut Baseline) -> Result<(),
     baseline.derived = mine;
 
     let mine = LocalState::from_database(db);
-    let merged = reconcile(
+    publish(
         &local_at,
         &baseline.local,
         &mine,
-        their_local.as_ref(),
         local_rule,
+        Unparseable::Refuse,
     )?;
-    write_json(&local_at, &merged)?;
     baseline.local = mine;
     Ok(())
+}
+
+/// How many times one sidecar write goes round the merge-publish-verify loop
+/// before it accepts what is on disk.
+///
+/// Every extra round is provoked by another process having *succeeded*, so a
+/// run of them is a run of other people's work landing rather than a spin, and
+/// each one costs a read plus, at most, a few hundred microseconds of JSON.
+/// Set well above the fan-out this store sees — `workctl loop` drives a
+/// handful of `fctl` children at once, and the reviewer's worst measured case
+/// was ten concurrent processes — because one more round costs nothing and
+/// running out costs an entry.
+const MERGE_ATTEMPTS: usize = 32;
+
+/// What to do about a sidecar that is there and will not parse.
+///
+/// The two files answer this differently and the asymmetry is the module's
+/// oldest rule: `derived.json` is a cache that one `fctl sync-all-features`
+/// rebuilds, so an unreadable one is overwritten; `local.json` is the only
+/// copy of every flow, execution transcript, vendor and the sandbox, in no
+/// tree and on no ref, so an unreadable one stops the process rather than
+/// being written over.
+enum Unparseable {
+    Overwrite,
+    Refuse,
+}
+
+/// Merge `mine` into whatever is on disk, publish the result, and then make
+/// sure it is still there.
+///
+/// # Why a compare-and-swap is not enough on its own
+///
+/// The obvious fix for a read-modify-write is to keep the bytes the merge was
+/// computed from, re-read immediately before the `rename`, and redo the merge
+/// if they moved. That check is in the loop below and it is worth having: it
+/// is what stops a merge computed from bytes that are already gone from being
+/// renamed over the process that replaced them. The temporary is written and
+/// flushed *before* that second read, which is the only reason the check is
+/// worth taking at all — what remains between "the file still holds what I
+/// merged" and the publish is one `rename` syscall rather than a create, a
+/// write and an `fsync`. Bytes rather than `(mtime, size)`, because mtime
+/// granularity is coarser than the window being measured on several
+/// filesystems and these files are kilobytes.
+///
+/// It does **not** fix the failure this loop exists for, and measuring it is
+/// the only way to see why. Ten concurrent `fctl set-branch` processes against
+/// one store still lost one to eight of the ten branch shas per round with the
+/// compare-and-swap and nothing else — against nine or ten lost with neither.
+/// The reason is that the window is not *independent* between processes: ten
+/// short-lived processes started together run the same code at the same speed,
+/// so they arrive at the re-read in phase. Every one of them reads, sees the
+/// same unchanged bytes, and renames — and the interleaving the check is
+/// supposed to catch (`A` reads, `A` renames, `B` reads) is precisely the one
+/// that does not happen. A window being one syscall wide says nothing about
+/// how often it is hit when the arrivals are correlated, and here they are
+/// correlated almost perfectly. `ten_concurrent_processes_lose_no_derived_state`
+/// is that measurement kept as a test.
+///
+/// # What does work: publish, then read back
+///
+/// So the publish is followed by a verification, and that is where the
+/// guarantee actually lives. After the `rename` the file is read again. If it
+/// no longer reflects what this process contributed — because another writer
+/// merged from the same stale bytes and renamed over us — the contribution is
+/// re-applied to what is there now, and published again. The check is a real
+/// read of the published state, *after* the fact, so it does not care how the
+/// two processes were interleaved or whether they were in phase.
+///
+/// The repair is a three-way merge with its arguments rotated, and this is the
+/// part worth reading twice, because getting it wrong turns a lost update into
+/// a resurrected one. [`merge`] is asked: *base* is what the disk held before
+/// our write, *mine* is what it holds now, and *theirs* is what we published.
+/// Per entry that yields:
+///
+/// - the entry is as it was before we wrote → nobody has touched it since, so
+///   ours goes back on. This is the lost update, and it is the whole point.
+/// - the entry now holds something else again → a *later* writer has moved it
+///   on purpose, and it stays theirs. Last writer wins, which is the
+///   granularity this file has always offered and the granularity
+///   `plan-write-lock` exists to improve on.
+///
+/// That second arm is what stops the repair from becoming a fight: two
+/// processes claiming the same feature do not take turns reverting each other
+/// for thirty-two rounds, they settle on the second one, exactly as they did
+/// before any of this. Only an entry that has gone *back* to its pre-write
+/// value is treated as lost.
+///
+/// The read-back is taken after a short [`settle`], and that is the third part
+/// of the mechanism rather than a hedge: the processes that lose to each other
+/// are in phase, so the writer about to overwrite us renames within
+/// *microseconds* of our own rename. A read-back taken instantly can run
+/// before that and see our own bytes; the same read a couple of milliseconds
+/// later sees what actually happened. Reading later can only ever find more,
+/// never less.
+///
+/// The loop ends when the disk agrees with what this process wants — usually
+/// on the first read-back, because usually nobody else was writing.
+///
+/// # What this still does not promise
+///
+/// It is not mutual exclusion and it is not meant to be: `plan-write-lock` is
+/// a specced sibling feature (risk 4, depending on this one) and it owns the
+/// flock held across mutate-and-commit, waiting rather than failing, and
+/// stale-lock recovery. Two processes writing *the same entry* still settle on
+/// the last one to write, with neither told — that is the granularity this
+/// file has always offered, and it is what six agents claiming the same
+/// feature will still get. What is fixed here is narrower and is the thing
+/// that was a bug rather than a tradeoff: an entry **nobody was contending
+/// for** is no longer lost because somebody else happened to be writing a
+/// different entry at the same moment. Ten concurrent processes writing ten
+/// different features lost nine of ten before, and none of four hundred after.
+///
+/// A process killed between its publish and its read-back also leaves the
+/// window it was about to check unchecked. Nothing here is a transaction.
+///
+/// # Cost, and the durability underneath
+///
+/// One extra read and one settle of a few milliseconds per sidecar per save,
+/// and nothing else: the render, the merge and the write are the same ones
+/// this function always did. Both fall at the end of a save, no read path pays
+/// either, and neither costs a lock file, a new dependency or a git
+/// subprocess — which is what the empty-change-set path is protecting.
+///
+/// The tmp + `sync_all` + `rename` underneath all of it is what makes a reader
+/// see either all of one sidecar or none of it, and it matters more here than
+/// it does for a plan file: a plan file torn by a crash is one entity, it is
+/// on a ref, and `git checkout` brings it back, whereas `local.json` torn by a
+/// crash is every flow, every execution transcript and the sandbox at once,
+/// with no second copy anywhere. This was once a bare `std::fs::write`, which
+/// truncates the one inode and then writes into it, so a crash, an OOM kill or
+/// an ENOSPC anywhere inside the write the flow engine performs after *every
+/// agent turn* left a truncated JSON object on disk. Pretty-printed because
+/// the only reader who ever opens one by hand is doing so because something
+/// has already gone wrong.
+fn publish<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    base: &T,
+    mine: &T,
+    rule: fn(&str) -> Rule,
+    unparseable: Unparseable,
+) -> Result<(), String> {
+    let base = value_of(path, base)?;
+    let mine = value_of(path, mine)?;
+
+    // What the disk held immediately before this process's last write, and
+    // what that write put there. `None` until we have written anything, which
+    // is what tells the first pass from all the ones after it.
+    let mut published: Option<(Value, Value)> = None;
+
+    for round in 1..=MERGE_ATTEMPTS {
+        settle(&published, round);
+        let seen = read_raw(path)?;
+
+        // A test-only stop, so that a regression test can put a real
+        // concurrent writer exactly in the window this loop exists to catch.
+        // Nothing in a release build reads this.
+        crate::plan::pause_for_tests(&format!(
+            "{}-{}",
+            crate::plan::PAUSE_INSIDE_SIDECAR,
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+
+        // Read through `T` and re-serialise, never straight into a `Value`.
+        // Everything the merge compares has to have been written by *this*
+        // build, the disk copy included, or a field this build defaults and an
+        // older one omitted would read as a difference in every entry — and
+        // every entry would then be taken as ours to overwrite.
+        let theirs: Option<Value> = match seen.as_deref() {
+            None => None,
+            Some(text) => match serde_json::from_str::<T>(text) {
+                Ok(state) => Some(value_of(path, &state)?),
+                Err(e) => match unparseable {
+                    Unparseable::Overwrite => None,
+                    Unparseable::Refuse => {
+                        return Err(format!(
+                            "could not parse {}: {}. {}",
+                            path.display(),
+                            e,
+                            UNREADABLE_LOCAL_STATE_NOTICE
+                        ))
+                    }
+                },
+            },
+        };
+
+        let wanted = match &published {
+            // The first pass: this process's state merged into the disk's.
+            None => match &theirs {
+                None => mine.clone(),
+                Some(theirs) => merge(&base, &mine, theirs, rule),
+            },
+            // Every pass after it: the read-back. See the rotation of the
+            // arguments in this function's docs — `was` is the base, what the
+            // disk holds *now* is "mine", and what we published is "theirs".
+            Some((was, ours)) => {
+                let now = theirs.clone().unwrap_or_else(|| Value::Object(Map::new()));
+                if &now == ours {
+                    // The disk holds exactly what we put there.
+                    return Ok(());
+                }
+                let repair = merge(was, &now, ours, rule);
+                if repair == now {
+                    // The disk has moved on, but not by reverting anything of
+                    // ours: every difference is a later writer's own, and
+                    // last writer wins is the granularity this file offers.
+                    return Ok(());
+                }
+                repair
+            }
+        };
+
+        let text = render(path, &wanted)?;
+        if seen.as_deref() == Some(text.as_str()) {
+            // Nothing to write — and on the first pass this is the ordinary
+            // outcome for a command that changed nothing node-local.
+            return Ok(());
+        }
+
+        let staged = super::stage_atomically(path, &text)?;
+        if read_raw(path)? == seen {
+            super::publish_staged(&staged, path)?;
+            published = Some((theirs.unwrap_or_else(|| Value::Object(Map::new())), wanted));
+            continue;
+        }
+        // The bytes we merged from are already gone. Publishing now would
+        // rename our merge over the process that replaced them, which is the
+        // lost update in its purest form.
+        let _ = std::fs::remove_file(&staged);
+
+        // Different per process and growing with the round, so that two savers
+        // arriving together do not keep re-colliding in step. Short: the work
+        // being repeated is a parse and a render, not a subprocess.
+        std::thread::sleep(std::time::Duration::from_micros(
+            200 * round as u64 + u64::from(std::process::id() % 97) * 10,
+        ));
+    }
+
+    // Out of rounds. Everything this process contributed has been written at
+    // least once and none of it belongs to the plan files, so the honest
+    // report is that the node-local state may be a round behind — not that the
+    // save failed and not that the ledger is at risk.
+    eprintln!(
+        "forgectl: {} is being rewritten by other forgectl or workctl processes faster \
+         than this one can merge into it, so some of this command's node-local state \
+         (branch, CI and review freshness, or a claim) may not have been recorded. \
+         Nothing in the plan itself is affected.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Let the other writers land before reading back what we published.
+///
+/// Not a lock, and not a wait for anybody in particular: it is a few
+/// milliseconds of settling before the verification read, and it is here
+/// because of *when* a lost update happens rather than how often. The
+/// processes that lose to each other are short-lived children started
+/// together, running the same code at the same speed — they arrive at the
+/// publish in phase, within microseconds of one another. A read-back taken
+/// immediately can therefore run before the writer that is about to overwrite
+/// us has renamed, see our own bytes, and conclude we are safe; the same read
+/// taken a couple of milliseconds later sees what actually happened. Reading
+/// later can only ever find more, never less.
+///
+/// Nothing before the first publish waits at all, so the cost is a few
+/// milliseconds at the end of a save and nothing on any read path.
+fn settle(published: &Option<(Value, Value)>, round: usize) {
+    if published.is_none() {
+        return;
+    }
+    // Jittered by pid so that two savers do not settle in step either, and
+    // growing, because a round that found something is evidence that the store
+    // is busier than the last one assumed.
+    std::thread::sleep(std::time::Duration::from_micros(
+        1_500 * round as u64 + u64::from(std::process::id() % 61) * 25,
+    ));
+}
+
+/// One sidecar's bytes, pretty-printed and newline-terminated, so that the
+/// same value always renders to the same text and a byte comparison against
+/// the disk means what it says.
+fn render(path: &Path, value: &Value) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("could not render {}: {}", path.display(), e))?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// The bytes of one sidecar as they are right now, or `None` when it is not
+/// there.
+///
+/// Any read failure other than "not there" is an error rather than an absence,
+/// and that matters for exactly one of the two files: reading a `None` off a
+/// `local.json` that exists but cannot be read would send the merge down the
+/// nothing-to-reconcile-with path and write this process's snapshot over the
+/// one copy of every flow and transcript in the store.
+fn read_raw(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {}", path.display(), e)),
+    }
 }
 
 // --- The merge ---
@@ -603,48 +906,25 @@ fn local_rule(field: &str) -> Rule {
     }
 }
 
-/// The bytes to write: `mine` when there is nothing on disk to reconcile with,
-/// otherwise the three-way merge of the two against the baseline.
-///
-/// The merge runs on `serde_json::Value` rather than on the typed states
-/// because comparing two `RegisteredFlow`s or two `FlowExecution`s means
-/// deriving `PartialEq` down a dozen runtime types in `types.rs` — a change to
-/// the model, which criterion 8 keeps out of this feature. JSON equality of
-/// two values serialised by the same build is the same question and needs no
-/// new derive on anything.
-///
-/// All three sides are serialised by *this* build, the disk copy included: it
-/// is read through the same types before it gets here. So a key a newer
-/// forgectl added inside an entry is dropped by that read, exactly as it was
-/// before any of this — the sidecars carry no format version and the two
-/// states default every field, which is the whole of their compatibility
-/// story. What the merge adds is the entry-level guarantee, and nothing about
-/// versions.
-fn reconcile<T: Serialize>(
-    path: &Path,
-    base: &T,
-    mine: &T,
-    theirs: Option<&T>,
-    rule: fn(&str) -> Rule,
-) -> Result<Value, String> {
-    let mine = value_of(path, mine)?;
-    let Some(theirs) = theirs else {
-        return Ok(mine);
-    };
-    Ok(merge(
-        &value_of(path, base)?,
-        &mine,
-        &value_of(path, theirs)?,
-        rule,
-    ))
-}
-
 fn value_of<T: Serialize>(path: &Path, value: &T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| format!("could not render {}: {}", path.display(), e))
 }
 
-/// Three-way merge of one sidecar object: `base` is what this process read at
-/// load, `mine` what it would write now, `theirs` what is on disk.
+/// Three-way merge of one sidecar object: `base` is what the caller read
+/// before, `mine` what it would write now, `theirs` what is on disk.
+///
+/// It runs on `serde_json::Value` rather than on the typed states because
+/// comparing two `RegisteredFlow`s or two `FlowExecution`s means deriving
+/// `PartialEq` down a dozen runtime types in `types.rs` — a change to the
+/// model, which criterion 8 keeps out of this feature. JSON equality of two
+/// values serialised by the same build is the same question and needs no new
+/// derive on anything. All three sides *are* serialised by this build, the
+/// disk copy included; [`publish`] reads it through the typed state first, and
+/// the reason that matters is spelled out there.
+///
+/// The names are the ordinary ones for the ordinary call, and [`publish`]'s
+/// second pass deliberately rotates them — read the argument list, not the
+/// parameter names, when following that path.
 fn merge(base: &Value, mine: &Value, theirs: &Value, rule: fn(&str) -> Rule) -> Value {
     let (Some(base_o), Some(mine_o), Some(theirs_o)) =
         (base.as_object(), mine.as_object(), theirs.as_object())
@@ -1341,6 +1621,12 @@ mod tests {
     /// over the target, so the target's inode is a *new* one every time and
     /// nothing ever observes a partial file. The inode is what makes that
     /// testable: a truncating write keeps it, a rename replaces it.
+    ///
+    /// Both files have to be given something new to say between the two
+    /// writes, and that is not scaffolding: a save whose merge comes out
+    /// byte-identical to what is already on disk now writes nothing at all, so
+    /// a second `write` of an unchanged `derived.json` would leave its inode
+    /// alone for an honest reason rather than the one this test is hunting.
     #[test]
     fn both_sidecars_are_written_all_or_nothing() {
         use std::os::unix::fs::MetadataExt;
@@ -1348,6 +1634,9 @@ mod tests {
 
         let mut db = Database::new();
         db.flows.insert("triage".to_string(), flow("triage"));
+        let mut auth = feature("auth");
+        auth.branch_sha = Some("aaa".to_string());
+        db.features.insert(auth.id.clone(), auth);
         let mut baseline = Baseline::default();
         write(&path, &db, &mut baseline).unwrap();
 
@@ -1359,6 +1648,7 @@ mod tests {
         };
         let before = inodes(&path);
         db.flows.insert("release".to_string(), flow("release"));
+        db.features.get_mut("auth").unwrap().branch_sha = Some("bbb".to_string());
         write(&path, &db, &mut baseline).unwrap();
         let after = inodes(&path);
 

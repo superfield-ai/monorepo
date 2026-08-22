@@ -6,6 +6,82 @@
 //!
 //! Submodules land one per implementation step; only the ones whose files
 //! exist are declared, so the tree always compiles.
+//!
+//! # Concurrency: what a save guarantees, and exactly what it does not
+//!
+//! Several `fctl` and `workctl` processes write one store at the same time as
+//! a matter of course — `workctl loop` drives a handful of `fctl` children,
+//! agents run in parallel worktrees, and a sync fans out — so this is not a
+//! corner case to be waved at. There is **no lock**: `plan-write-lock` is a
+//! specced sibling feature (risk 4, depends on this one) and it owns the flock
+//! held across mutate-and-commit, waiting rather than failing, and stale-lock
+//! recovery. What is here instead is four guards, each closing a different
+//! window, and it is worth being precise about where they end.
+//!
+//! 1. **Plan files, at read time.** [`Inspection::of`] re-reads every path the
+//!    save means to touch and compares it against the bytes this database
+//!    loaded. A path somebody else has written — or created under an id we
+//!    were about to create — is *contested*: it is left alone, named in the
+//!    error, and the entities nobody was contending for are still saved. This
+//!    is the per-entity replacement for the old whole-store `(mtime, len)`
+//!    stamp.
+//! 2. **Plan files, at write time.** The check above is a check-then-act on
+//!    its own: three concurrent `fctl set-handoff x` processes measured out as
+//!    two clean successes, two commits, two different values for one field and
+//!    not a word to anybody. So [`still_as_inspected`] re-asks the same
+//!    question immediately before each `rename`, with the temporary already
+//!    written and flushed, and a save that has been overtaken refuses into the
+//!    ordinary rollback.
+//! 3. **The commit.** [`record_one_commit`] stages into an index of this
+//!    save's own and publishes with an exact compare-and-swap on the branch
+//!    tip; [`commit`] rebuilds on a tip that moved. Nothing about another
+//!    process's work can be swept into our tree, and nothing of ours can
+//!    silently replace a commit that has landed.
+//! 4. **The sidecars.** `derived.json` and `local.json` are merged entry by
+//!    entry against what is on disk, published with the same compare-and-swap,
+//!    and then **read back**: an entry this process wrote that has since gone
+//!    back to its pre-write value was taken by somebody who merged from stale
+//!    bytes, and it is re-applied. See [`sidecar::write`]. This is the *only*
+//!    guard a sync, a claim or any other empty-change-set save gets, because
+//!    those return before guards 1 to 3 ever run.
+//!
+//! ## The residual
+//!
+//! Guards 2 and 4 are built out of a re-read and a `rename`, and POSIX has no
+//! conditional rename, so each leaves a window of exactly one syscall: two
+//! processes can both re-read, both see what they expect, and both rename.
+//! Being one syscall wide is *not* the same as being rare, and this is the
+//! part that is easy to get wrong by reasoning instead of measuring — short
+//! processes started together run the same code at the same speed and arrive
+//! at the check in phase, so ten of them hit that window most of the time
+//! rather than almost never.
+//!
+//! Guard 4 answers that with the read-back, which does not care about the
+//! interleaving because it happens afterwards; with ten concurrent writers it
+//! took the measured loss from nine in ten to none in four hundred. **Guard 2
+//! has no equivalent**, because a plan file's write is followed by a commit
+//! and there is no "put it back" that is safe to do behind a commit that may
+//! already have landed. So when two saves of the *same entity* both pass the
+//! write-time check within that one syscall, the loser's mutation is gone and
+//! both processes report success.
+//!
+//! It is bounded in what it can cost: the branch and the checkout still agree
+//! afterwards, because the commit stages the file as it is *on disk* rather
+//! than from the in-memory projection — which is deliberate, and is why the
+//! loser's commit carries the winner's bytes under the loser's subject rather
+//! than reverting the winner. Nothing is left in a state nothing reconciles;
+//! what is lost is one command's change, and the evidence that it was ever
+//! asked for.
+//!
+//! Two writers of the same *sidecar entry* are a separate matter and are not a
+//! defect: they settle on the last one to write, which is the granularity that
+//! file has always offered.
+//!
+//! **`plan-write-lock` is what closes both.** Not a wider retry, not a longer
+//! backoff, and not a lock improvised here: mutual exclusion held across
+//! mutate-and-commit is the only thing that makes "the bytes I checked are the
+//! bytes I replace" true rather than very probable, and that feature exists,
+//! is specced, and names this feature as its dependency.
 
 pub mod git;
 pub mod paths;
@@ -259,6 +335,123 @@ fn absolutize(path: &Path) -> Result<PathBuf, String> {
 
 // --- Load ---
 
+/// Whether a save happened, and — when it did not — whether running the same
+/// command again would make it happen.
+///
+/// This exists so a *caller* can tell the difference, which before it existed
+/// nobody could: every failure `save` has ever had went out as one
+/// `Err(String)` that `fctl` printed to stderr before exiting 0. A refused
+/// mutation and an applied one were the same event to the plugin's
+/// `/forgectl:*` commands, to `workctl`'s six subprocess hand-offs and to the
+/// supervisor's restart logic, and the mutation itself existed only in the
+/// memory of a process that was about to exit. The distinction is carried here
+/// rather than in the error type because `Database::save`'s signature is fixed
+/// — the design's MUST NOT list pins it, and widening it would spread a
+/// `Result<(), SaveError>` across six subprocess boundaries and ~30 fixtures
+/// for a fact two of them need.
+///
+/// The line between the two arms is not "how bad is it", it is **"is the
+/// store's own state the reason"**:
+///
+/// - [`Refused`](Self::Refused) — another writer got to these entities first,
+///   or the checkout was restored underneath us. Nothing is wrong with the
+///   store, nothing was written over, and the same command run again reads
+///   the newer state and applies cleanly. Every message on this path ends by
+///   saying so out loud.
+/// - [`Failed`](Self::Failed) — the store is at a format this build must not
+///   write, its path is occupied by something that is not a plan, `local.json`
+///   will not parse, git would not commit, the disk said no. Re-running
+///   changes nothing until a human does something first.
+///
+/// Defaults to [`Saved`](Self::Saved) so that a database nobody has saved yet
+/// does not read as a failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The last save wrote everything it was asked to.
+    #[default]
+    Saved,
+    /// The last save did not apply, and re-running the command is the fix.
+    Refused,
+    /// The last save did not apply, and re-running it will not help.
+    Failed,
+}
+
+/// Exit code for a mutation that was **refused**: another writer got to those
+/// entities first, or the plan checkout was restored underneath the command.
+/// Nothing is wrong with the store, nothing was written over, and running the
+/// same command again is the whole fix.
+///
+/// **Why 4 and 5, and not 1.** The codes `fctl` already uses mean specific
+/// things and none of them is free. `1` is `tree-status`'s *dirty trunk* —
+/// `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches it exactly
+/// and blocks the session on it — as well as the import and load failures.
+/// `2` is an unparseable `FORGECTL_CAPS`. `3` is a capability refusal, which
+/// the workflow skill documents by number. `128` is `tree-status`'s "the
+/// question does not apply here". Folding a save failure into `1` would make
+/// "the plan did not save" indistinguishable from "trunk has uncommitted
+/// work", which is the kind of collision that turns an exit code back into no
+/// information at all.
+///
+/// They live in `forge-core` rather than in either binary because `fctl` and
+/// `workctl` both have to mean the same thing by them: the two hand each other
+/// `--db` across six subprocess boundaries, and a caller that learned to retry
+/// on 4 from one of them must not get "capability refused" from the other.
+pub const EXIT_SAVE_REFUSED: i32 = 4;
+
+/// Exit code for a mutation that **failed**: the store is at a plan format
+/// this build must not write, its path is occupied by something that is not a
+/// plan, `local.json` will not parse, git would not commit, or the disk said
+/// no. Re-running the command changes nothing until a human does something
+/// first. See [`EXIT_SAVE_REFUSED`] for why these two numbers.
+pub const EXIT_SAVE_FAILED: i32 = 5;
+
+impl SaveOutcome {
+    /// The exit code a command owes after [`save`] handed it an error.
+    ///
+    /// Asked only on the failing path, so [`Saved`](Self::Saved) cannot reach
+    /// it — and it answers for that case with the failure code rather than
+    /// with `0`, deliberately. This function has exactly one thing it must
+    /// never do, which is report a lost mutation as a success; making that
+    /// unreachable by construction is better than making it a branch somebody
+    /// can get wrong later.
+    pub fn failure_exit_code(self) -> i32 {
+        match self {
+            SaveOutcome::Refused => EXIT_SAVE_REFUSED,
+            SaveOutcome::Saved | SaveOutcome::Failed => EXIT_SAVE_FAILED,
+        }
+    }
+}
+
+/// One reason a save did not complete, and what a caller should do about it.
+///
+/// Private, and it stays private: it is the internal spelling that lets the
+/// dispositions above survive the walk back up to [`save`], which flattens it
+/// into the `Result<(), String>` the public API is pinned to.
+#[derive(Debug)]
+struct Failure {
+    outcome: SaveOutcome,
+    message: String,
+}
+
+impl Failure {
+    /// Somebody else got here first. Nothing is wrong; re-run the command.
+    fn refused(message: impl Into<String>) -> Self {
+        Failure {
+            outcome: SaveOutcome::Refused,
+            message: message.into(),
+        }
+    }
+
+    /// Something is wrong with the store, the disk or git. Re-running it will
+    /// not help until that is dealt with.
+    fn failed(message: impl Into<String>) -> Self {
+        Failure {
+            outcome: SaveOutcome::Failed,
+            message: message.into(),
+        }
+    }
+}
+
 /// Everything a load learned about the store, carried on the `Database` so
 /// that the save which follows it can tell what actually changed.
 ///
@@ -284,6 +477,15 @@ pub struct StoreState {
     pub sidecars: sidecar::Baseline,
     pub upgraded: usize,
     pub poison: Option<String>,
+    /// What the most recent [`save`] against this store did, as a fact a
+    /// caller can branch on rather than a sentence it has to read.
+    ///
+    /// It lives on the store's state and not in the error because
+    /// `Database::save` returns `Result<(), String>` and must keep doing so;
+    /// see [`SaveOutcome`] for why that constraint is worth honouring and what
+    /// the two failing arms mean. Every call to `save` sets it, success
+    /// included, so it can never be read as stale news from an earlier one.
+    pub last_save: SaveOutcome,
 }
 
 impl StoreState {
@@ -701,7 +903,27 @@ const STORE_FLAG: &str = "--db";
 ///    anything from the write onwards fails, put back exactly what this save
 ///    touched, baseline included.
 pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), String> {
-    if !is_live_checkout(store) && bootstrap(store)? == Bootstrapped::Reattached {
+    let outcome = attempt(store, db, state);
+    // Recorded on every path, the successful one included, so that
+    // `last_save` is always about the save that just ran. See [`SaveOutcome`].
+    state.last_save = match &outcome {
+        Ok(()) => SaveOutcome::Saved,
+        Err(failure) => failure.outcome,
+    };
+    outcome.map_err(|failure| failure.message)
+}
+
+/// [`save`] itself, with the disposition of each failure still attached.
+///
+/// Every `return Err` below says which of the two kinds it is, out loud, at
+/// the point where the reason is known — which is the only place it can be
+/// decided honestly. Reconstructing it afterwards by matching on the message
+/// text would put a second copy of the policy in a regex, and the messages are
+/// written for humans and change when a human is confused by one.
+fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Failure> {
+    if !is_live_checkout(store)
+        && bootstrap(store).map_err(Failure::failed)? == Bootstrapped::Reattached
+    {
         // The checkout was missing, so the `load` that produced `db` read an
         // empty store — but the branch was there the whole time and has just
         // been checked out again, so the store now holds every entity that
@@ -711,23 +933,29 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
         // against and delete. There is no honest merge to do here and nothing
         // has been lost, so stop: the re-run reads the restored store and does
         // exactly what was asked.
-        return Err(format!(
+        // Refused, not failed: nothing is wrong with the store — the ledger
+        // is intact and now visible again — and the re-run this message asks
+        // for is all it takes.
+        return Err(Failure::refused(format!(
             "the plan checkout at {} was missing and has been restored from {}. \
              This command's plan was loaded before that, so it does not know what \
              the restored store holds and saving it would write over the ledger. \
              Nothing has been changed — re-run this command.",
             store.display(),
             paths::bare_dir(store).display()
-        ));
+        )));
     }
 
     // The message already names the file and both versions, and says what to
-    // do about it; a save has nothing to add to it.
+    // do about it; a save has nothing to add to it. Failed rather than
+    // refused: re-running against a store this build must not write does the
+    // same nothing again, and the remedy in the message is to upgrade.
     if let Some(poison) = &state.poison {
-        return Err(poison.clone());
+        return Err(Failure::failed(poison.clone()));
     }
 
-    let desired = schema::render(db, &completion_dates(store, db, state))?;
+    let desired =
+        schema::render(db, &completion_dates(store, db, state)).map_err(Failure::failed)?;
     let change = Changes::between(&state.baseline, &desired);
 
     // Everything past this line is the part a sync must never reach — and
@@ -737,7 +965,7 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
     // guard for this path is inside that write, per entry, because the one
     // below is on the other side of the return.
     if change.is_empty() {
-        return sidecar::write(store, db, &mut state.sidecars);
+        return sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed);
     }
 
     // One read of every touched path, answering both of the questions the
@@ -749,10 +977,15 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
     if change.is_empty() {
         // Every path this save meant to touch is contested, so there is
         // nothing to write and nothing to undo.
-        return Err(before.refusal(false));
+        return Err(Failure::refused(before.refusal(false)));
     }
 
-    if let Err(failure) = write_and_commit(store, db, &change, &desired, state) {
+    // A test-only stop, so that a regression test can put a real concurrent
+    // writer exactly here — between the conflict check and the write it is
+    // supposed to protect. Nothing in a release build reads this.
+    pause_for_tests(PAUSE_BEFORE_WRITING);
+
+    if let Err(failure) = write_and_commit(store, db, &change, &desired, &before, state) {
         return Err(rollback(store, &change, &desired, &before, state, failure));
     }
 
@@ -762,7 +995,7 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
     // The uncontested entities are saved and committed; the caller still has
     // to hear that the rest was not, because the mutation it asked for is
     // still only in memory.
-    Err(before.refusal(true))
+    Err(Failure::refused(before.refusal(true)))
 }
 
 /// Everything a save does once it has decided what to write: the projection
@@ -785,11 +1018,16 @@ fn write_and_commit(
     db: &Database,
     change: &Changes,
     desired: &BTreeMap<PathBuf, String>,
+    before: &Inspection,
     state: &mut StoreState,
-) -> Result<(), String> {
-    change.apply(store, desired, state)?;
-    sidecar::write(store, db, &mut state.sidecars)?;
-    commit(store, change)
+) -> Result<(), Failure> {
+    // The one step that can refuse rather than fail is the projection: its
+    // last act before each `rename` is to re-ask the question the inspection
+    // asked, and somebody else having answered it differently in the meantime
+    // is not a broken store. Everything after it — the sidecars, git — fails.
+    change.apply(store, desired, before, state)?;
+    sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
+    commit(store, change).map_err(Failure::failed)
 }
 
 /// The paths one save intends to touch, and nothing about their contents.
@@ -880,23 +1118,48 @@ impl Changes {
         &self,
         store: &Path,
         desired: &BTreeMap<PathBuf, String>,
+        before: &Inspection,
         state: &mut StoreState,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         for relative in &self.writes {
             let text = desired
                 .get(relative)
                 .expect("every write comes from the projection it is diffed against");
-            write_atomically(&store.join(relative), text)?;
+            let path = store.join(relative);
+            // Order matters and is the whole of the narrowing: the temporary
+            // is written and flushed *first*, so that the only thing left
+            // between the re-check and the publish is the `rename` itself.
+            // Staging after the re-check would put a file creation, a write
+            // and an `fsync` — milliseconds — back inside the window this
+            // exists to close.
+            let staged = stage_atomically(&path, text).map_err(Failure::failed)?;
+            if let Err(taken) = still_as_inspected(&path, before.prior.get(relative)) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(Failure::refused(taken));
+            }
+            publish_staged(&staged, &path).map_err(Failure::failed)?;
             state.baseline.insert(relative.clone(), text.clone());
         }
         for relative in &self.deletes {
             let path = store.join(relative);
+            // The same question before a removal, and it matters more here
+            // than on a write: a write that loses this race replaces bytes
+            // that are still recoverable from the branch, and a delete that
+            // loses it takes away a file whose *new* content nobody has seen
+            // yet.
+            still_as_inspected(&path, before.prior.get(relative)).map_err(Failure::refused)?;
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 // Somebody removing the file we were going to remove has
                 // produced the state we wanted; that is not a failure.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("could not remove {}: {}", path.display(), e)),
+                Err(e) => {
+                    return Err(Failure::failed(format!(
+                        "could not remove {}: {}",
+                        path.display(),
+                        e
+                    )))
+                }
             }
             state.baseline.remove(relative);
         }
@@ -977,13 +1240,23 @@ impl Inspection {
     /// Read every path `change` means to touch, and decide which of them
     /// another process has taken over.
     ///
-    /// This is the whole of the concurrency story, and it is deliberately not
-    /// a lock: `plan-write-lock` owns waiting, timeouts and stale-lock
-    /// recovery. What is owed here is the guarantee the old `(mtime, length)`
-    /// stamp gave — a save never silently discards a concurrent writer's work
-    /// — and a per-file comparison against the bytes we read at load gives it
-    /// at finer granularity, with no lock file, no new dependency and no git
-    /// subprocess.
+    /// This is the *read-time* half of the concurrency story, and it is
+    /// deliberately not a lock: `plan-write-lock` owns waiting, timeouts and
+    /// stale-lock recovery. What is owed here is the guarantee the old
+    /// `(mtime, length)` stamp gave — a save never silently discards a
+    /// concurrent writer's work — and a per-file comparison against the bytes
+    /// we read at load gives it at finer granularity, with no lock file, no
+    /// new dependency and no git subprocess.
+    ///
+    /// On its own it is a check-then-act, and it was one for a while: this
+    /// scan runs, and the write it protects happens milliseconds later, after
+    /// a render, a diff and an `ls-tree`. A process writing in that gap was
+    /// invisible, and three concurrent `fctl set-handoff x` processes produced
+    /// two clean successes, two commits and two different values for one
+    /// field, with neither process told. [`still_as_inspected`] is the other
+    /// half: the same question, re-asked with the temporary already on disk
+    /// and one `rename` left to go. The module header sets out what the two of
+    /// them together do and do not guarantee.
     ///
     /// A path the baseline never held is contested when the file is
     /// nevertheless there: "I did not read this and it already exists" is
@@ -1076,7 +1349,34 @@ impl Inspection {
 /// because a rename that beats its own data to disk yields an empty plan file
 /// after a power loss — which the store would then read as a corrupt entity
 /// and refuse the whole plan for.
+///
+/// Split into its two halves below because two callers need to do something
+/// *between* them — re-read the target and decide whether publishing is still
+/// the right thing to do. See [`stage_atomically`].
 fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
+    let staged = stage_atomically(path, text)?;
+    publish_staged(&staged, path)
+}
+
+/// The first half of [`write_atomically`]: put `text` in a temporary beside
+/// `path`, flush it to the platter, and hand back the temporary's name.
+///
+/// Separated from the publish so that the two writers with a compare-and-swap
+/// to do — [`Changes::apply`] for a plan file, [`sidecar::write`] for
+/// `derived.json` and `local.json` — can put the expensive part *before* the
+/// check rather than after it. Both of them re-read the target immediately
+/// before publishing to catch a writer that arrived since they last looked,
+/// and the value of that check is entirely a matter of how much runs between
+/// it and the `rename`: with the staging in front, what is left is one
+/// syscall; with the staging behind, it would be a create, a write and an
+/// `fsync`, which on a busy store is milliseconds and is the window the check
+/// was supposed to close.
+///
+/// The caller owns the temporary from here: it must either [`publish_staged`]
+/// it or remove it. Nothing else will — the name is unique per process and per
+/// call (see [`temporary_for`]), so a leaked one is invisible to every other
+/// writer, and also invisible to the commit, which stages by pathspec.
+fn stage_atomically(path: &Path, text: &str) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no directory to be written into", path.display()))?;
@@ -1097,15 +1397,65 @@ fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+    Ok(tmp)
+}
+
+/// The second half of [`write_atomically`]: move a staged temporary over its
+/// target, in one step no reader can see the middle of.
+fn publish_staged(staged: &Path, path: &Path) -> Result<(), String> {
+    std::fs::rename(staged, path).map_err(|e| {
+        let _ = std::fs::remove_file(staged);
         format!(
             "could not rename {} -> {}: {}",
-            tmp.display(),
+            staged.display(),
             path.display(),
             e
         )
     })
+}
+
+/// Re-ask, at the last possible instant, the question [`Inspection::of`] asked
+/// at the start of the save: is this path still exactly as we found it?
+///
+/// This is the write-time half of the concurrency guard, and it exists because
+/// the read-time half on its own is a check-then-act. The scan runs, the
+/// projection is rendered, the sidecars go down, git is invoked — and the
+/// write happens milliseconds later against bytes nobody has looked at since.
+/// Three concurrent `fctl set-handoff x` processes measured out exactly as
+/// that shape predicts: two of them exited 0 with no refusal and no error,
+/// having written and committed different values for the same field, and only
+/// one of those values can exist. Neither process was told, and the ledger has
+/// no record that the other ever happened.
+///
+/// So the answer this gives is not "do I own this entity" — that is
+/// [`Inspection::of`]'s question and it has a different shape, keyed on the
+/// baseline. This one is narrower and it is about *stability*: whatever was
+/// there when we looked must still be there when we publish. A database with
+/// an empty baseline (`fctl import`, which deliberately writes over whatever
+/// it finds) is therefore unaffected by this in the ordinary case and still
+/// protected in the racing one — it refuses only if somebody writes *during*
+/// its save, which is the one case where importing over them would destroy
+/// work that was never on disk when the import decided what to write.
+///
+/// `expected` is `None` only for a path the inspection never read, which
+/// cannot happen — it reads the whole change set — and reads as "nothing to
+/// compare against, carry on" rather than as an assertion, because a save has
+/// no business panicking.
+fn still_as_inspected(path: &Path, expected: Option<&Option<String>>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let now = std::fs::read_to_string(path).ok();
+    if &now == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "{} was written by another forgectl or workctl process in the moment between \
+         this save's conflict check and its own write, so writing it now would discard \
+         that work with no record that it ever happened. Nothing of this command's \
+         change has been kept — re-run this command.",
+        path.display()
+    ))
 }
 
 /// A name for the temporary that no other writer can be using.
@@ -1594,6 +1944,66 @@ fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
     paths.iter().map(|path| git::arg(path)).collect()
 }
 
+/// The environment variable that opens a test-only pause: `<tag>:<ms>`.
+#[cfg(test)]
+pub(crate) const TEST_PAUSE: &str = "FORGECTL_TEST_PAUSE";
+
+/// Hold one named window open, for tests only.
+///
+/// Two of the guarantees in this module are about windows that are a few
+/// microseconds wide — "nobody wrote this path between the conflict check and
+/// the `rename`", "nobody wrote this sidecar between the merge and the
+/// `rename`" — and a regression test for either one has to put a *real*
+/// concurrent writer inside that window, reliably, every time. Waiting for it
+/// to happen by chance is a test that fails one run in fifty and is deleted by
+/// the third person who sees it do that; asserting on a simulated interleaving
+/// is a test of the simulation.
+///
+/// So the timing, and only the timing, is forced: every byte, file, process
+/// and git object in those tests is the real one. A child process is started
+/// with `FORGECTL_TEST_PAUSE=<tag>:<ms>`, it stops inside the window named by
+/// `tag`, the parent does its concurrent write while it is stopped, and the
+/// child then finishes and has to notice. The pause fires **once** per
+/// process, so the retry the check provokes runs at full speed and the test
+/// observes the recovery rather than the pause again.
+///
+/// Compiled only into the test binary: the release build has no such variable,
+/// no `getenv`, and no branch. That is also why the child processes in those
+/// tests are re-entries of the test binary rather than of `fctl` — `fctl`
+/// links a `forge-core` that does not contain this function.
+#[cfg(test)]
+pub(crate) fn pause_for_tests(tag: &str) {
+    static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Ok(spec) = std::env::var(TEST_PAUSE) else {
+        return;
+    };
+    let Some((wanted, ms)) = spec.split_once(':') else {
+        return;
+    };
+    if wanted != tag {
+        return;
+    }
+    let Ok(ms) = ms.parse::<u64>() else {
+        return;
+    };
+    if FIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+#[cfg(not(test))]
+pub(crate) fn pause_for_tests(_tag: &str) {}
+
+/// The window between [`Inspection::of`] and the first `rename` of
+/// [`Changes::apply`] — the check-then-act that [`still_as_inspected`] closes.
+pub(crate) const PAUSE_BEFORE_WRITING: &str = "before-writing";
+
+/// The window between reading a sidecar and publishing the merge of it —
+/// the read-modify-write that [`sidecar::write`]'s compare-and-swap closes.
+/// Suffixed with the file name, so a test can name which of the two it means.
+pub(crate) const PAUSE_INSIDE_SIDECAR: &str = "inside-sidecar";
+
 /// Undo a failed save by putting every path it touched back the way it was.
 ///
 /// Emphatically not `reset --hard` or `clean -fd`: the checkout is a working
@@ -1689,8 +2099,8 @@ fn rollback(
     desired: &BTreeMap<PathBuf, String>,
     before: &Inspection,
     state: &mut StoreState,
-    failure: String,
-) -> String {
+    failure: Failure,
+) -> Failure {
     // Things that went wrong while undoing, and things that were deliberately
     // not undone. They read very differently to a human and they must not be
     // pooled: the first says the store may need a hand, the second says the
@@ -1791,7 +2201,7 @@ fn rollback(
         }
     }
 
-    let mut report = failure;
+    let mut report = failure.message;
     if !overtaken.is_empty() {
         report.push_str(&format!(
             "\nAnother process reached some of the files this save wrote before the undo \
@@ -1806,7 +2216,13 @@ fn rollback(
         } else {
             "\nEverything else this save wrote has been put back the way it was."
         });
-        return report;
+        // The undo is complete, so the disposition the failure arrived with
+        // still stands: a save refused because somebody else got here first
+        // is still one that a re-run applies.
+        return Failure {
+            outcome: failure.outcome,
+            message: report,
+        };
     }
     report.push_str(&format!(
         "\nWorse, undoing it did not fully work either, so {} may hold files this save \
@@ -1814,7 +2230,12 @@ fn rollback(
         store.display(),
         trouble.join("\n")
     ));
-    report
+    // An undo that did not finish leaves this save's bytes somewhere in the
+    // store, and "re-run this command" stops being honest advice at that
+    // point: the re-run would diff against files this save half-wrote. So a
+    // refusal that could not be cleaned up is reported as a failure, whatever
+    // it started as, and the message above says which files to look at.
+    Failure::failed(report)
 }
 
 /// The commit's subject, built from this process's own argv.
@@ -4764,7 +5185,8 @@ mod tests {
                 "this fixture is for uncontested paths; the contest guard is tested elsewhere"
             );
             change
-                .apply(store, &desired, state)
+                .apply(store, &desired, &before, state)
+                .map_err(|failure| failure.message)
                 .expect("the projection must reach the disk");
             HalfDoneSave {
                 desired,
@@ -4781,8 +5203,9 @@ mod tests {
                 &self.desired,
                 &self.before,
                 state,
-                "the plan commit failed".to_string(),
+                Failure::failed("the plan commit failed"),
             )
+            .message
         }
     }
 
@@ -5222,6 +5645,534 @@ mod tests {
         assert!(
             back.features.contains_key("seed"),
             "the seed feature was lost as well"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- The write-time half of the concurrency guard ---
+
+    /// Names the store, and puts a child re-entry of this test binary into the
+    /// role of the save whose write is overtaken. See [`race_child`].
+    const LATE_CONTENTION: &str = "FORGECTL_TEST_LATE_CONTENTION";
+
+    /// Spawn a child re-entry of this test binary, running `test` and nothing
+    /// else, in the child mode `variable` switches on and stopped inside the
+    /// window `pause` names.
+    ///
+    /// The child is a real, separate process doing a real save against the
+    /// same store — not a thread, and not a hand-written interleaving of the
+    /// steps. What is arranged is only *when* it is inside the window under
+    /// test, because that window is a few microseconds wide and waiting for a
+    /// concurrent writer to land in it by luck is a test that passes forty-nine
+    /// runs in fifty and gets deleted by whoever sees the fiftieth.
+    fn race_child(
+        exe: &Path,
+        test: &str,
+        variable: &str,
+        store: &Path,
+        pause: &str,
+    ) -> std::process::Child {
+        std::process::Command::new(exe)
+            .args(["--exact", test, "--test-threads", "1", "--nocapture"])
+            .env(variable, store.as_os_str())
+            .env(TEST_PAUSE, pause)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test binary must be re-runnable")
+    }
+
+    /// Block until the child says it has loaded the store, then leave it a
+    /// generous head start to reach the window it is going to stop in.
+    ///
+    /// The margin is the point: the child announces itself *before* calling
+    /// `save`, and what is between that announcement and the pause is a few
+    /// stat calls, a render and one `ls-tree` — a handful of milliseconds. The
+    /// pauses below are more than a second, so this wait is two orders of
+    /// magnitude inside them on either side.
+    fn wait_for_the_child_to_load(store: &Path) {
+        let loaded = store.with_extension("loaded");
+        for _ in 0..4_000 {
+            if loaded.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!(
+            "the child never announced that it had loaded {}",
+            store.display()
+        );
+    }
+
+    /// Say that this child has loaded the store and is about to save it.
+    fn announce_loaded(store: &Path) {
+        std::fs::write(store.with_extension("loaded"), "")
+            .expect("the child must be able to signal");
+    }
+
+    /// Wait for a race child and hand back what it printed, insisting it
+    /// passed its own assertions.
+    fn expect_child_to_pass(child: std::process::Child, what: &str) {
+        let out = child.wait_with_output().expect("a child must be waitable");
+        assert!(
+            out.status.success(),
+            "{what}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A save whose conflict check passed and whose write was overtaken before
+    /// it landed must refuse, not overwrite.
+    ///
+    /// The defect: `Inspection::of` scanned, and `Changes::apply` wrote
+    /// milliseconds later, with nothing in between re-asking the question. Any
+    /// process writing in that gap was invisible. Three concurrent `fctl
+    /// set-handoff x` processes against one feature measured out exactly as
+    /// that predicts — two of them exiting 0 with no refusal and no error, two
+    /// commits touching `features/x.yaml` with different values for the same
+    /// field, and only one of those values able to exist. Neither process was
+    /// told, and nothing anywhere records that the other change was ever asked
+    /// for.
+    ///
+    /// The child here is the losing process, and it is a real one: it loads,
+    /// mutates, and stops between its conflict check and its write while this
+    /// test — a second, genuinely concurrent writer — loads the store fresh,
+    /// makes its own change to the same feature and commits it. The child then
+    /// has to notice.
+    ///
+    /// What it must NOT do is the thing it used to do: write `CHILD` over the
+    /// committed `PARENT`, commit that on the rebuilt tip, and report success.
+    #[test]
+    fn a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing() {
+        if let Ok(store) = std::env::var(LATE_CONTENTION) {
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.features
+                .get_mut("x")
+                .expect("the seed feature must be there")
+                .agent_handoff = "CHILD".to_string();
+            announce_loaded(&store);
+
+            let err = db
+                .save(&store)
+                .expect_err("a save overtaken between its check and its write must refuse");
+            assert!(
+                err.contains("features/x.yaml") && err.contains("between"),
+                "the refusal must name the path and say when it happened: {err}"
+            );
+            assert!(
+                err.contains("re-run this command"),
+                "a refusal owes the caller the remedy: {err}"
+            );
+            assert_eq!(
+                db.last_save_outcome(),
+                SaveOutcome::Refused,
+                "losing a race is a refusal, not a broken store"
+            );
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("overtaken-write");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        let mut x = feature("x");
+        x.agent_handoff = "SEED".to_string();
+        seed.add_feature(x);
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let child = race_child(
+            &exe,
+            "plan::tests::a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing",
+            LATE_CONTENTION,
+            &store,
+            &format!("{PAUSE_BEFORE_WRITING}:2500"),
+        );
+        wait_for_the_child_to_load(&store);
+
+        // The winner: a separate load, so it is not sharing one in-memory
+        // Database with anybody, and a full save that commits.
+        let mut winner = Database::load(&store).expect("the winner must load the store");
+        winner
+            .features
+            .get_mut("x")
+            .expect("the seed feature must be there")
+            .agent_handoff = "PARENT".to_string();
+        winner
+            .save(&store)
+            .expect("the winner's save is uncontended and must land");
+
+        expect_child_to_pass(child, "the overtaken save did not refuse");
+
+        let on_disk = std::fs::read_to_string(store.join("features/x.yaml"))
+            .expect("features/x.yaml must still be there");
+        assert!(
+            on_disk.contains("PARENT") && !on_disk.contains("CHILD"),
+            "the overtaken save wrote over the committed change:\n{on_disk}"
+        );
+        let committed = branch_content(&store, Path::new("features/x.yaml"))
+            .expect("the branch must still track the feature");
+        assert!(
+            committed.contains("PARENT") && !committed.contains("CHILD"),
+            "the branch holds the overtaken save's value:\n{committed}"
+        );
+        assert_eq!(
+            porcelain(&store),
+            "",
+            "the refused save left something behind in the checkout"
+        );
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(
+            back.features["x"].agent_handoff, "PARENT",
+            "the reloaded ledger does not hold the value that won"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- The sidecars' compare-and-swap ---
+
+    /// Names the store for the child that pauses inside its `derived.json`
+    /// merge.
+    const DERIVED_RACE: &str = "FORGECTL_TEST_DERIVED_RACE";
+
+    /// Names the store for the child that pauses inside its `local.json`
+    /// merge.
+    const LOCAL_RACE: &str = "FORGECTL_TEST_LOCAL_RACE";
+
+    /// A sidecar entry written while another process was merging must survive
+    /// that process's write.
+    ///
+    /// This is the lost update the three-way merge did *not* fix. The merge
+    /// answers "which entries are mine to write"; it says nothing about when,
+    /// and read-merge-render-rename is a read-modify-write with a window in
+    /// the middle. That protected the long-lived process it was written for
+    /// and did nothing at all for the shape this store actually runs — several
+    /// short-lived `fctl` children at once, which is the whole `workctl`/sync
+    /// fan-out. Ten concurrent `fctl set-branch` processes lost nine of the
+    /// ten branch shas in every round, each exiting 0, with no message and no
+    /// git subprocess anywhere near it. The same code path carries the claim
+    /// lease, so the same window is six agents each told they hold `f1` and
+    /// one record on disk saying otherwise.
+    ///
+    /// Both saves here are empty-change-set saves — `branch_sha` is derived
+    /// state and is in no plan file — so this exercises the path a sync takes,
+    /// where the sidecar merge is the *only* concurrency guard there is.
+    ///
+    /// The child stops between reading `derived.json` and publishing its merge
+    /// of it; this test, a real second process's worth of work against the
+    /// same store, records a different feature's sha in that gap. The child's
+    /// merge is then computed from bytes that are no longer on disk, and it
+    /// must notice and redo it rather than rename over them.
+    #[test]
+    fn a_derived_entry_written_during_a_merge_survives_it() {
+        if let Ok(store) = std::env::var(DERIVED_RACE) {
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.features
+                .get_mut("a")
+                .expect("feature a must be there")
+                .branch_sha = Some("CHILD-SHA".to_string());
+            announce_loaded(&store);
+            db.save(&store).expect("the child's sidecar save must land");
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("derived-race");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("a"));
+        seed.add_feature(feature("b"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let child = race_child(
+            &exe,
+            "plan::tests::a_derived_entry_written_during_a_merge_survives_it",
+            DERIVED_RACE,
+            &store,
+            &format!("{PAUSE_INSIDE_SIDECAR}-derived.json:2500"),
+        );
+        wait_for_the_child_to_load(&store);
+
+        let mut other = Database::load(&store).expect("the second writer must load the store");
+        other
+            .features
+            .get_mut("b")
+            .expect("feature b must be there")
+            .branch_sha = Some("OTHER-SHA".to_string());
+        other
+            .save(&store)
+            .expect("the second writer's sidecar save must land");
+
+        expect_child_to_pass(child, "the child's sidecar save failed");
+
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(
+            back.features["a"].branch_sha.as_deref(),
+            Some("CHILD-SHA"),
+            "the child's own entry did not survive its own save"
+        );
+        assert_eq!(
+            back.features["b"].branch_sha.as_deref(),
+            Some("OTHER-SHA"),
+            "the entry written while the child was merging was renamed away by it"
+        );
+        assert_eq!(
+            commits(&store),
+            2,
+            "a derived-only save must not reach git at all"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same window, on the file that nothing rebuilds.
+    ///
+    /// `local.json` holds every flow, every execution transcript, the vendors
+    /// and the sandbox. It is in no tree, on no ref and in no commit, and
+    /// there is no second copy of it anywhere — which is why it gets the
+    /// all-or-nothing write and the refusal-rather-than-overwrite treatment
+    /// everywhere else in this module. A lost update here is not a stale cache
+    /// entry a sync rebuilds; it is a record that never existed.
+    #[test]
+    fn a_local_entry_written_during_a_merge_survives_it() {
+        if let Ok(store) = std::env::var(LOCAL_RACE) {
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.remediation_attempts.insert("child".to_string(), 7);
+            announce_loaded(&store);
+            db.save(&store).expect("the child's sidecar save must land");
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("local-race");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("a"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let child = race_child(
+            &exe,
+            "plan::tests::a_local_entry_written_during_a_merge_survives_it",
+            LOCAL_RACE,
+            &store,
+            &format!("{PAUSE_INSIDE_SIDECAR}-local.json:2500"),
+        );
+        wait_for_the_child_to_load(&store);
+
+        let mut other = Database::load(&store).expect("the second writer must load the store");
+        other.remediation_attempts.insert("other".to_string(), 3);
+        other
+            .save(&store)
+            .expect("the second writer's sidecar save must land");
+
+        expect_child_to_pass(child, "the child's sidecar save failed");
+
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(
+            back.remediation_attempts.get("child"),
+            Some(&7),
+            "the child's own entry did not survive its own save"
+        );
+        assert_eq!(
+            back.remediation_attempts.get("other"),
+            Some(&3),
+            "the entry written while the child was merging was renamed away by it"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Which side of the retryable line each refusal falls on.
+    ///
+    /// `Database::save` returns one `Result<(), String>` for everything, and
+    /// its signature is pinned, so the difference between "somebody beat you
+    /// to it, run that again" and "this store cannot be written until a human
+    /// does something" is carried out of band on `StoreState`. This pins the
+    /// classification itself, because it is the thing `fctl` and `workctl`
+    /// turn into an exit code and the thing a caller decides whether to retry
+    /// on: getting it backwards would either send a script into a loop
+    /// re-running an impossible command, or make it give up on a race it would
+    /// have won on the second try.
+    #[test]
+    fn a_contested_save_is_retryable_and_an_unwritable_store_is_not() {
+        let _guard = lock_process_env();
+        let root = save_scratch("outcomes");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("x"));
+        db.default_branch = NO_TRUNK.to_string();
+        db.save(&store).expect("the first save creates the store");
+        assert_eq!(
+            db.last_save_outcome(),
+            SaveOutcome::Saved,
+            "a save that landed must not read as a failure"
+        );
+
+        let mut long_running = Database::load(&store).expect("the store must load");
+        let mut other = Database::load(&store).expect("the store must load");
+        other.get_feature_mut("x").unwrap().problem = "theirs".to_string();
+        other.save(&store).expect("the other process saves");
+
+        long_running.get_feature_mut("x").unwrap().problem = "stale".to_string();
+        long_running
+            .save(&store)
+            .expect_err("clobbering a concurrent write must be refused");
+        assert_eq!(
+            long_running.last_save_outcome(),
+            SaveOutcome::Refused,
+            "losing a race is the retryable kind"
+        );
+
+        // A file from a forgectl newer than this one. The store still loads —
+        // a version bump must never make a plan unreadable — but writing it
+        // back at our version would drop whatever we could not parse, so it is
+        // read-only until somebody upgrades. Re-running does not upgrade
+        // anything.
+        let newer = std::fs::read_to_string(store.join("features/x.yaml"))
+            .expect("the feature file must be there")
+            .replace("format_version: 1", "format_version: 99");
+        std::fs::write(store.join("features/x.yaml"), newer).expect("the store must be writable");
+
+        let mut poisoned = Database::load(&store).expect("a newer file must still load");
+        poisoned.get_feature_mut("x").unwrap().problem = "ours".to_string();
+        poisoned
+            .save(&store)
+            .expect_err("a store holding a newer file must not be written");
+        assert_eq!(
+            poisoned.last_save_outcome(),
+            SaveOutcome::Failed,
+            "a store this build must not write is not fixed by running the command again"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Names the store and the feature for one member of the fan-out below.
+    const SIDECAR_FANOUT: &str = "FORGECTL_TEST_SIDECAR_FANOUT";
+
+    /// Ten short-lived processes writing ten different features' derived state
+    /// at once must lose none of it.
+    ///
+    /// This is the reviewer's own measurement, run as a test, and it is the
+    /// one that says whether the guarantee is real rather than merely
+    /// narrower. Nothing here is forced: no pause, no rendezvous inside the
+    /// save, no injected failure. Ten real processes are released together and
+    /// left to collide however they collide, which is precisely the shape
+    /// `workctl`'s fan-out and every `fctl` sync produce all day.
+    ///
+    /// Before the read-back, this lost nine of the ten branch shas in every
+    /// round — with every process exiting 0, no message anywhere, and no git
+    /// subprocess involved, because a derived-only save never reaches git.
+    /// Adding only a compare-and-swap on the publish still lost six to eight
+    /// of the ten, which is the measurement that says something more than a
+    /// narrower window is needed: ten processes started together run the same
+    /// code at the same speed and arrive at the check *in phase*, so the
+    /// interleaving it catches is the one that does not happen.
+    #[test]
+    fn ten_concurrent_processes_lose_no_derived_state() {
+        if let Ok(spec) = std::env::var(SIDECAR_FANOUT) {
+            let (store, id) = spec
+                .rsplit_once('|')
+                .expect("the parent passes <store>|<id>");
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.features
+                .get_mut(id)
+                .expect("the child's feature must be there")
+                .branch_sha = Some(format!("SHA-{id}"));
+
+            // Everything above is done before anybody is released, so what
+            // races is the save and only the save.
+            let go = store.with_extension("go");
+            for _ in 0..2_000 {
+                if go.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            db.save(&store).expect("the child's sidecar save must land");
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("sidecar-fanout");
+        let store = root.join("proj.plan");
+
+        let ids: Vec<String> = (1..=10).map(|n| format!("f{n}")).collect();
+        let mut seed = Database::new();
+        for id in &ids {
+            seed.add_feature(feature(id));
+        }
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let children: Vec<(String, std::process::Child)> = ids
+            .iter()
+            .map(|id| {
+                let child = std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "plan::tests::ten_concurrent_processes_lose_no_derived_state",
+                        "--test-threads",
+                        "1",
+                    ])
+                    .env(SIDECAR_FANOUT, format!("{}|{}", store.display(), id))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("the test binary must be re-runnable");
+                (id.clone(), child)
+            })
+            .collect();
+
+        std::fs::write(store.with_extension("go"), "").unwrap();
+
+        for (id, child) in children {
+            let out = child.wait_with_output().expect("a child must be waitable");
+            assert!(
+                out.status.success(),
+                "the save of {id} failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let back = Database::load(&store).expect("the store must load");
+        let lost: Vec<&String> = ids
+            .iter()
+            .filter(|id| back.features[*id].branch_sha.as_deref() != Some(&format!("SHA-{id}")))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {} concurrent writes were lost: {:?}",
+            lost.len(),
+            ids.len(),
+            lost
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "derived state must never reach git, however many processes write it"
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -258,6 +258,26 @@ impl Database {
         crate::plan::save(path, self, &mut state)
     }
 
+    /// What the most recent [`save`](Self::save) did — and, if it did not
+    /// happen, whether running the same command again would make it happen.
+    ///
+    /// `save` returns `Result<(), String>` and is pinned to that shape, so a
+    /// caller who wants to *act* on a failure rather than print it has nothing
+    /// to branch on but prose. This is the branch. It matters because every
+    /// `fctl` mutation used to print its save failure and exit 0: a refused
+    /// mutation, a store at a format this build must not write, and a clean
+    /// success were one event to the plugin's commands, to `workctl`'s
+    /// subprocess hand-offs and to the supervisor, while the mutation itself
+    /// lived only in the memory of a process about to exit.
+    ///
+    /// See [`plan::SaveOutcome`](crate::plan::SaveOutcome) for where the line
+    /// between the two failing answers is drawn. A database that has never
+    /// been saved answers `Saved`, because "nothing has gone wrong" is the
+    /// truth about it.
+    pub fn last_save_outcome(&self) -> crate::plan::SaveOutcome {
+        self.store.borrow().last_save
+    }
+
     /// Make the next [`save`](Self::save) to `path` *replace* what is there
     /// rather than merge into it.
     ///
