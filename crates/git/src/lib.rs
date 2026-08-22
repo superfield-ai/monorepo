@@ -117,6 +117,24 @@ pub fn git_is_ancestor(branch: &str, base: &str) -> bool {
     run("git", &["merge-base", "--is-ancestor", branch, base]).exit_ok
 }
 
+/// The commit on `base` whose subject is exactly `subject`, if there is one.
+///
+/// Used to recover merged-ness for a feature whose branch `merge-feature`
+/// already deleted: it writes `merge: <id>`, owns that format, and so the
+/// subject is a reliable marker. Compared exactly in Rust rather than passed to
+/// `--grep`, so a feature id containing regex metacharacters cannot match the
+/// wrong commit or none at all.
+pub fn git_commit_with_subject(base: &str, subject: &str) -> Option<String> {
+    let result = run("git", &["log", "--format=%H %s", base]);
+    if !result.exit_ok {
+        return None;
+    }
+    result.stdout.lines().find_map(|line| {
+        let (sha, found) = line.split_once(' ')?;
+        (found == subject).then(|| sha.to_string())
+    })
+}
+
 pub fn git_branch_ahead(branch: &str, base: &str) -> u32 {
     let r = run(
         "git",
@@ -437,6 +455,56 @@ mod tests {
             "echo two >> tracked.txt && echo new > untracked.txt && echo x > ignored.db",
         );
         root
+    }
+
+    /// The backfill path for a branch `merge-feature` already deleted: trunk
+    /// still carries the commit it wrote, and its subject is the marker.
+    #[test]
+    fn git_commit_with_subject_finds_the_merge_commit_by_exact_subject() {
+        let _guard = lock_cwd();
+        let root = std::env::temp_dir().join("fg-subject-find");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(
+            &root,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
+        sh(&root, "git commit -q --allow-empty -m init");
+        sh(&root, "git commit -q --allow-empty -m 'merge: show-plan'");
+        sh(&root, "git commit -q --allow-empty -m 'later work'");
+        in_repo(&root, || {
+            let found = git_commit_with_subject("main", "merge: show-plan");
+            assert!(found.is_some(), "did not find the merge commit");
+
+            // A prefix must not match: 'merge: show' is not 'merge: show-plan',
+            // and treating it as one would attribute another feature's merge.
+            assert!(git_commit_with_subject("main", "merge: show").is_none());
+            assert!(git_commit_with_subject("main", "merge: never-merged").is_none());
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Feature ids are not sanitised, so a subject must be compared literally
+    /// rather than handed to `--grep`, where metacharacters would change the
+    /// match.
+    #[test]
+    fn git_commit_with_subject_treats_regex_metacharacters_literally() {
+        let _guard = lock_cwd();
+        let root = std::env::temp_dir().join("fg-subject-regex");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(
+            &root,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
+        sh(&root, "git commit -q --allow-empty -m init");
+        sh(&root, "git commit -q --allow-empty -m 'merge: a.b'");
+        in_repo(&root, || {
+            assert!(git_commit_with_subject("main", "merge: a.b").is_some());
+            // '.' as a regex would match 'a.b'; as a literal it must not.
+            assert!(git_commit_with_subject("main", "merge: axb").is_none());
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn in_repo<T>(repo: &Path, f: impl FnOnce() -> T) -> T {
