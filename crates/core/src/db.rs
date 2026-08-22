@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dag;
@@ -229,37 +227,27 @@ impl Database {
 
     /// Write the database out.
     ///
-    /// Still the bincode blob, and the last part of the store that is: the
-    /// projection onto plan files, the per-entity conflict check that replaces
-    /// the old `(mtime, length)` stamp, and the commit all belong to the same
-    /// [`crate::plan`] module `load` already delegates to. Until that lands
-    /// this writes what it always wrote, minus the stamp check, whose state
-    /// the load path no longer keeps.
+    /// A delegation, like `load`, and the same reason: the whole shape of the
+    /// store lives in [`crate::plan`], so that no caller above this line knows
+    /// the ledger stopped being one blob. All eleven `db.save(...)` sites in
+    /// workctl, the four the flow engine makes after every agent turn, and
+    /// `import_database` are unchanged.
+    ///
+    /// What changed underneath is worth knowing at this level anyway, because
+    /// it is why those unchanged call sites are safe: a save *projects* the
+    /// database onto the bytes each plan file should hold and writes only what
+    /// differs. A command that touched nothing but derived state — every sync,
+    /// every claim — produces no difference, so it writes the node-local
+    /// sidecars and returns without a single git subprocess. A command that
+    /// did change the plan writes what changed and records it as exactly one
+    /// commit.
+    ///
+    /// `&self` with the store state behind a `RefCell` is what keeps the
+    /// signature: the baseline a save adopts afterwards is bookkeeping about
+    /// the file, not a change to the database.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let tmp = dir.join(".forgectl.db.tmp");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(SCHEMA_MAGIC);
-        bytes.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
-        let payload = bincode::serialize(self).map_err(|e| format!("failed to encode: {}", e))?;
-        bytes.extend_from_slice(&payload);
-        {
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| format!("failed to create {}: {}", tmp.display(), e))?;
-            f.write_all(&bytes)
-                .map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
-            f.sync_all()
-                .map_err(|e| format!("failed to sync {}: {}", tmp.display(), e))?;
-        }
-        std::fs::rename(&tmp, path).map_err(|e| {
-            format!(
-                "failed to rename {} -> {}: {}",
-                tmp.display(),
-                path.display(),
-                e
-            )
-        })?;
-        Ok(())
+        let mut state = self.store.borrow_mut();
+        crate::plan::save(path, self, &mut state)
     }
 
     // --- DAG queries ---
@@ -2265,21 +2253,6 @@ mod tests {
         seed_store(&db, &store);
         let loaded = Database::load(&store).unwrap();
         assert_eq!(loaded.effective_default_branch(), "trunk");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    // --- Concurrent writers ---
-
-    /// A database that was never loaded has nothing to conflict with.
-    #[test]
-    fn a_fresh_database_saves_without_a_conflict_check() {
-        let dir = std::env::temp_dir().join("forgectl-fresh-save-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("f.db");
-        Database::new()
-            .save(&path)
-            .expect("a fresh database should save");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

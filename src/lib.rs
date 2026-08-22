@@ -3549,7 +3549,10 @@ mod tests {
     #[test]
     fn import_refuses_an_existing_file_without_force() {
         let path = import_test_path("existing");
-        std::fs::write(&path, b"not even json").unwrap();
+        // An existing *store*, since that is what a plan path names now: the
+        // refusal is about not overwriting somebody's plan, and a save into a
+        // stray regular file is not a thing that can happen any more.
+        Database::new().save(&path).unwrap();
 
         let db = Database::new();
         let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &db });

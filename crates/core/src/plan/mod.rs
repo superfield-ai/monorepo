@@ -15,12 +15,16 @@ pub mod yaml;
 
 pub use paths::{bare_dir, is_managed, resolve_plan_path, sibling_plan_path, sidecar_dir};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 
 use crate::dag;
 use crate::db::Database;
 use crate::plan::schema::FileRead;
+use crate::types::{Feature, GroupChild};
 
 /// The branch every plan file lives on.
 ///
@@ -451,6 +455,576 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+// --- Save ---
+
+/// The longest a commit subject may be. `git log --oneline` and every tool
+/// that renders a subject truncate somewhere; 72 is where they agree.
+const SUBJECT_LIMIT: usize = 72;
+
+/// Write a whole plan store.
+///
+/// `Database::save` is a delegation to this, and the shape of it is the one
+/// idea the whole feature turns on: **nothing here consults a dirty flag to
+/// decide what to write.** The database is *projected* onto the exact bytes
+/// every plan file ought to hold, and that projection is diffed against the
+/// baseline the load captured. Derived state — branch shas, CI counts, review
+/// verdicts, claims — is missing from the projection because it is missing
+/// from the file types, so the seven sync arms and the two claim arms
+/// mechanically produce an empty change set, and an empty change set never
+/// reaches git at all. The alternative, auditing forty command arms for
+/// whether they set `dirty` honestly, would put the highest-risk regression in
+/// this feature behind human vigilance; a projection cannot be wrong that way.
+///
+/// The order is forced, and each step earns its place:
+///
+/// 1. **bootstrap** when the store is not there. A *mutating* command is the
+///    first thing that may create a plan repository; reads never do.
+/// 2. **refuse a poisoned store.** Reading a file from a newer forgectl is
+///    fine and required. Writing it back at our version would silently drop
+///    whatever we could not parse, so a store holding one is readable and not
+///    writable.
+/// 3. **project**, which includes deciding which entities are complete, where
+///    they go, and what date they carry.
+/// 4. **diff**, and re-read from disk every file we mean to overwrite. That
+///    re-read is the per-entity replacement for the old whole-file
+///    `(mtime, length)` stamp, and it is finer: another process rewriting
+///    feature X does not stop us saving our change to feature Y.
+/// 5. **short-circuit an empty change set** — after the sidecars, which is
+///    where a sync's work actually goes — with no git subprocess of any kind.
+/// 6. **write, stage, commit once**, and adopt what was written as the new
+///    baseline, so our own write is not a conflict for our next save.
+pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), String> {
+    if !store.exists() {
+        bootstrap(store)?;
+    }
+
+    // The message already names the file and both versions, and says what to
+    // do about it; a save has nothing to add to it.
+    if let Some(poison) = &state.poison {
+        return Err(poison.clone());
+    }
+
+    let desired = schema::render(db, &completion_dates(store, db, state))?;
+    let change = Changes::between(&state.baseline, &desired);
+
+    // Everything past this line is the part a sync must never reach — and
+    // note that the sidecars are still written on the way out of it. A sync's
+    // whole product is derived state, and it has to land durably even
+    // though — because — none of it belongs in a commit.
+    if change.is_empty() {
+        return sidecar::write(store, db);
+    }
+
+    change.check_for_concurrent_writes(store, &state.baseline)?;
+    change.apply(store, &desired)?;
+    sidecar::write(store, db)?;
+    commit(store, &change)?;
+
+    // Our own write is not a conflict for the next save from this process.
+    state.baseline = desired;
+    Ok(())
+}
+
+/// The paths one save intends to touch, and nothing about their contents.
+///
+/// Split into writes and deletes because git and the rollback treat them
+/// differently, and kept as paths rather than as a copy of the bytes because
+/// the bytes are already in the projection the caller is holding.
+struct Changes {
+    /// Paths whose desired bytes differ from the baseline, plus the ones the
+    /// baseline has never seen at all.
+    writes: Vec<PathBuf>,
+    /// Paths the baseline holds that the projection no longer wants. An
+    /// archive move is one of these and one write, which is exactly what git
+    /// records as a rename.
+    deletes: Vec<PathBuf>,
+}
+
+impl Changes {
+    fn between(baseline: &BTreeMap<PathBuf, String>, desired: &BTreeMap<PathBuf, String>) -> Self {
+        let writes = desired
+            .iter()
+            .filter(|(path, text)| baseline.get(*path) != Some(text))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let deletes = baseline
+            .keys()
+            .filter(|path| !desired.contains_key(*path))
+            .cloned()
+            .collect();
+        Changes { writes, deletes }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty() && self.deletes.is_empty()
+    }
+
+    /// Every path this save means to write or delete, in a stable order.
+    fn touched(&self) -> impl Iterator<Item = &PathBuf> {
+        self.writes.iter().chain(self.deletes.iter())
+    }
+
+    /// Refuse the save if another process has changed one of the entities we
+    /// are about to overwrite or delete.
+    ///
+    /// This is the whole of the concurrency story, and it is deliberately not
+    /// a lock: `plan-write-lock` owns waiting, timeouts and stale-lock
+    /// recovery. What is owed here is the guarantee the old `(mtime, length)`
+    /// stamp gave — a save never silently discards a concurrent writer's work
+    /// — and a per-file comparison against the bytes we read at load gives it
+    /// at finer granularity, with no lock file, no new dependency and no git
+    /// subprocess.
+    ///
+    /// A path the baseline never held is not checked: a database that was
+    /// never loaded has nothing to conflict with, which is the contract
+    /// `a_fresh_database_saves_without_a_conflict_check` has always asserted.
+    fn check_for_concurrent_writes(
+        &self,
+        store: &Path,
+        baseline: &BTreeMap<PathBuf, String>,
+    ) -> Result<(), String> {
+        for relative in self.touched() {
+            let Some(loaded) = baseline.get(relative) else {
+                continue;
+            };
+            let path = store.join(relative);
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            if &current != loaded {
+                return Err(format!(
+                    "{} changed on disk since it was loaded — another forgectl or \
+                     workctl process has written to it. Refusing to save, because \
+                     doing so would discard that work. Re-run this command.",
+                    relative.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Put the projection on disk: every changed file written, every path the
+    /// projection dropped removed.
+    fn apply(&self, store: &Path, desired: &BTreeMap<PathBuf, String>) -> Result<(), String> {
+        for relative in &self.writes {
+            let text = desired
+                .get(relative)
+                .expect("every write comes from the projection it is diffed against");
+            write_atomically(&store.join(relative), text)?;
+        }
+        for relative in &self.deletes {
+            let path = store.join(relative);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                // Somebody removing the file we were going to remove has
+                // produced the state we wanted; that is not a failure.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("could not remove {}: {}", path.display(), e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write one file so that a reader sees either all of it or none of it.
+///
+/// The temporary lands in the same directory as its target, because `rename`
+/// is only atomic within a filesystem, and is `fsync`ed before the rename
+/// because a rename that beats its own data to disk yields an empty plan file
+/// after a power loss — which the store would then read as a corrupt entity
+/// and refuse the whole plan for.
+fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no directory to be written into", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{} has no usable file name", path.display()))?;
+    let tmp = parent.join(format!(".{}.tmp", name));
+
+    let write = || -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("could not create {}: {}", tmp.display(), e))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("could not write {}: {}", tmp.display(), e))?;
+        file.sync_all()
+            .map_err(|e| format!("could not flush {}: {}", tmp.display(), e))?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!(
+            "could not rename {} -> {}: {}",
+            tmp.display(),
+            path.display(),
+            e
+        )
+    })
+}
+
+/// Stage what changed and record it as exactly one commit.
+///
+/// `add -A` rather than a pathspec list because the checkout is the store's
+/// alone: anything in it that git does not already have is something a save
+/// put there. The `diff --cached --quiet` guard afterwards is not redundant —
+/// a human may have committed our exact change from inside the checkout
+/// between the write and the stage, and "nothing to commit" must read as
+/// success rather than as a failed commit.
+fn commit(store: &Path, change: &Changes) -> Result<(), String> {
+    git::output(store, &["add", "-A", "--", "."])?;
+    if git::succeeds(store, &["diff", "--cached", "--quiet"]) {
+        return Ok(());
+    }
+    let subject = commit_subject();
+    let body = commit_body();
+    match git::output(store, &["commit", "-q", "-m", &subject, "-m", &body]) {
+        Ok(_) => Ok(()),
+        Err(failure) => Err(rollback(store, change, failure)),
+    }
+}
+
+/// Undo a failed commit by restoring only the paths this save wrote.
+///
+/// Emphatically not `reset --hard` or `clean -fd`: the checkout is a working
+/// tree a human may be editing, and a save that fails is no licence to delete
+/// their uncommitted work. Every path here is one this save itself created,
+/// overwrote or removed, so putting each back is exactly as much undo as we
+/// are entitled to.
+fn rollback(store: &Path, change: &Changes, failure: String) -> String {
+    let mut trouble = Vec::new();
+    for relative in change.touched() {
+        let Ok(arg) = git::arg(relative) else {
+            continue;
+        };
+        if git::succeeds(store, &["cat-file", "-e", &format!("HEAD:{}", arg)]) {
+            // In the last commit: check it out and both the index entry and
+            // the working file go back to what they were.
+            if let Err(e) = git::output(store, &["checkout", "HEAD", "--", arg]) {
+                trouble.push(e);
+            }
+        } else {
+            // Ours entirely: unstage it, then remove it.
+            let _ = git::output(
+                store,
+                &[
+                    "rm",
+                    "--cached",
+                    "--quiet",
+                    "--force",
+                    "--ignore-unmatch",
+                    "--",
+                    arg,
+                ],
+            );
+            let path = store.join(relative);
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    trouble.push(format!("could not remove {}: {}", path.display(), e));
+                }
+            }
+        }
+    }
+    if trouble.is_empty() {
+        return format!(
+            "{}\nNothing was left behind: every file this save wrote has been put back \
+             the way it was.",
+            failure
+        );
+    }
+    format!(
+        "{}\nWorse, undoing it did not fully work either, so {} may hold files this save \
+         wrote:\n{}",
+        failure,
+        store.display(),
+        trouble.join("\n")
+    )
+}
+
+/// The commit's subject, built from this process's own argv.
+///
+/// Free, because a save runs inside the process that was asked to do the
+/// mutating: `fctl merge-feature plan-file-format`, `workctl loop --max 5`.
+/// The result is a plan history a human can read without cross-referencing
+/// anything, and it costs no plumbing anywhere else — no caller passes a
+/// message down, so no caller changes.
+///
+/// Control characters are flattened to spaces because an argument may hold
+/// one and a subject with a newline in it is two subjects to git.
+fn commit_subject() -> String {
+    let mut words: Vec<String> = Vec::new();
+    for (position, argument) in std::env::args().enumerate() {
+        // argv[0] is a path; its last component is the name a human knows.
+        words.push(if position == 0 {
+            Path::new(&argument)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("forgectl")
+                .to_string()
+        } else {
+            argument
+        });
+    }
+    let line = printable(&words.join(" "));
+    let subject: String = line.trim().chars().take(SUBJECT_LIMIT).collect();
+    let subject = subject.trim_end().to_string();
+    if subject.is_empty() {
+        return "forgectl updated the plan".to_string();
+    }
+    subject
+}
+
+/// The commit's body: the argv in full, since the subject is truncated, and
+/// the format version, so a future reader of this history knows which reader
+/// wrote it without opening a file.
+fn commit_body() -> String {
+    let argv: Vec<String> = std::env::args().map(|a| printable(&a)).collect();
+    format!(
+        "{}\n\nPlan-Format: {}",
+        argv.join(" "),
+        schema::PLAN_FORMAT_VERSION
+    )
+}
+
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+// --- Completion dates ---
+
+/// Decide which entities belong in the archive, and under which month.
+///
+/// Only placement is decided here; [`schema::render`] does the placing. The
+/// split is what lets the date policy be read on its own — and the date policy
+/// is the part with an opinion in it.
+fn completion_dates(store: &Path, db: &Database, state: &StoreState) -> schema::CompletedAt {
+    let mut dates = schema::CompletedAt::default();
+    let mut resolver = Dates::new(store, db.effective_default_branch());
+
+    // Sorted, so that the one trunk scan — if it happens at all — is provoked
+    // by the same feature every time and a failed run is reproducible.
+    let features: BTreeMap<&String, &Feature> = db.features.iter().collect();
+    for (id, feature) in features {
+        if !feature.status.is_done() {
+            continue;
+        }
+        dates
+            .features
+            .insert(id.clone(), resolver.resolve(id, feature, state));
+    }
+
+    let ids: Vec<&String> = db.groups.keys().collect();
+    for id in ids {
+        if let Some(at) = group_completion(db, id, &dates) {
+            dates.groups.insert(id.clone(), at);
+        }
+    }
+    dates
+}
+
+/// When a group finished, or `None` while it has not.
+///
+/// A group is complete when its own `CompletionRule` says so **and** every
+/// feature beneath it is already archived, and it carries the latest of their
+/// dates. Both halves are derived from content rather than recorded, which is
+/// what makes the move reversible: add a new feature to a "finished" group and
+/// the group file comes back out of the archive, which is the honest answer
+/// rather than a one-way door.
+///
+/// A group with no features beneath it at all is never archived. `all children
+/// done` is vacuously true of an empty group, and a group created a minute ago
+/// filing itself under last month's archive is nobody's idea of correct.
+fn group_completion(db: &Database, group_id: &str, dates: &schema::CompletedAt) -> Option<u64> {
+    if !dag::group_complete(&db.features, &db.groups, group_id) {
+        return None;
+    }
+    let mut beneath = BTreeSet::new();
+    descendant_features(db, group_id, &mut BTreeSet::new(), &mut beneath);
+    if beneath.is_empty() {
+        return None;
+    }
+    let mut latest = 0;
+    for feature_id in beneath {
+        // A child that is not in the archive is a child that is not done, and
+        // the group cannot be filed under a date that has not happened.
+        let at = dates.features.get(&feature_id)?;
+        latest = latest.max(*at);
+    }
+    Some(latest)
+}
+
+/// Every feature reachable from `group_id`, however deeply nested.
+///
+/// `seen` is not defensive tidiness: `add_child_group` deliberately does not
+/// reject a containment cycle (validation reports one, mutation never
+/// refuses), so a cycle is a shape this walk can actually be handed.
+fn descendant_features(
+    db: &Database,
+    group_id: &str,
+    seen: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if !seen.insert(group_id.to_string()) {
+        return;
+    }
+    let Some(group) = db.groups.get(group_id) else {
+        return;
+    };
+    for child in &group.children {
+        match child {
+            GroupChild::Feature(id) => {
+                out.insert(id.clone());
+            }
+            GroupChild::Group(id) => descendant_features(db, id, seen, out),
+        }
+    }
+}
+
+/// The completion-date policy, and the cache that keeps it cheap.
+///
+/// Four sources in descending order of how much they actually know:
+///
+/// 1. the date the entity is *already* archived under — an archived file's
+///    date never moves, or the file would migrate between months on every
+///    save and the archive would stop being a record;
+/// 2. the merge commit's own date, when the feature carries one;
+/// 3. one scan of trunk for the `merge: <id>` subject `merge-feature` writes.
+///    Only 4 of this repository's 18 merged features carry a `merge_commit`,
+///    but all 18 have that subject on trunk, so this is the source that makes
+///    a migration land in the right months rather than all in one;
+/// 4. the plan repository's own HEAD date, then the clock.
+///
+/// The scan runs **at most once per save, and only if something needs it**:
+/// zero times in the steady state where nothing newly completed, once for all
+/// of them at migration.
+struct Dates<'a> {
+    store: &'a Path,
+    trunk: String,
+    /// The `merge: <id>` subjects found on trunk. `None` until the first
+    /// feature that needs it forces the scan.
+    scanned: Option<BTreeMap<String, u64>>,
+    /// The plan repository's HEAD date. The outer `Option` is "not looked up
+    /// yet"; the inner is "looked up, and there was none".
+    head: Option<Option<u64>>,
+    now: u64,
+    code_repo: PathBuf,
+}
+
+impl<'a> Dates<'a> {
+    fn new(store: &'a Path, trunk: &str) -> Self {
+        Dates {
+            store,
+            trunk: trunk.to_string(),
+            scanned: None,
+            head: None,
+            now: now_secs(),
+            // The process is running in the code repository — that is where
+            // its `--db` was resolved from and where every other git command
+            // forgectl runs goes.
+            code_repo: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        }
+    }
+
+    fn resolve(&mut self, id: &str, feature: &Feature, state: &StoreState) -> u64 {
+        if let Some(at) = archived_completion(state, "features", id) {
+            return at;
+        }
+        if let Some(sha) = &feature.merge_commit {
+            if let Some(at) = commit_date(&self.code_repo, sha) {
+                return at;
+            }
+        }
+        if let Some(at) = self.trunk_scan().get(id).copied() {
+            return at;
+        }
+        if let Some(at) = self.plan_head() {
+            return at;
+        }
+        self.now
+    }
+
+    fn trunk_scan(&mut self) -> &BTreeMap<String, u64> {
+        self.scanned.get_or_insert_with(|| {
+            let mut found = BTreeMap::new();
+            let result = git::run(
+                &self.code_repo,
+                &["log", "--format=%ct %s", &self.trunk, "--"],
+            );
+            if !result.ok {
+                // No trunk, no repository, a shallow clone: all of them mean
+                // "this source has nothing to say", and the next one answers.
+                return found;
+            }
+            for line in result.stdout.lines() {
+                let Some((seconds, subject)) = line.split_once(' ') else {
+                    continue;
+                };
+                let Some(id) = subject.trim().strip_prefix("merge: ") else {
+                    continue;
+                };
+                let Ok(at) = seconds.parse::<u64>() else {
+                    continue;
+                };
+                // git logs newest first, so the first sighting of an id is the
+                // most recent merge of it, which is the one that landed.
+                found.entry(id.trim().to_string()).or_insert(at);
+            }
+            found
+        })
+    }
+
+    fn plan_head(&mut self) -> Option<u64> {
+        *self
+            .head
+            .get_or_insert_with(|| commit_date(self.store, "HEAD"))
+    }
+}
+
+/// The committer date of one revision, or `None` if git cannot resolve it.
+fn commit_date(dir: &Path, revision: &str) -> Option<u64> {
+    let result = git::run(dir, &["log", "-1", "--format=%ct", revision, "--"]);
+    if !result.ok {
+        return None;
+    }
+    result.stdout.trim().parse().ok()
+}
+
+/// The `completed_at` an entity is already archived under, read back out of
+/// the file the load captured.
+///
+/// Read from the baseline rather than from the `Database`, because the model
+/// has no field for it: completion dates live in the archived file and the
+/// path derived from it, and nowhere else. Re-resolving one every save would
+/// walk a feature between months whenever a fallback source changed its mind.
+fn archived_completion(state: &StoreState, kind: &str, id: &str) -> Option<u64> {
+    let suffix = PathBuf::from(kind).join(format!("{}.yaml", id));
+    for (relative, text) in &state.baseline {
+        if !relative.starts_with("archive") || !relative.ends_with(&suffix) {
+            continue;
+        }
+        let probe: CompletionProbe = yaml::parse(text).ok()?;
+        return probe.completed_at;
+    }
+    None
+}
+
+/// Just enough of any archived file to read the date it was filed under.
+///
+/// Deliberately not the whole `FeatureFileV1`/`GroupFileV1` pair: one probe
+/// serves both, and a file that is at a version we cannot fully read still
+/// answers this question.
+#[derive(Debug, Default, Deserialize)]
+struct CompletionProbe {
+    #[serde(default)]
+    completed_at: Option<u64>,
+}
+
 /// Process-global state the tests in this module have to take turns with.
 ///
 /// Several of them change the current directory (path resolution asks git
@@ -472,7 +1046,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FeatureKind, FeatureStatus};
+    use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
     use crate::plan::test_support::lock_process_env;
 
     /// Restores `GIT_CONFIG_GLOBAL` on the way out, so a panicking test cannot
@@ -924,5 +1498,638 @@ mod tests {
         assert!(err.contains("old-name"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    // --- Save ---
+
+    /// A feature with every derived field at rest, so that a test which sets
+    /// one is unambiguously the reason it is set.
+    fn feature(id: &str) -> Feature {
+        Feature {
+            id: id.to_string(),
+            problem: format!("the problem with {}", id),
+            branch_name: format!("feature/{}", id),
+            status: FeatureStatus::Specced,
+            acceptance_criteria: vec!["it works".to_string()],
+            test_plan: vec!["a test".to_string()],
+            agent_handoff: String::new(),
+            dependencies: Vec::new(),
+            parallel_safe: false,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 3,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            adhoc: false,
+            bumped_now: false,
+            spec_quality: None,
+            branch_sha: None,
+            merge_commit: None,
+            draft: false,
+            mergeable: false,
+            branch_behind: false,
+            claimed_by: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            ci_output: None,
+        }
+    }
+
+    /// A scratch root for a save test. Separate from [`scratch`] only in name:
+    /// these stores are real git repositories, so the cleanup at the end of
+    /// each test has a bare repo and a linked worktree to take with it.
+    fn save_scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("forgectl-plan-save-{}", name));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn commits(store: &Path) -> usize {
+        git::output(store, &["rev-list", "--count", "HEAD"])
+            .expect("the plan repo must have a HEAD to count")
+            .parse()
+            .expect("rev-list --count prints a number")
+    }
+
+    fn porcelain(store: &Path) -> String {
+        git::output(store, &["status", "--porcelain"]).expect("git status must work in a checkout")
+    }
+
+    /// A save must never leave a branch this repository's own trunk scan could
+    /// match by accident, so tests that archive something and do not care
+    /// about the date point the scan at a branch that cannot exist.
+    const NO_TRUNK: &str = "no-such-trunk-in-a-test";
+
+    /// **The test this whole feature exists to keep green.**
+    ///
+    /// Every sync arm — `sync-branch`, `run-ci`, `sync-review`, `sync-all`,
+    /// `sync-all-features`, `tick`, `auto-loop` — and both claim arms return
+    /// `dirty = true` today and call `save`. If any of that reached a plan
+    /// file, a single `sync-all-features` would rewrite and commit over
+    /// 42 files a human may be mid-edit. Nothing in this test asserts that the
+    /// arms behave; it asserts that they *cannot* misbehave, because the
+    /// fields they write are not in the file types and so cannot appear in the
+    /// projection a save diffs.
+    ///
+    /// The last third matters as much as the first: the derived values must
+    /// still be there after a reload. Not committing them is only acceptable
+    /// because they are durable somewhere else.
+    #[test]
+    fn a_sync_stages_nothing_and_commits_nothing() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("sync-writes-nothing");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.ci_command = "cargo test --workspace".to_string();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("auth"));
+        // Something already in the archive, because that is the shape of a
+        // real plan and because an archived entity is the one whose
+        // completion date a save could be tempted to go and re-resolve. It
+        // must not: the date is read back out of the file it is filed under,
+        // so a sync over twenty shipped features asks git nothing at all.
+        let mut shipped = feature("storage");
+        shipped.status = FeatureStatus::Merged;
+        db.add_feature(shipped);
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+        let archived = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.id == "storage")
+            .expect("the completed feature must be in the store")
+            .relative;
+        assert!(archived.starts_with("archive"), "{}", archived.display());
+
+        // Exactly what a sync does, and nothing else.
+        let mut db = Database::load(&store).expect("the store must load");
+        {
+            let f = db.get_feature_mut("auth").unwrap();
+            f.branch_sha = Some("cafebabe".to_string());
+            f.merge_commit = Some("deadbeef".to_string());
+            f.draft = true;
+            f.mergeable = true;
+            f.branch_behind = true;
+            f.ci_checks_green = true;
+            f.ci_tests_collected = 42;
+            f.ci_tests_executed = 41;
+            f.ci_head_sha = Some("cafebabe".to_string());
+            f.ci_output = Some("1 failed".to_string());
+            f.review_verdict = GateVerdict::Pass;
+            f.review_head_sha = Some("cafebabe".to_string());
+            f.claimed_by = Some("agent-1".to_string());
+            f.claimed_at = Some(now_secs());
+        }
+        db.save(&store).expect("a sync must still save");
+
+        assert_eq!(
+            commits(&store),
+            before,
+            "a sync must produce no commit at all"
+        );
+        assert_eq!(
+            porcelain(&store),
+            "",
+            "a sync must leave nothing staged and nothing dirty in the checkout"
+        );
+
+        let back = Database::load(&store).expect("the store must load");
+        let f = &back.features["auth"];
+        assert_eq!(f.branch_sha.as_deref(), Some("cafebabe"));
+        assert_eq!(f.merge_commit.as_deref(), Some("deadbeef"));
+        assert!(f.draft && f.mergeable && f.branch_behind);
+        assert!(f.ci_checks_green);
+        assert_eq!(f.ci_tests_collected, 42);
+        assert_eq!(f.ci_tests_executed, 41);
+        assert_eq!(f.ci_head_sha.as_deref(), Some("cafebabe"));
+        assert_eq!(f.ci_output.as_deref(), Some("1 failed"));
+        assert_eq!(f.review_verdict, GateVerdict::Pass);
+        assert_eq!(f.review_head_sha.as_deref(), Some("cafebabe"));
+        assert_eq!(f.claimed_by.as_deref(), Some("agent-1"));
+        assert!(f.claimed_at.is_some());
+        assert_eq!(back.features["storage"].status, FeatureStatus::Merged);
+        assert!(
+            store.join(&archived).is_file(),
+            "and the archived feature has not moved: {}",
+            archived.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The other half of the same guarantee, read off the bytes rather than
+    /// off the commit count: no derived field is *in* a plan file, in the
+    /// working tree or in the commit, so there is nothing for a merge driver,
+    /// a reviewer or a second node to disagree with.
+    #[test]
+    fn no_derived_field_reaches_the_bytes_on_disk() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("no-derived-bytes");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        let mut f = feature("auth");
+        f.status = FeatureStatus::Qa;
+        f.branch_sha = Some("cafebabe".to_string());
+        f.merge_commit = Some("deadbeef".to_string());
+        f.draft = true;
+        f.mergeable = true;
+        f.branch_behind = true;
+        f.ci_checks_green = true;
+        f.ci_head_sha = Some("cafebabe".to_string());
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("cafebabe".to_string());
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(now_secs());
+        db.add_feature(f);
+        db.save(&store).expect("the store must save");
+
+        let on_disk = std::fs::read_to_string(store.join("features/auth.yaml")).unwrap();
+        let committed = git::output(&store, &["show", "HEAD:features/auth.yaml"]).unwrap();
+        for text in [&on_disk, &committed] {
+            for forbidden in [
+                "branch_sha",
+                "merge_commit",
+                "ci_",
+                "draft",
+                "mergeable",
+                "branch_behind",
+                "review_",
+                "claimed",
+                "status:",
+                "cafebabe",
+                "deadbeef",
+                "agent-1",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "a plan file must not mention {}:\n{}",
+                    forbidden,
+                    text
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One mutation, one commit — however many files it moved.
+    ///
+    /// Five paths change here: `plan.yaml` is edited, a feature is added, a
+    /// feature is edited, and a completed feature's file leaves `features/`
+    /// for the archive, which is one delete and one create. All of it lands as
+    /// a single commit, and git recognises the archive move for what it is:
+    /// the whole point of adding exactly two keys to an archived file and
+    /// nothing else is that the move stays a rename in every diff that reads
+    /// the history.
+    ///
+    /// The month is not the current one, and that is the second thing this
+    /// test pins. `moving` carries no `merge_commit`, so its completion date
+    /// comes from the one trunk scan for the `merge: <id>` subject
+    /// `merge-feature` writes — which is how a migration files eighteen
+    /// already-merged features under the months they actually shipped in
+    /// rather than dumping all of them into the month of the import.
+    #[test]
+    fn one_save_of_five_paths_is_one_commit_and_an_archive_move_is_a_rename() {
+        let _guard = lock_process_env();
+        let root = save_scratch("five-paths");
+        let store = root.join("proj.plan");
+
+        // A code repository with a real merge marker on trunk, dated well
+        // before today so that "the scan answered" and "the clock answered"
+        // cannot be confused for one another.
+        let code = root.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        git::output(&code, &["init", "-q", "."]).unwrap();
+        git::output(&code, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+        git::output(&code, &["config", "user.name", "test"]).unwrap();
+        git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
+        git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
+        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
+        git::output(
+            &code,
+            &["commit", "-q", "--allow-empty", "-m", "merge: moving"],
+        )
+        .unwrap();
+        std::env::remove_var("GIT_AUTHOR_DATE");
+        std::env::remove_var("GIT_COMMITTER_DATE");
+
+        let mut db = Database::new();
+        db.add_feature(feature("moving"));
+        db.add_feature(feature("edited"));
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&code).unwrap();
+        let mut db = Database::load(&store).expect("the store must load");
+        db.ci_command = "cargo nextest run".to_string();
+        db.add_feature(feature("fresh"));
+        db.get_feature_mut("edited").unwrap().problem = "a better problem statement".to_string();
+        db.get_feature_mut("moving").unwrap().status = FeatureStatus::Merged;
+        let saved = db.save(&store);
+        std::env::set_current_dir(&previous).unwrap();
+        saved.expect("the store must save");
+
+        assert_eq!(commits(&store), before + 1, "one mutation is one commit");
+        assert_eq!(porcelain(&store), "", "the checkout must be clean after it");
+
+        let archived = PathBuf::from("archive/2021/03/features/moving.yaml");
+        assert!(
+            store.join(&archived).is_file(),
+            "the completed feature belongs under the month it merged in"
+        );
+        assert!(
+            !store.join("features/moving.yaml").exists(),
+            "and must not still be in the active set"
+        );
+
+        let named = git::output(
+            &store,
+            &["show", "--name-status", "-M", "--format=", "HEAD"],
+        )
+        .expect("git show must work");
+        let lines: Vec<&str> = named.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "five paths, one of them a rename, is four lines of name-status:\n{}",
+            named
+        );
+        let rename = lines
+            .iter()
+            .find(|l| l.starts_with('R'))
+            .unwrap_or_else(|| {
+                panic!(
+                    "git did not record the archive move as a rename:\n{}",
+                    named
+                )
+            });
+        assert!(
+            rename.contains("features/moving.yaml")
+                && rename.contains("archive/2021/03/features/moving.yaml"),
+            "the rename names the wrong paths: {}",
+            rename
+        );
+
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(back.ci_command, "cargo nextest run");
+        assert_eq!(back.features["moving"].status, FeatureStatus::Merged);
+        assert_eq!(
+            back.features["edited"].problem,
+            "a better problem statement"
+        );
+        assert!(back.features.contains_key("fresh"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save with nothing to say is a success, not an error and not a commit.
+    ///
+    /// Worth its own test because the shape underneath is easy to get wrong in
+    /// two directions at once: `git commit` on an empty index fails by design,
+    /// so a save that staged nothing must return before reaching it — and
+    /// "nothing changed" must never reach a human as "commit failed".
+    #[test]
+    fn a_no_op_save_is_ok_and_commits_nothing() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("no-op");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("auth"));
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        let db = Database::load(&store).expect("the store must load");
+        db.save(&store)
+            .expect("a save that changes nothing is fine");
+        db.save(&store).expect("and stays fine when repeated");
+
+        assert_eq!(commits(&store), before, "an unchanged plan is not a commit");
+        assert_eq!(porcelain(&store), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The heir of the `(mtime, length)` stamp, and it guards more than the
+    /// stamp did.
+    ///
+    /// First half, unchanged in meaning: a process that loaded, worked, and
+    /// then saved must not silently discard what another process wrote in
+    /// between. `workctl loop` holds a database open for minutes while its own
+    /// child `fctl merge-feature` processes commit to the same store, so this
+    /// is an ordinary event rather than a hypothetical.
+    ///
+    /// Second half, which the stamp could not do: the refusal is per entity.
+    /// A third process whose change is to a *different* feature saves
+    /// perfectly happily, and — the assertion that matters — its save leaves
+    /// the concurrently-written feature alone rather than reverting it to the
+    /// copy it has been holding in memory. That is what the whole-store stamp
+    /// got wrong in the other direction: it would have refused this save too.
+    #[test]
+    fn saving_over_a_concurrent_write_is_refused() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("concurrent");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("x"));
+        db.add_feature(feature("y"));
+        db.save(&store).expect("the first save creates the store");
+
+        // Three processes load the same plan.
+        let mut long_running = Database::load(&store).unwrap();
+        let mut unrelated = Database::load(&store).unwrap();
+        let mut other = Database::load(&store).unwrap();
+
+        // One of them writes something a human cares about.
+        other.get_feature_mut("x").unwrap().problem = "the real problem".to_string();
+        other.save(&store).expect("the other process saves");
+
+        // The first must not quietly undo it.
+        long_running.get_feature_mut("x").unwrap().problem = "a stale idea".to_string();
+        let err = long_running
+            .save(&store)
+            .expect_err("clobbering a concurrent write must be refused");
+        assert!(err.contains("changed on disk"), "got: {}", err);
+        assert!(
+            err.contains("features/x.yaml"),
+            "the refusal must name the entity: {}",
+            err
+        );
+
+        // The third's change is to another entity entirely, and nothing about
+        // x is any of its business.
+        unrelated.get_feature_mut("y").unwrap().problem = "an unrelated edit".to_string();
+        unrelated
+            .save(&store)
+            .expect("a change to a different entity is not a conflict");
+
+        let back = Database::load(&store).unwrap();
+        assert_eq!(
+            back.features["x"].problem, "the real problem",
+            "the concurrent write must survive both of the saves that followed it"
+        );
+        assert_eq!(back.features["y"].problem, "an unrelated edit");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Saving repeatedly from one process is normal — `run_flow_auto` saves
+    /// after every step — and must never trip the check on this process's own
+    /// writes. The baseline a save adopts at the end is what makes it so.
+    #[test]
+    fn repeated_saves_from_one_process_are_fine() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("repeated");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        let mut db = Database::load(&store).expect("the store must load");
+        for problem in ["first thought", "second thought", "third thought"] {
+            db.get_feature_mut("a").unwrap().problem = problem.to_string();
+            db.save(&store)
+                .expect("a process must be able to save its own work repeatedly");
+        }
+
+        assert_eq!(
+            commits(&store),
+            before + 3,
+            "three mutations are three commits, one each"
+        );
+        let back = Database::load(&store).unwrap();
+        assert_eq!(back.features["a"].problem, "third thought");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A database that was never loaded has nothing to conflict with.
+    ///
+    /// The heir of the same-named test against the blob, and the meaning is
+    /// the one it always had: the conflict check compares against what *this*
+    /// database read, so a database that read nothing compares against
+    /// nothing. `fctl import` is the live case — it builds a plan from a JSON
+    /// export and saves it at a path that may not exist yet, and it must
+    /// bootstrap rather than refuse.
+    #[test]
+    fn a_fresh_database_saves_without_a_conflict_check() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("fresh");
+        let store = root.join("never-loaded.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.save(&store)
+            .expect("a fresh database should save at a path that does not exist");
+        assert!(
+            is_managed(&store),
+            "and the store it bootstrapped is a plan store afterwards"
+        );
+
+        // A second never-loaded database writes over the same store without
+        // complaint. It also leaves `a` alone: with no baseline there is
+        // nothing to say that `a` was ever there, and deleting a file this
+        // database never knew about is not a judgement it is in a position to
+        // make.
+        let mut second = Database::new();
+        second.add_feature(feature("b"));
+        second
+            .save(&store)
+            .expect("a second fresh database has nothing to conflict with either");
+
+        let back = Database::load(&store).unwrap();
+        assert!(back.features.contains_key("a") && back.features.contains_key("b"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store holding a file from a newer forgectl loads, and must not be
+    /// written back.
+    ///
+    /// The two halves belong to each other. A version bump never refusing to
+    /// load again is criterion 7, and it is what stops a forgectl built one
+    /// commit behind locking its owner out of their own plan. But this build
+    /// read that file with the reader it has, so what it holds in memory is
+    /// the file minus whatever it did not understand — and writing that back
+    /// at version 1 would delete the difference without anyone noticing.
+    /// Readable and not writable is the only honest combination.
+    #[test]
+    fn a_store_holding_a_newer_file_refuses_to_be_written() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("poisoned");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        let path = store.join("features/a.yaml");
+        let written = std::fs::read_to_string(&path).unwrap();
+        let newer = written.replace("format_version: 1", "format_version: 99");
+        std::fs::write(&path, &newer).unwrap();
+
+        let mut db = Database::load(&store).expect("a newer file must still load");
+        db.get_feature_mut("a").unwrap().problem =
+            "an edit this build is not entitled to make".to_string();
+        let err = db
+            .save(&store)
+            .expect_err("a store holding a newer file must refuse the write");
+        assert!(
+            err.contains("features/a.yaml") && err.contains("99"),
+            "the refusal must name the file and its version: {}",
+            err
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            newer,
+            "and must not have touched it"
+        );
+        assert_eq!(commits(&store), before, "nor committed anything");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A group is archived by its contents, and comes back the same way.
+    ///
+    /// It follows its features in because a group has no completion of its
+    /// own — `group_complete` is a fold over its children — and it follows
+    /// them back out because the projection is recomputed from the data every
+    /// save rather than remembered. Adding an unfinished feature to a group
+    /// that had finished is a thing people do, and the honest answer is that
+    /// the group is not finished any more.
+    #[test]
+    fn a_group_follows_its_features_into_the_archive_and_back() {
+        // Every save here spawns git, and two of this module's tests move
+        // `GIT_CONFIG_GLOBAL` out from under the process while they run — a
+        // commit that lands in that window has no identity to author with.
+        let _guard = lock_process_env();
+        let root = save_scratch("group-archive");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("done"));
+        db.add_group_simple("e1-core", "Core");
+        db.assign_feature("done", "e1-core").unwrap();
+        db.save(&store).expect("the first save creates the store");
+        assert_eq!(
+            index(&store, "groups").unwrap()[0].relative,
+            PathBuf::from("groups/e1-core.yaml"),
+            "an unfinished group is an active file"
+        );
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("done").unwrap().status = FeatureStatus::Merged;
+        db.save(&store).expect("the store must save");
+
+        let archived = index(&store, "groups").unwrap();
+        assert_eq!(archived.len(), 1);
+        assert!(
+            archived[0].relative.starts_with("archive"),
+            "the group follows its only feature into the archive, got {}",
+            archived[0].relative.display()
+        );
+
+        let mut db = Database::load(&store).expect("the store must load");
+        assert_eq!(db.features["done"].status, FeatureStatus::Merged);
+        db.add_feature(feature("more-to-do"));
+        db.assign_feature("more-to-do", "e1-core").unwrap();
+        db.save(&store).expect("the store must save");
+
+        let reopened = index(&store, "groups").unwrap();
+        assert_eq!(reopened.len(), 1, "and it is a move, not a copy");
+        assert_eq!(
+            reopened[0].relative,
+            PathBuf::from("groups/e1-core.yaml"),
+            "a group with unfinished work in it comes back out of the archive"
+        );
+        let text = std::fs::read_to_string(store.join("groups/e1-core.yaml")).unwrap();
+        assert!(
+            !text.contains("outcome") && !text.contains("completed_at"),
+            "and it sheds the two keys the archive gave it:\n{}",
+            text
+        );
+        assert_eq!(
+            porcelain(&store),
+            "",
+            "every one of those moves is committed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
