@@ -277,6 +277,11 @@ fn absolutize(path: &Path) -> Result<PathBuf, String> {
 #[derive(Debug, Default)]
 pub struct StoreState {
     pub baseline: BTreeMap<PathBuf, String>,
+    /// The same idea for the two node-local sidecars: what they held when this
+    /// database was loaded, so that the save which follows can write the
+    /// entries this process changed without writing over the ones another
+    /// process changed while it was thinking. See [`sidecar::write`].
+    pub sidecars: sidecar::Baseline,
     pub upgraded: usize,
     pub poison: Option<String>,
 }
@@ -374,7 +379,7 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         }
     }
 
-    sidecar::hydrate(store, &mut db)?;
+    state.sidecars = sidecar::hydrate(store, &mut db)?;
 
     let now = now_secs();
     for feature in db.features.values_mut() {
@@ -627,6 +632,10 @@ const SUBJECT_LIMIT: usize = 72;
 ///    to put back.
 /// 5. **short-circuit an empty change set** — after the sidecars, which is
 ///    where a sync's work actually goes — with no git subprocess of any kind.
+///    That path never reaches step 4, so its concurrency guard is
+///    [`sidecar::write`]'s own: both sidecars are merged entry by entry
+///    against what is on disk instead of being rewritten from this process's
+///    snapshot of them.
 /// 6. **set aside every entity another process has moved underneath us**, and
 ///    save the rest. A refusal is per entity, not per save: the contested
 ///    file is left exactly as it is and named in the error, and the entities
@@ -672,9 +681,11 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
     // Everything past this line is the part a sync must never reach — and
     // note that the sidecars are still written on the way out of it. A sync's
     // whole product is derived state, and it has to land durably even
-    // though — because — none of it belongs in a commit.
+    // though — because — none of it belongs in a commit. The concurrency
+    // guard for this path is inside that write, per entry, because the one
+    // below is on the other side of the return.
     if change.is_empty() {
-        return sidecar::write(store, db);
+        return sidecar::write(store, db, &mut state.sidecars);
     }
 
     // One read of every touched path, answering both of the questions the
@@ -721,7 +732,7 @@ fn write_and_commit(
     state: &mut StoreState,
 ) -> Result<(), String> {
     change.apply(store, desired, state)?;
-    sidecar::write(store, db)?;
+    sidecar::write(store, db, &mut state.sidecars)?;
     commit(store, change)
 }
 
@@ -3308,6 +3319,75 @@ mod tests {
         write_atomically(&target, "the plan file\n")
             .expect("another writer's temporary is not our problem");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "the plan file\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two processes, two different features, one sidecar file.
+    ///
+    /// `workctl loop` holds a `Database` for minutes while its own `fctl`
+    /// children run against the same store, and every one of those children's
+    /// syncs lands in `derived.json` — a file that is rewritten in full on
+    /// every save. So the lost update here is the ordinary shape of a
+    /// forgectl session, not a race a test had to engineer: B records CI on
+    /// `x`, A knows nothing about it, and A's next save is a whole-file
+    /// rewrite from a snapshot taken before B existed.
+    #[test]
+    fn a_sidecar_save_keeps_what_another_process_recorded() {
+        let _guard = lock_process_env();
+        let root = save_scratch("sidecar-lost-update");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.add_feature(feature("x"));
+        seed.add_feature(feature("y"));
+        seed.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        // A is the long-lived process. It loads and then holds.
+        let mut a = Database::load(&store).expect("A loads the store");
+        // B is a child of it: `fctl run-ci x`, which touches nothing but
+        // derived state and therefore commits nothing.
+        let mut b = Database::load(&store).expect("B loads the store");
+
+        {
+            let x = b.get_feature_mut("x").unwrap();
+            x.ci_checks_green = true;
+            x.ci_head_sha = Some("deadbeef".to_string());
+            x.claimed_by = Some("agent-b".to_string());
+        }
+        b.save(&store).expect("B's sync must save");
+
+        // A now records something about an entirely different feature.
+        a.get_feature_mut("y").unwrap().branch_sha = Some("cafe".to_string());
+        a.save(&store).expect("A's sync must save");
+
+        let back = Database::load(&store).expect("the store must reload");
+        assert!(
+            back.features["x"].ci_checks_green,
+            "B's CI result on x must survive A's save of y"
+        );
+        assert_eq!(
+            back.features["x"].ci_head_sha.as_deref(),
+            Some("deadbeef"),
+            "B's CI head sha on x must survive A's save of y"
+        );
+        assert_eq!(
+            back.features["x"].claimed_by.as_deref(),
+            Some("agent-b"),
+            "B's claim on x must survive A's save of y, or two agents get the same work"
+        );
+        assert_eq!(
+            back.features["y"].branch_sha.as_deref(),
+            Some("cafe"),
+            "and A's own work must land"
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "neither save touched a plan file, so neither may commit"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

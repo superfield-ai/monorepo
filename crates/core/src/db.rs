@@ -1239,7 +1239,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, text).unwrap();
         }
-        crate::plan::sidecar::write(store, db).expect("the sidecars must write");
+        let mut baseline = crate::plan::sidecar::Baseline::default();
+        crate::plan::sidecar::write(store, db, &mut baseline).expect("the sidecars must write");
     }
 
     fn make_group(id: &str) -> Group {

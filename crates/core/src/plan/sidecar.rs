@@ -54,12 +54,19 @@
 //! that the next save then writes over the wreckage. A file that is simply
 //! *absent* stays the ordinary silent case — that is what every store looks
 //! like until a flow is registered.
+//!
+//! **Neither file is ever rewritten wholesale from memory.** Both are merged
+//! entry by entry against what is on disk, because a process holds a
+//! `Database` for as long as it runs and these two files are where every one
+//! of its children's syncs, claims and flow registrations land in the
+//! meantime. See [`write`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::db::Database;
 use crate::model::GateVerdict;
@@ -373,7 +380,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
 /// engine performs after *every agent turn* left a truncated JSON object on
 /// disk. Pretty-printed because the only reader who ever opens one by hand is
 /// doing so because something has already gone wrong.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|e| format!("could not render {}: {}", path.display(), e))?;
     text.push('\n');
@@ -422,37 +429,328 @@ fn read_local(path: &Path) -> Result<Option<LocalState>, String> {
     }
 }
 
-/// Hydrate both sidecars into `db`.
+/// What the load read out of the two sidecars.
+///
+/// Carried on [`crate::plan::StoreState`] beside the plan files' baseline and
+/// for the same reason: it is what lets the save that follows tell the entries
+/// this process actually changed from the ones it merely read and carried
+/// along. Without it a save has no way to write anything without writing
+/// everything, and "everything" is a snapshot that may be minutes old.
+///
+/// A `Database` that was never loaded has a default baseline, which says
+/// "this process knows nothing about any entry" — so it changes none of them
+/// and overwrites none of them.
+#[derive(Debug, Default, Clone)]
+pub struct Baseline {
+    pub derived: DerivedState,
+    pub local: LocalState,
+}
+
+/// Hydrate both sidecars into `db`, and hand back what they held.
 ///
 /// Ordering note for the caller: this must happen before
 /// `dag::recompute_status` runs over the features, because the claim lease it
 /// restores is the only input that derives `InProgress`.
-///
-/// An error means one thing only: `local.json` is there and will not parse.
-/// See [`UNREADABLE_LOCAL_STATE_NOTICE`] for why that stops the process when
-/// an unreadable `derived.json` does not.
-pub fn hydrate(store: &Path, db: &mut Database) -> Result<(), String> {
-    load_derived(store).apply(db);
-    load_local(store)?.apply(db);
-    Ok(())
+pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
+    let derived = load_derived(store);
+    let local = load_local(store)?;
+    let baseline = Baseline {
+        derived: derived.clone(),
+        local: local.clone(),
+    };
+    derived.apply(db);
+    local.apply(db);
+    Ok(baseline)
 }
 
-/// Write both sidecars from `db`.
+/// Write both sidecars from `db`, keeping whatever another process recorded in
+/// the meantime.
 ///
 /// Called on every save, including the ones whose plan-file diff is empty —
 /// which is every sync, every claim and all fifteen of workctl's. Those saves
 /// end here: nothing is staged and nothing is committed.
-pub fn write(store: &Path, db: &Database) -> Result<(), String> {
+///
+/// **This is also the only concurrency guard those saves get**, and it has to
+/// be, because the empty-change-set path returns before the plan files' own
+/// per-entity re-read is ever reached. It used to be a wholesale rewrite from
+/// this process's in-memory snapshot, and that made the ordinary shape of a
+/// forgectl session a lost update: `workctl loop` holds a `Database` open for
+/// minutes while its own `fctl` children sync branches, record CI results and
+/// take claims into these same two files, and the loop's next save — of one
+/// unrelated field — put every one of those back the way they were at load.
+/// Silently, with no commit and exit 0. Two agents holding the same claim is
+/// the same bug wearing its worst hat.
+///
+/// So each file is a three-way merge instead: what this process read at load,
+/// what it would write now, and what is on disk. An entry this process did not
+/// change is left as the disk has it; an entry it did change is written.
+/// Where both changed the same entry the last writer wins, which is all this
+/// shape can honestly offer and is the granularity `plan-write-lock` exists to
+/// improve on — but *losing an entry nobody was contending for* is not a
+/// tradeoff, it is a bug, and it is the one this fixes.
+///
+/// The cost is one extra read and one extra parse of each file per save, on a
+/// path that already serialises and writes both of them in full. No git
+/// subprocess is added, which is what the empty-change-set path is protecting.
+pub fn write(store: &Path, db: &Database, baseline: &mut Baseline) -> Result<(), String> {
     // Read `local.json` before writing anything, so that the one refusal this
     // function has — a `local.json` that exists and will not parse — leaves
-    // both files exactly as it found them, with every byte of the only copy
-    // still there to be recovered from. A save that refuses is a save the
+    // both files exactly as it found them. A save that refuses is a save the
     // caller will re-run.
     let local_at = local_path(store);
-    read_local(&local_at)?;
+    let their_local = read_local(&local_at)?;
 
-    write_json(&derived_path(store), &DerivedState::from_database(db))?;
-    write_json(&local_at, &LocalState::from_database(db))
+    // `derived.json` next, and note what an unreadable one does here: it is
+    // overwritten, not refused. That is the same disposable-cache doctrine
+    // the load follows — a cache we cannot read has nothing worth preserving,
+    // and refusing would put a corrupt cache between a sync and its result.
+    let derived_at = derived_path(store);
+    let mine = DerivedState::from_database(db);
+    let theirs = read_json::<DerivedState>(&derived_at).ok();
+    let merged = reconcile(
+        &derived_at,
+        &baseline.derived,
+        &mine,
+        theirs.as_ref(),
+        derived_rule,
+    )?;
+    write_json(&derived_at, &merged)?;
+    // Adopt *our projection*, not the merged result: the question this
+    // baseline answers on the next save is "did this process change this
+    // entry", and the answer to that comes from what we last wrote, never
+    // from what somebody else's entry now says. Adopting the merge instead
+    // would make every one of another process's entries read as a change of
+    // ours the next time round, and we would clobber them all — which is the
+    // bug, one save later.
+    baseline.derived = mine;
+
+    let mine = LocalState::from_database(db);
+    let merged = reconcile(
+        &local_at,
+        &baseline.local,
+        &mine,
+        their_local.as_ref(),
+        local_rule,
+    )?;
+    write_json(&local_at, &merged)?;
+    baseline.local = mine;
+    Ok(())
+}
+
+// --- The merge ---
+
+/// How one top-level field of a sidecar is reconciled with the copy on disk.
+enum Rule {
+    /// A map of entities, keyed by id: merged key by key. This is the rule
+    /// that matters — it is what lets a process that changed nothing about
+    /// feature `x` leave `x`'s record exactly as it found it.
+    Entries,
+    /// One indivisible value: ours if we changed it, otherwise theirs.
+    Whole,
+    /// An append-only log: theirs, with whatever we appended re-appended.
+    Log,
+}
+
+/// `derived.json` is one map of features and nothing else.
+///
+/// The catch-all is the rule for a field this build has no name for, and
+/// [`Rule::Whole`] is the safe answer for one: a value we cannot have changed
+/// compares equal to itself and stays as the disk has it.
+fn derived_rule(field: &str) -> Rule {
+    match field {
+        "features" => Rule::Entries,
+        _ => Rule::Whole,
+    }
+}
+
+/// `local.json`'s six collections, and what each of them is.
+///
+/// `sandbox` is one configuration, not a set of entries, so it merges whole.
+/// `select_history` is the only append-only log in either file: two processes
+/// each recording a selection is not a conflict, and losing one of them would
+/// make `is_spinning` under-count exactly when two agents are churning.
+fn local_rule(field: &str) -> Rule {
+    match field {
+        "flows" | "flow_executions" | "vendors" | "remediation_attempts" => Rule::Entries,
+        "select_history" => Rule::Log,
+        _ => Rule::Whole,
+    }
+}
+
+/// The bytes to write: `mine` when there is nothing on disk to reconcile with,
+/// otherwise the three-way merge of the two against the baseline.
+///
+/// The merge runs on `serde_json::Value` rather than on the typed states
+/// because comparing two `RegisteredFlow`s or two `FlowExecution`s means
+/// deriving `PartialEq` down a dozen runtime types in `types.rs` — a change to
+/// the model, which criterion 8 keeps out of this feature. JSON equality of
+/// two values serialised by the same build is the same question and needs no
+/// new derive on anything.
+///
+/// All three sides are serialised by *this* build, the disk copy included: it
+/// is read through the same types before it gets here. So a key a newer
+/// forgectl added inside an entry is dropped by that read, exactly as it was
+/// before any of this — the sidecars carry no format version and the two
+/// states default every field, which is the whole of their compatibility
+/// story. What the merge adds is the entry-level guarantee, and nothing about
+/// versions.
+fn reconcile<T: Serialize>(
+    path: &Path,
+    base: &T,
+    mine: &T,
+    theirs: Option<&T>,
+    rule: fn(&str) -> Rule,
+) -> Result<Value, String> {
+    let mine = value_of(path, mine)?;
+    let Some(theirs) = theirs else {
+        return Ok(mine);
+    };
+    Ok(merge(
+        &value_of(path, base)?,
+        &mine,
+        &value_of(path, theirs)?,
+        rule,
+    ))
+}
+
+fn value_of<T: Serialize>(path: &Path, value: &T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|e| format!("could not render {}: {}", path.display(), e))
+}
+
+/// Three-way merge of one sidecar object: `base` is what this process read at
+/// load, `mine` what it would write now, `theirs` what is on disk.
+fn merge(base: &Value, mine: &Value, theirs: &Value, rule: fn(&str) -> Rule) -> Value {
+    let (Some(base_o), Some(mine_o), Some(theirs_o)) =
+        (base.as_object(), mine.as_object(), theirs.as_object())
+    else {
+        // Ours is always an object, so this is a disk copy that is not one at
+        // all. There is nothing to merge with; write what we have.
+        return mine.clone();
+    };
+    let mut merged = Map::new();
+    for field in union(base_o, mine_o, theirs_o) {
+        let (b, m, t) = (base_o.get(&field), mine_o.get(&field), theirs_o.get(&field));
+        let value = match rule(&field) {
+            Rule::Entries => merge_entries(b, m, t),
+            Rule::Whole => merge_whole(b, m, t),
+            Rule::Log => merge_log(b, m, t),
+        };
+        if let Some(value) = value {
+            merged.insert(field, value);
+        }
+    }
+    Value::Object(merged)
+}
+
+/// Every key any of the three objects holds, in one order that does not depend
+/// on which of them held it — these files are rewritten after every agent turn
+/// and a file that reorders itself every time is a file nobody can diff.
+fn union(
+    base: &Map<String, Value>,
+    mine: &Map<String, Value>,
+    theirs: &Map<String, Value>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = base
+        .keys()
+        .chain(mine.keys())
+        .chain(theirs.keys())
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// One entity's worth of a decision, applied to every key of a map.
+///
+/// The rule is the same one the plan files' baseline encodes: *we changed it*
+/// means our value, and we changed it exactly when it differs from what we
+/// read. Everything else — including a key that has appeared on disk since we
+/// loaded, and including a key we never had at all — is theirs. A key we read
+/// and no longer have is one we deleted, and it stays deleted: that is a
+/// `release-claim` or a feature that went back to its defaults, and undoing it
+/// would resurrect a lease.
+fn merge_entries(
+    base: Option<&Value>,
+    mine: Option<&Value>,
+    theirs: Option<&Value>,
+) -> Option<Value> {
+    let (Some(mine_o), Some(theirs_o)) = (object(mine), object(theirs)) else {
+        return merge_whole(base, mine, theirs);
+    };
+    let empty = Map::new();
+    let base_o = object(base).unwrap_or(&empty);
+    let mut merged = Map::new();
+    for key in union(base_o, mine_o, theirs_o) {
+        let chosen = if mine_o.get(&key) == base_o.get(&key) {
+            theirs_o.get(&key)
+        } else {
+            mine_o.get(&key)
+        };
+        if let Some(value) = chosen {
+            merged.insert(key, value.clone());
+        }
+    }
+    Some(Value::Object(merged))
+}
+
+/// Ours if we changed it, theirs otherwise. Last writer wins on a genuine
+/// conflict, which for a single indivisible value is the only answer available.
+fn merge_whole(
+    base: Option<&Value>,
+    mine: Option<&Value>,
+    theirs: Option<&Value>,
+) -> Option<Value> {
+    if mine == base {
+        theirs.cloned()
+    } else {
+        mine.cloned()
+    }
+}
+
+/// Theirs, with the records we appended appended again.
+///
+/// `select_history` is written by `record_select`, which pushes onto the end
+/// and drains from the front once it is over twenty. So our copy is the one we
+/// loaded, minus a prefix, plus a suffix — and the suffix is everything after
+/// the last record we read. Splicing that onto their copy keeps both
+/// processes' selections, which whole-value last-writer-wins would not: two
+/// agents selecting at the same moment is the *expected* case, not a race.
+///
+/// Length is left to `record_select`, which re-applies its own cap on the next
+/// selection. The merge can only ever push it over by the number of records
+/// another process added while we held the file.
+fn merge_log(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
+    let (Some(mine_a), Some(theirs_a)) = (array(mine), array(theirs)) else {
+        return merge_whole(base, mine, theirs);
+    };
+    let empty: Vec<Value> = Vec::new();
+    let base_a = array(base).unwrap_or(&empty);
+    if mine_a == base_a {
+        return theirs.cloned();
+    }
+    let appended: &[Value] = match base_a.last() {
+        // We loaded an empty log, so all of ours is new.
+        None => mine_a,
+        Some(last) => match mine_a.iter().rposition(|record| record == last) {
+            Some(at) => &mine_a[at + 1..],
+            // The last record we read is not in our log any more, so this was
+            // not an append — it was a replacement, and there is no suffix to
+            // splice. Ours stands.
+            None => return mine.cloned(),
+        },
+    };
+    let mut merged = theirs_a.clone();
+    merged.extend(appended.iter().cloned());
+    Some(Value::Array(merged))
+}
+
+fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(|value| value.as_object())
+}
+
+fn array(value: Option<&Value>) -> Option<&Vec<Value>> {
+    value.and_then(|value| value.as_array())
 }
 
 // --- Tests ---
@@ -679,7 +977,7 @@ mod tests {
 
         db.remediation_attempts.insert("auth".to_string(), 2);
 
-        write(&path, &db).unwrap();
+        write(&path, &db, &mut Baseline::default()).unwrap();
 
         let mut loaded = Database::new();
         hydrate(&path, &mut loaded).expect("both sidecars must hydrate");
@@ -794,7 +1092,7 @@ mod tests {
         f.claimed_at = Some(1_700_000_400);
         db.add_feature(f);
 
-        write(&path, &db).unwrap();
+        write(&path, &db, &mut Baseline::default()).unwrap();
 
         // A fresh database whose feature is what `into_feature` produces: the
         // authored half, and every derived field at its zero.
@@ -937,6 +1235,14 @@ mod tests {
         }
     }
 
+    fn selection(feature_id: &str) -> SelectRecord {
+        SelectRecord {
+            feature_id: feature_id.to_string(),
+            branch_sha: String::new(),
+            timestamp: 1_700_000_000,
+        }
+    }
+
     /// A `local.json` that exists and will not parse must stop the process,
     /// not empty itself.
     ///
@@ -954,7 +1260,7 @@ mod tests {
 
         let mut db = Database::new();
         db.flows.insert("triage".to_string(), flow("triage"));
-        write(&path, &db).expect("the first write lays the file down");
+        write(&path, &db, &mut Baseline::default()).expect("the first write lays the file down");
 
         // Truncated in the middle, which is what a write interrupted half way
         // through leaves behind.
@@ -979,7 +1285,8 @@ mod tests {
         // would have destroyed the file.
         let mut fresh = Database::new();
         fresh.flows.insert("other".to_string(), flow("other"));
-        write(&path, &fresh).expect_err("a save must not overwrite a local.json it could not read");
+        write(&path, &fresh, &mut Baseline::default())
+            .expect_err("a save must not overwrite a local.json it could not read");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             torn,
@@ -1015,7 +1322,8 @@ mod tests {
 
         let mut db = Database::new();
         db.flows.insert("triage".to_string(), flow("triage"));
-        write(&path, &db).unwrap();
+        let mut baseline = Baseline::default();
+        write(&path, &db, &mut baseline).unwrap();
 
         let inodes = |path: &Path| {
             (
@@ -1025,7 +1333,7 @@ mod tests {
         };
         let before = inodes(&path);
         db.flows.insert("release".to_string(), flow("release"));
-        write(&path, &db).unwrap();
+        write(&path, &db, &mut baseline).unwrap();
         let after = inodes(&path);
 
         assert_ne!(
@@ -1045,6 +1353,210 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "a completed write leaves no temporary behind: {leftovers:?}"
+        );
+
+        cleanup(&path);
+    }
+
+    /// Two processes, two different collections, one `local.json`.
+    ///
+    /// The same lost update the derived cache had, in the file where losing an
+    /// entry is unrecoverable: `workctl loop` holds a `Database` for minutes
+    /// while its own children register flows and record executions into the
+    /// file it is holding a snapshot of. A wholesale rewrite from that
+    /// snapshot deleted every one of them.
+    #[test]
+    fn a_flow_another_process_registered_survives_our_save() {
+        let path = store("forgectl-plan-sidecar-local-merge");
+
+        let mut seed = Database::new();
+        seed.flows.insert("triage".to_string(), flow("triage"));
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        // A is the long-lived process; it loads and then holds.
+        let mut a = Database::new();
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+
+        // B is a child of it: `fctl flow register release`.
+        let mut b = Database::new();
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+        b.flows.insert("release".to_string(), flow("release"));
+        b.remediation_attempts.insert("auth".to_string(), 2);
+        write(&path, &b, &mut b_baseline).expect("B's registration saves");
+
+        // A now changes something else entirely.
+        a.sandbox.image = "ubuntu:24.04".to_string();
+        write(&path, &a, &mut a_baseline).expect("A's unrelated save must not fail");
+
+        let mut back = Database::new();
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert!(
+            back.flows.contains_key("release"),
+            "the flow B registered must survive A's save of something unrelated"
+        );
+        assert!(back.flows.contains_key("triage"), "and so must the old one");
+        assert_eq!(
+            back.remediation_attempts.get("auth"),
+            Some(&2),
+            "so must every other collection B touched"
+        );
+        assert_eq!(
+            back.sandbox.image, "ubuntu:24.04",
+            "and A's own work must land"
+        );
+
+        cleanup(&path);
+    }
+
+    /// Two processes each recording a selection keep both records.
+    ///
+    /// `select_history` is a log, so "ours or theirs" is the wrong question
+    /// for it: two agents being handed work at the same moment is the
+    /// expected case, and dropping one of the records makes `is_spinning`
+    /// under-count exactly when two agents are churning on one feature.
+    #[test]
+    fn two_processes_selecting_at_once_keep_both_records() {
+        let path = store("forgectl-plan-sidecar-select-log");
+
+        let mut seed = Database::new();
+        seed.select_history.push(selection("already-picked"));
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        let mut a = Database::new();
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+        let mut b = Database::new();
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+
+        b.select_history.push(selection("b-picked"));
+        write(&path, &b, &mut b_baseline).unwrap();
+        a.select_history.push(selection("a-picked"));
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        let picked: Vec<&str> = back
+            .select_history
+            .iter()
+            .map(|record| record.feature_id.as_str())
+            .collect();
+        assert_eq!(
+            picked,
+            vec!["already-picked", "b-picked", "a-picked"],
+            "both selections must survive, in the order they were recorded"
+        );
+
+        cleanup(&path);
+    }
+
+    /// The two halves of the merge that are not about somebody else's entry:
+    /// what this process removed stays removed, and where both processes
+    /// changed the *same* entry the last writer wins.
+    ///
+    /// Neither is a regression — the wholesale rewrite got both right for free
+    /// — and that is exactly why they are pinned here. The unit of the merge
+    /// is one *entry*, not one field: two processes that both changed feature
+    /// `auth`'s derived record are in genuine conflict and the last one to
+    /// write is the one whose record stands, whole. Removal is the case a
+    /// merge is most likely to get wrong by unioning the two sides, and it is
+    /// the case that matters most: `release-claim` empties a feature's derived
+    /// entry, and a merge that resurrected it would hand one feature to two
+    /// agents. Last-writer-wins on a contended entry is the documented limit
+    /// of what this shape can offer; `plan-write-lock` is the feature that
+    /// improves on it.
+    #[test]
+    fn a_removal_survives_the_merge_and_a_contended_entry_is_last_writer_wins() {
+        let path = store("forgectl-plan-sidecar-merge-edges");
+
+        let mut seed = Database::new();
+        seed.flows.insert("triage".to_string(), flow("triage"));
+        seed.add_feature(feature("auth"));
+        seed.get_feature_mut("auth").unwrap().claimed_by = Some("agent-a".to_string());
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        let mut a = Database::new();
+        a.add_feature(feature("auth"));
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+        let mut b = Database::new();
+        b.add_feature(feature("auth"));
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+
+        // A drops the flow and releases the claim; B, which did neither,
+        // saves first.
+        a.flows.remove("triage");
+        a.get_feature_mut("auth").unwrap().claimed_by = None;
+        b.get_feature_mut("auth").unwrap().ci_checks_green = true;
+        write(&path, &b, &mut b_baseline).unwrap();
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        back.add_feature(feature("auth"));
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert!(
+            !back.flows.contains_key("triage"),
+            "a flow this process removed must not come back out of the merge"
+        );
+        assert_eq!(
+            back.features["auth"].claimed_by, None,
+            "and neither must a claim it released"
+        );
+        assert!(
+            !back.features["auth"].ci_checks_green,
+            "the entry is the unit: A changed auth's record too, so A's record is what \
+             lands and B's CI result on that one feature is lost. That is the \
+             last-writer-wins limit, and pinning it here is the point — a merge that \
+             tried to be cleverer, field by field, would have to decide whether a false \
+             ci_checks_green is a value or an absence, and it cannot"
+        );
+
+        cleanup(&path);
+    }
+
+    /// Saving twice from one process must not turn our own first write into a
+    /// change we then re-apply over everybody else's.
+    ///
+    /// The baseline a write adopts is *our projection*, not the merged file:
+    /// if it adopted the merge, then every entry another process owns would
+    /// read as one of ours on the next save and we would write our stale
+    /// snapshot of it back — the original bug, one save later. `run_flow_auto`
+    /// saves after every step, so "twice from one process" is the norm.
+    #[test]
+    fn a_second_save_from_one_process_still_leaves_other_entries_alone() {
+        let path = store("forgectl-plan-sidecar-second-save");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("auth"));
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        let mut a = Database::new();
+        a.add_feature(feature("auth"));
+        a.add_feature(feature("storage"));
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+
+        a.get_feature_mut("storage").unwrap().branch_sha = Some("first".to_string());
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        // Somebody else claims auth in between A's two saves.
+        let mut b = Database::new();
+        b.add_feature(feature("auth"));
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+        b.get_feature_mut("auth").unwrap().claimed_by = Some("agent-b".to_string());
+        write(&path, &b, &mut b_baseline).unwrap();
+
+        a.get_feature_mut("storage").unwrap().branch_sha = Some("second".to_string());
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        back.add_feature(feature("auth"));
+        back.add_feature(feature("storage"));
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert_eq!(
+            back.features["auth"].claimed_by.as_deref(),
+            Some("agent-b"),
+            "A's second save must still leave an entry it never touched alone"
+        );
+        assert_eq!(
+            back.features["storage"].branch_sha.as_deref(),
+            Some("second")
         );
 
         cleanup(&path);
