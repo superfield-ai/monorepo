@@ -992,11 +992,7 @@ fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no directory to be written into", path.display()))?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{} has no usable file name", path.display()))?;
-    let tmp = parent.join(format!(".{}.tmp", name));
+    let tmp = temporary_for(path)?;
 
     let write = || -> Result<(), String> {
         let mut file = std::fs::File::create(&tmp)
@@ -1022,16 +1018,86 @@ fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+/// A name for the temporary that no other writer can be using.
+///
+/// It used to be `.{name}.tmp`, derived from the target alone — which is to
+/// say, a path *shared* by every process writing that plan file, which is the
+/// same shared-temporary race the old `.forgectl.db.tmp` had and one of the
+/// things this feature exists to retire. Two saves reaching the same file both
+/// `File::create` it, both write from offset zero into the one inode, and the
+/// second `rename` publishes a file that is one process's bytes with the
+/// other's tail still hanging off the end. What lands is a plan file that does
+/// not parse — and a plan file that does not parse at our own format version
+/// refuses the *whole* load, so one torn write locks its owner out of the
+/// entire ledger.
+///
+/// The pid makes the name this process's, and the counter makes it this
+/// call's, so two threads of one process cannot collide either. The leading
+/// dot and the `.tmp` suffix keep it out of the `*.yaml` index, and staging by
+/// pathspec (see [`commit`]) keeps a crashed save's leftover out of the next
+/// commit.
+fn temporary_for(path: &Path) -> Result<PathBuf, String> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no directory to be written into", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{} has no usable file name", path.display()))?;
+    Ok(parent.join(format!(
+        ".{}.{}.{}.tmp",
+        name,
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )))
+}
+
 /// Stage what changed and record it as exactly one commit.
 ///
-/// `add -A` rather than a pathspec list because the checkout is the store's
-/// alone: anything in it that git does not already have is something a save
-/// put there. The `diff --cached --quiet` guard afterwards is not redundant —
-/// a human may have committed our exact change from inside the checkout
-/// between the write and the stage, and "nothing to commit" must read as
-/// success rather than as a failed commit.
-fn commit(store: &Path, _change: &Changes) -> Result<(), String> {
-    git::output(store, &["add", "-A", "--", "."])?;
+/// The pathspec is this save's own paths and nothing else. `add -A -- .` was
+/// the obvious spelling and it was the wrong one: the checkout is a directory
+/// a human can stand in, and the design deliberately gives it no `.gitignore`,
+/// so a live vim `.swp`, an `.orig` from a hand-resolved conflict, a page of
+/// working notes and the leftover temporary of a crashed save all sit there as
+/// untracked files. `-A -- .` swept every one of them into a commit whose
+/// subject says `fctl set-risk` — committing a swap file mid-edit, under a
+/// message that names an unrelated command. Staging exactly what we wrote
+/// leaves everything we did not write where its owner put it.
+///
+/// Writes and deletes go through different commands for one narrow reason:
+/// `git add -A -- <path>` is *fatal* on a pathspec matching neither the index
+/// nor the working tree, and a delete of a plan file git never tracked is
+/// exactly that — a file a human dropped in by hand, or one a previous save
+/// wrote and could not commit. `git rm --cached --ignore-unmatch` stages the
+/// same removal and shrugs at the paths that were never there. Rename
+/// detection is unaffected: git works a rename out from the resulting tree at
+/// diff time, not from how the two halves were staged.
+///
+/// The `diff --cached --quiet` guard afterwards is not redundant — a human may
+/// have committed our exact change from inside the checkout between the write
+/// and the stage, and "nothing to commit" must read as success rather than as
+/// a failed commit.
+fn commit(store: &Path, change: &Changes) -> Result<(), String> {
+    let writes = pathspec(&change.writes)?;
+    if !writes.is_empty() {
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(writes);
+        git::output(store, &args)?;
+    }
+    let deletes = pathspec(&change.deletes)?;
+    if !deletes.is_empty() {
+        let mut args = vec![
+            "rm",
+            "--cached",
+            "--quiet",
+            "--force",
+            "--ignore-unmatch",
+            "--",
+        ];
+        args.extend(deletes);
+        git::output(store, &args)?;
+    }
     if git::succeeds(store, &["diff", "--cached", "--quiet"]) {
         return Ok(());
     }
@@ -1039,6 +1105,12 @@ fn commit(store: &Path, _change: &Changes) -> Result<(), String> {
     let body = commit_body();
     git::output(store, &["commit", "-q", "-m", &subject, "-m", &body])?;
     Ok(())
+}
+
+/// Store-relative paths as the `&str`s git's argv wants, or the first reason
+/// one of them cannot be passed at all.
+fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
+    paths.iter().map(|path| git::arg(path)).collect()
 }
 
 /// Undo a failed save by putting every path it touched back the way it was.
@@ -3084,6 +3156,158 @@ mod tests {
             back.features["dup"].problem, "from the other process",
             "the feature that got there first must survive"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The checkout is a place a human can stand in, and a save must commit
+    /// only what it wrote.
+    ///
+    /// `git add -A -- .` staged the entire working tree, and the design gives
+    /// the checkout no `.gitignore` to filter anything out — so a live vim
+    /// swap file, a page of working notes and the leftover temporary of a
+    /// crashed save were all swept into a commit whose subject named an
+    /// unrelated `fctl set-risk`.
+    #[test]
+    fn a_save_commits_what_it_wrote_and_nothing_else() {
+        let _guard = lock_process_env();
+        let root = save_scratch("untracked-left-alone");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.add_feature(feature("b"));
+        db.save(&store).expect("the first save creates the store");
+
+        // What a human and a crashed save leave lying about.
+        put(&store, "features/scratch.md", "notes to self\n");
+        put(&store, "features/.b.yaml.swp", "a live vim swap file\n");
+        put(
+            &store,
+            "features/.a.yaml.12345.0.tmp",
+            "a crashed save's leftover\n",
+        );
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("a").unwrap().problem = "a better problem".to_string();
+        db.save(&store).expect("the store must save");
+
+        let named = git::output(&store, &["show", "--name-only", "--format=", "HEAD"])
+            .expect("git show must work");
+        let touched: Vec<&str> = named.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            touched,
+            vec!["features/a.yaml"],
+            "the commit must hold this save's own file and no other:\n{named}"
+        );
+
+        let status = porcelain(&store);
+        for left in [
+            "features/scratch.md",
+            "features/.b.yaml.swp",
+            "features/.a.yaml.12345.0.tmp",
+        ] {
+            assert!(
+                store.join(left).is_file(),
+                "{left} must still be where its owner left it"
+            );
+            assert!(
+                status.contains(left),
+                "{left} must still be untracked:\n{status}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A plan file git never tracked can still be deleted by a save.
+    ///
+    /// Staging by pathspec instead of `-- .` brought this hazard with it:
+    /// `git add -A -- <path>` is fatal on a pathspec that matches neither the
+    /// index nor the working tree, and a delete of an untracked plan file is
+    /// exactly that. The load reads it (it is a `*.yaml` in `features/`, so it
+    /// is part of the plan whether or not git has heard of it), so the
+    /// projection can perfectly well decide it should go — and the save that
+    /// decided so must not die with `pathspec did not match any files`,
+    /// leaving the process wedged over a file nobody has committed.
+    #[test]
+    fn deleting_a_plan_file_git_never_tracked_still_saves() {
+        let _guard = lock_process_env();
+        let root = save_scratch("delete-untracked");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.save(&store).expect("the first save creates the store");
+
+        // A feature file that exists but was never committed.
+        put(&store, "features/ghost.yaml", &feature_file("ghost", ""));
+
+        let mut db = Database::load(&store).expect("the store must load");
+        assert!(db.features.contains_key("ghost"), "the load reads it");
+        db.features.remove("ghost");
+        db.get_feature_mut("a").unwrap().problem = "a better problem".to_string();
+        db.save(&store)
+            .expect("dropping an untracked plan file must save");
+
+        assert!(!store.join("features/ghost.yaml").exists());
+        assert_eq!(porcelain(&store), "");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two writers of one plan file must not share a temporary.
+    ///
+    /// `.{name}.tmp` was derived from the target alone, so every process
+    /// writing `features/a.yaml` used the same temporary path — the same
+    /// shared-temporary race as the old `.forgectl.db.tmp`, which this feature
+    /// exists in part to retire. Two saves `File::create` it, both write from
+    /// offset zero into one inode, and the second `rename` publishes one
+    /// process's bytes with the other's tail on the end. That file does not
+    /// parse, and a plan file that does not parse at our own format version
+    /// refuses the entire load.
+    ///
+    /// The race itself is microseconds wide and not worth pretending to
+    /// reproduce, so this pins the two properties that make it impossible: the
+    /// name is different every time, and it is not the shared name. The second
+    /// assertion is the one with teeth — a target whose shared temporary is
+    /// occupied is still perfectly writable.
+    #[test]
+    fn two_writes_of_one_file_never_share_a_temporary() {
+        let root = save_scratch("temporaries");
+        let target = root.join("features/a.yaml");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let first = temporary_for(&target).unwrap();
+        let second = temporary_for(&target).unwrap();
+        assert_ne!(
+            first, second,
+            "two writes of one file must not name the same temporary"
+        );
+        assert_eq!(
+            first.parent(),
+            target.parent(),
+            "the temporary must be beside its target, or the rename is not atomic"
+        );
+        for tmp in [&first, &second] {
+            let name = tmp.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with(".a.yaml.") && name.ends_with(".tmp"),
+                "the temporary must stay hidden and out of the *.yaml index: {name}"
+            );
+            assert!(
+                name.contains(&std::process::id().to_string()),
+                "the temporary must be this process's alone: {name}"
+            );
+        }
+
+        // The shared name, occupied by something that is not ours — which is
+        // all a crashed or concurrent writer has to do to make the old
+        // temporary unusable for everyone, forever.
+        std::fs::create_dir_all(root.join("features/.a.yaml.tmp")).unwrap();
+        write_atomically(&target, "the plan file\n")
+            .expect("another writer's temporary is not our problem");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "the plan file\n");
 
         let _ = std::fs::remove_dir_all(&root);
     }
