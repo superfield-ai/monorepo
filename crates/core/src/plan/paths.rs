@@ -28,6 +28,7 @@
 //! | repo at `/home/l/superfield/ctl` | `/home/l/superfield/ctl.plan` |
 //! | linked worktree `/home/l/superfield/wt-foo` | `/home/l/superfield/ctl.plan` |
 //! | bare repo `/srv/git/proj.git` | `/srv/git/proj.plan` |
+//! | **inside the store** `/home/l/superfield/ctl.plan` | itself |
 //! | not a git repo | `./.forgectl.plan` |
 //! | explicit `--db /tmp/x` | `/tmp/x` |
 //!
@@ -59,9 +60,48 @@ pub fn resolve_plan_path(explicit: Option<PathBuf>) -> PathBuf {
         return path;
     }
     match repo_anchor() {
-        Some(root) => sibling_plan_path(&root),
+        // The store is a git repository too, so standing inside it anchors on
+        // *it* rather than on the code repo. `store_at_anchor` catches that;
+        // everything else is a sibling of the code repo.
+        Some(root) => store_at_anchor(&root).unwrap_or_else(|| sibling_plan_path(&root)),
         None => PathBuf::from(FALLBACK_STORE_NAME),
     }
+}
+
+/// The store an anchor *is*, when the anchor turns out to be a plan repo
+/// rather than a code repo.
+///
+/// The plan checkout is a git worktree of `<store>.git`, so `git rev-parse
+/// --git-common-dir` inside it answers `<store>.git` and the sibling formula
+/// then appends another `.plan`: `cd ctl.plan && fctl status-summary` resolved
+/// to `ctl.plan.plan` and reported an empty ledger, and `fctl add-feature`
+/// there would have bootstrapped a whole second, disconnected plan repository
+/// beside the real one — the same "a worktree never forks a second store"
+/// failure the common-dir walk exists to prevent, in the one directory the
+/// SKILL.md now teaches agents to visit (`git -C "$ROOT.plan" log`).
+///
+/// Two facts have to line up before an anchor is claimed as a store, because
+/// the name alone is not proof: a genuine code repository may be called
+/// `whatever.plan.git`. The name must end in `.plan.git`, *and* the repo must
+/// already hold `refs/heads/plan` — the branch this tool writes and nothing
+/// else does. The git call is why the name is checked first: it runs only for
+/// the handful of directories that could possibly be a store, so the ordinary
+/// resolution still costs exactly one `rev-parse`.
+///
+/// Deliberately not `is_managed()` as the second fact. A checkout that has
+/// been deleted has no `plan.yaml` to find, and the bare repo — where somebody
+/// recovering from exactly that stands — has never had one; falling back to
+/// `<store>.plan` there is the wedge case rather than the safe one.
+fn store_at_anchor(anchor: &Path) -> Option<PathBuf> {
+    let stem = anchor.file_name()?.to_str()?.strip_suffix(".git")?;
+    if !stem.ends_with(".plan") {
+        return None;
+    }
+    let plan_ref = format!("refs/heads/{}", crate::plan::PLAN_BRANCH);
+    if !git::run(anchor, &["rev-parse", "--verify", "--quiet", &plan_ref]).ok {
+        return None;
+    }
+    Some(anchor.parent().unwrap_or(Path::new("")).join(stem))
 }
 
 /// The code repo's anchor directory — the main checkout's root, or a bare
@@ -393,5 +433,62 @@ mod tests {
             Path::new("/srv/git/.git.plan"),
             "stripping to an empty stem would name the parent's own directory"
         );
+    }
+
+    /// Standing inside the plan store must resolve to that store, not to a
+    /// second one named after it.
+    ///
+    /// The checkout is a git worktree of `<store>.git`, so `--git-common-dir`
+    /// there answers the *bare plan repo* and the sibling formula appended
+    /// another `.plan`: `cd ctl.plan && fctl status-summary` reported an empty
+    /// ledger from `ctl.plan.plan`, and a mutating command would have
+    /// bootstrapped a whole second store beside the real one. Both places a
+    /// human ends up when they go looking — the checkout the docs tell agents
+    /// to `git -C` into, and the bare repo beside it — are asserted.
+    #[test]
+    fn resolving_from_inside_the_store_lands_on_that_store() {
+        let _guard = lock_process_env();
+        let root = scratch("forgectl-plan-paths-inside-store");
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let store = canonical.join("ctl.plan");
+        crate::plan::bootstrap(&store).expect("bootstrap failed");
+
+        let from_checkout = in_dir(&store, || resolve_plan_path(None));
+        assert_eq!(
+            from_checkout, store,
+            "the plan checkout resolved to a second store"
+        );
+
+        let from_bare = in_dir(&bare_dir(&store), || resolve_plan_path(None));
+        assert_eq!(
+            from_bare, store,
+            "the bare plan repo resolved to a second store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The name is not proof on its own. A real code repository that happens
+    /// to be called `notes.plan` still gets its own sibling store, because it
+    /// has no `refs/heads/plan` for the store test to find.
+    #[test]
+    fn a_code_repo_merely_named_dot_plan_still_gets_a_sibling_store() {
+        let _guard = lock_process_env();
+        let root = scratch("forgectl-plan-paths-named-plan");
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        sh(&root, "git init -qb main --bare notes.plan.git");
+        sh(
+            &canonical.join("notes.plan.git"),
+            "git worktree add -q ../notes.plan -b checkout",
+        );
+
+        let resolved = in_dir(&canonical.join("notes.plan"), || resolve_plan_path(None));
+        assert_eq!(
+            resolved,
+            canonical.join("notes.plan.plan"),
+            "a repo with no plan branch is a code repo, whatever it is called"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
