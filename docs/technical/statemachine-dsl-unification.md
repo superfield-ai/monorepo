@@ -1,8 +1,11 @@
 # One state machine: unifying agent flows and CI workflows
 
-**Status:** proposal, for review. Nothing here is implemented. Companion to
-[`multimaster-forge.md`](multimaster-forge.md), which decides *where* state
-lives; this document decides *what drives it*. Written 2026-08-21.
+**Status: adopted 2026-08-22.** Written 2026-08-21, accepted with
+[`multimaster-forge.md`](multimaster-forge.md) — which decides *where* state
+lives, where this decides *what drives it*. Groups E3 and E7 proceed on this
+basis. Nothing here is implemented yet: adoption commits to the design, not to a
+delivery date. Questions that gated later work are answered under
+[Decisions at adoption](#decisions-at-adoption).
 
 ## Summary
 
@@ -266,29 +269,41 @@ Each phase is independently useful and leaves the tree green.
 6. **Definitions as files.** After multimaster phase 1 lands: discovery from
    `.forgectl/flows/`, versioning via git, registry demoted to a cache.
 
-## Open questions
+## Decisions at adoption
 
-1. **Expression language.** Keep `.field == value` and extend it, or adopt the
-   Actions `${{ }}` subset for both conditions and interpolation? The latter is
-   one language agents already write and would unify the two current template
-   syntaxes; the former is smaller and already shipped. Leaning `${{ }}`, but
-   it is a breaking change to every existing flow file.
-2. **Mixed routed/scheduled flows.** Forbidden in v1. The plausible mixed case
-   — a DAG whose leaf is a routed agent triage loop — is expressible today as
-   a `flow:` step, which may be the right answer permanently.
-3. **Matrix expansion.** Expand at parse time into N steps (simple, visible)
-   or at schedule time (compact, closer to Actions)? Parse-time is easier to
-   lint and persist.
-4. **Retries.** Actions has none built in; agent flows arguably want
-   "re-prompt once on unparseable reply." A `retries:` field with per-kind
-   defaults, or keep retry as an explicit routed loop?
-5. **Required checks granularity.** By step id, by flow, or all run steps in
-   all flows? Explicit list by `flow/step` is safest.
-6. **Does `forgectl` grow `flow` commands, or does `workctl` keep them all?**
-   With a shared engine, `fctl ci run`/`lint`/`import` are forgectl's and the
-   agent-facing `flow start/advance/auto` stay in workctl. The registry
-   commands (`list`/`show`/`versions`) are ambiguous until definitions move
-   to files, at which point they are just `ls` and `git log`.
+Adopted 2026-08-22.
+
+1. **Expression language. — Adopt the Actions `${{ }}` subset.** It unifies the
+   two template syntaxes that exist today and is the one language agents already
+   write without being taught. It is a breaking change to every existing flow
+   file, so it lands with a converter and a format version, not as a flag day:
+   `.field == value` files keep parsing at their declared version. Deciding this
+   now rather than later is the point — the longer both syntaxes ship, the more
+   files the converter has to handle.
+
+2. **Mixed routed/scheduled flows. — Forbidden in v1, and likely permanently.**
+   The plausible mixed case, a DAG whose leaf is a routed triage loop, is
+   already expressible as a `flow:` step. Reopen only if a case appears that
+   nesting cannot express.
+
+3. **Matrix expansion. — At parse time.** Expanding into N visible steps is
+   easier to lint, easier to persist, and easier to read in a failure report.
+   Compactness is not worth costing legibility at exactly the moment someone is
+   debugging.
+
+4. **Retries. — A `retries:` field with per-kind defaults.** `prompt` steps
+   default to one retry (an unparseable reply is usually transient), `run` steps
+   to zero (a failing command is usually not). An explicit routed loop stays
+   available for anything more elaborate.
+
+5. **Required checks granularity. — An explicit list by `flow/step`.** The
+   safest of the three and the only one that survives a flow being split.
+
+6. **Which binary grows `flow` commands? — Split by audience.** `fctl ci
+   run`/`lint`/`import` are forgectl's; the agent-facing `flow
+   start`/`advance`/`auto` stay in workctl. The registry commands resolve
+   themselves once definitions are files, at which point `list`/`show`/`versions`
+   are `ls` and `git log`.
 
 ## Non-goals
 

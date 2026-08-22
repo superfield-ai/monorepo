@@ -1,8 +1,11 @@
 # Multimaster forge: the plan as a git repo, nodes as peers
 
-**Status:** proposal, for review. Nothing here is implemented. Written
-2026-08-21 after a design discussion and one review pass; the decisions below
-are the ones reached, the open questions are the ones not. Companion:
+**Status: adopted 2026-08-22.** Written 2026-08-21 after a design discussion
+and one review pass, and accepted in full the following day; groups E2 through
+E7 of the plan proceed on this basis. Nothing here is implemented yet — adoption
+commits to the design, not to a delivery date. Every question that gated later
+work is answered under [Decisions at adoption](#decisions-at-adoption) below.
+Companion:
 [`statemachine-dsl-unification.md`](statemachine-dsl-unification.md), which
 decides what *drives* the state this document decides where to *keep*.
 
@@ -529,25 +532,62 @@ driver. Prototypes to run before step 4: per-node refs and the claim/ack protoco
 in the harness; a `radicle-cob` `Feature` evaluator; the exact list of
 conflict-capable plan fields.
 
-## Open questions
+## Decisions at adoption
 
-1. **Adopt `radicle-cob`, or only its design?** One-day prototype of a
-   `Feature` evaluator decides it before phase 6.
-2. **Leaderless trunk?** The configured per-repo arbiter is sufficient for
-   two nodes. If "either node can die and nothing stalls" is hard, sharded
-   arbitration is the next step; it is not free.
-3. **Plan repo beside the code repo, or an orphan branch inside it?** Beside
-   keeps isolation and history clean; inside means one repo to sync and
-   clone. Assumed beside.
-4. **Sync cadence.** Timer, or a `post-receive` hook that pokes peers.
-   Affects plan-merge freshness and CI pickup latency; claims no longer
-   depend on it (they are acknowledged over the direct channel).
-5. **Merge-driver scope.** With derivations excluded the conflict-capable
-   fields look like fewer than ten. Write the exact list before building.
-6. **Local index.** Probably never needed at realistic sizes; the design must
-   not preclude a derived SQLite index.
-7. **Large CI output.** Beside the result, in a ref blob, or on-demand only.
-   Assumed on-demand only.
+Adopted 2026-08-22. Each question that gated later work is settled here; two are
+deliberately deferred, with the trigger that reopens them named rather than left
+implicit.
+
+1. **Adopt `radicle-cob`, or only its design? — The design only.** Decided
+   without the prototype, because the prototype would have measured the wrong
+   thing. The question is not whether its evaluator is ergonomic; it is that the
+   crate is coupled to radicle's identity, storage and ref layout, and we have
+   already committed to our own (§7: per-node Ed25519 identity, pairing codes, a
+   gossiped roster). Adopting the crate means adopting that model. We take the
+   `Evaluate` pattern — a typed fold over change commits — and own the storage.
+
+2. **Leaderless trunk? — No. Configured per-repo arbiter.** Sufficient for the
+   two-node case that motivated the work. Reopen when "either node can die and
+   nothing stalls" becomes a real requirement rather than a nice property;
+   sharded arbitration is the next step and it is not free.
+
+3. **Plan repo beside the code repo, or an orphan branch inside it? — Beside,
+   as assumed.** Isolation and clean history outweigh one-repo convenience, and
+   the archive layout (§1) makes the plan repo's history worth keeping separable.
+
+4. **Sync cadence? — Timer, with a `post-receive` hook as an optimisation.**
+   The timer is the correctness story and must work alone; the hook only
+   shortens latency. Claims no longer depend on either, since they are
+   acknowledged over the direct channel (§5).
+
+5. **Merge-driver scope. — Fifteen conflict-capable fields, not "fewer than
+   ten".** Enumerated from the `Feature` struct rather than estimated:
+
+   ```
+   problem              dependencies       expected_touchpoints
+   branch_name          parallel_safe      test_surfaces
+   acceptance_criteria  parallel_group     adhoc
+   test_plan            kind               bumped_now
+   agent_handoff        risk               spec_quality
+   ```
+
+   Of 31 fields, 13 are derived and never written to plan files (§3), 2 are
+   ephemeral and live in refs (§2), and `id` is the filename. The estimate was
+   low by half, which matters because the merge driver's cost scales with this
+   list — `plan-merge-driver` should be re-risked against 15, not 10.
+
+6. **Local index? — Not now.** No index at realistic sizes. The constraint
+   stands: the design must not preclude a derived SQLite index later.
+
+7. **Large CI output? — On-demand only, as assumed.** Reinforced by the dated
+   log partitions in §2: logs already live under a path a peer can fetch by run
+   id, so copying them into refs would duplicate bulk for no gain.
+
+### What adoption does not settle
+
+Delivery order. E1's foundations remain worth doing on their own merits and are
+not gated by this decision; E4 through E7 only pay off once a second node is
+under real load. Adoption fixes the design, not the sequence.
 
 ## Non-goals
 
