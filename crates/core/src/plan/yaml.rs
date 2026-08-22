@@ -148,6 +148,42 @@ where
     serde_saphyr::from_str_with_options(text, reader_options()).map_err(|e| e.to_string())
 }
 
+/// The reader settings for a *version probe*, and nothing else.
+///
+/// As permissive as this parser gets, which is the exact opposite of
+/// [`reader_options`] and deliberately so. The strict options exist to protect
+/// the meaning of a file this build is about to *use*; a probe is not using
+/// the file, it is asking the one question that decides whether this build is
+/// entitled to have an opinion about it at all — "which format version is
+/// this?".
+///
+/// Probing with the strict options got that backwards. Merge keys, duplicate
+/// keys, YAML 1.1 booleans and unbounded aliases are all things a v2 writer
+/// may legitimately emit and this reader refuses, so a newer file using any of
+/// them failed the probe, and a failed probe is reported as corruption at
+/// *our* version — refusing the whole plan, every untouched entity in it
+/// included. Establishing the version first is what lets such a file be
+/// skipped as unreadable-newer, which is what criterion 7 asks for.
+///
+/// `with_snippet: false` because nothing surfaces this reader's errors: a
+/// probe that fails is not a diagnostic, it is a shrug, and the diagnostic a
+/// human sees always comes from the typed read that follows.
+pub fn probe_options() -> Options {
+    serde_saphyr::options! {
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+        with_snippet: false,
+    }
+}
+
+/// Parse with [`probe_options`]. Only for the version probe — everything this
+/// module hands to the rest of the store goes through [`parse`].
+pub fn parse_leniently<T>(text: &str) -> Result<T, String>
+where
+    T: DeserializeOwned,
+{
+    serde_saphyr::from_str_with_options(text, probe_options()).map_err(|e| e.to_string())
+}
+
 /// `serialize_with` for a prose field: a block scalar when the value has more
 /// than one line, an ordinary quoted scalar when it does not.
 ///

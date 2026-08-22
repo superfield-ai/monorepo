@@ -803,24 +803,54 @@ where
     V1: DeserializeOwned,
     V0: DeserializeOwned + Into<V1>,
 {
-    let probe: VersionProbe = yaml::parse(text)?;
-    if probe.format_version > PLAN_FORMAT_VERSION {
+    let declared = declared_version(text);
+    if declared > PLAN_FORMAT_VERSION {
         return Ok(match yaml::parse::<V1>(text) {
             Ok(file) => FileRead::Newer {
                 file,
-                format_version: probe.format_version,
+                format_version: declared,
             },
             Err(diagnostic) => FileRead::Unreadable {
-                format_version: probe.format_version,
+                format_version: declared,
                 diagnostic,
             },
         });
     }
-    if probe.format_version < PLAN_FORMAT_VERSION {
+    if declared < PLAN_FORMAT_VERSION {
         let v0: V0 = yaml::parse(text)?;
         return Ok(FileRead::Upgraded(v0.into()));
     }
     Ok(FileRead::Current(yaml::parse(text)?))
+}
+
+/// The `format_version` a file declares, as far as it can be established.
+///
+/// Two attempts and then a default, and the order is what makes the strict
+/// reader still the one that reports:
+///
+/// 1. the pinned reader, so that an ordinary file costs exactly one parse and
+///    the fast path is unchanged;
+/// 2. the permissive one ([`yaml::parse_leniently`]), which is what a file
+///    written by a newer version may need — merge keys, duplicate keys, YAML
+///    1.1 booleans and unbounded aliases are all legal YAML that this build's
+///    reader refuses on purpose, and a newer writer is under no obligation to
+///    avoid them. Without this step such a file never got as far as being
+///    *recognised* as newer: the probe failed, and a failed probe reads as
+///    corruption at our own version, which refuses the entire plan — every
+///    untouched entity in it included — over one file from the future;
+/// 3. and when even that cannot find a number, this build's own version, so
+///    the file is read by the reader whose diagnostic is worth printing and
+///    fails as the corruption it is. Claiming a version for a file that will
+///    not parse at all would be the one direction with a cost: it would let
+///    genuine damage be skipped as "newer" and silently dropped from the plan.
+fn declared_version(text: &str) -> u32 {
+    if let Ok(probe) = yaml::parse::<VersionProbe>(text) {
+        return probe.format_version;
+    }
+    if let Ok(probe) = yaml::parse_leniently::<VersionProbe>(text) {
+        return probe.format_version;
+    }
+    PLAN_FORMAT_VERSION
 }
 
 pub fn read_plan_file(text: &str) -> Result<FileRead<PlanFile>, String> {
@@ -1455,6 +1485,49 @@ mod tests {
             }
             other => panic!("an unreadable future file is skipped: {:?}", other),
         }
+    }
+
+    /// A newer file whose *syntax* this reader refuses is skipped, not refused.
+    ///
+    /// The reader options are deliberately stricter than YAML itself — merge
+    /// keys are an error, duplicate keys are an error, aliases are bounded,
+    /// `yes` is not a boolean — and a v2 writer is under no obligation to
+    /// avoid any of that. Probing the version with those same strict options
+    /// meant a newer file using one of them never got as far as being
+    /// recognised as newer: the probe returned `Err`, the load refused, and
+    /// the whole plan — every untouched feature in it — became unreadable
+    /// until somebody hand-edited the store. That is criterion 7 broken by
+    /// exactly the case it was written for, so the version has to be
+    /// established before the file is judged.
+    #[test]
+    fn a_newer_file_this_reader_calls_bad_syntax_is_still_recognised_as_newer() {
+        let text = "format_version: 99\nid: 'x'\ndefaults: &d\n  a: 'x'\nextra:\n  <<: *d\n";
+        // The strict reader must genuinely refuse this, or the test proves
+        // nothing about the probe.
+        assert!(
+            yaml::parse::<FeatureFileV1>(text).is_err(),
+            "the pinned reader is supposed to reject a merge key"
+        );
+
+        match read_feature_file(text).unwrap() {
+            FileRead::Unreadable {
+                format_version,
+                diagnostic,
+            } => {
+                assert_eq!(format_version, 99);
+                assert!(!diagnostic.is_empty());
+            }
+            other => panic!("a newer file must never take the plan down: {:?}", other),
+        }
+
+        // The same file at a version this build owns is corruption, and still
+        // refuses. "Skip it" is a licence a newer version earns, not one that
+        // bad syntax earns.
+        let ours = text.replace("format_version: 99", "format_version: 1");
+        assert!(
+            read_feature_file(&ours).is_err(),
+            "a merge key at our own version is corruption, not a skip"
+        );
     }
 
     /// Corruption at a version we own is the one case that returns `Err`, so

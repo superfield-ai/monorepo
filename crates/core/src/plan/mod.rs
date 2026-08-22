@@ -2120,6 +2120,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
+    /// One file from the future must not take the plan down with it, even when
+    /// what is wrong with it is its *syntax*.
+    ///
+    /// The reader's options are stricter than YAML on purpose — merge keys,
+    /// duplicate keys, YAML 1.1 booleans and unbounded aliases are all refused
+    /// — and a v2 writer is under no obligation to avoid any of them. The
+    /// version probe used to run with those same options, so a newer file
+    /// using one never got as far as being recognised as newer: the probe
+    /// failed, a failed probe reads as corruption at our own version, and the
+    /// load refused the whole store. `fctl list-features` printed a caret
+    /// diagram and "Refusing to continue", the untouched feature beside it was
+    /// unreachable, and the only way back was to hand-edit the store.
+    #[test]
+    fn a_newer_file_with_syntax_this_reader_refuses_does_not_refuse_the_plan() {
+        let store = scratch("newer-bad-syntax");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(
+            &store,
+            "features/untouched.yaml",
+            &feature_file("untouched", ""),
+        );
+        // Plain YAML — an anchor and a merge key — that a v2 writer could
+        // legitimately emit and this build's reader rejects by policy.
+        put(
+            &store,
+            "features/futuristic.yaml",
+            "format_version: 2\nid: 'futuristic'\ndefaults: &d\n  a: 'x'\nextra:\n  <<: *d\n",
+        );
+
+        let (db, state) = load(&store).expect("one future file must not refuse the plan");
+        assert!(
+            db.features.contains_key("untouched"),
+            "the feature that has nothing to do with it must still load"
+        );
+        assert!(
+            !db.features.contains_key("futuristic"),
+            "a file this reader cannot make sense of is skipped, not guessed at"
+        );
+        let poison = state
+            .poison
+            .expect("and the store must be unwritable while it is there");
+        assert!(poison.contains("futuristic.yaml"), "got: {poison}");
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
     /// A file this build claims to write and cannot read is damage, and damage
     /// refuses the whole load rather than producing most of a plan.
     ///
