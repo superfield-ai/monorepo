@@ -1529,18 +1529,25 @@ fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
 /// for concurrent writes. So that is what goes back — the bytes for a path
 /// that had them, and nothing at all for a path this save created.
 ///
-/// The `git reset` is the index half of the same undo, and it is `reset`
-/// rather than `checkout` exactly because reset stops at the index and never
-/// touches the working file. It is one call for every path: git is silent
-/// about a pathspec it finds in neither the index nor `HEAD`, so a path this
-/// save created costs nothing extra.
-///
-/// Since the commit moved to a private index it is belt to that braces rather
-/// than the main event — a failed save no longer leaves anything of its own
-/// staged in the checkout, because it never staged there in the first place.
-/// What it still puts right is a checkout whose index was left pointing at
-/// this save's paths by an *older* forgectl, or by
-/// [`adopt_into_the_checkouts_index`] having run for an earlier save.
+/// Since the commit moved to a private index there is no index work left in
+/// here at all, and removing it was a fix rather than a tidy-up. The call was
+/// `git reset --quiet -- <this save's paths>`, and it had three separate
+/// problems, of which only the first was ever intended: it needed the very
+/// `index.lock` whose loss used to be the commonest reason a rollback was
+/// running, so it typically failed in exactly the situation it existed for; it
+/// reset those entries to `HEAD`, which — once another process could commit
+/// between our write and our undo — meant resetting them to a commit that
+/// already carried somebody's change; and it silently destroyed a human's
+/// deliberate staging. That last one is the one that decides it. A human who
+/// has run `git rm --cached features/x.yaml` in the checkout, mid-rename, has
+/// staged a deletion while leaving the file on disk exactly as we loaded it,
+/// so nothing marks that path contested and an unrelated `fctl set-risk` may
+/// write it. If that save then fails, `git reset -- features/x.yaml` puts the
+/// index entry back and their half-finished work is gone with no message at
+/// all — the same promise, broken from the other end, that
+/// [`TemporaryIndex`] exists to keep. A failed save has nothing of its own in
+/// the checkout's index, because it never staged there; so it has no business
+/// writing to it.
 ///
 /// The baseline is restored alongside the files, because [`Changes::apply`]
 /// moved it forward per path as it wrote. Leaving it forward while the files
@@ -1554,24 +1561,8 @@ fn rollback(
     failure: String,
 ) -> String {
     let mut trouble = Vec::new();
-    let touched: Vec<&PathBuf> = change.touched().collect();
 
-    let mut specs: Vec<&str> = Vec::new();
-    for relative in &touched {
-        match git::arg(relative) {
-            Ok(arg) => specs.push(arg),
-            Err(e) => trouble.push(e),
-        }
-    }
-    if !specs.is_empty() {
-        let mut args = vec!["reset", "--quiet", "--"];
-        args.extend(specs);
-        if let Err(e) = git::output(store, &args) {
-            trouble.push(e);
-        }
-    }
-
-    for relative in touched {
+    for relative in change.touched() {
         let path = store.join(relative);
         match before.prior.get(relative) {
             Some(Some(text)) => match write_atomically(&path, text) {
@@ -4527,6 +4518,65 @@ mod tests {
         std::fs::remove_file(&lock).unwrap();
         let back = Database::load(&store).expect("the store must load");
         assert_eq!(back.features["a"].problem, "a better problem");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A rollback does not touch the checkout's index, because a human's
+    /// staging lives there and none of this save's does.
+    ///
+    /// The undo used to start with `git reset --quiet -- <this save's paths>`,
+    /// from the days when a save staged into the checkout's one shared index.
+    /// It stages into an index of its own now, so that reset had nothing of
+    /// ours left to unstage — but it still had somebody else's. A human part
+    /// way through a rename has run `git rm --cached features/a.yaml`, which
+    /// stages a deletion and leaves the working file exactly as we loaded it,
+    /// so nothing marks that path contested and an unrelated `fctl set-risk`
+    /// happily writes it. When that save then failed, the reset put the index
+    /// entry back and their half-finished work was gone, with no message about
+    /// it at all — the same promise `TemporaryIndex` exists to keep, broken
+    /// from the other end.
+    #[test]
+    fn a_rollback_leaves_a_humans_staging_alone() {
+        let _guard = lock_process_env();
+        let root = save_scratch("rollback-keeps-staging");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("a"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+        let committed = std::fs::read_to_string(store.join("features/a.yaml")).unwrap();
+
+        // A human, part way through a rename they have not finished.
+        git::output(
+            &store,
+            &["rm", "--cached", "--quiet", "--", "features/a.yaml"],
+        )
+        .expect("the human unstages a feature file");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("a").unwrap().problem = "an agent's idea".to_string();
+        refuse_every_commit(&store);
+        let err = db
+            .save(&store)
+            .expect_err("the blocked ref refuses the commit");
+        allow_commits_again(&store);
+        assert!(
+            err.contains("Nothing was left behind"),
+            "the rollback is clean here and must say so: {err}"
+        );
+
+        let status = porcelain(&store);
+        assert!(
+            status.contains("D  features/a.yaml"),
+            "the rollback destroyed a human's staged deletion:\n{status}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join("features/a.yaml")).unwrap(),
+            committed,
+            "the working file must still be back the way this save found it"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
