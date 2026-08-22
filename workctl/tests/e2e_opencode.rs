@@ -99,11 +99,15 @@ struct Fixture {
     /// Parent holding the repo; worktrees are created as its siblings.
     root: PathBuf,
     repo: PathBuf,
+    /// The plan store, a sibling of the repo rather than a file inside it —
+    /// the store is a git checkout of its own now, and the agent's
+    /// `git add -A && git commit` inside the container would otherwise commit
+    /// the whole plan into the fixture repo.
     db: PathBuf,
 }
 
 impl Fixture {
-    /// A git repo with one commit, a forge database, and a registered flow,
+    /// A git repo with one commit, a forge plan store, and a registered flow,
     /// vendor, and sandbox — everything a run needs except the work itself.
     fn new(name: &str) -> Self {
         // Unique per process: a crashed run leaves its tree behind, and reusing
@@ -123,7 +127,7 @@ impl Fixture {
         let fx = Fixture {
             root: root.clone(),
             repo: repo.clone(),
-            db: repo.join("forge.db"),
+            db: root.join("repo.plan"),
         };
         fx.sh("git init -qb main && git config user.email t@t.t && git config user.name t");
         fx.sh("echo '# fixture' > README.md && git add -A && git commit -qm init");

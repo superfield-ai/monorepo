@@ -65,10 +65,20 @@ installed.
 
 ## Two hazards that have actually bitten
 
-**`.forgectl.db` is gitignored and holds the entire plan.** Any change that
-bumps `SCHEMA_VERSION` makes it unreadable. Run `fctl export > backup.json`
-*before* rebuilding, and `fctl import backup.json` after. This has destroyed
-the plan three times; each recovery lost detail.
+**The plan lives in a sibling git repository, not in this one.** `--db` names
+a plan store: `../ctl.plan`, a working checkout of branch `plan` whose bare
+repo is `../ctl.plan.git`, holding one readable YAML file per feature and
+group. Every mutating `fctl` command writes those files and commits exactly
+one commit; syncs and agent loops touch only node-local caches in
+`../ctl.plan.git/forgectl/` and commit nothing. Two consequences. Cloning this
+repo does not bring the plan with it — `fctl export > backup.json` and `fctl
+import` are how it moves between machines. And the plan's own history is now
+the backup: a bad edit is a `git -C ../ctl.plan show` away rather than gone,
+and a plan file written by a newer binary than yours loads and upgrades
+forward instead of refusing. That is what retired the old hazard here — the
+single-file store became unreadable on any `SCHEMA_VERSION` bump, which
+destroyed the plan three times, each recovery losing detail. `SCHEMA_VERSION`
+now versions only the export envelope.
 
 **The Claude Code plugin is served from a version-keyed cache.** Editing
 anything under `claude-plugin/` without bumping `version` in

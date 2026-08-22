@@ -6,7 +6,7 @@ It bundles:
 
 - **A skill** (`skills/forgectl-workflow`) that teaches Claude to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow.
 - **Commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup`.
-- **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `fctl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the `.forgectl.db` plan file itself (gitignored by design), are not covered by it.
+- **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `fctl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the plan store itself (a sibling git repository with its own history, outside this one), are not covered by it.
 - **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `fctl check-clean` and, when trunk is dirty, asks Claude to `fctl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. It never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
 
 ## Installing
@@ -25,7 +25,7 @@ Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time
 claude --plugin-dir claude-plugin/forgectl
 ```
 
-Either way, the repo you run Claude Code in needs a `.forgectl.db` (see the root `architecture.md` for how `forgectl` itself is used) and an `origin` git remote for `merge-feature`'s automatic push to have somewhere to go.
+Either way, the repo you run Claude Code in needs a forgectl plan store — the sibling `<repo-root>.plan` directory, created by the first mutating `fctl` command (see the root `architecture.md` for how `forgectl` itself is used) — and an `origin` git remote for `merge-feature`'s automatic push to have somewhere to go.
 
 ## Finding the binary
 

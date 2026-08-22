@@ -8,4 +8,4 @@ Run `<bin> show-plan`. One command gives the done/ready counts, group completion
 
 `show-plan` reports how many trunk paths are uncommitted but not which; if it reports any, run `<bin> check-clean` for the actual paths and include them, then point at `/forgectl:capture`. A status report that shows a tidy plan while real work sits unsaved is the thing this is meant to prevent.
 
-If there's no `.forgectl.db` in the repo, say so plainly and stop — don't guess at project status from other sources.
+If the repo has no plan store — no `plan.yaml` in the `<repo-root>.plan` directory beside it, which is also what `<bin> tree-status --porcelain` reports as `reason no-database` — say so plainly and stop. Don't guess at project status from other sources, and don't create a plan to have something to report.

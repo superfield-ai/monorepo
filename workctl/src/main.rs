@@ -17,11 +17,29 @@ use flow_engine::RunConfig;
 #[command(about = "Harness for driving inference agents against a forge plan")]
 #[command(version = forge_core::version_static(env!("CARGO_PKG_VERSION")))]
 struct Cli {
-    #[arg(long, default_value = ".forgectl.db", global = true)]
-    db: PathBuf,
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Resolve the plan store to use for this invocation.
+///
+/// `--db` still names the store, and still names the same store `fctl` uses;
+/// the store is now a directory — the plan checkout, a sibling of the code
+/// repo's root named `<stem>.plan`. An explicit `--db` always wins.
+///
+/// The resolution itself lives in `forge_core::plan::resolve_plan_path`, the
+/// one both binaries share, so `workctl` and `fctl` cannot disagree about
+/// which ledger they are editing — they hand each other this path across six
+/// subprocess boundaries, so a second opinion here would be a second, silent
+/// plan. Going through git's common dir also fixes a live bug for free:
+/// `workctl` run inside one of `fctl ensure-worktree`'s linked worktrees used
+/// to resolve the cwd-relative default, find nothing there, and load an empty
+/// database that its next save would fork into a disconnected plan.
+fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
+    forge_core::plan::resolve_plan_path(explicit)
 }
 
 #[derive(Subcommand)]
@@ -2489,10 +2507,16 @@ fn first_line(s: &str, max: usize) -> String {
 //
 // The supervisor runs in the foreground, so `status` and `stop` in another
 // terminal need somewhere to look. We record the supervisor's own PID and its
-// current vendor child's PID beside the DB file. The child PID is rewritten on
-// every restart, so `stop` can take down both rather than orphaning the forge.
+// current vendor child's PID beside the plan store. The child PID is rewritten
+// on every restart, so `stop` can take down both rather than orphaning the
+// forge.
 
-/// Path of the PID file for a given DB, e.g. `.forgectl.db.supervisor.pid`.
+/// Path of the PID file for a given store, e.g. `.forgectl.plan.supervisor.pid`.
+///
+/// The store is a directory now, so this is a sibling of it rather than of a
+/// file. Because `--db` still names the store, appending still lands the PID
+/// file beside `ctl.plan` exactly where it used to land beside the old
+/// single-file store — no change here, and none in the supervisor.
 fn pid_file_path(db_path: &Path) -> PathBuf {
     let mut name = db_path.as_os_str().to_os_string();
     name.push(".supervisor.pid");
@@ -2936,25 +2960,26 @@ fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
-    // A missing file already loads as an empty database, so any error here means
-    // the file exists and cannot be read. Continuing would hand back an empty
-    // database that the next mutating command would save straight over the top
-    // of the user's real one.
-    let mut db = match Database::load(&cli.db) {
+    let db_path = resolve_db_path(cli.db);
+    // A missing store already loads as an empty database, so any error here
+    // means the store exists and cannot be read. Continuing would hand back an
+    // empty database that the next mutating command would save straight over
+    // the top of the user's real one.
+    let mut db = match Database::load(&db_path) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("Error: {}", e);
             eprintln!(
                 "Refusing to continue: proceeding would overwrite {} with an empty database.",
-                cli.db.display()
+                db_path.display()
             );
             std::process::exit(1);
         }
     };
 
-    let dirty = execute_command(&mut db, &cli.db, cli.command);
+    let dirty = execute_command(&mut db, &db_path, cli.command);
     if dirty {
-        if let Err(e) = db.save(&cli.db) {
+        if let Err(e) = db.save(&db_path) {
             eprintln!("Failed to save: {}", e);
         }
     }
@@ -2986,6 +3011,109 @@ steps:
     output: triage
 "#;
 
+    /// A throwaway plan store for one test, plus the scratch directory that
+    /// holds it.
+    ///
+    /// The store is a directory now, and a bootstrapped one is three paths
+    /// rather than one file: the checkout `P`, the bare repo `P.git` beside
+    /// it, and the `P.supervisor.pid` the supervisor writes. Putting all three
+    /// inside one scratch directory is what lets a single `remove_dir_all`
+    /// clean up after a test that bootstrapped a real git repository, and
+    /// doing it from `Drop` is what makes it run even when an assertion
+    /// panics first — which the hand-written cleanup line at the end of each
+    /// of these tests never did.
+    struct TempStore {
+        dir: PathBuf,
+    }
+
+    impl TempStore {
+        /// `name` must be unique across this test binary: every test in it
+        /// shares one system temp directory and they run in parallel.
+        fn new(name: &str) -> TempStore {
+            let dir = std::env::temp_dir().join(format!("workctl-{}", name));
+            // Cleared on the way in as well as on the way out: a run killed
+            // mid-test would otherwise leave a half-built store, and the next
+            // run of the same test would load somebody else's plan.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempStore { dir }
+        }
+
+        /// The store itself — what `--db` names, and what the first mutating
+        /// save bootstraps into a plan repo.
+        fn path(&self) -> PathBuf {
+            self.dir.join("plan")
+        }
+
+        /// The scratch directory, for the fixtures a test needs alongside its
+        /// store, such as a flow's YAML file.
+        fn dir(&self) -> &Path {
+            &self.dir
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Commits on the plan repo's own branch. The number an agent loop must
+    /// never move.
+    fn plan_commits(store: &Path) -> usize {
+        forge_core::plan::git::output(
+            &forge_core::plan::bare_dir(store),
+            &["rev-list", "--count", forge_core::plan::PLAN_BRANCH],
+        )
+        .unwrap()
+        .parse()
+        .unwrap()
+    }
+
+    /// `git status --porcelain` inside the plan checkout: empty means nothing
+    /// was even written into the tree, let alone staged.
+    fn plan_status(store: &Path) -> String {
+        forge_core::plan::git::output(store, &["status", "--porcelain"]).unwrap()
+    }
+
+    /// Five steps in a straight line, each handing off to the next by
+    /// `default`. Long enough to watch the sidecar being rewritten between
+    /// agent turns rather than only at the end of the run.
+    const FIVE_STEP_FLOW_YAML: &str = r#"
+name: five-step
+steps:
+  - id: s1
+    prompt: "one"
+    expect: text
+    output: o1
+    default: s2
+  - id: s2
+    prompt: "two"
+    expect: text
+    output: o2
+    default: s3
+  - id: s3
+    prompt: "three"
+    expect: text
+    output: o3
+    default: s4
+  - id: s4
+    prompt: "four"
+    expect: text
+    output: o4
+    default: s5
+  - id: s5
+    prompt: "five"
+    expect: text
+    output: o5
+"#;
+
+    fn register_five_step_flow(db: &mut Database) {
+        let flow = forge_flow::parse_flow_yaml(FIVE_STEP_FLOW_YAML).unwrap();
+        let steps = flow.steps.into_iter().map(convert_step).collect();
+        db.register_flow("five-step", &flow.name, None, FIVE_STEP_FLOW_YAML, steps);
+    }
+
     fn register_test_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(TEST_FLOW_YAML).unwrap();
         let steps = flow.steps.into_iter().map(convert_step).collect();
@@ -3009,13 +3137,10 @@ steps:
     /// the CLI command layer, persisting execution state between invocations.
     #[test]
     fn loads_db_and_executes_flow_through_commands() {
-        let dir = std::env::temp_dir().join("workctl-flow-integration");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("integration.db");
-        let _ = std::fs::remove_file(&db_path);
+        let store = TempStore::new("flow-integration");
+        let db_path = store.path();
 
-        let yaml_path = dir.join("test-flow.yaml");
+        let yaml_path = store.dir().join("test-flow.yaml");
         std::fs::write(&yaml_path, TEST_FLOW_YAML).unwrap();
 
         // Register the flow and persist, as a first process would.
@@ -3205,10 +3330,8 @@ steps:
 
     #[test]
     fn vendors_survive_a_save_load_cycle() {
-        let dir = std::env::temp_dir().join("workctl-vendor-persist-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("v.db");
+        let store = TempStore::new("vendor-persist-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         db.vendor_register(
@@ -3227,8 +3350,6 @@ steps:
         assert_eq!(v.binary, "claude");
         assert_eq!(v.prompt_delivery, PromptDelivery::Arg);
         assert_eq!(v.output, VendorOutput::JsonField("result".into()));
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3237,7 +3358,7 @@ steps:
         register_test_flow(&mut db);
         let dirty = run_flow_auto(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             "test-flow",
             &AutoOptions {
                 max_steps: 5,
@@ -3255,10 +3376,8 @@ steps:
     /// The payoff: a flow runs to completion with no human in the loop.
     #[test]
     fn flow_auto_drives_a_flow_to_completion() {
-        let dir = std::env::temp_dir().join("workctl-flow-auto-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("auto.db");
+        let store = TempStore::new("flow-auto-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         register_test_flow(&mut db);
@@ -3287,16 +3406,115 @@ steps:
         // Saved after each step, so the finished run is on disk.
         let loaded = Database::load(&db_path).unwrap();
         assert!(loaded.flow_executions.values().next().unwrap().state.done);
+    }
 
-        std::fs::remove_dir_all(&dir).unwrap();
+    /// A vendor that answers `ok`, and — before it does — records how large
+    /// `local.json` is at that instant. One line per agent turn, written by
+    /// the agent itself, so the test can see the sidecar between steps rather
+    /// than only after the run.
+    fn witness_vendor(db: &mut Database, id: &str, local: &Path, witness: &Path) {
+        let script = format!(
+            "cat >/dev/null; wc -c < {} >> {}; echo ok",
+            local.display(),
+            witness.display()
+        );
+        db.vendor_register(
+            id,
+            "sh",
+            vec!["-c".to_string(), script],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+    }
+
+    /// The property that lets an agent loop run for hours against a
+    /// git-backed plan: runtime state is a sidecar in the bare repo's git
+    /// directory, so each of the engine's save-after-every-turn calls
+    /// rewrites `local.json` and none of them stages or commits anything.
+    /// If this goes red, `workctl loop` starts producing a commit per agent
+    /// step — and every one of them over files a human may be mid-edit.
+    #[test]
+    fn a_flow_executing_five_steps_writes_local_json_and_commits_nothing() {
+        let store = TempStore::new("flow-local-json-test");
+        let db_path = store.path();
+        let local = forge_core::plan::sidecar::local_path(&db_path);
+        let witness = store.dir().join("witness.txt");
+
+        let mut db = Database::new();
+        register_five_step_flow(&mut db);
+        witness_vendor(&mut db, "fake", &local, &witness);
+        // Bootstrap the store and commit the plan itself first, so "commits
+        // nothing" has a number to be measured against — and so `local.json`
+        // exists for the first agent turn to weigh.
+        db.save(&db_path).unwrap();
+        let before = plan_commits(&db_path);
+
+        let dirty = run_flow_auto(
+            &mut db,
+            &db_path,
+            "five-step",
+            &AutoOptions {
+                max_steps: 10,
+                timeout: 30,
+                ..AutoOptions::new("fake")
+            },
+        );
+        assert!(dirty);
+
+        let exec = db.flow_executions.values().next().unwrap();
+        assert!(exec.state.done, "the flow should have run to the end");
+        assert_eq!(exec.state.executed.len(), 5, "five agent turns");
+
+        // Five observations by the agent plus the test's own reading at the
+        // end, each strictly larger than the one before it: the sidecar was
+        // rewritten between every step, not once when the run finished.
+        let sizes: Vec<u64> = std::fs::read_to_string(&witness)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(sizes.len(), 5, "one observation per agent turn");
+        let mut growth = sizes.clone();
+        growth.push(std::fs::metadata(&local).unwrap().len());
+        assert!(
+            growth.windows(2).all(|w| w[0] < w[1]),
+            "local.json must be rewritten on every step, sizes were {:?}",
+            growth
+        );
+
+        // ...and the plan repo never noticed any of it.
+        assert_eq!(
+            plan_commits(&db_path),
+            before,
+            "an agent step must never produce a commit"
+        );
+        assert_eq!(
+            plan_status(&db_path),
+            "",
+            "an agent step must not even write into the checkout"
+        );
+
+        // Durable all the same, which is the reason the engine saves at all.
+        let loaded = Database::load(&db_path).unwrap();
+        assert_eq!(
+            loaded
+                .flow_executions
+                .values()
+                .next()
+                .unwrap()
+                .state
+                .executed
+                .len(),
+            5
+        );
     }
 
     #[test]
     fn flow_auto_stops_at_the_max_steps_guard() {
-        let dir = std::env::temp_dir().join("workctl-flow-auto-guard-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("guard.db");
+        let store = TempStore::new("flow-auto-guard-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         register_test_flow(&mut db);
@@ -3316,17 +3534,13 @@ steps:
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done, "should have stopped before completing");
         assert_eq!(exec.state.executed.len(), 1);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An interrupted run must be resumable by passing the execution id back in.
     #[test]
     fn flow_auto_resumes_an_existing_execution() {
-        let dir = std::env::temp_dir().join("workctl-flow-auto-resume-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("resume.db");
+        let store = TempStore::new("flow-auto-resume-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         register_test_flow(&mut db);
@@ -3362,17 +3576,13 @@ steps:
             "resuming must not start a new execution"
         );
         assert!(db.flow_executions[&exec_id].state.done);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A reply that does not fit the step must fail loudly, not be swallowed.
     #[test]
     fn flow_auto_reports_a_reply_the_step_cannot_use() {
-        let dir = std::env::temp_dir().join("workctl-flow-auto-badreply-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("bad.db");
+        let store = TempStore::new("flow-auto-badreply-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         register_test_flow(&mut db);
@@ -3396,8 +3606,6 @@ steps:
             exec.state.executed.is_empty(),
             "the bad step must not be recorded as executed"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // --- Skills are just flows: @skill: nesting, budget, and rewriting ---
@@ -3435,10 +3643,8 @@ steps:
 
     #[test]
     fn nested_skill_reference_runs_the_referenced_flow_and_splices_its_output() {
-        let dir = std::env::temp_dir().join("workctl-nested-skill-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("nested.db");
+        let store = TempStore::new("nested-skill-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         // "inner" is referenced as @skill:inner from "outer"'s only step.
@@ -3470,8 +3676,6 @@ steps:
             .1;
         assert_eq!(inner_exec.flow_id, "inner");
         assert!(inner_exec.state.done);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The explicit proof of the "no cycle limit" decision: an execution's own
@@ -3480,10 +3684,8 @@ steps:
     /// the budget, not a structural cap on iterations.
     #[test]
     fn branch_loop_within_one_execution_runs_until_budget_exhausted() {
-        let dir = std::env::temp_dir().join("workctl-branch-loop-budget-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("branchloop.db");
+        let store = TempStore::new("branch-loop-budget-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let yaml = "name: loop\nsteps:\n  - id: iterate\n    prompt: \"go\"\n    expect: json\n    branches:\n      - condition: \".again == true\"\n        goto: iterate\n    output: last\n";
@@ -3539,8 +3741,6 @@ steps:
             "must have actually iterated before halting, not stopped on step one"
         );
         assert!(exec.spend.tokens >= 12);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `@skill:` nesting has no product-level cycle/depth limit either, but
@@ -3553,10 +3753,8 @@ steps:
     /// silent hang.
     #[test]
     fn skill_self_reference_with_no_preceding_vendor_call_is_bounded_by_the_depth_safety_valve() {
-        let dir = std::env::temp_dir().join("workctl-skill-self-ref-depth-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("depthvalve.db");
+        let store = TempStore::new("skill-self-ref-depth-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "loopy", "@skill:loopy", "out", None);
@@ -3573,8 +3771,6 @@ steps:
         let err = result.unwrap_err();
         assert!(matches!(err, flow_engine::RunError::Other(_)));
         assert!(err.to_string().contains("nesting exceeded"), "got: {}", err);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A plain `str::replace("@skill:review", output)` would also corrupt
@@ -3582,10 +3778,8 @@ steps:
     /// this proves detection and substitution both operate on whole tokens.
     #[test]
     fn nested_skill_reference_does_not_corrupt_a_longer_sibling_id() {
-        let dir = std::env::temp_dir().join("workctl-skill-prefix-collision-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("prefix.db");
+        let store = TempStore::new("skill-prefix-collision-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "review", "give a fact", "out", Some("v-review"));
@@ -3624,8 +3818,6 @@ steps:
             "got: {}",
             resolved
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A spin-check consulted right after the step that finishes a flow would
@@ -3634,10 +3826,8 @@ steps:
     /// on that step at all.
     #[test]
     fn spin_check_does_not_run_after_the_completing_step() {
-        let dir = std::env::temp_dir().join("workctl-spin-check-completion-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("spincheck.db");
+        let store = TempStore::new("spin-check-completion-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "f", "do it", "out", None);
@@ -3678,8 +3868,6 @@ steps:
         );
         assert!(exec.halted.is_none(),
             "a spin-check after the completing step must not retroactively halt a successful run: {:?}", exec.halted);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Mirrors the "unknown {{feature.*}} placeholder is a hard error" rule
@@ -3688,10 +3876,8 @@ steps:
     /// the literal placeholder text as a prompt.
     #[test]
     fn interpolate_target_rejects_an_unknown_placeholder() {
-        let dir = std::env::temp_dir().join("workctl-target-placeholder-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("targetkey.db");
+        let store = TempStore::new("target-placeholder-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "target", "original", "x", None);
@@ -3726,16 +3912,12 @@ steps:
             1,
             "an unknown {{target.*}} placeholder must abort before anything is applied"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn apply_to_writes_a_live_version_by_default() {
-        let dir = std::env::temp_dir().join("workctl-apply-live-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("apply.db");
+        let store = TempStore::new("apply-live-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "target", "original", "x", None);
@@ -3767,16 +3949,12 @@ steps:
             "the rewrite must land as a new live version"
         );
         assert!(target.raw_yaml.contains("revised"));
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn apply_to_with_draft_lands_pending_not_live() {
-        let dir = std::env::temp_dir().join("workctl-apply-draft-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("apply-draft.db");
+        let store = TempStore::new("apply-draft-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "target", "original", "x", None);
@@ -3809,16 +3987,12 @@ steps:
             target.versions[1].status,
             forge_core::VersionStatus::Pending
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn apply_to_rejects_and_writes_nothing_on_invalid_yaml_output() {
-        let dir = std::env::temp_dir().join("workctl-apply-invalid-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("apply-invalid.db");
+        let store = TempStore::new("apply-invalid-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         single_step_flow(&mut db, "target", "original", "x", None);
@@ -3847,8 +4021,6 @@ steps:
             "nothing should be written on a parse failure"
         );
         assert_eq!(target.versions.len(), 1);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3859,7 +4031,7 @@ steps:
 
         let dirty = execute_command(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             Commands::Flow {
                 command: FlowCommands::Feedback {
                     id: exec_id.clone(),
@@ -3894,7 +4066,7 @@ steps:
 
         let dirty = execute_command(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             Commands::Flow {
                 command: FlowCommands::Approve {
                     id: "f".to_string(),
@@ -3907,7 +4079,7 @@ steps:
 
         let dirty = execute_command(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             Commands::Flow {
                 command: FlowCommands::Rollback {
                     id: "f".to_string(),
@@ -3921,10 +4093,8 @@ steps:
 
     #[test]
     fn flow_auto_surfaces_a_vendor_that_fails() {
-        let dir = std::env::temp_dir().join("workctl-flow-auto-vendorfail-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("fail.db");
+        let store = TempStore::new("flow-auto-vendorfail-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         register_test_flow(&mut db);
@@ -3954,8 +4124,6 @@ steps:
             "a failing vendor must not complete the flow"
         );
         assert!(exec.state.executed.is_empty());
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // --- The forge/harness bridge ---
@@ -4148,7 +4316,7 @@ steps:
             verbose: false,
             dry_run: false,
         };
-        let p = Path::new("unused.db");
+        let p = Path::new("unused.plan");
 
         assert!(!run_work(
             &mut db,
@@ -4188,7 +4356,7 @@ steps:
         // No features at all, so select_next finds nothing.
         let dirty = run_work(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             WorkArgs {
                 vendor: "v".into(),
                 flow: "test-flow".into(),
@@ -4211,10 +4379,8 @@ steps:
     /// prompt, and the flow runs to completion on it.
     #[test]
     fn work_carries_a_feature_through_a_flow() {
-        let dir = std::env::temp_dir().join("workctl-work-bridge-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("work.db");
+        let store = TempStore::new("work-bridge-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         db.add_feature(work_feature());
@@ -4270,17 +4436,13 @@ steps:
             "the agent should have received resolved feature context, got: {}",
             report
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The forge decides what to work on when no feature is named.
     #[test]
     fn work_selects_from_the_forge_when_no_feature_is_named() {
-        let dir = std::env::temp_dir().join("workctl-work-select-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("sel.db");
+        let store = TempStore::new("work-select-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4315,8 +4477,6 @@ steps:
         );
         assert!(dirty);
         assert!(db.flow_executions.values().next().unwrap().state.done);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The bug this guards: `select_next`/`select_batch` were made to
@@ -4326,10 +4486,8 @@ steps:
     /// off disk offers no protection at all, so this also checks the file.
     #[test]
     fn work_claims_the_feature_it_selects_and_persists_it() {
-        let dir = std::env::temp_dir().join("workctl-work-claim-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("claim.db");
+        let store = TempStore::new("work-claim-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4369,8 +4527,6 @@ steps:
             "the claim must be on disk, not only in this process's memory, or a \
              concurrent workctl reading the file would never see it"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A dry run only previews a prompt — no agent runs — so it must not
@@ -4392,7 +4548,7 @@ steps:
 
         run_work(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             WorkArgs {
                 vendor: "boom".into(),
                 flow: "test-flow".into(),
@@ -4428,7 +4584,7 @@ steps:
 
         let dirty = run_work(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             WorkArgs {
                 vendor: "boom".into(),
                 flow: "test-flow".into(),
@@ -4477,7 +4633,7 @@ steps:
         let mut db = Database::new();
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", "hi");
-        let p = Path::new("unused.db");
+        let p = Path::new("unused.plan");
 
         run_loop(
             &mut db,
@@ -4507,7 +4663,11 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", "hi");
         // No features at all, so there is nothing to select.
-        run_loop(&mut db, Path::new("unused.db"), loop_args("v", "test-flow"));
+        run_loop(
+            &mut db,
+            Path::new("unused.plan"),
+            loop_args("v", "test-flow"),
+        );
         assert!(db.flow_executions.is_empty());
     }
 
@@ -4516,10 +4676,8 @@ steps:
     /// so every iteration is a stall by construction.
     #[test]
     fn loop_gives_up_on_a_feature_that_never_progresses() {
-        let dir = std::env::temp_dir().join("workctl-loop-stall-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("stall.db");
+        let store = TempStore::new("loop-stall-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4545,8 +4703,6 @@ steps:
             2,
             "should have stopped after max_stalls attempts, not run all 10"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Regression: an earlier version selected only via `select_batch`, whose
@@ -4554,10 +4710,8 @@ steps:
     /// and the loop went idle with work outstanding.
     #[test]
     fn loop_selects_features_that_belong_to_no_phase() {
-        let dir = std::env::temp_dir().join("workctl-loop-unphased-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("unphased.db");
+        let store = TempStore::new("loop-unphased-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4583,8 +4737,6 @@ steps:
             1,
             "the unphased feature should have been worked"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `select_next`/`select_batch` inside the loop respect claims, but that
@@ -4593,10 +4745,8 @@ steps:
     /// could still both dispatch agent work at the same feature.
     #[test]
     fn loop_claims_every_feature_it_dispatches_work_to() {
-        let dir = std::env::temp_dir().join("workctl-loop-claim-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("claim.db");
+        let store = TempStore::new("loop-claim-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut a = work_feature();
@@ -4641,8 +4791,6 @@ steps:
                 id
             );
         }
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Several features are driven in one round, and the agent calls really do
@@ -4650,10 +4798,8 @@ steps:
     /// 1.2s a sequential run would need.
     #[test]
     fn batch_runs_agents_concurrently() {
-        let dir = std::env::temp_dir().join("workctl-batch-parallel-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("par.db");
+        let store = TempStore::new("batch-parallel-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         for id in ["a", "b", "c"] {
@@ -4700,8 +4846,6 @@ steps:
             "3x0.4s agents should overlap; took {:?}",
             elapsed
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -4715,7 +4859,7 @@ steps:
         };
         let worked = run_batch(
             &mut db,
-            Path::new("unused.db"),
+            Path::new("unused.plan"),
             &args,
             &["auth".to_string()],
         );
@@ -4726,10 +4870,8 @@ steps:
     /// A feature that cannot be prepared must not stop the rest of the batch.
     #[test]
     fn batch_skips_a_bad_feature_and_carries_on() {
-        let dir = std::env::temp_dir().join("workctl-batch-skip-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("skip.db");
+        let store = TempStore::new("batch-skip-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         db.add_feature(work_feature());
@@ -4749,8 +4891,6 @@ steps:
             &["ghost".to_string(), "auth".to_string()],
         );
         assert_eq!(worked, vec!["auth".to_string()]);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Selection scores by phase and risk, not by merge readiness, so a
@@ -4759,10 +4899,8 @@ steps:
     /// the run that surfaced this.
     #[test]
     fn loop_does_not_rework_a_feature_that_is_already_ready() {
-        let dir = std::env::temp_dir().join("workctl-loop-norework-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("ready.db");
+        let store = TempStore::new("loop-norework-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4799,18 +4937,14 @@ steps:
             db.flow_executions.is_empty(),
             "no agent should have been run against an already-ready feature"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An unfinished feature must still be worked — the guard skips only what
     /// the forge already considers done.
     #[test]
     fn loop_still_works_a_feature_with_blockers() {
-        let dir = std::env::temp_dir().join("workctl-loop-blocked-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("blocked.db");
+        let store = TempStore::new("loop-blocked-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4837,16 +4971,12 @@ steps:
             1,
             "an unfinished feature should be worked"
         );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn loop_respects_the_iteration_budget() {
-        let dir = std::env::temp_dir().join("workctl-loop-budget-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("budget.db");
+        let store = TempStore::new("loop-budget-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         let mut f = work_feature();
@@ -4866,8 +4996,6 @@ steps:
             },
         );
         assert_eq!(db.flow_executions.len(), 1);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Progress is judged from what the forge records, never from the agent.
@@ -4892,14 +5020,14 @@ steps:
     #[test]
     fn ensure_worktree_reports_a_forge_that_cannot_run() {
         let err =
-            ensure_worktree("forge-no-such-binary-xyz", Path::new("x.db"), "feat").unwrap_err();
+            ensure_worktree("forge-no-such-binary-xyz", Path::new("x.plan"), "feat").unwrap_err();
         assert!(err.contains("could not run"), "got: {}", err);
     }
 
     #[test]
     fn ensure_worktree_reports_when_no_worktree_appears() {
         // `true` exits 0 but prints nothing, so no path can be parsed.
-        let err = ensure_worktree("true", Path::new("x.db"), "feat").unwrap_err();
+        let err = ensure_worktree("true", Path::new("x.plan"), "feat").unwrap_err();
         assert!(err.contains("no worktree"), "got: {}", err);
     }
 
@@ -5201,10 +5329,8 @@ steps:
 
     #[test]
     fn sandbox_survives_a_save_load_cycle() {
-        let dir = std::env::temp_dir().join("workctl-sandbox-persist-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("s.db");
+        let store = TempStore::new("sandbox-persist-test");
+        let db_path = store.path();
 
         let mut db = Database::new();
         db.sandbox = forge_core::SandboxConfig {
@@ -5218,8 +5344,6 @@ steps:
         assert_eq!(loaded.sandbox.image, "agent:1");
         assert_eq!(loaded.sandbox.docker_args, vec!["--memory", "2g"]);
         assert_eq!(loaded.sandbox.env, vec!["ANTHROPIC_API_KEY"]);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5236,8 +5360,11 @@ steps:
 
     #[test]
     fn pid_file_sits_beside_the_db() {
-        let path = pid_file_path(Path::new("/tmp/foo/.forgectl.db"));
-        assert_eq!(path, PathBuf::from("/tmp/foo/.forgectl.db.supervisor.pid"));
+        let path = pid_file_path(Path::new("/tmp/foo/.forgectl.plan"));
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/foo/.forgectl.plan.supervisor.pid")
+        );
     }
 
     #[test]
@@ -5375,10 +5502,8 @@ steps:
     /// now (started at a different time) — stop must refuse to signal it.
     #[test]
     fn stop_refuses_to_signal_a_pid_whose_identity_does_not_match() {
-        let dir = std::env::temp_dir().join("workctl-reused-pid-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("reused.db");
+        let store = TempStore::new("reused-pid-test");
+        let db_path = store.path();
         let pid_path = pid_file_path(&db_path);
 
         // Record THIS test process's PID, but with a start time that cannot
@@ -5404,16 +5529,12 @@ steps:
         // The strongest assertion here is what did NOT happen: this test
         // process is still running to make it, which it would not be if
         // `terminate` had actually been sent to std::process::id().
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn status_removes_a_stale_pid_file() {
-        let dir = std::env::temp_dir().join("workctl-stale-pid-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("stale.db");
+        let store = TempStore::new("stale-pid-test");
+        let db_path = store.path();
         let pid_path = pid_file_path(&db_path);
 
         // Record a PID that has certainly exited.
@@ -5436,20 +5557,84 @@ steps:
 
         execute_supervisor(&db_path, SupervisorCommands::Status);
         assert!(!pid_path.exists(), "stale PID file should be cleaned up");
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn stop_reports_when_nothing_is_running() {
-        let dir = std::env::temp_dir().join("workctl-stop-nothing-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("none.db");
+        let store = TempStore::new("stop-nothing-test");
+        let db_path = store.path();
         // No PID file at all — must not panic, and must not create one.
         let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop);
         assert!(!dirty);
         assert!(!pid_file_path(&db_path).exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- store resolution ---
+
+    // This test moves the process's current directory, so it takes a lock
+    // rather than trusting that it is the only one that ever will.
+    static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// workctl and fctl hand each other `--db` across six subprocess
+    /// boundaries, and `fctl ensure-worktree` runs agents inside linked
+    /// worktrees that hold no store of their own. So a worktree has to
+    /// resolve to the main checkout's store: resolving the old cwd-relative
+    /// default there found nothing, loaded an empty database, and let the
+    /// next save fork a second, disconnected plan.
+    #[test]
+    fn a_linked_worktree_resolves_to_the_main_checkouts_store() {
+        let _guard = CWD.lock().unwrap_or_else(|e| e.into_inner());
+
+        let sh = |dir: &Path, script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir)
+                .output()
+                .expect("failed to run shell");
+            assert!(
+                out.status.success(),
+                "`{}` failed: {}",
+                script,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let in_dir = |dir: &Path, f: &dyn Fn() -> PathBuf| {
+            let previous = std::env::current_dir().unwrap();
+            std::env::set_current_dir(dir).unwrap();
+            let out = f();
+            std::env::set_current_dir(previous).unwrap();
+            out
+        };
+
+        let scratch = TempStore::new("worktree-resolve-test");
+        let repo = scratch.dir().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -qb main && git config user.email t@t.t && git config user.name t \
+             && echo one > tracked.txt && git add -A && git commit -qm init \
+             && git worktree add -q ../wt -b feature/w main",
+        );
+        let wt = scratch.dir().join("wt");
+
+        let from_main = in_dir(&repo, &|| resolve_db_path(None));
+        let from_wt = in_dir(&wt, &|| resolve_db_path(None));
+
+        let expected = std::fs::canonicalize(scratch.dir())
+            .unwrap()
+            .join("repo.plan");
+        assert_eq!(from_main, expected);
+        assert_eq!(
+            from_wt, expected,
+            "a worktree must share the main checkout's store, not fork its own"
+        );
+
+        // And an explicit --db still wins, because every caller that already
+        // passes one has to keep working exactly as it did.
+        let explicit = PathBuf::from("/tmp/explicit.plan");
+        assert_eq!(
+            in_dir(&wt, &|| resolve_db_path(Some(explicit.clone()))),
+            explicit
+        );
     }
 }
