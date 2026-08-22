@@ -7,4 +7,5 @@
 //! Submodules land one per implementation step; only the ones whose files
 //! exist are declared, so the tree always compiles.
 
+pub mod schema;
 pub mod yaml;

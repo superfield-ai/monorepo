@@ -1,0 +1,35 @@
+format_version: 1
+id: 'plan-file-format'
+problem: |-
+  The plan is one opaque bincode blob.
+  A diff shows `Binary files differ`, so nothing about the ledger is reviewable.
+branch_name: 'feature/plan-file-format'
+kind: 'dev-scout'
+risk: 8
+spec_quality: 'good'
+adhoc: true
+bumped_now: true
+parallel_safe: true
+parallel_group: 'e2-storage'
+dependencies:
+- 'derive-merged-from-trunk'
+acceptance_criteria:
+- 'The store is a directory of YAML files under its own git repo'
+- '  indented so the leading space is part of the value'
+- |-
+  Completed features live under archive/<YYYY>/<MM>/,
+  and the month comes from completed_at rather than from the clock
+test_plan:
+- 'cargo test -p forge-core plan::'
+- |-
+  A round trip over a fully populated feature
+  is byte-stable both ways
+agent_handoff: |-
+  Start at crates/core/src/plan/yaml.rs.
+  The writer is proven before the schema is.
+expected_touchpoints:
+- 'crates/core/src/db.rs'
+- 'crates/core/src/plan/'
+test_surfaces:
+- 'forge-core'
+- 'forgectl'
