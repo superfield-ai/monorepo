@@ -42,18 +42,65 @@ const PLAN_REF: &str = "refs/heads/plan";
 /// store's first *content* arrives with the save that triggered the bootstrap.
 const BOOTSTRAP_SUBJECT: &str = "plan store created by forgectl";
 
-/// Create the bare plan repo and check its `plan` branch out at `store`.
+/// What a bootstrap found, and therefore what the save that called it may do
+/// next.
 ///
-/// Called by the first **mutating** save against a path that does not exist. A
-/// read-only invocation never lands here: `load` on a missing store returns an
-/// empty `Database` and creates nothing, so `fctl show-plan` in an unrelated
-/// repo cannot leave a plan store behind.
+/// The distinction is not cosmetic. `load` on a store whose checkout is not
+/// there returns an *empty* `Database` — that is the long-standing contract
+/// that keeps `fctl tree-status` from creating a store in an unrelated repo.
+/// So when a bootstrap discovers that the plan branch was there all along and
+/// only the checkout had gone missing, the database the caller is holding was
+/// read from nothing while the real ledger sat on the branch. Saying which of
+/// the two happened is what lets `save` refuse that projection instead of
+/// laying an empty plan over a full one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Bootstrapped {
+    /// There was no plan repo here, so one was created: an empty root commit
+    /// on `refs/heads/plan` and a checkout of it.
+    Created,
+    /// The plan repo and its branch were already here; only the checkout was
+    /// missing, and it has been re-attached to the branch exactly as it was.
+    /// Nothing was written to any ref.
+    Reattached,
+}
+
+/// Create the bare plan repo and check its `plan` branch out at `store` — or,
+/// when either half of that already exists, restore whichever half does not.
 ///
-/// The sequence is plumbing rather than porcelain, and the reason is version
-/// floor: the obvious `git worktree add --orphan` needs git ≥ 2.42, so instead
-/// an empty tree is built with `mktree`, committed with `commit-tree`, and the
-/// branch is created by writing the ref directly. That works on every git that
-/// has `worktree add` at all.
+/// Called by the first **mutating** save against a path that is not already a
+/// live plan checkout. A read-only invocation never lands here: `load` on a
+/// missing store returns an empty `Database` and creates nothing, so `fctl
+/// show-plan` in an unrelated repo cannot leave a plan store behind.
+///
+/// **This function is idempotent and it never writes over a ref that already
+/// resolves.** That is not a nicety, it is the whole safety property, and it
+/// was learned the expensive way: the checkout is the disposable-looking half
+/// of the store — it holds nothing git does not already have, it sits beside
+/// the code repo under an innocuous name, and the docs tell agents the history
+/// lives in `<store>.git`. So it gets deleted, or a restore brings back only
+/// the bare repo, or a move is followed by `git worktree prune`. If a
+/// bootstrap in that state re-ran `mktree` + `commit-tree` + `update-ref`, it
+/// would force `refs/heads/plan` back to a fresh empty root commit and orphan
+/// the entire ledger, which would survive only in a reflog that expires.
+/// Restoring the backup would destroy the thing it was backing up. So:
+///
+/// - a bare repo that already exists is never `init`ed over destructively (an
+///   `init --bare` on an existing repo is in fact a no-op reinitialise, but
+///   the check is what makes the rest of the sequence conditional);
+/// - a `refs/heads/plan` that already resolves is never rebuilt — no `mktree`,
+///   no `commit-tree`, no `update-ref`, no `symbolic-ref`;
+/// - a missing checkout is re-attached with `worktree prune` (to clear the
+///   registration the deleted directory left behind) and then `worktree add`
+///   of the *existing* branch;
+/// - and if that re-attach fails, the failure propagates. Failing loudly with
+///   the ledger intact is always the better trade than any repair that starts
+///   by moving a ref.
+///
+/// The creating sequence is plumbing rather than porcelain, and the reason is
+/// version floor: the obvious `git worktree add --orphan` needs git ≥ 2.42, so
+/// instead an empty tree is built with `mktree`, committed with `commit-tree`,
+/// and the branch is created by writing the ref directly. That works on every
+/// git that has `worktree add` at all.
 ///
 /// Two config settings are written into the bare repo's **local** config, and
 /// both are there to survive somebody else's global:
@@ -67,9 +114,11 @@ const BOOTSTRAP_SUBJECT: &str = "plan store created by forgectl";
 ///   corrupt a value containing a spaces-only line, so the cosmetics are
 ///   handled here instead.
 ///
-/// The identity is only written when git cannot already find one, so a human's
-/// own `user.name`/`user.email` keeps authoring their plan commits.
-pub fn bootstrap(store: &Path) -> Result<(), String> {
+/// They are (re)written on both paths, because a store whose bare repo
+/// predates this build must end up with the same two guarantees as one created
+/// by it. The identity is only written when git cannot already find one, so a
+/// human's own `user.name`/`user.email` keeps authoring their plan commits.
+pub fn bootstrap(store: &Path) -> Result<Bootstrapped, String> {
     let store = absolutize(store)?;
     let bare = paths::bare_dir(&store);
     let parent = match bare.parent() {
@@ -79,13 +128,26 @@ pub fn bootstrap(store: &Path) -> Result<(), String> {
         // belt to its braces rather than a live path.
         _ => PathBuf::from("."),
     };
-    std::fs::create_dir_all(&parent)
-        .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
 
     let bare_arg = git::arg(&bare)?;
     let store_arg = git::arg(&store)?;
 
-    git::output(&parent, &["init", "--bare", "-q", bare_arg])?;
+    // `HEAD` as a regular file is git's own smallest "there is a repository
+    // here": every bare repo has one and nothing else does.
+    let repo_exists = bare.join("HEAD").is_file();
+    if !repo_exists {
+        // Only on the creating path, and only *before* anything is written:
+        // `worktree add` will happily take an existing empty directory, but a
+        // directory with anything in it is either somebody else's or the
+        // wreckage of a store whose bare repo went missing. Rendering 78 plan
+        // files into it and discovering that at `git add` leaves an
+        // unversioned half-store, which is worse than any error message.
+        refuse_an_occupied_store_path(&store)?;
+        std::fs::create_dir_all(&parent)
+            .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
+        git::output(&parent, &["init", "--bare", "-q", bare_arg])?;
+    }
+
     git::output(&bare, &["config", "commit.gpgsign", "false"])?;
     git::output(&bare, &["config", "core.whitespace", "-blank-at-eol"])?;
     if git::run(&bare, &["config", "--get", "user.email"])
@@ -97,15 +159,85 @@ pub fn bootstrap(store: &Path) -> Result<(), String> {
         git::output(&bare, &["config", "user.email", "forgectl@localhost"])?;
     }
 
-    let tree = git::output(&bare, &["mktree"])?;
-    let commit = git::output(&bare, &["commit-tree", &tree, "-m", BOOTSTRAP_SUBJECT])?;
-    git::output(&bare, &["update-ref", PLAN_REF, &commit])?;
-    git::output(&bare, &["symbolic-ref", "HEAD", PLAN_REF])?;
+    // The one branch of this function that may touch a ref, and it is reached
+    // only when there is no ref to lose: either a repo we just created, or one
+    // whose bootstrap was interrupted between `init` and `update-ref`.
+    let branch_exists = git::succeeds(&bare, &["rev-parse", "--verify", "--quiet", PLAN_REF]);
+    if !branch_exists {
+        let tree = git::output(&bare, &["mktree"])?;
+        let commit = git::output(&bare, &["commit-tree", &tree, "-m", BOOTSTRAP_SUBJECT])?;
+        git::output(&bare, &["update-ref", PLAN_REF, &commit])?;
+        git::output(&bare, &["symbolic-ref", "HEAD", PLAN_REF])?;
+    }
+
+    // A checkout that is still registered against a directory that no longer
+    // exists makes `worktree add` fail with "missing but already registered
+    // worktree"; pruning first is what turns a deleted checkout back into an
+    // addable one. `prune` only ever drops entries whose directory is gone, so
+    // it cannot disturb a live worktree of this repo.
+    git::output(&bare, &["worktree", "prune"])?;
     git::output(
         &bare,
         &["worktree", "add", "--quiet", store_arg, PLAN_BRANCH],
     )?;
-    Ok(())
+
+    Ok(if branch_exists {
+        Bootstrapped::Reattached
+    } else {
+        Bootstrapped::Created
+    })
+}
+
+/// Whether `store` is a plan checkout that is attached to its bare repo right
+/// now — the one state in which a save has nothing to bootstrap.
+///
+/// Deliberately *not* `Path::exists()`, which was the old gate and which is
+/// true of three states that all need a bootstrap: a bare directory somebody
+/// created with the store's name, a checkout whose bare repo went missing, and
+/// a full store copied without its `.git`. Under `exists()` every one of them
+/// wrote plan files and then died at `git add` with the store already dirty.
+///
+/// Deliberately not [`paths::is_managed`] either: that answers "was a store
+/// ever written here", which is about `plan.yaml` and says nothing about git.
+///
+/// Two filesystem facts, no subprocess. `.git` being a *file* is what a linked
+/// worktree has and what a plain directory, a bare repo and a normal
+/// checkout do not; the bare repo's `HEAD` is the other half of the pair. The
+/// no-subprocess part is load-bearing: an empty change set — every `sync`
+/// arm's whole product — must reach neither git nor this check.
+fn is_live_checkout(store: &Path) -> bool {
+    store.join(".git").is_file() && paths::bare_dir(store).join("HEAD").is_file()
+}
+
+/// Refuse to create a plan repo underneath a directory that already holds
+/// something.
+///
+/// Raised before the first byte is written, which is the entire point. The
+/// case that made it necessary: `mkdir foo.plan && fctl --db foo.plan import
+/// ledger.json` used to pass every guard, render and write `plan.yaml` plus
+/// every feature, group and archived file, and only then die at `git add -A`
+/// with "not a git repository" — leaving a directory full of plan files that
+/// no repository, no commit and no later command knows anything about. An
+/// empty directory is fine and is deliberately allowed: `git worktree add`
+/// takes one, and refusing it would refuse `import` into a path the caller
+/// created a moment earlier, which is the exact case that command is for.
+fn refuse_an_occupied_store_path(store: &Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(store) else {
+        // Not there at all, or not readable: `worktree add` is the one that
+        // gets to have an opinion, and its message will be git's own.
+        return Ok(());
+    };
+    if entries.count() == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "{} already exists and is not a plan store: it holds files, but there is no \
+         plan repository at {}. Refusing to write plan files into it, because they \
+         would be unversioned and no later command would find them. Move that \
+         directory aside, or point --db somewhere else.",
+        store.display(),
+        paths::bare_dir(store).display()
+    ))
 }
 
 /// Make `path` absolute without touching the filesystem.
@@ -477,8 +609,10 @@ const SUBJECT_LIMIT: usize = 72;
 ///
 /// The order is forced, and each step earns its place:
 ///
-/// 1. **bootstrap** when the store is not there. A *mutating* command is the
-///    first thing that may create a plan repository; reads never do.
+/// 1. **bootstrap** when the store is not a live plan checkout. A *mutating*
+///    command is the first thing that may create a plan repository; reads
+///    never do. A bootstrap that turns out to have merely re-attached a
+///    checkout to an existing branch stops the save dead — see below.
 /// 2. **refuse a poisoned store.** Reading a file from a newer forgectl is
 ///    fine and required. Writing it back at our version would silently drop
 ///    whatever we could not parse, so a store holding one is readable and not
@@ -494,8 +628,24 @@ const SUBJECT_LIMIT: usize = 72;
 /// 6. **write, stage, commit once**, and adopt what was written as the new
 ///    baseline, so our own write is not a conflict for our next save.
 pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), String> {
-    if !store.exists() {
-        bootstrap(store)?;
+    if !is_live_checkout(store) && bootstrap(store)? == Bootstrapped::Reattached {
+        // The checkout was missing, so the `load` that produced `db` read an
+        // empty store — but the branch was there the whole time and has just
+        // been checked out again, so the store now holds every entity that
+        // load could not see. Projecting `db` over that would write an empty
+        // `plan.yaml` across the real one and leave the whole ledger as
+        // untracked-but-unknown files that the *next* save would then diff
+        // against and delete. There is no honest merge to do here and nothing
+        // has been lost, so stop: the re-run reads the restored store and does
+        // exactly what was asked.
+        return Err(format!(
+            "the plan checkout at {} was missing and has been restored from {}. \
+             This command's plan was loaded before that, so it does not know what \
+             the restored store holds and saving it would write over the ledger. \
+             Nothing has been changed — re-run this command.",
+            store.display(),
+            paths::bare_dir(store).display()
+        ));
     }
 
     // The message already names the file and both versions, and says what to
@@ -2128,6 +2278,193 @@ mod tests {
             porcelain(&store),
             "",
             "every one of those moves is committed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **The store's own backup must not be the thing that destroys it.**
+    ///
+    /// The checkout is the innocuous-looking half of the store: it sits beside
+    /// the code repo, it holds nothing git does not already have, and the docs
+    /// tell agents the history lives in the bare repo. So it gets deleted —
+    /// by a human tidying up, by a restore that brought back only
+    /// `<store>.git`, by a move-and-prune. What must never follow is a
+    /// bootstrap that re-inits the surviving repo and force-resets
+    /// `refs/heads/plan` to a fresh empty root commit: that orphans the entire
+    /// ledger and leaves the real tip reachable only through a reflog that
+    /// expires.
+    ///
+    /// This is the reviewer's scenario verbatim — populate, delete the
+    /// checkout only, prune, save — and the assertions are the two that
+    /// matter: the branch still has its old tip as an ancestor, and every
+    /// entity that was on it is still there.
+    #[test]
+    fn a_deleted_checkout_is_reattached_and_the_ledger_survives() {
+        let _guard = lock_process_env();
+        let root = save_scratch("deleted-checkout");
+        let store = root.join("proj.plan");
+        let bare = paths::bare_dir(&store);
+
+        let mut db = Database::new();
+        db.ci_command = "cargo test --workspace".to_string();
+        db.default_branch = NO_TRUNK.to_string();
+        for id in ["auth", "storage", "ui"] {
+            db.add_feature(feature(id));
+        }
+        db.save(&store).expect("the first save creates the store");
+        let tip = git::output(&bare, &["rev-parse", PLAN_REF]).unwrap();
+        let commits_before = commits(&store);
+
+        // Only the checkout goes. The bare repo — the backup — is untouched,
+        // and the prune is what a human or a `git worktree` housekeeping run
+        // does next.
+        std::fs::remove_dir_all(&store).unwrap();
+        git::output(&bare, &["worktree", "prune"]).unwrap();
+
+        // A load of a missing store is an empty database; that has always been
+        // the contract. The danger is entirely in the save that follows it.
+        let mut db = Database::load(&store).expect("a missing store loads as empty");
+        assert!(
+            db.features.is_empty(),
+            "the checkout is gone, so nothing loaded"
+        );
+        db.add_feature(feature("newfeat"));
+        let refused = db.save(&store);
+
+        assert_eq!(
+            git::output(&bare, &["rev-parse", PLAN_REF]).unwrap(),
+            tip,
+            "the plan branch was moved off the tip that held the whole ledger"
+        );
+        let err = refused.expect_err(
+            "a save whose database was loaded from a checkout that was not there must \
+             not be allowed to project an empty plan over a full one",
+        );
+        assert!(
+            err.contains("re-run") || err.contains("Re-run"),
+            "the refusal must tell the human what to do: {err}"
+        );
+
+        // The re-attach itself must have happened, so that the re-run works.
+        assert!(
+            store.join(".git").is_file(),
+            "the checkout was not re-attached"
+        );
+        for id in ["auth", "storage", "ui"] {
+            assert!(
+                store.join(format!("features/{id}.yaml")).is_file(),
+                "{id} did not come back with the checkout"
+            );
+        }
+
+        // And the re-run does exactly what was asked, with nothing lost.
+        let mut db = Database::load(&store).expect("the restored store must load");
+        assert_eq!(db.features.len(), 3, "every feature is back");
+        assert_eq!(
+            db.ci_command, "cargo test --workspace",
+            "and so are the settings"
+        );
+        db.add_feature(feature("newfeat"));
+        db.save(&store).expect("the re-run must save");
+
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(back.features.len(), 4);
+        for id in ["auth", "storage", "ui", "newfeat"] {
+            assert!(back.features.contains_key(id), "{id} is missing");
+        }
+        assert_eq!(
+            commits(&store),
+            commits_before + 1,
+            "the history grew by one commit rather than being replaced"
+        );
+        assert!(
+            git::succeeds(&bare, &["merge-base", "--is-ancestor", &tip, PLAN_REF]),
+            "the old tip is no longer an ancestor of the plan branch"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store path that exists but is not a plan repo still has to be
+    /// bootstrapped, because "exists" was never the question.
+    ///
+    /// The empty directory is the case `fctl import` lives on: a human runs
+    /// `mkdir ledger.plan` and then imports into it. Under the old
+    /// `!store.exists()` gate that skipped the bootstrap entirely, so the
+    /// import rendered and wrote `plan.yaml` and every entity into a directory
+    /// with no repository behind it, and only then failed at `git add -A` —
+    /// leaving an unversioned half-store that no later command could see.
+    #[test]
+    fn a_save_into_a_pre_created_empty_directory_bootstraps_it() {
+        let _guard = lock_process_env();
+        let root = save_scratch("empty-dir");
+        let store = root.join("proj.plan");
+        std::fs::create_dir_all(&store).unwrap();
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("auth"));
+        db.save(&store)
+            .expect("an empty directory is a fine place for a store");
+
+        assert!(is_managed(&store), "no plan.yaml was written");
+        assert!(
+            store.join(".git").is_file(),
+            "the checkout was never attached"
+        );
+        assert_eq!(
+            porcelain(&store),
+            "",
+            "every file the save wrote must be committed, not left loose"
+        );
+        assert_eq!(
+            Database::load(&store).unwrap().features.len(),
+            1,
+            "the feature must be readable back out of the store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The other half: a directory that already holds *something* and has no
+    /// plan repo behind it is refused before a single byte is written.
+    ///
+    /// Writing first and discovering at `git add` that there is no repository
+    /// is the failure mode this replaces, and the difference that matters is
+    /// not the error — both paths error — but what is on disk afterwards.
+    #[test]
+    fn a_save_into_an_occupied_non_store_directory_writes_nothing() {
+        let _guard = lock_process_env();
+        let root = save_scratch("occupied-dir");
+        let store = root.join("proj.plan");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("notes.txt"), "someone else's directory\n").unwrap();
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("auth"));
+        let err = db
+            .save(&store)
+            .expect_err("a save must not write plan files into a directory it cannot version");
+
+        assert!(err.contains("not a plan store"), "got: {err}");
+        assert!(
+            err.contains(&store.display().to_string()),
+            "the error must name the directory: {err}"
+        );
+        assert!(
+            !store.join("plan.yaml").exists() && !store.join("features").exists(),
+            "the refusal came too late: {} holds plan files with no repository",
+            store.display()
+        );
+        assert!(
+            store.join("notes.txt").is_file(),
+            "and whatever was already there is untouched"
+        );
+        assert!(
+            !paths::bare_dir(&store).exists(),
+            "no bare repo should have been created either"
         );
 
         let _ = std::fs::remove_dir_all(&root);
