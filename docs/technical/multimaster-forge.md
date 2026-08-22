@@ -120,11 +120,36 @@ Per-repo isolation (requirement 4) holds by construction.
 
 ```
 plan.yaml                    format version, plan-level settings
-features/<id>.yaml           problem, spec, deps, kind, risk, touchpoints
-groups/<id>.yaml             name, goal, children, completion rule, depends_on
+features/<id>.yaml           active: problem, spec, deps, kind, risk, touchpoints
+groups/<id>.yaml             active: name, goal, children, completion rule, depends_on
+archive/<YYYY>/<MM>/features/<id>.yaml   completed, by completion month
+archive/<YYYY>/<MM>/groups/<id>.yaml
 ci/<sha>/<workflow>/<step>.yaml   conclusion, counts, duration, node, image digest
 peers/<node-id>.yaml         roster: id, label, url, pubkey, admitted_at (§7)
 ```
+
+**Completed work moves to `archive/`.** A feature that reaches `merged` or
+`wontfix` is moved — same file, same schema, same id — into the month it
+completed in. Three reasons, in order of weight:
+
+1. **The hot path stays small.** Every `fctl` invocation reads the active set.
+   A repo with 2,000 finished features should not pay for them on every
+   `show-plan`. Directory size is the cost model here, so the fix is fewer
+   entries, not a faster parser.
+2. **It is the natural retention boundary.** Pruning, or splitting the plan
+   repo's history, operates on whole month directories rather than on a
+   predicate over file contents.
+3. **Completion date is the axis people actually search.** "What shipped in
+   August" is a directory listing.
+
+Partitioned by **completion** date, not creation: archiving is triggered by the
+merge, and it is the question the layout should answer cheaply.
+
+The schema does not change across the boundary, so a reader that globs both
+`features/*.yaml` and `archive/*/*/features/*.yaml` sees the whole history with
+no special case, and ids stay globally unique so `fctl show-feature <id>`
+resolves wherever the file lives. Archiving is a move plus a commit, inside the
+same one-commit-per-invocation transaction as the merge that caused it.
 
 **Format: YAML.** Specs are hand-edited prose and YAML carries block scalars
 well; the parser is the maintained `serde-saphyr`. Two disciplines make it
@@ -176,11 +201,37 @@ trivially what a scheduler wants to ask. Claims stay in refs because they
 must survive a restart; liveness is, by definition, what doesn't.
 
 **CI logs and agent transcripts are neither.** They are JSONL files on the
-node that produced them — `<state-dir>/<repo>/ci/<run-id>.jsonl`, one event
-per line — fetched on demand (`fctl ci log <run-id>` → ssh to the executing
-node, stream). Git is wrong for append-only bulk on every axis; this is the
-standard status/log split every CI system makes. Cross-run *search*, if ever
-needed, is a local index over the JSONL — derived, throwaway.
+node that produced them, one event per line, fetched on demand (`fctl ci log
+<run-id>` → ssh to the executing node, stream). Git is wrong for append-only
+bulk on every axis; this is the standard status/log split every CI system
+makes.
+
+They are written straight into a date partition:
+
+```
+<state-dir>/<repo>/logs/ci/<YYYY>/<MM>/<DD>/<run-id>.jsonl
+```
+
+Unlike plan files, logs are **born into their final directory and never move**.
+A run finishes in minutes, so an "active then archived" split would buy nothing
+and cost a second write. The date partition *is* the archive, and rotation is
+therefore retention applied to whole day directories — the cheapest possible
+operation, and one that never has to read a file to decide.
+
+Two properties are load-bearing and constrain the implementation:
+
+- **Plain JSONL, uncompressed, under one root.** `grep -r` across every log the
+  node has ever written must keep working, because that is how an agent
+  actually debugs "has this flake happened before?". Compression breaks the
+  one interface that matters, so it is off by default; where retention enables
+  it, it applies only to partitions older than the grep horizon, and `fctl ci
+  grep` reads both forms so the answer never depends on a file's age.
+- **Retention is a policy, not a script.** Expressed in config (§4) as a number
+  of days, enforced by forgectl. A cron job with `find -delete` is how a
+  retention rule ends up deleting the run someone is reading.
+
+Cross-run *search* beyond grep, if ever needed, is a local index over the
+JSONL — derived, throwaway.
 
 ### 3. Sync facts, not derivations
 
