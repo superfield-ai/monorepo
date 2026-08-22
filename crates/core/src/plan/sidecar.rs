@@ -493,7 +493,7 @@ mod tests {
         }
     }
 
-    /// The heir of four bincode-era round-trip tests —
+    /// The heir of four round-trip tests from the binary-blob era —
     /// `persistence_roundtrip_after_json_flow_step`,
     /// `flow_record_feedback_round_trips_through_persistence`,
     /// `persistence_roundtrip_with_a_pending_draft_alongside_a_live_version`
@@ -501,9 +501,10 @@ mod tests {
     /// because some serde shape did not survive the codec, so this one carries
     /// all of their shapes at once and through the new one:
     ///
-    /// - a `FlowExecutedStep` whose `parsed` is raw JSON *text* (the shape
-    ///   that field has at all because bincode cannot `deserialize_any`, which
-    ///   made the whole database undecodable on the next load),
+    /// - a `FlowExecutedStep` whose `parsed` is raw JSON *text* (the shape that
+    ///   field has at all because the old binary codec could not
+    ///   `deserialize_any`, which made the whole database undecodable on the
+    ///   next load),
     /// - a struct-variant enum (`HaltReason::JudgedStalled { reason }`) and a
     ///   newtype-variant one (`VendorOutput::JsonField`),
     /// - an empty `HashMap` (`FlowState::variables`), a length prefix with
@@ -708,7 +709,7 @@ mod tests {
         // `groups/<id>.yaml` and never in a sidecar — but `NOfM` is the one
         // payload-carrying variant in the model, and the codec's ability to
         // carry a variant's payload is exactly what this test inherits from
-        // the bincode era. Checked here against the sidecars' own codec so
+        // the binary-blob era. Checked here against the sidecars' own codec so
         // that a codec swap cannot quietly flatten it to `AllChildrenDone`.
         let rule = CompletionRule::NOfM(2);
         let text = serde_json::to_string(&rule).unwrap();

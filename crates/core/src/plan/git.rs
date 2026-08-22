@@ -21,8 +21,40 @@
 //!   the only thing that explains why, and reformatting it into
 //!   `format!("git failed: {e}")` is how a hook-blocking mystery gets born.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+thread_local! {
+    /// How many `git` processes this thread has spawned against a plan store.
+    ///
+    /// Two things about this are deliberate.
+    ///
+    /// It is compiled **unconditionally**, not behind `#[cfg(test)]`, because
+    /// the assertion it exists for lives in another crate: "`fctl status` makes
+    /// zero git subprocess calls against the plan repo" is a claim about the
+    /// `forgectl` binary, and forge-core is built *without* `cfg(test)` for
+    /// that crate's test binary, so a test-only counter here would simply not
+    /// exist where it is needed. The cost is one non-atomic increment per
+    /// `fork`/`exec`, which is not measurable next to the thing it is counting.
+    ///
+    /// It is **thread-local** rather than a global atomic because `cargo test`
+    /// runs tests in parallel threads inside one process: a global counter
+    /// would be incremented by whatever other test happened to be bootstrapping
+    /// a store at the time, and a "spawned nothing" assertion that flakes is
+    /// worse than no assertion. `Command::output()` runs on the calling thread,
+    /// so a per-thread count is exactly "what this call did".
+    static SPAWNS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many plan-store `git` processes the current thread has spawned so far.
+///
+/// Monotonic for the life of the thread, so callers compare a *delta* rather
+/// than expecting zero: the interesting question is never "has this process
+/// ever run git" but "did this operation run any".
+pub fn spawn_count() -> usize {
+    SPAWNS.with(|c| c.get())
+}
 
 /// What one `git` invocation produced. Mirrors `forge_git::CmdResult`'s shape
 /// so a reader moving between the two is not re-learning field names.
@@ -39,6 +71,7 @@ pub struct GitOutput {
 /// back as `ok: false` with the spawn failure in `stderr`, so callers have one
 /// shape to handle rather than two.
 pub fn run(dir: &Path, args: &[&str]) -> GitOutput {
+    SPAWNS.with(|c| c.set(c.get() + 1));
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
     command
@@ -151,6 +184,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The counter is the whole basis of "`fctl status` spawns nothing against
+    /// the plan repo", and a counter that quietly stopped counting would make
+    /// that assertion pass by saying nothing. So: it moves, once per call.
+    #[test]
+    fn every_spawn_is_counted() {
+        let dir = std::env::temp_dir();
+        let before = spawn_count();
+        let _ = run(&dir, &["rev-parse", "--git-dir"]);
+        let _ = run(&dir, &["rev-parse", "--git-dir"]);
+        assert_eq!(spawn_count(), before + 2);
+
+        // And a call that spawns nothing must not move it.
+        let before = spawn_count();
+        let _ = arg(Path::new("/tmp/plain"));
+        assert_eq!(spawn_count(), before);
     }
 
     #[test]

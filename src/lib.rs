@@ -2262,8 +2262,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
 
             // Ignored files never appear here — `git status --porcelain` omits
-            // them — which is what keeps a deliberately ignored .forgectl.db
-            // out of the commit.
+            // them. The plan store no longer needs that: it is a sibling of
+            // the repo root, outside this worktree entirely, so a capture
+            // structurally cannot see plan churn or commit it.
             // Ask git which paths the pathspecs actually select, rather than
             // matching them here: a prefix match gets globs, directories and
             // renames wrong, and capture would then report a different set
@@ -3248,9 +3249,15 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
 /// on the old binary, rebuild, import on the new one — so a version mismatch
 /// here means the export itself is stale, not that migration was skipped.
 fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usize, u32), String> {
-    if db_path.exists() && !force {
+    // `is_managed`, not `exists()`: the store is a directory now, and a
+    // directory that merely exists is not a plan. Bootstrapping leaves an
+    // empty checkout for a moment, and `git worktree add` will happily be
+    // pointed at one — refusing to import into either would refuse the exact
+    // case this command is for. What must not be overwritten is a real plan,
+    // and `<P>/plan.yaml` being a regular file is what says there is one.
+    if forge_core::plan::is_managed(db_path) && !force {
         return Err(format!(
-            "{} already exists. Re-run with --force to overwrite it.",
+            "{} already holds a plan. Re-run with --force to overwrite it.",
             db_path.display()
         ));
     }
@@ -3360,7 +3367,8 @@ pub fn run() {
     };
     let agent = std::env::var("FORGECTL_AGENT").ok();
     // Checked before the database is loaded: a refused command must not create
-    // or touch .forgectl.db, so that a capability-less caller leaves no trace.
+    // or touch the plan store, so that a capability-less caller leaves no
+    // trace — no bootstrap, no commit, no store where there was none.
     if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
         eprintln!("{}", msg);
         std::process::exit(3);
@@ -3383,10 +3391,20 @@ pub fn run() {
 
     let db_path = resolve_db_path(cli.db);
     // Answered before the load, like import above: a hook asking "is this repo
-    // forge-managed?" must not first get "No database found" on stderr and then
-    // an answer computed against an empty plan. no-database *is* the answer.
+    // forge-managed?" must not first get "No plan found" on stderr and then an
+    // answer computed against an empty plan. no-database *is* the answer.
+    //
+    // The oracle is `is_managed` — `<P>/plan.yaml` is a regular file — and not
+    // `db_path.exists()`, and the difference is load-bearing rather than
+    // pedantic. The store is a directory now, so `exists()` is true of any
+    // stray or half-built directory sitting at the sibling path, which would
+    // send this down the *applicable* branch and report a dirty trunk: exit 1
+    // instead of exit 128. The Stop hook reads that as stranded work and
+    // refuses to end the session, in every repository on the machine that
+    // happens to have a directory there. "Not forge-managed" has to be the
+    // answer whenever there is no plan to be managed by.
     if let Commands::TreeStatus { porcelain, json } = &cli.command {
-        if !db_path.exists() {
+        if !forge_core::plan::is_managed(&db_path) {
             let report = TreeReport {
                 trunk: Database::new().effective_default_branch().to_string(),
                 branch: forge_git::git_current_branch(),
@@ -3396,16 +3414,16 @@ pub fn run() {
             print_tree_report(&report, *porcelain, *json);
         }
     }
-    if !db_path.exists() {
+    if !forge_core::plan::is_managed(&db_path) {
         eprintln!(
-            "No database found at {} — starting from an empty one.",
+            "No plan found at {} — starting from an empty one.",
             db_path.display()
         );
     }
-    // A missing file already loads as an empty database, so any error here means
-    // the file exists and cannot be read. Continuing would hand back an empty
-    // database that the next mutating command would save straight over the top
-    // of the user's real one.
+    // A missing store already loads as an empty database, so any error here
+    // means the store exists and cannot be read. Continuing would hand back an
+    // empty database that the next mutating command would save straight over
+    // the top of the user's real one.
     let mut db = match Database::load(&db_path) {
         Ok(db) => db,
         Err(e) => {
@@ -3507,19 +3525,18 @@ mod tests {
         }
     }
 
-    /// A fresh, unique directory per test, not just a unique filename.
+    /// A fresh, unique parent directory per test, so each store gets its own.
     ///
-    /// `Database::save` writes through a fixed `.forgectl.db.tmp` sibling of
-    /// the target path — parallel tests sharing one directory race on that
-    /// temp file (this is `db-concurrency-locking`'s finding, live: it broke
-    /// these tests the first time they ran together). A directory per test
-    /// sidesteps it without touching `save` itself, which is out of scope
-    /// here and tracked separately.
+    /// The store itself is a directory (`<parent>/.forgectl.plan`) with its
+    /// bare repo as a sibling (`.forgectl.plan.git`), so removing the parent
+    /// on the way out takes both halves with it. Giving every test its own
+    /// parent is what keeps the ones that run in parallel from bootstrapping
+    /// on top of each other.
     fn import_test_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("forgectl-import-test-{}", name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join(".forgectl.db")
+        dir.join(".forgectl.plan")
     }
 
     #[test]
@@ -5012,6 +5029,209 @@ mod tests {
         let resolved = in_dir(&dir, || resolve_db_path(None));
         assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- the forge-managed oracle ---
+
+    /// A store directory with a plan in it, at a path nothing else is using.
+    fn scratch_store(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("forgectl-lib-oracle-{}", name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("store.plan")
+    }
+
+    /// Commits on the plan branch of `store`'s bare repo.
+    fn plan_commit_count(store: &Path) -> usize {
+        let bare = forge_core::plan::bare_dir(store);
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["log", "--oneline", "refs/heads/plan"])
+            .output()
+            .expect("failed to run git");
+        assert!(
+            out.status.success(),
+            "git log failed in {}: {}",
+            bare.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+
+    /// The oracle that decides whether this repo is forge-managed at all, and
+    /// the reason it is `is_managed` rather than `Path::exists()`.
+    ///
+    /// `tree-status` answers "not applicable" — exit 128 — when there is no
+    /// plan, and the Stop hook keys off exactly that: a 1 means "trunk is
+    /// dirty, you have stranded work" and blocks the session from ending. The
+    /// store used to be a file, so `exists()` was a fair question. It is a
+    /// directory now, and `exists()` is true of any empty or half-built one,
+    /// which would flip every unrelated repository on the machine from 128 to
+    /// 1 the moment a directory appeared beside it. `<P>/plan.yaml` being a
+    /// regular file is the only thing that means there is a plan here.
+    #[test]
+    fn an_unmanaged_store_path_reports_no_database_and_exit_128() {
+        let store = scratch_store("unmanaged");
+        let parent = store.parent().unwrap().to_path_buf();
+
+        // Nothing there at all: the resolved sibling of a code repo that has
+        // never been forge-managed.
+        assert!(!forge_core::plan::is_managed(&store));
+
+        // The trap `exists()` falls into: a directory sits at the store path
+        // but holds no plan. Bootstrapping passes through this state, and so
+        // does any stray directory a human or another tool left behind.
+        std::fs::create_dir_all(&store).unwrap();
+        assert!(
+            store.exists(),
+            "the fixture is only interesting if it exists"
+        );
+        assert!(
+            !forge_core::plan::is_managed(&store),
+            "an empty directory is not a plan — this is the exists() bug"
+        );
+
+        // A directory whose plan.yaml is itself a directory is not a plan
+        // either: the check is "regular file", not "path present".
+        std::fs::create_dir_all(store.join("plan.yaml")).unwrap();
+        assert!(!forge_core::plan::is_managed(&store));
+        std::fs::remove_dir_all(store.join("plan.yaml")).unwrap();
+
+        // And a real store, written by a real save, is.
+        let _ = std::fs::remove_dir_all(&store);
+        Database::new().save(&store).unwrap();
+        assert!(forge_core::plan::is_managed(&store));
+
+        // The half of the contract that lives in the report: whichever way the
+        // oracle answers, "no database" has to come out as 128 and never 1.
+        let absent = TreeReport {
+            trunk: "main".to_string(),
+            branch: Some("main".to_string()),
+            dirty: Vec::new(),
+            not_applicable: Some(NotApplicable::NoDatabase),
+        };
+        assert_eq!(absent.exit_code(), 128);
+        assert_eq!(absent.state(), "not-applicable");
+        assert_eq!(
+            absent.not_applicable.as_ref().unwrap().token(),
+            "no-database"
+        );
+
+        // A managed repo with uncommitted work is the case 128 must not be
+        // confused with — that one is a 1, and it is the one that blocks.
+        let dirty = TreeReport {
+            trunk: "main".to_string(),
+            branch: Some("main".to_string()),
+            dirty: vec![("src/lib.rs".to_string(), Vec::new())],
+            not_applicable: None,
+        };
+        assert_eq!(dirty.exit_code(), 1);
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// Outside a git repo, and inside one that has no plan, resolution lands
+    /// on a path that is not managed — so `tree-status` takes the 128 branch
+    /// in both, which is what keeps the Stop hook from blocking a session in
+    /// every non-forgectl repository on the machine.
+    #[test]
+    fn neither_a_bare_directory_nor_a_plain_repo_looks_forge_managed() {
+        let _guard = lock_cwd();
+
+        let scratch = std::env::temp_dir().join("forgectl-lib-oracle-scratch");
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let resolved = in_dir(&scratch, || resolve_db_path(None));
+        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
+        assert!(
+            !in_dir(&scratch, || forge_core::plan::is_managed(&resolved)),
+            "a scratch directory is not forge-managed"
+        );
+
+        let repo = init_repo("forgectl-lib-oracle-repo");
+        let resolved = in_dir(&repo, || resolve_db_path(None));
+        assert!(
+            !forge_core::plan::is_managed(&resolved),
+            "a git repo with no plan store is not forge-managed: {}",
+            resolved.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The first mutating command in a repo that has no store bootstraps one
+    /// and records the change as a single commit — not one for the bootstrap's
+    /// contents and another for the feature, and not one per file written.
+    #[test]
+    fn add_feature_with_no_store_bootstraps_it_and_commits_once() {
+        let store = scratch_store("add-feature");
+        let parent = store.parent().unwrap().to_path_buf();
+
+        // Loading a store that is not there creates nothing.
+        let mut db = Database::load(&store).unwrap();
+        assert!(!store.exists());
+
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "a".to_string(),
+                problem: "p".to_string(),
+                branch_name: "feature/a".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec!["c".to_string()],
+                test_plan: vec!["t".to_string()],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
+        assert!(dirty, "add-feature must ask to be saved");
+        db.save(&store).unwrap();
+
+        assert!(forge_core::plan::is_managed(&store));
+        assert!(store.join("features/a.yaml").is_file());
+        // Two: the bootstrap's own empty initial commit, then this one.
+        assert_eq!(plan_commit_count(&store), 2);
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// `fctl status` reads. It must not run a single git process against the
+    /// plan repo — no fetch, no log, no rev-parse — because it is on the hot
+    /// path of every prompt and every hook, and because a read that shells out
+    /// to the plan repo is a read that can fail for reasons that have nothing
+    /// to do with the plan.
+    ///
+    /// Counted on the plan store's own shim, which is why the counter there is
+    /// compiled unconditionally: this assertion lives in a different crate.
+    /// It is thread-local, so the parallel tests bootstrapping their own
+    /// stores alongside this one cannot contribute to it.
+    #[test]
+    fn status_makes_no_git_calls_against_the_plan_repo() {
+        let store = scratch_store("status");
+        let parent = store.parent().unwrap().to_path_buf();
+
+        let mut seed = Database::new();
+        seed.add_feature(make_feature("a"));
+        seed.save(&store).unwrap();
+
+        let before = forge_core::plan::git::spawn_count();
+        let mut db = Database::load(&store).unwrap();
+        let dirty = execute_command(&mut db, Commands::StatusSummary, None, 0);
+        assert!(!dirty, "a status summary must not ask to be saved");
+        assert_eq!(
+            forge_core::plan::git::spawn_count(),
+            before,
+            "loading a store and printing status spawned git against the plan repo"
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     // --- merge-feature: push behavior ---

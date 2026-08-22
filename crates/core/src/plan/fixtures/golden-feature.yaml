@@ -1,7 +1,7 @@
 format_version: 1
 id: 'plan-file-format'
 problem: |-
-  The plan is one opaque bincode blob.
+  The plan is one opaque binary blob.
   A diff shows `Binary files differ`, so nothing about the ledger is reviewable.
 branch_name: 'feature/plan-file-format'
 kind: 'dev-scout'

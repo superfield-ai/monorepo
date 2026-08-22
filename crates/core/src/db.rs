@@ -12,14 +12,22 @@ use crate::types::{
     VersionStatus,
 };
 
-/// Marks a file as a forge database. Present so a file written before schema
-/// versioning is recognised as legacy rather than decoded as garbage.
-pub const SCHEMA_MAGIC: &[u8] = b"FORGEDB\0";
-
-/// On-disk schema version. **Increment on every change to a persisted type** —
-/// a new field, a changed field type, a renamed variant. Bincode is positional
-/// and not self-describing, so a mismatched build does not fail cleanly on its
-/// own; this integer is what makes it fail cleanly.
+/// Version of the **export envelope** — the JSON `fctl export` writes and
+/// `fctl import` reads. Nothing on disk carries it any more.
+///
+/// It used to be the on-disk schema version, stamped into a positional binary
+/// blob that could not fail cleanly on its own. The plan store replaced that:
+/// every file in it carries its own `format_version`
+/// ([`crate::plan::schema::PLAN_FORMAT_VERSION`]), a newer one loads rather
+/// than refusing, and the store's git history is the backup. What survives
+/// here is the envelope: `src/lib.rs` stamps this into every export, and
+/// `import` reports a mismatch while still attempting the read, because an
+/// export taken on the binary just rebuilt from is exactly the case import
+/// exists for.
+///
+/// So this integer no longer gates anything on the load path, and bumping it
+/// no longer protects anyone from anything — leave it at 12 unless the
+/// envelope's own shape changes.
 pub const SCHEMA_VERSION: u32 = 12;
 
 /// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
@@ -212,7 +220,7 @@ impl Database {
     /// A delegation: everything about the on-disk shape lives in
     /// [`crate::plan`], and this signature is what keeps that true of the
     /// whole tree above it — no call site knows the ledger stopped being one
-    /// bincode blob.
+    /// opaque binary blob.
     ///
     /// The contract is unchanged from the blob: a `path` that does not exist
     /// is an empty database and nothing is created, so a read-only invocation
@@ -1725,9 +1733,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A JSON flow step records its parsed response. Regression test: storing a
-    /// `serde_json::Value` there made the whole DB undecodable on the next load,
-    /// because bincode cannot deserialize via `deserialize_any`.
     /// Executions started in the same millisecond must not share an id — a
     /// batch of features starting together did exactly that, and each insert
     /// silently overwrote the previous one.

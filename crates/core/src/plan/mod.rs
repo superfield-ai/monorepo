@@ -1,5 +1,5 @@
 //! The plan store: the ledger as a directory of YAML files under its own git
-//! repository, rather than one opaque bincode blob.
+//! repository, rather than one opaque binary blob.
 //!
 //! `Database::load` and `Database::save` keep their signatures and delegate
 //! here, so nothing above `crates/core/src/db.rs` knows the store changed.
@@ -1381,7 +1381,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
-    /// Criterion 7, and the exact inversion of what the bincode header did:
+    /// Criterion 7, and the exact inversion of what the old binary header did:
     /// a file from a newer forgectl **loads**.
     ///
     /// The old store refused the whole database on a version it did not

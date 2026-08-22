@@ -865,7 +865,7 @@ mod tests {
     fn populated_feature() -> Feature {
         Feature {
             id: "plan-file-format".to_string(),
-            problem: "The plan is one opaque bincode blob.\nA diff shows `Binary \
+            problem: "The plan is one opaque binary blob.\nA diff shows `Binary \
                       files differ`, so nothing about the ledger is reviewable."
                 .to_string(),
             branch_name: "feature/plan-file-format".to_string(),
