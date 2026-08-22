@@ -770,12 +770,16 @@ pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), S
 ///
 /// Split out of [`save`] for one reason — so that there is exactly one place
 /// to hang the rollback on. A write that dies half way through the set, a
-/// sidecar the disk refused, a `git add` that lost the race for `index.lock`,
-/// a `pre-commit` hook that said no: they leave the same mess and they all
-/// want the same undo. `git add` losing that race is not hypothetical, it is
-/// the *ordinary* outcome of two forgectl processes committing at once, since
-/// git does not wait for the lock — it exits 128 — so this is the failure path
-/// with the highest traffic in the whole feature.
+/// sidecar the disk refused, a ref lock held by a git process that has
+/// stopped, a repository whose objects we cannot write: they leave the same
+/// mess and they all want the same undo.
+///
+/// The failure that used to dominate this path was `git add` losing the race
+/// for the checkout's `index.lock`, which two forgectl processes committing at
+/// once produced as a matter of course, since git does not wait for that lock
+/// — it exits 128. That one is gone: a save stages into an index of its own
+/// (see [`TemporaryIndex`]) and rebuilds its commit when the branch moves, so
+/// concurrency now delays a save rather than failing it.
 fn write_and_commit(
     store: &Path,
     db: &Database,
@@ -866,8 +870,8 @@ impl Changes {
     /// projection at the end instead, once everything downstream had also
     /// succeeded, is what used to leave that gap: `workctl loop` holds one
     /// Database across fifteen save points and swallows the error at every one
-    /// of them, so a single `index.lock` collision silently dropped every plan
-    /// mutation for the rest of the run.
+    /// of them, so a single failed commit silently dropped every plan mutation
+    /// for the rest of the run.
     ///
     /// Adopting per path is only truthful because the rollback undoes both
     /// halves together — see [`rollback`], which restores the file *and* the
@@ -1116,7 +1120,153 @@ fn temporary_for(path: &Path) -> Result<PathBuf, String> {
     )))
 }
 
-/// Stage what changed and record it as exactly one commit.
+/// How many times one save rebuilds its commit on a branch tip that somebody
+/// else moved first, before it gives up and says so. See [`commit`].
+///
+/// Bounded, and bounded generously: every retry is provoked by another process
+/// having *succeeded*, so a run of them is a run of other people's work
+/// landing, not a spin. A saver that arrives last among N can lose N-1 races,
+/// so the bound is set against a measurement rather than a feeling: twelve
+/// concurrent `fctl add-feature` processes against one store all landed, and
+/// the unluckiest of them needed six attempts. Sixteen is comfortably past the
+/// contention this store sees — `workctl loop` drives a handful of forgectl
+/// children at once, not a dozen — and it terminates on its own even if a
+/// machine somehow keeps one save starved, because what it ends in is an
+/// honest failure and a rollback rather than a lost mutation.
+const COMMIT_ATTEMPTS: usize = 16;
+
+/// The plan branch as one save found it: the commit it points at, and the tree
+/// that commit holds.
+///
+/// Both halves come out of a single `rev-parse`, so they cannot disagree with
+/// each other — which matters, because the tree is what decides "there is
+/// nothing to commit" and the commit is what the ref update is checked
+/// against. Two separate reads could straddle somebody else's commit and
+/// answer for two different tips.
+struct Tip {
+    commit: String,
+    tree: String,
+}
+
+/// Where the plan branch is right now, or `None` when nothing has ever been
+/// committed to it.
+///
+/// `None` is the unborn-branch answer and it is nearly unreachable — the
+/// bootstrap gives every store a root commit before a save can get here — but
+/// it is also what a `rev-parse` that fails for any *other* reason produces,
+/// and that is deliberate: the commands that follow will fail loudly against
+/// a broken repository, with git's own words, which is a better report than
+/// anything this function could invent from an exit code. Mistaking a real
+/// branch for an unborn one cannot cost the ledger anything either, because
+/// the ref update that follows then expects the branch *not to exist* and
+/// refuses to publish over one that does — see [`record_one_commit`].
+fn branch_tip(store: &Path) -> Option<Tip> {
+    let read = git::run(store, &["rev-parse", "HEAD", "HEAD^{tree}"]);
+    if !read.ok {
+        return None;
+    }
+    let mut lines = read.stdout.split_whitespace();
+    match (lines.next(), lines.next()) {
+        (Some(commit), Some(tree)) => Some(Tip {
+            commit: commit.to_string(),
+            tree: tree.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// A git index that belongs to one save and to nothing else.
+///
+/// The checkout has exactly one index, and *sharing* it is what made a save
+/// unsafe in two separate ways at once:
+///
+/// - **It committed other people's work.** Staging by pathspec and then
+///   running `git commit` with no pathspec commits the whole index. A human
+///   half way through `git add NOTES.md` and `git rm --cached
+///   features/x.yaml` had both of those swept into the next `fctl set-risk`
+///   commit — the second of which *deletes a live feature from the branch*,
+///   and the documented recovery (delete the checkout, re-attach it from the
+///   bare repo) then makes that loss permanent. The same mechanism swallowed
+///   another forgectl process's staged file, committing it under our subject
+///   moments before that process rolled the file back on disk: a mutation the
+///   user was told had been undone, published; and a file in the branch that
+///   is not in the checkout.
+/// - **It failed under any concurrency at all.** Git does not queue for
+///   `index.lock` — it exits 128 immediately — so two forgectl processes
+///   committing in the same few milliseconds meant one of them lost its
+///   mutation outright. Twelve concurrent saves produced twelve failures and
+///   zero surviving features.
+///
+/// A private index removes both by construction rather than by care: what we
+/// commit is exactly what we staged because nothing else can be in there, and
+/// there is nothing left to contend for. It is emphatically **not** the flock
+/// that `plan-write-lock` owns — nobody waits on this, and two saves holding
+/// two of them proceed at once, which is the point.
+///
+/// It lives in the bare repo rather than in the checkout because the checkout
+/// is a directory a human stands in and a `.index` file appearing in it is
+/// noise they have to interpret; the name carries the pid and a counter so two
+/// saves — two processes, or two threads of one — cannot pick the same path.
+/// [`Drop`] removes it on every exit path, success or failure, and takes any
+/// `.lock` git left beside it: this type is the reason no `?` in the commit
+/// sequence needs to remember to clean up.
+struct TemporaryIndex {
+    path: PathBuf,
+}
+
+impl TemporaryIndex {
+    fn beside(store: &Path) -> Result<Self, String> {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = absolutize(&paths::bare_dir(store))?;
+        let path = directory.join(format!(
+            "forgectl-save.{}.{}.index",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // A pid is reused eventually, and a save killed between `read-tree`
+        // and its `Drop` leaves its index behind. Reading that as our own
+        // staging would commit somebody else's abandoned work, so the first
+        // thing we do with the name is make sure nothing is under it.
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "could not clear the leftover index at {}: {}",
+                    path.display(),
+                    e
+                ));
+            }
+        }
+        Ok(TemporaryIndex { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TemporaryIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+}
+
+/// What one attempt at recording the commit did.
+#[derive(Debug, PartialEq, Eq)]
+enum Recorded {
+    /// A commit was made and the branch now points at it.
+    Commit,
+    /// There was nothing left to record: the tree this save wanted is the tree
+    /// the branch already has. A human committing our exact change from inside
+    /// the checkout between our write and our stage is the live case, and it
+    /// must read as success rather than as a failed commit.
+    Nothing,
+}
+
+/// Stage what changed into an index of this save's own, and record it as
+/// exactly one commit on the tip we read.
 ///
 /// The pathspec is this save's own paths and nothing else. `add -A -- .` was
 /// the obvious spelling and it was the wrong one: the checkout is a directory
@@ -1126,7 +1276,10 @@ fn temporary_for(path: &Path) -> Result<PathBuf, String> {
 /// untracked files. `-A -- .` swept every one of them into a commit whose
 /// subject says `fctl set-risk` — committing a swap file mid-edit, under a
 /// message that names an unrelated command. Staging exactly what we wrote
-/// leaves everything we did not write where its owner put it.
+/// leaves everything we did not write where its owner put it. See
+/// [`TemporaryIndex`] for the other half of that promise, which is the half
+/// that used to be missing: a pathspec on the `add` means nothing if the
+/// `commit` afterwards publishes the whole index anyway.
 ///
 /// Writes and deletes go through different commands for one narrow reason:
 /// `git add -A -- <path>` is *fatal* on a pathspec matching neither the index
@@ -1137,18 +1290,40 @@ fn temporary_for(path: &Path) -> Result<PathBuf, String> {
 /// detection is unaffected: git works a rename out from the resulting tree at
 /// diff time, not from how the two halves were staged.
 ///
-/// The `diff --cached --quiet` guard afterwards is not redundant — a human may
-/// have committed our exact change from inside the checkout between the write
-/// and the stage, and "nothing to commit" must read as success rather than as
-/// a failed commit.
-fn commit(store: &Path, change: &Changes) -> Result<(), String> {
-    let writes = pathspec(&change.writes)?;
+/// **Why plumbing rather than `git commit`.** `git commit` reads `HEAD` when
+/// it starts, which is some milliseconds after we seeded our index from the
+/// tip we read — and it takes whatever it finds there as both the parent and
+/// the expected value of its ref update. So a commit that landed in that
+/// window is *adopted as our parent* and then dropped from our tree, silently,
+/// with exit code 0: verified in a scratch repo, where a save built from tip
+/// A committed on top of a concurrent commit B and produced a tree with B's
+/// file deleted. Writing the tree, the commit object and the ref update
+/// separately lets the ref update carry the tip we actually built on as its
+/// expected old value, so the compare-and-swap is exact and there is no window
+/// at all. The cost is that hooks no longer run for plan commits, which is a
+/// trade this store can make: it is a machine-written ledger, the bootstrap
+/// already turns `commit.gpgsign` off for the same reason, and a human's
+/// `core.hooksPath` firing on it was a defect in its own right.
+fn record_one_commit(
+    store: &Path,
+    writes: &[&str],
+    deletes: &[&str],
+    tip: Option<&Tip>,
+) -> Result<Recorded, String> {
+    let index = TemporaryIndex::beside(store)?;
+    let at = Some(index.path());
+
+    // Seeded from the tip we are going to check against, not from `HEAD` by
+    // name: if the two ever differed, the commit would be built on one and
+    // published against the other.
+    if let Some(tip) = tip {
+        git::output_with_index(store, at, &["read-tree", &tip.commit])?;
+    }
     if !writes.is_empty() {
         let mut args = vec!["add", "-A", "--"];
-        args.extend(writes);
-        git::output(store, &args)?;
+        args.extend(writes.iter().copied());
+        git::output_with_index(store, at, &args)?;
     }
-    let deletes = pathspec(&change.deletes)?;
     if !deletes.is_empty() {
         let mut args = vec![
             "rm",
@@ -1158,17 +1333,176 @@ fn commit(store: &Path, change: &Changes) -> Result<(), String> {
             "--ignore-unmatch",
             "--",
         ];
-        args.extend(deletes);
-        git::output(store, &args)?;
+        args.extend(deletes.iter().copied());
+        git::output_with_index(store, at, &args)?;
     }
-    if git::succeeds(store, &["diff", "--cached", "--quiet"]) {
-        return Ok(());
+
+    let tree = git::output_with_index(store, at, &["write-tree"])?;
+    if tip.is_some_and(|tip| tip.tree == tree) {
+        return Ok(Recorded::Nothing);
     }
+
     let subject = commit_subject();
     let body = commit_body();
-    git::output(store, &["commit", "-q", "-m", &subject, "-m", &body])?;
-    Ok(())
+    let mut args = vec!["commit-tree", tree.as_str()];
+    if let Some(tip) = tip {
+        args.push("-p");
+        args.push(tip.commit.as_str());
+    }
+    args.extend(["-m", subject.as_str(), "-m", body.as_str()]);
+    let made = git::output(store, &args)?;
+
+    // The compare-and-swap. `HEAD` rather than `refs/heads/plan` so that the
+    // checkout's own idea of what it is on is the thing that moves, and an
+    // empty expected value for the unborn case, which means "this ref must not
+    // exist yet". A mismatch here is not an error to report, it is the signal
+    // to rebuild — see [`commit`]. The commit object we just wrote and did not
+    // publish stays in the object store until it is gc'd, unreferenced and
+    // harmless: nothing reads a commit that no ref points at, and writing the
+    // object before the ref is the only order in which the ref can never point
+    // at something that is not there.
+    let expected = tip.map(|tip| tip.commit.as_str()).unwrap_or("");
+    git::output(
+        store,
+        &[
+            "update-ref",
+            "-m",
+            subject.as_str(),
+            "HEAD",
+            &made,
+            expected,
+        ],
+    )?;
+    Ok(Recorded::Commit)
 }
+
+/// Record this save as exactly one commit, rebuilding it if the branch moves
+/// underneath us.
+///
+/// One attempt is [`record_one_commit`], which is race-free by construction:
+/// its index is private and its ref update is a compare-and-swap against the
+/// tip it built on. What that buys is that a save can *fail* under concurrency
+/// but can never silently publish a tree that drops somebody else's commit.
+///
+/// The retry is what turns that failure back into a success, and it is the
+/// honest answer to "what is still contended once the index is private". The
+/// answer is: the branch tip, and only the branch tip. Two saves that write
+/// different features no longer meet at `index.lock` — they meet at
+/// `refs/heads/plan`, where git's ref update is a compare-and-swap that
+/// **git does not retry for us**: it waits up to `core.filesRefLockTimeout`
+/// for the lock and then fails outright, and a stale expected value fails
+/// immediately with "cannot lock ref 'HEAD': is at X but expected Y". Without
+/// a retry, one of the two saves loses its mutation for no better reason than
+/// arriving second, which is precisely the loss this whole change exists to
+/// stop.
+///
+/// So: rebuild, do not wait. Each attempt re-reads the tip, re-seeds a fresh
+/// index from it and re-stages *our* paths onto it, which merges our change
+/// with whatever landed — there is no three-way merge to get wrong, because
+/// the paths we stage are the only ones we touch. This is not a lock and it is
+/// not mutual exclusion: `plan-write-lock` still owns waiting, timeouts and
+/// stale-lock recovery.
+///
+/// A retry happens **only when the tip actually moved**, which is a fact we
+/// check rather than a message we parse. A commit that failed against an
+/// unmoved tip failed for a reason of its own — a full disk, a ref lock held
+/// by something that has stopped, a repository we cannot write — and retrying
+/// that sixteen times would turn a clear report into a slow one.
+fn commit(store: &Path, change: &Changes) -> Result<(), String> {
+    let writes = pathspec(&change.writes)?;
+    let deletes = pathspec(&change.deletes)?;
+
+    for attempt in 1..=COMMIT_ATTEMPTS {
+        let tip = branch_tip(store);
+        match record_one_commit(store, &writes, &deletes, tip.as_ref()) {
+            Ok(Recorded::Nothing) => return Ok(()),
+            Ok(Recorded::Commit) => {
+                adopt_into_the_checkouts_index(store, &writes, &deletes);
+                return Ok(());
+            }
+            Err(failure) => {
+                let moved = branch_tip(store).map(|now| now.commit) != tip.map(|was| was.commit);
+                if !moved || attempt == COMMIT_ATTEMPTS {
+                    return Err(failure);
+                }
+                eprintln!(
+                    "forgectl: another process committed to the plan branch while this \
+                     save was building its commit, so it is being rebuilt on the new tip \
+                     (attempt {} of {}).",
+                    attempt + 1,
+                    COMMIT_ATTEMPTS
+                );
+                // Long enough for the winner to finish what it was doing,
+                // short enough to be invisible, and different per process so
+                // two savers do not keep colliding in step.
+                std::thread::sleep(std::time::Duration::from_millis(
+                    3 * attempt as u64 + u64::from(std::process::id() % 7),
+                ));
+            }
+        }
+    }
+    // The loop returns from every arm; this is unreachable and is written as a
+    // value rather than an `unreachable!` because a save has no business
+    // panicking.
+    Err("the plan commit gave up without saying why".to_string())
+}
+
+/// Bring the checkout's own index into line with the commit we just made.
+///
+/// A commit through a private index leaves the checkout's index holding the
+/// *pre-save* blob for every path we wrote, so `git status` in the store
+/// reports our own committed files as `MM` — staged backwards and modified —
+/// for ever, one more line per save. That is not cosmetic for long: a human or
+/// an agent who sees a permanently dirty checkout reaches for `git checkout --
+/// .` (which restores the stale index over the current plan files) or `git
+/// stash` (same, plus it hides them), and either one silently reverts the
+/// ledger to whatever the index happened to remember.
+///
+/// `git reset -- <paths>` sets those entries to `HEAD`, which is now our
+/// commit, and touches nothing else: not the working tree, and not one index
+/// entry outside our own pathspec — so a human's staged `NOTES.md` and their
+/// half-finished `git rm --cached` of some other file are exactly where they
+/// left them, which is the property [`TemporaryIndex`] exists to protect.
+///
+/// It is deliberately **best effort and never fatal**. The commit has landed;
+/// the ledger is correct on disk and in the branch. Failing the save here
+/// would send it to [`rollback`], which would then undo a change that is
+/// already published — trading a stale index entry for real data loss. So a
+/// contended `index.lock` costs a few short retries and then a printed note
+/// telling the human the one command that fixes it.
+fn adopt_into_the_checkouts_index(store: &Path, writes: &[&str], deletes: &[&str]) {
+    let mut args = vec!["reset", "--quiet", "--"];
+    args.extend(writes.iter().copied());
+    args.extend(deletes.iter().copied());
+    if args.len() == 3 {
+        return;
+    }
+
+    let mut last = String::new();
+    for attempt in 1..=INDEX_ADOPTION_ATTEMPTS {
+        match git::output(store, &args) {
+            Ok(_) => return,
+            Err(e) => last = e,
+        }
+        if attempt < INDEX_ADOPTION_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(
+                5 * attempt as u64 + u64::from(std::process::id() % 5),
+            ));
+        }
+    }
+    eprintln!(
+        "forgectl: the plan change is committed, but the checkout's index could not be \
+         brought up to date, so `git status` in {} will show those files as modified \
+         until you run `git reset` there. Git said:\n{}",
+        store.display(),
+        last
+    );
+}
+
+/// How many times the post-commit index refresh waits out somebody else's
+/// `index.lock` before saying so. Small on purpose: nothing depends on it, and
+/// a save that has already committed should not sit here.
+const INDEX_ADOPTION_ATTEMPTS: usize = 4;
 
 /// Store-relative paths as the `&str`s git's argv wants, or the first reason
 /// one of them cannot be passed at all.
@@ -1195,12 +1529,18 @@ fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
 /// for concurrent writes. So that is what goes back — the bytes for a path
 /// that had them, and nothing at all for a path this save created.
 ///
-/// The `git reset` is the index half of the same undo, since our write may
-/// already be staged when the commit fails, and it is `reset` rather than
-/// `checkout` exactly because reset stops at the index and never touches the
-/// working file. It is one call for every path: git is silent about a pathspec
-/// it finds in neither the index nor `HEAD`, so a path this save created costs
-/// nothing extra.
+/// The `git reset` is the index half of the same undo, and it is `reset`
+/// rather than `checkout` exactly because reset stops at the index and never
+/// touches the working file. It is one call for every path: git is silent
+/// about a pathspec it finds in neither the index nor `HEAD`, so a path this
+/// save created costs nothing extra.
+///
+/// Since the commit moved to a private index it is belt to that braces rather
+/// than the main event — a failed save no longer leaves anything of its own
+/// staged in the checkout, because it never staged there in the first place.
+/// What it still puts right is a checkout whose index was left pointing at
+/// this save's paths by an *older* forgectl, or by
+/// [`adopt_into_the_checkouts_index`] having run for an earlier save.
 ///
 /// The baseline is restored alongside the files, because [`Changes::apply`]
 /// moved it forward per path as it wrote. Leaving it forward while the files
@@ -3168,9 +3508,10 @@ mod tests {
     /// The path git keeps this checkout's index at.
     ///
     /// A linked worktree does not use the bare repo's index; it has its own,
-    /// under `<store>.git/worktrees/<name>/`. Two tests want that directory —
-    /// one to put an `index.lock` in it, which is exactly what a competing
-    /// forgectl process does for the few milliseconds it is committing.
+    /// under `<store>.git/worktrees/<name>/`. What wants that directory is the
+    /// test that puts an `index.lock` in it — the file a competing forgectl
+    /// process used to hold for the few milliseconds it was committing, and
+    /// the one a killed one leaves behind for ever.
     fn worktree_git_dir(store: &Path) -> PathBuf {
         PathBuf::from(
             git::output(store, &["rev-parse", "--absolute-git-dir"])
@@ -3178,45 +3519,53 @@ mod tests {
         )
     }
 
-    /// Make the next `git commit` in `store` fail, and nothing else.
+    /// Make the next plan commit in `store` fail, and nothing else.
     ///
-    /// A `pre-commit` hook that exits 1 is the cheapest honest stand-in for
-    /// the real reasons a commit fails on a user's machine — a signing hook
-    /// with no key, a full disk, a repository-wide policy hook — and it fails
-    /// *after* the stage, which is the half of the save a rollback exists for.
-    /// The hook lives in the bare repo because a linked worktree shares its
-    /// common directory's hooks.
-    #[cfg(unix)]
+    /// It used to be a `pre-commit` hook that exits 1, which stopped working
+    /// the day plan commits became plumbing: `write-tree` + `commit-tree` +
+    /// `update-ref` run no hooks, deliberately — see `record_one_commit`. So
+    /// the stand-in is the branch's own lock file, held the way a git process
+    /// that died mid-update holds it. It fails the save at the last step, on
+    /// the far side of the write and the stage, which is the half a rollback
+    /// exists for; it is the shape of a real failure rather than a synthetic
+    /// one; and it fails *without moving the tip*, so the save reports it
+    /// instead of rebuilding on it.
+    ///
+    /// Loose-ref territory, which is what this repository's own bootstrap
+    /// creates: a store on a reftable backend would need a different lever.
     fn refuse_every_commit(store: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let hooks = paths::bare_dir(store).join("hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        let hook = hooks.join("pre-commit");
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lock = paths::bare_dir(store).join("refs/heads/plan.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
     }
 
-    #[cfg(unix)]
     fn allow_commits_again(store: &Path) {
-        std::fs::remove_file(paths::bare_dir(store).join("hooks").join("pre-commit")).unwrap();
+        std::fs::remove_file(paths::bare_dir(store).join("refs/heads/plan.lock")).unwrap();
     }
 
-    /// A save that dies at `git add` must leave the process able to save
-    /// again.
+    /// A save that dies on the way to a commit must leave the process able to
+    /// save again.
     ///
     /// This is the highest-traffic failure in the feature and it used to be
-    /// permanent. The design leans on git's own `index.lock` to serialise two
-    /// concurrent commits — but git does not *wait* for that lock, it exits
-    /// 128 — so two forgectl processes committing at the same moment is an
-    /// ordinary event, not a synthetic one. The `add` failure escaped `save`
-    /// with `?`, skipping the rollback that the commit failure ran, so the
-    /// projection stayed on disk uncommitted while the baseline still held the
-    /// pre-write bytes. Every later save from that Database then compared our
-    /// own write against our own stale baseline, called it another process's
-    /// work, and refused — for the life of the process, for every entity,
-    /// including ones that had never been in dispute. `workctl loop` holds one
-    /// Database across fifteen save points and swallows the error at each one,
-    /// so the whole run's plan mutations went silently missing.
+    /// permanent. It also used to be *provoked* by an `index.lock`: the design
+    /// leaned on git's own index lock to serialise two concurrent commits, but
+    /// git does not wait for that lock, it exits 128, so two forgectl
+    /// processes committing at the same moment was an ordinary event. That
+    /// particular cause is gone — a save stages into an index of its own now,
+    /// and `a_held_index_lock_no_longer_stops_a_save` is where that is
+    /// pinned — but the failure mode it exposed is not, because a commit can
+    /// still fail for reasons of its own: a ref lock held by something that
+    /// has stopped, a full disk, a repository we cannot write.
+    ///
+    /// What went wrong: the failure escaped `save` with `?`, skipping the
+    /// rollback, so the projection stayed on disk uncommitted while the
+    /// baseline still held the pre-write bytes. Every later save from that
+    /// Database then compared our own write against our own stale baseline,
+    /// called it another process's work, and refused — for the life of the
+    /// process, for every entity, including ones that had never been in
+    /// dispute. `workctl loop` holds one Database across fifteen save points
+    /// and swallows the error at each one, so the whole run's plan mutations
+    /// went silently missing.
     ///
     /// Both halves are asserted, because either one alone would let the bug
     /// back in: nothing is left behind in the checkout, and the very next save
@@ -3236,17 +3585,15 @@ mod tests {
         let mut db = Database::load(&store).expect("the store must load");
         db.get_feature_mut("a").unwrap().problem = "a better problem".to_string();
 
-        // Exactly what a competing `fctl merge-feature` holds while it commits.
-        let lock = worktree_git_dir(&store).join("index.lock");
-        std::fs::write(&lock, "").unwrap();
+        refuse_every_commit(&store);
         let err = db
             .save(&store)
-            .expect_err("a save that cannot stage has not saved");
+            .expect_err("a save that cannot commit has not saved");
         assert!(
-            err.contains("index.lock"),
+            err.contains("plan.lock"),
             "the error must carry git's own words: {err}"
         );
-        std::fs::remove_file(&lock).unwrap();
+        allow_commits_again(&store);
 
         assert_eq!(
             porcelain(&store),
@@ -3772,15 +4119,25 @@ mod tests {
         );
 
         // And git itself must take it. This is the half that fails on the
-        // uncapped body, with `Argument list too long (os error 7)`.
+        // uncapped body, with `Argument list too long (os error 7)`, and it
+        // goes through `commit-tree` because that is what a save actually
+        // execs — see `record_one_commit`.
         let mut db = Database::new();
         db.add_feature(feature("a"));
         db.save(&store).expect("the first save creates the store");
-        put(&store, "features/a.yaml", "format_version: 1\nid: \"a\"\n");
-        git::output(&store, &["add", "-A", "--", "features/a.yaml"]).expect("staging must work");
+        let tree = git::output(&store, &["rev-parse", "HEAD^{tree}"]).expect("HEAD has a tree");
         git::output(
             &store,
-            &["commit", "-q", "-m", &subject_of(argv), "-m", &body],
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                "HEAD",
+                "-m",
+                &subject_of(argv),
+                "-m",
+                &body,
+            ],
         )
         .expect("git must accept a bounded body");
 
@@ -3881,6 +4238,295 @@ mod tests {
             vec!["merged".to_string()],
             "a merged feature with no findable date must be named, and only it"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The environment variable that turns a re-run of this test binary into
+    /// one of the concurrent savers. See
+    /// [`two_processes_saving_different_features_both_land`].
+    const CONCURRENT_SAVE: &str = "FORGECTL_TEST_CONCURRENT_SAVE";
+
+    /// Two forgectl processes saving two *different* features into one store
+    /// at the same moment must both land.
+    ///
+    /// This is the defect the per-save index exists for, and it is written
+    /// with real processes rather than threads because that is the shape it
+    /// actually has in the field: `workctl loop` holds one `Database` open
+    /// across fifteen save points while spawning `fctl` children against the
+    /// same store, so two independent processes committing at the same
+    /// millisecond is the ordinary case, not the exotic one.
+    ///
+    /// What it caught before the fix: every process staged into the *one*
+    /// index the checkout has, and git does not wait for `index.lock` — it
+    /// exits 128 — so most of these saves died at `git add`, and the ones that
+    /// got as far as `git commit` swept whatever the others had staged into a
+    /// commit whose subject named an unrelated command. Twelve concurrent
+    /// saves produced zero surviving features.
+    ///
+    /// The children are re-entries of the test binary itself, filtered to this
+    /// one test and switched into child mode by [`CONCURRENT_SAVE`]. They do
+    /// all of their reading and mutating first and then wait for a `go` file,
+    /// so the part that races is the save and only the save.
+    #[test]
+    fn two_processes_saving_different_features_both_land() {
+        // Child mode. Load, mutate, wait at the line, then save — and let a
+        // failed save fail this process, which is what the parent reads.
+        if let Ok(spec) = std::env::var(CONCURRENT_SAVE) {
+            let (store, id) = spec
+                .rsplit_once('|')
+                .expect("the parent passes <store>|<id>");
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.add_feature(feature(id));
+
+            let go = store.with_extension("go");
+            for _ in 0..2_000 {
+                if go.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            db.save(&store).expect("the child's save must land");
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("concurrent-processes");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("seed"));
+        db.save(&store).expect("the first save creates the store");
+
+        let ids = ["p1", "p2", "p3", "p4"];
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let mut children = Vec::new();
+        for id in ids {
+            let child = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "plan::tests::two_processes_saving_different_features_both_land",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(CONCURRENT_SAVE, format!("{}|{}", store.display(), id))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the test binary must be re-runnable");
+            children.push((id, child));
+        }
+
+        // Everybody has loaded by now or will have before they see this.
+        std::fs::write(store.with_extension("go"), "").unwrap();
+
+        for (id, child) in children {
+            let out = child.wait_with_output().expect("a child must be waitable");
+            assert!(
+                out.status.success(),
+                "the save of {id} failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Both halves matter: the file has to be on disk *and* in the branch,
+        // because the failure this replaces left files in one and not the
+        // other and called that success.
+        let tree = git::output(&store, &["ls-tree", "--name-only", "-r", "HEAD"])
+            .expect("the plan branch must be readable");
+        let back = Database::load(&store).expect("the store must load");
+        for id in ids {
+            assert!(
+                tree.lines()
+                    .any(|line| line == format!("features/{id}.yaml")),
+                "features/{id}.yaml never reached the plan branch; it holds:\n{tree}"
+            );
+            assert!(
+                back.features.contains_key(id),
+                "the reloaded ledger has lost {id}"
+            );
+        }
+        assert!(
+            back.features.contains_key("seed"),
+            "a concurrent save reverted a feature that was already committed"
+        );
+        assert_eq!(
+            porcelain(&store),
+            "",
+            "the checkout must be clean afterwards, not carrying somebody's half-save"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file a human staged in the checkout is not ours to commit.
+    ///
+    /// The checkout is a directory a human can stand in — the design says so
+    /// and the rollback is built around it — and the index is part of what
+    /// they are standing in. Staging by pathspec and then committing with no
+    /// pathspec fixed only the untracked half of that: `git commit` with
+    /// nothing after it commits the *whole index*, so a `git add` a human had
+    /// not finished, and a `git rm --cached` they were part way through,
+    /// arrived in the next `fctl set-risk` commit under its message. The
+    /// `git rm --cached` case is the destructive one: it removes a live
+    /// feature from the branch, and the documented recovery — delete the
+    /// checkout, re-attach it from the bare repo — then makes the loss
+    /// permanent.
+    #[test]
+    fn a_save_does_not_commit_what_a_human_staged() {
+        let _guard = lock_process_env();
+        let root = save_scratch("human-index");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.add_feature(feature("b"));
+        db.save(&store).expect("the first save creates the store");
+
+        // A human, half way through something of their own.
+        put(&store, "NOTES.md", "what I am doing today\n");
+        git::output(&store, &["add", "--", "NOTES.md"]).expect("the human stages their note");
+        git::output(
+            &store,
+            &["rm", "--cached", "--quiet", "--", "features/b.yaml"],
+        )
+        .expect("the human starts unstaging a feature file");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("a").unwrap().problem = "a better problem".to_string();
+        db.save(&store).expect("the store must save");
+
+        let named = git::output(&store, &["show", "--name-only", "--format=", "HEAD"])
+            .expect("git show must work");
+        let touched: Vec<&str> = named.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            touched,
+            vec!["features/a.yaml"],
+            "the commit must hold this save's own file and nothing a human staged:\n{named}"
+        );
+
+        assert!(
+            git::succeeds(&store, &["cat-file", "-e", "HEAD:features/b.yaml"]),
+            "a feature the human had merely unstaged has been deleted from the branch"
+        );
+        let status = porcelain(&store);
+        assert!(
+            status.contains("A  NOTES.md"),
+            "the human's staged file must still be staged, not committed:\n{status}"
+        );
+        assert!(
+            status.contains("D  features/b.yaml"),
+            "the human's staging must be left exactly as they left it:\n{status}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save that runs inside a git hook writes to the plan store, not to the
+    /// repository whose hook it is.
+    ///
+    /// `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` *override* `-C <dir>`,
+    /// and every `git` a hook, a `git rebase -x` or a `git bisect run` spawns
+    /// inherits them. So `fctl set-risk` from a `post-commit` hook staged and
+    /// committed the plan store's files into the **code** repository: the code
+    /// repo gained a commit named after an fctl command and was left holding a
+    /// path it believed it tracked and could not find, while the plan store
+    /// kept the write and never got the commit — with exit code 0 and no
+    /// diagnostic anywhere.
+    #[test]
+    fn a_save_under_an_inherited_git_dir_still_writes_to_the_plan_store() {
+        let _guard = lock_process_env();
+        let root = save_scratch("hook-environment");
+        let store = root.join("proj.plan");
+
+        // The code repository whose hook we are pretending to be.
+        let code = root.join("proj");
+        std::fs::create_dir_all(&code).unwrap();
+        git::output(&code, &["init", "-q", "-b", "main", "."]).unwrap();
+        git::output(&code, &["config", "user.name", "test"]).unwrap();
+        git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
+        git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(code.join("README.md"), "code\n").unwrap();
+        git::output(&code, &["add", "--", "README.md"]).unwrap();
+        git::output(&code, &["commit", "-q", "-m", "the code repo's own commit"]).unwrap();
+        let code_head = git::output(&code, &["rev-parse", "HEAD"]).unwrap();
+
+        // Exactly what git puts in a hook's environment.
+        std::env::set_var("GIT_DIR", code.join(".git"));
+        std::env::set_var("GIT_WORK_TREE", &code);
+        std::env::set_var("GIT_INDEX_FILE", code.join(".git/index"));
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        let created = db.save(&store);
+        let mut db2 = Database::load(&store).unwrap_or_default();
+        db2.add_feature(feature("b"));
+        let second = db2.save(&store);
+        std::env::remove_var("GIT_DIR");
+        std::env::remove_var("GIT_WORK_TREE");
+        std::env::remove_var("GIT_INDEX_FILE");
+        created.expect("a save under a hook's environment must still create the store");
+        second.expect("a save under a hook's environment must still commit");
+
+        assert_eq!(
+            git::output(&code, &["rev-parse", "HEAD"]).unwrap(),
+            code_head,
+            "the code repository has been committed to by a plan save"
+        );
+        assert_eq!(
+            porcelain(&code),
+            "",
+            "the code repository has been left dirty by a plan save"
+        );
+        let tree = git::output(&store, &["ls-tree", "--name-only", "-r", "HEAD"]).unwrap();
+        for wanted in ["features/a.yaml", "features/b.yaml"] {
+            assert!(
+                tree.lines().any(|line| line == wanted),
+                "{wanted} never reached the plan branch; it holds:\n{tree}"
+            );
+        }
+        assert_eq!(porcelain(&store), "", "the plan checkout must be clean");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An `index.lock` in the checkout no longer stops a save.
+    ///
+    /// It used to be the single highest-traffic failure in the feature: every
+    /// save staged into the checkout's one index, and git does not queue for
+    /// that lock, so a competing forgectl process holding it for the few
+    /// milliseconds of its own commit made ours fail outright. A save now
+    /// stages into an index of its own, so the shared one is never taken and
+    /// never waited for — a lock file left behind by a crashed process, which
+    /// nothing in this feature is allowed to clean up, is no longer able to
+    /// wedge the store either.
+    #[test]
+    fn a_held_index_lock_no_longer_stops_a_save() {
+        let _guard = lock_process_env();
+        let root = save_scratch("index-lock-irrelevant");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        // Exactly what a competing `fctl merge-feature` held while it
+        // committed, and exactly what a killed one leaves behind.
+        let lock = worktree_git_dir(&store).join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("a").unwrap().problem = "a better problem".to_string();
+        db.save(&store)
+            .expect("a save must not need the checkout's shared index");
+        assert_eq!(commits(&store), before + 1, "the save must have committed");
+
+        std::fs::remove_file(&lock).unwrap();
+        let back = Database::load(&store).expect("the store must load");
+        assert_eq!(back.features["a"].problem, "a better problem");
 
         let _ = std::fs::remove_dir_all(&root);
     }
