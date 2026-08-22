@@ -15,8 +15,21 @@
 //! corner case to be waved at. There is **no lock**: `plan-write-lock` is a
 //! specced sibling feature (risk 4, depends on this one) and it owns the flock
 //! held across mutate-and-commit, waiting rather than failing, and stale-lock
-//! recovery. What is here instead is four guards, each closing a different
-//! window, and it is worth being precise about where they end.
+//! recovery.
+//!
+//! What is here instead rests on one decision, and every guarantee below is a
+//! consequence of it: **a commit's content comes from the projection this save
+//! rendered, never from the working tree.** Each written file's blob is hashed
+//! out of the temporary this process wrote and nobody else can name (see
+//! [`hash_staged`]) and reaches the index through `update-index --cacheinfo`,
+//! so no `git add` ever reads the checkout. That one change retires a whole
+//! family of failures at once, because while the commit was `git add -A --
+//! <path>` every race in a shared directory was also a race in the published
+//! history: a losing save committed the winner's bytes under its own subject,
+//! and a winning save died outright with "pathspec did not match any files"
+//! when a loser's undo removed the file between its `rename` and its stage.
+//!
+//! On top of that there are four guards, each closing a different window.
 //!
 //! 1. **Plan files, at read time.** [`Inspection::of`] re-reads every path the
 //!    save means to touch and compares it against the bytes this database
@@ -24,19 +37,24 @@
 //!    were about to create — is *contested*: it is left alone, named in the
 //!    error, and the entities nobody was contending for are still saved. This
 //!    is the per-entity replacement for the old whole-store `(mtime, len)`
-//!    stamp.
+//!    stamp, and it is also what keeps a save from writing over a human's
+//!    uncommitted edit in the checkout.
 //! 2. **Plan files, at write time.** The check above is a check-then-act on
 //!    its own: three concurrent `fctl set-handoff x` processes measured out as
 //!    two clean successes, two commits, two different values for one field and
 //!    not a word to anybody. So [`still_as_inspected`] re-asks the same
 //!    question immediately before each `rename`, with the temporary already
-//!    written and flushed, and a save that has been overtaken refuses into the
-//!    ordinary rollback.
-//! 3. **The commit.** [`record_one_commit`] stages into an index of this
-//!    save's own and publishes with an exact compare-and-swap on the branch
-//!    tip; [`commit`] rebuilds on a tip that moved. Nothing about another
-//!    process's work can be swept into our tree, and nothing of ours can
-//!    silently replace a commit that has landed.
+//!    written and flushed, and a save that has been overtaken refuses.
+//! 3. **The branch, which is the arbiter.** [`record_one_commit`] publishes
+//!    with an exact compare-and-swap on the tip it built on, and before every
+//!    rebuild [`taken_from_us`] asks whether the branch's blob for any path
+//!    this save is writing has moved since the save began. A tip that moved
+//!    without touching our paths is somebody else's entity and we rebuild on
+//!    it; a tip that changed a path we are writing is a genuine conflict and
+//!    the save is **refused by name**, with the retryable exit code, its
+//!    mutation still in the caller's hands. Nothing this save does can replace
+//!    a commit that has landed, and nothing it is asked to do can be lost
+//!    without somebody being told.
 //! 4. **The sidecars.** `derived.json` and `local.json` are merged entry by
 //!    entry against what is on disk, published with the same compare-and-swap,
 //!    and then **read back**: an entry this process wrote that has since gone
@@ -45,43 +63,63 @@
 //!    guard a sync, a claim or any other empty-change-set save gets, because
 //!    those return before guards 1 to 3 ever run.
 //!
+//! ## Why the disk is written before the branch
+//!
+//! The checkout is what every `load` reads, so the two have to be kept in
+//! agreement, and the order they are written in decides what a crash and a
+//! concurrent reader see. This save writes the files first and publishes the
+//! commit second, which means the checkout is never *behind* the branch for a
+//! path this save touched. Two things follow, and both are why the reverse
+//! order — publish, then materialise the checkout from the new tip — was not
+//! taken: a process killed between the two would leave a checkout reading as
+//! the old value while the branch held the new one, with every later load
+//! believing the checkout; and any concurrent save whose conflict check ran
+//! inside that same gap would see a file still matching its baseline and
+//! conclude, correctly by every test available to it, that nobody had touched
+//! the entity.
+//!
+//! A save that stops after writing therefore owes an undo, and [`reconcile`]
+//! is careful about how much of one it is entitled to. It touches only the
+//! paths this save actually *published* — not the ones it merely intended,
+//! which is how an undo used to revert a file the save had been refused before
+//! it ever wrote it — and it decides what belongs on each of them by asking
+//! the branch rather than by comparing the file against what we projected.
+//! That comparison is what could not work: two agents running the same command
+//! project identical bytes, so "the file still holds what I wrote" is equally
+//! true of the winner's file, and 28 stores in 30 ended with the checkout
+//! permanently disagreeing with `refs/heads/plan`.
+//!
 //! ## The residual
 //!
 //! Guards 2 and 4 are built out of a re-read and a `rename`, and POSIX has no
 //! conditional rename, so each leaves a window of exactly one syscall: two
 //! processes can both re-read, both see what they expect, and both rename.
-//! Being one syscall wide is *not* the same as being rare, and this is the
-//! part that is easy to get wrong by reasoning instead of measuring — short
-//! processes started together run the same code at the same speed and arrive
-//! at the check in phase, so ten of them hit that window most of the time
-//! rather than almost never.
+//! Being one syscall wide is *not* the same as being rare — short processes
+//! started together run the same code at the same speed and arrive at the
+//! check in phase.
 //!
-//! Guard 4 answers that with the read-back, which does not care about the
-//! interleaving because it happens afterwards; with ten concurrent writers it
-//! took the measured loss from nine in ten to none in four hundred. **Guard 2
-//! has no equivalent**, because a plan file's write is followed by a commit
-//! and there is no "put it back" that is safe to do behind a commit that may
-//! already have landed. So when two saves of the *same entity* both pass the
-//! write-time check within that one syscall, the loser's mutation is gone and
-//! both processes report success.
+//! What that costs is now bounded, and the bound is the point. Guard 4 answers
+//! it with the read-back. For plan files, both writers go on to guard 3, where
+//! the branch decides: one publishes and the other is refused by name and
+//! reconciled to what the branch holds. So the surviving cost of that window
+//! is a *refusal a re-run fixes*, not a lost mutation and not a checkout that
+//! disagrees with its branch — which is the guarantee the whole-store stamp
+//! this replaced used to give, restored at per-entity granularity.
 //!
-//! It is bounded in what it can cost: the branch and the checkout still agree
-//! afterwards, because the commit stages the file as it is *on disk* rather
-//! than from the in-memory projection — which is deliberate, and is why the
-//! loser's commit carries the winner's bytes under the loser's subject rather
-//! than reverting the winner. Nothing is left in a state nothing reconciles;
-//! what is lost is one command's change, and the evidence that it was ever
-//! asked for.
+//! Two residuals are honestly still here. A save that stops for a reason of
+//! its own — a full disk, an unwritable repository — while another process is
+//! inside that one-syscall window on the same path can put back what it found
+//! over bytes that process is about to commit; [`reconcile`] leaves the file
+//! alone whenever it has evidence of a contender, but a `Failed` save with no
+//! such evidence has nothing to go on. And two writers of the same *sidecar
+//! entry* settle on the last one to write, which is the granularity that file
+//! has always offered and is not a defect.
 //!
-//! Two writers of the same *sidecar entry* are a separate matter and are not a
-//! defect: they settle on the last one to write, which is the granularity that
-//! file has always offered.
-//!
-//! **`plan-write-lock` is what closes both.** Not a wider retry, not a longer
-//! backoff, and not a lock improvised here: mutual exclusion held across
-//! mutate-and-commit is the only thing that makes "the bytes I checked are the
-//! bytes I replace" true rather than very probable, and that feature exists,
-//! is specced, and names this feature as its dependency.
+//! **`plan-write-lock` is what closes the rest.** Not a wider retry, not a
+//! longer backoff, and not a lock improvised here: mutual exclusion held
+//! across mutate-and-commit is the only thing that makes "the bytes I checked
+//! are the bytes I replace" true rather than very probable, and that feature
+//! exists, is specced, and names this feature as its dependency.
 
 pub mod git;
 pub mod paths;
@@ -354,14 +392,22 @@ fn absolutize(path: &Path) -> Result<PathBuf, String> {
 /// store's own state the reason"**:
 ///
 /// - [`Refused`](Self::Refused) — another writer got to these entities first,
-///   or the checkout was restored underneath us. Nothing is wrong with the
-///   store, nothing was written over, and the same command run again reads
-///   the newer state and applies cleanly. Every message on this path ends by
-///   saying so out loud.
+///   the plan branch moved under a path this save was writing, this save was
+///   still rebuilding its commit when it ran out of attempts, or the checkout
+///   was restored underneath us. Nothing is wrong with the store, nothing was
+///   written over, and the same command run again reads the newer state and
+///   applies cleanly. Every message on this path ends by saying so out loud.
 /// - [`Failed`](Self::Failed) — the store is at a format this build must not
 ///   write, its path is occupied by something that is not a plan, `local.json`
-///   will not parse, git would not commit, the disk said no. Re-running
-///   changes nothing until a human does something first.
+///   will not parse, the repository will not write an object or a tree, the
+///   disk said no. Re-running changes nothing until a human does something
+///   first.
+///
+/// Contention on the branch tip belongs on the **first** list and used to be
+/// on the second, which was not a naming quibble: 23 saves in 2,841 exhausted
+/// their rebuilds and reported a code documented as "re-running the command
+/// changes nothing", so a caller obeying that documentation did not retry and
+/// the mutation was gone. If a re-run is the remedy, the code has to say so.
 ///
 /// Defaults to [`Saved`](Self::Saved) so that a database nobody has saved yet
 /// does not read as a failure.
@@ -400,9 +446,16 @@ pub const EXIT_SAVE_REFUSED: i32 = 4;
 
 /// Exit code for a mutation that **failed**: the store is at a plan format
 /// this build must not write, its path is occupied by something that is not a
-/// plan, `local.json` will not parse, git would not commit, or the disk said
-/// no. Re-running the command changes nothing until a human does something
-/// first. See [`EXIT_SAVE_REFUSED`] for why these two numbers.
+/// plan, `local.json` will not parse, the plan repository will not write an
+/// object, a tree or its own index, or the disk said no. Re-running the
+/// command changes nothing until a human does something first. See
+/// [`EXIT_SAVE_REFUSED`] for why these two numbers.
+///
+/// Nothing about *contention* reaches this code. A branch tip that moved, a
+/// rebuild budget spent riding out other people's commits, a path another
+/// process took between the check and the `rename` — every one of those is a
+/// race that a second attempt settles, and every one of them is
+/// [`EXIT_SAVE_REFUSED`].
 pub const EXIT_SAVE_FAILED: i32 = 5;
 
 impl SaveOutcome {
@@ -431,6 +484,20 @@ impl SaveOutcome {
 struct Failure {
     outcome: SaveOutcome,
     message: String,
+    /// The paths another forgectl or workctl process was demonstrably writing
+    /// at the moment this save stopped.
+    ///
+    /// Empty for every failure that is nobody's fault but ours — a full disk,
+    /// a repository we cannot write, a store at a format we must not touch.
+    /// Non-empty only where the *evidence* of a contender is in hand: a path
+    /// that changed between the conflict check and the `rename` a microsecond
+    /// later, or one the plan branch gained a new blob for while we were
+    /// building our commit. [`reconcile`] uses it for one decision and one
+    /// only — whether undoing our own write to that entity would be undoing
+    /// somebody else's — because with two saves projecting *identical* bytes
+    /// there is nothing in the file itself that tells the two apart. See
+    /// [`reconcile`]'s third arm.
+    contended: Vec<PathBuf>,
 }
 
 impl Failure {
@@ -439,6 +506,18 @@ impl Failure {
         Failure {
             outcome: SaveOutcome::Refused,
             message: message.into(),
+            contended: Vec::new(),
+        }
+    }
+
+    /// Somebody else got here first, and these are the paths they were on.
+    /// Same disposition as [`refused`](Self::refused) — re-running is the
+    /// whole fix — with the evidence attached.
+    fn contended(message: impl Into<String>, paths: Vec<PathBuf>) -> Self {
+        Failure {
+            outcome: SaveOutcome::Refused,
+            message: message.into(),
+            contended: paths,
         }
     }
 
@@ -448,6 +527,7 @@ impl Failure {
         Failure {
             outcome: SaveOutcome::Failed,
             message: message.into(),
+            contended: Vec::new(),
         }
     }
 }
@@ -882,8 +962,8 @@ const STORE_FLAG: &str = "--db";
 ///    re-read is the per-entity replacement for the old whole-file
 ///    `(mtime, length)` stamp, and it is finer: another process rewriting
 ///    feature X does not stop us saving our change to feature Y. The same
-///    pass records what each path held, because that is what a rollback has
-///    to put back.
+///    pass records what each path held, because that is what an undo has to
+///    put back.
 /// 5. **short-circuit an empty change set** — after the sidecars, which is
 ///    where a sync's work actually goes — with no git subprocess of any kind.
 ///    That path never reaches step 4, so its concurrency guard is
@@ -985,8 +1065,17 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // supposed to protect. Nothing in a release build reads this.
     pause_for_tests(PAUSE_BEFORE_WRITING);
 
-    if let Err(failure) = write_and_commit(store, db, &change, &desired, &before, state) {
-        return Err(rollback(store, &change, &desired, &before, state, failure));
+    // What actually reached the disk, filled in as it lands. A save that
+    // stops half way through is entitled to undo *this* and nothing else —
+    // the file it never got to is not its to put back, however sure it is
+    // about what used to be in it. See [`reconcile`].
+    let mut published = Published::default();
+    if let Err(failure) =
+        write_and_commit(store, db, &change, &desired, &before, state, &mut published)
+    {
+        return Err(reconcile(
+            store, &published, &desired, &before, state, failure,
+        ));
     }
 
     if before.contested.is_empty() {
@@ -1013,6 +1102,20 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
 /// — it exits 128. That one is gone: a save stages into an index of its own
 /// (see [`TemporaryIndex`]) and rebuilds its commit when the branch moves, so
 /// concurrency now delays a save rather than failing it.
+///
+/// The order — disk, then sidecars, then the branch — is not an accident of
+/// how it was written, and it is worth stating because the obvious
+/// alternative is defensible right up until you count the windows. Publishing
+/// the commit *first* and then materialising the checkout from it would leave
+/// two states nothing recovers from: a process killed in between leaves a
+/// checkout that reads as the old value while the branch holds the new one,
+/// and every later load believes the checkout — and, worse, any concurrent
+/// save whose conflict check runs inside that same gap sees a file that still
+/// matches its baseline and concludes, correctly by every test available to
+/// it, that nobody has touched the entity. Writing the disk first inverts
+/// both: the checkout is never *behind* the branch for a path this save
+/// touched, so a crash costs a commit rather than a mutation, and a
+/// contender's very first read tells it the truth.
 fn write_and_commit(
     store: &Path,
     db: &Database,
@@ -1020,14 +1123,60 @@ fn write_and_commit(
     desired: &BTreeMap<PathBuf, String>,
     before: &Inspection,
     state: &mut StoreState,
+    published: &mut Published,
 ) -> Result<(), Failure> {
     // The one step that can refuse rather than fail is the projection: its
     // last act before each `rename` is to re-ask the question the inspection
     // asked, and somebody else having answered it differently in the meantime
     // is not a broken store. Everything after it — the sidecars, git — fails.
-    change.apply(store, desired, before, state)?;
+    change.apply(store, desired, before, state, published)?;
     sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed)?;
-    commit(store, change).map_err(Failure::failed)
+    // A test-only stop between the write and the commit, so that a test can
+    // put another process's *commit* of the same entity exactly here.
+    pause_for_tests(PAUSE_BEFORE_COMMITTING);
+    commit(store, published, desired, before)
+}
+
+/// Exactly what this save put into the checkout, and the git object for each
+/// of it.
+///
+/// Two jobs, and they are the two halves of what went wrong before it
+/// existed.
+///
+/// It is the **content of the commit**. The blob for every written path is
+/// hashed out of the temporary this save wrote and nobody else can name, so
+/// what gets committed is what the projection said, full stop. Staging from
+/// the working tree instead — `git add -A -- <path>`, which is how this
+/// started — makes the commit's content whatever happens to be on disk at the
+/// instant `git add` runs, so every race in a shared checkout became a race
+/// in the published history: a loser's commit carrying the winner's bytes
+/// under the loser's subject, and a winner's `git add` dying outright with
+/// "pathspec did not match any files" because somebody's undo had deleted the
+/// file between its write and its stage.
+///
+/// It is also the **extent of the undo**. `Changes` says what a save intended;
+/// this says what it actually did, and only what it actually did may be put
+/// back. A rollback driven from the intention reverted files this save had
+/// been refused before it ever wrote them — which, when two saves project
+/// identical bytes, is precisely the winner's file.
+#[derive(Debug, Default)]
+struct Published {
+    /// Store-relative path and the blob id of the bytes this save published
+    /// there, in the order they landed.
+    writes: Vec<(PathBuf, String)>,
+    /// Store-relative paths this save removed from the checkout.
+    deletes: Vec<PathBuf>,
+}
+
+impl Published {
+    /// Every path this save actually touched, writes first, in a stable
+    /// order.
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.writes
+            .iter()
+            .map(|(path, _)| path)
+            .chain(self.deletes.iter())
+    }
 }
 
 /// The paths one save intends to touch, and nothing about their contents.
@@ -1111,34 +1260,94 @@ impl Changes {
     /// of them, so a single failed commit silently dropped every plan mutation
     /// for the rest of the run.
     ///
-    /// Adopting per path is only truthful because the rollback undoes both
-    /// halves together — see [`rollback`], which restores the file *and* the
-    /// baseline entry for every path this save touched.
+    /// Adopting per path is only truthful because the undo puts both halves
+    /// back together — see [`reconcile`], which restores the baseline entry
+    /// for every path this save published as well as the file.
     fn apply(
         &self,
         store: &Path,
         desired: &BTreeMap<PathBuf, String>,
         before: &Inspection,
         state: &mut StoreState,
+        published: &mut Published,
+    ) -> Result<(), Failure> {
+        // Every temporary this save creates, published or not. Whatever is
+        // still here at the end is one the publish never reached, and it is
+        // ours to remove — a `rename` leaves nothing behind at the old name,
+        // and the name carries this process's pid and a per-call counter (see
+        // `temporary_for`), so nothing else can be under it.
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let outcome = self.publish(store, desired, before, state, published, &mut staged);
+        for (_, temporary) in &staged {
+            let _ = std::fs::remove_file(temporary);
+        }
+        outcome
+    }
+
+    /// [`apply`](Self::apply) itself, with the temporaries left for the caller
+    /// to clean up on every path out.
+    ///
+    /// The three phases are ordered by what each one costs if it is wrong:
+    ///
+    /// 1. **Stage and hash, touching nothing anyone can see.** Every write
+    ///    goes into a temporary beside its target and every temporary is
+    ///    hashed into the object store in one `hash-object`. Doing the hashing
+    ///    here — from a file only this process knows the name of — is what
+    ///    makes the commit's content *this save's projection* rather than
+    ///    whatever the checkout happens to hold when git is next asked. It is
+    ///    also free: the bytes are already on the platter because they had to
+    ///    be flushed anyway.
+    /// 2. **Ask about every path before publishing any of them.** A save that
+    ///    is going to be overtaken is overwhelmingly likely to find out here,
+    ///    before it has written a single visible byte — which is the state
+    ///    with nothing to undo, and therefore the state in which it cannot
+    ///    undo somebody else's work by mistake. An archive move is the case
+    ///    that makes this worth a whole extra pass: it is a write and a
+    ///    delete, and the old order published the write and only then
+    ///    discovered that the winner had already taken the delete.
+    /// 3. **Publish**, re-asking the same question one syscall before each
+    ///    `rename` and each `remove_file`, because phase 2 is a check-then-act
+    ///    on its own.
+    fn publish(
+        &self,
+        store: &Path,
+        desired: &BTreeMap<PathBuf, String>,
+        before: &Inspection,
+        state: &mut StoreState,
+        published: &mut Published,
+        staged: &mut Vec<(PathBuf, PathBuf)>,
     ) -> Result<(), Failure> {
         for relative in &self.writes {
             let text = desired
                 .get(relative)
                 .expect("every write comes from the projection it is diffed against");
             let path = store.join(relative);
-            // Order matters and is the whole of the narrowing: the temporary
-            // is written and flushed *first*, so that the only thing left
-            // between the re-check and the publish is the `rename` itself.
-            // Staging after the re-check would put a file creation, a write
-            // and an `fsync` — milliseconds — back inside the window this
-            // exists to close.
-            let staged = stage_atomically(&path, text).map_err(Failure::failed)?;
-            if let Err(taken) = still_as_inspected(&path, before.prior.get(relative)) {
-                let _ = std::fs::remove_file(&staged);
-                return Err(Failure::refused(taken));
-            }
-            publish_staged(&staged, &path).map_err(Failure::failed)?;
+            // The temporary is written and flushed *first*, so that the only
+            // thing left between the re-check below and the publish is the
+            // `rename` itself. Staging after the re-check would put a file
+            // creation, a write and an `fsync` — milliseconds — back inside
+            // the window that check exists to close.
+            let temporary = stage_atomically(&path, text).map_err(Failure::failed)?;
+            staged.push((relative.clone(), temporary));
+        }
+        let blobs = hash_staged(store, staged).map_err(Failure::failed)?;
+
+        for relative in self.touched() {
+            let path = store.join(relative);
+            still_as_inspected(&path, before.prior.get(relative))
+                .map_err(|taken| Failure::contended(taken, vec![relative.clone()]))?;
+        }
+
+        for ((relative, temporary), blob) in staged.iter().zip(blobs) {
+            let path = store.join(relative);
+            still_as_inspected(&path, before.prior.get(relative))
+                .map_err(|taken| Failure::contended(taken, vec![relative.clone()]))?;
+            publish_staged(temporary, &path).map_err(Failure::failed)?;
+            let text = desired
+                .get(relative)
+                .expect("every write comes from the projection it is diffed against");
             state.baseline.insert(relative.clone(), text.clone());
+            published.writes.push((relative.clone(), blob));
         }
         for relative in &self.deletes {
             let path = store.join(relative);
@@ -1147,7 +1356,8 @@ impl Changes {
             // that are still recoverable from the branch, and a delete that
             // loses it takes away a file whose *new* content nobody has seen
             // yet.
-            still_as_inspected(&path, before.prior.get(relative)).map_err(Failure::refused)?;
+            still_as_inspected(&path, before.prior.get(relative))
+                .map_err(|taken| Failure::contended(taken, vec![relative.clone()]))?;
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 // Somebody removing the file we were going to remove has
@@ -1162,9 +1372,76 @@ impl Changes {
                 }
             }
             state.baseline.remove(relative);
+            published.deletes.push(relative.clone());
         }
         Ok(())
     }
+}
+
+/// The mode every plan file is committed with. They are ordinary, non-executable
+/// text files and nothing in the store creates any other kind.
+const PLAN_FILE_MODE: &str = "100644";
+
+/// Write each staged temporary into the plan repository's object store and
+/// hand back its blob id, in the order they were staged.
+///
+/// One `hash-object` for the whole set, and it is deliberately the *temporary*
+/// that is hashed rather than the published file: the temporary's name carries
+/// this process's pid and a per-call counter, so no other writer can be inside
+/// it, and hashing it before the `rename` puts the commit's content beyond the
+/// reach of anything another process does to the checkout afterwards. That is
+/// the whole point — the alternative, `git add` reading the working tree at
+/// commit time, is what let a losing save commit the winner's bytes under its
+/// own subject, and what made a winner's stage fail outright when a loser's
+/// undo removed the file underneath it.
+///
+/// `--no-filters` because a blob must be exactly the bytes the projection
+/// rendered. An `autocrlf` or a `text=auto` attribute inherited from a human's
+/// configuration would otherwise be free to rewrite the ledger's line endings
+/// on the way into git and back out again, which is a very quiet way to make
+/// every plan file read as modified for ever.
+///
+/// Blobs written here for a save that then refuses are unreferenced objects,
+/// which cost nothing and are collected in the ordinary way: nothing reads an
+/// object no tree points at.
+fn hash_staged(store: &Path, staged: &[(PathBuf, PathBuf)]) -> Result<Vec<String>, String> {
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["hash-object", "-w", "--no-filters", "--"];
+    let names: Vec<&str> = staged
+        .iter()
+        .map(|(_, temporary)| git::arg(temporary))
+        .collect::<Result<_, _>>()?;
+    args.extend(names);
+
+    let written = git::output(store, &args)?;
+    let blobs: Vec<String> = written
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if blobs.len() != staged.len() {
+        return Err(format!(
+            "git hash-object answered for {} of the {} files this save wrote, so the commit \
+             it would build is not the change that was asked for. Nothing has been \
+             committed. git said:\n{}",
+            blobs.len(),
+            staged.len(),
+            written
+        ));
+    }
+    if let Some(odd) = blobs
+        .iter()
+        .find(|blob| blob.is_empty() || !blob.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(format!(
+            "git hash-object answered with {odd:?}, which is not an object id, so this save \
+             cannot tell what it would be committing. Nothing has been committed."
+        ));
+    }
+    Ok(blobs)
 }
 
 /// The entity a store-relative path belongs to: the directory that says what
@@ -1210,8 +1487,9 @@ struct Inspection {
     /// What each touched path held on disk before this save, `None` for one
     /// that was not there.
     ///
-    /// This — not `HEAD`, not the projection — is what a rollback puts back.
-    /// See [`rollback`] for why the distinction is worth a field.
+    /// This — not `HEAD`, not the projection — is what an undo puts back when
+    /// the branch has not moved. See [`reconcile`] for why the distinction is
+    /// worth a field.
     prior: BTreeMap<PathBuf, Option<String>>,
     /// The paths another process has moved underneath us, and how. A
     /// `BTreeMap` so a refusal names them in a stable order.
@@ -1234,6 +1512,15 @@ struct Inspection {
     /// change set that is empty (every sync, every claim) returns long before
     /// this runs, so no read-only invocation pays for it.
     branch: BTreeMap<PathBuf, String>,
+    /// The commit [`branch`](Self::branch) was read at, and the commit this
+    /// save's own commit will name as its parent.
+    ///
+    /// Read here rather than at commit time so that the blobs and the tip
+    /// cannot describe two different moments — a `ls-tree HEAD` straddling
+    /// somebody else's `update-ref` would answer for a tree this save never
+    /// compared against, which is the one thing the contention check must not
+    /// be built on.
+    tip: Option<Tip>,
 }
 
 impl Inspection {
@@ -1296,11 +1583,16 @@ impl Inspection {
             }
             prior.insert(relative.clone(), current);
         }
-        let branch = branch_blobs(store, change.touched());
+        let tip = branch_tip(store);
+        let branch = match &tip {
+            Some(tip) => branch_blobs(store, &tip.commit, change.touched()),
+            None => BTreeMap::new(),
+        };
         Inspection {
             prior,
             contested,
             branch,
+            tip,
         }
     }
 
@@ -1452,8 +1744,8 @@ fn still_as_inspected(path: &Path, expected: Option<&Option<String>>) -> Result<
     Err(format!(
         "{} was written by another forgectl or workctl process in the moment between \
          this save's conflict check and its own write, so writing it now would discard \
-         that work with no record that it ever happened. Nothing of this command's \
-         change has been kept — re-run this command.",
+         that work with no record that it ever happened. This command's change has not \
+         been applied — re-run this command.",
         path.display()
     ))
 }
@@ -1505,7 +1797,8 @@ fn temporary_for(path: &Path) -> Result<PathBuf, String> {
 /// contention this store sees — `workctl loop` drives a handful of forgectl
 /// children at once, not a dozen — and it terminates on its own even if a
 /// machine somehow keeps one save starved, because what it ends in is an
-/// honest failure and a rollback rather than a lost mutation.
+/// honest *refusal* — the retryable kind, see [`commit`] — and an undo,
+/// rather than a lost mutation.
 const COMMIT_ATTEMPTS: usize = 16;
 
 /// The plan branch as one save found it: the commit it points at, and the tree
@@ -1516,6 +1809,7 @@ const COMMIT_ATTEMPTS: usize = 16;
 /// nothing to commit" and the commit is what the ref update is checked
 /// against. Two separate reads could straddle somebody else's commit and
 /// answer for two different tips.
+#[derive(Debug, Clone)]
 struct Tip {
     commit: String,
     tree: String,
@@ -1572,13 +1866,14 @@ fn branch_tip(store: &Path) -> Option<Tip> {
 /// and never writing over a commit that has landed.
 fn branch_blobs<'a>(
     store: &Path,
+    revision: &str,
     paths: impl Iterator<Item = &'a PathBuf>,
 ) -> BTreeMap<PathBuf, String> {
     let specs: Vec<&str> = paths.filter_map(|path| git::arg(path).ok()).collect();
     if specs.is_empty() {
         return BTreeMap::new();
     }
-    let mut args = vec!["ls-tree", "-z", "HEAD", "--"];
+    let mut args = vec!["ls-tree", "-z", revision, "--"];
     args.extend(specs);
     let read = git::run(store, &args);
     if !read.ok {
@@ -1603,9 +1898,9 @@ fn branch_blobs<'a>(
 /// YAML and the loader `read_to_string`s it, refusing the store outright
 /// otherwise — so going through git's stdout as a `String` cannot mangle
 /// anything that this store put on the branch in the first place.
-fn branch_content(store: &Path, relative: &Path) -> Option<String> {
+fn branch_content(store: &Path, revision: &str, relative: &Path) -> Option<String> {
     let spec = git::arg(relative).ok()?;
-    let read = git::run(store, &["cat-file", "blob", &format!("HEAD:{spec}")]);
+    let read = git::run(store, &["cat-file", "blob", &format!("{revision}:{spec}")]);
     read.ok.then_some(read.stdout)
 }
 
@@ -1693,36 +1988,40 @@ enum Recorded {
     /// A commit was made and the branch now points at it.
     Commit,
     /// There was nothing left to record: the tree this save wanted is the tree
-    /// the branch already has. A human committing our exact change from inside
-    /// the checkout between our write and our stage is the live case, and it
-    /// must read as success rather than as a failed commit.
+    /// the branch already has, so committing would produce an empty commit.
+    /// The live case is a checkout that had drifted from the branch — a save
+    /// killed after its write, a file put back by hand — where this save's
+    /// projection turns out to be exactly what the branch was holding all
+    /// along. It must read as success rather than as a failed commit; there is
+    /// nothing a caller could do about it and nothing it would want done.
     Nothing,
 }
 
-/// Stage what changed into an index of this save's own, and record it as
+/// Build this save's commit out of its own projection and record it as
 /// exactly one commit on the tip we read.
 ///
-/// The pathspec is this save's own paths and nothing else. `add -A -- .` was
-/// the obvious spelling and it was the wrong one: the checkout is a directory
-/// a human can stand in, and the design deliberately gives it no `.gitignore`,
-/// so a live vim `.swp`, an `.orig` from a hand-resolved conflict, a page of
-/// working notes and the leftover temporary of a crashed save all sit there as
-/// untracked files. `-A -- .` swept every one of them into a commit whose
-/// subject says `fctl set-risk` — committing a swap file mid-edit, under a
-/// message that names an unrelated command. Staging exactly what we wrote
-/// leaves everything we did not write where its owner put it. See
-/// [`TemporaryIndex`] for the other half of that promise, which is the half
-/// that used to be missing: a pathspec on the `add` means nothing if the
-/// `commit` afterwards publishes the whole index anyway.
+/// **Nothing here reads the working tree.** The blob for every written path
+/// was hashed out of this save's own temporary before it was published (see
+/// [`hash_staged`]), and it reaches the index through `update-index
+/// --cacheinfo`, which is a pure index operation. That is the difference
+/// between a commit that records what this command was asked to do and one
+/// that records whatever was on disk when git got round to looking:
 ///
-/// Writes and deletes go through different commands for one narrow reason:
-/// `git add -A -- <path>` is *fatal* on a pathspec matching neither the index
-/// nor the working tree, and a delete of a plan file git never tracked is
-/// exactly that — a file a human dropped in by hand, or one a previous save
-/// wrote and could not commit. `git rm --cached --ignore-unmatch` stages the
-/// same removal and shrugs at the paths that were never there. Rename
-/// detection is unaffected: git works a rename out from the resulting tree at
-/// diff time, not from how the two halves were staged.
+/// - `git add -A -- <path>` staged the *file*, so two saves racing on one
+///   entity produced a loser's commit carrying the winner's bytes under the
+///   loser's subject — a history that actively misreports what happened, and
+///   the reason a subject can now be trusted to describe its own content.
+/// - `git add -A -- <path>` is also *fatal* on a pathspec that matches
+///   nothing, so a winner whose file was removed between its write and its
+///   stage — by a losing process's undo — died with "pathspec did not match
+///   any files" and created the entity nowhere at all. There is no pathspec
+///   left to miss.
+///
+/// Deletes still go through `update-index --force-remove`, which shrugs at a
+/// path the index never held — a plan file a human dropped in by hand, or one
+/// a previous save wrote and could not commit. Rename detection is unaffected:
+/// git works a rename out from the resulting tree at diff time, not from how
+/// the two halves were staged.
 ///
 /// **Why plumbing rather than `git commit`.** `git commit` reads `HEAD` when
 /// it starts, which is some milliseconds after we seeded our index from the
@@ -1740,38 +2039,36 @@ enum Recorded {
 /// `core.hooksPath` firing on it was a defect in its own right.
 fn record_one_commit(
     store: &Path,
-    writes: &[&str],
-    deletes: &[&str],
+    published: &Published,
     tip: Option<&Tip>,
-) -> Result<Recorded, String> {
-    let index = TemporaryIndex::beside(store)?;
+) -> Result<Recorded, Trouble> {
+    let index = TemporaryIndex::beside(store).map_err(Trouble::Build)?;
     let at = Some(index.path());
 
     // Seeded from the tip we are going to check against, not from `HEAD` by
     // name: if the two ever differed, the commit would be built on one and
     // published against the other.
     if let Some(tip) = tip {
-        git::output_with_index(store, at, &["read-tree", &tip.commit])?;
+        git::output_with_index(store, at, &["read-tree", &tip.commit]).map_err(Trouble::Build)?;
     }
-    if !writes.is_empty() {
-        let mut args = vec!["add", "-A", "--"];
-        args.extend(writes.iter().copied());
-        git::output_with_index(store, at, &args)?;
+    if !published.writes.is_empty() {
+        let mut args = vec!["update-index".to_string(), "--add".to_string()];
+        for (relative, blob) in &published.writes {
+            let name = git::arg(relative).map_err(Trouble::Build)?;
+            args.push("--cacheinfo".to_string());
+            args.push(format!("{PLAN_FILE_MODE},{blob},{name}"));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git::output_with_index(store, at, &args).map_err(Trouble::Build)?;
     }
-    if !deletes.is_empty() {
-        let mut args = vec![
-            "rm",
-            "--cached",
-            "--quiet",
-            "--force",
-            "--ignore-unmatch",
-            "--",
-        ];
-        args.extend(deletes.iter().copied());
-        git::output_with_index(store, at, &args)?;
+    if !published.deletes.is_empty() {
+        let mut args = vec!["update-index", "--force-remove", "--"];
+        let names = pathspec(&published.deletes).map_err(Trouble::Build)?;
+        args.extend(names);
+        git::output_with_index(store, at, &args).map_err(Trouble::Build)?;
     }
 
-    let tree = git::output_with_index(store, at, &["write-tree"])?;
+    let tree = git::output_with_index(store, at, &["write-tree"]).map_err(Trouble::Build)?;
     if tip.is_some_and(|tip| tip.tree == tree) {
         return Ok(Recorded::Nothing);
     }
@@ -1784,14 +2081,14 @@ fn record_one_commit(
         args.push(tip.commit.as_str());
     }
     args.extend(["-m", subject.as_str(), "-m", body.as_str()]);
-    let made = git::output(store, &args)?;
+    let made = git::output(store, &args).map_err(Trouble::Build)?;
 
     // The compare-and-swap. `HEAD` rather than `refs/heads/plan` so that the
     // checkout's own idea of what it is on is the thing that moves, and an
     // empty expected value for the unborn case, which means "this ref must not
     // exist yet". A mismatch here is not an error to report, it is the signal
-    // to rebuild — see [`commit`]. The commit object we just wrote and did not
-    // publish stays in the object store until it is gc'd, unreferenced and
+    // to look again — see [`commit`]. The commit object we just wrote and did
+    // not publish stays in the object store until it is gc'd, unreferenced and
     // harmless: nothing reads a commit that no ref points at, and writing the
     // object before the ref is the only order in which the ref can never point
     // at something that is not there.
@@ -1806,59 +2103,102 @@ fn record_one_commit(
             &made,
             expected,
         ],
-    )?;
+    )
+    .map_err(Trouble::Publish)?;
     Ok(Recorded::Commit)
 }
 
-/// Record this save as exactly one commit, rebuilding it if the branch moves
+/// Which half of [`record_one_commit`] went wrong, because the two want
+/// opposite answers.
+///
+/// [`Build`](Self::Build) is this repository refusing to do arithmetic we
+/// asked it for — an index it cannot write, an object store it cannot add to,
+/// a tree it will not build. Re-running changes nothing until somebody looks
+/// at the machine, so it is a failure and it is reported at once rather than
+/// sixteen times.
+///
+/// [`Publish`](Self::Publish) is the one ref this store contends for. It is
+/// the ordinary shape of two processes finishing at the same moment, it is
+/// resolved by looking again, and calling it a failure is what made a caller
+/// obeying the documented exit codes throw a mutation away. See
+/// [`EXIT_SAVE_REFUSED`].
+#[derive(Debug)]
+enum Trouble {
+    Build(String),
+    Publish(String),
+}
+
+/// Record this save as exactly one commit, looking again if the branch moves
 /// underneath us.
 ///
 /// One attempt is [`record_one_commit`], which is race-free by construction:
-/// its index is private and its ref update is a compare-and-swap against the
-/// tip it built on. What that buys is that a save can *fail* under concurrency
-/// but can never silently publish a tree that drops somebody else's commit.
+/// its index is private, its content is this save's own projection, and its
+/// ref update is a compare-and-swap against the tip it built on. What that
+/// buys is that a save can be *delayed* or *refused* under concurrency but can
+/// never silently publish a tree that drops somebody else's commit.
 ///
-/// The retry is what turns that failure back into a success, and it is the
-/// honest answer to "what is still contended once the index is private". The
-/// answer is: the branch tip, and only the branch tip. Two saves that write
-/// different features no longer meet at `index.lock` — they meet at
-/// `refs/heads/plan`, where git's ref update is a compare-and-swap that
-/// **git does not retry for us**: it waits up to `core.filesRefLockTimeout`
-/// for the lock and then fails outright, and a stale expected value fails
-/// immediately with "cannot lock ref 'HEAD': is at X but expected Y". Without
-/// a retry, one of the two saves loses its mutation for no better reason than
-/// arriving second, which is precisely the loss this whole change exists to
-/// stop.
+/// What is left to decide is what to do when the tip has moved, and there are
+/// exactly two cases. They are told apart by the branch's own blobs for the
+/// paths this save is writing, read once before the save began and read again
+/// now:
 ///
-/// So: rebuild, do not wait. Each attempt re-reads the tip, re-seeds a fresh
-/// index from it and re-stages *our* paths onto it, which merges our change
-/// with whatever landed — there is no three-way merge to get wrong, because
-/// the paths we stage are the only ones we touch. This is not a lock and it is
-/// not mutual exclusion: `plan-write-lock` still owns waiting, timeouts and
-/// stale-lock recovery.
+/// - **The new tip did not touch our paths.** Somebody saved a different
+///   entity. There is nothing to argue about: rebuild the commit on the new
+///   tip — which merges, because the paths we stage are the only ones we
+///   touch — and publish again. Without this a save would lose its mutation
+///   for no better reason than arriving second.
+/// - **The new tip changed a path we are writing.** Another process has
+///   published a change to *this entity* since we read it. Committing now
+///   would replace their change with ours and nothing anywhere would record
+///   that it happened — which is exactly what used to occur: three concurrent
+///   `set-handoff` processes on one feature, thirty-three exits of 0, twenty
+///   commits, thirteen mutations gone. So this is refused, by name, with the
+///   retryable code: the mutation is still in the caller's hands and a re-run
+///   applies it to what the branch now holds.
 ///
-/// A retry happens **only when the tip actually moved**, which is a fact we
-/// check rather than a message we parse. A commit that failed against an
-/// unmoved tip failed for a reason of its own — a full disk, a ref lock held
-/// by something that has stopped, a repository we cannot write — and retrying
-/// that sixteen times would turn a clear report into a slow one.
-fn commit(store: &Path, change: &Changes) -> Result<(), String> {
-    let writes = pathspec(&change.writes)?;
-    let deletes = pathspec(&change.deletes)?;
+/// The second case is the guarantee that used to belong to the whole-store
+/// `(mtime, length)` stamp, restored at per-entity granularity. A save is
+/// never *lost* to contention; it is refused or it lands.
+///
+/// The check is skipped on the first attempt because there is nothing to
+/// compare: that attempt builds on the very tip [`Inspection`] read, and if
+/// the branch has moved since, the compare-and-swap fails and the second
+/// attempt asks the question against a tip it has just read for itself.
+fn commit(
+    store: &Path,
+    published: &Published,
+    desired: &BTreeMap<PathBuf, String>,
+    before: &Inspection,
+) -> Result<(), Failure> {
+    let mut tip = before.tip.clone();
+    let mut last = String::new();
 
     for attempt in 1..=COMMIT_ATTEMPTS {
-        let tip = branch_tip(store);
-        match record_one_commit(store, &writes, &deletes, tip.as_ref()) {
+        if attempt > 1 {
+            tip = branch_tip(store);
+            if let Some(taken) = taken_from_us(store, tip.as_ref(), published, before) {
+                return Err(taken);
+            }
+        }
+        match record_one_commit(store, published, tip.as_ref()) {
             Ok(Recorded::Nothing) => return Ok(()),
             Ok(Recorded::Commit) => {
-                adopt_into_the_checkouts_index(store, &writes, &deletes);
+                materialise(store, published, desired);
+                adopt_into_the_checkouts_index(store, published);
                 return Ok(());
             }
-            Err(failure) => {
-                let moved = branch_tip(store).map(|now| now.commit) != tip.map(|was| was.commit);
-                if !moved || attempt == COMMIT_ATTEMPTS {
-                    return Err(failure);
+            Err(Trouble::Build(failure)) => return Err(Failure::failed(failure)),
+            Err(Trouble::Publish(failure)) => {
+                let moved = branch_tip(store).map(|now| now.commit)
+                    != tip.as_ref().map(|was| was.commit.clone());
+                if !moved {
+                    // The tip is where we left it, so nothing about this is
+                    // contention: the ref is locked by something that has
+                    // stopped, or this repository cannot be written. Sixteen
+                    // more goes would turn a clear report into a slow one.
+                    return Err(Failure::failed(failure));
                 }
+                last = failure;
                 eprintln!(
                     "forgectl: another process committed to the plan branch while this \
                      save was building its commit, so it is being rebuilt on the new tip \
@@ -1875,10 +2215,112 @@ fn commit(store: &Path, change: &Changes) -> Result<(), String> {
             }
         }
     }
-    // The loop returns from every arm; this is unreachable and is written as a
-    // value rather than an `unreachable!` because a save has no business
-    // panicking.
-    Err("the plan commit gave up without saying why".to_string())
+    // Refused, not failed, and the distinction is the whole of the finding
+    // that produced it: every one of those attempts was provoked by another
+    // process *succeeding*, the store is intact, nothing has been written
+    // over, and running the command again is the entire remedy. Reporting it
+    // as a failure told a caller obeying the documented codes not to bother —
+    // and 23 saves in 2,841 took that advice and dropped their mutation.
+    Err(Failure::refused(format!(
+        "the plan branch moved under this save {COMMIT_ATTEMPTS} times while it was \
+         building its commit, so the commit has not been recorded. Nothing is wrong with \
+         the store and nothing has been written over — re-run this command. The last \
+         thing git said was:\n{last}"
+    )))
+}
+
+/// Has the plan branch published a change to one of the paths this save is
+/// writing since the save began?
+///
+/// This is the arbiter for same-entity contention, and it asks the branch
+/// rather than the disk on purpose. The disk cannot answer it: two saves
+/// projecting identical bytes leave a file that neither of them can prove is
+/// its own, and a human's uncommitted edit in the checkout is a legitimate
+/// disagreement between the file and the branch that must not read as a
+/// conflict. What *is* unambiguous is the blob the branch holds for the path,
+/// before and after — a change there is another process's commit and nothing
+/// else.
+///
+/// A path the branch never tracked and still does not is unchanged, so a save
+/// creating a genuinely new entity sails through; a path the branch has just
+/// gained is changed, which is two processes reaching for the same new id and
+/// is exactly the conflict it looks like.
+fn taken_from_us(
+    store: &Path,
+    tip: Option<&Tip>,
+    published: &Published,
+    before: &Inspection,
+) -> Option<Failure> {
+    let now = match tip {
+        Some(tip) => branch_blobs(store, &tip.commit, published.paths()),
+        None => BTreeMap::new(),
+    };
+    let taken: Vec<PathBuf> = published
+        .paths()
+        .filter(|relative| now.get(*relative) != before.branch.get(*relative))
+        .cloned()
+        .collect();
+    if taken.is_empty() {
+        return None;
+    }
+
+    let mut lines: Vec<String> = taken
+        .iter()
+        .map(|relative| {
+            format!(
+                "{} was committed to the plan branch by another forgectl or workctl \
+                 process while this save was preparing its own commit.",
+                relative.display()
+            )
+        })
+        .collect();
+    lines.push(
+        "Recording this save now would replace that work with ours and leave nothing \
+         anywhere saying it had happened, so it has not been recorded. Nothing has been \
+         written over — re-run this command to apply the same change to what the plan \
+         now holds."
+            .to_string(),
+    );
+    Some(Failure::contended(lines.join("\n"), taken))
+}
+
+/// Put this save's own bytes back on any path something overwrote between the
+/// `rename` that published it and the commit that has just recorded it.
+///
+/// The checkout is a materialisation of the branch, and this is the moment the
+/// two are known to agree: the compare-and-swap has just succeeded against the
+/// tip this tree was built on, so for every path in `published` the branch now
+/// holds exactly the text below. Anything else on disk is somebody's write
+/// that the branch has not accepted — theirs to publish or to take back, and
+/// not something the checkout should be left reading as the ledger.
+///
+/// It runs in the microseconds immediately after `update-ref` and it is a read
+/// per path with, in every ordinary save, no write at all. Placing it here
+/// rather than after the index refresh is deliberate: the later it runs, the
+/// more chance there is that the bytes it is putting back are a *newer* save's,
+/// arrived legitimately after ours.
+///
+/// Deletes are not repaired. Re-creating a file is a strictly weaker claim
+/// than removing one, and a path that has reappeared is far more likely to be
+/// a contender's new entity than a stale copy of ours.
+fn materialise(store: &Path, published: &Published, desired: &BTreeMap<PathBuf, String>) {
+    for (relative, _) in &published.writes {
+        let Some(text) = desired.get(relative) else {
+            continue;
+        };
+        let path = store.join(relative);
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        if let Err(e) = write_atomically(&path, text) {
+            eprintln!(
+                "forgectl: the plan change is committed, but {} could not be brought back \
+                 into line with it: {}",
+                path.display(),
+                e
+            );
+        }
+    }
 }
 
 /// Bring the checkout's own index into line with the commit we just made.
@@ -1900,17 +2342,24 @@ fn commit(store: &Path, change: &Changes) -> Result<(), String> {
 ///
 /// It is deliberately **best effort and never fatal**. The commit has landed;
 /// the ledger is correct on disk and in the branch. Failing the save here
-/// would send it to [`rollback`], which would then undo a change that is
+/// would send it to [`reconcile`], which would then undo a change that is
 /// already published — trading a stale index entry for real data loss. So a
 /// contended `index.lock` costs a few short retries and then a printed note
 /// telling the human the one command that fixes it.
-fn adopt_into_the_checkouts_index(store: &Path, writes: &[&str], deletes: &[&str]) {
-    let mut args = vec!["reset", "--quiet", "--"];
-    args.extend(writes.iter().copied());
-    args.extend(deletes.iter().copied());
-    if args.len() == 3 {
+fn adopt_into_the_checkouts_index(store: &Path, published: &Published) {
+    let touched: Vec<&PathBuf> = published.paths().collect();
+    let Ok(names) = touched
+        .iter()
+        .map(|path| git::arg(path))
+        .collect::<Result<Vec<&str>, String>>()
+    else {
+        return;
+    };
+    if names.is_empty() {
         return;
     }
+    let mut args = vec!["reset", "--quiet", "--"];
+    args.extend(names);
 
     let mut last = String::new();
     for attempt in 1..=INDEX_ADOPTION_ATTEMPTS {
@@ -1999,103 +2448,93 @@ pub(crate) fn pause_for_tests(_tag: &str) {}
 /// [`Changes::apply`] — the check-then-act that [`still_as_inspected`] closes.
 pub(crate) const PAUSE_BEFORE_WRITING: &str = "before-writing";
 
+/// The window between the last `rename` of [`Changes::apply`] and the commit
+/// that records it — where another process's *commit* of the same entity has
+/// to be caught by [`taken_from_us`] rather than replaced.
+pub(crate) const PAUSE_BEFORE_COMMITTING: &str = "before-committing";
+
 /// The window between reading a sidecar and publishing the merge of it —
 /// the read-modify-write that [`sidecar::write`]'s compare-and-swap closes.
 /// Suffixed with the file name, so a test can name which of the two it means.
 pub(crate) const PAUSE_INSIDE_SIDECAR: &str = "inside-sidecar";
 
-/// Undo a failed save by putting every path it touched back the way it was.
+/// Undo a failed save by putting every path it *published* back the way the
+/// plan branch says it should be.
 ///
 /// Emphatically not `reset --hard` or `clean -fd`: the checkout is a working
 /// tree a human may be editing, and a save that fails is no licence to delete
-/// their uncommitted work. Every path here is one this save itself created,
-/// overwrote or removed, so putting each back is exactly as much undo as we
-/// are entitled to.
+/// their uncommitted work. And, for precisely the same reason, emphatically
+/// not `git checkout HEAD -- <path>`, which is the quiet version of the same
+/// mistake — "what was there before" is not "what the last commit holds", and
+/// a human mid-edit lives in the gap between those two answers.
 ///
-/// And, for precisely the same reason, emphatically not `git checkout HEAD --
-/// <path>`, which is how this started and which is the quiet version of the
-/// same mistake. "What was there before" is not "what the last commit holds".
-/// A human who has edited a plan file in the checkout and not committed it is
-/// living in the gap between those two answers, and the HEAD checkout closes
-/// it by throwing their edit away — while the message underneath says that
-/// nothing was left behind. What was there before is what this save read a
-/// moment ago: [`Inspection::prior`], captured by the same pass that checked
-/// for concurrent writes. So that is what goes back — the bytes for a path
-/// that had them, and nothing at all for a path this save created — with one
-/// exception, spelled out under *Whose file is it now* below, which is the
-/// case where the branch itself has moved under the path while we ran.
+/// Two things decide how far this is allowed to go, and both of them are
+/// facts rather than assumptions.
 ///
-/// Since the commit moved to a private index there is no index work left in
-/// here at all, and removing it was a fix rather than a tidy-up. The call was
-/// `git reset --quiet -- <this save's paths>`, and it had three separate
-/// problems, of which only the first was ever intended: it needed the very
-/// `index.lock` whose loss used to be the commonest reason a rollback was
-/// running, so it typically failed in exactly the situation it existed for; it
-/// reset those entries to `HEAD`, which — once another process could commit
-/// between our write and our undo — meant resetting them to a commit that
-/// already carried somebody's change; and it silently destroyed a human's
-/// deliberate staging. That last one is the one that decides it. A human who
-/// has run `git rm --cached features/x.yaml` in the checkout, mid-rename, has
-/// staged a deletion while leaving the file on disk exactly as we loaded it,
-/// so nothing marks that path contested and an unrelated `fctl set-risk` may
-/// write it. If that save then fails, `git reset -- features/x.yaml` puts the
-/// index entry back and their half-finished work is gone with no message at
-/// all — the same promise, broken from the other end, that
-/// [`TemporaryIndex`] exists to keep. A failed save has nothing of its own in
-/// the checkout's index, because it never staged there; so it has no business
-/// writing to it.
+/// **Only what was published.** [`Published`] is what actually reached the
+/// disk, filled in as each `rename` and each `remove_file` succeeded — not
+/// what the save intended, which is [`Changes`]. Undoing from the intention
+/// is how this used to revert a file it had been *refused* before it ever
+/// wrote it: two agents running the same command project identical bytes, the
+/// loser is turned away one syscall before its own `rename`, and its undo
+/// then put its remembered `prior` over the winner's published file. Measured
+/// at 28 diverged checkouts in 30 runs for two concurrent `set-risk`
+/// commands, each leaving the checkout permanently disagreeing with
+/// `refs/heads/plan` and every later read answering with the pre-race value.
+/// A path this save never wrote is not this save's to put back, however sure
+/// it is about what used to be in it.
 ///
-/// **Whose file is it now.** The undo above is stated as though this save were
-/// the only writer, and it is not: between the write and the failure another
-/// forgectl process can write the same path, commit it, or both. Undoing
-/// unconditionally there is not an undo, it is a revert of somebody else's
-/// work — and the destructive shape is not hypothetical. Four processes adding
-/// the same feature id at once: the one that wins writes and commits
-/// `features/dup.yaml`, the ones that fail have `prior[features/dup.yaml] =
-/// None`, because their inspection ran before the winner's write, and their
-/// rollback calls `remove_file` on the winner's committed file. The branch
-/// keeps it, the checkout does not, `git status` shows ` D`, nothing ever
-/// reconciles that, and the documented recovery — delete the checkout,
-/// re-attach it from the bare repo — resolves it in the branch's favour on a
-/// good day and in the checkout's on a bad one, at which point a live feature
-/// is gone from the ledger for good.
+/// **The branch is the arbiter, not the bytes.** Deciding ownership by
+/// comparing the file against what we projected cannot work, because the
+/// interesting case is precisely the one where the two are equal for a reason
+/// that has nothing to do with us. So each published path is answered in this
+/// order:
 ///
-/// So every path is undone only as far as this save still owns it, and
-/// ownership is a fact read off the disk rather than assumed:
+/// 1. **The file is as this save found it.** Our write never reached it, or
+///    somebody has already put it back. Nothing to undo; say nothing.
+/// 2. **The branch's blob for it moved while we ran.** Another process
+///    committed this path. The branch's own content goes back — the file if it
+///    has one, no file if it dropped the path — because restoring anything
+///    else would leave the checkout permanently disagreeing with
+///    `refs/heads/plan`, which nothing reconciles. This is allowed to replace
+///    the file only because it is the *branch* that is being deferred to, and
+///    only for a path this save wrote.
+/// 3. **Another process is demonstrably on this entity right now.** The
+///    refusal that brought us here named the paths it caught somebody on (see
+///    [`Failure::contended`]), and an archive move is one entity across two
+///    paths, so the whole entity is theirs. Their commit is in flight; the
+///    branch does not know about it yet, and undoing here would delete or
+///    revert a file that is about to be published. Leave it exactly as it is
+///    and name it. This is the arm that the identical-bytes case needs: it
+///    does not ask what the file holds, because the file cannot tell us.
+/// 4. **The file no longer holds what this save wrote.** Somebody has written
+///    it since, without any of the evidence above. Leave it alone and name it;
+///    reverting it would be a silent revert of their work.
+/// 5. **Ours to undo.** Put back what the inspection read — the bytes for a
+///    path that had them, and nothing at all for a path this save created.
 ///
-/// 1. **The file is as this save found it** — our write never reached it, or
-///    somebody has already put it back. There is nothing to undo; say nothing.
-/// 2. **The file holds neither what we wrote nor what we found.** Somebody
-///    else is writing this path right now. Leave it exactly as it is and name
-///    it in the message.
-/// 3. **The file still holds what we wrote, and the branch's blob for it has
-///    not moved since we started.** The ordinary case: put back what we found,
-///    or remove the file if we created it.
-/// 4. **The file still holds what we wrote, and the branch's blob for it has
-///    moved.** Another process committed this path while we ran. Restoring
-///    what *we* found would write over a commit that has already landed and
-///    leave the checkout permanently disagreeing with `refs/heads/plan`, which
-///    nothing reconciles, so the branch's own content goes back instead — and
-///    that is not the `git checkout HEAD --` this function refuses, because
-///    the bytes being replaced are provably this save's own write and not a
-///    human's uncommitted edit. If the branch dropped the path, the file goes
-///    with it.
+/// There is no index work in here at all, and removing it was a fix rather
+/// than a tidy-up. A failed save has nothing of its own in the checkout's
+/// index, because it never staged there — but a human might: somebody part
+/// way through a rename has run `git rm --cached features/x.yaml`, and `git
+/// reset -- features/x.yaml` puts that entry back and their half-finished
+/// work is gone with no message at all.
 ///
-/// The baseline goes back to what the inspection read in **all four**, because
-/// [`Changes::apply`] moved it forward per path as it wrote: leaving it
-/// forward while the files went back would make this process's next save see
-/// its own undo as somebody else's write, and refuse for as long as the
-/// process lives. It goes back even in the arms where the file on disk now
-/// holds something else entirely, and that is the conservative choice rather
-/// than an oversight — a baseline that disagrees with the disk makes this
-/// process's next save call that entity contested and refuse it by name, which
-/// is exactly right when another process has taken the file over. Adopting the
+/// The baseline goes back to what the inspection read in **all five arms**,
+/// because [`Changes::publish`] moved it forward per path as it wrote:
+/// leaving it forward while the files went back would make this process's next
+/// save see its own undo as somebody else's write, and refuse for as long as
+/// the process lives. It goes back even where the file now holds something
+/// else entirely, and that is the conservative choice rather than an
+/// oversight — a baseline that disagrees with the disk makes this process's
+/// next save call that entity contested and refuse it by name, which is
+/// exactly right when another process has taken the file over. Adopting the
 /// new content as our own instead would let a long-lived `workctl loop` render
 /// its in-memory version straight over the commit that displaced it, without a
 /// word.
-fn rollback(
+fn reconcile(
     store: &Path,
-    change: &Changes,
+    published: &Published,
     desired: &BTreeMap<PathBuf, String>,
     before: &Inspection,
     state: &mut StoreState,
@@ -2107,13 +2546,26 @@ fn rollback(
     // store is fine and somebody else got there first.
     let mut trouble = Vec::new();
     let mut overtaken = Vec::new();
-    let branch_now = branch_blobs(store, change.touched());
+    let tip = branch_tip(store);
+    let branch_now = match &tip {
+        Some(tip) => branch_blobs(store, &tip.commit, published.paths()),
+        None => BTreeMap::new(),
+    };
+    // By entity, not by path: archiving a feature is a write of
+    // `archive/<YYYY>/<MM>/features/x.yaml` and a delete of
+    // `features/x.yaml`, and a contender caught on either half is a contender
+    // for both.
+    let contended: BTreeSet<(String, String)> = failure
+        .contended
+        .iter()
+        .map(|relative| entity_of(relative))
+        .collect();
 
-    for relative in change.touched() {
+    for relative in published.paths() {
         let path = store.join(relative);
         let Some(prior) = before.prior.get(relative) else {
             // Unreachable: the inspection reads every path in the change set
-            // this rollback is undoing. If it ever happens, not knowing what
+            // this save published from. If it ever happens, not knowing what
             // was in a file is the one state in which touching it is worse
             // than leaving it, so say so and leave it.
             trouble.push(format!(
@@ -2128,34 +2580,47 @@ fn rollback(
             None => state.baseline.remove(relative),
         };
 
-        // What this save left on this path: the projected bytes for a write,
-        // nothing at all for a delete.
-        let ours = desired.get(relative).cloned();
         let on_disk = std::fs::read_to_string(&path).ok();
-        // Arm 1. Either our write never reached this path — `apply` can fail
-        // part way through the set — or somebody has already put it back.
-        // Nothing to undo, and nothing to say about it.
+        // Arm 1.
         if on_disk == *prior {
             continue;
         }
-        if on_disk != ours {
-            overtaken.push(format!(
-                "{} no longer holds what this save wrote, so another forgectl or workctl \
-                 process has written it since — it has been left exactly as it is",
-                path.display()
-            ));
-            continue;
-        }
 
+        // Arm 2. The branch moved under this path, so the branch decides.
+        // What goes back, and the line the report owes the human — held
+        // rather than pushed so that it is only said once the file actually
+        // holds what it claims to.
         let moved = branch_now.get(relative) != before.branch.get(relative);
-        // What goes back, and — for the two arms where the answer is not
-        // simply "what we found" — the line the report owes the human. The
-        // note is held rather than pushed so that it is only ever said once
-        // the file actually holds what it claims to.
         let (restore, note) = if !moved {
+            // Arm 3.
+            if contended.contains(&entity_of(relative)) {
+                overtaken.push(format!(
+                    "{} belongs to an entity another forgectl or workctl process was \
+                     writing at the moment this save stopped, so it has been left exactly \
+                     as it is rather than undone — the undo would be of their work as \
+                     easily as of ours",
+                    path.display()
+                ));
+                continue;
+            }
+            // Arm 4.
+            if on_disk != desired.get(relative).cloned() {
+                overtaken.push(format!(
+                    "{} no longer holds what this save wrote, so another forgectl or \
+                     workctl process has written it since — it has been left exactly as \
+                     it is",
+                    path.display()
+                ));
+                continue;
+            }
+            // Arm 5.
             (prior.clone(), None)
         } else if branch_now.contains_key(relative) {
-            match branch_content(store, relative) {
+            let from = tip
+                .as_ref()
+                .map(|tip| tip.commit.as_str())
+                .unwrap_or("HEAD");
+            match branch_content(store, from, relative) {
                 Some(text) => (
                     Some(text),
                     Some(format!(
@@ -2222,6 +2687,7 @@ fn rollback(
         return Failure {
             outcome: failure.outcome,
             message: report,
+            contended: failure.contended,
         };
     }
     report.push_str(&format!(
@@ -5155,7 +5621,7 @@ mod tests {
     }
 
     /// Everything a save does between reading the store and calling
-    /// [`rollback`], performed exactly as `save` performs it, so that a test
+    /// [`reconcile`], performed exactly as `save` performs it, so that a test
     /// can put a concurrent event in the middle of it.
     ///
     /// The alternative is to reach the same states through `Database::save`,
@@ -5167,7 +5633,7 @@ mod tests {
     /// one `save` runs, in order.
     struct HalfDoneSave {
         desired: BTreeMap<PathBuf, String>,
-        change: Changes,
+        published: Published,
         before: Inspection,
     }
 
@@ -5184,26 +5650,35 @@ mod tests {
                 before.contested.is_empty(),
                 "this fixture is for uncontested paths; the contest guard is tested elsewhere"
             );
+            let mut published = Published::default();
             change
-                .apply(store, &desired, &before, state)
+                .apply(store, &desired, &before, state, &mut published)
                 .map_err(|failure| failure.message)
                 .expect("the projection must reach the disk");
             HalfDoneSave {
                 desired,
-                change,
+                published,
                 before,
             }
         }
 
         /// The undo, with the failure a real commit would have reported.
         fn rolled_back(&self, store: &Path, state: &mut StoreState) -> String {
-            rollback(
+            self.reconciled(store, state, Failure::failed("the plan commit failed"))
+        }
+
+        /// The undo, with a failure of the caller's choosing — so that a test
+        /// can say whether this save stopped because another process was
+        /// demonstrably on one of its paths, which is the one thing
+        /// [`reconcile`] treats differently.
+        fn reconciled(&self, store: &Path, state: &mut StoreState, failure: Failure) -> String {
+            reconcile(
                 store,
-                &self.change,
+                &self.published,
                 &self.desired,
                 &self.before,
                 state,
-                Failure::failed("the plan commit failed"),
+                failure,
             )
             .message
         }
@@ -5817,7 +6292,7 @@ mod tests {
             on_disk.contains("PARENT") && !on_disk.contains("CHILD"),
             "the overtaken save wrote over the committed change:\n{on_disk}"
         );
-        let committed = branch_content(&store, Path::new("features/x.yaml"))
+        let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
             .expect("the branch must still track the feature");
         assert!(
             committed.contains("PARENT") && !committed.contains("CHILD"),
@@ -6174,6 +6649,582 @@ mod tests {
             before,
             "derived state must never reach git, however many processes write it"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- The branch as the arbiter: same-entity contention ---
+
+    /// Names the store and this child's value for the fan-outs below, as
+    /// `<store>|<value>`.
+    const SAME_ENTITY: &str = "FORGECTL_TEST_SAME_ENTITY";
+
+    /// Load, wait at the line, save, and exit with the code a real forgectl
+    /// would have exited with.
+    ///
+    /// The exit code is the whole point of the shape: these tests are about
+    /// what a *caller* is told, and a caller is told an integer. `save`
+    /// returning an error and `last_save_outcome` saying `Refused` is what
+    /// `fctl` turns into 4, so the children do the same translation and the
+    /// parent reads exit codes rather than strings.
+    fn race_to_save(spec: &str, mutate: impl FnOnce(&mut Database, &str)) -> ! {
+        let (store, value) = spec
+            .rsplit_once('|')
+            .expect("the parent passes <store>|<value>");
+        let store = PathBuf::from(store);
+        let mut db = Database::load(&store).expect("the child must load the store");
+        mutate(&mut db, value);
+
+        // Everything above happens before anybody is released, so what races
+        // is the save and only the save.
+        let go = store.with_extension("go");
+        for _ in 0..4_000 {
+            if go.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        match db.save(&store) {
+            Ok(()) => std::process::exit(0),
+            Err(report) => {
+                eprintln!("{report}");
+                std::process::exit(db.last_save_outcome().failure_exit_code());
+            }
+        }
+    }
+
+    /// Start one member of a fan-out: a re-entry of this test binary, filtered
+    /// to `test` and switched into child mode by [`SAME_ENTITY`].
+    ///
+    /// `--skip <value>` is a real libtest flag that skips nothing here (no
+    /// test name contains a value), and it is passed for one reason: it puts
+    /// the child's value into its own argv, which is where
+    /// [`commit_subject`] reads from. That is what lets
+    /// `a_commit_subject_describes_the_content_of_its_own_commit` compare a
+    /// commit's message against the commit's tree.
+    fn fan_out_child(exe: &Path, test: &str, store: &Path, value: &str) -> std::process::Child {
+        std::process::Command::new(exe)
+            .args(["--skip", value, "--exact", test, "--test-threads", "1"])
+            .env(SAME_ENTITY, format!("{}|{}", store.display(), value))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test binary must be re-runnable")
+    }
+
+    /// Wait for a fan-out and hand back each child's exit code, in the order
+    /// the values were given.
+    fn collect_codes(children: Vec<(String, std::process::Child)>) -> Vec<(String, i32)> {
+        children
+            .into_iter()
+            .map(|(value, child)| {
+                let out = child.wait_with_output().expect("a child must be waitable");
+                let code = out.status.code().unwrap_or_else(|| {
+                    panic!(
+                        "the child for {value} did not exit normally:\n{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                });
+                assert_ne!(
+                    code,
+                    101,
+                    "the child for {value} panicked:\n{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                (value, code)
+            })
+            .collect()
+    }
+
+    /// What the plan branch holds for `relative` at every commit it has, most
+    /// recent first.
+    fn every_committed_version(store: &Path, relative: &str) -> Vec<String> {
+        git::output(store, &["rev-list", "HEAD"])
+            .expect("the plan branch must be walkable")
+            .lines()
+            .filter_map(|commit| {
+                let read = git::run(
+                    store,
+                    &["cat-file", "blob", &format!("{commit}:{relative}")],
+                );
+                read.ok.then_some(read.stdout)
+            })
+            .collect()
+    }
+
+    /// Every path the store's checkout and its branch disagree about, as one
+    /// string — empty when they agree, which is the only acceptable state for
+    /// a checkout nobody is editing.
+    fn divergence(store: &Path) -> String {
+        porcelain(store)
+    }
+
+    /// Two saves projecting **identical** bytes for one entity must not leave
+    /// the checkout disagreeing with the branch.
+    ///
+    /// This is the one the reviewer measured at 28 diverged stores in 30 runs,
+    /// and the reason it was invisible for so long is that every other test
+    /// modelled the other process writing *different* bytes. Two agents
+    /// running the same command — or the re-run that a refusal message itself
+    /// asks for — project byte-identical files, and the undo used to decide
+    /// what it owned by comparing the file on disk against what it had
+    /// projected. With identical bytes that comparison says "still mine" about
+    /// the *winner's* file, so the loser put its remembered `prior` back over
+    /// a change that had already been committed. Worse, the loser was refused
+    /// one syscall before its own `rename`, so it had never written that path
+    /// at all: the undo was of a write that never happened, over a commit that
+    /// had. `fctl show-feature` then answered with the pre-race value for
+    /// ever, because every read loads from the checkout.
+    ///
+    /// The assertions are the four places the answer has to be the same, and
+    /// they are all four here because the failure was that they disagreed:
+    /// the branch, the file, a fresh load, and `git status`.
+    #[test]
+    fn two_saves_of_identical_bytes_leave_the_checkout_agreeing_with_the_branch() {
+        if let Ok(spec) = std::env::var(SAME_ENTITY) {
+            race_to_save(&spec, |db, _| {
+                // The same mutation in both children, to the byte.
+                db.get_feature_mut("x").expect("the seed feature").risk = 8;
+            });
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("identical-bytes");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("x"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let children: Vec<(String, std::process::Child)> = ["one", "two"]
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    fan_out_child(
+                        &exe,
+                        "plan::tests::two_saves_of_identical_bytes_leave_the_checkout_agreeing_with_the_branch",
+                        &store,
+                        name,
+                    ),
+                )
+            })
+            .collect();
+        std::fs::write(store.with_extension("go"), "").unwrap();
+        let codes = collect_codes(children);
+
+        let saved = codes.iter().filter(|(_, code)| *code == 0).count();
+        assert_eq!(
+            saved, 1,
+            "exactly one of two identical saves may report success: {codes:?}"
+        );
+        for (name, code) in &codes {
+            assert!(
+                *code == 0 || *code == EXIT_SAVE_REFUSED,
+                "{name} exited {code}; losing a race is retryable, not terminal"
+            );
+        }
+
+        let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
+            .expect("the branch must track the feature");
+        let on_disk = std::fs::read_to_string(store.join("features/x.yaml"))
+            .expect("the checkout must still have the feature");
+        assert!(
+            committed.contains("risk: 8"),
+            "the winner's value is not on the branch:\n{committed}"
+        );
+        assert_eq!(
+            on_disk, committed,
+            "the checkout disagrees with the plan branch"
+        );
+        assert_eq!(
+            Database::load(&store)
+                .expect("the store must load")
+                .features["x"]
+                .risk,
+            8,
+            "a fresh load answers with the pre-race value"
+        );
+        assert_eq!(
+            divergence(&store),
+            "",
+            "the checkout must be clean afterwards"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Several processes saving the **same** entity at once: every mutation
+    /// that was reported as saved is in the history, and every mutation that
+    /// is not in the history was reported as not saved.
+    ///
+    /// That sentence is the guarantee, and it is the one that narrowed. On
+    /// main the whole-store `(mtime, length)` stamp *refused* the second save;
+    /// for a while this store lost it instead — twenty rounds of three
+    /// concurrent `set-handoff` on one feature produced 33 exits of 0, 20
+    /// commits and 13 mutations gone, each with a success message and no
+    /// record anywhere that it had been asked for. A silent loss where there
+    /// used to be a refusal is not an acceptable trade at any width of window.
+    ///
+    /// The branch is what arbitrates now: before a save publishes its commit
+    /// it asks whether the branch's blob for any path it is writing has moved
+    /// since it started, and a save that has been overtaken on its own entity
+    /// is refused by name with the retryable code. Nothing here is forced —
+    /// no pause, no rendezvous inside the save — the children are released
+    /// together and left to collide however they collide.
+    #[test]
+    fn concurrent_saves_of_one_entity_are_refused_rather_than_lost() {
+        if let Ok(spec) = std::env::var(SAME_ENTITY) {
+            race_to_save(&spec, |db, value| {
+                db.get_feature_mut("x")
+                    .expect("the seed feature")
+                    .agent_handoff = value.to_string();
+            });
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("same-entity-fanout");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        let mut x = feature("x");
+        x.agent_handoff = "SEED".to_string();
+        seed.add_feature(x);
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let values: Vec<String> = (1..=5).map(|n| format!("handoff-{n}")).collect();
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let children: Vec<(String, std::process::Child)> = values
+            .iter()
+            .map(|value| {
+                (
+                    value.clone(),
+                    fan_out_child(
+                        &exe,
+                        "plan::tests::concurrent_saves_of_one_entity_are_refused_rather_than_lost",
+                        &store,
+                        value,
+                    ),
+                )
+            })
+            .collect();
+        std::fs::write(store.with_extension("go"), "").unwrap();
+        let codes = collect_codes(children);
+
+        let history = every_committed_version(&store, "features/x.yaml");
+        for (value, code) in &codes {
+            let in_history = history.iter().any(|text| text.contains(value));
+            if *code == 0 {
+                assert!(
+                    in_history,
+                    "{value} exited 0 but no commit on the plan branch holds it; \
+                     that is a mutation lost in silence. codes: {codes:?}"
+                );
+            } else {
+                assert_eq!(
+                    *code, EXIT_SAVE_REFUSED,
+                    "{value} exited {code}; contention is retryable, not terminal"
+                );
+            }
+        }
+        assert!(
+            codes.iter().any(|(_, code)| *code == 0),
+            "not one of five concurrent saves landed: {codes:?}"
+        );
+
+        // And the store is in one piece: the branch, the checkout and a fresh
+        // load all answer with the same value.
+        let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
+            .expect("the branch must track the feature");
+        assert_eq!(
+            std::fs::read_to_string(store.join("features/x.yaml")).unwrap(),
+            committed,
+            "the checkout disagrees with the plan branch"
+        );
+        let back = Database::load(&store).expect("the store must load");
+        assert!(
+            committed.contains(&back.features["x"].agent_handoff),
+            "a fresh load does not answer with what the branch holds"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Four identical `add-feature` calls at once must leave the feature
+    /// somewhere.
+    ///
+    /// Nineteen rounds in twenty used to create it **nowhere**: the winner
+    /// died on `git add -A -- features/dup.yaml` with "pathspec did not match
+    /// any files", because a losing process's undo had removed the file
+    /// between the winner's `rename` and its stage — and the loser believed it
+    /// owned that file because the bytes on disk were byte-identical to its
+    /// own projection. Both halves of that are gone: the commit is built from
+    /// the projection, so there is no pathspec left to miss, and an undo
+    /// touches only paths its own save actually published and defers to the
+    /// branch and to a named contender before it touches even those.
+    #[test]
+    fn four_identical_add_feature_calls_leave_the_feature_behind() {
+        if let Ok(spec) = std::env::var(SAME_ENTITY) {
+            race_to_save(&spec, |db, _| {
+                db.add_feature(feature("dup"));
+                db.default_branch = NO_TRUNK.to_string();
+            });
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("identical-adds");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("seed"));
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let children: Vec<(String, std::process::Child)> = (1..=4)
+            .map(|n| {
+                let name = format!("adder-{n}");
+                let child = fan_out_child(
+                    &exe,
+                    "plan::tests::four_identical_add_feature_calls_leave_the_feature_behind",
+                    &store,
+                    &name,
+                );
+                (name, child)
+            })
+            .collect();
+        std::fs::write(store.with_extension("go"), "").unwrap();
+        let codes = collect_codes(children);
+
+        for (name, code) in &codes {
+            assert!(
+                *code == 0 || *code == EXIT_SAVE_REFUSED,
+                "{name} exited {code}; two processes reaching for one id is retryable"
+            );
+        }
+        assert!(
+            codes.iter().any(|(_, code)| *code == 0),
+            "not one of four identical adds landed: {codes:?}"
+        );
+
+        assert!(
+            branch_content(&store, "HEAD", Path::new("features/dup.yaml")).is_some(),
+            "the feature reached nobody's branch"
+        );
+        assert!(
+            store.join("features/dup.yaml").is_file(),
+            "the feature is on the branch but not in the checkout"
+        );
+        let back = Database::load(&store).expect("the store must load");
+        assert!(
+            back.features.contains_key("dup"),
+            "a fresh load cannot see the feature four processes created"
+        );
+        assert!(
+            back.features.contains_key("seed"),
+            "the seed feature was lost along the way"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A commit's subject must describe the content of that commit.
+    ///
+    /// It did not, and the mechanism is the one this whole change is about:
+    /// the subject is built from *this process's* argv while the content came
+    /// from `git add` reading the working tree, so a save that had been
+    /// overtaken between its write and its stage committed somebody else's
+    /// bytes under its own message. Measured at three rounds in twenty:
+    /// `SUBJECT SAYS 'P1-R3' CONTENT IS 'P3-R3'` — a history that actively
+    /// misreports what happened, which is worse than a gap in it.
+    ///
+    /// Each child's value is in its own argv (see [`fan_out_child`]) and
+    /// therefore in the subject of any commit it makes, so every commit on the
+    /// branch can be checked against its own tree.
+    #[test]
+    fn a_commit_subject_describes_the_content_of_its_own_commit() {
+        if let Ok(spec) = std::env::var(SAME_ENTITY) {
+            race_to_save(&spec, |db, value| {
+                db.get_feature_mut("x")
+                    .expect("the seed feature")
+                    .agent_handoff = value.to_string();
+            });
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("honest-subjects");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        let mut x = feature("x");
+        x.agent_handoff = "SEED".to_string();
+        seed.add_feature(x);
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let values: Vec<String> = (1..=4).map(|n| format!("said-{n}")).collect();
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let children: Vec<(String, std::process::Child)> = values
+            .iter()
+            .map(|value| {
+                (
+                    value.clone(),
+                    fan_out_child(
+                        &exe,
+                        "plan::tests::a_commit_subject_describes_the_content_of_its_own_commit",
+                        &store,
+                        value,
+                    ),
+                )
+            })
+            .collect();
+        std::fs::write(store.with_extension("go"), "").unwrap();
+        let codes = collect_codes(children);
+
+        let mut checked = 0;
+        for commit in git::output(&store, &["rev-list", "HEAD"])
+            .expect("the plan branch must be walkable")
+            .lines()
+        {
+            let subject = git::output(&store, &["log", "-1", "--format=%s", commit])
+                .expect("every commit has a subject");
+            // The child's own value, as its argv carried it into the subject.
+            let Some(named) = subject
+                .split_whitespace()
+                .skip_while(|word| *word != "--skip")
+                .nth(1)
+            else {
+                continue;
+            };
+            let content = git::run(
+                &store,
+                &["cat-file", "blob", &format!("{commit}:features/x.yaml")],
+            );
+            assert!(
+                content.ok,
+                "the commit whose subject is {subject:?} does not hold features/x.yaml"
+            );
+            assert!(
+                content.stdout.contains(named),
+                "the commit whose subject names {named:?} holds something else:\n{}",
+                content.stdout
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "no commit on the branch names a value, so nothing was checked: {codes:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Names the store for the child that stops between its write and its
+    /// commit.
+    const LATE_COMMIT: &str = "FORGECTL_TEST_LATE_COMMIT";
+
+    /// A commit that lands on our entity while we are building ours must
+    /// refuse us, not be replaced by us — deterministically, with two real
+    /// processes.
+    ///
+    /// The fan-outs above provoke this by racing; this one holds the window
+    /// open and asserts what a caller is told, because the window is a few
+    /// milliseconds wide and "it did not happen in this run" is not the same
+    /// as "it cannot happen". The child stops after its projection has reached
+    /// the disk and before its commit; this test — a genuinely separate
+    /// second writer — loads, mutates the same feature and commits while the
+    /// child is stopped.
+    ///
+    /// What the child must not do is what it used to do: rebuild its commit on
+    /// the new tip, stage the same path from the working tree, and publish a
+    /// commit that quietly replaces the value that had already landed.
+    #[test]
+    fn a_commit_on_our_entity_while_we_commit_refuses_us_rather_than_being_replaced() {
+        if let Ok(store) = std::env::var(LATE_COMMIT) {
+            let store = PathBuf::from(store);
+            let mut db = Database::load(&store).expect("the child must load the store");
+            db.get_feature_mut("x")
+                .expect("the seed feature")
+                .agent_handoff = "CHILD".to_string();
+            announce_loaded(&store);
+
+            let err = db
+                .save(&store)
+                .expect_err("a save overtaken on the branch must refuse");
+            assert!(
+                err.contains("features/x.yaml"),
+                "the refusal must name the entity: {err}"
+            );
+            assert!(
+                err.contains("re-run this command"),
+                "a refusal owes the caller the remedy: {err}"
+            );
+            assert_eq!(
+                db.last_save_outcome(),
+                SaveOutcome::Refused,
+                "being overtaken on the branch is retryable, not a broken store"
+            );
+            return;
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("late-commit");
+        let store = root.join("proj.plan");
+
+        let mut seed = Database::new();
+        let mut x = feature("x");
+        x.agent_handoff = "SEED".to_string();
+        seed.add_feature(x);
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let child = race_child(
+            &exe,
+            "plan::tests::a_commit_on_our_entity_while_we_commit_refuses_us_rather_than_being_replaced",
+            LATE_COMMIT,
+            &store,
+            &format!("{PAUSE_BEFORE_COMMITTING}:2500"),
+        );
+        wait_for_the_child_to_load(&store);
+
+        let mut winner = Database::load(&store).expect("the winner must load the store");
+        winner
+            .get_feature_mut("x")
+            .expect("the seed feature")
+            .agent_handoff = "PARENT".to_string();
+        winner
+            .save(&store)
+            .expect("the winner's save is uncontended and must land");
+
+        expect_child_to_pass(child, "the overtaken save did not refuse");
+
+        let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
+            .expect("the branch must track the feature");
+        assert!(
+            committed.contains("PARENT") && !committed.contains("CHILD"),
+            "the overtaken save replaced a commit that had already landed:\n{committed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join("features/x.yaml")).unwrap(),
+            committed,
+            "the checkout was left disagreeing with the plan branch"
+        );
+        assert_eq!(
+            Database::load(&store).unwrap().features["x"].agent_handoff,
+            "PARENT",
+            "a fresh load does not answer with the value that won"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -217,6 +217,103 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Concurrent mutations of the **same entity** exit 0 or 4, never 5, and a
+/// process that exits 0 has its change in the plan's history.
+///
+/// This is the finding, run as a gate, against the real binary: three
+/// `set-handoff` processes on one feature used to produce three exits of 0,
+/// one commit and two mutations gone in silence, each with a success message
+/// where a human was reading. What a caller is owed is that the two sets line
+/// up — everything reported as saved is in the history, and everything missing
+/// from the history was reported as not saved — and that "somebody else got
+/// there first" never arrives as the code documented to mean "re-running will
+/// not help".
+#[test]
+fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
+    let root = scratch("contended");
+    let store = root.join("proj.plan");
+    let out = fctl(
+        &store,
+        &["add-feature", "x", "a problem", "feature/x", "--risk", "3"],
+    );
+    assert_eq!(code(&out), 0, "stderr:\n{}", stderr(&out));
+
+    let values = ["first", "second", "third"];
+    let children: Vec<(&str, std::process::Child)> = values
+        .iter()
+        .map(|value| {
+            let child = Command::new(env!("CARGO_BIN_EXE_fctl"))
+                .arg("--db")
+                .arg(&store)
+                .args(["set-handoff", "x", value])
+                .env_remove("FORGECTL_CAPS")
+                .env_remove("FORGECTL_AGENT")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the fctl binary must be runnable");
+            (*value, child)
+        })
+        .collect();
+    let codes: Vec<(&str, i32)> = children
+        .into_iter()
+        .map(|(value, child)| {
+            let out = child.wait_with_output().expect("a child must be waitable");
+            (value, code(&out))
+        })
+        .collect();
+
+    // Every version of the file the branch has ever held.
+    let history: Vec<String> = git(&store, &["rev-list", "HEAD"])
+        .lines()
+        .map(|commit| {
+            git(
+                &store,
+                &["cat-file", "blob", &format!("{commit}:features/x.yaml")],
+            )
+        })
+        .collect();
+
+    for (value, code) in &codes {
+        let landed = history.iter().any(|text| text.contains(value));
+        if *code == 0 {
+            assert!(
+                landed,
+                "{value} exited 0 and is in no commit on the plan branch — a mutation \
+                 lost in silence. codes: {codes:?}"
+            );
+        } else {
+            assert_eq!(
+                *code, REFUSED,
+                "{value} exited {code}; contention is retryable, not terminal"
+            );
+        }
+    }
+    assert!(
+        codes.iter().any(|(_, code)| *code == 0),
+        "not one of three concurrent mutations landed: {codes:?}"
+    );
+    assert_eq!(
+        git(&store, &["status", "--porcelain"]),
+        "",
+        "the checkout must agree with the branch afterwards"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `git -C <store> <args…>`, trimmed, for reading the plan branch back.
+fn git(store: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(store)
+        .args(args)
+        .output()
+        .expect("git must be runnable");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// The shell keeps going after a failed save — and still tells the caller.
 ///
 /// `fctl shell` reads commands from stdin, and stdin is not always a human:
