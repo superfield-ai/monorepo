@@ -2979,8 +2979,18 @@ fn main() {
 
     let dirty = execute_command(&mut db, &db_path, cli.command);
     if dirty {
+        // The same arm, and the same fix, as `fctl`'s own dispatch: the
+        // command has reported what it did, and this is the only place that
+        // can say whether any of it outlived the process. Printing and falling
+        // off the end left the mutation in the memory of a process one
+        // statement from exiting, and told every caller that checks status —
+        // the plugin's commands, the supervisor, the shell scripts around
+        // both binaries — that it had landed. `forge-core` owns the two codes
+        // so `workctl` and `fctl` cannot come to mean different things by
+        // them.
         if let Err(e) = db.save(&db_path) {
             eprintln!("Failed to save: {}", e);
+            std::process::exit(db.last_save_outcome().failure_exit_code());
         }
     }
 }

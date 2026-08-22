@@ -123,4 +123,20 @@ Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty 
 
 Run `fctl show-capabilities` to see what the current caller holds. A refusal exits 3 and names the command, the capability, and what to grant.
 
+### Exit codes
+
+`fctl` and `workctl` mean the same thing by these, and a mutating command's status is the only place a *lost* mutation shows up — the change reported on stdout lives in the process's memory until the save lands.
+
+| code | meaning |
+| --- | --- |
+| 0 | it worked |
+| 1 | `tree-status`: the trunk working tree is dirty. Elsewhere: an import or a load failed |
+| 2 | `FORGECTL_CAPS` could not be parsed |
+| 3 | the command needs a capability this caller does not hold |
+| 4 | **the mutation was refused**: another forgectl/workctl process reached those entities first, or the plan checkout had to be restored. Nothing was written over — run the same command again |
+| 5 | **the mutation failed**: the store is at a plan format this build must not write, its path is occupied, `local.json` will not parse, or git/the disk said no. Re-running will not help until a human deals with what the message names |
+| 128 | `tree-status`: the question does not apply here (not a repo, not forge-managed, a linked worktree, or HEAD off trunk) |
+
+A 4 is the one worth retrying automatically, and the only one. Retrying a 5 loops.
+
 **Do not set `$FORGECTL_CAPS` to get past a refusal.** It's trivially self-granted — that's exactly why granting it must be the user's deliberate act, not an agent's convenience. When you hit the gate, write up the exact commands you would run and hand them to the user. `$FORGECTL_AGENT`, if set, only labels the caller in refusal messages; it grants nothing.

@@ -3138,10 +3138,34 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
 
 // --- Shell ---
 
-fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: Option<&str>) {
+/// Run the interactive shell, and hand back the exit code the process owes.
+///
+/// **Why a shell has an exit code at all.** It reads commands from stdin, and
+/// stdin is not always a human: `fctl shell < script` is a caller that checks
+/// status like any other, and it is the one shape in which a *series* of
+/// mutations can be lost. A single mutating `fctl` invocation now exits
+/// non-zero the moment its save fails, but the shell must not — the session
+/// keeps a `Database` in memory, and killing it on a refusal would throw away
+/// every earlier mutation that did land alongside the one that did not. So the
+/// shell says so on the spot, keeps going, and remembers.
+///
+/// What is remembered is the *last* failed save and nothing else, deliberately.
+/// A refusal that a later command's save resolves — the ordinary shape, since
+/// a save writes the whole projection and not just the last command's part of
+/// it — leaves nothing owed, so the code is cleared on every successful save.
+/// What survives to the exit code is only an unsaved mutation still sitting in
+/// memory when the session ends, which is exactly the thing a scripted caller
+/// needs to hear about.
+fn run_shell(
+    db: &mut Database,
+    db_path: &Path,
+    granted: &[Capability],
+    agent: Option<&str>,
+) -> i32 {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
     let stdin = std::io::stdin();
     let mut line = String::new();
+    let mut unsaved = 0;
     loop {
         print!("> ");
         if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
@@ -3237,8 +3261,22 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
                         }
                         let dirty = execute_command(db, cli.command, agent, now_secs());
                         if dirty {
-                            if let Err(e) = db.save(db_path) {
-                                eprintln!("Failed to save: {}", e);
+                            match db.save(db_path) {
+                                Ok(()) => unsaved = 0,
+                                Err(e) => {
+                                    // On stdout, where the rest of this
+                                    // session's conversation is: the command
+                                    // above has just printed that it did
+                                    // something, and a contradiction of that
+                                    // printed to a different stream is a
+                                    // contradiction a human can miss entirely.
+                                    println!("Failed to save: {}", e);
+                                    println!(
+                                        "That change is in this session's memory only. \
+                                         It is NOT on disk."
+                                    );
+                                    unsaved = db.last_save_outcome().failure_exit_code();
+                                }
                             }
                         }
                     }
@@ -3251,6 +3289,7 @@ fn run_shell(db: &mut Database, db_path: &Path, granted: &[Capability], agent: O
             }
         }
     }
+    unsaved
 }
 
 // --- Entry point ---
@@ -3462,15 +3501,23 @@ pub fn run() {
     };
 
     if matches!(cli.command, Commands::Shell) {
-        run_shell(&mut db, &db_path, &granted, agent.as_deref());
+        let code = run_shell(&mut db, &db_path, &granted, agent.as_deref());
+        if code != 0 {
+            std::process::exit(code);
+        }
     } else {
         // Computed once here rather than re-read per command: every arm in
         // one dispatch should agree on who's asking and what time it is.
         let now = now_secs();
         let dirty = execute_command(&mut db, cli.command, agent.as_deref(), now);
         if dirty {
+            // The command reported what it did; this says whether any of it
+            // survived the process. Exiting rather than falling off the end is
+            // the entire point — the mutation is in memory only, and the
+            // process is one statement from throwing that memory away.
             if let Err(e) = db.save(&db_path) {
                 eprintln!("Failed to save: {}", e);
+                std::process::exit(db.last_save_outcome().failure_exit_code());
             }
         }
     }
