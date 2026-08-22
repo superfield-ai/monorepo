@@ -359,6 +359,16 @@ enum Commands {
     /// on it. Names the feature whose declared touchpoints each path falls in,
     /// so the report says where the work probably belongs.
     CheckClean,
+    /// Where the working tree stands relative to the forge. Exit code is the
+    /// answer: 0 clean, 1 dirty, 128 not applicable.
+    TreeStatus {
+        /// Stable line-oriented `key value` output for scripts.
+        #[arg(long, conflicts_with = "json")]
+        porcelain: bool,
+        /// The same content as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Pick the best feature to develop next
     SelectNext {
         /// Hand out work even though trunk has uncommitted changes.
@@ -671,6 +681,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::CleanupWorktrees { .. }
         | Commands::WorktreeStatus { .. }
         | Commands::CheckClean { .. }
+        | Commands::TreeStatus { .. }
         | Commands::SelectNext { .. }
         | Commands::SelectBatch { .. }
         | Commands::PlanPosition { .. }
@@ -1974,21 +1985,31 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
 
         // --- Tier 2: Selection ---
         Commands::CheckClean => {
-            let trunk = db.effective_default_branch().to_string();
-            let dirt = trunk_dirt(db).unwrap_or_default();
-            if dirt.is_empty() {
-                println!("{} is clean.", trunk);
+            // Same report tree-status computes, rendered the way check-clean
+            // has always rendered it. A second copy of "is trunk dirty" is
+            // exactly the duplication that let the Stop hook drift.
+            let report = tree_report(db);
+            if report.dirty.is_empty() {
+                println!("{} is clean.", report.trunk);
                 return false;
             }
-            println!("{} has {} uncommitted path(s):", trunk, dirt.len());
-            for path in &dirt {
-                match features_claiming(db, path).as_slice() {
+            println!(
+                "{} has {} uncommitted path(s):",
+                report.trunk,
+                report.dirty.len()
+            );
+            for (path, claims) in &report.dirty {
+                match claims.as_slice() {
                     [] => println!("  {}", path),
                     ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
                 }
             }
             println!("Capture them with: fctl capture <id> [-- <paths>]");
             std::process::exit(1);
+        }
+
+        Commands::TreeStatus { porcelain, json } => {
+            print_tree_report(&tree_report(db), porcelain, json)
         }
 
         Commands::SelectNext { allow_dirty, claim } => {
@@ -2746,6 +2767,171 @@ fn trunk_dirt(db: &Database) -> Option<Vec<String>> {
     }
 }
 
+/// Why `tree-status` has no opinion about this working tree.
+///
+/// These are stable tokens, not prose: callers match on them, so they must not
+/// drift with wording. `trunk_dirt` collapses all of these into `None`, which
+/// is why a machine caller could not previously tell "clean" from "this
+/// question does not apply here".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotApplicable {
+    NotARepo,
+    NoDatabase,
+    LinkedWorktree,
+    OffTrunk,
+}
+
+impl NotApplicable {
+    fn token(&self) -> &'static str {
+        match self {
+            NotApplicable::NotARepo => "not-a-repo",
+            NotApplicable::NoDatabase => "no-database",
+            NotApplicable::LinkedWorktree => "linked-worktree",
+            NotApplicable::OffTrunk => "off-trunk",
+        }
+    }
+
+    fn explain(&self) -> &'static str {
+        match self {
+            NotApplicable::NotARepo => "not inside a git repository",
+            NotApplicable::NoDatabase => "no forgectl database — this repo is not forge-managed",
+            NotApplicable::LinkedWorktree => {
+                "inside a linked worktree — trunk lives in the main checkout"
+            }
+            NotApplicable::OffTrunk => "HEAD is not on the trunk branch",
+        }
+    }
+}
+
+/// The whole answer `tree-status` gives, independent of how it is rendered.
+#[derive(Debug, Clone)]
+struct TreeReport {
+    trunk: String,
+    branch: Option<String>,
+    /// Dirty paths, each with the features whose touchpoints claim it.
+    dirty: Vec<(String, Vec<String>)>,
+    not_applicable: Option<NotApplicable>,
+}
+
+impl TreeReport {
+    /// 0 clean, 1 dirty, 128 not applicable — git's convention, where 128 is
+    /// "I could not answer" rather than a boolean.
+    fn exit_code(&self) -> i32 {
+        match (&self.not_applicable, self.dirty.is_empty()) {
+            (Some(_), _) => 128,
+            (None, true) => 0,
+            (None, false) => 1,
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        match (&self.not_applicable, self.dirty.is_empty()) {
+            (Some(_), _) => "not-applicable",
+            (None, true) => "clean",
+            (None, false) => "dirty",
+        }
+    }
+}
+
+/// Assemble the report. Split from rendering so every output form and every
+/// test sees the same answer.
+fn tree_report(db: &Database) -> TreeReport {
+    let trunk = db.effective_default_branch().to_string();
+    let branch = forge_git::git_current_branch();
+    let mut report = TreeReport {
+        trunk: trunk.clone(),
+        branch: branch.clone(),
+        dirty: Vec::new(),
+        not_applicable: None,
+    };
+    if !forge_git::run("git", &["rev-parse", "--is-inside-work-tree"]).exit_ok {
+        report.not_applicable = Some(NotApplicable::NotARepo);
+        return report;
+    }
+    if forge_git::git_is_linked_worktree() {
+        report.not_applicable = Some(NotApplicable::LinkedWorktree);
+        return report;
+    }
+    match &branch {
+        Some(b) if *b == trunk => {}
+        _ => {
+            report.not_applicable = Some(NotApplicable::OffTrunk);
+            return report;
+        }
+    }
+    report.dirty = forge_git::git_dirty_paths()
+        .into_iter()
+        .map(|path| {
+            let claims = features_claiming(db, &path);
+            (path, claims)
+        })
+        .collect();
+    report
+}
+
+/// Render a report in whichever form was asked for, and exit with the answer.
+fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> ! {
+    if json {
+        let out = serde_json::json!({
+            "applicable": report.not_applicable.is_none(),
+            "reason": report.not_applicable.as_ref().map(|r| r.token()),
+            "branch": report.branch,
+            "trunk": report.trunk,
+            "state": report.state(),
+            "paths": report.dirty.iter().map(|(p, t)| serde_json::json!({
+                "path": p,
+                "touchpoints": t,
+            })).collect::<Vec<_>>(),
+        });
+        match serde_json::to_string(&out) {
+            Ok(j) => println!("{}", j),
+            Err(e) => eprintln!("Error: {}", e),
+        }
+    } else if porcelain {
+        println!(
+            "applicable {}",
+            if report.not_applicable.is_none() {
+                1
+            } else {
+                0
+            }
+        );
+        if let Some(reason) = &report.not_applicable {
+            println!("reason {}", reason.token());
+        }
+        if let Some(branch) = &report.branch {
+            println!("branch {}", branch);
+        }
+        println!("trunk {}", report.trunk);
+        println!("state {}", report.state());
+        for (path, claims) in &report.dirty {
+            if claims.is_empty() {
+                println!("path {}", path);
+            } else {
+                println!("path {} {}", path, claims.join(" "));
+            }
+        }
+    } else if let Some(reason) = &report.not_applicable {
+        println!("not applicable: {}", reason.explain());
+    } else if report.dirty.is_empty() {
+        println!("trunk {}, on trunk, clean", report.trunk);
+    } else {
+        println!(
+            "trunk {}, on trunk, {} uncommitted path(s)",
+            report.trunk,
+            report.dirty.len()
+        );
+        for (path, claims) in &report.dirty {
+            match claims.as_slice() {
+                [] => println!("  {}", path),
+                ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
+            }
+        }
+        println!("Capture them with: fctl capture <id> [-- <paths>]");
+    }
+    std::process::exit(report.exit_code())
+}
+
 /// Features whose declared touchpoints cover `path`.
 ///
 /// "trunk is dirty" is a nag; "these edits are in capture-work's territory" is
@@ -3238,6 +3424,20 @@ pub fn run() {
     }
 
     let db_path = resolve_db_path(cli.db);
+    // Answered before the load, like import above: a hook asking "is this repo
+    // forge-managed?" must not first get "No database found" on stderr and then
+    // an answer computed against an empty plan. no-database *is* the answer.
+    if let Commands::TreeStatus { porcelain, json } = &cli.command {
+        if !db_path.exists() {
+            let report = TreeReport {
+                trunk: Database::new().effective_default_branch().to_string(),
+                branch: forge_git::git_current_branch(),
+                dirty: Vec::new(),
+                not_applicable: Some(NotApplicable::NoDatabase),
+            };
+            print_tree_report(&report, *porcelain, *json);
+        }
+    }
     if !db_path.exists() {
         eprintln!(
             "No database found at {} — starting from an empty one.",
@@ -4573,6 +4773,114 @@ mod tests {
         db.add_group(a);
         db.add_group(b);
         assert!(ordered_root_groups(&db).is_err());
+    }
+
+    /// The exit code *is* the answer, so each state must map to exactly the
+    /// documented code. A caller that treats 128 as "dirty" would nag in
+    /// every non-forgectl repo on the machine.
+    #[test]
+    fn tree_report_exit_codes_match_the_documented_contract() {
+        let base = TreeReport {
+            trunk: "main".to_string(),
+            branch: Some("main".to_string()),
+            dirty: Vec::new(),
+            not_applicable: None,
+        };
+        assert_eq!(base.exit_code(), 0, "clean");
+        assert_eq!(base.state(), "clean");
+
+        let dirty = TreeReport {
+            dirty: vec![("src/lib.rs".to_string(), vec!["tree-status".to_string()])],
+            ..base.clone()
+        };
+        assert_eq!(dirty.exit_code(), 1, "dirty");
+        assert_eq!(dirty.state(), "dirty");
+
+        for reason in [
+            NotApplicable::NotARepo,
+            NotApplicable::NoDatabase,
+            NotApplicable::LinkedWorktree,
+            NotApplicable::OffTrunk,
+        ] {
+            let na = TreeReport {
+                not_applicable: Some(reason.clone()),
+                ..base.clone()
+            };
+            assert_eq!(na.exit_code(), 128, "{:?}", reason);
+            assert_eq!(na.state(), "not-applicable");
+        }
+    }
+
+    /// Dirty paths win over nothing: a report that is both not-applicable and
+    /// carrying paths must still answer 128, since the paths are meaningless
+    /// when the question does not apply.
+    #[test]
+    fn not_applicable_outranks_dirty_paths() {
+        let r = TreeReport {
+            trunk: "main".to_string(),
+            branch: None,
+            dirty: vec![("x".to_string(), vec![])],
+            not_applicable: Some(NotApplicable::NotARepo),
+        };
+        assert_eq!(r.exit_code(), 128);
+    }
+
+    /// Reason tokens are a machine contract. Wording may change; these may not.
+    #[test]
+    fn not_applicable_tokens_are_stable() {
+        assert_eq!(NotApplicable::NotARepo.token(), "not-a-repo");
+        assert_eq!(NotApplicable::NoDatabase.token(), "no-database");
+        assert_eq!(NotApplicable::LinkedWorktree.token(), "linked-worktree");
+        assert_eq!(NotApplicable::OffTrunk.token(), "off-trunk");
+        for r in [
+            NotApplicable::NotARepo,
+            NotApplicable::NoDatabase,
+            NotApplicable::LinkedWorktree,
+            NotApplicable::OffTrunk,
+        ] {
+            assert!(!r.explain().is_empty(), "{:?} has no explanation", r);
+        }
+    }
+
+    /// tree-status answers a question; it must never write.
+    #[test]
+    fn tree_status_is_ungated_and_read_only() {
+        for cmd in [
+            Commands::TreeStatus {
+                porcelain: false,
+                json: false,
+            },
+            Commands::TreeStatus {
+                porcelain: true,
+                json: false,
+            },
+        ] {
+            assert_eq!(required_capability(&cmd), None);
+            assert!(check_capability(&cmd, &[], None).is_ok());
+        }
+    }
+
+    /// --porcelain and --json ask for the same content in two forms; taking
+    /// both is a caller bug, and clap should say so rather than silently
+    /// picking one.
+    #[test]
+    fn porcelain_and_json_conflict() {
+        use clap::Parser;
+        let err = Cli::try_parse_from(["fctl", "tree-status", "--porcelain", "--json"]);
+        assert!(err.is_err(), "clap accepted both flags");
+    }
+
+    /// Each form parses on its own.
+    #[test]
+    fn tree_status_flags_parse_individually() {
+        use clap::Parser;
+        for args in [
+            vec!["fctl", "tree-status"],
+            vec!["fctl", "tree-status", "--porcelain"],
+            vec!["fctl", "tree-status", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_ok(), "{:?} rejected", args);
+        }
     }
 
     #[test]
