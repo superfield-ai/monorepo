@@ -10,6 +10,7 @@
 pub mod git;
 pub mod paths;
 pub mod schema;
+pub mod sidecar;
 pub mod yaml;
 
 pub use paths::{bare_dir, is_managed, resolve_plan_path, sibling_plan_path, sidecar_dir};
