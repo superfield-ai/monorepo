@@ -2469,4 +2469,99 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// An id that is not a plain file name must never reach the filesystem.
+    ///
+    /// The reproduction, verbatim: `fctl add-feature '../../pwned' …` rendered
+    /// to `features/../../pwned.yaml`, which the atomic write resolved to a
+    /// file one level *above* the store — outside the checkout, where `git add
+    /// -A` could not see it. The save then reported success and the feature
+    /// was gone on the next load; a merely nested `sub/f` stayed inside the
+    /// store and was lost the same way, because the index does not recurse.
+    ///
+    /// Three things are asserted for every shape: the save is refused, nothing
+    /// lands outside the store, and the entity that *was* there is untouched.
+    #[test]
+    fn an_id_that_is_not_a_plain_file_name_refuses_the_whole_save() {
+        let _guard = lock_process_env();
+        let root = save_scratch("hostile-id");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("auth"));
+        db.save(&store).expect("the first save creates the store");
+        let before = commits(&store);
+
+        for hostile in [
+            "../../pwned",
+            "../escape",
+            "sub/nested",
+            "..",
+            ".",
+            ".hidden",
+            "-flag",
+            "",
+        ] {
+            let mut db = Database::load(&store).expect("the store must load");
+            let mut bad = feature("placeholder");
+            bad.id = hostile.to_string();
+            db.features.insert(hostile.to_string(), bad);
+
+            let err = db
+                .save(&store)
+                .expect_err(&format!("'{hostile}' must not be saveable"));
+            assert!(
+                err.contains("not a usable feature id"),
+                "'{hostile}' was refused for the wrong reason: {err}"
+            );
+            assert_eq!(commits(&store), before, "'{hostile}' produced a commit");
+            assert_eq!(porcelain(&store), "", "'{hostile}' left the checkout dirty");
+        }
+
+        // The escape targets, checked by name: one level above the store is
+        // where `features/../../pwned.yaml` actually landed.
+        assert!(
+            !root.join("pwned.yaml").exists(),
+            "a file was written above the store at {}",
+            root.join("pwned.yaml").display()
+        );
+        assert!(!root.join("escape.yaml").exists());
+        assert!(!store.join("sub").exists());
+
+        let back = Database::load(&store).expect("the store must still load");
+        assert_eq!(
+            back.features.keys().collect::<Vec<_>>(),
+            vec!["auth"],
+            "the store must hold exactly what it held before the hostile ids"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A group id is a file name too, and a group's whole save is refused the
+    /// same way — checked separately because the two entity kinds render
+    /// through different types and only the feature one returns a `Result` of
+    /// its own.
+    #[test]
+    fn a_hostile_group_id_refuses_the_save_as_well() {
+        let _guard = lock_process_env();
+        let root = save_scratch("hostile-group-id");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_group_simple("e1-core", "Core");
+        db.save(&store).expect("the first save creates the store");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.add_group_simple("../../pwned", "Escape");
+        let err = db
+            .save(&store)
+            .expect_err("a group id with a traversal in it must not be saveable");
+        assert!(err.contains("not a usable group id"), "got: {err}");
+        assert!(!root.join("pwned.yaml").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

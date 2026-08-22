@@ -767,6 +767,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             touchpoints,
             test_surfaces,
         } => {
+            // The id becomes the name of a file in the plan store, so it is
+            // checked here — before anything is added — to give a human the
+            // message at the moment they can act on it. The save-time check in
+            // `plan::schema::render` is the one that cannot be gone around;
+            // this one is the one that reads well.
+            if let Err(why) = forge_core::plan::schema::validate_entity_id("feature", &id) {
+                println!("{}", why);
+                return false;
+            }
             if risk == 0 || risk > 10 {
                 println!("Risk must be 1-10, got {}", risk);
                 return false;
@@ -1192,6 +1201,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             completion,
             n_of_m,
         } => {
+            // Same reason as `add-feature`: a group id is a file name too.
+            if let Err(why) = forge_core::plan::schema::validate_entity_id("group", &id) {
+                println!("{}", why);
+                return false;
+            }
             let rule = match n_of_m {
                 Some(n) => CompletionRule::NOfM(n),
                 None => match completion.as_str() {
@@ -5200,6 +5214,88 @@ mod tests {
         assert_eq!(plan_commit_count(&store), 2);
 
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// `add-feature` refuses an id that could not be a file name, before the
+    /// feature is in the database at all.
+    ///
+    /// The id becomes `features/<id>.yaml`, so `../../pwned` used to render a
+    /// path that resolved *above* the store: the file landed outside the
+    /// checkout, `git add -A` saw nothing, the save reported success and the
+    /// feature was gone on the next load. `plan::schema::render` is the
+    /// backstop that no caller can go around; this is the message a human
+    /// actually reads, and it arrives before anything happens.
+    #[test]
+    fn add_feature_refuses_an_id_that_is_not_a_file_name() {
+        let mut db = Database::new();
+        for hostile in ["../../pwned", "sub/nested", "..", ".hidden", "-flag"] {
+            let dirty = execute_command(
+                &mut db,
+                Commands::AddFeature {
+                    id: hostile.to_string(),
+                    problem: "p".to_string(),
+                    branch_name: "feature/x".to_string(),
+                    status: FeatureStatus::Proposed,
+                    acceptance_criteria: vec!["c".to_string()],
+                    test_plan: vec!["t".to_string()],
+                    agent_handoff: String::new(),
+                    kind: FeatureKind::Feature,
+                    risk: 5,
+                    touchpoints: Vec::new(),
+                    test_surfaces: Vec::new(),
+                },
+                None,
+                0,
+            );
+            assert!(!dirty, "'{hostile}' must not ask to be saved");
+            assert!(
+                db.features.is_empty(),
+                "'{hostile}' was added to the database anyway"
+            );
+        }
+
+        // And the ordinary kebab-case id every real feature uses still works.
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddFeature {
+                id: "plan-file-format".to_string(),
+                problem: "p".to_string(),
+                branch_name: "feature/plan-file-format".to_string(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec!["c".to_string()],
+                test_plan: vec!["t".to_string()],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: Vec::new(),
+                test_surfaces: Vec::new(),
+            },
+            None,
+            0,
+        );
+        assert!(dirty);
+        assert!(db.features.contains_key("plan-file-format"));
+    }
+
+    /// The same guard on `add-group`, which reaches the store through a
+    /// different render path.
+    #[test]
+    fn add_group_refuses_an_id_that_is_not_a_file_name() {
+        let mut db = Database::new();
+        let dirty = execute_command(
+            &mut db,
+            Commands::AddGroup {
+                id: "../../pwned".to_string(),
+                name: "Escape".to_string(),
+                goal: "g".to_string(),
+                completion: "all".to_string(),
+                n_of_m: None,
+            },
+            None,
+            0,
+        );
+        assert!(!dirty, "a hostile group id must not ask to be saved");
+        assert!(db.groups.is_empty());
     }
 
     /// `fctl status` reads. It must not run a single git process against the

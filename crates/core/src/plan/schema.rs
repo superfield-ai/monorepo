@@ -672,12 +672,58 @@ fn outcome_error(outcome: &str) -> String {
 
 // --- Paths ---
 
+/// Whether an entity id may be interpolated into a store path.
+///
+/// Under the blob store an id was a `HashMap` key and could be any string at
+/// all. Here it *is* a file name, and that changed what a bad one costs.
+/// `fctl add-feature '../../pwned' …` used to render to
+/// `features/../../pwned.yaml`, which the atomic write resolves to a file one
+/// level *above* the store — outside the checkout entirely. Two things follow
+/// from that and both are bad: an id is agent-supplied text, so a long enough
+/// `../` prefix writes anywhere the user can write; and the entity is then
+/// silently lost, because `git add -A` inside the checkout sees nothing
+/// changed, the save reports success, and the feature is simply gone on the
+/// next load. A merely nested `sub/f` stays inside the store and is lost the
+/// same way, since the index does not recurse.
+///
+/// So: one path component, of a charset that means the same thing to git, to
+/// a shell and to every filesystem. The first character must be alphanumeric,
+/// which is what rules out `.` and `..` themselves, a `.hidden` file the index
+/// would skip, a name that collides with the `.{name}.tmp` an atomic write
+/// puts beside its target, and a leading `-` that the next tool to be handed
+/// this id reads as a flag.
+///
+/// This is checked in two places on purpose. The CLI checks it when an entity
+/// is *added*, so a human gets the message before anything happens. [`render`]
+/// checks it again on every save, because that is the boundary no caller can
+/// go around — `import`, `workctl`, and whatever arm is written next all pass
+/// through it — and because failing the whole projection means a bad id can
+/// never put a byte on disk anywhere.
+pub fn validate_entity_id(kind: &str, id: &str) -> Result<(), String> {
+    let acceptable = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let starts_well = id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    if starts_well && id.chars().all(acceptable) {
+        return Ok(());
+    }
+    Err(format!(
+        "'{}' is not a usable {} id. An id is the name of a file in the plan store, \
+         so it must start with a letter or a digit and hold only letters, digits, \
+         '.', '_' and '-'. Anything else — a '/', a '..', a leading dot — would \
+         write outside the store or be skipped by the next load.",
+        id, kind
+    ))
+}
+
 /// The store-relative path of one entity file.
 ///
 /// `completed_at` decides the directory, and it is the same value the file
 /// writes into its `completed_at` key, so the month in the path and the month
 /// in the file can never disagree — the reason the date is a key at all
 /// rather than being left implicit in the path.
+///
+/// `id` is assumed to have passed [`validate_entity_id`]; every caller reaches
+/// here through [`render`], which validates first precisely so that this
+/// interpolation is safe.
 fn entity_path(kind: &str, id: &str, completed_at: Option<u64>) -> PathBuf {
     let file = format!("{}.yaml", id);
     match completed_at {
@@ -825,11 +871,16 @@ pub fn render(db: &Database, completed: &CompletedAt) -> Result<BTreeMap<PathBuf
     );
     let features: BTreeMap<&String, &Feature> = db.features.iter().collect();
     for (id, feature) in features {
+        // Before the id becomes a path. See `validate_entity_id`: the whole
+        // save fails here rather than one file quietly landing outside the
+        // store.
+        validate_entity_id("feature", id)?;
         let file = FeatureFileV1::from_feature(feature, completed.features.get(id).copied())?;
         out.insert(file.path(), yaml::emit(&file)?);
     }
     let groups: BTreeMap<&String, &Group> = db.groups.iter().collect();
     for (id, group) in groups {
+        validate_entity_id("group", id)?;
         let file = GroupFileV1::from_group(group, completed.groups.get(id).copied());
         out.insert(file.path(), yaml::emit(&file)?);
     }
@@ -1493,5 +1544,43 @@ mod tests {
         };
         let err = file.into_group("e2-storage").unwrap_err();
         assert!(err.contains("unknown child kind: release"), "{}", err);
+    }
+
+    /// The id charset, pinned from both directions.
+    ///
+    /// The accepting half matters as much as the rejecting half: every id in
+    /// the live 77-entity ledger is kebab-case, and a rule tightened past that
+    /// would refuse to save the real plan.
+    #[test]
+    fn an_entity_id_must_be_one_ordinary_file_name() {
+        for good in [
+            "plan-file-format",
+            "e2-storage",
+            "a",
+            "v1.2",
+            "under_score",
+            "9lives",
+        ] {
+            validate_entity_id("feature", good)
+                .unwrap_or_else(|e| panic!("'{good}' should be a usable id: {e}"));
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../pwned",
+            "sub/nested",
+            "back\\slash",
+            ".hidden",
+            "-flag",
+            "with space",
+            "quote'd",
+            "new\nline",
+        ] {
+            assert!(
+                validate_entity_id("feature", bad).is_err(),
+                "'{bad}' must not be a usable id"
+            );
+        }
     }
 }
