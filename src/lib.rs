@@ -4039,7 +4039,7 @@ fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> 
 
 /// The `fctl ci` group. Returns `false` in both arms: neither touches the
 /// plan, so there is nothing for the caller to save.
-fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
+fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcome {
     let root = forge_ci::log::log_root(db.config());
     match command {
         CiCommands::Grep { pattern, json } => {
@@ -4047,22 +4047,23 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                 Ok(report) => report,
                 Err(why) => {
                     eprintln!("Error: {}", why);
-                    std::process::exit(1);
+                    return CommandOutcome::failed();
                 }
             };
-            if json {
-                print_json(&grep_json(&root, &pattern, &report));
+            let rendered = if json {
+                print_json(&grep_json(&root, &pattern, &report))
             } else {
                 for line in grep_lines(&root, &pattern, &report) {
                     println!("{}", line);
                 }
-            }
+                CommandOutcome::ok()
+            };
             // A search that could not open a partition is not an empty search,
             // and a script has no other way to tell the two apart.
             if !report.unreadable.is_empty() {
-                std::process::exit(1);
+                return CommandOutcome::failed();
             }
-            false
+            rendered
         }
 
         CiCommands::Prune { dry_run } => {
@@ -4071,6 +4072,7 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                     for line in report.lines() {
                         println!("{}", line);
                     }
+                    CommandOutcome::ok()
                 }
                 // The report travels with the failure: this command deletes
                 // directories oldest first, so what it managed before it
@@ -4080,10 +4082,9 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                     for line in failure.lines() {
                         println!("{}", line);
                     }
-                    std::process::exit(1);
+                    CommandOutcome::failed()
                 }
             }
-            false
         }
     }
 }
