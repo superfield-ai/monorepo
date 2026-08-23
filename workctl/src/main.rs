@@ -1895,7 +1895,7 @@ fn replace_file_safely(root: &Path, relative: &Path, contents: &str) -> Result<(
             .map_err(|e| format!("cannot inspect {}: {}", at.display(), e))?;
         if !meta.is_dir() {
             return Err(format!(
-                "{} is not a directory — the sandbox's scratch tree has been tampered with,                  so nothing will be written through it",
+                "{} is not a directory — the sandbox's scratch tree has been tampered with, so nothing will be written through it",
                 at.display()
             ));
         }
