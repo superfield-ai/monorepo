@@ -684,11 +684,14 @@ enum Unparseable {
 ///
 /// # Cost, and the durability underneath
 ///
-/// One extra read and one settle of a few milliseconds per sidecar per save,
-/// and nothing else: the render, the merge and the write are the same ones
-/// this function always did. Both fall at the end of a save, no read path pays
-/// either, and neither costs a lock file, a new dependency or a git
-/// subprocess — which is what the empty-change-set path is protecting.
+/// One extra read per sidecar per save, and one directory scan before it that
+/// finds nothing whenever nobody else is saving; the render, the merge and the
+/// write are the same ones this function always did. Both fall at the end of a
+/// save, no read path pays either, and neither costs a lock file, a new
+/// dependency or a git subprocess — which is what the empty-change-set path is
+/// protecting. Under contention the scan repeats until the other writers have
+/// landed, which is time spent waiting for work that is actually in flight
+/// rather than a sleep taken on the chance that some is. See [`settle`].
 ///
 /// The tmp + `sync_all` + `rename` underneath all of it is what makes a reader
 /// see either all of one sidecar or none of it, and it matters more here than
@@ -717,7 +720,7 @@ fn publish<T: Serialize + DeserializeOwned>(
     let mut published: Option<(Value, Value)> = None;
 
     for round in 1..=MERGE_ATTEMPTS {
-        settle(&published, round);
+        settle(&published, path);
         let seen = read_raw(path)?;
 
         // A test-only stop, so that a regression test can put a real
@@ -818,31 +821,67 @@ fn publish<T: Serialize + DeserializeOwned>(
     Ok(())
 }
 
+/// How long [`settle`] will wait for the store to go quiet before reading back
+/// anyway.
+///
+/// Nothing is timed by this: the wait ends the instant the last writer
+/// disposes of its staged bytes, and this only decides how long a wait that
+/// will never end is allowed to look like one that has not ended yet. What
+/// would never end is a temporary left by a process that died between staging
+/// and renaming while its pid was reused by something still running — rare
+/// twice over, and the reason the expiry is not an error: reading back anyway
+/// is exactly what this function did before it could wait at all, so an expiry
+/// is as good as the old behaviour and never worse.
+const SETTLE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Let the other writers land before reading back what we published.
 ///
-/// Not a lock, and not a wait for anybody in particular: it is a few
-/// milliseconds of settling before the verification read, and it is here
-/// because of *when* a lost update happens rather than how often. The
-/// processes that lose to each other are short-lived children started
-/// together, running the same code at the same speed — they arrive at the
-/// publish in phase, within microseconds of one another. A read-back taken
-/// immediately can therefore run before the writer that is about to overwrite
-/// us has renamed, see our own bytes, and conclude we are safe; the same read
-/// taken a couple of milliseconds later sees what actually happened. Reading
-/// later can only ever find more, never less.
+/// Not a lock: it is a wait for an observable fact, which is that nobody is
+/// part-way through publishing this file. It is here because of *when* a lost
+/// update happens rather than how often. The processes that lose to each other
+/// are short-lived children started together, running the same code at the
+/// same speed — they arrive at the publish in phase, within microseconds of
+/// one another. A read-back taken immediately can therefore run before the
+/// writer that is about to overwrite us has renamed, see our own bytes, and
+/// conclude we are safe.
 ///
-/// Nothing before the first publish waits at all, so the cost is a few
-/// milliseconds at the end of a save and nothing on any read path.
-fn settle(published: &Option<(Value, Value)>, round: usize) {
+/// The fact this waits on is a staged temporary: one exists for exactly as
+/// long as some process is between writing its bytes and either renaming them
+/// into place or throwing them away, so [`super::stages_in_flight`] finding
+/// none means no rename still to come can have been decided before ours
+/// landed. Every rename after that point is settled by [`publish`]'s own
+/// compare-and-swap against what the file holds *now*, and what it holds includes
+/// our entries. The read taken next is therefore conclusive, and it is
+/// conclusive because of something that was observed rather than because
+/// enough of a second went by.
+///
+/// It used to sleep a jittered couple of milliseconds instead, on the
+/// reasoning that a writer needs only microseconds to get from its check to
+/// its rename. That is true of the writer and false of the machine: under a
+/// saturated `cargo test --workspace` a thread sits off-CPU for tens of
+/// milliseconds at a time, the read-back ran before the overwrite rather than
+/// after it, and `ten_concurrent_processes_lose_no_derived_state` reported
+/// real lost entries — the store's own guarantee resting on how much of the
+/// next millisecond this process happened to get.
+///
+/// Nothing before the first publish waits at all, so no read path pays for
+/// this and an uncontended save sees an empty directory scan.
+fn settle(published: &Option<(Value, Value)>, path: &Path) {
     if published.is_none() {
         return;
     }
-    // Jittered by pid so that two savers do not settle in step either, and
-    // growing, because a round that found something is evidence that the store
-    // is busier than the last one assumed.
-    std::thread::sleep(std::time::Duration::from_micros(
-        1_500 * round as u64 + u64::from(std::process::id() % 61) * 25,
-    ));
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    // Doubling, and jittered by pid so that two savers polling together do not
+    // keep looking in step. It is a poll interval and not a window: shrinking
+    // it only spends more scans noticing the same instant sooner.
+    let mut poll = std::time::Duration::from_micros(100 + u64::from(std::process::id() % 61));
+    while !super::stages_in_flight(path).is_empty() {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(poll);
+        poll = (poll * 2).min(std::time::Duration::from_millis(5));
+    }
 }
 
 /// One sidecar's bytes, pretty-printed and newline-terminated, so that the
