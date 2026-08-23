@@ -44,7 +44,7 @@ use std::process::{Command, Stdio};
 /// authoritative. This is deliberately *not* done in `forge-git`: that crate's
 /// calls are meant to see the caller's repository, ambient environment
 /// included.
-const INHERITED_REPOSITORY_ENV: [&str; 6] = [
+pub(crate) const INHERITED_REPOSITORY_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -285,6 +285,28 @@ mod tests {
     /// about any forgectl behaviour: it is the shortest question that has a
     /// different answer before and after, and it is the exact question every
     /// other call in this module implicitly asks.
+    /// The repository variables this test sets, removed again however the
+    /// test ends.
+    struct InheritedEnv([&'static str; 3]);
+
+    impl InheritedEnv {
+        fn set(pairs: [(&'static str, std::path::PathBuf); 3]) -> Self {
+            let names = pairs.each_ref().map(|(name, _)| *name);
+            for (name, value) in pairs {
+                std::env::set_var(name, value);
+            }
+            InheritedEnv(names)
+        }
+    }
+
+    impl Drop for InheritedEnv {
+        fn drop(&mut self) {
+            for name in self.0 {
+                std::env::remove_var(name);
+            }
+        }
+    }
+
     #[test]
     fn an_inherited_git_dir_cannot_redirect_a_call() {
         let _guard = crate::plan::test_support::lock_process_env();
@@ -298,13 +320,20 @@ mod tests {
             output(dir, &["init", "-q", "."]).unwrap();
         }
 
-        std::env::set_var("GIT_DIR", inherited.join(".git"));
-        std::env::set_var("GIT_WORK_TREE", &inherited);
-        std::env::set_var("GIT_INDEX_FILE", inherited.join(".git/index"));
+        // Removed on the way out by a guard rather than by the three lines
+        // that used to follow the call, because these are *process*-global and
+        // a panic between setting and unsetting them leaks them into every
+        // later git in the run — including the ones that build fixtures for
+        // other tests, which would then be built in the repository named here
+        // instead of the one they name. The mutex above stops two tests
+        // overlapping; only this stops one test poisoning the rest.
+        let planted = InheritedEnv::set([
+            ("GIT_DIR", inherited.join(".git")),
+            ("GIT_WORK_TREE", inherited.clone()),
+            ("GIT_INDEX_FILE", inherited.join(".git/index")),
+        ]);
         let answered = output(&aimed_at, &["rev-parse", "--absolute-git-dir"]);
-        std::env::remove_var("GIT_DIR");
-        std::env::remove_var("GIT_WORK_TREE");
-        std::env::remove_var("GIT_INDEX_FILE");
+        drop(planted);
 
         let answered = answered.expect("rev-parse must work in a repository");
         assert!(

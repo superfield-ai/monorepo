@@ -2769,9 +2769,65 @@ fn pathspec(paths: &[PathBuf]) -> Result<Vec<&str>, String> {
     paths.iter().map(|path| git::arg(path)).collect()
 }
 
-/// The environment variable that opens a test-only pause: `<tag>:<ms>`.
+/// The environment variable that opens a test-only pause, as
+/// `<tag>:<rendezvous socket>`.
 #[cfg(test)]
 pub(crate) const TEST_PAUSE: &str = "FORGECTL_TEST_PAUSE";
+
+/// How long anything in these tests waits for the other process before
+/// deciding it is dead rather than slow.
+///
+/// No part of the ordering is timed by this: every wait ends the instant the
+/// other process acts, and this number only decides how long a wait that will
+/// never end is allowed to look like one that has not ended yet. It is
+/// generous on purpose, because being generous costs a saturated runner
+/// nothing and being tight is how a bound turns back into the flake it
+/// replaced.
+#[cfg(test)]
+pub(crate) const RENDEZVOUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Stop here until whoever is listening on `rendezvous` lets go.
+///
+/// Connecting is the announcement and the read is the wait, which is what
+/// makes this one call rather than two: the other side's `accept` returns at
+/// the moment this process arrives, and this process cannot move on until
+/// that side closes or writes to the socket it just accepted. Neither half is
+/// a duration, so neither half gets slower or less certain when the machine
+/// is busy.
+#[cfg(test)]
+pub(crate) fn block_until_released(rendezvous: &Path) {
+    use std::io::Read;
+
+    let mut held = std::os::unix::net::UnixStream::connect(rendezvous).unwrap_or_else(|e| {
+        panic!(
+            "the rendezvous at {} must be reachable from inside the window: {e}",
+            rendezvous.display()
+        )
+    });
+    held.set_read_timeout(Some(RENDEZVOUS_TIMEOUT))
+        .expect("a socket must accept a read timeout");
+
+    let mut release = [0u8; 1];
+    match held.read(&mut release) {
+        // A byte is the release, and so is end-of-stream: the other side has
+        // finished with us either way.
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            panic!(
+                "nothing released {} within {RENDEZVOUS_TIMEOUT:?}",
+                rendezvous.display()
+            )
+        }
+        // Anything else means the far end has gone, which frees us as surely
+        // as being told to go.
+        Err(_) => {}
+    }
+}
 
 /// Hold one named window open, for tests only.
 ///
@@ -2784,13 +2840,22 @@ pub(crate) const TEST_PAUSE: &str = "FORGECTL_TEST_PAUSE";
 /// the third person who sees it do that; asserting on a simulated interleaving
 /// is a test of the simulation.
 ///
-/// So the timing, and only the timing, is forced: every byte, file, process
-/// and git object in those tests is the real one. A child process is started
-/// with `FORGECTL_TEST_PAUSE=<tag>:<ms>`, it stops inside the window named by
-/// `tag`, the parent does its concurrent write while it is stopped, and the
-/// child then finishes and has to notice. The pause fires **once** per
-/// process, so the retry the check provokes runs at full speed and the test
-/// observes the recovery rather than the pause again.
+/// So the ordering, and only the ordering, is forced: every byte, file,
+/// process and git object in those tests is the real one. A child process is
+/// started with `FORGECTL_TEST_PAUSE=<tag>:<socket>`, it stops inside the
+/// window named by `tag` and says so by connecting to `<socket>`, the parent
+/// does its concurrent write while the child is held there, and the parent
+/// then lets it go and it has to notice. The pause fires **once** per process,
+/// so the retry the check provokes runs at full speed and the test observes
+/// the recovery rather than the pause again.
+///
+/// It used to be a fixed sleep instead, on the reasoning that a second and a
+/// half was two orders of magnitude more than the other process needed. That
+/// reasoning holds on an idle machine and fails on `cargo test --workspace`,
+/// where the two processes are competing with the rest of the suite for cores
+/// and neither one's share of the next second is knowable — so the tests went
+/// red when the runner was busy rather than when the protection they guard
+/// broke, which is the one reason a test must never fail.
 ///
 /// Compiled only into the test binary: the release build has no such variable,
 /// no `getenv`, and no branch. That is also why the child processes in those
@@ -2802,19 +2867,16 @@ pub(crate) fn pause_for_tests(tag: &str) {
     let Ok(spec) = std::env::var(TEST_PAUSE) else {
         return;
     };
-    let Some((wanted, ms)) = spec.split_once(':') else {
+    let Some((wanted, rendezvous)) = spec.split_once(':') else {
         return;
     };
     if wanted != tag {
         return;
     }
-    let Ok(ms) = ms.parse::<u64>() else {
-        return;
-    };
     if FIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    std::thread::sleep(std::time::Duration::from_millis(ms));
+    block_until_released(Path::new(rendezvous));
 }
 
 #[cfg(not(test))]
@@ -6960,6 +7022,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The meeting point every test below uses to decide when the other
+    /// process is allowed to move.
+    ///
+    /// All of them need the same two facts, and no clock can supply either:
+    /// that a child has *arrived* at the point that makes the race, and that
+    /// it goes no further until this test says so. What was here before was a
+    /// flag file the child wrote before its save and a fixed 200ms head start
+    /// after it, on the reasoning that the child's remaining journey — some
+    /// stat calls, a render, an `ls-tree` — could not possibly take longer
+    /// than that. Under `cargo test --workspace` it can: the runner is
+    /// saturated, the child is not scheduled inside the margin, and the parent
+    /// wins a race the test needs it to lose. The suite then went red because
+    /// the machine was busy, which blocked merges that had nothing to do with
+    /// the plan store.
+    ///
+    /// So the child announces itself by connecting here, from inside the
+    /// window rather than before it, and [`Rendezvous::wait_for`] returns at
+    /// that instant and not a moment earlier or later. The child is then held
+    /// on a read that cannot finish until [`Rendezvous::release`] lets go of
+    /// this end. Nothing in that ordering is a duration. The only duration
+    /// left anywhere near it is [`RENDEZVOUS_TIMEOUT`], which turns a child
+    /// that never arrives into a named failure instead of a hung suite.
+    struct Rendezvous {
+        path: PathBuf,
+        /// Children as they turn up, one per connection. `accept` has no
+        /// timeout of its own, so it blocks on a thread and the bound lives on
+        /// the receive instead.
+        arrivals: std::sync::mpsc::Receiver<std::io::Result<std::os::unix::net::UnixStream>>,
+        /// Set to end the accept loop; see [`Rendezvous::stop_listening`].
+        closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The accepted end of every child currently held here. Dropping one
+        /// releases that child, so these are kept alive deliberately.
+        holding: Vec<std::os::unix::net::UnixStream>,
+    }
+
+    impl Rendezvous {
+        /// Open a rendezvous beside `store`. It has to exist before the first
+        /// child is spawned, because connecting to it is how a child says it
+        /// has arrived.
+        fn beside(store: &Path) -> Self {
+            let path = store.with_extension("rendezvous");
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap_or_else(|e| {
+                panic!("the rendezvous socket {} must bind: {e}", path.display())
+            });
+
+            let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = std::sync::Arc::clone(&closing);
+            let (arrived, arrivals) = std::sync::mpsc::channel();
+            std::thread::spawn(move || loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst)
+                            || arrived.send(Ok(stream)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = arrived.send(Err(e));
+                        return;
+                    }
+                }
+            });
+
+            Self {
+                path,
+                arrivals,
+                closing,
+                holding: Vec::new(),
+            }
+        }
+
+        /// What to put in [`TEST_PAUSE`] so that a child stops in the window
+        /// `tag` names and waits here.
+        fn pause(&self, tag: &str) -> String {
+            format!("{tag}:{}", self.path.display())
+        }
+
+        /// Block until `count` children are waiting here, and hold every one
+        /// of them.
+        fn wait_for(&mut self, count: usize) {
+            while self.holding.len() < count {
+                let arrived = self
+                    .arrivals
+                    .recv_timeout(RENDEZVOUS_TIMEOUT)
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "only {} of {count} processes reached {} within \
+                             {RENDEZVOUS_TIMEOUT:?}",
+                            self.holding.len(),
+                            self.path.display()
+                        )
+                    })
+                    .expect("the rendezvous must be able to accept a connection");
+                self.holding.push(arrived);
+            }
+        }
+
+        /// Let everybody waiting here go, at the same moment.
+        fn release(&mut self) {
+            assert!(
+                !self.holding.is_empty(),
+                "there is nobody at {} to release",
+                self.path.display()
+            );
+            for mut held in std::mem::take(&mut self.holding) {
+                // The byte says go; dropping the socket immediately afterwards
+                // says the same thing to a child that has not read it yet, and
+                // a child treats either as its release.
+                let _ = held.write_all(b"go");
+            }
+            self.stop_listening();
+        }
+
+        /// End the accept loop.
+        ///
+        /// The thread is blocked in `accept`, so it needs one connection of
+        /// our own to look at the flag at all; without that it would sit on a
+        /// socket nobody will ever dial again for the rest of the run.
+        fn stop_listening(&self) {
+            self.closing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&self.path);
+        }
+    }
+
+    impl Drop for Rendezvous {
+        fn drop(&mut self) {
+            self.stop_listening();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Wait at the line: block until the test that spawned this child releases
+    /// it.
+    ///
+    /// The child half of [`Rendezvous`] for the children that stop between
+    /// their own statements — after loading and mutating, before saving —
+    /// rather than inside one of the windows [`pause_for_tests`] names.
+    fn wait_to_be_released(store: &Path) {
+        block_until_released(&store.with_extension("rendezvous"));
+    }
+
     /// The environment variable that turns a re-run of this test binary into
     /// one of the concurrent savers. See
     /// [`two_processes_saving_different_features_both_land`].
@@ -6984,8 +7190,10 @@ mod tests {
     ///
     /// The children are re-entries of the test binary itself, filtered to this
     /// one test and switched into child mode by [`CONCURRENT_SAVE`]. They do
-    /// all of their reading and mutating first and then wait for a `go` file,
-    /// so the part that races is the save and only the save.
+    /// all of their reading and mutating first and then wait at the
+    /// [`Rendezvous`], so the part that races is the save and only the save —
+    /// and because every one of them is *held* there, "everybody has loaded"
+    /// is something this test knows rather than something it hopes.
     #[test]
     fn two_processes_saving_different_features_both_land() {
         // Child mode. Load, mutate, wait at the line, then save — and let a
@@ -6998,13 +7206,7 @@ mod tests {
             let mut db = Database::load(&store).expect("the child must load the store");
             db.add_feature(feature(id));
 
-            let go = store.with_extension("go");
-            for _ in 0..2_000 {
-                if go.exists() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            wait_to_be_released(&store);
             db.save(&store).expect("the child's save must land");
             return;
         }
@@ -7018,6 +7220,7 @@ mod tests {
         db.save(&store).expect("the first save creates the store");
 
         let ids = ["p1", "p2", "p3", "p4"];
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let mut children = Vec::new();
         for id in ids {
@@ -7037,8 +7240,8 @@ mod tests {
             children.push((id, child));
         }
 
-        // Everybody has loaded by now or will have before they see this.
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        rendezvous.wait_for(ids.len());
+        rendezvous.release();
 
         for (id, child) in children {
             let out = child.wait_with_output().expect("a child must be waitable");
@@ -7623,17 +7826,20 @@ mod tests {
     ///   the field, and because the two saves must genuinely overlap: the
     ///   child's inspection has to run before the branch moves and its
     ///   rollback after.
-    /// - `refs/heads/plan.lock` is planted *before* the child starts, with
-    ///   `core.filesRefLockTimeout` set high, so the child cannot possibly
-    ///   commit before this test has had its turn — it parks in `update-ref`
-    ///   waiting for a lock that is never released.
-    /// - The parent waits for `features/dup.yaml` to appear, which is the one
-    ///   externally visible signal that the child is past its inspection and
-    ///   its write.
+    /// - The child is held at [`PAUSE_BEFORE_COMMITTING`], so this test owns
+    ///   the moment the branch moves: the child's inspection and its write are
+    ///   behind it, its commit is in front of it, and it cannot take a step in
+    ///   either direction until it is released. That replaced a
+    ///   `core.filesRefLockTimeout` of two seconds and a poll for
+    ///   `features/dup.yaml`, which between them asked the child to be slower
+    ///   than this test rather than making it wait for it.
+    /// - `refs/heads/plan.lock` is still planted before the child starts, and
+    ///   still for the same reason: the child's commit has to *fail*, on the
+    ///   far side of its write, which is the half a rollback exists for.
+    ///   `core.filesRefLockTimeout` is zero so that it fails at once — with
+    ///   the release now doing the ordering, nothing is waiting on that lock.
     /// - The winner's commit moves the branch by writing the loose ref
     ///   directly, because the ref lock is deliberately still held.
-    /// - `core.filesRefLockTimeout` then drops to zero so the child's rebuilt
-    ///   second attempt fails at once instead of waiting again.
     ///
     /// The winner's file content differs from the child's on purpose, twice
     /// over: it proves the checkout ends up holding the *branch's* bytes
@@ -7649,14 +7855,6 @@ mod tests {
             let mut db = Database::load(&store).expect("the child must load the store");
             db.add_feature(feature("dup"));
             db.default_branch = NO_TRUNK.to_string();
-
-            let go = store.with_extension("go");
-            for _ in 0..2_000 {
-                if go.exists() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
 
             let err = db
                 .save(&store)
@@ -7681,46 +7879,33 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
-        // Park the child's commit rather than failing it outright, so that
-        // this test owns the moment the branch moves.
-        git::output(&store, &["config", "core.filesRefLockTimeout", "2000"])
+        // Fail the child's commit rather than merely delaying it, and fail it
+        // the instant it is attempted: the child is held until this test has
+        // moved the branch, so nothing is left for a timeout to arrange.
+        git::output(&store, &["config", "core.filesRefLockTimeout", "0"])
             .expect("the store's config must be writable");
         refuse_every_commit(&store);
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let child = std::process::Command::new(&exe)
-            .args([
-                "--exact",
-                "plan::tests::a_failed_save_does_not_delete_a_file_another_process_committed",
-                "--test-threads",
-                "1",
-            ])
-            .env(OVERTAKEN_SAVE, store.to_str().unwrap())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("the test binary must be re-runnable");
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        let child = race_child(
+            &exe,
+            "plan::tests::a_failed_save_does_not_delete_a_file_another_process_committed",
+            OVERTAKEN_SAVE,
+            &store,
+            &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
+        );
 
-        // The child's projection reaching the disk is the signal that its
-        // inspection is behind it and its commit is ahead of it.
+        // Arriving means the child's inspection is behind it, its projection
+        // is on the disk, and its commit has not started.
+        rendezvous.wait_for(1);
+
         let written = store.join("features/dup.yaml");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
-        while !written.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the child never wrote its feature file"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
         let theirs = std::fs::read_to_string(&written)
-            .unwrap()
+            .expect("the held child must have written its feature file")
             .replace("the problem with dup", "the winner got here first");
         another_process_commits(&store, "features/dup.yaml", Some(&theirs));
-        git::output(&store, &["config", "core.filesRefLockTimeout", "0"])
-            .expect("the store's config must be writable");
+        rendezvous.release();
 
         let out = child.wait_with_output().expect("a child must be waitable");
         allow_commits_again(&store);
@@ -7788,35 +7973,6 @@ mod tests {
             .expect("the test binary must be re-runnable")
     }
 
-    /// Block until the child says it has loaded the store, then leave it a
-    /// generous head start to reach the window it is going to stop in.
-    ///
-    /// The margin is the point: the child announces itself *before* calling
-    /// `save`, and what is between that announcement and the pause is a few
-    /// stat calls, a render and one `ls-tree` — a handful of milliseconds. The
-    /// pauses below are more than a second, so this wait is two orders of
-    /// magnitude inside them on either side.
-    fn wait_for_the_child_to_load(store: &Path) {
-        let loaded = store.with_extension("loaded");
-        for _ in 0..4_000 {
-            if loaded.exists() {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        panic!(
-            "the child never announced that it had loaded {}",
-            store.display()
-        );
-    }
-
-    /// Say that this child has loaded the store and is about to save it.
-    fn announce_loaded(store: &Path) {
-        std::fs::write(store.with_extension("loaded"), "")
-            .expect("the child must be able to signal");
-    }
-
     /// Wait for a race child and hand back what it printed, insisting it
     /// passed its own assertions.
     fn expect_child_to_pass(child: std::process::Child, what: &str) {
@@ -7859,7 +8015,6 @@ mod tests {
                 .get_mut("x")
                 .expect("the seed feature must be there")
                 .agent_handoff = "CHILD".to_string();
-            announce_loaded(&store);
 
             let err = db
                 .save(&store)
@@ -7891,15 +8046,16 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let child = race_child(
             &exe,
             "plan::tests::a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing",
             LATE_CONTENTION,
             &store,
-            &format!("{PAUSE_BEFORE_WRITING}:2500"),
+            &rendezvous.pause(PAUSE_BEFORE_WRITING),
         );
-        wait_for_the_child_to_load(&store);
+        rendezvous.wait_for(1);
 
         // The winner: a separate load, so it is not sharing one in-memory
         // Database with anybody, and a full save that commits.
@@ -7912,6 +8068,7 @@ mod tests {
         winner
             .save(&store)
             .expect("the winner's save is uncontended and must land");
+        rendezvous.release();
 
         expect_child_to_pass(child, "the overtaken save did not refuse");
 
@@ -7984,7 +8141,6 @@ mod tests {
                 .get_mut("a")
                 .expect("feature a must be there")
                 .branch_sha = Some("CHILD-SHA".to_string());
-            announce_loaded(&store);
             db.save(&store).expect("the child's sidecar save must land");
             return;
         }
@@ -7999,15 +8155,16 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let child = race_child(
             &exe,
             "plan::tests::a_derived_entry_written_during_a_merge_survives_it",
             DERIVED_RACE,
             &store,
-            &format!("{PAUSE_INSIDE_SIDECAR}-derived.json:2500"),
+            &rendezvous.pause(&format!("{PAUSE_INSIDE_SIDECAR}-derived.json")),
         );
-        wait_for_the_child_to_load(&store);
+        rendezvous.wait_for(1);
 
         let mut other = Database::load(&store).expect("the second writer must load the store");
         other
@@ -8018,6 +8175,7 @@ mod tests {
         other
             .save(&store)
             .expect("the second writer's sidecar save must land");
+        rendezvous.release();
 
         expect_child_to_pass(child, "the child's sidecar save failed");
 
@@ -8055,7 +8213,6 @@ mod tests {
             let store = PathBuf::from(store);
             let mut db = Database::load(&store).expect("the child must load the store");
             db.remediation_attempts.insert("child".to_string(), 7);
-            announce_loaded(&store);
             db.save(&store).expect("the child's sidecar save must land");
             return;
         }
@@ -8069,21 +8226,23 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let child = race_child(
             &exe,
             "plan::tests::a_local_entry_written_during_a_merge_survives_it",
             LOCAL_RACE,
             &store,
-            &format!("{PAUSE_INSIDE_SIDECAR}-local.json:2500"),
+            &rendezvous.pause(&format!("{PAUSE_INSIDE_SIDECAR}-local.json")),
         );
-        wait_for_the_child_to_load(&store);
+        rendezvous.wait_for(1);
 
         let mut other = Database::load(&store).expect("the second writer must load the store");
         other.remediation_attempts.insert("other".to_string(), 3);
         other
             .save(&store)
             .expect("the second writer's sidecar save must land");
+        rendezvous.release();
 
         expect_child_to_pass(child, "the child's sidecar save failed");
 
@@ -8204,13 +8363,7 @@ mod tests {
 
             // Everything above is done before anybody is released, so what
             // races is the save and only the save.
-            let go = store.with_extension("go");
-            for _ in 0..2_000 {
-                if go.exists() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            wait_to_be_released(&store);
             db.save(&store).expect("the child's sidecar save must land");
             return;
         }
@@ -8228,6 +8381,7 @@ mod tests {
         seed.save(&store).expect("the first save creates the store");
         let before = commits(&store);
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let children: Vec<(String, std::process::Child)> = ids
             .iter()
@@ -8249,7 +8403,8 @@ mod tests {
             })
             .collect();
 
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        rendezvous.wait_for(ids.len());
+        rendezvous.release();
 
         for (id, child) in children {
             let out = child.wait_with_output().expect("a child must be waitable");
@@ -8306,13 +8461,7 @@ mod tests {
 
         // Everything above happens before anybody is released, so what races
         // is the save and only the save.
-        let go = store.with_extension("go");
-        for _ in 0..4_000 {
-            if go.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_to_be_released(&store);
 
         match db.save(&store) {
             Ok(()) => std::process::exit(0),
@@ -8430,6 +8579,7 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let children: Vec<(String, std::process::Child)> = ["one", "two"]
             .iter()
@@ -8445,7 +8595,8 @@ mod tests {
                 )
             })
             .collect();
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        rendezvous.wait_for(children.len());
+        rendezvous.release();
         let codes = collect_codes(children);
 
         let saved = codes.iter().filter(|(_, code)| *code == 0).count();
@@ -8529,6 +8680,7 @@ mod tests {
         seed.save(&store).expect("the first save creates the store");
 
         let values: Vec<String> = (1..=5).map(|n| format!("handoff-{n}")).collect();
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let children: Vec<(String, std::process::Child)> = values
             .iter()
@@ -8544,7 +8696,8 @@ mod tests {
                 )
             })
             .collect();
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        rendezvous.wait_for(children.len());
+        rendezvous.release();
         let codes = collect_codes(children);
 
         let history = every_committed_version(&store, "features/x.yaml");
@@ -8617,6 +8770,7 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let children: Vec<(String, std::process::Child)> = (1..=4)
             .map(|n| {
@@ -8630,7 +8784,8 @@ mod tests {
                 (name, child)
             })
             .collect();
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        rendezvous.wait_for(children.len());
+        rendezvous.release();
         let codes = collect_codes(children);
 
         for (name, code) in &codes {
@@ -8701,6 +8856,7 @@ mod tests {
         seed.save(&store).expect("the first save creates the store");
 
         let values: Vec<String> = (1..=4).map(|n| format!("said-{n}")).collect();
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let children: Vec<(String, std::process::Child)> = values
             .iter()
@@ -8716,7 +8872,8 @@ mod tests {
                 )
             })
             .collect();
-        std::fs::write(store.with_extension("go"), "").unwrap();
+        rendezvous.wait_for(children.len());
+        rendezvous.release();
         let codes = collect_codes(children);
 
         let mut checked = 0;
@@ -8784,7 +8941,6 @@ mod tests {
             db.get_feature_mut("x")
                 .expect("the seed feature")
                 .agent_handoff = "CHILD".to_string();
-            announce_loaded(&store);
 
             let err = db
                 .save(&store)
@@ -8816,15 +8972,16 @@ mod tests {
         seed.default_branch = NO_TRUNK.to_string();
         seed.save(&store).expect("the first save creates the store");
 
+        let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let child = race_child(
             &exe,
             "plan::tests::a_commit_on_our_entity_while_we_commit_refuses_us_rather_than_being_replaced",
             LATE_COMMIT,
             &store,
-            &format!("{PAUSE_BEFORE_COMMITTING}:2500"),
+            &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
         );
-        wait_for_the_child_to_load(&store);
+        rendezvous.wait_for(1);
 
         let mut winner = Database::load(&store).expect("the winner must load the store");
         winner
@@ -8834,6 +8991,7 @@ mod tests {
         winner
             .save(&store)
             .expect("the winner's save is uncontended and must land");
+        rendezvous.release();
 
         expect_child_to_pass(child, "the overtaken save did not refuse");
 

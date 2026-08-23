@@ -250,8 +250,21 @@ mod tests {
 
     use crate::plan::test_support::{lock_process_env, scratch_name};
 
+    /// Build a fixture by running `script` in `dir`.
+    ///
+    /// The repository variables are cleared for the same reason
+    /// [`git::run_with_index`] clears them: `GIT_DIR` and its relatives are
+    /// stronger than the directory a `git init` or `git worktree add` names,
+    /// so a stray one in this process's environment would build the fixture in
+    /// somebody else's repository and leave the assertion below describing a
+    /// directory that was never created. These are process-global, and this is
+    /// a test binary in which other tests set them.
     fn sh(dir: &Path, script: &str) {
-        let out = std::process::Command::new("sh")
+        let mut command = std::process::Command::new("sh");
+        for name in git::INHERITED_REPOSITORY_ENV {
+            command.env_remove(name);
+        }
+        let out = command
             .args(["-c", script])
             .current_dir(dir)
             .output()

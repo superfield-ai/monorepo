@@ -6553,12 +6553,25 @@ steps:
     }
 
     /// Several features are driven in one round, and the agent calls really do
-    /// overlap: three vendors that each sleep ~0.4s finish in well under the
-    /// 1.2s a sequential run would need.
+    /// overlap: none of the three vendors can finish until all three have
+    /// started, so a round that ran them one after another cannot finish at
+    /// all.
+    ///
+    /// This used to time the round instead — three vendors sleeping 0.4s each,
+    /// and an assertion that the whole thing took under a second, on the
+    /// reasoning that 1.2s of sequential sleeping could not fit. It is the same
+    /// mistake the plan store's race tests made: what the assertion measures is
+    /// how much of the next second this process gets, so under a saturated
+    /// `cargo test --workspace` it went red because the machine was busy rather
+    /// than because the agents stopped overlapping. The barrier below says the
+    /// same thing without a clock — the three vendors have to be alive at the
+    /// same moment or none of them gets past it.
     #[test]
     fn batch_runs_agents_concurrently() {
         let store = TempStore::new("batch-parallel-test");
         let db_path = store.path();
+        let arrivals = store.dir().join("arrivals");
+        std::fs::create_dir_all(&arrivals).unwrap();
 
         let mut db = Database::new();
         for id in ["a", "b", "c"] {
@@ -6573,10 +6586,23 @@ steps:
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
         let steps = flow.steps.into_iter().map(convert_step).collect();
         db.register_flow("one", &flow.name, None, yaml, steps);
+        // Announce this agent, then refuse to finish until the other two have
+        // announced themselves. The wait is bounded only so that a broken run
+        // fails rather than hanging: at the bound the vendor exits non-zero,
+        // its step does not complete, and the assertion below says so.
+        let barrier = format!(
+            "set -e; : > {dir}/$$; \
+             for _ in $(seq 1 1000); do \
+                 [ \"$(ls {dir} | wc -l)\" -ge 3 ] && exec echo done; \
+                 sleep 0.01; \
+             done; \
+             exit 1",
+            dir = arrivals.display()
+        );
         db.vendor_register(
             "slow",
             "sh",
-            vec!["-c".into(), "sleep 0.4; echo done".into()],
+            vec!["-c".into(), barrier],
             PromptDelivery::Stdin,
             VendorOutput::Text,
             None,
@@ -6590,9 +6616,7 @@ steps:
         };
         let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
 
-        let started = std::time::Instant::now();
         let worked = run_batch(&mut db, &db_path, &args, &ids);
-        let elapsed = started.elapsed();
 
         assert_eq!(worked.worked.len(), 3, "all three should have run");
         assert!(
@@ -6602,12 +6626,8 @@ steps:
         assert_eq!(db.flow_executions.len(), 3);
         assert!(
             db.flow_executions.values().all(|e| e.state.done),
-            "each flow should finish"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1000),
-            "3x0.4s agents should overlap; took {:?}",
-            elapsed
+            "each flow should finish, and none of them can unless all three \
+             agents were running at the same moment"
         );
     }
 
