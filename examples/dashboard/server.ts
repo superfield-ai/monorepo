@@ -9,7 +9,7 @@
  * than something this server should re-derive.
  */
 
-import { resolve, join } from "node:path";
+import { resolve, join, basename } from "node:path";
 import { existsSync } from "node:fs";
 import { parseTestTotals, dedupeCiFailures } from "./ci.ts";
 
@@ -29,6 +29,68 @@ function resolveBinary(): string {
   return Bun.which("fctl") ?? Bun.which("forgectl") ?? "fctl";
 }
 const FCTL = resolveBinary();
+
+/* AGENTS.md: the plan is a sibling repo, <repo>.plan. Nothing in fctl prints
+   its location, so follow the documented convention and let it be overridden. */
+const PLAN_REPO = Bun.env.PLAN_REPO ?? join(REPO_ROOT, "..", `${basename(REPO_ROOT)}.plan`);
+
+async function git(cwd: string, ...args: string[]): Promise<string | null> {
+  try {
+    const p = Bun.spawn(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "ignore" });
+    const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+    return code === 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/* forgectl records no completion timestamp — `claimed_at` is the only time
+   field on a feature. Two places do record one:
+
+   - the plan repo, where every mutating command is exactly one commit, so
+     `fctl merge-feature <id>` carries the moment the tool recorded the merge;
+   - the code repo, where a feature's merge_commit has a commit date.
+
+   The plan repo is authoritative but only reaches back to the file-store
+   migration; merge_commit covers some merges made before it. A feature
+   completed before the file store and without a merge commit has no
+   recoverable time anywhere, and is reported as unknown rather than guessed
+   at — a made-up "done 3 minutes ago" is worse than an honest gap. */
+const completedAt = new Map<string, number>();
+const noTimeFor = new Set<string>();
+let planScanKey = "";
+
+async function refreshCompletionTimes(features: Record<string, any>) {
+  const done = Object.entries(features).filter(([, f]) => DONE.has(f.status));
+  const key = done.map(([id]) => id).sort().join(",");
+
+  if (key !== planScanKey) {
+    planScanKey = key;
+    const log = await git(PLAN_REPO, "log", "--format=%ct%x00%s");
+    if (log) {
+      // Newest first, so the last write wins and that is the earliest commit
+      // recording the feature as done.
+      for (const line of log.split("\n")) {
+        const [ct, subject = ""] = line.split("\u0000");
+        let m = /^fctl merge-feature (\S+)/.exec(subject);
+        if (!m) {
+          const w = /^fctl set-status (\S+) wontfix/.exec(subject);
+          if (w) m = w;
+        }
+        if (m) completedAt.set(m[1], Number(ct));
+      }
+    }
+  }
+
+  for (const [id, f] of done) {
+    if (completedAt.has(id) || noTimeFor.has(id)) continue;
+    const sha = f.mergeCommit;
+    const out = sha ? await git(REPO_ROOT, "log", "-1", "--format=%ct", sha) : null;
+    const t = out && Number(out.trim());
+    if (t) completedAt.set(id, t);
+    else noTimeFor.add(id);
+  }
+}
 
 async function fctl(...args: string[]): Promise<{ out: string; err: string }> {
   const proc = Bun.spawn([FCTL, ...args], {
@@ -166,6 +228,7 @@ async function snapshot() {
       problem: f.problem,
       branch: f.branch_name,
       claimed: f.claimed_by,
+      mergeCommit: f.merge_commit,
       criteria: f.acceptance_criteria,
       testPlan: f.test_plan,
       handoff: f.agent_handoff || null,
@@ -176,6 +239,14 @@ async function snapshot() {
       rank: readyRank.get(id) ?? null,
       bumped: bumped.has(id),
     };
+  }
+
+  await refreshCompletionTimes(features);
+  let unknownDone = 0;
+  for (const [id, f] of Object.entries(features) as [string, any][]) {
+    if (!DONE.has(f.status)) continue;
+    f.doneAt = completedAt.get(id) ?? null;
+    if (f.doneAt === null) unknownDone++;
   }
 
   const all = Object.values(features);
@@ -223,6 +294,7 @@ async function snapshot() {
     next: plan.next,
     ciSummary,
     ciFailures,
+    doneUnknownTime: unknownDone,
   };
 }
 
@@ -257,6 +329,7 @@ function makePatch(from: any, to: any) {
     readyOrder: to.readyOrder,
     next: to.next,
     ciSummary: to.ciSummary,
+    doneUnknownTime: to.doneUnknownTime,
     features,
   };
   if (!same(from.ciFailures, to.ciFailures)) patch.ciFailures = to.ciFailures;

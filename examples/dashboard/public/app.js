@@ -230,20 +230,24 @@ function paintDetail() {
    reads as if one task were up next when five are already underway — so this
    lists the work in flight, one full-width row each, and falls back to a
    single next pick only when there genuinely is none. */
+/* The row shape both the in-progress and recently-done sections use. */
+function taskRow(f, label, right) {
+  return `<button class="actrow" data-open="${esc(f.id)}">
+      <span class="lbl">${esc(label)}</span>
+      <span class="who">${esc(f.id)}</span>
+      <span class="pill st-${stateOf(f)}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>
+      <span class="why">${esc(right)}</span>
+    </button>`;
+}
+
 function renderActivity(d) {
+  const row = (f, label) =>
+    taskRow(f, label, `risk ${f.risk}${f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""} — open detail`);
+
   const running = Object.values(d.features)
     .filter((f) => stateOf(f) === "prog")
     .sort((a, b) => a.id.localeCompare(b.id));
   const next = d.next && d.features[d.next.id] ? d.features[d.next.id] : null;
-
-  const row = (f, label) => `<button class="actrow" data-open="${esc(f.id)}">
-      <span class="lbl">${esc(label)}</span>
-      <span class="who">${esc(f.id)}</span>
-      <span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span>
-      <span class="why">risk ${f.risk}${
-        f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""
-      } — open detail</span>
-    </button>`;
 
   if (running.length) {
     setText($("act-title"), `In progress · ${running.length}`);
@@ -267,6 +271,70 @@ function renderActivity(d) {
     return;
   }
   $("activity").style.display = "none";
+}
+
+/* Recently completed work, in the same row shape as what is in progress.
+
+   The window auto-selects the tightest one that has anything in it — 15
+   minutes, then an hour, then a day — so a quiet stretch widens the view
+   instead of showing an empty box. Choosing a window by hand pins it. */
+const WINDOWS = [
+  { s: 900, label: "15 min" },
+  { s: 3600, label: "1 hour" },
+  { s: 86400, label: "24 hours" },
+];
+let recentWindow = WINDOWS[0].s;
+let recentExplicit = false;
+
+const doneWithin = (d, secs) => {
+  const now = Date.now() / 1000;
+  return Object.values(d.features)
+    .filter((f) => f.doneAt && now - f.doneAt <= secs)
+    .sort((a, b) => b.doneAt - a.doneAt);
+};
+
+function sinceText(t) {
+  const m = Math.max(0, Math.round(Date.now() / 1000 - t) / 60);
+  if (m < 1) return "just now";
+  if (m < 60) return `${Math.round(m)} min ago`;
+  const h = m / 60;
+  return h < 24 ? `${Math.round(h)}h ago` : `${Math.round(h / 24)}d ago`;
+}
+
+function renderRecent(d) {
+  if (!recentExplicit) {
+    recentWindow = WINDOWS.find((w) => doneWithin(d, w.s).length)?.s ?? WINDOWS[WINDOWS.length - 1].s;
+  }
+  const win = WINDOWS.find((w) => w.s === recentWindow) ?? WINDOWS[0];
+  const rows = doneWithin(d, win.s);
+
+  [...$("recent-toggle").children].forEach((b) =>
+    b.setAttribute("aria-pressed", String(Number(b.dataset.w) === recentWindow)),
+  );
+
+  // forgectl stores no completion time, so say how much of the past is simply
+  // not recoverable rather than implying nothing happened.
+  const gap = d.doneUnknownTime
+    ? ` ${d.doneUnknownTime} earlier completion${d.doneUnknownTime === 1 ? " has" : "s have"} no recorded time —
+       forgectl stores none, and these predate the plan's file history.`
+    : "";
+  setHTML(
+    $("recent-note"),
+    rows.length
+      ? `${rows.length} completed in the last ${win.label}.${gap}`
+      : `Nothing completed in the last ${win.label}.${gap}`,
+  );
+
+  setHTML(
+    $("recent-list"),
+    rows.length
+      ? rows
+          .map((f) =>
+            taskRow(f, sinceText(f.doneAt), `risk ${f.risk}${f.mergeCommit ? ` · ${f.mergeCommit.slice(0, 7)}` : ""} — open detail`),
+          )
+          .join("")
+      : "",
+  );
 }
 
 /* Transitive downstream: every group that cannot start until `id` completes. */
@@ -628,6 +696,7 @@ function render(next) {
   renderStats(data);
   renderRail(data);
   renderActivity(data);
+  renderRecent(data);
   if (detailId) paintDetail();
   renderDag(data);
   renderCi(data);
@@ -660,12 +729,20 @@ function wireOpeners(root) {
 wireOpeners($("groups"));
 wireOpeners($("ci-jobs"));
 wireOpeners($("act-list"));
+wireOpeners($("recent-list"));
 
 $("detail-close").addEventListener("click", closeDetail);
 dlg().addEventListener("close", () => { detailId = null; });
 // Clicking the backdrop lands on the dialog element itself, not its content.
 dlg().addEventListener("click", (e) => { if (e.target === dlg()) closeDetail(); });
 
+$("recent-toggle").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  recentWindow = Number(b.dataset.w);
+  recentExplicit = true;
+  renderRecent(data);
+});
 $("dag-toggle").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
@@ -697,7 +774,10 @@ function ago() {
     setLive("up", s < 2 ? `${word} · just now` : `${word} · ${s}s ago`);
   }
 }
-setInterval(ago, 1000);
+setInterval(() => {
+  ago();
+  if (data) renderRecent(data);
+}, 1000);
 
 /* Some proxies (Cloudflare quick tunnels among them) buffer text/event-stream
    and never flush the body. Rather than sit on a dead stream, give SSE a

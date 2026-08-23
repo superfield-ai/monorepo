@@ -276,6 +276,7 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .rules b{color:var(--ink); font-weight:600}
 
 .act-list{display:flex; flex-direction:column; gap:9px}
+.recent-note{margin:-4px 0 15px; font-size:13px; color:var(--ink-2); max-width:78ch}
 /* Neutral by default. Six rows of tinted blue reads as six alerts; the state
    pill already says "in progress", so the row itself stays quiet and only
    responds to the pointer. */
@@ -376,6 +377,19 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <span class="note" id="act-note"></span>
   </div>
   <div class="act-list" id="act-list"></div>
+</section>
+
+<section id="recent">
+  <div class="shead">
+    <h2>Recently done</h2>
+    <div class="filters" id="recent-toggle">
+      <button data-w="900" aria-pressed="true">15 min</button>
+      <button data-w="3600" aria-pressed="false">1 hour</button>
+      <button data-w="86400" aria-pressed="false">24 hours</button>
+    </div>
+  </div>
+  <p class="recent-note" id="recent-note"></p>
+  <div class="act-list" id="recent-list"></div>
 </section>
 
 <section>
