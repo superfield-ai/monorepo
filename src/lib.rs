@@ -89,6 +89,26 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
     }
 }
 
+/// A problem statement as it should be stored, or the reason it must not be.
+///
+/// Every route by which a problem statement reaches a feature goes through
+/// here, because the rule is a property of the store rather than of one
+/// command: a blank problem is worse than a false one, since nothing
+/// downstream can tell an emptied statement apart from work nobody has
+/// specified yet. Leaving that rule to `set-problem` alone would let
+/// `add-feature ""` create the state `set-problem` refuses to create, and
+/// `capture -m ""` blank one that already reads true.
+///
+/// The text is trimmed on the way in as well as tested, so a statement pasted
+/// out of an editor is not stored wrapped in the whitespace that came with it.
+fn clean_problem(text: &str) -> Result<String, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Problem must not be empty");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// The clap parser for a `FeatureKind` argument.
 ///
 /// clap cannot see the valid kinds through `FromStr`, so `--kind bug` used to
@@ -558,8 +578,8 @@ enum Commands {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Capability {
-    /// Edit a feature's specification: criteria, test plan, handoff, risk, kind,
-    /// touchpoints, test surfaces, spec quality.
+    /// Edit a feature's specification: problem statement, criteria, test plan,
+    /// handoff, risk, kind, touchpoints, test surfaces, spec quality.
     Spec,
     /// Add work to the plan: new features, new groups, placing them in the tree.
     Plan,
@@ -574,6 +594,22 @@ impl Capability {
             Capability::Spec => "spec",
             Capability::Plan => "plan",
             Capability::Replan => "replan",
+        }
+    }
+
+    /// What holding this capability lets a caller do, as `show-capabilities`
+    /// prints it. A method rather than a `match` buried in the printer so a
+    /// test can read it without capturing stdout: this line is the only place
+    /// a caller is told what a capability covers, and it silently fell a
+    /// whole spec field behind the table it describes.
+    fn gates(self) -> &'static str {
+        match self {
+            Capability::Spec => {
+                "edit a feature's spec (problem, criteria, test plan, handoff, \
+                 risk, kind, touchpoints, test surfaces, spec quality)"
+            }
+            Capability::Plan => "add work (add-feature, add-group, place it in the tree)",
+            Capability::Replan => "re-wire the DAG (dependencies, nesting, parallelism, bump)",
         }
     }
 
@@ -1056,6 +1092,18 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("{}", why);
                 return false;
             }
+            // The same rule `set-problem` enforces, applied to the other way
+            // in: a feature added with a blank problem would be a feature
+            // nothing downstream can distinguish from unspecified work, and
+            // the only route back would be the command that refuses to create
+            // it. Checked in argument order, after the id and before the risk.
+            let problem = match clean_problem(&problem) {
+                Ok(text) => text,
+                Err(why) => {
+                    println!("{}", why);
+                    return false;
+                }
+            };
             if risk == 0 || risk > 10 {
                 println!("Risk must be 1-10, got {}", risk);
                 return false;
@@ -1307,24 +1355,29 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         Commands::SetProblem { id, problem } => {
             // A problem statement can go stale, and until now the only cure
             // was hand-editing the store. It must not be curable by emptying
-            // it, though: a blank problem is worse than a false one, because
-            // nothing downstream can tell it apart from work nobody has
-            // specified yet. Checked before the lookup, like set-risk's range.
-            if problem.trim().is_empty() {
-                println!("Problem must not be empty");
+            // it either, which is what `clean_problem` refuses.
+            //
+            // The id is checked first even though the text is the cheaper
+            // check: when both arguments are wrong, naming only the text would
+            // send the operator to fix the argument that matters less and
+            // leave them to discover the wrong id on the next attempt.
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
                 return false;
             }
-            match db.get_feature_mut(&id) {
-                Some(f) => {
-                    f.problem = problem;
-                    println!("Updated problem for {}", id);
-                    true
+            let problem = match clean_problem(&problem) {
+                Ok(text) => text,
+                Err(why) => {
+                    println!("{}", why);
+                    return false;
                 }
-                None => {
-                    println!("Feature {} not found", id);
-                    false
-                }
-            }
+            };
+            let feature = db
+                .get_feature_mut(&id)
+                .expect("the feature was found a few lines above");
+            feature.problem = problem;
+            println!("Updated problem for {}", id);
+            true
         }
 
         Commands::SetSpecQuality { id, quality } => match db.get_feature_mut(&id) {
@@ -1420,7 +1473,12 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 };
                 println!(
                     "{} [{}] {}{}{}{}",
-                    id, feature.status, feature.problem, branch, ci, deps
+                    id,
+                    feature.status,
+                    one_line(&feature.problem),
+                    branch,
+                    ci,
+                    deps
                 );
             }
             false
@@ -1856,7 +1914,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             } else {
                 for id in &ready {
                     let f = &db.features[id];
-                    println!("{} [{}] {} (risk={})", id, f.status, f.problem, f.risk);
+                    println!(
+                        "{} [{}] {} (risk={})",
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
+                    );
                 }
             }
             false
@@ -2307,7 +2371,10 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     let f = &db.features[id];
                     println!(
                         "Next: {} [{}] {} (risk={})",
-                        id, f.status, f.problem, f.risk
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
                     );
                     if let Some(pos) = db.group_position(id) {
                         println!("  {}", pos);
@@ -2344,7 +2411,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 let label = if i == 0 { "PRIMARY" } else { "SPEC" };
                 println!(
                     "  {} {} [{}] {} (risk={})",
-                    label, id, f.status, f.problem, f.risk
+                    label,
+                    id,
+                    f.status,
+                    one_line(&f.problem),
+                    f.risk
                 );
             }
             // Only the primary is claimed: the speculative picks stay open
@@ -2562,6 +2633,18 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("Error: feature {} already exists — pick another id", id);
                 return false;
             }
+            // `-m` is both the commit subject and the new feature's problem
+            // statement, so an empty one would write a blank subject and file
+            // the work under a problem nothing downstream can read. Refused
+            // here, with the other argument checks, because the alternative is
+            // discovering it after `git add` has already run.
+            let message = match message.as_deref().map(clean_problem).transpose() {
+                Ok(text) => text,
+                Err(why) => {
+                    println!("{}", why);
+                    return false;
+                }
+            };
             if forge_git::git_is_linked_worktree() {
                 println!(
                     "Error: this is a linked worktree, not the {} checkout.",
@@ -2831,7 +2914,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     let label = if i == 0 { "PRIMARY" } else { "SPEC" };
                     println!(
                         "\n  {} {} [{}] {} (risk={})",
-                        label, id, f.status, f.problem, f.risk
+                        label,
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
                     );
                     if let Some(pos) = db.group_position(id) {
                         println!("    {}", pos);
@@ -3452,14 +3539,30 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
     }
 }
 
-/// First N characters of a problem statement, for listings where the full
-/// text would drown the structure. `show-feature` remains the way to read one
-/// in full.
+/// Prose flattened onto a single row: every control character becomes a space.
+///
+/// The same treatment `plan::printable` gives a commit subject, and for the
+/// same reason. Listings print one entity per row and hang columns off the end
+/// of the text — `show-ready`'s `(risk=N)`, `list-features`' `deps=[…]`, the
+/// tree's markers — while a problem statement pasted out of an editor arrives
+/// carrying the newlines it was wrapped in. Left alone, one such statement
+/// splits its row in two and those columns land against a line that names no
+/// feature. `show-feature` prints the stored text untouched and stays the way
+/// to read a statement as it was written.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// First N characters of a problem statement, on one line, for listings where
+/// the full text would drown the structure.
 fn truncate_problem(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+    let flat = one_line(s);
+    if flat.chars().count() <= max {
+        return flat;
     }
-    let kept: String = s.chars().take(max).collect();
+    let kept: String = flat.chars().take(max).collect();
     format!("{}\u{2026}", kept)
 }
 
@@ -3479,11 +3582,7 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
     println!();
     for cap in ALL_CAPS {
         let held = if granted.contains(cap) { "yes" } else { "NO " };
-        println!("  [{}] {:<7} {}", held, cap.as_str(), match cap {
-            Capability::Spec => "edit a feature's spec (criteria, test plan, handoff, risk, kind, touchpoints, surfaces)",
-            Capability::Plan => "add work (add-feature, add-group, place it in the tree)",
-            Capability::Replan => "re-wire the DAG (dependencies, nesting, parallelism, bump)",
-        });
+        println!("  [{}] {:<7} {}", held, cap.as_str(), cap.gates());
     }
     println!();
     println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
@@ -4658,6 +4757,143 @@ mod tests {
         }
     }
 
+    /// A corrected statement is usually pasted, and a paste brings its
+    /// surroundings with it. Storing the padding would put it in every listing
+    /// and in the YAML the store keeps under review, so the text is trimmed on
+    /// the way in rather than at each place that prints it.
+    #[test]
+    fn cmd_set_problem_stores_the_statement_trimmed() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetProblem {
+                id: "a".to_string(),
+                problem: "  the branch is gone, not merely stale\n".to_string(),
+            },
+            None,
+            0,
+        );
+        assert!(dirty);
+        assert_eq!(
+            db.features["a"].problem,
+            "the branch is gone, not merely stale"
+        );
+    }
+
+    /// `add-feature` is the other way a problem statement enters the store, so
+    /// the rule `set-problem` enforces has to hold here too — otherwise the
+    /// state `set-problem` refuses to create is creatable one command earlier,
+    /// and `set-problem` is the only thing standing between the plan and it.
+    #[test]
+    fn cmd_add_feature_rejects_a_blank_problem() {
+        let mut db = Database::new();
+        for blank in ["", "   ", "\n\t "] {
+            let dirty = execute_command(
+                &mut db,
+                Commands::AddFeature {
+                    id: "a".to_string(),
+                    problem: blank.to_string(),
+                    branch_name: "feature/a".to_string(),
+                    status: FeatureStatus::Proposed,
+                    acceptance_criteria: Vec::new(),
+                    test_plan: Vec::new(),
+                    agent_handoff: String::new(),
+                    kind: FeatureKind::Feature,
+                    risk: 5,
+                    touchpoints: Vec::new(),
+                    test_surfaces: Vec::new(),
+                },
+                None,
+                0,
+            );
+            assert!(!dirty, "a blank problem {:?} was accepted", blank);
+            assert!(
+                !db.features.contains_key("a"),
+                "a blank problem {:?} still created the feature",
+                blank
+            );
+        }
+    }
+
+    /// And `capture -m` is the third: it files the message as the new
+    /// feature's problem statement. Refused before `capture` reaches git —
+    /// which is what this test relies on, since it runs in whatever checkout
+    /// the suite happens to be in.
+    #[test]
+    fn cmd_capture_rejects_a_blank_message() {
+        let mut db = Database::new();
+        let dirty = execute_command(
+            &mut db,
+            Commands::Capture {
+                id: "a".to_string(),
+                message: Some("   ".to_string()),
+                push: false,
+                dry_run: false,
+                pathspecs: Vec::new(),
+            },
+            None,
+            0,
+        );
+        assert!(!dirty, "a blank capture message was accepted");
+        assert!(
+            db.features.is_empty(),
+            "a refused capture must not file a feature"
+        );
+    }
+
+    /// Listings print one feature per row and hang columns off the end of the
+    /// problem statement, so a statement carrying the newlines it was pasted
+    /// with would split its row and leave `(risk=N)` against a line naming no
+    /// feature. `show-feature` still prints the stored text as written.
+    #[test]
+    fn a_multi_line_problem_is_flattened_for_one_line_listings() {
+        assert_eq!(
+            one_line("line one is here\nline two breaks the row"),
+            "line one is here line two breaks the row"
+        );
+        assert_eq!(
+            truncate_problem("first\nsecond", 72),
+            "first second",
+            "a listing must not be handed a newline"
+        );
+        assert_eq!(
+            truncate_problem("abcdef\nghi", 8),
+            "abcdef g\u{2026}",
+            "flattening must not change where the text is cut"
+        );
+    }
+
+    /// `show-capabilities` is the one place a caller is told what a capability
+    /// buys them, and the plugin points agents at it by name. Derived from the
+    /// command names rather than spot-checked, so a spec setter added later
+    /// cannot be left out of the sentence that claims to list them.
+    #[test]
+    fn the_spec_capability_description_names_every_spec_setter() {
+        let description = Capability::Spec.gates();
+        let setters = [
+            "set-problem",
+            "set-criteria",
+            "set-test-plan",
+            "set-handoff",
+            "set-risk",
+            "set-kind",
+            "set-touchpoints",
+            "set-test-surfaces",
+            "set-spec-quality",
+        ];
+        for setter in setters {
+            let field = setter.trim_start_matches("set-").replace('-', " ");
+            assert!(
+                description.contains(&field),
+                "the spec capability description omits {} ({:?}): {}",
+                setter,
+                field,
+                description
+            );
+        }
+    }
+
     /// The kinds have to reach the operator from the parser itself. clap gets
     /// them from `FeatureKind::ALL`, so pin that the argument really carries
     /// that list and that every entry in it still parses — the failure this
@@ -5360,6 +5596,8 @@ mod tests {
             },
         ];
         for cmd in &cmds {
+            let required =
+                required_capability(cmd).expect("every command listed here is a gated one");
             assert!(
                 check_capability(cmd, &default, None).is_ok(),
                 "{:?} refused",
@@ -5370,23 +5608,29 @@ mod tests {
                 "{:?} should be refused in the read-only posture",
                 cmd
             );
+            // Holding *a* capability is not holding *this* one: a caller who
+            // was granted `plan` must still be refused a spec edit, and the
+            // refusal has to name both the command and the capability it
+            // wants or there is nothing for the operator to act on. Checked
+            // for every gated command, since none of this is a property of
+            // whichever command was added most recently.
+            for other in ALL_CAPS.iter().filter(|c| **c != required) {
+                let refused = match check_capability(cmd, std::slice::from_ref(other), None) {
+                    Err(why) => why,
+                    Ok(()) => panic!("{:?} passed while holding only {}", cmd, other.as_str()),
+                };
+                assert!(
+                    refused.contains(&command_name(cmd)),
+                    "the refusal does not name the command: {}",
+                    refused
+                );
+                assert!(
+                    refused.contains(required.as_str()),
+                    "the refusal does not name the capability: {}",
+                    refused
+                );
+            }
         }
-    }
-
-    /// `set-problem` edits the spec, so it belongs behind the same capability
-    /// as the other spec editors — and holding a different capability must
-    /// not be mistaken for holding that one.
-    #[test]
-    fn caps_set_problem_needs_the_spec_capability() {
-        let cmd = Commands::SetProblem {
-            id: "a".into(),
-            problem: "p".into(),
-        };
-        assert_eq!(required_capability(&cmd), Some(Capability::Spec));
-        assert!(check_capability(&cmd, &[Capability::Spec], None).is_ok());
-        let refused = check_capability(&cmd, &[Capability::Plan], None).unwrap_err();
-        assert!(refused.contains("set-problem"), "{}", refused);
-        assert!(refused.contains("spec"), "{}", refused);
     }
 
     #[test]
@@ -5952,14 +6196,20 @@ mod tests {
     fn linked_worktree_resolves_to_the_main_checkouts_database() {
         let _guard = lock_cwd();
         let repo = init_repo("forgectl-lib-worktree-db-test");
-        sh(
-            &repo,
-            "git worktree add -q ../forgectl-lib-worktree-db-test-wt -b feature/w main",
-        );
         let wt = repo
             .parent()
             .unwrap()
             .join("forgectl-lib-worktree-db-test-wt");
+        // The worktree lives beside the repo rather than inside it, so
+        // `init_repo`'s own cleanup does not reach it: one run that fails
+        // before the removal at the end leaves the directory behind, and
+        // `git worktree add` then refuses on every later run on that machine.
+        // Cleared up front, the way `init_repo` clears the repo.
+        let _ = std::fs::remove_dir_all(&wt);
+        sh(
+            &repo,
+            "git worktree add -q ../forgectl-lib-worktree-db-test-wt -b feature/w main",
+        );
 
         let from_main = in_dir(&repo, || resolve_db_path(&no_plan_path()));
         let from_wt = in_dir(&wt, || resolve_db_path(&no_plan_path()));

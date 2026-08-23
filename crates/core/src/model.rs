@@ -123,7 +123,10 @@ impl FeatureKind {
     /// The spelling the CLI accepts and prints. Both `Display` and `FromStr`
     /// go through here, so the set of strings that parse and the set that get
     /// printed are the same strings rather than two copies of one list.
-    pub const fn as_str(&self) -> &'static str {
+    ///
+    /// Taken by value, like the CLI's own `Capability::as_str`: the kind is
+    /// `Copy`, so a reference to it buys the caller nothing.
+    pub const fn as_str(self) -> &'static str {
         match self {
             FeatureKind::Feature => "feature",
             FeatureKind::DevScout => "dev-scout",

@@ -409,20 +409,20 @@ Never gated: every read-only query, and everything that records what git, CI, or
 
 | Command | Mutates | Description |
 |---|---|---|
-| `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated) |
+| `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated; the problem statement may not be blank) |
 | `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)) |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
 | `set-review <id> <verdict>` | yes | Record review gate result |
 | `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
 | `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
-| `set-parallel-safe <id> --safe <true|false>` | yes | Set parallel_safe flag (default: false) |
-| `set-parallel-group <id> --group <name|none>` | yes | Set parallel group membership |
+| `set-parallel-safe <id> --safe <true\|false>` | yes | Set parallel_safe flag (default: false) |
+| `set-parallel-group <id> --group <name\|none>` | yes | Set parallel group membership |
 | `set-kind <id> <feature\|dev-scout\|chore>` | yes | Change feature kind |
 | `set-risk <id> <1-10>` | yes | Set risk level |
 | `set-handoff <id> <text>` | yes | Update agent handoff text |
 | `set-problem <id> <text>` | yes | Rewrite the problem statement (rejects an empty one) |
-| `set-spec-quality <id> <quality|none>` | yes | Set spec quality rating |
+| `set-spec-quality <id> <quality\|none>` | yes | Set spec quality rating |
 | `set-touchpoints <id> <t1,t2,...>` | yes | Set expected touchpoints |
 | `set-test-surfaces <id> <s1,s2,...>` | yes | Set test surfaces |
 | `list-features` | no | List all features with status |
@@ -457,9 +457,9 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `group-remove-child <parent> <child>` | yes | Un-nest a child group |
 | `set-group-depends <group> --depends-on <dep>` | yes | Declare group dependency |
 | `remove-group-depends <group> --depends-on <dep>` | yes | Remove a group dependency |
-| `set-group-parallel <group> --parallel <true|false>` | yes | Toggle group parallelizability |
-| `set-group-serialization-reason <group> <reason|none>` | yes | Set why group is serialized |
-| `set-group-scout-feature <group> <feature|none>` | yes | Set scout feature for group |
+| `set-group-parallel <group> --parallel <true\|false>` | yes | Toggle group parallelizability |
+| `set-group-serialization-reason <group> <reason\|none>` | yes | Set why group is serialized |
+| `set-group-scout-feature <group> <feature\|none>` | yes | Set scout feature for group |
 | `add-parallel-group <group> <group-name> <feature-ids>` | yes | Add a parallel group |
 | `remove-parallel-group <group> <group-name>` | yes | Remove a parallel group |
 | `list-groups` | no | List groups, status, and child counts |

@@ -2500,15 +2500,29 @@ mod tests {
 
     #[test]
     fn kind_parse_roundtrip() {
-        // Driven off `ALL` rather than a literal list: a kind that were added
-        // to the enum but left out of `ALL` would stop being parseable, and
-        // this test would keep passing on a hand-written list that no longer
+        // Driven off `ALL` rather than a literal list: a kind added to the
+        // enum but left out of `ALL` would stop being parseable, and this
+        // test would keep passing against a hand-written list that no longer
         // matched the type.
         for kind in FeatureKind::ALL {
             let parsed: FeatureKind = kind.as_str().parse().unwrap();
             assert_eq!(parsed, kind);
             assert_eq!(parsed.to_string(), kind.as_str());
         }
+    }
+
+    /// The three spellings themselves, pinned as literals once.
+    ///
+    /// Everything else about a kind — `Display`, `FromStr`, clap's possible
+    /// values, the rejection message, the roundtrip above — now derives from
+    /// `as_str`, so a renamed arm would agree with itself everywhere and stay
+    /// green. These strings are not UI text: `plan::schema` writes them into
+    /// `features/<id>.yaml` and parses them back out, so renaming one makes
+    /// every store already on disk unreadable by the new binary. That is a
+    /// deliberate migration, and this assertion is where it has to be admitted.
+    #[test]
+    fn kind_spellings_are_the_on_disk_format() {
+        assert_eq!(FeatureKind::value_list(", "), "feature, dev-scout, chore");
     }
 
     /// An operator who mistypes a kind should learn what to type instead from

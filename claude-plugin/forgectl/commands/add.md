@@ -9,7 +9,7 @@ Creating a feature needs the `plan` capability, which is granted by default. Pla
 
 1. **Get the id and problem.** `$ARGUMENTS` may carry both, one, or neither. A feature id must be unique — check `<bin> list-features` before choosing. If the problem statement is missing, ask; don't invent one from the id.
 2. **Draft the spec before creating anything.** A feature added as a bare stub tends to stay a stub, and `<bin> audit-features` will flag it later. Decide, and say out loud what you decided:
-   - `--kind` (feature / bug / chore / … — `<bin> add-feature --help` lists the accepted values)
+   - `--kind` (`feature`, `dev-scout` or `chore` — these three and nothing else; `<bin> add-feature --help` lists them too)
    - `--risk` 1-10
    - `--acceptance-criteria` — what must be observably true for this to be done
    - `--test-plan` — how each criterion gets verified
