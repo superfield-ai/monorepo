@@ -7,3 +7,6 @@ edition = "2021"
 forge-core = { path = "../core" }
 forge-git = { path = "../git" }
 forge-ci = { path = "../ci" }
+# For the CI log records `run_ci` writes: one JSON object per line, built with
+# `json!` at the three call sites that emit one.
+serde_json = "1"

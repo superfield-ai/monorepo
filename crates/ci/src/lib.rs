@@ -1,5 +1,7 @@
 use forge_core::GateVerdict;
 
+pub mod log;
+
 pub struct CiResult {
     pub green: bool,
     pub stdout: String,

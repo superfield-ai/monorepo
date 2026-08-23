@@ -129,6 +129,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         .get(feature_id)
         .ok_or_else(|| format!("feature {} not found", feature_id))?;
     let branch = f.branch_name.clone();
+    let branch_sha = f.branch_sha.clone();
     let trunk = db.effective_default_branch().to_string();
 
     if !forge_git::git_branch_exists(&branch) {
@@ -137,6 +138,35 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             feature_id, branch
         ));
     }
+
+    // Taken once, before anything runs, and never taken again: it is the
+    // partition this whole run is filed under, so a run that crosses midnight
+    // stays in the directory it started in. The guards above have already
+    // answered — a run that never happened gets no log.
+    let started_at = now_secs();
+    let log_root = forge_ci::log::log_root(db.config());
+    let (run_log, mut log_note) =
+        match forge_ci::log::RunLog::open(&log_root, feature_id, started_at) {
+            Ok(log) => {
+                // Written before the command is spawned, so a run killed halfway
+                // still leaves a record of what was attempted.
+                let _ = log.event(
+                    "run_start",
+                    started_at,
+                    serde_json::json!({
+                        "feature": feature_id,
+                        "branch": branch,
+                        "sha": branch_sha,
+                        "command": ci_command,
+                    }),
+                );
+                (Some(log), String::new())
+            }
+            // A log that cannot be written is reported, not fatal. CI answering
+            // the gate matters more than the record of it, and a state directory
+            // that is unwritable would otherwise take the gate down with it.
+            Err(why) => (None, format!(" log=unwritten({})", why)),
+        };
 
     // If the branch lives in a worktree, run CI *there*. Git refuses to check
     // out a branch that is already in a worktree, so the old checkout-in-place
@@ -154,6 +184,25 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             ci
         }
     };
+    let ended_at = now_secs();
+
+    if let Some(log) = &run_log {
+        // One record per printed line, so `grep -r` over the log root matches
+        // a line somebody can read rather than a whole run escaped into one
+        // JSON string.
+        let _ = log.output("stdout", ended_at, &ci.stdout);
+        let _ = log.output("stderr", ended_at, &ci.stderr);
+        let _ = log.event(
+            "run_end",
+            ended_at,
+            serde_json::json!({
+                "green": ci.green,
+                "duration_secs": ended_at.saturating_sub(started_at),
+                "worktree": worktree,
+            }),
+        );
+        log_note = format!(" log={}", log.path().display());
+    }
 
     // Keep what CI said, so a failure can be handed back to the agent.
     // Bounded: this lands in the database and in a prompt.
@@ -174,10 +223,19 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
     f.ci_head_sha = f.branch_sha.clone();
+    // The link from this verdict back to the log that explains it — and the
+    // only thing that stops retention deleting the partition it is in while
+    // the feature is still in the active set.
+    f.ci_run_id = run_log.as_ref().map(|log| log.run_id().to_string());
     f.ci_output = if combined.is_empty() {
         None
     } else {
         Some(truncate(&combined, CI_OUTPUT_LIMIT))
+    };
+
+    let retention_note = match enforce_log_policy(db, &log_root, ended_at) {
+        Some(note) => format!(" retention: {}", note),
+        None => String::new(),
     };
 
     let status_label = if ci.green { "PASS" } else { "FAIL" };
@@ -186,13 +244,47 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         None => String::new(),
     };
     Ok(format!(
-        "{}: ci={}{} stdout={} stderr={}",
+        "{}: ci={}{}{}{} stdout={} stderr={}",
         feature_id,
         status_label,
         where_label,
+        log_note,
+        retention_note,
         truncate(&ci.stdout, 200),
         truncate(&ci.stderr, 200),
     ))
+}
+
+/// Whether this process has already applied the log policy.
+///
+/// Retention is enforced by forgectl rather than by a cron job running
+/// `find -delete`, and a CI run is the natural moment: it is when the log root
+/// last grew. Once per process, though — an auto loop running twenty features
+/// should walk the partitions once, not twenty times.
+static LOG_POLICY_APPLIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Apply the configured retention and compression policy, and report it only
+/// if something actually moved.
+///
+/// A node with no policy configured is left completely alone — `retention_days`
+/// defaults to `0`, which means keep forever, and the flag is not even claimed
+/// in that case so that a node which later configures one still gets its first
+/// pass. A failure here is a note on the CI message and never an error: a
+/// retention problem must not turn a green run red.
+fn enforce_log_policy(db: &Database, root: &std::path::Path, now: u64) -> Option<String> {
+    let config = db.config();
+    if config.log_retention_days.value == 0 && !config.log_compress_beyond_horizon.value {
+        return None;
+    }
+    if LOG_POLICY_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    match forge_ci::log::prune(root, db, now, false) {
+        Ok(report) if report.changed_nothing() => None,
+        Ok(report) => Some(report.summary()),
+        Err(why) => Some(format!("skipped ({})", why)),
+    }
 }
 
 pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String> {
@@ -325,6 +417,7 @@ mod tests {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
+            ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -352,8 +445,13 @@ mod tests {
 
     /// Build a repo on `main` plus a worktree holding `feature/x`, and return
     /// the repo root. The caller must run from inside it.
+    ///
+    /// The process id is part of the name because the first thing this does is
+    /// delete the directory: two test binaries running at once would otherwise
+    /// remove each other's fixture mid-test, which is the documented cause of
+    /// the intermittent `plan::tests` failures.
     fn repo_with_worktree(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(name);
+        let root = std::env::temp_dir().join(format!("{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -587,6 +685,147 @@ mod tests {
             out
         );
         assert!(!db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Retention is enforced by forgectl itself, on the occasion the log root
+    /// last grew, rather than by a cron job running `find -delete`.
+    ///
+    /// The one test in this crate that configures a policy, deliberately:
+    /// `enforce_log_policy` applies it once per process, so a second test
+    /// setting one would race this for the single pass.
+    #[test]
+    fn a_ci_run_applies_the_configured_retention_policy_itself() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-retention-test");
+        let state = repo.parent().unwrap().join("state");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        // A partition from well outside any plausible window, written the same
+        // way a run would have written it a fortnight ago.
+        let root = state.join("repo").join("logs").join("ci");
+        let stale = now_secs() - 14 * 86_400;
+        let old = forge_ci::log::RunLog::open(&root, "x", stale).unwrap();
+        old.event("run_start", stale, serde_json::json!({}))
+            .unwrap();
+        let old_day = old.path().parent().unwrap().to_path_buf();
+        assert!(old_day.is_dir());
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: "true".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            state_dir: forge_core::config::Resolved {
+                value: state.clone(),
+                layer: forge_core::config::Layer::Global,
+            },
+            log_retention_days: forge_core::config::Resolved {
+                value: 3,
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            !old_day.exists(),
+            "the stale partition survived a run that had a retention policy"
+        );
+        assert!(msg.contains("retention: 1 partition(s) removed"), "{}", msg);
+        // And the run that just happened is still there to read. Every record
+        // of it carries the run id, so a search for that finds the whole run
+        // rather than one line of it.
+        let fresh = db.features["x"].ci_run_id.clone().unwrap();
+        let hits = forge_ci::log::grep(&root, &fresh).unwrap();
+        assert!(
+            !hits.is_empty() && hits.iter().all(|hit| hit.run_id == fresh),
+            "retention took the log of the run that triggered it: {:?}",
+            hits
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The whole point of the layout, exercised end to end through the one
+    /// function every CI path goes through: a run writes a JSONL file into the
+    /// partition for the day it started, one record per printed line, and
+    /// stamps the feature with the id that names it.
+    #[test]
+    fn run_ci_writes_a_partitioned_log_and_stamps_the_run_id() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-log-test");
+        let state = repo.parent().unwrap().join("state");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: "echo 'first line'; echo 'second line'; echo oops >&2".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            // Absolute, so nothing here depends on the directory the test
+            // happens to be standing in.
+            state_dir: forge_core::config::Resolved {
+                value: state.clone(),
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        let run_id = db.features["x"]
+            .ci_run_id
+            .clone()
+            .expect("the run should have stamped its id on the feature");
+        let day = forge_ci::log::run_day(&run_id).unwrap();
+        let root = state.join("repo").join("logs").join("ci");
+        let path = root
+            .join(format!("{:04}", day.0))
+            .join(format!("{:02}", day.1))
+            .join(format!("{:02}", day.2))
+            .join(format!("{}.jsonl", run_id));
+        assert!(path.is_file(), "no log at {:?} (message was {})", path, msg);
+        assert!(msg.contains(&format!("log={}", path.display())), "{}", msg);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                record["kind"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["run_start", "stdout", "stdout", "stderr", "run_end"],
+            "one record per printed line, bracketed by the run: {}",
+            text
+        );
+        // Greppable as written, with no tooling — the criterion the layout is
+        // built around.
+        assert!(text.contains("second line"), "{}", text);
+
+        // And the search finds it, which is the same question asked through
+        // the command. Two hits, not one, and deliberately so: the pattern is
+        // matched against the raw record exactly as `grep -r` matches it, so
+        // the `run_start` record that carries the command text answers too.
+        let hits = forge_ci::log::grep(&root, "second line").unwrap();
+        assert_eq!(hits.len(), 2, "{:?}", hits);
+        assert!(hits.iter().all(|hit| hit.run_id == run_id));
+        assert_eq!(hits[0].kind, "run_start");
+        assert_eq!(hits[1].kind, "stdout");
+        assert_eq!(hits[1].line, "second line");
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

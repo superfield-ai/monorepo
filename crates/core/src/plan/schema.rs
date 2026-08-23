@@ -357,6 +357,7 @@ impl FeatureFileV1 {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
+            ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             ci_output: None,
@@ -750,14 +751,19 @@ fn entity_path(kind: &str, id: &str, completed_at: Option<u64>) -> PathBuf {
     }
 }
 
-/// The UTC year and month of a Unix timestamp.
+/// The UTC year, month and day of a Unix timestamp.
 ///
 /// Hand-rolled rather than pulled from a date crate: forge-core has three
 /// dependencies and none of them is a calendar, and this is the only date
 /// arithmetic in the store. The algorithm is Howard Hinnant's
 /// `civil_from_days`, which is exact for every day in the proleptic Gregorian
 /// calendar and needs no table.
-pub fn utc_year_month(timestamp: u64) -> (i64, u32) {
+///
+/// The day component is what the CI log layout partitions on — a run is filed
+/// under `logs/ci/<YYYY>/<MM>/<DD>/`. It is computed here, beside the month,
+/// rather than in `forge-ci`, because a second copy of `civil_from_days` in
+/// another crate is two calendars that can disagree about a leap day.
+pub fn utc_year_month_day(timestamp: u64) -> (i64, u32, u32) {
     // Days since 1970-01-01, then shifted to an era starting 0000-03-01 so
     // that the leap day lands at the end of a year rather than in the middle.
     let z = (timestamp / 86_400) as i64 + 719_468;
@@ -768,8 +774,20 @@ pub fn utc_year_month(timestamp: u64) -> (i64, u32) {
     let year = year_of_era as i64 + era * 400;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let mp = (5 * day_of_year + 2) / 153; // [0, 11], March-based
+    let day = day_of_year - (153 * mp + 2) / 5 + 1; // [1, 31]
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month as u32)
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
+}
+
+/// The UTC year and month of a Unix timestamp — [`utc_year_month_day`] with
+/// the day dropped, which is the resolution the plan archive files records at.
+pub fn utc_year_month(timestamp: u64) -> (i64, u32) {
+    let (year, month, _) = utc_year_month_day(timestamp);
+    (year, month)
 }
 
 /// `YYYY-MM`, which is how a month is written everywhere a human reads one and
@@ -795,16 +813,16 @@ pub fn month_key(text: &str) -> Option<(i64, u32)> {
     (1..=12).contains(&month).then_some((year, month))
 }
 
-/// The first second of a UTC month — the inverse of [`utc_year_month`], to the
-/// resolution an `archive/<YYYY>/<MM>` path actually carries.
+/// The first second of a UTC day — the inverse of [`utc_year_month_day`], and
+/// the whole reason retention can decide a partition's age without opening a
+/// file in it.
 ///
-/// A load reads the archive's directory names and nothing else, so the only
-/// date it can recover for a file it has not opened is the month it is filed
-/// under. This turns that back into a timestamp so the two directions of the
-/// mapping meet: `utc_year_month(month_start(y, m)) == (y, m)` for every month
-/// this store can name. The algorithm is Hinnant's `days_from_civil`, the
+/// A `logs/ci/<YYYY>/<MM>/<DD>` directory name is all the date there is until
+/// something reads the runs inside it, so turning that name back into a
+/// timestamp is what lets a prune compare a partition against a horizon by
+/// arithmetic alone. The algorithm is Hinnant's `days_from_civil`, the
 /// counterpart of the `civil_from_days` above.
-pub fn month_start(year: i64, month: u32) -> u64 {
+pub fn day_start(year: i64, month: u32, day: u32) -> u64 {
     let month = month as i64;
     // Shift to an era starting 0000-03-01, so that a leap day is the last day
     // of a year rather than an insertion in the middle of one.
@@ -812,12 +830,25 @@ pub fn month_start(year: i64, month: u32) -> u64 {
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let year_of_era = y - era * 400; // [0, 399]
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_era =
+        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year + day as i64 - 1;
     let days = era * 146_097 + day_of_era - 719_468;
-    // A month before 1970 has no place in an archive this writer produced, and
-    // the callers want a `u64` of seconds; clamping is the honest answer to a
-    // path naming one.
+    // A day before 1970 has no place in an archive or a log root this writer
+    // produced, and the callers want a `u64` of seconds; clamping is the honest
+    // answer to a path naming one.
     days.max(0) as u64 * 86_400
+}
+
+/// The first second of a UTC month — the inverse of [`utc_year_month`], to the
+/// resolution an `archive/<YYYY>/<MM>` path actually carries.
+///
+/// A load reads the archive's directory names and nothing else, so the only
+/// date it can recover for a file it has not opened is the month it is filed
+/// under. This turns that back into a timestamp so the two directions of the
+/// mapping meet: `utc_year_month(month_start(y, m)) == (y, m)` for every month
+/// this store can name.
+pub fn month_start(year: i64, month: u32) -> u64 {
+    day_start(year, month, 1)
 }
 
 // --- Version dispatch ---
@@ -1061,6 +1092,7 @@ mod tests {
             ci_tests_collected: 149,
             ci_tests_executed: 149,
             ci_head_sha: Some("cafebabe".to_string()),
+            ci_run_id: Some("20260823T141530Z-plan-file-format".to_string()),
             review_verdict: GateVerdict::Pass,
             review_head_sha: Some("cafebabe".to_string()),
             ci_output: Some("test result: ok. 149 passed".to_string()),
@@ -1400,6 +1432,57 @@ mod tests {
         assert_eq!(utc_year_month(1_767_225_600), (2026, 1));
     }
 
+    /// The day component the CI log layout partitions on, at the same days the
+    /// month test picks — plus the round trip, because a partition directory
+    /// name is turned back into a timestamp every time retention decides
+    /// whether that day is past the horizon.
+    #[test]
+    fn utc_year_month_day_is_exact_at_the_awkward_days() {
+        assert_eq!(utc_year_month_day(0), (1970, 1, 1));
+        // 2024-02-29T23:59:59Z — a leap day, and the last second of it.
+        assert_eq!(utc_year_month_day(1_709_251_199), (2024, 2, 29));
+        // 2024-03-01T00:00:00Z — the following second.
+        assert_eq!(utc_year_month_day(1_709_251_200), (2024, 3, 1));
+        // 2025-12-31T23:59:59Z and the new year one second later.
+        assert_eq!(utc_year_month_day(1_767_225_599), (2025, 12, 31));
+        assert_eq!(utc_year_month_day(1_767_225_600), (2026, 1, 1));
+    }
+
+    /// `day_start` is the inverse of `utc_year_month_day`, and the two meet on
+    /// every day of a leap year and of the year after it — a partition whose
+    /// name did not survive the round trip would be pruned as some other day.
+    #[test]
+    fn day_start_round_trips_through_every_day_of_two_years() {
+        // 2024-01-01T00:00:00Z, chosen so the walk crosses a leap day, a
+        // month end and a year end without a calendar to consult.
+        let mut at = 1_704_067_200;
+        let end = at + 731 * 86_400;
+        while at < end {
+            let (year, month, day) = utc_year_month_day(at);
+            assert_eq!(
+                day_start(year, month, day),
+                at,
+                "{:04}-{:02}-{:02} did not round trip",
+                year,
+                month,
+                day
+            );
+            at += 86_400;
+        }
+    }
+
+    /// `month_start` is `day_start` on the first of the month, and the month
+    /// helpers still answer what they answered before the day was extracted
+    /// out of them.
+    #[test]
+    fn month_start_is_the_first_day_of_its_month() {
+        assert_eq!(month_start(2024, 2), day_start(2024, 2, 1));
+        assert_eq!(utc_year_month(month_start(2024, 2)), (2024, 2));
+        assert_eq!(utc_year_month_day(month_start(2026, 1)), (2026, 1, 1));
+        // Before the epoch there is nothing to name, and both clamp alike.
+        assert_eq!(day_start(1969, 12, 31), 0);
+    }
+
     /// No derived field appears in a plan file, in either direction. Grepping
     /// the rendered bytes is a blunt instrument and that is why it is used:
     /// it fails if someone adds a key to the struct, and it fails for a key
@@ -1449,6 +1532,7 @@ mod tests {
         assert_eq!(back.ci_tests_collected, 0);
         assert_eq!(back.ci_tests_executed, 0);
         assert_eq!(back.ci_head_sha, None);
+        assert_eq!(back.ci_run_id, None);
         assert_eq!(back.review_verdict, GateVerdict::None);
         assert_eq!(back.review_head_sha, None);
         assert_eq!(back.ci_output, None);

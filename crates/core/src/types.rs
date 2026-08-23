@@ -87,6 +87,20 @@ pub struct Feature {
     pub ci_tests_executed: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
+    /// The id of the CI log run this verdict came out of, once one has been
+    /// written.
+    ///
+    /// This is the only link from a gate verdict back to the log that explains
+    /// it, and retention is what needs it: a day partition may not be deleted
+    /// while a feature that is still in the active set points at a run inside
+    /// it. The id carries its own date — `<YYYYMMDD>T<HHMMSS>Z-<feature-id>` —
+    /// so the partition follows from the id by arithmetic, with no second
+    /// timestamp field to keep in step and no directory to scan.
+    ///
+    /// Derived, like the rest of the CI block: written by `run_ci` from what
+    /// this node just did, never by hand, and never committed to a plan file.
+    #[serde(default)]
+    pub ci_run_id: Option<String>,
 
     pub review_verdict: GateVerdict,
     pub review_head_sha: Option<String>,
@@ -224,6 +238,7 @@ impl Feature {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
+            ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
