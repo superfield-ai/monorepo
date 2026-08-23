@@ -57,12 +57,22 @@ fn truncate_chars(s: &str, max: usize) -> String {
 pub struct Database {
     pub features: HashMap<String, Feature>,
     pub groups: HashMap<String, Group>,
+    /// The CI command, as the plan store used to hold it.
+    ///
+    /// The **legacy layer**, below every layer in [`crate::config`] and above
+    /// nothing but the built-in default. Nothing writes it any more:
+    /// `set-ci-command` edits the committed `.forgectl.yaml` instead, and
+    /// clears this the first time it supersedes it. It stays readable so that
+    /// the stores written before the split keep answering, and it leaves when
+    /// the last of them has been migrated. Read it through
+    /// [`effective_ci_command`](Self::effective_ci_command), never directly.
     #[serde(default)]
     pub ci_command: String,
-    /// The trunk branch worktree creation, `merge-feature`, and sync target.
-    /// Empty means unset — same "empty string means not configured"
-    /// convention `ci_command` already uses — and falls back to `"main"` via
-    /// `effective_default_branch()`, the historical hardcoded value.
+    /// The trunk branch, as the plan store used to hold it.
+    ///
+    /// The legacy layer again, on the same terms as `ci_command`: empty means
+    /// unset, [`effective_default_branch`](Self::effective_default_branch) is
+    /// how it is read, and the configuration layers out-vote it.
     #[serde(default)]
     pub default_branch: String,
     #[serde(default)]
@@ -91,6 +101,18 @@ pub struct Database {
     /// therefore nothing to conflict with.
     #[serde(skip)]
     store: std::cell::RefCell<crate::plan::StoreState>,
+
+    /// The configuration this database was loaded under — the resolved view
+    /// of `.forgectl.yaml`, the operator's `config.yaml`, the environment and
+    /// the flags. See [`crate::config`].
+    ///
+    /// `#[serde(skip)]`, and that is the whole point of the split: this is not
+    /// part of the plan and is never written into the store. A `Database::new()`
+    /// carries [`Config::default`](crate::config::Config::default), which is
+    /// the built-in bottom layer and nothing more, so a database built by hand
+    /// answers `main` and no CI command without touching a filesystem.
+    #[serde(skip)]
+    config: crate::config::Config,
 }
 
 fn now_secs() -> u64 {
@@ -117,12 +139,70 @@ impl Database {
         Self::default()
     }
 
+    /// The configuration resolved for this invocation. See [`crate::config`].
+    pub fn config(&self) -> &crate::config::Config {
+        &self.config
+    }
+
+    /// Attach a resolved configuration.
+    ///
+    /// [`load`](Self::load) resolves one itself, so the only callers are
+    /// `fctl`, which has already resolved one to find the store it is about to
+    /// load, and tests that want a layer without a filesystem.
+    pub fn set_config(&mut self, config: crate::config::Config) {
+        self.config = config;
+    }
+
+    /// The trunk branch: the configuration if any layer sets it, then the
+    /// deprecated plan-store copy, then `"main"`.
+    ///
+    /// The plan-store copy sits between the configuration and the built-in
+    /// default rather than beside either, because it is a value somebody
+    /// really did set — just in the place this split moved away from. Out-voted
+    /// by every configuration layer, and `show-default-branch` says so out loud
+    /// when it is what answered.
     pub fn effective_default_branch(&self) -> &str {
-        if self.default_branch.is_empty() {
-            "main"
-        } else {
-            &self.default_branch
+        if self.config.trunk.is_set() {
+            return &self.config.trunk.value;
         }
+        if !self.default_branch.is_empty() {
+            return &self.default_branch;
+        }
+        "main"
+    }
+
+    /// Which layer [`effective_default_branch`](Self::effective_default_branch)
+    /// took its answer from.
+    pub fn trunk_source(&self) -> crate::config::Layer {
+        if self.config.trunk.is_set() {
+            return self.config.trunk.layer;
+        }
+        if !self.default_branch.is_empty() {
+            return crate::config::Layer::PlanStore;
+        }
+        crate::config::Layer::Default
+    }
+
+    /// The CI command, on the same terms as the trunk: configuration first,
+    /// then the deprecated plan-store copy, then nothing at all. Empty means
+    /// no CI is configured, which is what `run-ci` refuses on.
+    pub fn effective_ci_command(&self) -> &str {
+        if self.config.ci_command.is_set() {
+            return &self.config.ci_command.value;
+        }
+        &self.ci_command
+    }
+
+    /// Which layer [`effective_ci_command`](Self::effective_ci_command) took
+    /// its answer from.
+    pub fn ci_command_source(&self) -> crate::config::Layer {
+        if self.config.ci_command.is_set() {
+            return self.config.ci_command.layer;
+        }
+        if !self.ci_command.is_empty() {
+            return crate::config::Layer::PlanStore;
+        }
+        crate::config::Layer::Default
     }
 
     pub fn add_feature(&mut self, feature: Feature) {
@@ -227,9 +307,25 @@ impl Database {
     /// in an unrelated repository leaves no plan store behind. What is new is
     /// that a *damaged* store still refuses to load rather than loading
     /// partially, and that a store written by a newer forgectl loads anyway.
+    /// The configuration is resolved here rather than in [`crate::plan::load`],
+    /// which stays a pure store reader: every one of this function's callers
+    /// gets a correct trunk and CI command with no edit, and `Database::new()`
+    /// in the plan tests still touches neither git nor the environment. The
+    /// cost is one `git rev-parse` per load; `fctl` pays it once by going
+    /// through [`load_with_config`](Self::load_with_config) with the
+    /// configuration it already had to resolve to find this path.
     pub fn load(path: &Path) -> Result<Self, String> {
+        let config = crate::config::resolve_from_process(&crate::config::Overrides::default())?;
+        Self::load_with_config(path, config)
+    }
+
+    /// [`load`](Self::load) for a caller that has already resolved the
+    /// configuration — which `fctl` has, because `--db` and the project file's
+    /// `plan_path` are what told it which store to load.
+    pub fn load_with_config(path: &Path, config: crate::config::Config) -> Result<Self, String> {
         let (mut db, state) = crate::plan::load(path)?;
         db.store = std::cell::RefCell::new(state);
+        db.config = config;
         Ok(db)
     }
 
@@ -2298,9 +2394,81 @@ mod tests {
         let mut db = Database::new();
         db.default_branch = "trunk".to_string();
         seed_store(&db, &store);
-        let loaded = Database::load(&store).unwrap();
+        // `load_with_config` rather than `load`, and with the empty
+        // configuration: what survives the round trip is the question here, and
+        // a plain `load` would answer it with forgectl's own `.forgectl.yaml`,
+        // which the test binary is standing inside of.
+        let loaded = Database::load_with_config(&store, crate::config::Config::default()).unwrap();
         assert_eq!(loaded.effective_default_branch(), "trunk");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A configured trunk out-votes the copy left in the plan store, which is
+    /// the whole of criterion 5 seen from below: two hosts reading the same
+    /// committed file get the same answer even when one of them has a stale
+    /// `default_branch` sitting in its ledger.
+    #[test]
+    fn effective_default_branch_prefers_the_config_over_the_legacy_store_field() {
+        let mut db = Database::new();
+        db.default_branch = "legacy".to_string();
+        db.set_config(config_with_trunk("filed"));
+        assert_eq!(db.effective_default_branch(), "filed");
+        assert_eq!(db.trunk_source(), crate::config::Layer::Project);
+    }
+
+    /// And the migration's other half: a store written before the split, in a
+    /// repository with no project file, still answers what it always did — and
+    /// says where the answer came from, so `show-default-branch` can offer the
+    /// one command that moves it.
+    #[test]
+    fn the_legacy_store_field_still_answers_when_no_layer_does() {
+        let mut db = Database::new();
+        db.default_branch = "legacy".to_string();
+        assert_eq!(db.effective_default_branch(), "legacy");
+        assert_eq!(db.trunk_source(), crate::config::Layer::PlanStore);
+
+        let empty = Database::new();
+        assert_eq!(empty.effective_default_branch(), "main");
+        assert_eq!(empty.trunk_source(), crate::config::Layer::Default);
+    }
+
+    /// The same pair for the CI command. This is what keeps the workflow
+    /// crate's `run_ci` tests honest without a filesystem: whichever layer they
+    /// set, `effective_ci_command` is the one thing that reads it.
+    #[test]
+    fn effective_ci_command_prefers_the_config_over_the_legacy_store_field() {
+        let mut db = Database::new();
+        db.ci_command = "make legacy".to_string();
+        assert_eq!(db.effective_ci_command(), "make legacy");
+        assert_eq!(db.ci_command_source(), crate::config::Layer::PlanStore);
+
+        db.set_config(crate::config::Config {
+            ci_command: crate::config::Resolved {
+                value: "cargo test --workspace".to_string(),
+                layer: crate::config::Layer::Project,
+            },
+            ..Default::default()
+        });
+        assert_eq!(db.effective_ci_command(), "cargo test --workspace");
+        assert_eq!(db.ci_command_source(), crate::config::Layer::Project);
+
+        assert_eq!(Database::new().effective_ci_command(), "");
+        assert_eq!(
+            Database::new().ci_command_source(),
+            crate::config::Layer::Default
+        );
+    }
+
+    /// A configuration whose only setting is the trunk, at the layer a
+    /// committed `.forgectl.yaml` answers from.
+    fn config_with_trunk(trunk: &str) -> crate::config::Config {
+        crate::config::Config {
+            trunk: crate::config::Resolved {
+                value: trunk.to_string(),
+                layer: crate::config::Layer::Project,
+            },
+            ..Default::default()
+        }
     }
 
     #[test]

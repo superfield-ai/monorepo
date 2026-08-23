@@ -119,7 +119,7 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
 }
 
 pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
-    let ci_command = db.ci_command.clone();
+    let ci_command = db.effective_ci_command().to_string();
     if ci_command.is_empty() {
         return Err("no ci_command configured (use set-ci-command)".to_string());
     }
@@ -331,6 +331,24 @@ mod tests {
         }
     }
 
+    /// Configure the CI command the way a committed `.forgectl.yaml` does.
+    ///
+    /// Since the configuration split, `run_ci` reads
+    /// `Database::effective_ci_command`, and the project file is the layer
+    /// that answers it in every real repository — so that is the layer these
+    /// tests set. `Database::ci_command` is still consulted underneath, but it
+    /// is the deprecated copy nothing writes any more, and a test that went on
+    /// setting it would be exercising the path being retired.
+    fn set_ci_command(db: &mut Database, command: &str) {
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: command.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ..Default::default()
+        });
+    }
+
     /// Build a repo on `main` plus a worktree holding `feature/x`, and return
     /// the repo root. The caller must run from inside it.
     fn repo_with_worktree(name: &str) -> PathBuf {
@@ -368,7 +386,7 @@ mod tests {
             &repo.join("../wt-x"),
             "echo hi > only-in-worktree.txt && git add -A && git commit -qm wt",
         );
-        db.ci_command = "test -f only-in-worktree.txt".to_string();
+        set_ci_command(&mut db, "test -f only-in-worktree.txt");
 
         let msg = run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
@@ -556,7 +574,7 @@ mod tests {
 
         let mut db = Database::new();
         db.add_feature(feature("x", "feature/x"));
-        db.ci_command = "echo 'FAILED test_login: expected 200'; exit 1".to_string();
+        set_ci_command(&mut db, "echo 'FAILED test_login: expected 200'; exit 1");
 
         run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
@@ -620,7 +638,7 @@ mod tests {
 
         let mut db = Database::new();
         db.add_feature(feature("x", "feature/x"));
-        db.ci_command = "true".to_string();
+        set_ci_command(&mut db, "true");
 
         sync_branch(&mut db, "x").unwrap();
         let branch_sha = db.features["x"].branch_sha.clone();
@@ -648,7 +666,7 @@ mod tests {
 
         let mut db = Database::new();
         db.add_feature(feature("x", "feature/x"));
-        db.ci_command = "true".to_string();
+        set_ci_command(&mut db, "true");
 
         sync_branch(&mut db, "x").unwrap();
         run_ci(&mut db, "x").unwrap();

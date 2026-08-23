@@ -142,6 +142,34 @@ fn repo_anchor() -> Option<PathBuf> {
     anchor.map(Path::to_path_buf)
 }
 
+/// Whether a working tree is the *plan* checkout rather than a code repo.
+///
+/// The same two facts [`store_at_anchor`] insists on, asked of the checkout
+/// itself instead of the bare repo behind it: the directory is named
+/// `<x>.plan`, and the repository it belongs to already holds
+/// `refs/heads/plan`. Neither fact alone is proof — a genuine code repository
+/// may be called `whatever.plan`, and a code repo may have a branch called
+/// `plan` — and the cheap one is checked first, so the git call runs only for
+/// the handful of directories that could possibly be a store.
+///
+/// `resolve_plan_path` needs this indirectly, through `store_at_anchor`, so
+/// that `cd ctl.plan && fctl status-summary` reads the real ledger.
+/// `config::project_root` needs it directly and for the mirror-image reason:
+/// the plan checkout is a working tree, so `git rev-parse --show-toplevel`
+/// there answers *it*, and the project layer would be read out of — and
+/// `set-default-branch` written into — the ledger's own checkout instead of
+/// the code repo one directory over.
+pub fn is_plan_checkout(root: &Path) -> bool {
+    let Some(name) = root.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !name.ends_with(".plan") {
+        return false;
+    }
+    let plan_ref = format!("refs/heads/{}", crate::plan::PLAN_BRANCH);
+    git::run(root, &["rev-parse", "--verify", "--quiet", &plan_ref]).ok
+}
+
 /// The store that belongs to a code repo anchored at `root`: its sibling
 /// `<stem>.plan`, where `stem` is `root`'s own name with a trailing `.git`
 /// removed.

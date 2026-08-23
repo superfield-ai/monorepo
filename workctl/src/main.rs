@@ -24,22 +24,46 @@ struct Cli {
     command: Commands,
 }
 
-/// Resolve the plan store to use for this invocation.
+/// Resolve the configuration layers for this invocation, and with them the
+/// plan store: `--db` is the flag layer of the `plan_path` key, `$FORGECTL_DB`
+/// its environment layer, and `.forgectl.yaml` can name the store outright.
 ///
 /// `--db` still names the store, and still names the same store `fctl` uses;
 /// the store is now a directory — the plan checkout, a sibling of the code
 /// repo's root named `<stem>.plan`. An explicit `--db` always wins.
 ///
-/// The resolution itself lives in `forge_core::plan::resolve_plan_path`, the
-/// one both binaries share, so `workctl` and `fctl` cannot disagree about
-/// which ledger they are editing — they hand each other this path across six
-/// subprocess boundaries, so a second opinion here would be a second, silent
-/// plan. Going through git's common dir also fixes a live bug for free:
-/// `workctl` run inside one of `fctl ensure-worktree`'s linked worktrees used
-/// to resolve the cwd-relative default, find nothing there, and load an empty
-/// database that its next save would fork into a disconnected plan.
-fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
-    forge_core::plan::resolve_plan_path(explicit)
+/// The resolution itself lives in `forge_core::config`, the one both binaries
+/// share, so `workctl` and `fctl` cannot disagree about which ledger they are
+/// editing — they hand each other this path across six subprocess boundaries,
+/// so a second opinion here would be a second, silent plan. That shared
+/// function moved down a level when `plan_path` became a configuration key: a
+/// `workctl` still calling `plan::resolve_plan_path` derived the sibling store
+/// while `fctl`, in the same directory, used the one the project file names.
+/// Underneath, when no layer names a store, it is still the same
+/// git-common-dir walk: `workctl` run inside one of `fctl ensure-worktree`'s
+/// linked worktrees resolves the main checkout's store rather than an empty
+/// database its next save would fork.
+///
+/// Resolved once here and handed to `Database::load_with_config`, rather than
+/// letting `Database::load` resolve a second time from the process: the second
+/// resolution has no flags to work from, so a `workctl --db /srv/x.plan` run
+/// from outside any working tree would find the store and then answer the
+/// *built-in* trunk for the project that store belongs to.
+///
+/// A configuration this binary cannot read exits 2, as it does in `fctl`: the
+/// same bad input, the same code, and before the store has been touched.
+fn resolve_config(explicit: Option<PathBuf>) -> forge_core::config::Config {
+    let flags = forge_core::config::Overrides {
+        trunk: None,
+        plan_path: explicit,
+    };
+    match forge_core::config::resolve_from_process(&flags) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -2960,12 +2984,13 @@ fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
-    let db_path = resolve_db_path(cli.db);
+    let config = resolve_config(cli.db);
+    let db_path = forge_core::config::plan_store_path(&config);
     // A missing store already loads as an empty database, so any error here
     // means the store exists and cannot be read. Continuing would hand back an
     // empty database that the next mutating command would save straight over
     // the top of the user's real one.
-    let mut db = match Database::load(&db_path) {
+    let mut db = match Database::load_with_config(&db_path, config) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -5585,6 +5610,12 @@ steps:
     // rather than trusting that it is the only one that ever will.
     static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// What `main` does with `--db`, in one call: resolve the layers, then ask
+    /// them for the store.
+    fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
+        forge_core::config::plan_store_path(&resolve_config(explicit))
+    }
+
     /// workctl and fctl hand each other `--db` across six subprocess
     /// boundaries, and `fctl ensure-worktree` runs agents inside linked
     /// worktrees that hold no store of their own. So a worktree has to
@@ -5644,6 +5675,63 @@ steps:
         let explicit = PathBuf::from("/tmp/explicit.plan");
         assert_eq!(
             in_dir(&wt, &|| resolve_db_path(Some(explicit.clone()))),
+            explicit
+        );
+    }
+
+    /// `plan_path` is a configuration key, and both binaries have to read it.
+    /// While `workctl` still called `plan::resolve_plan_path` directly, a repo
+    /// whose `.forgectl.yaml` named a store had two ledgers: `fctl` edited the
+    /// named one and `workctl`, in the same directory, bootstrapped the
+    /// derived sibling.
+    #[test]
+    fn the_project_files_plan_path_names_the_store_for_workctl_too() {
+        let _guard = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let sh = |dir: &Path, script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir)
+                .output()
+                .expect("failed to run shell");
+            assert!(
+                out.status.success(),
+                "`{}` failed: {}",
+                script,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let in_dir = |dir: &Path, f: &dyn Fn() -> PathBuf| {
+            let previous = std::env::current_dir().unwrap();
+            std::env::set_current_dir(dir).unwrap();
+            let out = f();
+            std::env::set_current_dir(previous).unwrap();
+            out
+        };
+
+        let scratch = TempStore::new("config-plan-path-test");
+        let repo = scratch.dir().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -qb main && git config user.email t@t.t && git config user.name t              && echo one > tracked.txt && git add -A && git commit -qm init",
+        );
+        std::fs::write(
+            repo.join(forge_core::config::PROJECT_CONFIG_NAME),
+            "plan_path: '../named.plan'\n",
+        )
+        .unwrap();
+
+        let resolved = in_dir(&repo, &|| resolve_db_path(None));
+        assert_eq!(
+            resolved,
+            repo.join("../named.plan"),
+            "the store the project file names, not the derived sibling"
+        );
+
+        // `--db` is the flag layer of the same key, so it still wins.
+        let explicit = PathBuf::from("/tmp/explicit.plan");
+        assert_eq!(
+            in_dir(&repo, &|| resolve_db_path(Some(explicit.clone()))),
             explicit
         );
     }

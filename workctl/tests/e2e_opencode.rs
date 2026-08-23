@@ -244,6 +244,13 @@ impl Fixture {
         self.forge(&["set-criteria", id, "--criterion", criterion]);
         self.forge(&["set-status", id, "specced"]);
         self.forge(&["set-ci-command", ci]);
+        // Since the configuration split, that writes `.forgectl.yaml` into the
+        // fixture's working tree rather than into the plan store. Committing it
+        // is what the file is for — it is project content every clone reads —
+        // and it keeps the agent's own `git add -A` from folding forgectl's
+        // configuration into the feature commit it is being judged on.
+        self.sh("git add .forgectl.yaml && \
+             { git diff --cached --quiet || git commit -qm 'configure forgectl'; }");
     }
 
     fn worktree(&self, id: &str) -> PathBuf {
