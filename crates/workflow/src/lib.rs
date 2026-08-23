@@ -190,9 +190,22 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         // One record per printed line, so `grep -r` over the log root matches
         // a line somebody can read rather than a whole run escaped into one
         // JSON string.
-        let _ = log.output("stdout", ended_at, &ci.stdout);
-        let _ = log.output("stderr", ended_at, &ci.stderr);
-        let _ = log.event(
+        //
+        // A write that fails is reported rather than swallowed. It is still
+        // not fatal — the gate's answer matters more than the record of it —
+        // but the feature is about to claim this log as the evidence behind
+        // its verdict, and a disk that filled up half way through would
+        // otherwise leave a truncated file that the message calls `log=<path>`
+        // as if it were whole.
+        let mut trouble: Vec<String> = Vec::new();
+        let mut note = |result: Result<(), String>| {
+            if let Err(why) = result {
+                trouble.push(why);
+            }
+        };
+        note(log.output("stdout", ended_at, &ci.stdout));
+        note(log.output("stderr", ended_at, &ci.stderr));
+        note(log.event(
             "run_end",
             ended_at,
             serde_json::json!({
@@ -200,8 +213,11 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 "duration_secs": ended_at.saturating_sub(started_at),
                 "worktree": worktree,
             }),
-        );
-        log_note = format!(" log={}", log.path().display());
+        ));
+        log_note = match trouble.first() {
+            Some(why) => format!(" log={}(incomplete: {})", log.path().display(), why),
+            None => format!(" log={}", log.path().display()),
+        };
     }
 
     // Keep what CI said, so a failure can be handed back to the agent.
@@ -283,7 +299,14 @@ fn enforce_log_policy(db: &Database, root: &std::path::Path, now: u64) -> Option
     match forge_ci::log::prune(root, db, now, false) {
         Ok(report) if report.changed_nothing() => None,
         Ok(report) => Some(report.summary()),
-        Err(why) => Some(format!("skipped ({})", why)),
+        // What the pass managed before it stopped comes back with the error,
+        // because by then it may already have removed directories and this
+        // note is the only place that will ever say so.
+        Err(failure) => Some(format!(
+            "{} then stopped ({})",
+            failure.report.summary(),
+            failure.why
+        )),
     }
 }
 
@@ -705,6 +728,10 @@ mod tests {
 
         // A partition from well outside any plausible window, written the same
         // way a run would have written it a fortnight ago.
+        let store = repo.parent().unwrap().join("repo.plan");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("plan.yaml"), "features: {}\n").unwrap();
+
         let root = state.join("repo").join("logs").join("ci");
         let stale = now_secs() - 14 * 86_400;
         let old = forge_ci::log::RunLog::open(&root, "x", stale).unwrap();
@@ -728,6 +755,10 @@ mod tests {
                 value: 3,
                 layer: forge_core::config::Layer::Global,
             },
+            // A prune refuses to run against a database with no plan behind
+            // it, because such a database sees no gate verdicts and would find
+            // every partition unreferenced. A real `fctl` always has one.
+            store_path: Some(store.clone()),
             ..Default::default()
         });
 
@@ -743,11 +774,11 @@ mod tests {
         // of it carries the run id, so a search for that finds the whole run
         // rather than one line of it.
         let fresh = db.features["x"].ci_run_id.clone().unwrap();
-        let hits = forge_ci::log::grep(&root, &fresh).unwrap();
+        let found = forge_ci::log::grep(&root, &fresh).unwrap();
         assert!(
-            !hits.is_empty() && hits.iter().all(|hit| hit.run_id == fresh),
+            !found.matches.is_empty() && found.matches.iter().all(|hit| hit.run_id == fresh),
             "retention took the log of the run that triggered it: {:?}",
-            hits
+            found
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
@@ -820,13 +851,91 @@ mod tests {
         // the command. Two hits, not one, and deliberately so: the pattern is
         // matched against the raw record exactly as `grep -r` matches it, so
         // the `run_start` record that carries the command text answers too.
-        let hits = forge_ci::log::grep(&root, "second line").unwrap();
+        let found = forge_ci::log::grep(&root, "second line").unwrap();
+        let hits = found.matches;
         assert_eq!(hits.len(), 2, "{:?}", hits);
         assert!(hits.iter().all(|hit| hit.run_id == run_id));
         assert_eq!(hits[0].kind, "run_start");
         assert_eq!(hits[1].kind, "stdout");
         assert_eq!(hits[1].line, "second line");
 
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Whether this process can write through a mode that forbids it.
+    fn permissions_are_enforced() -> bool {
+        let probe =
+            std::env::temp_dir().join(format!("forge-workflow-perm-{}", std::process::id()));
+        let _ = std::fs::remove_file(&probe);
+        std::fs::write(&probe, "x").unwrap();
+        let mut mode = std::fs::metadata(&probe).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&probe, mode).unwrap();
+        let enforced = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&probe)
+            .is_err();
+        let mut mode = std::fs::metadata(&probe).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        mode.set_readonly(false);
+        let _ = std::fs::set_permissions(&probe, mode);
+        let _ = std::fs::remove_file(&probe);
+        enforced
+    }
+
+    /// A log the run could not finish writing is named as incomplete rather
+    /// than reported as though it were whole.
+    ///
+    /// The feature is about to claim this file as the evidence behind its
+    /// verdict, so a disk that filled up half way through has to show up in the
+    /// message. Still not fatal: the gate's answer matters more than the record
+    /// of it.
+    #[test]
+    fn a_log_that_could_not_be_finished_is_reported_as_incomplete() {
+        // Root writes through a mode that forbids it, which would make this
+        // vacuous rather than failing.
+        if !permissions_are_enforced() {
+            return;
+        }
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-log-broken-test");
+        let state = repo.parent().unwrap().join("state");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        // The CI command takes the log away from underneath the run, which is
+        // the one deterministic way to fail a write that has already opened.
+        // `run_ci` writes the captured output only after the command returns.
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: format!("chmod -w {}/repo/logs/ci/*/*/*/*.jsonl", state.display()),
+                layer: forge_core::config::Layer::Project,
+            },
+            state_dir: forge_core::config::Resolved {
+                value: state.clone(),
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            msg.contains("incomplete: cannot append to"),
+            "a log that could not be written was reported as whole: {}",
+            msg
+        );
+        // And the run itself still answered, which is the point of the failure
+        // being a note rather than an error.
+        assert!(msg.contains("ci=PASS"), "{}", msg);
+
+        let _ = std::process::Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(&state)
+            .status();
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 

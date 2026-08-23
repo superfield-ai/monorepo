@@ -99,6 +99,16 @@ pub struct Feature {
     ///
     /// Derived, like the rest of the CI block: written by `run_ci` from what
     /// this node just did, never by hand, and never committed to a plan file.
+    ///
+    /// The consequence of living in the node-local cache rather than in the
+    /// plan is worth stating, because it is a *retention* consequence. A cache
+    /// that is lost — or a process that wrote the log and died before its save
+    /// — leaves a partition holding a verdict's evidence with nothing naming
+    /// it, and retention becomes less conservative rather than more: it will
+    /// eventually take that day. What still holds is the horizon itself,
+    /// nothing inside `logs.retention_days` is ever a candidate, and the same
+    /// lost cache also loses `ci_checks_green`, `ci_head_sha` and `ci_output`,
+    /// so the run has to happen again anyway and will write a new log.
     #[serde(default)]
     pub ci_run_id: Option<String>,
 

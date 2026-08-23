@@ -3769,55 +3769,93 @@ fn month_label(at: u64) -> String {
     schema::month_label(schema::utc_year_month(at))
 }
 
+/// What `fctl ci grep` prints, a line at a time.
+///
+/// Pure, and separate from the arm that prints it, so the format criterion 5
+/// names — run id, date, matching line — is covered by a test rather than by
+/// reading the code. Unreadable partitions are listed after the hits and never
+/// instead of them: one bad `.gz` must not turn "here are three matches" into
+/// silence, which is the whole point of `grep` handing back both lists.
+fn grep_lines(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> Vec<String> {
+    let mut out = Vec::new();
+    // Date, run and line on one line each, so the output of a search is itself
+    // something to grep.
+    for hit in &report.matches {
+        out.push(format!(
+            "{}  {}  {}  {}",
+            forge_ci::log::day_label(hit.day),
+            hit.run_id,
+            hit.kind,
+            hit.line
+        ));
+    }
+    if report.matches.is_empty() {
+        out.push(format!(
+            "No CI log under {} holds '{}'.",
+            root.display(),
+            pattern
+        ));
+    } else {
+        out.push(format!(
+            "{} line(s) in {}",
+            report.matches.len(),
+            root.display()
+        ));
+    }
+    for why in &report.unreadable {
+        out.push(format!("unsearched: {}", why));
+    }
+    out
+}
+
+/// The same content as JSON, for consumption rather than reading.
+fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> serde_json::Value {
+    let matches: Vec<serde_json::Value> = report
+        .matches
+        .iter()
+        .map(|hit| {
+            serde_json::json!({
+                "date": forge_ci::log::day_label(hit.day),
+                "run_id": hit.run_id,
+                "kind": hit.kind,
+                "line": hit.line,
+                "file": hit.file.display().to_string(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "root": root.display().to_string(),
+        "pattern": pattern,
+        "matches": matches,
+        "unsearched": report.unreadable,
+    })
+}
+
 /// The `fctl ci` group. Returns `false` in both arms: neither touches the
 /// plan, so there is nothing for the caller to save.
 fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
     let root = forge_ci::log::log_root(db.config());
     match command {
         CiCommands::Grep { pattern, json } => {
-            let hits = match forge_ci::log::grep(&root, &pattern) {
-                Ok(hits) => hits,
+            let report = match forge_ci::log::grep(&root, &pattern) {
+                Ok(report) => report,
                 Err(why) => {
-                    println!("Error: {}", why);
-                    return false;
+                    eprintln!("Error: {}", why);
+                    std::process::exit(1);
                 }
             };
             if json {
-                let matches: Vec<serde_json::Value> = hits
-                    .iter()
-                    .map(|hit| {
-                        serde_json::json!({
-                            "date": forge_ci::log::day_label(hit.day),
-                            "run_id": hit.run_id,
-                            "kind": hit.kind,
-                            "line": hit.line,
-                            "file": hit.file.display().to_string(),
-                        })
-                    })
-                    .collect();
-                print_json(&serde_json::json!({
-                    "root": root.display().to_string(),
-                    "pattern": pattern,
-                    "matches": matches,
-                }));
-                return false;
+                print_json(&grep_json(&root, &pattern, &report));
+            } else {
+                for line in grep_lines(&root, &pattern, &report) {
+                    println!("{}", line);
+                }
             }
-            if hits.is_empty() {
-                println!("No CI log under {} holds '{}'.", root.display(), pattern);
-                return false;
+            // A search that could not open a partition is not an empty search,
+            // and a script has no other way to tell the two apart.
+            if !report.unreadable.is_empty() {
+                std::process::exit(1);
             }
-            // Date, run and line on one line each, so the output of a search
-            // is itself something to grep.
-            for hit in &hits {
-                println!(
-                    "{}  {}  {}  {}",
-                    forge_ci::log::day_label(hit.day),
-                    hit.run_id,
-                    hit.kind,
-                    hit.line
-                );
-            }
-            println!("{} line(s) in {}", hits.len(), root.display());
             false
         }
 
@@ -3828,7 +3866,16 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                         println!("{}", line);
                     }
                 }
-                Err(why) => println!("Error: {}", why),
+                // The report travels with the failure: this command deletes
+                // directories oldest first, so what it managed before it
+                // stopped is the half that cannot be undone and has to be
+                // printed.
+                Err(failure) => {
+                    for line in failure.lines() {
+                        println!("{}", line);
+                    }
+                    std::process::exit(1);
+                }
             }
             false
         }
@@ -6124,6 +6171,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A log root a test built, with two runs in it, so the `fctl ci` arms are
+    /// exercised against something real rather than against an empty
+    /// directory.
+    fn ci_log_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let state =
+            std::env::temp_dir().join(format!("forgectl-ci-cmd-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let root = state.join("logs").join("ci");
+        // 2026-08-23T14:15:30Z and the day before it.
+        for (at, line) in [
+            (1_787_408_130u64, "thread 'x' panicked at plan/mod.rs:412"),
+            (1_787_494_530, "all good here"),
+        ] {
+            let log = forge_ci::log::RunLog::open(&root, "flaky", at).unwrap();
+            log.output("stdout", at, line).unwrap();
+        }
+        (state, root)
+    }
+
+    /// Criterion 5 names the command, not just the library underneath it: a
+    /// search reports the run id, the date and the matching line. Formatting
+    /// is a pure function precisely so this can be asserted.
+    #[test]
+    fn ci_grep_reports_the_date_run_and_line_of_every_hit() {
+        let (state, root) = ci_log_fixture("grep");
+        let report = forge_ci::log::grep(&root, "panicked").unwrap();
+        let lines = grep_lines(&root, "panicked", &report);
+
+        assert_eq!(
+            lines[0],
+            format!(
+                "2026-08-22  20260822T141530Z-flaky  stdout  {}",
+                "thread 'x' panicked at plan/mod.rs:412"
+            )
+        );
+        assert_eq!(lines[1], format!("1 line(s) in {}", root.display()));
+        assert_eq!(lines.len(), 2);
+
+        // The same content as JSON, which is what a caller consumes.
+        let json = grep_json(&root, "panicked", &report);
+        assert_eq!(json["root"], root.display().to_string());
+        assert_eq!(json["pattern"], "panicked");
+        assert_eq!(json["unsearched"], serde_json::json!([]));
+        let hit = &json["matches"][0];
+        assert_eq!(hit["date"], "2026-08-22");
+        assert_eq!(hit["run_id"], "20260822T141530Z-flaky");
+        assert_eq!(hit["kind"], "stdout");
+        assert_eq!(hit["line"], "thread 'x' panicked at plan/mod.rs:412");
+        assert!(hit["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("2026/08/22/20260822T141530Z-flaky.jsonl"));
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A search that found nothing says so, and a search that could not open a
+    /// partition says *that* rather than reporting an absence — an unsearched
+    /// archive is not evidence the flake never happened.
+    #[test]
+    fn ci_grep_separates_finding_nothing_from_failing_to_look() {
+        let (state, root) = ci_log_fixture("grep-empty");
+        let empty = forge_ci::log::grep(&root, "no such thing").unwrap();
+        assert_eq!(
+            grep_lines(&root, "no such thing", &empty),
+            vec![format!(
+                "No CI log under {} holds 'no such thing'.",
+                root.display()
+            )]
+        );
+
+        let broken = forge_ci::log::GrepReport {
+            matches: empty.matches.clone(),
+            unreadable: vec!["cannot read /x.jsonl.gz: gzip -dc failed".to_string()],
+        };
+        let lines = grep_lines(&root, "no such thing", &broken);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("unsearched: cannot read /x.jsonl.gz")),
+            "{:?}",
+            lines
+        );
+        assert_eq!(
+            grep_json(&root, "no such thing", &broken)["unsearched"],
+            serde_json::json!(["cannot read /x.jsonl.gz: gzip -dc failed"])
+        );
+
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]

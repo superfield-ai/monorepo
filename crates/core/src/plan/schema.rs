@@ -826,17 +826,30 @@ pub fn day_start(year: i64, month: u32, day: u32) -> u64 {
     let month = month as i64;
     // Shift to an era starting 0000-03-01, so that a leap day is the last day
     // of a year rather than an insertion in the middle of one.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let y = if month <= 2 {
+        year.saturating_sub(1)
+    } else {
+        year
+    };
+    let era = if y >= 0 { y } else { y.saturating_sub(399) } / 400;
     let year_of_era = y - era * 400; // [0, 399]
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5;
     let day_of_era =
         year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year + day as i64 - 1;
-    let days = era * 146_097 + day_of_era - 719_468;
+    // Saturating, not because a real date needs it, but because the year comes
+    // out of a *directory name* in the CI log root and a hand-made
+    // `logs/ci/9223372036854775807/01/01` would otherwise overflow `era *
+    // 146_097` — a debug panic in the middle of a prune, and in release a wrap
+    // to a timestamp near zero, which reads as "this day is older than
+    // everything" to the one caller whose job is deciding what to delete.
+    let days = era
+        .saturating_mul(146_097)
+        .saturating_add(day_of_era)
+        .saturating_sub(719_468);
     // A day before 1970 has no place in an archive or a log root this writer
     // produced, and the callers want a `u64` of seconds; clamping is the honest
     // answer to a path naming one.
-    days.max(0) as u64 * 86_400
+    (days.max(0) as u64).saturating_mul(86_400)
 }
 
 /// The first second of a UTC month — the inverse of [`utc_year_month`], to the
@@ -1446,6 +1459,22 @@ mod tests {
         // 2025-12-31T23:59:59Z and the new year one second later.
         assert_eq!(utc_year_month_day(1_767_225_599), (2025, 12, 31));
         assert_eq!(utc_year_month_day(1_767_225_600), (2026, 1, 1));
+    }
+
+    /// A year out of any calendar's reach comes from a *directory name*, not
+    /// from a date: `logs/ci/<YYYY>/<MM>/<DD>` is a path anybody can create,
+    /// and the era multiplication used to overflow on it — a panic in a debug
+    /// build, and in release a wrap to a timestamp near zero, which reads as
+    /// "older than every horizon" to the code deciding what to delete.
+    #[test]
+    fn day_start_saturates_rather_than_overflowing_on_an_impossible_year() {
+        assert_eq!(day_start(i64::MAX, 1, 1), u64::MAX);
+        assert_eq!(day_start(i64::MIN, 12, 31), 0);
+        // A year before the epoch has no place in an archive or a log root, so
+        // it clamps rather than going negative.
+        assert_eq!(day_start(-5, 1, 1), 0);
+        assert_eq!(day_start(1969, 12, 31), 0);
+        assert_eq!(day_start(1970, 1, 1), 0);
     }
 
     /// `day_start` is the inverse of `utc_year_month_day`, and the two meet on
