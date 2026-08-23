@@ -219,48 +219,47 @@ function paintDetail() {
 }
 
 /* What is actually happening, which is usually several things at once. fctl's
-   NEXT names a single pick, and on a plan with five workers running that reads
-   as if one task were up next when five are already underway — so this panel
-   shows the work in flight and only falls back to a single next pick when
-   there genuinely is none. */
+   NEXT names a single pick, and on a plan with several workers running that
+   reads as if one task were up next when five are already underway — so this
+   lists the work in flight, one full-width row each, and falls back to a
+   single next pick only when there genuinely is none. */
 function renderActivity(d) {
   const running = Object.values(d.features)
     .filter((f) => stateOf(f) === "prog")
     .sort((a, b) => a.id.localeCompare(b.id));
   const next = d.next && d.features[d.next.id] ? d.features[d.next.id] : null;
 
-  const card = (f, solo) => `<button class="actcard${solo ? " solo" : ""}" data-open="${esc(f.id)}">
-      <span class="who">${esc(f.id)}</span>
-      <span class="meta">${f.claimed ? esc(f.claimed) + " · " : ""}risk ${f.risk}${
+  const row = (f, label, solo) => `<button class="actrow${solo ? " solo" : ""}" data-open="${esc(f.id)}">
+      <span class="lbl">${esc(label)}</span>
+      <span class="who" style="color:var(--s-${solo ? "wait-ink" : "prog"})">${esc(f.id)}</span>
+      <span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span>
+      <span class="why">risk ${f.risk}${
         f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""
-      }</span>
+      } — open detail</span>
     </button>`;
 
   if (running.length) {
-    // fctl handing back a task that is already claimed is worth saying plainly.
+    $("act-title").textContent = `In progress · ${running.length}`;
+    // fctl handing back a task somebody already holds is worth saying plainly.
     const clash = next && stateOf(next) === "prog";
-    $("activity").innerHTML = `
-      <div class="act-head">
-        <span class="lbl">in progress · <b>${running.length}</b></span>
-        <span class="act-note">${
-          clash
-            ? `<code>fctl select-next</code> currently returns <code>${esc(next.id)}</code>, which is already claimed`
-            : next
-              ? `next unclaimed pick is <code>${esc(next.id)}</code>`
-              : ""
-        }</span>
-      </div>
-      <div class="act-grid">${running.map((f) => card(f, false)).join("")}</div>`;
+    $("act-note").innerHTML = clash
+      ? `fctl select-next returns ${esc(next.id)}, which is already claimed`
+      : next
+        ? `next unclaimed pick is ${esc(next.id)}`
+        : "";
+    $("act-list").innerHTML = running.map((f) => row(f, f.claimed || "unclaimed", false)).join("");
+    $("activity").style.display = "";
     return;
   }
 
   if (next) {
-    $("activity").innerHTML = `
-      <div class="act-head"><span class="lbl">nothing in progress · next to pick up</span></div>
-      <div class="act-grid">${card(next, true)}</div>`;
+    $("act-title").textContent = "Next up";
+    $("act-note").textContent = "nothing is in progress";
+    $("act-list").innerHTML = row(next, "next pick", true);
+    $("activity").style.display = "";
     return;
   }
-  $("activity").innerHTML = "";
+  $("activity").style.display = "none";
 }
 
 /* Transitive downstream: every group that cannot start until `id` completes. */
@@ -487,17 +486,6 @@ function renderCi(d) {
     `tests <b>${c.passed}</b> passed${c.failed ? ` · <b>${c.failed}</b> failed` : ""} across ${c.suites} suites`,
   ].map((h) => `<div>${h}</div>`).join("");
 
-  // forgectl's own counters disagreeing with its own stored logs is worth
-  // saying out loud rather than quietly preferring one of them.
-  const counters = $("ci-counters");
-  if (c.countersBlank && c.passed > 0) {
-    counters.innerHTML = `forgectl records <b>ci_tests_executed=0</b> and <b>ci_tests_collected=0</b> for every
-      branch, while the stored logs show <b>${c.passed}</b> tests actually run across ${c.suites} suites.
-      The counters are not being populated from the log — which is what the <b>ci-zero-tests-blocks-merge</b>
-      feature is about. Numbers above are parsed from the logs, not from the counters.`;
-    counters.classList.add("on");
-  } else counters.classList.remove("on");
-
   // --- distinct failures ---
   const f = d.ciFailures ?? [];
   if (!f.length) {
@@ -664,7 +652,7 @@ function wireOpeners(root) {
 }
 wireOpeners($("groups"));
 wireOpeners($("ci-jobs"));
-wireOpeners($("activity"));
+wireOpeners($("act-list"));
 
 $("detail-close").addEventListener("click", closeDetail);
 dlg().addEventListener("close", () => { detailId = null; });

@@ -163,9 +163,9 @@ did not was `fctl`'s pick order, which is now a `#n` badge on the row.
 
 **What is in flight, not what is "next".** `fctl show-plan` names a single NEXT,
 which reads as "one thing is up next" on a plan where five workers are already
-running — and on this plan its pick is itself already claimed. So the panel
-under the stats lists everything actually in progress, with its claimant, and
-falls back to a single next pick only when nothing is running at all. When
+running — and on this plan its pick is itself already claimed. So the panel below the dependency graph lists everything actually in progress —
+one full-width row each, labelled with its claimant — and falls back to a single
+next pick only when nothing is running at all. When
 `select-next` returns a task somebody already holds, it says so rather than
 presenting it as available.
 
@@ -212,14 +212,14 @@ problems at different paths and line numbers:
 bun test examples/dashboard
 ```
 
-**Two things the section surfaces that the tool does not.** A CI verdict bound
-to a commit that is no longer the branch head is shown as `stale`, not
-`passed` — it is not evidence about the branch as it stands, which is the
-`gate-sha-binding` concern. And forgectl records `ci_tests_collected=0` and
-`ci_tests_executed=0` for every branch while its own stored logs show 830 tests
-across 36 suites; the page reports the parsed numbers and says plainly that the
-counters are blank, which is the `ci-zero-tests-blocks-merge` concern with real
-numbers attached.
+**One thing the section surfaces that the tool does not.** A CI verdict bound to
+a commit that is no longer the branch head is shown as `stale`, not `passed` —
+it is not evidence about the branch as it stands, which is the
+`gate-sha-binding` concern.
+
+Test totals are parsed from the stored logs rather than read from
+`ci_tests_collected` / `ci_tests_executed`, which forgectl leaves at zero on
+every branch.
 
 CI takes the same state code as everything else: green passing, orange needs a
 human (failed, or stale), no colour for a branch never run.

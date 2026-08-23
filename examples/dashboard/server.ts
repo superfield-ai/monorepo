@@ -195,9 +195,6 @@ async function snapshot() {
     passed: ran.reduce((a: number, f: any) => a + f.ci.passed, 0),
     failed: ran.reduce((a: number, f: any) => a + f.ci.failed, 0),
     ignored: ran.reduce((a: number, f: any) => a + f.ci.ignored, 0),
-    // forgectl's own counters, which are not currently populated from the log.
-    reportedExecuted: ran.reduce((a: number, f: any) => a + (f.ci.executed || 0), 0),
-    countersBlank: ran.length > 0 && ran.every((f: any) => !f.ci.executed && !f.ci.collected),
     distinctFailures: ciFailures.length,
   };
 
