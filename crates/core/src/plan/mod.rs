@@ -135,12 +135,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-
 use crate::dag;
 use crate::db::Database;
 use crate::plan::schema::FileRead;
-use crate::types::{Feature, GroupChild};
+use crate::types::{Feature, Group, GroupChild};
 
 /// The branch every plan file lives on.
 ///
@@ -552,6 +550,29 @@ impl Failure {
 #[derive(Debug, Default)]
 pub struct StoreState {
     pub baseline: BTreeMap<PathBuf, String>,
+    /// Where this state was read from, so that a later question about an
+    /// archived id can open the one file that answers it. See [`thaw_feature`].
+    pub root: PathBuf,
+    /// The archived entities this load will not project: where each one's
+    /// file sits, and its bytes once something has asked to see them.
+    ///
+    /// Dormancy is deliberately *not* a field on `Feature`. The two look alike
+    /// and mean different things: `Feature::archived_at` says "this record
+    /// belongs in the archive", which is equally true of one imported from a
+    /// JSON envelope with a full body, while this says "this file is not this
+    /// save's to write". Only the second may be withheld from the projection,
+    /// and conflating them would have `fctl import` write empty files over
+    /// history.
+    pub dormant: Dormancy,
+    /// The dates the last successful [`save`] filed things under.
+    ///
+    /// The top rung of the completion-date ladder, and the reason it is a rung
+    /// at all is `workctl loop`: it holds one database open across a dozen
+    /// saves, and the fallback sources are not stable across them — the plan
+    /// repository's own HEAD date moves every time this store commits. Without
+    /// a pin, a feature archived by one save is re-dated by the next and its
+    /// file walks between months for the rest of the run.
+    pub completed: schema::CompletedAt,
     /// The same idea for the two node-local sidecars: what they held when this
     /// database was loaded, so that the save which follows can write the
     /// entries this process changed without writing over the ones another
@@ -568,6 +589,40 @@ pub struct StoreState {
     /// the two failing arms mean. Every call to `save` sets it, success
     /// included, so it can never be read as stale news from an earlier one.
     pub last_save: SaveOutcome,
+}
+
+/// The archived entities a save must leave exactly where it found them, by
+/// id: the features in one map and the groups in the other.
+///
+/// Two maps keyed by id rather than one keyed by `(kind, id)` because every
+/// question asked of this is asked with a `&str` in hand, on a path this
+/// feature exists to keep proportional to *open* work. A tuple key has no
+/// `Borrow<(&str, &str)>`, so each of those lookups would allocate two
+/// `String`s to ask about history.
+///
+/// [`schema::render`] is handed the whole of it and projects nothing that is
+/// in it, which is what makes "an archived file is never rewritten" a property
+/// of the projection rather than a rule someone has to remember. The deletes
+/// fall out of the same fact: `Changes::between` only removes paths the
+/// baseline holds, and [`thaw_feature`] deliberately does not put one there.
+#[derive(Debug, Default)]
+pub struct Dormancy {
+    pub features: BTreeMap<String, DormantFile>,
+    pub groups: BTreeMap<String, DormantFile>,
+}
+
+/// One archived file the load listed but did not project.
+#[derive(Debug)]
+pub struct DormantFile {
+    /// Where the file sits relative to the store — the path the load read off
+    /// the archive's directory names, and the baseline key it will take if
+    /// this record is ever woken.
+    pub relative: PathBuf,
+    /// The file's own bytes, once a [`thaw_feature`] has read them, so that
+    /// the [`wake_feature`] which may follow adopts exactly the text the
+    /// record in memory was built from rather than re-reading a file that
+    /// might have moved underneath it in between.
+    text: Option<String>,
 }
 
 impl StoreState {
@@ -600,13 +655,34 @@ impl StoreState {
 ///
 /// The order of the rest is forced by what depends on what:
 ///
-/// 1. index and read every file, stashing its bytes in the baseline;
+/// 1. list the archive's directories — names only, not one file opened — and
+///    put a stub in the map for each id found there;
 /// 2. `plan.yaml` for the project settings;
-/// 3. each entity file, dispatching on its declared format version;
+/// 3. read every *active* entity file, dispatching on its declared format
+///    version and stashing its bytes in the baseline;
 /// 4. the sidecars, which restore the derived facts *and the claim lease*;
 /// 5. `dag::recompute_status` over every feature — which is step 5 precisely
 ///    because the claim lease from step 4 is the only input that derives
 ///    `InProgress`.
+///
+/// **Step 1 is what keeps the cost of a load proportional to open work.** A
+/// finished feature is still an answer the DAG needs — an active feature is
+/// allowed to depend on one, and `feature_deps_closed` reads an id it cannot
+/// find as *not done*, which stalls the whole plan — but the only thing it
+/// needs to know is that the id is done. Presence under `archive/` is proof
+/// of exactly that, because [`schema::FeatureFileV1::from_feature`] refuses to
+/// archive a feature with no outcome to record. So the id and its month come
+/// out of the path, the body stays on disk, and a store whose archive is
+/// larger than its active set costs one `read_dir` per month instead of a
+/// parse per file. What needs the body — `show-feature`, `export`,
+/// `plan-position`, `reopen` — asks for it by name; see [`thaw_feature`].
+///
+/// What that does and does not buy, stated plainly so nobody reads more into
+/// it: no archived file is opened, parsed or held. The residual cost of
+/// history is one stub per archived id — a map entry the DAG passes over — so
+/// a load is O(open work) in I/O and still O(total ids) in iteration. Taking
+/// the second half as well would mean threading a done-set through every
+/// mutually recursive function in `dag.rs`, and a map entry is not worth that.
 ///
 /// Not one git subprocess anywhere in it. The Stop hook runs `fctl
 /// tree-status` under a 15-second timeout and exits 0 on every path, so
@@ -617,8 +693,39 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         return Ok((Database::new(), StoreState::default()));
     }
 
-    let mut state = StoreState::default();
+    let mut state = StoreState {
+        root: store.to_path_buf(),
+        ..StoreState::default()
+    };
     let mut db = Database::new();
+
+    // The archive first, and by name only. Doing it before the active set is
+    // also what preserves the tie-break the two-tree layout has always had:
+    // an id present in both trees resolves to the archived copy, because the
+    // archive is where merged-ness is recorded and an active file cannot say
+    // anything about it.
+    for (slot, at) in archive_slots(store, "features")? {
+        db.features
+            .insert(slot.id.clone(), Feature::archived_stub(&slot.id, at));
+        state.dormant.features.insert(
+            slot.id,
+            DormantFile {
+                relative: slot.relative,
+                text: None,
+            },
+        );
+    }
+    for (slot, at) in archive_slots(store, "groups")? {
+        db.groups
+            .insert(slot.id.clone(), Group::archived_stub(&slot.id, at));
+        state.dormant.groups.insert(
+            slot.id,
+            DormantFile {
+                relative: slot.relative,
+                text: None,
+            },
+        );
+    }
 
     // `plan.yaml`. Absent is not an error: it is what a store looks like
     // between `bootstrap` and the save that triggered it, and both settings it
@@ -631,7 +738,20 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         }
     }
 
-    for slot in index(store, "features")? {
+    for slot in index_active(store, "features")? {
+        if let Some(winner) = state.dormant.features.get(&slot.id) {
+            warn_duplicate("feature", &slot.id, &winner.relative);
+            // Into the baseline all the same, and that is what heals the
+            // duplicate. The archived copy wins, so nothing is projected at
+            // this path; a path the baseline holds and the projection does
+            // not is a delete, so the next save removes the stale file rather
+            // than leaving it to warn on every invocation forever. Reading it
+            // is also what keeps it out of `Inspection`'s "I did not read this
+            // and it already exists" arm, which would otherwise contest the
+            // whole entity and make a `reopen` of this id impossible.
+            read_into_baseline(store, &slot.relative, &mut state)?;
+            continue;
+        }
         let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
             continue;
         };
@@ -642,12 +762,15 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         let feature = file
             .into_feature(&slot.id)
             .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
-        if db.features.insert(slot.id.clone(), feature).is_some() {
-            warn_duplicate("feature", &slot);
-        }
+        db.features.insert(slot.id.clone(), feature);
     }
 
-    for slot in index(store, "groups")? {
+    for slot in index_active(store, "groups")? {
+        if let Some(winner) = state.dormant.groups.get(&slot.id) {
+            warn_duplicate("group", &slot.id, &winner.relative);
+            read_into_baseline(store, &slot.relative, &mut state)?;
+            continue;
+        }
         let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
             continue;
         };
@@ -658,9 +781,7 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         let group = file
             .into_group(&slot.id)
             .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
-        if db.groups.insert(slot.id.clone(), group).is_some() {
-            warn_duplicate("group", &slot);
-        }
+        db.groups.insert(slot.id.clone(), group);
     }
 
     state.sidecars = sidecar::hydrate(store, &mut db)?;
@@ -732,24 +853,74 @@ struct Slot {
 /// exists in both trees the archived copy is the one that survives — which is
 /// the safe direction, because the archive is where merged-ness is recorded
 /// and an active file cannot say anything about it.
+///
+/// [`load`] no longer uses this: it wants the two trees separately, because it
+/// reads one and only lists the other. What is left is [`adopt_baseline`],
+/// which must keep enumerating the whole of both — `fctl import --force`
+/// deletes the files its baseline holds and its projection does not, so an
+/// archive missing from that baseline is an archive a restore cannot replace.
 fn index(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
     let mut slots = Vec::new();
     collect(store, &PathBuf::from(kind), &mut slots)?;
-    for month in archive_months(store)? {
+    for (month, _) in archive_months(store)? {
         collect(store, &month.join(kind), &mut slots)?;
     }
     Ok(slots)
 }
 
-/// The `archive/<YYYY>/<MM>` directories, in order, or nothing at all if the
-/// store has never archived anything.
-fn archive_months(store: &Path) -> Result<Vec<PathBuf>, String> {
+/// Every `<kind>/*.yaml` in the active set, sorted by id.
+fn index_active(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
+    let mut slots = Vec::new();
+    collect(store, &PathBuf::from(kind), &mut slots)?;
+    Ok(slots)
+}
+
+/// Every archived `<kind>/*.yaml`, each paired with the first second of the
+/// month its path names.
+///
+/// **Nothing here opens a file.** One `read_dir` for `archive/`, one per year,
+/// one per month, and one per month's `<kind>/` — and what comes back is a
+/// list of ids and months, which is the whole of what a load needs to know
+/// about work that finished. The date is the month's start rather than the
+/// instant in the file's `completed_at` key, because that is the resolution
+/// the path carries; the exact value arrives with the body when the record is
+/// thawed, and until then nothing may write it back.
+fn archive_slots(store: &Path, kind: &str) -> Result<Vec<(Slot, u64)>, String> {
+    let mut out = Vec::new();
+    for (month, at) in archive_months(store)? {
+        let mut slots = Vec::new();
+        collect(store, &month.join(kind), &mut slots)?;
+        out.extend(slots.into_iter().map(|slot| (slot, at)));
+    }
+    Ok(out)
+}
+
+/// The `archive/<YYYY>/<MM>` directories, in order and with each one's month
+/// resolved to a timestamp, or nothing at all if the store has never archived
+/// anything.
+///
+/// A directory whose name is not a year or not a month in `1..=12` is not one
+/// this writer produced, so it is skipped rather than guessed at — the same
+/// answer [`subdirectories`] already gives a name that is not UTF-8. Guessing
+/// would be worse than ignoring: a month this code could not name would come
+/// back with some fallback date, and the next save would move every file under
+/// it into whatever month that date fell in.
+fn archive_months(store: &Path) -> Result<Vec<(PathBuf, u64)>, String> {
     let archive = PathBuf::from("archive");
     let mut months = Vec::new();
-    for year in subdirectories(&store.join(&archive))? {
-        let year_rel = archive.join(&year);
-        for month in subdirectories(&store.join(&year_rel))? {
-            months.push(year_rel.join(month));
+    for year_name in subdirectories(&store.join(&archive))? {
+        let Ok(year) = year_name.parse::<i64>() else {
+            continue;
+        };
+        let year_rel = archive.join(&year_name);
+        for month_name in subdirectories(&store.join(&year_rel))? {
+            let Ok(month) = month_name.parse::<u32>() else {
+                continue;
+            };
+            if !(1..=12).contains(&month) {
+                continue;
+            }
+            months.push((year_rel.join(month_name), schema::month_start(year, month)));
         }
     }
     Ok(months)
@@ -839,6 +1010,178 @@ fn read_into_baseline(
     }
 }
 
+// --- Reading an archived record ---
+
+/// Read an archived feature's file and hand back the real record, or `None`
+/// when that id is not dormant at all.
+///
+/// `None` is the answer for an active feature, for one that has already been
+/// thawed, and for a database that never loaded — which is what lets every
+/// caller thaw unconditionally instead of first asking whether it needs to.
+///
+/// **A thaw is a read and only a read.** The record stays dormant, so it is
+/// still not projected and its bytes are still not in the baseline, and the
+/// save that follows leaves the file exactly as it found it. That separation
+/// is the whole reason `show-feature`, `plan-position` and `export` may thaw
+/// freely: the alternative — adopting the text into the baseline here — makes
+/// the record projectable, and a projected record is re-emitted from the model
+/// rather than copied, so its file is rewritten to whatever this build's
+/// emitter produces. For a file written by an older `format_version`, touched
+/// by a human, or moved by the `git mv` criterion 2 promises works, that is a
+/// read silently rewriting history — and one whose `completed_at` disagreed
+/// with its directory would be *relocated* by an `fctl export`.
+///
+/// [`wake_feature`] is the other half, and mutation is what calls it.
+pub fn thaw_feature(state: &mut StoreState, id: &str) -> Result<Option<Feature>, String> {
+    let Some((relative, text)) = dormant_text(&mut state.dormant.features, &state.root, id)? else {
+        return Ok(None);
+    };
+    let read = schema::read_feature_file(&text).map_err(|d| archive_corruption(&relative, d))?;
+    let Some(file) = accept(read, &relative, state) else {
+        return Err(illegible_archive("feature", id, &relative));
+    };
+    let feature = file
+        .into_feature(id)
+        .map_err(|e| format!("{}: {}", relative.display(), e))?;
+    Ok(Some(feature))
+}
+
+/// [`thaw_feature`] for a group, on identical terms.
+pub fn thaw_group(state: &mut StoreState, id: &str) -> Result<Option<Group>, String> {
+    let Some((relative, text)) = dormant_text(&mut state.dormant.groups, &state.root, id)? else {
+        return Ok(None);
+    };
+    let read = schema::read_group_file(&text).map_err(|d| archive_corruption(&relative, d))?;
+    let Some(file) = accept(read, &relative, state) else {
+        return Err(illegible_archive("group", id, &relative));
+    };
+    let group = file
+        .into_group(id)
+        .map_err(|e| format!("{}: {}", relative.display(), e))?;
+    Ok(Some(group))
+}
+
+/// Give an archived feature back to the save: its file's bytes join the
+/// baseline and it stops being dormant, so from here on it is projected like
+/// any other record.
+///
+/// This is what a *mutation* of an archived record needs and what a read of
+/// one must not do. Both halves matter and neither is optional. Without the
+/// projection the change is written nowhere, silently; without the baseline
+/// entry a record that moves out of the archive is written to its new path
+/// and never deleted from its old one, which is the same id in two trees at
+/// once.
+///
+/// The bytes adopted are the ones [`thaw_feature`] read, remembered on the
+/// dormant record: the caller has always thawed first, and adopting a fresh
+/// read instead would put a baseline in the state that no record in memory was
+/// ever built from — which is precisely what the conflict check compares
+/// against.
+pub fn wake_feature(state: &mut StoreState, id: &str) -> Result<(), String> {
+    wake(
+        &mut state.dormant.features,
+        &mut state.baseline,
+        &state.root,
+        id,
+    )
+}
+
+/// [`wake_feature`] for a group.
+pub fn wake_group(state: &mut StoreState, id: &str) -> Result<(), String> {
+    wake(
+        &mut state.dormant.groups,
+        &mut state.baseline,
+        &state.root,
+        id,
+    )
+}
+
+fn wake(
+    dormant: &mut BTreeMap<String, DormantFile>,
+    baseline: &mut BTreeMap<PathBuf, String>,
+    root: &Path,
+    id: &str,
+) -> Result<(), String> {
+    let Some((relative, text)) = dormant_text(dormant, root, id)? else {
+        return Ok(());
+    };
+    dormant.remove(id);
+    baseline.insert(relative, text);
+    Ok(())
+}
+
+/// Every dormant feature id, so a caller that needs all of them — `export`,
+/// and `cleanup-worktrees`' search by branch name — can ask for them by name.
+pub fn dormant_feature_ids(state: &StoreState) -> Vec<String> {
+    state.dormant.features.keys().cloned().collect()
+}
+
+/// [`dormant_feature_ids`] for groups. `plan-position` needs the whole of this
+/// one: a feature's parent is found by scanning every group's children.
+pub fn dormant_group_ids(state: &StoreState) -> Vec<String> {
+    state.dormant.groups.keys().cloned().collect()
+}
+
+/// The text behind a dormant record, remembered on the record so that a
+/// [`wake_feature`] which follows adopts the same bytes rather than re-reading.
+///
+/// Nothing about the baseline happens here, and that is deliberate: a text in
+/// the baseline whose record never made it into the database is a file the
+/// next save deletes, because the projection has nothing to put at that path.
+/// A thaw that fails must leave the archive exactly as it found it.
+fn dormant_text(
+    dormant: &mut BTreeMap<String, DormantFile>,
+    root: &Path,
+    id: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let Some(record) = dormant.get(id) else {
+        return Ok(None);
+    };
+    if let Some(text) = &record.text {
+        return Ok(Some((record.relative.clone(), text.clone())));
+    }
+    let relative = record.relative.clone();
+    let text = read_archived(root, &relative)?;
+    if let Some(record) = dormant.get_mut(id) {
+        record.text = Some(text.clone());
+    }
+    Ok(Some((relative, text)))
+}
+
+/// One archived file, with the message a missing one deserves: the record is
+/// still in git, so it is restored rather than re-created.
+fn read_archived(root: &Path, relative: &Path) -> Result<String, String> {
+    let path = root.join(relative);
+    std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "{} was in the archive when this plan was loaded and cannot be read now: \
+             {}. The record is still in git — `git -C {} show HEAD:{}` — so restore it \
+             rather than re-creating it under the same id.",
+            path.display(),
+            e,
+            root.display(),
+            relative.display()
+        )
+    })
+}
+
+/// The message for an archived file this build cannot make sense of.
+///
+/// [`accept`] has already said what is wrong with it and poisoned the store
+/// against being rewritten; what it cannot do is answer the question the
+/// caller asked, and returning a stub in place of the record would answer it
+/// with a fabrication.
+fn illegible_archive(kind: &str, id: &str, relative: &Path) -> String {
+    format!(
+        "the archived {} '{}' is in {}, which this forgectl cannot read. Its id and \
+         the month it completed in are known from the path, but nothing else about \
+         it is — upgrade forgectl to see the record itself.",
+        kind,
+        id,
+        relative.display()
+    )
+}
+
 /// Fold one version dispatch into the store state, yielding the file to use or
 /// `None` for an entity that is to be skipped.
 ///
@@ -897,13 +1240,32 @@ fn corruption(relative: &Path, diagnostic: String) -> String {
     )
 }
 
-fn warn_duplicate(kind: &str, slot: &Slot) {
+/// [`corruption`] for a file the load deliberately left unread.
+///
+/// The wording has to differ, because the situation does. A damaged *active*
+/// file refuses the whole load, since a plan read in half and then saved is a
+/// plan half deleted. A damaged *archived* file refuses only the command that
+/// asked for that record: the plan itself loaded, the DAG has every answer it
+/// needs from the path, and no save will write over a file it never read. Say
+/// so, rather than telling a human their plan would not load when it plainly
+/// did.
+fn archive_corruption(relative: &Path, diagnostic: String) -> String {
+    format!(
+        "{} is in the archive and will not parse, at a format version this forgectl \
+         writes — so it is damaged rather than merely new. Only commands that need \
+         this one record are refused; the rest of the plan loaded and is unaffected.\n{}",
+        relative.display(),
+        diagnostic
+    )
+}
+
+fn warn_duplicate(kind: &str, id: &str, winner: &Path) {
     eprintln!(
-        "{} '{}' was read twice; {} is the copy that wins. One of the two files is \
-         stale — delete it.",
+        "{} '{}' exists in both the active set and the archive; {} is the copy that \
+         wins, and the next save removes the other one.",
         kind,
-        slot.id,
-        slot.relative.display()
+        id,
+        winner.display()
     );
 }
 
@@ -1036,8 +1398,8 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
         return Err(Failure::failed(poison.clone()));
     }
 
-    let desired =
-        schema::render(db, &completion_dates(store, db, state)).map_err(Failure::failed)?;
+    let completed = completion_dates(store, db, state);
+    let desired = schema::render(db, &completed, &state.dormant).map_err(Failure::failed)?;
     let change = Changes::between(&state.baseline, &desired);
 
     // Everything past this line is the part a sync must never reach — and
@@ -1047,6 +1409,7 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
     // guard for this path is inside that write, per entry, because the one
     // below is on the other side of the return.
     if change.is_empty() {
+        state.completed = completed;
         return sidecar::write(store, db, &mut state.sidecars).map_err(Failure::failed);
     }
 
@@ -1079,6 +1442,12 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
             store, &published, &desired, &before, state, failure,
         ));
     }
+
+    // Pin what this save filed things under, so that the *next* save of this
+    // same database resolves the same dates rather than re-running a ladder
+    // whose lower rungs have moved underneath it. Committing here changes the
+    // plan repository's own HEAD date, which is one of those rungs.
+    state.completed = completed;
 
     if before.contested.is_empty() {
         return Ok(());
@@ -2848,6 +3217,13 @@ fn completion_dates(store: &Path, db: &Database, state: &StoreState) -> schema::
         if !feature.status.is_done() {
             continue;
         }
+        // A record whose body was never read is not projected, so it has no
+        // path to place and needs no date — and a stub is the one thing that
+        // could not supply an honest one, carrying the *month* its path names
+        // rather than the instant its file records.
+        if state.dormant.features.contains_key(id) {
+            continue;
+        }
         dates
             .features
             .insert(id.clone(), resolver.resolve(id, feature, state));
@@ -2880,7 +3256,10 @@ fn completion_dates(store: &Path, db: &Database, state: &StoreState) -> schema::
 
     let ids: Vec<&String> = db.groups.keys().collect();
     for id in ids {
-        if let Some(at) = group_completion(db, id, &dates) {
+        if state.dormant.groups.contains_key(id) {
+            continue;
+        }
+        if let Some(at) = group_completion(db, state, id, &dates) {
             dates.groups.insert(id.clone(), at);
         }
     }
@@ -2899,35 +3278,85 @@ fn completion_dates(store: &Path, db: &Database, state: &StoreState) -> schema::
 /// A group with no features beneath it at all is never archived. `all children
 /// done` is vacuously true of an empty group, and a group created a minute ago
 /// filing itself under last month's archive is nobody's idea of correct.
-fn group_completion(db: &Database, group_id: &str, dates: &schema::CompletedAt) -> Option<u64> {
+fn group_completion(
+    db: &Database,
+    state: &StoreState,
+    group_id: &str,
+    dates: &schema::CompletedAt,
+) -> Option<u64> {
     if !dag::group_complete(&db.features, &db.groups, group_id) {
         return None;
     }
-    let mut beneath = BTreeSet::new();
-    descendant_features(db, group_id, &mut BTreeSet::new(), &mut beneath);
+    let group = db.groups.get(group_id)?;
+    let mut beneath = Beneath::default();
+    descendant_features(db, state, group_id, &mut BTreeSet::new(), &mut beneath);
     if beneath.is_empty() {
         return None;
     }
-    let mut latest = 0;
-    for feature_id in beneath {
+    // A group already in the archive keeps the date it was filed under, for
+    // the same reason a feature does: re-deriving it every save would walk the
+    // file between months whenever one of its children's dates was itself
+    // re-derived. It leaves the archive by ceasing to be complete, which is
+    // decided above, and not by being re-dated.
+    if let Some(at) = group.archived_at {
+        return Some(at);
+    }
+    let mut latest = beneath.sealed.into_iter().max().unwrap_or(0);
+    for feature_id in beneath.features {
         // A child that is not in the archive is a child that is not done, and
-        // the group cannot be filed under a date that has not happened.
-        let at = dates.features.get(&feature_id)?;
-        latest = latest.max(*at);
+        // the group cannot be filed under a date that has not happened. A
+        // child that *is* archived but whose body was never read answers with
+        // the month from its path, which is the resolution this group's own
+        // path has anyway.
+        let at = dates
+            .features
+            .get(&feature_id)
+            .copied()
+            .or_else(|| db.features.get(&feature_id).and_then(|f| f.archived_at))?;
+        latest = latest.max(at);
     }
     Some(latest)
 }
 
-/// Every feature reachable from `group_id`, however deeply nested.
+/// What lies beneath a group, as far as this load can see it.
+#[derive(Default)]
+struct Beneath {
+    /// The features reachable from it, however deeply nested.
+    features: BTreeSet<String>,
+    /// The dates of the archived sub-groups whose own contents were never
+    /// read. Their features are beneath this group too, but their ids are on
+    /// disk rather than in memory, and their group's month is the only thing
+    /// the walk can learn about them without opening the archive.
+    sealed: Vec<u64>,
+}
+
+impl Beneath {
+    fn is_empty(&self) -> bool {
+        self.features.is_empty() && self.sealed.is_empty()
+    }
+}
+
+/// Every feature reachable from `group_id`, however deeply nested, plus the
+/// dates of the archived sub-groups this load did not read.
+///
+/// The second half is what keeps a *nested* group archivable. An archived
+/// sub-group is a stub with no children, so recursing into it finds nothing:
+/// a parent whose every descendant sits behind one would come back empty, be
+/// read as "a group with no features beneath it", and stay in the active tree
+/// forever even though `dag::group_complete` says it is done. Contributing the
+/// sub-group's own month instead is both non-empty and right — a parent is
+/// filed under the month its last child finished in, and that child's month is
+/// what the sub-group is filed under.
 ///
 /// `seen` is not defensive tidiness: `add_child_group` deliberately does not
 /// reject a containment cycle (validation reports one, mutation never
 /// refuses), so a cycle is a shape this walk can actually be handed.
 fn descendant_features(
     db: &Database,
+    state: &StoreState,
     group_id: &str,
     seen: &mut BTreeSet<String>,
-    out: &mut BTreeSet<String>,
+    out: &mut Beneath,
 ) {
     if !seen.insert(group_id.to_string()) {
         return;
@@ -2938,26 +3367,38 @@ fn descendant_features(
     for child in &group.children {
         match child {
             GroupChild::Feature(id) => {
-                out.insert(id.clone());
+                out.features.insert(id.clone());
             }
-            GroupChild::Group(id) => descendant_features(db, id, seen, out),
+            GroupChild::Group(id) if state.dormant.groups.contains_key(id) => {
+                if let Some(at) = db.groups.get(id).and_then(|g| g.archived_at) {
+                    out.sealed.push(at);
+                }
+            }
+            GroupChild::Group(id) => descendant_features(db, state, id, seen, out),
         }
     }
 }
 
 /// The completion-date policy, and the cache that keeps it cheap.
 ///
-/// Four sources in descending order of how much they actually know:
+/// Five sources in descending order of how much they actually know:
 ///
-/// 1. the date the entity is *already* archived under — an archived file's
-///    date never moves, or the file would migrate between months on every
-///    save and the archive would stop being a record;
-/// 2. the merge commit's own date, when the feature carries one;
-/// 3. one scan of trunk for the `merge: <id>` subject `merge-feature` writes.
+/// 1. the date the last successful save in this process filed the entity
+///    under, and
+/// 2. the date the record itself carries — read off its archived file, or
+///    brought in by an import. Both say the same thing: **an archived file's
+///    date never moves**, or the file would migrate between months on every
+///    save and the archive would stop being a record. They are two rungs
+///    rather than one because they cover different gaps: the second is what a
+///    record that has been read remembers, and the first is what a record
+///    archived a moment ago by this same process has not had a chance to be
+///    told yet;
+/// 3. the merge commit's own date, when the feature carries one;
+/// 4. one scan of trunk for the `merge: <id>` subject `merge-feature` writes.
 ///    Only 4 of this repository's 18 merged features carry a `merge_commit`,
 ///    but all 18 have that subject on trunk, so this is the source that makes
 ///    a migration land in the right months rather than all in one;
-/// 4. the plan repository's own HEAD date, then the clock.
+/// 5. the plan repository's own HEAD date, then the clock.
 ///
 /// The scan runs **at most once per save, and only if something needs it**:
 /// zero times in the steady state where nothing newly completed, once for all
@@ -2995,7 +3436,10 @@ impl<'a> Dates<'a> {
     }
 
     fn resolve(&mut self, id: &str, feature: &Feature, state: &StoreState) -> u64 {
-        if let Some(at) = archived_completion(state, "features", id) {
+        if let Some(at) = state.completed.features.get(id) {
+            return *at;
+        }
+        if let Some(at) = feature.archived_at {
             return at;
         }
         if let Some(repo) = self.code_repo() {
@@ -3010,8 +3454,8 @@ impl<'a> Dates<'a> {
         }
         // Nothing that *knows* answered. A merged feature has a real merge
         // date somewhere and we did not find it, so the value about to be
-        // written is a guess — and `archived_completion` will pin it forever
-        // on the next save. Say so. A `wontfix` feature is not in that
+        // written is a guess — and rungs 1 and 2 above will pin it forever
+        // from the next save on. Say so. A `wontfix` feature is not in that
         // position: there was never a merge, so a fallback date is the only
         // honest answer there is and announcing it would be noise.
         if feature.status == crate::model::FeatureStatus::Merged {
@@ -3133,36 +3577,6 @@ fn commit_date(dir: &Path, revision: &str) -> Option<u64> {
         return None;
     }
     result.stdout.trim().parse().ok()
-}
-
-/// The `completed_at` an entity is already archived under, read back out of
-/// the file the load captured.
-///
-/// Read from the baseline rather than from the `Database`, because the model
-/// has no field for it: completion dates live in the archived file and the
-/// path derived from it, and nowhere else. Re-resolving one every save would
-/// walk a feature between months whenever a fallback source changed its mind.
-fn archived_completion(state: &StoreState, kind: &str, id: &str) -> Option<u64> {
-    let suffix = PathBuf::from(kind).join(format!("{}.yaml", id));
-    for (relative, text) in &state.baseline {
-        if !relative.starts_with("archive") || !relative.ends_with(&suffix) {
-            continue;
-        }
-        let probe: CompletionProbe = yaml::parse(text).ok()?;
-        return probe.completed_at;
-    }
-    None
-}
-
-/// Just enough of any archived file to read the date it was filed under.
-///
-/// Deliberately not the whole `FeatureFileV1`/`GroupFileV1` pair: one probe
-/// serves both, and a file that is at a version we cannot fully read still
-/// answers this question.
-#[derive(Debug, Default, Deserialize)]
-struct CompletionProbe {
-    #[serde(default)]
-    completed_at: Option<u64>,
 }
 
 /// Process-global state the tests in this module have to take turns with.
@@ -3429,6 +3843,14 @@ mod tests {
     /// `show-feature` looks in is one flat map that does not know the
     /// difference.
     ///
+    /// It is one map, and the two halves of it are not read the same way. The
+    /// archived id is there from the moment the store loads — that is what
+    /// keeps `feature_deps_closed` answering and `show-feature` resolving —
+    /// but its *body* is not, because a load reads the archive's directory
+    /// names and stops. `thaw` is the second half, and this test is the seam
+    /// between them: the id, the month and the done-ness before any file is
+    /// opened, and the record itself when something asks for it.
+    ///
     /// The status assertion is the other half of the archive decision. Nothing
     /// in the file says `status:`; `Merged` comes back out of the directory the
     /// file sits in plus its `outcome` key, which is what makes the derived
@@ -3445,20 +3867,38 @@ mod tests {
             &feature_file("shipped", "outcome: 'merged'\ncompleted_at: 1755820800\n"),
         );
 
-        let db = Database::load(&store).expect("the store must load");
+        let mut db = Database::load(&store).expect("the store must load");
 
         assert_eq!(db.features.len(), 2, "both trees are one map");
         let shipped = db
             .features
             .get("shipped")
             .expect("an archived feature must resolve by id like any other");
-        assert_eq!(shipped.status, FeatureStatus::Merged);
-        assert_eq!(shipped.problem, "the problem with shipped");
-        assert_eq!(shipped.branch_name, "feature/shipped");
+        assert!(
+            shipped.status.is_done(),
+            "a file in the archive is proof of done-ness on its own"
+        );
+        assert_eq!(
+            shipped.archived_at,
+            Some(schema::month_start(2026, 8)),
+            "and the month it is filed under comes off the path, not out of the file"
+        );
         assert_eq!(
             db.features["active"].status,
             FeatureStatus::Specced,
             "an active file carries no outcome, so its status is derived like any other"
+        );
+
+        db.thaw_feature("shipped")
+            .expect("the archived file must be readable on demand");
+        let shipped = &db.features["shipped"];
+        assert_eq!(shipped.status, FeatureStatus::Merged);
+        assert_eq!(shipped.problem, "the problem with shipped");
+        assert_eq!(shipped.branch_name, "feature/shipped");
+        assert_eq!(
+            shipped.archived_at,
+            Some(1755820800),
+            "and now it carries the instant the file records, not just the month"
         );
 
         let _ = std::fs::remove_dir_all(&store);
@@ -3480,7 +3920,9 @@ mod tests {
             &feature_file("dropped", "outcome: 'wontfix'\ncompleted_at: 1762000000\n"),
         );
 
-        let db = Database::load(&store).expect("the store must load");
+        let mut db = Database::load(&store).expect("the store must load");
+        db.thaw_feature("dropped")
+            .expect("the archived file must be readable on demand");
         assert_eq!(db.features["dropped"].status, FeatureStatus::Wontfix);
 
         let _ = std::fs::remove_dir_all(&store);
@@ -3656,10 +4098,12 @@ mod tests {
             ),
         );
 
-        let db = Database::load(&store).expect("the store must load");
+        let mut db = Database::load(&store).expect("the store must load");
         assert_eq!(db.ci_command, "cargo test --workspace");
         assert_eq!(db.default_branch, "trunk");
         assert_eq!(db.groups.len(), 2, "both trees are one map for groups too");
+        db.thaw_group("e1-core")
+            .expect("the archived group must be readable on demand");
         assert_eq!(db.groups["e1-core"].goal, "the goal of e1-core");
 
         let _ = std::fs::remove_dir_all(&store);
@@ -3686,12 +4130,192 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
+    /// **Criterion 4, stated as sharply as a test can state it: the load does
+    /// not open a single file under `archive/`.**
+    ///
+    /// The archived feature's file is not YAML at all. If anything in the load
+    /// path ever parses the archive again — an index rebuilt from bodies, a
+    /// completion date read back out of a file, a `thaw_all` that crept into
+    /// `Database::load` — this test stops compiling a plan out of it and says
+    /// so. Nothing else could catch that regression, because a *correct*
+    /// archived file makes reading it and not reading it indistinguishable.
+    ///
+    /// What the load is still expected to know about that feature is
+    /// everything the DAG asks of it: that the id exists, that it is done, and
+    /// which month it is filed under. All three come out of the path.
+    #[test]
+    fn the_load_does_not_open_a_single_archived_file() {
+        let store = scratch("unread-archive");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(&store, "features/open.yaml", &feature_file("open", ""));
+        put(
+            &store,
+            "archive/2026/03/features/shipped.yaml",
+            "!!! this is not yaml, and nothing may parse it\n",
+        );
+
+        let mut db = Database::load(&store).expect("an unreadable archive is still a plan");
+
+        assert!(
+            db.features["shipped"].status.is_done(),
+            "presence under archive/ is the whole proof of done-ness"
+        );
+        assert_eq!(
+            db.features["shipped"].archived_at,
+            Some(schema::month_start(2026, 3)),
+            "and the month comes off the path"
+        );
+        assert_eq!(
+            db.features["open"].problem, "the problem with open",
+            "the active half is read in full, as it always was"
+        );
+
+        // The one command that genuinely needs the body is the one command
+        // that fails, and it fails by name rather than by handing back the
+        // stub as though it were the record.
+        let err = db
+            .thaw_feature("shipped")
+            .expect_err("a body that cannot be parsed cannot be produced");
+        assert!(
+            err.contains("archive/2026/03/features/shipped.yaml"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("the rest of the plan loaded"),
+            "the message must not claim the plan failed to load, because it did not: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// An active feature whose dependency is archived is still ready.
+    ///
+    /// This is the failure mode that makes "just drop archived records from
+    /// the map" wrong, and it is total rather than partial: `feature_deps_closed`
+    /// reads an id it cannot find as *not done*, so one archived dependency
+    /// takes its dependant out of `select-next` permanently, and a plan whose
+    /// first phase has shipped reports that there is nothing to work on.
+    ///
+    /// The archived file is deliberately unparseable, so that a pass can only
+    /// come from the path. A test with a valid file there would still pass if
+    /// the load quietly read the whole archive.
+    #[test]
+    fn an_archived_dependency_still_closes_an_active_features_deps() {
+        let store = scratch("archived-dep");
+        put(&store, "plan.yaml", PLAN_YAML);
+        // `feature_file` writes `dependencies: []`, so the one edge this test
+        // is about is patched into the fixture rather than parameterised into
+        // the helper for a single caller.
+        put(
+            &store,
+            "features/next.yaml",
+            &feature_file("next", "").replace("dependencies: []", "dependencies:\n- 'shipped'"),
+        );
+        put(
+            &store,
+            "archive/2026/03/features/shipped.yaml",
+            "!!! not yaml\n",
+        );
+
+        let db = Database::load(&store).expect("the store must load");
+        assert_eq!(
+            db.features["next"].dependencies,
+            vec!["shipped".to_string()]
+        );
+        assert!(
+            db.feature_deps_closed("next"),
+            "a dependency in the archive is a dependency that is done"
+        );
+        assert_eq!(
+            db.select_next(None, 0).as_deref(),
+            Some("next"),
+            "and so the dependant is selectable"
+        );
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// The group-shaped copy of the same stall, one level up.
+    ///
+    /// A group that has shipped is archived, and an active group naming it in
+    /// `depends_on` must not be blocked by it. `group_blocked` asks
+    /// `group_complete` of the dependency, and `group_complete` of a group
+    /// that is not in the map at all answers `false` — so dropping archived
+    /// groups blocks every phase that follows a finished one, forever.
+    ///
+    /// An archived group's stub has no children, which makes `group_complete`
+    /// vacuously true of it. That is the right answer and not a lucky one: a
+    /// group is only ever archived once every feature beneath it is done, so
+    /// there is no open work for an empty child list to be hiding.
+    #[test]
+    fn an_archived_group_does_not_block_an_active_group_that_depends_on_it() {
+        let store = scratch("archived-group-dep");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(&store, "features/open.yaml", &feature_file("open", ""));
+        put(
+            &store,
+            "groups/e2.yaml",
+            &group_file("e2")
+                .replace("children: []", "children:\n- kind: 'feature'\n  id: 'open'")
+                .replace("depends_on: []", "depends_on:\n- 'e1'"),
+        );
+        put(&store, "archive/2026/03/groups/e1.yaml", "!!! not yaml\n");
+
+        let db = Database::load(&store).expect("the store must load");
+        assert!(
+            db.group_complete("e1"),
+            "a group in the archive is a group that finished"
+        );
+        assert!(
+            db.group_blocked("e2").is_empty(),
+            "so nothing that depends on it is blocked, got {:?}",
+            db.group_blocked("e2")
+        );
+        assert_eq!(db.select_next(None, 0).as_deref(), Some("open"));
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// Selection and the plan views read the active set, and only it.
+    ///
+    /// Two of them at once because they are two halves of one claim: the
+    /// *answers* `select_next` and `ready_features` give never mention an
+    /// archived feature, and the *records* behind those answers are the ones
+    /// the load actually read. `ready_features` skipping `is_done()` is what
+    /// makes the first true and was true before this feature; the stub is what
+    /// makes the second true.
+    #[test]
+    fn select_next_and_the_ready_set_never_offer_an_archived_feature() {
+        let store = scratch("active-only-selection");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(&store, "features/open.yaml", &feature_file("open", ""));
+        for id in ["one", "two", "three"] {
+            put(
+                &store,
+                &format!("archive/2026/03/features/{id}.yaml"),
+                &feature_file(id, "outcome: 'merged'\ncompleted_at: 1772000000\n"),
+            );
+        }
+
+        let db = Database::load(&store).expect("the store must load");
+        assert_eq!(db.features.len(), 4, "all four ids resolve");
+        assert_eq!(
+            db.ready_features(),
+            vec!["open".to_string()],
+            "but only the open one is work"
+        );
+        assert_eq!(db.select_next(None, 0).as_deref(), Some("open"));
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
     // --- Save ---
 
     /// A feature with every derived field at rest, so that a test which sets
     /// one is unambiguously the reason it is set.
     fn feature(id: &str) -> Feature {
         Feature {
+            archived_at: None,
             id: id.to_string(),
             problem: format!("the problem with {}", id),
             branch_name: format!("feature/{}", id),
@@ -4314,6 +4938,988 @@ mod tests {
             porcelain(&store),
             "",
             "every one of those moves is committed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **Criterion 2, as an equality between two files.**
+    ///
+    /// Archiving is a move, and the only thing the move is allowed to change
+    /// is the two keys that record *that* it happened: `outcome` and
+    /// `completed_at`. So the assertion is not "the archived file looks
+    /// right", it is that stripping those two lines off the archived file
+    /// gives back the active file byte for byte — same order, same quoting,
+    /// same prose blocks, same trailing newline. That equality is what makes
+    /// the move reversible (see
+    /// [`reopening_a_wontfix_feature_returns_it_to_the_active_set`]) and what
+    /// lets one glob read the whole of history with one parser.
+    ///
+    /// The month is 2021-03 and today is not, which is the other half:
+    /// `shipped` carries no `merge_commit`, so its date comes from the single
+    /// trunk scan for the `merge: <id>` subject `merge-feature` writes. A
+    /// feature is filed under the month it shipped in, not the month somebody
+    /// got round to archiving it.
+    ///
+    /// And criterion 1 while we are here: the move and the transition that
+    /// caused it are **one** commit, which git reads as a single rename. Said
+    /// in the test that is about archiving rather than left to be inherited
+    /// from the save tests, so that a second commit creeping into this path is
+    /// caught by the thing it would be a regression in.
+    #[test]
+    fn archiving_a_feature_moves_its_file_and_adds_exactly_two_keys() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-bytes");
+        let store = root.join("proj.plan");
+
+        let code = root.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        git::output(&code, &["init", "-q", "."]).unwrap();
+        git::output(&code, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+        git::output(&code, &["config", "user.name", "test"]).unwrap();
+        git::output(&code, &["config", "user.email", "test@localhost"]).unwrap();
+        git::output(&code, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::env::set_var("GIT_AUTHOR_DATE", "2021-03-04T12:00:00Z");
+        std::env::set_var("GIT_COMMITTER_DATE", "2021-03-04T12:00:00Z");
+        git::output(
+            &code,
+            &["commit", "-q", "--allow-empty", "-m", "merge: shipped"],
+        )
+        .unwrap();
+        std::env::remove_var("GIT_AUTHOR_DATE");
+        std::env::remove_var("GIT_COMMITTER_DATE");
+
+        let mut db = Database::new();
+        db.add_feature(feature("shipped"));
+        db.save(&store).expect("the first save creates the store");
+        let active = std::fs::read_to_string(store.join("features/shipped.yaml"))
+            .expect("the active file must be there to compare against");
+        let before = commits(&store);
+
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&code).unwrap();
+        let mut db = Database::load(&store).expect("the store must load");
+        db.get_feature_mut("shipped").unwrap().status = FeatureStatus::Merged;
+        let saved = db.save(&store);
+        std::env::set_current_dir(&previous).unwrap();
+        saved.expect("the store must save");
+
+        assert_eq!(
+            commits(&store),
+            before + 1,
+            "the transition and the move are one commit, not two"
+        );
+        // The similarity score is not asserted — two keys were added, so it is
+        // not 100 — but the `R` and the pair of paths are exactly the claim.
+        let named = git::output(
+            &store,
+            &["show", "--name-status", "-M", "--format=", "HEAD"],
+        )
+        .expect("the plan repo must have a HEAD to show");
+        let named: Vec<&str> = named.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(named.len(), 1, "one file moved, so one line: {:?}", named);
+        let mut columns = named[0].split('\t');
+        assert!(
+            columns.next().is_some_and(|status| status.starts_with('R')),
+            "git must read that one commit as a rename: {}",
+            named[0]
+        );
+        assert_eq!(
+            columns.collect::<Vec<_>>(),
+            vec![
+                "features/shipped.yaml",
+                "archive/2021/03/features/shipped.yaml"
+            ],
+            "and as a rename of exactly this file"
+        );
+
+        let archived_path = store.join("archive/2021/03/features/shipped.yaml");
+        assert!(
+            archived_path.is_file(),
+            "the file belongs under the month the merge commit is dated, not today's"
+        );
+        assert!(
+            !store.join("features/shipped.yaml").exists(),
+            "and archiving is a move, so nothing is left behind"
+        );
+
+        let archived = std::fs::read_to_string(&archived_path).unwrap();
+        let added = format!("outcome: 'merged'\ncompleted_at: {}\n", 1_614_859_200u64);
+        let stripped = archived.strip_suffix(&added).unwrap_or_else(|| {
+            panic!(
+                "the archive must add exactly these two keys and add them last:\nwanted \
+                 suffix:\n{}\ngot file:\n{}",
+                added, archived
+            )
+        });
+        assert_eq!(
+            stripped, active,
+            "and it must change nothing else — an archived record is the same bytes \
+             in a different directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save writes the active set and does not so much as read the archive.
+    ///
+    /// The cost claim in criterion 4 is about the save as much as the load:
+    /// the projection covers every record the database holds, so an archived
+    /// record left in it would be re-rendered and re-diffed on every
+    /// invocation, and one edited feature would put a hundred unchanged
+    /// archived paths through `Changes::between`. A record whose body was
+    /// never read is not projected at all, which makes "the archive is never
+    /// rewritten" a fact about the projection rather than a rule someone has
+    /// to keep remembering.
+    ///
+    /// `--name-status` is the assertion rather than a mtime or a hash because
+    /// it is the thing a human reviewing plan history actually sees.
+    #[test]
+    fn a_save_touches_nothing_in_the_archive() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-untouched");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("open"));
+        db.add_feature(feature("shipped"));
+        db.save(&store).expect("the first save creates the store");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("shipped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+        let archived = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "shipped")
+            .expect("shipped must be somewhere")
+            .relative;
+        assert!(
+            archived.starts_with("archive"),
+            "got {}",
+            archived.display()
+        );
+        let frozen = std::fs::read_to_string(store.join(&archived)).unwrap();
+        let before = commits(&store);
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("open").unwrap().problem = "a better problem statement".to_string();
+        db.save(&store).expect("the store must save");
+
+        assert_eq!(commits(&store), before + 1);
+        let named = git::output(
+            &store,
+            &["show", "--name-status", "-M", "--format=", "HEAD"],
+        )
+        .expect("git show must work");
+        assert_eq!(
+            named.trim(),
+            "M\tfeatures/open.yaml",
+            "one edited feature is one changed path, whatever else the plan remembers"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join(&archived)).unwrap(),
+            frozen,
+            "and the archived file is byte for byte where it was"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reading the whole archive and then saving writes nothing.
+    ///
+    /// Two claims in one, and the second is the interesting one. Thawing is
+    /// safe to do gratuitously — `export` does exactly this — which is only
+    /// true if a record that comes back out of a file renders to the same
+    /// bytes it came from. If it did not, `fctl export` would rewrite and
+    /// re-commit the entire archive as a side effect of printing it.
+    ///
+    /// It is also the round trip that criterion 2 rests on, exercised through
+    /// the real reader and the real writer rather than through a fixture
+    /// either of them agrees with by construction.
+    #[test]
+    fn thawing_the_whole_archive_and_saving_writes_nothing() {
+        let _guard = lock_process_env();
+        let root = save_scratch("thaw-noop");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("shipped"));
+        db.add_feature(feature("dropped"));
+        db.add_group_simple("e1-core", "Core");
+        db.assign_feature("shipped", "e1-core").unwrap();
+        db.assign_feature("dropped", "e1-core").unwrap();
+        db.save(&store).expect("the first save creates the store");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("shipped").unwrap().status = FeatureStatus::Merged;
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+        let before = commits(&store);
+        let files: BTreeMap<PathBuf, String> = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .chain(index(&store, "groups").unwrap())
+            .map(|s| {
+                let text = std::fs::read_to_string(store.join(&s.relative)).unwrap();
+                (s.relative, text)
+            })
+            .collect();
+        assert!(
+            files.keys().all(|p| p.starts_with("archive")),
+            "the whole plan should be in the archive by now: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.thaw_all().expect("every archived file must be readable");
+        assert_eq!(
+            db.features["shipped"].problem, "the problem with shipped",
+            "a thawed record is the real record, not the stub"
+        );
+        db.save(&store).expect("the store must save");
+
+        assert_eq!(
+            commits(&store),
+            before,
+            "reading the archive must not rewrite it"
+        );
+        assert_eq!(porcelain(&store), "", "nor leave the checkout dirty");
+        for (relative, text) in &files {
+            assert_eq!(
+                &std::fs::read_to_string(store.join(relative)).unwrap(),
+                text,
+                "{} changed",
+                relative.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reading the archive must not rewrite it, even when the bytes on disk
+    /// are not the ones this build's emitter would produce.
+    ///
+    /// `thawing_the_whole_archive_and_saving_writes_nothing` cannot see this:
+    /// it round-trips bytes the emitter itself just wrote, which is the one
+    /// case where render-equality holds by construction. The realistic archive
+    /// is not that — a file written by an older `format_version` and read
+    /// forward, one a human touched, one moved by the `git mv` criterion 2
+    /// promises works. So the fixture here is deliberately hostile: a comment
+    /// header no emitter writes, and a `completed_at` that disagrees with the
+    /// directory it sits in.
+    ///
+    /// Both halves matter. If a read admitted the record to the projection,
+    /// the first would be silently rewritten and the second would *relocate a
+    /// record in history* — `fctl export` moving a file from one month to
+    /// another as a side effect of printing it.
+    #[test]
+    fn reading_a_hand_written_archived_file_does_not_rewrite_or_move_it() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-hand-written");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("open"));
+        db.add_feature(feature("dropped"));
+        db.save(&store).expect("the first save creates the store");
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+
+        // Rewrite the archived file the way a human or an older writer would
+        // have: a comment on top, and a completion instant that says January
+        // 2020 while the directory says whatever this run filed it under.
+        let archived = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "dropped")
+            .expect("dropped must be somewhere")
+            .relative;
+        assert!(archived.starts_with("archive"), "{}", archived.display());
+        let emitted = std::fs::read_to_string(store.join(&archived)).unwrap();
+        let by_hand = format!(
+            "# written by hand, and not by this emitter\n{}",
+            emitted.replace(
+                emitted
+                    .rsplit_once("completed_at: ")
+                    .expect("an archived file carries a completion instant")
+                    .1
+                    .trim_end(),
+                "1577880000",
+            )
+        );
+        std::fs::write(store.join(&archived), &by_hand).unwrap();
+        git::output(&store, &["add", "--", archived.to_str().unwrap()]).unwrap();
+        git::output(&store, &["commit", "-q", "-m", "a hand-written archive"]).unwrap();
+        let before = commits(&store);
+
+        // The whole archive read, and then a save that has a real change of
+        // its own to make — the shape `fctl export` inside a shell session
+        // takes, which is where this went wrong.
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.thaw_all().expect("every archived file must be readable");
+        assert_eq!(
+            db.features["dropped"].problem, "the problem with dropped",
+            "a thawed record is the real record, not the stub"
+        );
+        db.get_feature_mut("open").unwrap().risk = 9;
+        db.save(&store).expect("the store must save");
+
+        assert_eq!(
+            commits(&store),
+            before + 1,
+            "the one change asked for is one commit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join(&archived)).unwrap(),
+            by_hand,
+            "a read of {} rewrote it",
+            archived.display()
+        );
+        assert!(
+            !store.join("archive/2020/01/features/dropped.yaml").exists(),
+            "a read relocated a record in history"
+        );
+        assert_eq!(porcelain(&store), "", "nor left the checkout dirty");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reading an archived record must not throw away the derived facts the
+    /// sidecar holds for it.
+    ///
+    /// `load` hydrates `derived.json` onto the stub, and the plan file carries
+    /// none of those fields by construction — that is the whole point of the
+    /// split. So a thaw that simply replaces the record with the file's own
+    /// zeroes `branch_sha`, the CI results, the review verdict and
+    /// `merge_commit`, and `show-feature` on an archived id under-reports a
+    /// record whose facts are sitting in the cache all along.
+    ///
+    /// `merge_commit` is the one that cannot be recovered: the plan file
+    /// records the *outcome* and not the sha, and `sync-all-features` skips
+    /// anything already done, so nothing would ever put it back.
+    #[test]
+    fn thawing_an_archived_feature_keeps_the_derived_facts_the_sidecar_holds() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-thaw-derived");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("shipped"));
+        let f = db.get_feature_mut("shipped").unwrap();
+        f.branch_sha = Some("1111111111111111111111111111111111111111".to_string());
+        f.merge_commit = Some("2222222222222222222222222222222222222222".to_string());
+        f.ci_checks_green = true;
+        f.status = FeatureStatus::Merged;
+        db.save(&store).expect("the first save archives it");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.thaw_feature("shipped").expect("the archive is readable");
+        let f = &db.features["shipped"];
+        assert_eq!(
+            f.problem, "the problem with shipped",
+            "the thawed record is the real one"
+        );
+        assert_eq!(
+            f.merge_commit.as_deref(),
+            Some("2222222222222222222222222222222222222222"),
+            "and the merge sha is the half only the sidecar has"
+        );
+        assert_eq!(
+            f.branch_sha.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert!(f.ci_checks_green, "and the CI verdict came back too");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A mutation of an archived record must not delete its `derived.json`
+    /// entry.
+    ///
+    /// The write consequence of the read above, and it is silent: a thaw that
+    /// zeroed the derived half would have `DerivedState::from_database` emit
+    /// nothing for that id, the three-way merge in `sidecar::write` would read
+    /// that as "this process removed the entry", and the entry would go. The
+    /// plan commit would be perfectly correct while the merge sha of an
+    /// archived feature was destroyed with no diagnostic anywhere.
+    #[test]
+    fn a_mutation_of_an_archived_feature_leaves_its_derived_entry_alone() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-mutate-derived");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("shipped"));
+        let f = db.get_feature_mut("shipped").unwrap();
+        f.merge_commit = Some("2222222222222222222222222222222222222222".to_string());
+        f.status = FeatureStatus::Merged;
+        db.save(&store).expect("the first save archives it");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("shipped").unwrap().agent_handoff = "a new handoff".to_string();
+        db.save(&store).expect("the mutating save must land");
+
+        let db = Database::load(&store).expect("the store must load");
+        let mut db = db;
+        db.thaw_feature("shipped").expect("the archive is readable");
+        assert_eq!(
+            db.features["shipped"].merge_commit.as_deref(),
+            Some("2222222222222222222222222222222222222222"),
+            "a mutation of an archived record deleted its cached merge sha"
+        );
+        assert_eq!(
+            db.features["shipped"].agent_handoff, "a new handoff",
+            "and the mutation itself has to have landed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An id in both trees is warned about **and cleared up** by the next
+    /// save.
+    ///
+    /// This is what a crash between the two halves of an archive move leaves
+    /// behind: the file at its new name and still at its old one. The archived
+    /// copy wins the tie-break, so nothing is projected at the active path —
+    /// and a path the baseline holds and the projection does not is a delete,
+    /// which is why the duplicate has to be *read* even though its record is
+    /// thrown away. Skip that read and the store warns on every invocation
+    /// for the rest of its life with no command able to clear it.
+    #[test]
+    fn a_duplicate_of_an_archived_id_is_deleted_by_the_next_save() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-duplicate");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("open"));
+        db.add_feature(feature("dropped"));
+        db.save(&store).expect("the first save creates the store");
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+
+        let archived = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "dropped")
+            .expect("dropped must be somewhere")
+            .relative;
+        let stale = store.join("features/dropped.yaml");
+        std::fs::copy(store.join(&archived), &stale).unwrap();
+        git::output(&store, &["add", "--", "features/dropped.yaml"]).unwrap();
+        git::output(&store, &["commit", "-q", "-m", "a crash left both files"]).unwrap();
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("open").unwrap().risk = 9;
+        db.save(&store).expect("the store must save");
+
+        assert!(!stale.exists(), "the stale active copy is still there");
+        assert!(
+            store.join(&archived).is_file(),
+            "and the copy that won must be the one that survived"
+        );
+        assert_eq!(porcelain(&store), "", "with the delete committed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// And a `reopen` of a duplicated id is not refused forever.
+    ///
+    /// A duplicate the load never read is a path the conflict check reads as
+    /// "I did not read this and it already exists" — somebody else's creation
+    /// — so `minus_contested` drops the whole entity and the reopen refuses
+    /// with "re-run this command". Re-running can never work, because the
+    /// condition is static.
+    #[test]
+    fn a_duplicated_id_can_still_be_reopened() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-duplicate-reopen");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("open"));
+        db.add_feature(feature("dropped"));
+        db.save(&store).expect("the first save creates the store");
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+
+        let archived = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "dropped")
+            .expect("dropped must be somewhere")
+            .relative;
+        std::fs::copy(store.join(&archived), store.join("features/dropped.yaml")).unwrap();
+        git::output(&store, &["add", "--", "features/dropped.yaml"]).unwrap();
+        git::output(&store, &["commit", "-q", "-m", "a crash left both files"]).unwrap();
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.reopen_feature("dropped").expect("a wontfix can reopen");
+        db.save(&store).expect("and the reopen must be saveable");
+
+        assert!(
+            !store.join(&archived).exists(),
+            "the archived copy must have gone"
+        );
+        let db = Database::load(&store).expect("the store must load");
+        assert!(
+            !db.features["dropped"].status.is_done(),
+            "and the reopen must read back as a reopen, not as {}",
+            db.features["dropped"].status
+        );
+        assert!(
+            store.join("features/dropped.yaml").is_file(),
+            "with exactly one file, in the active tree"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A group whose every descendant sits behind an archived sub-group is
+    /// archived too.
+    ///
+    /// An archived sub-group is a stub with no children, so walking it for
+    /// descendants finds nothing — and "a group with no features beneath it"
+    /// is deliberately never archived, because `all children done` is
+    /// vacuously true of an empty group. Put the two together without care and
+    /// a parent whose whole subtree finished stays in the active tree forever,
+    /// on the hot path, with no save able to move it.
+    #[test]
+    fn a_group_whose_children_are_all_archived_sub_groups_is_archived_too() {
+        let _guard = lock_process_env();
+        let root = save_scratch("archive-nested-group");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("dropped"));
+        db.add_group_simple("phase", "Phase");
+        db.assign_feature("dropped", "phase").unwrap();
+        db.save(&store).expect("the first save creates the store");
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+
+        // The parent is added afterwards, so `phase` is dormant when it is
+        // adopted — the shape a replan of finished work always takes.
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_group_simple("release", "Release");
+        db.get_group_mut("release")
+            .unwrap()
+            .children
+            .push(GroupChild::Group("phase".to_string()));
+        db.save(&store).expect("the store must save");
+
+        let filed = index(&store, "groups")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "release")
+            .expect("release must be somewhere")
+            .relative;
+        assert!(
+            filed.starts_with("archive"),
+            "a group whose whole subtree finished belongs in the archive, not at {}",
+            filed.display()
+        );
+        assert_eq!(
+            filed.parent().and_then(|p| p.parent()),
+            store
+                .join(
+                    index(&store, "groups")
+                        .unwrap()
+                        .into_iter()
+                        .find(|s| s.id == "phase")
+                        .unwrap()
+                        .relative
+                )
+                .strip_prefix(&store)
+                .unwrap()
+                .parent()
+                .and_then(|p| p.parent()),
+            "and under the month its last child finished in"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **Criterion 5's second half: reopening a wontfix feature moves it back.**
+    ///
+    /// Written through a real save and a fresh load rather than in memory,
+    /// because the failure this guards against is invisible from inside the
+    /// process that caused it. `load` scans the archive before the active set
+    /// so that an id in both trees resolves to the archived copy — the right
+    /// tie-break, since only the archive can record an outcome — which means a
+    /// reopen whose delete never landed reads back as *still archived*, with
+    /// no error anywhere. The only way to see it is to reload.
+    ///
+    /// The bytes are asserted too, and they are the point of the whole design.
+    /// A move that adds two keys on the way in and removes them on the way out
+    /// returns the file it started with; if archiving ever normalised,
+    /// reformatted or "tidied" a record, this equality is what would break.
+    #[test]
+    fn reopening_a_wontfix_feature_returns_it_to_the_active_set() {
+        let _guard = lock_process_env();
+        let root = save_scratch("reopen-feature");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("dropped"));
+        db.add_feature(feature("open"));
+        db.save(&store).expect("the first save creates the store");
+        let original = std::fs::read_to_string(store.join("features/dropped.yaml")).unwrap();
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+        assert!(
+            !store.join("features/dropped.yaml").exists(),
+            "it has to actually leave the active set first"
+        );
+        let before = commits(&store);
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.reopen_feature("dropped").expect("wontfix is reopenable");
+        assert_eq!(
+            db.features["dropped"].status,
+            FeatureStatus::Proposed,
+            "a reopen hands the feature back at the bottom: the branch, the CI run and \
+             the review that would justify anything higher went with the archive"
+        );
+        db.save(&store).expect("the store must save");
+
+        assert_eq!(commits(&store), before + 1, "one reopen is one commit");
+        let named = git::output(
+            &store,
+            &["show", "--name-status", "-M", "--format=", "HEAD"],
+        )
+        .expect("git show must work");
+        let named = named.trim();
+        assert!(
+            named.starts_with('R')
+                && named.contains("features/dropped.yaml")
+                && named.contains("archive/"),
+            "coming back out is the same rename in the other direction:\n{}",
+            named
+        );
+
+        let reloaded = Database::load(&store).expect("the store must load again");
+        assert_eq!(
+            reloaded.features["dropped"].status,
+            FeatureStatus::Specced,
+            "and on the way back in it is work again, not a stub the archive scan won \
+             — `Specced` rather than `Proposed` because `recompute_status` runs over \
+             the reloaded record and this one has criteria and a test plan written, \
+             which is the whole point of handing it back at the bottom"
+        );
+        assert_eq!(
+            reloaded.features["dropped"].archived_at, None,
+            "with nothing left saying where it used to be filed"
+        );
+        assert!(
+            reloaded.ready_features().contains(&"dropped".to_string()),
+            "which is what 'back in the active set' means"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join("features/dropped.yaml")).unwrap(),
+            original,
+            "and the file it left with is the file it came back as"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reopening the last finished feature in a group brings the group out
+    /// with it, and both moves are one commit.
+    ///
+    /// The feature-driven counterpart of
+    /// [`a_group_follows_its_features_into_the_archive_and_back`], which drives
+    /// the same transition by *adding* an unfinished feature. Groups need no
+    /// verb of their own because a group's completion is a fold over its
+    /// children recomputed on every save, so the reopen of a child is the only
+    /// input required.
+    ///
+    /// One commit and two renames is criterion 1 applied to the reverse
+    /// direction: whatever a transition moves, it moves in the commit that
+    /// caused it. Two commits here would mean a window in which the plan says
+    /// a group is finished and the feature under it is not.
+    #[test]
+    fn reopening_the_last_open_feature_brings_its_group_out_in_one_commit() {
+        let _guard = lock_process_env();
+        let root = save_scratch("reopen-group");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("dropped"));
+        db.add_group_simple("e1-core", "Core");
+        db.assign_feature("dropped", "e1-core").unwrap();
+        db.save(&store).expect("the first save creates the store");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+        assert!(
+            index(&store, "groups").unwrap()[0]
+                .relative
+                .starts_with("archive"),
+            "the group follows its only feature in"
+        );
+        let before = commits(&store);
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.reopen_feature("dropped").expect("wontfix is reopenable");
+        db.save(&store).expect("the store must save");
+
+        assert_eq!(
+            commits(&store),
+            before + 1,
+            "the group's move belongs in the commit that caused it"
+        );
+        let named = git::output(
+            &store,
+            &["show", "--name-status", "-M", "--format=", "HEAD"],
+        )
+        .expect("git show must work");
+        let renames: Vec<&str> = named.lines().filter(|l| l.starts_with('R')).collect();
+        assert_eq!(
+            renames.len(),
+            2,
+            "the feature and its group, both as renames:\n{}",
+            named
+        );
+        assert_eq!(
+            index(&store, "groups").unwrap()[0].relative,
+            PathBuf::from("groups/e1-core.yaml"),
+            "and the group is back in the active set"
+        );
+        let text = std::fs::read_to_string(store.join("groups/e1-core.yaml")).unwrap();
+        assert!(
+            !text.contains("outcome") && !text.contains("completed_at"),
+            "having shed the two keys the archive gave it:\n{}",
+            text
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A merged feature is refused, and the refusal says why.
+    ///
+    /// Merged-ness is read back out of git — a `merge_commit`, or the
+    /// `merge: <id>` subject on trunk — rather than recorded by anybody, so a
+    /// reopened merge would be overturned by the next `recompute_status` and
+    /// the record would go straight back into the archive with a status nobody
+    /// chose. Criterion 5 asks for wontfix and wontfix is what is offered;
+    /// work that follows a merge is a new feature.
+    #[test]
+    fn reopening_a_merged_feature_is_refused_rather_than_half_done() {
+        let _guard = lock_process_env();
+        let root = save_scratch("reopen-merged");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("shipped"));
+        db.save(&store).expect("the first save creates the store");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("shipped").unwrap().status = FeatureStatus::Merged;
+        db.save(&store).expect("the archiving save must land");
+        let before = commits(&store);
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        let err = db
+            .reopen_feature("shipped")
+            .expect_err("a merge is not something a plan may un-decide");
+        assert!(err.contains("merged"), "got: {err}");
+        db.save(&store)
+            .expect("a refused reopen still saves cleanly");
+
+        assert_eq!(
+            commits(&store),
+            before,
+            "and the refusal leaves the store exactly as it was"
+        );
+        assert!(
+            index(&store, "features").unwrap()[0]
+                .relative
+                .starts_with("archive"),
+            "with the feature still in the archive"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An archived file's month never moves, however many times the store is
+    /// saved afterwards.
+    ///
+    /// This is the invariant the whole date ladder exists to protect, and it
+    /// is worth a test of its own because the sources underneath it are not
+    /// stable: the bottom rung is the plan repository's own HEAD date, and
+    /// every save moves that. Re-deriving a completion date on each save would
+    /// walk a finished feature between months for the rest of the store's
+    /// life, and the archive would stop being a record of when things shipped.
+    ///
+    /// Both halves of the pin are exercised. The first reload leaves the
+    /// record dormant, so the month has to come from the path it was found
+    /// at; the second thaws it, so the month has to come from the
+    /// `completed_at` key the file carries. Neither may consult the clock.
+    #[test]
+    fn an_archived_feature_keeps_its_month_across_later_saves() {
+        let _guard = lock_process_env();
+        let root = save_scratch("month-pinned");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("shipped"));
+        db.add_feature(feature("open"));
+        db.save(&store).expect("the first save creates the store");
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("shipped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the archiving save must land");
+        let filed = index(&store, "features")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "shipped")
+            .expect("shipped must be somewhere")
+            .relative;
+        assert!(filed.starts_with("archive"), "got {}", filed.display());
+
+        // Same database, saved again: the pin has to survive within a process
+        // as well as across one, because `workctl loop` holds one open across
+        // a dozen saves and commits between each of them.
+        db.get_feature_mut("open").unwrap().risk = 9;
+        db.save(&store).expect("the second save must land");
+        assert_eq!(
+            index(&store, "features")
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == "shipped")
+                .unwrap()
+                .relative,
+            filed,
+            "a second save of the same database must not re-file it"
+        );
+
+        for thaw in [false, true] {
+            let mut db = Database::load(&store).expect("the store must load");
+            db.default_branch = NO_TRUNK.to_string();
+            if thaw {
+                db.thaw_all().expect("the archive must be readable");
+            }
+            db.get_feature_mut("open").unwrap().risk = if thaw { 7 } else { 8 };
+            db.save(&store).expect("the store must save");
+            assert_eq!(
+                index(&store, "features")
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.id == "shipped")
+                    .unwrap()
+                    .relative,
+                filed,
+                "the month must hold with thaw = {}",
+                thaw
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **Criterion 6: a completion date nothing can establish falls back to
+    /// the commit date, not to the clock.**
+    ///
+    /// The fixture makes the two distinguishable, which is the only hard part.
+    /// The plan repository's own first commit is dated years ago, and there is
+    /// no merge commit, no `merge: <id>` subject on any branch this store
+    /// would scan, and nothing already archived — so every rung above the
+    /// bottom of the ladder is empty. A feature filed under 2019-07 came from
+    /// the plan's HEAD; a feature filed under this month came from
+    /// `now_secs()`, which would be a fabrication indistinguishable from a
+    /// real date once it is written down.
+    ///
+    /// The fallback matters because the alternative designs are both worse:
+    /// refusing the save would make an ordinary `set-status` fail on a store
+    /// whose git history is merely thin, and guessing "now" would file work
+    /// that shipped last year under this month and quietly corrupt the one
+    /// query the layout exists to answer.
+    #[test]
+    fn a_completion_date_nothing_can_establish_comes_from_the_commit_date() {
+        let _guard = lock_process_env();
+        let root = save_scratch("date-fallback");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("dropped"));
+        std::env::set_var("GIT_AUTHOR_DATE", "2019-07-15T09:00:00Z");
+        std::env::set_var("GIT_COMMITTER_DATE", "2019-07-15T09:00:00Z");
+        let created = db.save(&store);
+        std::env::remove_var("GIT_AUTHOR_DATE");
+        std::env::remove_var("GIT_COMMITTER_DATE");
+        created.expect("the first save creates the store");
+        assert_eq!(
+            commit_date(&store, "HEAD"),
+            Some(1_563_181_200),
+            "the fixture is only meaningful if the plan's own HEAD is old"
+        );
+
+        let mut db = Database::load(&store).expect("the store must load");
+        db.default_branch = NO_TRUNK.to_string();
+        db.get_feature_mut("dropped").unwrap().status = FeatureStatus::Wontfix;
+        db.save(&store).expect("the store must save");
+
+        assert!(
+            store
+                .join("archive/2019/07/features/dropped.yaml")
+                .is_file(),
+            "the plan's own commit date is the last honest answer there is; the \
+             archive holds {:?}",
+            index(&store, "features")
+                .unwrap()
+                .into_iter()
+                .map(|s| s.relative)
+                .collect::<Vec<_>>()
+        );
+        let text =
+            std::fs::read_to_string(store.join("archive/2019/07/features/dropped.yaml")).unwrap();
+        assert!(
+            text.contains("completed_at: 1563181200"),
+            "and the path and the key must agree:\n{}",
+            text
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -5649,7 +7255,7 @@ mod tests {
         /// projection on disk — stopping where `write_and_commit` would go on
         /// to the sidecars and the commit.
         fn upto_the_commit(store: &Path, db: &Database, state: &mut StoreState) -> Self {
-            let desired = schema::render(db, &completion_dates(store, db, state))
+            let desired = schema::render(db, &completion_dates(store, db, state), &state.dormant)
                 .expect("the projection must render");
             let change = Changes::between(&state.baseline, &desired);
             let before = Inspection::of(&change, store, &state.baseline);

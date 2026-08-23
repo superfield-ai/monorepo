@@ -9,6 +9,27 @@ pub struct Feature {
     pub problem: String,
     pub branch_name: String,
     pub status: FeatureStatus,
+    /// The completion timestamp this record is filed under in the archive, or
+    /// `None` while it is still part of the active set.
+    ///
+    /// This is *where the record lives*, not *when it finished*: a feature
+    /// that has just been merged is done and still has `None` here, because
+    /// nothing has filed it yet. The save resolves a date for it, writes it
+    /// under `archive/<YYYY>/<MM>/`, and the next load reads this back out of
+    /// the path it found the file at.
+    ///
+    /// It is on the model — rather than being left implicit in the path, which
+    /// is where it used to live — for two reasons. A date the record carries
+    /// is a date the save can pin, so an archived file cannot migrate between
+    /// months when a fallback source changes its mind; and `export` now emits
+    /// it, so restoring a backup into a fresh store files everything under the
+    /// month it actually shipped in instead of collapsing the whole archive
+    /// onto one fabricated date.
+    ///
+    /// `#[serde(default)]` for the same reason as the claim fields below: an
+    /// export taken before this key existed must still import.
+    #[serde(default)]
+    pub archived_at: Option<u64>,
     pub acceptance_criteria: Vec<String>,
     pub test_plan: Vec<String>,
     pub agent_handoff: String,
@@ -124,6 +145,16 @@ pub struct Group {
     pub id: String,
     pub name: String,
     pub goal: String,
+    /// The completion timestamp this group is filed under in the archive, or
+    /// `None` while it is still part of the active set. See
+    /// [`Feature::archived_at`], which this is the group-shaped copy of.
+    ///
+    /// A group is never archived by anyone's decision: it follows its features
+    /// in when every one of them is done, and comes back out the moment one is
+    /// not. So this is read from the path at load and cleared by whatever
+    /// makes the group incomplete again.
+    #[serde(default)]
+    pub archived_at: Option<u64>,
     pub children: Vec<GroupChild>,
     pub depends_on: Vec<String>,
     pub completion: CompletionRule,
@@ -131,6 +162,106 @@ pub struct Group {
     pub serialization_reason: Option<String>,
     pub parallel_groups: Vec<ParallelGroup>,
     pub scout_feature_id: Option<String>,
+}
+
+impl Feature {
+    /// The record an archived feature is represented by until somebody asks
+    /// for its contents.
+    ///
+    /// A load reads the *names* of the files under `archive/<YYYY>/<MM>/` and
+    /// stops there, so what it knows about a finished feature is its id and
+    /// the month it is filed under — and that is enough for every question the
+    /// selection algorithms ask, because all of them ask only whether a
+    /// dependency is done. Reading the body is deferred to the commands that
+    /// genuinely need it (`show-feature`, `export`, `plan-position`,
+    /// `reopen`), which is what keeps the cost of a plan proportional to the
+    /// work still open in it.
+    ///
+    /// `at` is the first second of the month named by the path rather than the
+    /// real completion instant, because the path carries a month and nothing
+    /// finer. That is only ever used to *bucket* the record by month and to
+    /// decide that it is archived at all; the true timestamp comes back with
+    /// the body when the record is thawed, and until then nothing may write
+    /// this value back to disk.
+    ///
+    /// The status is `Merged` for a stub that may in truth be `Wontfix`. Both
+    /// are `is_done()`, which is the only property anything asks of a stub,
+    /// and the real outcome arrives with the body. This is why a stub must
+    /// never be projected onto a file: it would record the wrong outcome.
+    ///
+    /// Written out rather than derived from a `Default` impl on purpose. A
+    /// `Feature::default()` in scope is an invitation to build a half-populated
+    /// feature at a call site that has no business making one, and the fields
+    /// this leaves empty are empty because nobody has read them yet — not
+    /// because they are empty on disk.
+    pub fn archived_stub(id: &str, at: u64) -> Self {
+        Feature {
+            id: id.to_string(),
+            problem: String::new(),
+            branch_name: String::new(),
+            status: FeatureStatus::Merged,
+            archived_at: Some(at),
+            acceptance_criteria: Vec::new(),
+            test_plan: Vec::new(),
+            agent_handoff: String::new(),
+            dependencies: Vec::new(),
+            parallel_safe: false,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 0,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            merge_commit: None,
+            draft: false,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_head_sha: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+            ci_output: None,
+        }
+    }
+}
+
+impl Group {
+    /// The record an archived group is represented by until somebody asks for
+    /// its contents. See [`Feature::archived_stub`] for why a stub exists at
+    /// all and what `at` means.
+    ///
+    /// `children` is empty, which makes `dag::group_complete` vacuously true
+    /// of it — and that is the answer that keeps an active group depending on
+    /// a finished phase unblocked. A group is only ever archived once every
+    /// feature beneath it is, so an archived group holds no open work for an
+    /// empty child list to hide.
+    ///
+    /// `name` is the id rather than the empty string. Nothing should print an
+    /// unread group's name — the commands that describe a group read its file
+    /// first, and the listings skip it — but if one ever does, an id names the
+    /// group it came from and a blank does not.
+    pub fn archived_stub(id: &str, at: u64) -> Self {
+        Group {
+            id: id.to_string(),
+            name: id.to_string(),
+            goal: String::new(),
+            archived_at: Some(at),
+            children: Vec::new(),
+            depends_on: Vec::new(),
+            completion: CompletionRule::AllChildrenDone,
+            parallelizable: true,
+            serialization_reason: None,
+            parallel_groups: Vec::new(),
+            scout_feature_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

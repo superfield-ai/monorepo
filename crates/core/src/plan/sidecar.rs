@@ -1093,6 +1093,7 @@ mod tests {
 
     fn feature(id: &str) -> Feature {
         Feature {
+            archived_at: None,
             id: id.to_string(),
             problem: "p".to_string(),
             branch_name: format!("feature/{}", id),

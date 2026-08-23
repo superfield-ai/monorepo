@@ -51,6 +51,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::db::Database;
 use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
 use crate::plan::yaml;
+use crate::plan::Dormancy;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, ParallelGroup};
 
 /// Version of the per-file plan format.
@@ -327,6 +328,10 @@ impl FeatureFileV1 {
             problem: self.problem,
             branch_name: self.branch_name,
             status,
+            // Straight back off the file, so a record that has been read is
+            // pinned to the date it was filed under and cannot be re-resolved
+            // into a different month by the save that follows.
+            archived_at: self.completed_at,
             acceptance_criteria: self.acceptance_criteria,
             test_plan: self.test_plan,
             agent_handoff: self.agent_handoff,
@@ -607,6 +612,7 @@ impl GroupFileV1 {
             id: self.id,
             name: self.name,
             goal: self.goal,
+            archived_at: self.completed_at,
             children,
             depends_on: self.depends_on,
             completion,
@@ -751,7 +757,7 @@ fn entity_path(kind: &str, id: &str, completed_at: Option<u64>) -> PathBuf {
 /// arithmetic in the store. The algorithm is Howard Hinnant's
 /// `civil_from_days`, which is exact for every day in the proleptic Gregorian
 /// calendar and needs no table.
-fn utc_year_month(timestamp: u64) -> (i64, u32) {
+pub fn utc_year_month(timestamp: u64) -> (i64, u32) {
     // Days since 1970-01-01, then shifted to an era starting 0000-03-01 so
     // that the leap day lands at the end of a year rather than in the middle.
     let z = (timestamp / 86_400) as i64 + 719_468;
@@ -764,6 +770,54 @@ fn utc_year_month(timestamp: u64) -> (i64, u32) {
     let mp = (5 * day_of_year + 2) / 153; // [0, 11], March-based
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     (if month <= 2 { year + 1 } else { year }, month as u32)
+}
+
+/// `YYYY-MM`, which is how a month is written everywhere a human reads one and
+/// the spelling `archive-status --month` accepts back.
+///
+/// Here rather than in the CLI because it is the same mapping the directory
+/// names carry, and because [`month_key`] has to agree with [`archive_months`]
+/// about what a month is. Two copies in two crates is how the parse and the
+/// format drift apart.
+///
+/// [`archive_months`]: crate::plan
+pub fn month_label(key: (i64, u32)) -> String {
+    format!("{:04}-{:02}", key.0, key.1)
+}
+
+/// `YYYY-MM` back into a year and a month, or `None` for anything that is not
+/// one — the inverse of [`month_label`], and the same `1..=12` guard the load
+/// applies to an `archive/<YYYY>/<MM>` directory name.
+pub fn month_key(text: &str) -> Option<(i64, u32)> {
+    let (year, month) = text.split_once('-')?;
+    let year: i64 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    (1..=12).contains(&month).then_some((year, month))
+}
+
+/// The first second of a UTC month — the inverse of [`utc_year_month`], to the
+/// resolution an `archive/<YYYY>/<MM>` path actually carries.
+///
+/// A load reads the archive's directory names and nothing else, so the only
+/// date it can recover for a file it has not opened is the month it is filed
+/// under. This turns that back into a timestamp so the two directions of the
+/// mapping meet: `utc_year_month(month_start(y, m)) == (y, m)` for every month
+/// this store can name. The algorithm is Hinnant's `days_from_civil`, the
+/// counterpart of the `civil_from_days` above.
+pub fn month_start(year: i64, month: u32) -> u64 {
+    let month = month as i64;
+    // Shift to an era starting 0000-03-01, so that a leap day is the last day
+    // of a year rather than an insertion in the middle of one.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let year_of_era = y - era * 400; // [0, 399]
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    // A month before 1970 has no place in an archive this writer produced, and
+    // the callers want a `u64` of seconds; clamping is the honest answer to a
+    // path naming one.
+    days.max(0) as u64 * 86_400
 }
 
 // --- Version dispatch ---
@@ -898,7 +952,11 @@ pub struct CompletedAt {
 /// Every file is rendered before any of them is written, and each one is
 /// verified by being read back inside `yaml::emit`, so a render that fails
 /// fails with nothing written.
-pub fn render(db: &Database, completed: &CompletedAt) -> Result<BTreeMap<PathBuf, String>, String> {
+pub fn render(
+    db: &Database,
+    completed: &CompletedAt,
+    dormant: &Dormancy,
+) -> Result<BTreeMap<PathBuf, String>, String> {
     let mut out = BTreeMap::new();
     out.insert(
         PathBuf::from("plan.yaml"),
@@ -906,6 +964,9 @@ pub fn render(db: &Database, completed: &CompletedAt) -> Result<BTreeMap<PathBuf
     );
     let features: BTreeMap<&String, &Feature> = db.features.iter().collect();
     for (id, feature) in features {
+        if dormant.features.contains_key(id) {
+            continue;
+        }
         // Before the id becomes a path. See `validate_entity_id`: the whole
         // save fails here rather than one file quietly landing outside the
         // store.
@@ -915,6 +976,9 @@ pub fn render(db: &Database, completed: &CompletedAt) -> Result<BTreeMap<PathBuf
     }
     let groups: BTreeMap<&String, &Group> = db.groups.iter().collect();
     for (id, group) in groups {
+        if dormant.groups.contains_key(id) {
+            continue;
+        }
         validate_entity_id("group", id)?;
         let file = GroupFileV1::from_group(group, completed.groups.get(id).copied());
         out.insert(file.path(), yaml::emit(&file)?);
@@ -950,6 +1014,7 @@ mod tests {
     /// cannot carry at all), and a one-liner that must stay a one-liner.
     fn populated_feature() -> Feature {
         Feature {
+            archived_at: None,
             id: "plan-file-format".to_string(),
             problem: "The plan is one opaque binary blob.\nA diff shows `Binary \
                       files differ`, so nothing about the ledger is reviewable."
@@ -1006,6 +1071,7 @@ mod tests {
     /// nested parallel group, and the four fields §1's layout sketch forgets.
     fn populated_group() -> Group {
         Group {
+            archived_at: None,
             id: "e2-storage".to_string(),
             name: "E2 · Storage".to_string(),
             goal: "Make the ledger a reviewable, mergeable git repository.\nEverything \
@@ -1249,8 +1315,9 @@ mod tests {
         }
         let completed = CompletedAt::default();
 
-        let first = render(&db, &completed).unwrap();
-        let second = render(&db, &completed).unwrap();
+        let dormant = Dormancy::default();
+        let first = render(&db, &completed, &dormant).unwrap();
+        let second = render(&db, &completed, &dormant).unwrap();
         assert_eq!(
             first, second,
             "the same database must render the same bytes"

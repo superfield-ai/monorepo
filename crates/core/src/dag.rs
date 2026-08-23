@@ -46,10 +46,24 @@ fn direct_parent<'a>(groups: &'a HashMap<String, Group>, feature_id: &str) -> Op
 /// children at all still counts (an as-yet-empty phase is a valid bump
 /// target, same as today), which is why this filters on "has no Group
 /// children" rather than "already has a Feature child".
-fn sorted_leaf_group_ids(groups: &HashMap<String, Group>) -> Vec<&str> {
+///
+/// An archived group is not one of them, and that is why `features` is a
+/// parameter. This list is the plan's spine — it is the denominator in
+/// `plan-position`'s "#k/N" and the order `select_batch` walks — and a group
+/// that finished is not part of the shape of the work that is left. Its stub
+/// has no children, so it is always a leaf and would otherwise sit in the
+/// list forever, growing the count a human is shown with every month of
+/// history. The test is the same one `Database::group_archived` uses, both
+/// halves of it: a group that has been reopened still carries the date it was
+/// filed under, because clearing that is not what moves its file.
+fn sorted_leaf_group_ids<'a>(
+    features: &HashMap<String, Feature>,
+    groups: &'a HashMap<String, Group>,
+) -> Vec<&'a str> {
     let mut ids: Vec<&str> = groups
         .iter()
         .filter(|(_, g)| !g.children.iter().any(|c| matches!(c, GroupChild::Group(_))))
+        .filter(|(id, g)| g.archived_at.is_none() || !group_complete(features, groups, id.as_str()))
         .map(|(id, _)| id.as_str())
         .collect();
     ids.sort();
@@ -417,7 +431,7 @@ pub fn ready_ordered(
     now: u64,
 ) -> Vec<String> {
     let bumped = bumped_ready(features, history, caller, now);
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let mut scored: Vec<(String, u32)> = ready_features_for(features, groups, caller, now)
         .into_iter()
@@ -453,7 +467,7 @@ pub fn select_batch(
     max_speculative: usize,
 ) -> Vec<String> {
     let mut result = Vec::new();
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let is_spin = |fid: &str| -> bool { is_spinning(history, fid) };
 
@@ -566,7 +580,7 @@ pub fn group_position(
     let _f = features.get(feature_id)?;
     let group = direct_parent(groups, feature_id)?;
 
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let group_order = sorted_leaf_ids
         .iter()
@@ -615,7 +629,7 @@ pub fn bump_to_soonest(
         return None;
     }
 
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let current_group = direct_parent(groups, feature_id).map(|g| g.id.clone());
 
@@ -676,6 +690,18 @@ pub fn audit_groups(
 ) -> Vec<String> {
     let mut issues = Vec::new();
     for (id, g) in groups {
+        // A finished group is not something anyone can act on, and once it is
+        // archived the record here is a stub built from a directory name — so
+        // "missing goal" and "no children" would be reports about the deferred
+        // read rather than about the plan, and they would accumulate one pair
+        // per month for the life of the project. `audit_features` has always
+        // skipped done features for the first of those reasons; this is the
+        // same rule a level up. Completeness is checked as well as the date,
+        // because clearing the date is not what brings a group back out of the
+        // archive — one of its features ceasing to be done is.
+        if g.archived_at.is_some() && group_complete(features, groups, id) {
+            continue;
+        }
         if g.goal.is_empty() {
             issues.push(format!("{}: missing goal", id));
         }
@@ -742,6 +768,7 @@ mod tests {
 
     fn make_feature(id: &str) -> Feature {
         Feature {
+            archived_at: None,
             id: id.to_string(),
             problem: format!("problem {}", id),
             branch_name: format!("feature/{}", id),
@@ -794,6 +821,7 @@ mod tests {
 
     fn make_group(id: &str) -> Group {
         Group {
+            archived_at: None,
             id: id.to_string(),
             name: format!("Group {}", id),
             goal: "g".to_string(),
@@ -930,6 +958,70 @@ mod tests {
         );
     }
 
+    // --- The archive, as the selection algorithms see it ---
+    //
+    // A load leaves an archived record's body on disk and puts a stub in the
+    // map instead: the id, the month, and `is_done()`. These pin the contract
+    // that makes that safe, at the level where it is decided — none of the
+    // functions below were changed for the archive, and the point of these
+    // tests is that they did not need to be.
+
+    /// A stub is done, so a dependency on it is closed.
+    ///
+    /// The alternative design — leave archived ids out of the map altogether —
+    /// fails here and fails silently: `features.get(dep)` is `None`,
+    /// `is_some_and` is `false`, the dependency never closes, and a plan whose
+    /// first phase has shipped reports that there is nothing ready to work on.
+    /// One entry per finished id is the price of not having that happen, and
+    /// it buys it without any of this file changing.
+    #[test]
+    fn a_dependency_on_an_archived_feature_is_a_closed_dependency() {
+        let mut features = HashMap::new();
+        let mut next = make_feature("next");
+        next.dependencies = vec!["shipped".to_string()];
+        features.insert("next".to_string(), next);
+        features.insert(
+            "shipped".to_string(),
+            Feature::archived_stub("shipped", 1_772_000_000),
+        );
+
+        assert!(feature_deps_closed(&features, "next"));
+        assert_eq!(
+            ready_features(&features, &HashMap::new()),
+            vec!["next".to_string()],
+            "and the archived feature is not itself offered as work"
+        );
+    }
+
+    /// An archived group is complete, so nothing that depends on it is
+    /// blocked.
+    ///
+    /// A stub group has no children, which makes `group_complete` vacuously
+    /// true of it. That reads like an accident and is not one: a group is only
+    /// ever archived once every feature beneath it is done, so there is no
+    /// open work an empty child list could be hiding. The failure it avoids is
+    /// the same shape as the one above and just as total — every phase that
+    /// follows a finished phase blocked, permanently.
+    #[test]
+    fn an_archived_group_blocks_nothing_that_depends_on_it() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        features.insert("open".to_string(), make_feature("open"));
+        let mut live = make_group("e2");
+        live.children = vec![GroupChild::Feature("open".to_string())];
+        live.depends_on = vec!["e1".to_string()];
+        groups.insert("e2".to_string(), live);
+        groups.insert("e1".to_string(), Group::archived_stub("e1", 1_772_000_000));
+
+        assert!(group_complete(&features, &groups, "e1"));
+        assert!(
+            group_blocked(&features, &groups, "e2").is_empty(),
+            "got {:?}",
+            group_blocked(&features, &groups, "e2")
+        );
+        assert_eq!(ready_features(&features, &groups), vec!["open".to_string()]);
+    }
+
     /// Two groups, three ready features, in the style the other selector tests
     /// use. `g1` sorts before `g2`, so plan order is deterministic.
     fn two_group_fixture() -> (HashMap<String, Feature>, HashMap<String, Group>) {
@@ -995,7 +1087,7 @@ mod tests {
     fn ready_ordered_with_no_bumps_is_plan_order() {
         let (features, groups) = two_group_fixture();
         let ordered = ready_ordered(&features, &groups, &[], None, 0);
-        let sorted_leaf_ids = sorted_leaf_group_ids(&groups);
+        let sorted_leaf_ids = sorted_leaf_group_ids(&features, &groups);
         let mut expected: Vec<(String, u32)> = ready_features_for(&features, &groups, None, 0)
             .into_iter()
             .filter_map(|id| plan_score(&features, &groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
@@ -1003,6 +1095,60 @@ mod tests {
         expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let expected: Vec<String> = expected.into_iter().map(|(id, _)| id).collect();
         assert_eq!(ordered, expected);
+    }
+
+    /// The plan's spine is the *open* phases, so an archived group is not one
+    /// of them.
+    ///
+    /// Two things fall out of that and both are user-visible. `plan-position`
+    /// quotes "#k/N" over this list, so counting the archive makes the
+    /// denominator grow with every month of history and gives a finished phase
+    /// a rank ahead of every live one. And `bump_to_soonest` walks it looking
+    /// for somewhere to move a feature to, which must never be a group that
+    /// has already shipped.
+    ///
+    /// A group that has been *reopened* stays in, which is the second half of
+    /// the test: clearing the date it was filed under is not what moves its
+    /// file, so the membership test has to be completeness as well.
+    #[test]
+    fn an_archived_group_is_not_part_of_the_plans_spine() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+
+        let mut done = make_feature("finished");
+        done.status = FeatureStatus::Merged;
+        done.archived_at = Some(1_600_000_000);
+        features.insert("finished".to_string(), done);
+        features.insert("live".to_string(), make_feature("live"));
+
+        let mut old = make_group("a-old");
+        old.archived_at = Some(1_600_000_000);
+        old.children
+            .push(GroupChild::Feature("finished".to_string()));
+        groups.insert("a-old".to_string(), old);
+        let mut now = make_group("b-now");
+        now.children.push(GroupChild::Feature("live".to_string()));
+        groups.insert("b-now".to_string(), now);
+
+        assert_eq!(
+            sorted_leaf_group_ids(&features, &groups),
+            vec!["b-now"],
+            "an archived group is history, not shape"
+        );
+        let position = group_position(&features, &groups, "live").expect("live is in a group");
+        assert!(
+            position.contains("(#1/1)"),
+            "the count a human is shown must be of open phases: {}",
+            position
+        );
+
+        // Reopen the feature and the group is a phase again, date or no date.
+        features.get_mut("finished").unwrap().status = FeatureStatus::Proposed;
+        assert_eq!(
+            sorted_leaf_group_ids(&features, &groups),
+            vec!["a-old", "b-now"],
+            "a group that is no longer complete is back in the plan"
+        );
     }
 
     /// Plan order is `group_index * 10 + risk`. Held in a u8 that arithmetic
@@ -1026,7 +1172,7 @@ mod tests {
                 g
             });
         }
-        let ids = sorted_leaf_group_ids(&groups);
+        let ids = sorted_leaf_group_ids(&features, &groups);
         let s26 = plan_score(&features, &groups, &ids, "f26").unwrap();
         let s29 = plan_score(&features, &groups, &ids, "f29").unwrap();
         assert!(

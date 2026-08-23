@@ -4165,6 +4165,7 @@ steps:
 
     fn work_feature() -> Feature {
         Feature {
+            archived_at: None,
             id: "auth".to_string(),
             problem: "users cannot log in".to_string(),
             branch_name: "feature/auth".to_string(),
