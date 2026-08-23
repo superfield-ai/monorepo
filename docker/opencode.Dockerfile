@@ -59,6 +59,11 @@ RUN curl -fsSL -o /tmp/opencode.tar.gz \
 
 # git refuses to operate on a repository owned by a different user, which is
 # exactly what a bind-mounted worktree looks like from inside the container.
+# Note that this is an ownership check and never a write boundary. What the
+# container may write to is decided entirely by the harness's bind mounts: the
+# git directory it sees is a throwaway copy, and the repository's real refs,
+# config and hooks are not mounted into it at all. See "Sandboxing" in
+# docs/architecture.md.
 RUN git config --system --add safe.directory '*'
 
 # The agent commits, so it needs an identity. Overridden by any repo-local

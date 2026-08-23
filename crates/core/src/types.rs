@@ -521,8 +521,9 @@ pub struct SandboxConfig {
     /// host-installed binary will not run inside a stock image. Empty means no
     /// sandbox is configured.
     pub image: String,
-    /// Extra flags for `docker run`, inserted before the image. Use for
-    /// resource limits, `--network none`, and the like.
+    /// Extra flags for `docker run`, inserted before the image. An escape
+    /// hatch for anything the fields below do not cover; a flag named here
+    /// suppresses the default this crate would otherwise supply for it.
     pub docker_args: Vec<String>,
     /// Environment variable **names** forwarded from the host into the
     /// container — how an agent receives its credentials.
@@ -532,6 +533,29 @@ pub struct SandboxConfig {
     /// never written into the database.
     #[serde(default)]
     pub env: Vec<String>,
+    /// Docker network mode for the container. Empty means the harness's
+    /// default, which is `none`.
+    ///
+    /// A sandboxed agent is an untrusted process holding whatever credentials
+    /// were forwarded to it, so egress is something to be asked for rather
+    /// than something to be left at Docker's default. An older `local.json`
+    /// with no value here therefore comes back deny-by-default rather than
+    /// keeping the open network it used to have.
+    #[serde(default)]
+    pub network: String,
+    /// `docker run --cpus` value. Empty means the harness's default; the
+    /// literal `unlimited` emits no flag at all.
+    #[serde(default)]
+    pub cpus: String,
+    /// `docker run --memory` value, also applied as `--memory-swap` so the
+    /// limit is not something the container can swap past. Empty means the
+    /// harness's default; `unlimited` emits no flag.
+    #[serde(default)]
+    pub memory: String,
+    /// `docker run --pids-limit` value. Empty means the harness's default;
+    /// `unlimited` emits no flag.
+    #[serde(default)]
+    pub pids: String,
 }
 
 impl SandboxConfig {

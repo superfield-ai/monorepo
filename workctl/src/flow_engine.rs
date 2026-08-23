@@ -178,7 +178,12 @@ fn run_flow_to_completion_at_depth(
             cwd: cfg.cwd.clone(),
             sandbox: cfg.sandbox.clone(),
         };
-        let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts)
+        let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts);
+        // Even on a vendor error or a timeout: the container may still have
+        // committed before it died, and those objects only exist in its own
+        // scratch store until they are fetched out of it.
+        crate::import_after_sandboxed_run(&invoke_opts);
+        let run = run
             .map_err(|e| RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, e, exec_id, vendor_id)))?;
         if run.timed_out {
             return Err(RunError::Other(format!("[{}] vendor timed out after {}s and was killed. Resume with `workctl flow auto {} --vendor {}`", exec_id, cfg.timeout, exec_id, vendor_id)));

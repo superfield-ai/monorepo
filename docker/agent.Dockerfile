@@ -54,6 +54,11 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
 # git refuses to operate on a repository owned by a different user, which is
 # what a bind-mounted worktree looks like from inside the container.
+# Note that this is an ownership check and never a write boundary. What the
+# container may write to is decided entirely by the harness's bind mounts: the
+# git directory it sees is a throwaway copy, and the repository's real refs,
+# config and hooks are not mounted into it at all. See "Sandboxing" in
+# docs/architecture.md.
 RUN git config --system --add safe.directory '*'
 
 CMD ["bash"]

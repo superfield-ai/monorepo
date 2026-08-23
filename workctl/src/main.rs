@@ -423,7 +423,8 @@ enum SandboxCommands {
         /// Image containing the agent CLI
         #[arg(long)]
         image: String,
-        /// Extra `docker run` flag, repeatable (e.g. --arg=--network=none)
+        /// Extra `docker run` flag, repeatable (e.g. --arg=--shm-size=1g).
+        /// A flag named here replaces the default this command would set
         #[arg(long = "arg", allow_hyphen_values = true)]
         docker_args: Vec<String>,
         /// Environment variable NAME to forward from the host, repeatable.
@@ -431,6 +432,19 @@ enum SandboxCommands {
         /// never stored (e.g. --env ANTHROPIC_API_KEY)
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Docker network mode. Defaults to `none`: an agent holding forwarded
+        /// credentials gets egress only when asked for it (e.g. --network bridge)
+        #[arg(long)]
+        network: Option<String>,
+        /// `docker run --cpus` value, or `unlimited`
+        #[arg(long)]
+        cpus: Option<String>,
+        /// `docker run --memory` value, or `unlimited`
+        #[arg(long)]
+        memory: Option<String>,
+        /// `docker run --pids-limit` value, or `unlimited`
+        #[arg(long)]
+        pids: Option<String>,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {
@@ -1343,7 +1357,12 @@ fn run_flow_auto_with_feature(
             .vendor_get(vendor_id)
             .expect("vendor presence checked above")
             .clone();
-        let run = match forge_agent::invoke(&vendor, &prompt, &invoke_opts) {
+        let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts);
+        // Before the reply is even looked at: a vendor that errored or timed
+        // out may still have committed, and those objects live only in the
+        // container's scratch store until they are fetched out of it.
+        import_after_sandboxed_run(&invoke_opts);
+        let run = match run {
             Ok(run) => run,
             Err(e) => {
                 println!("Vendor error: {}", e);
@@ -1427,7 +1446,330 @@ struct WorkArgs {
 // commands in containers, so it is the established convention, and one
 // mechanism that is actually exercised beats several that are not.
 
+/// Where the repository's real object database appears inside the container.
+///
+/// Deliberately not the repository's own object path: the container's view of
+/// the git directory is a copy that owns that path already, so the read-only
+/// view of the real objects has to land somewhere else or the two mounts would
+/// fight over one mountpoint.
+const BASE_OBJECTS_MOUNT: &str = "/forge/base-objects";
+
+/// Where the container is told to look for hooks. Nothing is installed there,
+/// and the directory git would otherwise look in is on a read-only mount, so
+/// nothing can be.
+const NO_HOOKS_PATH: &str = "/forge/no-hooks";
+
+/// Directory under the shared git directory holding one scratch tree per
+/// worktree. Not mounted into any container, so nothing an agent runs can
+/// reach a sibling's scratch — or its own bookkeeping.
+const SCRATCH_DIR: &str = "forge-sandbox";
+
+/// Network mode for a sandboxed container when none was chosen.
+///
+/// Deny by default. The agent is an untrusted process holding whatever
+/// credentials were forwarded to it, so an open network is an exfiltration
+/// path on its own; `workctl sandbox set --network bridge` is the opt-in.
+const DEFAULT_SANDBOX_NETWORK: &str = "none";
+
+/// Enough CPU for a cargo or npm build, and few enough that the host stays
+/// usable while an agent runs.
+const DEFAULT_SANDBOX_CPUS: &str = "2";
+
+/// This repository's own `cargo test --workspace` fits well inside this. A
+/// process that does not is one the host would rather kill than swap for.
+const DEFAULT_SANDBOX_MEMORY: &str = "4g";
+
+/// Generous for a parallel build, and nowhere near what a fork bomb needs.
+const DEFAULT_SANDBOX_PIDS: &str = "512";
+
+/// A limit set to this emits no flag at all. Having an explicit spelling for
+/// "no limit" is what lets an empty value safely mean "use the default", so an
+/// upgraded install gets limits rather than keeping its unlimited container.
+const SANDBOX_UNLIMITED: &str = "unlimited";
+
+/// Layouts this process has prepared, keyed by canonical worktree path.
+///
+/// The import deliberately does *not* re-derive the layout from
+/// `<worktree>/.git`. That file lives inside the writable worktree mount, so
+/// re-reading it afterwards would let the agent choose which repository the
+/// import writes into — and a retarget that merely breaks the lookup would
+/// make the import silently do nothing. What this process prepared is the one
+/// answer nothing inside the container can influence.
+static PREPARED_ISOLATIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, GitIsolation>>,
+> = std::sync::OnceLock::new();
+
+fn remember_isolation(iso: &GitIsolation) {
+    if let Ok(mut map) = PREPARED_ISOLATIONS.get_or_init(Default::default).lock() {
+        map.insert(iso.worktree.clone(), iso.clone());
+    }
+}
+
+fn prepared_isolation(workdir: &Path) -> Option<GitIsolation> {
+    let key = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf())
+        .display()
+        .to_string();
+    PREPARED_ISOLATIONS.get()?.lock().ok()?.get(&key).cloned()
+}
+
+/// Staging ref the import fetches into, before anything decides to move a
+/// branch. Under `refs/forge-import/` rather than `refs/heads/`, so a failed
+/// or refused import leaves something an operator can inspect and delete
+/// without it looking like a branch anyone should merge.
+fn import_ref(name: &str) -> String {
+    format!("refs/forge-import/{}", name)
+}
+
+/// The git directories a sandboxed run works against.
+///
+/// The container never sees the repository's real shared git directory. It
+/// sees a *shadow*: a small directory this process writes from scratch before
+/// every run and mounts at the shared directory's own path, so git inside the
+/// container resolves exactly as it always did while every write lands in a
+/// copy that is thrown away afterwards. Reads still see the whole history,
+/// because the real object database is mounted read-only at a path of its own
+/// and named as an alternate.
+///
+/// What the agent commits comes back through [`import_sandbox_work`], which
+/// fetches it as a pack git verifies on the way in and then moves exactly one
+/// branch. That is the whole of the agent's write access to shared git state.
+#[derive(Clone)]
+struct GitIsolation {
+    /// The feature worktree. Mounted read-write: editing it is the job.
+    worktree: String,
+    /// The repository's real shared git directory. Its *path* is what the
+    /// shadow takes over inside the container; the directory itself is never
+    /// mounted at any permission.
+    common: String,
+    /// This worktree's name under `<common>/worktrees`.
+    name: String,
+    /// Host directory holding the shadow and the run's bookkeeping.
+    scratch: PathBuf,
+}
+
+impl GitIsolation {
+    /// Work out the layout for a worktree without creating anything.
+    ///
+    /// Kept separate from [`GitIsolation::materialise`] so `sandbox show` can
+    /// print the command a directory would run without writing to disk.
+    fn plan(workdir: &Path) -> Result<GitIsolation, String> {
+        let worktree = workdir
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?
+            .display()
+            .to_string();
+        let common = git_path_of(&worktree, "--git-common-dir")?;
+        let private = git_path_of(&worktree, "--git-dir")?;
+
+        // A main checkout keeps its HEAD, index, lock files and merge state
+        // directly in the shared git directory. There is no way to hand it a
+        // read-only shadow and still let it commit, so rather than quietly
+        // mounting the real directory again, say what to do instead.
+        if private == common {
+            return Err(format!(
+                "{} is the repository's main checkout, not a linked worktree.\n\
+                 A sandbox gives the container a copy of the git directory, and a main \
+                 checkout writes its HEAD, index and lock files into that directory itself \
+                 — so an isolated run there could not commit.\n\
+                 Run the agent in a worktree instead; `workctl work` creates one.",
+                worktree
+            ));
+        }
+        let private = PathBuf::from(&private);
+        let name = private
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("cannot name the worktree git dir {}", private.display()))?
+            .to_string();
+        if private.parent() != Some(&Path::new(&common).join("worktrees")) {
+            return Err(format!(
+                "{} does not sit under {}/worktrees; this is not a layout the sandbox \
+                 knows how to isolate",
+                private.display(),
+                common
+            ));
+        }
+
+        // reftable keeps refs in a format this shadow does not reproduce, and
+        // a shadow that silently has no refs would look like an agent that
+        // committed nothing. Refuse instead of guessing.
+        let refstorage = git_config_value(&common, "extensions.refstorage");
+        if let Some(fmt) = refstorage.filter(|f| f != "files") {
+            return Err(format!(
+                "this repository stores refs as {:?}; the sandbox's shadow git directory \
+                 only reproduces the `files` format",
+                fmt
+            ));
+        }
+
+        let scratch = Path::new(&common).join(SCRATCH_DIR).join(&name);
+        Ok(GitIsolation {
+            worktree,
+            common,
+            name,
+            scratch,
+        })
+    }
+
+    /// The shadow git directory: what the container sees at `<common>`.
+    fn shadow(&self) -> PathBuf {
+        self.scratch.join("common")
+    }
+
+    /// The `-v` values for one run.
+    ///
+    /// The three writable directories are nested *inside* the read-only shadow
+    /// and mounted over themselves, which is what makes the result readable
+    /// afterwards as an ordinary repository: refs the agent writes and objects
+    /// it creates end up in the same directory the import later fetches from.
+    fn volume_specs(&self) -> Vec<String> {
+        let shadow = self.shadow();
+        let show = |p: PathBuf| p.display().to_string();
+        vec![
+            // The agent's own working tree — the one place it is meant to write.
+            format!("{w}:{w}", w = self.worktree),
+            // …except for the one file in it that says which git directory
+            // this is. Every host-side git command trusts that file, so it is
+            // pinned read-only rather than checked afterwards.
+            format!("{w}/.git:{w}/.git:ro", w = self.worktree),
+            // The shadow, standing in for the shared git directory at its own
+            // path. Read-only, so the curated config and the empty hooks
+            // directory cannot be replaced — including by the host-side
+            // `upload-pack` that reads them again at import time.
+            format!("{}:{}:ro", show(shadow.clone()), self.common),
+            // The three places git has to write to commit. All scratch.
+            format!("{}:{}/objects", show(shadow.join("objects")), self.common),
+            format!("{}:{}/refs", show(shadow.join("refs")), self.common),
+            format!("{}:{}/logs", show(shadow.join("logs")), self.common),
+            // This worktree's own HEAD and index — a copy, so the real ones
+            // keep whatever the host last wrote, and the other worktrees'
+            // metadata is not even enumerable from inside.
+            format!(
+                "{}:{}/worktrees/{}",
+                show(shadow.join("worktrees").join(&self.name)),
+                self.common,
+                self.name
+            ),
+            // The real object database, read-only and at a path of its own, so
+            // reading history costs no copying and no write can reach it.
+            format!("{}/objects:{}:ro", self.common, BASE_OBJECTS_MOUNT),
+        ]
+    }
+
+    /// Build the shadow git directory and record what the import will need.
+    ///
+    /// Rebuilt from nothing on every run: whatever the last agent left behind
+    /// is not state this one should inherit, and a stale index would name
+    /// objects that only ever existed in the previous scratch store.
+    fn materialise(&self) -> Result<(), String> {
+        let shadow = self.shadow();
+        if self.scratch.exists() {
+            std::fs::remove_dir_all(&self.scratch)
+                .map_err(|e| format!("cannot clear {}: {}", self.scratch.display(), e))?;
+        }
+        for dir in [
+            shadow.join("objects").join("info"),
+            shadow.join("refs"),
+            shadow.join("logs"),
+            shadow.join("hooks"),
+            shadow.join("info"),
+            shadow.join("worktrees").join(&self.name),
+        ] {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        }
+        // The scratch tree carries the agent's objects and, briefly, whatever
+        // it wrote into its copy of the git directory. Nobody else on the host
+        // has business reading it.
+        restrict_to_owner(&self.scratch)?;
+
+        write_file(&shadow.join("config"), &curated_git_config(&self.common))?;
+        // A symref line or a raw sha either way; copying keeps a detached main
+        // checkout from being described as attached.
+        let head = std::fs::read(Path::new(&self.common).join("HEAD"))
+            .unwrap_or_else(|_| b"ref: refs/heads/main\n".to_vec());
+        std::fs::write(shadow.join("HEAD"), head)
+            .map_err(|e| format!("cannot write the shadow HEAD: {}", e))?;
+        // Every ref as one snapshot file on the read-only mount. The agent can
+        // shadow an entry with a loose ref in its scratch `refs/`, which is how
+        // it commits; it cannot change what this file says trunk is.
+        write_file(&shadow.join("packed-refs"), &refs_snapshot(&self.worktree)?)?;
+        write_file(
+            &shadow.join("objects").join("info").join("alternates"),
+            &format!("{}\n", BASE_OBJECTS_MOUNT),
+        )?;
+        let exclude = Path::new(&self.common).join("info").join("exclude");
+        if exclude.is_file() {
+            let _ = std::fs::copy(&exclude, shadow.join("info").join("exclude"));
+        }
+        self.copy_worktree_metadata(&shadow)?;
+
+        // Bookkeeping, written under `scratch` rather than `shadow` so it sits
+        // outside every mount: the container can neither read what the import
+        // will check nor rewrite it.
+        let branch = current_branch(&self.worktree)?;
+        let pre = git_rev(&self.worktree, "HEAD")?;
+        write_file(&self.scratch.join("branch"), &branch)?;
+        write_file(&self.scratch.join("pre"), &pre)?;
+        // The file that says which git directory this worktree belongs to is
+        // mounted read-only, but it lives inside the writable worktree, so its
+        // bytes are still worth checking before anything host-side trusts it.
+        let gitfile = Path::new(&self.worktree).join(".git");
+        if gitfile.is_file() {
+            std::fs::copy(&gitfile, self.scratch.join("gitfile"))
+                .map_err(|e| format!("cannot snapshot {}: {}", gitfile.display(), e))?;
+        }
+        remember_isolation(self);
+        Ok(())
+    }
+
+    /// Copy this worktree's private git metadata into the shadow.
+    ///
+    /// `config.worktree` is deliberately left behind: the copy is writable, and
+    /// a repository with `extensions.worktreeConfig` on would honour a
+    /// `core.hooksPath` planted there. The curated config does not enable that
+    /// extension, and not carrying the file across means enabling it later
+    /// cannot reopen the hole either.
+    fn copy_worktree_metadata(&self, shadow: &Path) -> Result<(), String> {
+        let src = Path::new(&self.common).join("worktrees").join(&self.name);
+        let dst = shadow.join("worktrees").join(&self.name);
+        copy_tree(&src, &dst, &["config.worktree"])?;
+        std::fs::create_dir_all(dst.join("logs"))
+            .map_err(|e| format!("cannot create {}: {}", dst.join("logs").display(), e))?;
+        Ok(())
+    }
+
+    /// Re-author everything the host is about to read out of the shadow.
+    ///
+    /// The container is gone by now, but `git fetch <shadow>` runs
+    /// `upload-pack` *inside* it, which reads its config and could run a
+    /// `uploadpack.packObjectsHook` from it. The read-only mount already
+    /// prevents an agent from planting one; writing these again costs three
+    /// syscalls and means the import does not depend on that being true.
+    fn sanitize_for_import(&self) -> Result<(), String> {
+        let shadow = self.shadow();
+        write_file(&shadow.join("config"), &curated_git_config(&self.common))?;
+        let hooks = shadow.join("hooks");
+        let _ = std::fs::remove_dir_all(&hooks);
+        std::fs::create_dir_all(&hooks)
+            .map_err(|e| format!("cannot reset {}: {}", hooks.display(), e))?;
+        // The alternate pointed at the container's view of the object
+        // database. On the host that path does not exist, and leaving an
+        // agent-authored value here would let it name any directory it liked.
+        write_file(
+            &shadow.join("objects").join("info").join("alternates"),
+            &format!("{}/objects\n", self.common),
+        )
+    }
+}
+
 /// Build the `docker run` argv that confines one agent invocation.
+///
+/// Plans the git isolation without building it, so `sandbox show` can print
+/// the command for any directory without writing anything. The run path calls
+/// [`docker_wrapper_prepared`] instead.
 ///
 /// The result ends with `{cmd}`, which `forge_agent` replaces with the vendor
 /// command and its arguments.
@@ -1435,18 +1777,88 @@ fn docker_wrapper(
     config: &forge_core::SandboxConfig,
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
+    docker_argv(config, &GitIsolation::plan(workdir)?)
+}
+
+/// The same argv, with the shadow git directory it mounts actually built.
+fn docker_wrapper_prepared(
+    config: &forge_core::SandboxConfig,
+    workdir: &Path,
+) -> Result<Vec<String>, String> {
+    let iso = GitIsolation::plan(workdir)?;
+    let argv = docker_argv(config, &iso)?;
+    iso.materialise()?;
+    Ok(argv)
+}
+
+/// True when the operator already named one of these flags themselves.
+///
+/// Every default this function guards is a default, not a policy: an operator
+/// who writes `--arg=--network=host` gets `--network=host` and no argument
+/// about it. Matching on the flag name rather than letting docker take the
+/// last occurrence is deliberate — a repeated `--network` is not behaviour to
+/// rest a deny-by-default on.
+fn flag_supplied(docker_args: &[String], names: &[&str]) -> bool {
+    docker_args.iter().any(|a| {
+        names
+            .iter()
+            .any(|n| a == n || a.starts_with(&format!("{}=", n)))
+    })
+}
+
+/// A configured limit, the default when it is empty, or nothing at all when it
+/// is the literal `unlimited`.
+fn limit_value<'a>(configured: &'a str, default: &'a str) -> Option<&'a str> {
+    let value = if configured.is_empty() {
+        default
+    } else {
+        configured
+    };
+    (value != SANDBOX_UNLIMITED).then_some(value)
+}
+
+/// The network mode a config resolves to, which is what `sandbox show` and the
+/// per-run banner report and what the credential coupling below is checked
+/// against.
+fn effective_network(config: &forge_core::SandboxConfig) -> String {
+    if let Some(explicit) = config
+        .docker_args
+        .iter()
+        .find_map(|a| a.strip_prefix("--network=").or(a.strip_prefix("--net=")))
+    {
+        return explicit.to_string();
+    }
+    if flag_supplied(&config.docker_args, &["--network", "--net"]) {
+        // Given as two arguments; the value is the operator's business and is
+        // already in `docker_args`, so report it as chosen rather than guess.
+        return "(set with --arg)".to_string();
+    }
+    if config.network.is_empty() {
+        DEFAULT_SANDBOX_NETWORK.to_string()
+    } else {
+        config.network.clone()
+    }
+}
+
+/// One line naming what the container is actually allowed to do.
+fn sandbox_summary(config: &forge_core::SandboxConfig) -> String {
+    let show = |v: Option<&str>| v.unwrap_or(SANDBOX_UNLIMITED).to_string();
+    format!(
+        "network {}, cpus {}, memory {}, pids {}",
+        effective_network(config),
+        show(limit_value(&config.cpus, DEFAULT_SANDBOX_CPUS)),
+        show(limit_value(&config.memory, DEFAULT_SANDBOX_MEMORY)),
+        show(limit_value(&config.pids, DEFAULT_SANDBOX_PIDS)),
+    )
+}
+
+fn docker_argv(
+    config: &forge_core::SandboxConfig,
+    iso: &GitIsolation,
+) -> Result<Vec<String>, String> {
     if config.image.is_empty() {
         return Err("no sandbox image configured".to_string());
     }
-    let workdir = workdir
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?;
-    let workdir = workdir.display().to_string();
-
-    // A worktree's .git is a file pointing into the main repo, and git writes
-    // refs and objects there. Mounting only the worktree would let an agent edit
-    // files but never commit.
-    let gitdir = git_common_dir(&workdir)?;
 
     let mut argv: Vec<String> = vec![
         "docker".into(),
@@ -1454,32 +1866,73 @@ fn docker_wrapper(
         "--rm".into(),
         // The prompt may arrive on stdin, so keep it open.
         "-i".into(),
-        "-v".into(),
-        format!("{}:{}", workdir, workdir),
-        "-v".into(),
-        format!("{}:{}", gitdir, gitdir),
-        "-w".into(),
-        workdir.clone(),
     ];
+    for spec in iso.volume_specs() {
+        argv.push("-v".into());
+        argv.push(spec);
+    }
+    argv.push("-w".into());
+    argv.push(iso.worktree.clone());
+
+    // Deny egress unless it was asked for. Docker's default is a bridge with
+    // full outbound access, and the agent is holding forwarded credentials.
+    if !flag_supplied(&config.docker_args, &["--network", "--net"]) {
+        let network = if config.network.is_empty() {
+            DEFAULT_SANDBOX_NETWORK
+        } else {
+            config.network.as_str()
+        };
+        argv.push(format!("--network={}", network));
+    }
+    // A container with no limits can take the host down without ever escaping
+    // it: all the CPU, all the memory, or all the process ids.
+    if !flag_supplied(&config.docker_args, &["--cpus"]) {
+        if let Some(cpus) = limit_value(&config.cpus, DEFAULT_SANDBOX_CPUS) {
+            argv.push(format!("--cpus={}", cpus));
+        }
+    }
+    if !flag_supplied(&config.docker_args, &["--memory", "-m"]) {
+        if let Some(memory) = limit_value(&config.memory, DEFAULT_SANDBOX_MEMORY) {
+            argv.push(format!("--memory={}", memory));
+            // Without this the memory limit is a suggestion: docker allows
+            // swap up to twice the limit by default, so the container simply
+            // swaps past it and takes the host's disk with it.
+            if !flag_supplied(&config.docker_args, &["--memory-swap"]) {
+                argv.push(format!("--memory-swap={}", memory));
+            }
+        }
+    }
+    if !flag_supplied(&config.docker_args, &["--pids-limit"]) {
+        if let Some(pids) = limit_value(&config.pids, DEFAULT_SANDBOX_PIDS) {
+            argv.push(format!("--pids-limit={}", pids));
+        }
+    }
+    // The container runs as an unprivileged host uid and compiles code. It has
+    // no use for a capability, and no use for gaining one.
+    if !flag_supplied(
+        &config.docker_args,
+        &["--cap-drop", "--cap-add", "--privileged"],
+    ) {
+        argv.push("--cap-drop=ALL".into());
+    }
+    if !flag_supplied(&config.docker_args, &["--security-opt"]) {
+        argv.push("--security-opt=no-new-privileges".into());
+    }
 
     // Run as whoever owns the worktree. A container defaulting to root writes
-    // root-owned objects into the *shared* git directory, and the host user can
-    // then no longer add objects to it: `git merge-tree` fails with
-    // "insufficient permission", which the forge reads as branch-not-mergeable.
-    // The agent's work is fine; the repository has simply become half-unusable.
-    if !config
-        .docker_args
-        .iter()
-        .any(|a| a == "--user" || a == "-u" || a.starts_with("--user="))
-    {
-        match owner_of(&workdir) {
+    // root-owned files into the bind-mounted worktree, and the host user can
+    // then no longer stage them: `git merge-tree` fails with "insufficient
+    // permission", which the forge reads as branch-not-mergeable. The agent's
+    // work is fine; the repository has simply become half-unusable.
+    if !flag_supplied(&config.docker_args, &["--user", "-u"]) {
+        match owner_of(&iso.worktree) {
             Ok((uid, gid)) => {
                 argv.push("--user".into());
                 argv.push(format!("{}:{}", uid, gid));
             }
             Err(e) => eprintln!(
                 "Warning: could not determine the owner of {}: {}",
-                workdir, e
+                iso.worktree, e
             ),
         }
     }
@@ -1508,6 +1961,171 @@ fn docker_wrapper(
     Ok(argv)
 }
 
+/// Bring whatever the agent committed inside the sandbox back into the real
+/// repository, verifying it on the way in.
+///
+/// Runs after every sandboxed invocation rather than only at the end of a
+/// flow, so a later step's prompt, the forge's sync and CI all see a branch
+/// that exists. When nothing changed it costs one `rev-parse`.
+///
+/// Only ever moves the one branch the worktree was on, only ever forwards it,
+/// and only after git has checked every incoming object. Anything else the
+/// agent left in its scratch git directory — a tag, an invented branch, a
+/// rewritten history — is reported and discarded, never merged.
+fn import_sandbox_work(workdir: &Path) {
+    // Nothing prepared for this directory means nothing was isolated: an
+    // unconfined run, or a step that never entered a container.
+    let Some(iso) = prepared_isolation(workdir) else {
+        return;
+    };
+    if let Err(e) = import_from_scratch(&iso) {
+        println!("sandbox import: {}", e);
+        println!(
+            "  The agent's work is still in {} — nothing was discarded.",
+            iso.shadow().display()
+        );
+    }
+}
+
+/// The import, keyed off the options one invocation ran with.
+///
+/// A run with no sandbox, or one with no working directory, has nothing
+/// isolated to bring back.
+pub(crate) fn import_after_sandboxed_run(opts: &forge_agent::InvokeOptions) {
+    if opts.sandbox.is_none() {
+        return;
+    }
+    if let Some(cwd) = opts.cwd.as_deref() {
+        import_sandbox_work(cwd);
+    }
+}
+
+fn import_from_scratch(iso: &GitIsolation) -> Result<(), String> {
+    // First, because every step below runs git in the worktree, and the file
+    // that says which git directory that is lives inside the writable mount.
+    restore_gitfile(iso)?;
+
+    let branch = read_trimmed(&iso.scratch.join("branch"))?;
+    let pre = read_trimmed(&iso.scratch.join("pre"))?;
+    if branch.is_empty() {
+        return Ok(());
+    }
+
+    iso.sanitize_for_import()?;
+    let shadow = iso.shadow().display().to_string();
+    let head = git_rev_in_gitdir(&shadow, &format!("refs/heads/{}", branch)).ok();
+    let Some(head) = head else {
+        // The agent committed somewhere else, or deleted its branch. Say where
+        // the objects are rather than silently dropping the work.
+        let elsewhere = git_rev_in_gitdir(&shadow, "HEAD").unwrap_or_default();
+        if !elsewhere.is_empty() && elsewhere != pre {
+            println!(
+                "sandbox import: the agent left {} on a detached HEAD ({}), not on {}.",
+                shadow, elsewhere, branch
+            );
+            println!(
+                "  Recover it with:  git -C {} fetch {} {}",
+                iso.worktree, shadow, elsewhere
+            );
+        }
+        return Ok(());
+    };
+    if head == pre {
+        return Ok(());
+    }
+
+    let staging = import_ref(&iso.name);
+    // `fetch.fsckObjects` is the verification: `index-pack --strict` checks
+    // every incoming object's hash and structure before it is written into the
+    // real database. That is why the objects arrive as a fetched pack rather
+    // than by copying agent-written files across.
+    git_ok(
+        &iso.worktree,
+        &[
+            "-c",
+            "fetch.fsckObjects=true",
+            "-c",
+            "gc.auto=0",
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--quiet",
+            &shadow,
+            &format!("+refs/heads/{}:{}", branch, staging),
+        ],
+    )?;
+    let imported = git_rev(&iso.worktree, &staging)?;
+
+    // Fast-forward only. A rewritten or unrelated history is a thing to look
+    // at, not a thing to apply: the staging ref is left in place so it can be.
+    if !pre.is_empty()
+        && git_ok(
+            &iso.worktree,
+            &["merge-base", "--is-ancestor", &pre, &imported],
+        )
+        .is_err()
+    {
+        return Err(format!(
+            "the sandbox's {} ({}) does not descend from {}; refusing to move the branch. \
+             Inspect it at {}",
+            branch, imported, pre, staging
+        ));
+    }
+    // Compare-and-swap: if anything on the host moved the branch while the
+    // agent ran, this fails rather than overwriting that.
+    git_ok(
+        &iso.worktree,
+        &[
+            "update-ref",
+            "-m",
+            "forge: import sandboxed work",
+            &format!("refs/heads/{}", branch),
+            &imported,
+            &pre,
+        ],
+    )?;
+    // The host's index still describes the pre-run commit, and it is a
+    // different file from the copy the container staged into. Without this the
+    // worktree reads as wholly modified.
+    let _ = git_ok(&iso.worktree, &["reset", "--mixed", "--quiet"]);
+    let _ = git_ok(&iso.worktree, &["update-ref", "-d", &staging]);
+    // A flow runs the agent once per step and imports after each one, so this
+    // is not the last time through: the branch is where it now is, and a
+    // compare-and-swap against the value it had before step one would fail
+    // every time after the first.
+    write_file(&iso.scratch.join("pre"), &imported)?;
+    println!(
+        "sandbox import: {} -> {}",
+        branch,
+        &imported[..7.min(imported.len())]
+    );
+    Ok(())
+}
+
+/// Put `<worktree>/.git` back if the agent pointed it somewhere else.
+///
+/// It is an ordinary file inside the writable worktree mount, and every
+/// host-side git command in this module trusts what it says.
+fn restore_gitfile(iso: &GitIsolation) -> Result<(), String> {
+    let snapshot = iso.scratch.join("gitfile");
+    if !snapshot.is_file() {
+        return Ok(());
+    }
+    let live = Path::new(&iso.worktree).join(".git");
+    let want = std::fs::read(&snapshot).map_err(|e| format!("cannot read the snapshot: {}", e))?;
+    if std::fs::read(&live).ok().as_deref() == Some(want.as_slice()) {
+        return Ok(());
+    }
+    std::fs::write(&live, &want)
+        .map_err(|e| format!("cannot restore {}: {}", live.display(), e))?;
+    println!(
+        "sandbox import: {} had been retargeted and was restored.",
+        live.display()
+    );
+    Ok(())
+}
+
 /// Owner (uid, gid) of a path.
 ///
 /// Read from the filesystem rather than a `getuid` call, which would mean a
@@ -1519,10 +2137,10 @@ fn owner_of(path: &str) -> Result<(u32, u32), String> {
     Ok((meta.uid(), meta.gid()))
 }
 
-/// The shared git directory backing a worktree.
-fn git_common_dir(workdir: &str) -> Result<String, String> {
+/// One of git's own directory answers for a working directory.
+fn git_path_of(workdir: &str, flag: &str) -> Result<String, String> {
     let out = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .args(["rev-parse", "--path-format=absolute", flag])
         .current_dir(workdir)
         .output()
         .map_err(|e| format!("could not run git: {}", e))?;
@@ -1538,6 +2156,164 @@ fn git_common_dir(workdir: &str) -> Result<String, String> {
         return Err(format!("no git directory found for {}", workdir));
     }
     Ok(dir)
+}
+
+/// Run git in a directory, failing with whatever it said.
+fn git_ok(dir: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("could not run git: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Resolve a revision in a working directory.
+fn git_rev(dir: &str, rev: &str) -> Result<String, String> {
+    git_ok(dir, &["rev-parse", "--verify", rev])
+}
+
+/// Resolve a revision in a bare-style git directory — the scratch shadow,
+/// which has no working tree of its own.
+fn git_rev_in_gitdir(gitdir: &str, rev: &str) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["--git-dir", gitdir, "rev-parse", "--verify", rev])
+        .output()
+        .map_err(|e| format!("could not run git: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cannot resolve {} in {}: {}",
+            rev,
+            gitdir,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The branch a worktree is on, or an empty string when its HEAD is detached.
+fn current_branch(worktree: &str) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(worktree)
+        .output()
+        .map_err(|e| format!("could not run git: {}", e))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Every ref in the repository, as a `packed-refs` file.
+///
+/// No trailing header line, so git makes no assumption about peeled tags being
+/// present and reads the objects instead — which it can, through the read-only
+/// alternate.
+fn refs_snapshot(worktree: &str) -> Result<String, String> {
+    let refs = git_ok(
+        worktree,
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+    )?;
+    Ok(if refs.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", refs)
+    })
+}
+
+/// One value from a repository's own config file, if it is set.
+fn git_config_value(common: &str, key: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args([
+            "config",
+            "--file",
+            &Path::new(common).join("config").display().to_string(),
+            "--get",
+            key,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// The config the container's git reads.
+///
+/// Written from a template with a *whitelist* of values carried over from the
+/// real config, never a copy with the dangerous keys removed: the failure mode
+/// of a blacklist is the git key nobody thought to add to it. So no remotes
+/// (`git push` fails with "does not appear to be a git repository"), no
+/// credential helper, no `url.*` rewrites, no `core.sshCommand`, no aliases,
+/// no `include.path`, and specifically no `extensions.worktreeConfig` — the
+/// per-worktree copy is writable, and that extension is what would make a
+/// `core.hooksPath` planted there take effect.
+fn curated_git_config(common: &str) -> String {
+    let mut out = String::from("[core]\n");
+    let version =
+        git_config_value(common, "core.repositoryformatversion").unwrap_or_else(|| "0".to_string());
+    out.push_str(&format!("\trepositoryformatversion = {}\n", version));
+    if let Some(filemode) = git_config_value(common, "core.filemode") {
+        out.push_str(&format!("\tfilemode = {}\n", filemode));
+    }
+    out.push_str("\tbare = false\n\tlogallrefupdates = true\n");
+    // Two independent reasons no hook runs: this path holds nothing, and the
+    // directory git would otherwise use is empty and read-only.
+    out.push_str(&format!("\thooksPath = {}\n", NO_HOOKS_PATH));
+    // A repack inside the container would rewrite the scratch object store
+    // while the import is trying to read it, and buys nothing.
+    out.push_str("[gc]\n\tauto = 0\n");
+    if let Some(format) = git_config_value(common, "extensions.objectformat") {
+        out.push_str(&format!("[extensions]\n\tobjectformat = {}\n", format));
+    }
+    out
+}
+
+/// Copy a directory tree, skipping named entries and lock files.
+fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {}", dst.display(), e))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // A `.lock` is a half-finished write belonging to a process that is
+        // not this one; copying it would make git think the copy is locked.
+        if skip.contains(&name) || name.ends_with(".lock") {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(name);
+        if from.is_dir() {
+            copy_tree(&from, &to, skip)?;
+        } else {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("cannot copy {}: {}", from.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_file(path: &Path, contents: &str) -> Result<(), String> {
+    std::fs::write(path, contents).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+fn read_trimmed(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))
+}
+
+fn restrict_to_owner(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot restrict {}: {}", path.display(), e))
 }
 
 /// Values shorter than this are not redacted: replacing a one- or two-character
@@ -1618,7 +2394,51 @@ fn sandbox_for(
         );
     };
     report_unset_env(&db.sandbox.env);
-    docker_wrapper(&db.sandbox, workdir).map(Some)
+    report_credential_exposure(&db.sandbox);
+    docker_wrapper_prepared(&db.sandbox, workdir).map(Some)
+}
+
+/// Say what the combination of forwarded credentials and a network mode means.
+///
+/// Neither half is wrong on its own — an agent calling a model API needs both.
+/// Together they are an exfiltration path, and the point of printing it every
+/// time is that it stops being something an operator configured once and
+/// forgot.
+///
+/// The other direction matters just as much, and only shows up on an upgrade:
+/// a configuration written before the network had a default keeps its
+/// forwarded names and now gets no network, so the agent fails to authenticate
+/// for a reason nothing in its error message mentions.
+fn report_credential_exposure(config: &forge_core::SandboxConfig) {
+    for line in credential_exposure_note(config) {
+        println!("{}", line);
+    }
+}
+
+/// The lines [`report_credential_exposure`] prints, so what it says can be
+/// asserted on rather than eyeballed.
+fn credential_exposure_note(config: &forge_core::SandboxConfig) -> Vec<String> {
+    if config.env.is_empty() {
+        return Vec::new();
+    }
+    let network = effective_network(config);
+    let names = config.env.join(", ");
+    if network == "none" {
+        return vec![
+            format!(
+                "  Note: {} are forwarded into a container with no network, so nothing the \
+                 agent does with them can leave it.",
+                names
+            ),
+            "  If the agent needs to call an API: workctl sandbox set --network bridge …"
+                .to_string(),
+        ];
+    }
+    vec![format!(
+        "  Note: {} reach a container with network {} — the agent can read them and can \
+         reach the network.",
+        names, network
+    )]
 }
 
 // --- Parallel batch execution ---
@@ -1805,6 +2625,14 @@ fn run_batch(
         for (idx, result) in replies {
             let id = items[idx].feature.id.clone();
             let exec_id = items[idx].exec_id.clone();
+            // Serial on purpose, unlike the agent calls above: the import
+            // writes packs and moves refs in one shared repository, and this
+            // loop is where the batch already does its shared-state work.
+            if items[idx].sandbox.is_some() {
+                if let Some(cwd) = items[idx].cwd.clone() {
+                    import_sandbox_work(&cwd);
+                }
+            }
             let run = match result {
                 Ok(run) if run.timed_out => {
                     println!("[batch] {} timed out after {}s", id, args.timeout);
@@ -2094,7 +2922,11 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     let sandbox = match sandbox_for(db, worktree.as_ref(), args.allow_unsandboxed) {
         Ok(s) => {
             if let Some(ref w) = s {
-                println!("sandbox: {}", w.first().cloned().unwrap_or_default());
+                println!(
+                    "sandbox: {} ({})",
+                    w.first().cloned().unwrap_or_default(),
+                    sandbox_summary(&db.sandbox)
+                );
             } else {
                 println!("sandbox: NONE (--no-sandbox)");
             }
@@ -2803,6 +3635,10 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
             image,
             docker_args,
             env,
+            network,
+            cpus,
+            memory,
+            pids,
         } => {
             // Storing a secret in the database would persist it in plaintext and
             // leak it to anyone who can read the file. Names only.
@@ -2814,18 +3650,39 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
                 println!("To set a literal value anyway: --arg=-e --arg={}", bad);
                 return false;
             }
-            db.sandbox = forge_core::SandboxConfig {
+            let candidate = forge_core::SandboxConfig {
                 image,
                 docker_args,
                 env,
+                network: network.unwrap_or_default(),
+                cpus: cpus.unwrap_or_default(),
+                memory: memory.unwrap_or_default(),
+                pids: pids.unwrap_or_default(),
             };
+            // A credential in a container that cannot reach anything is a
+            // credential the agent can read for nothing. Refusing the pair
+            // makes the operator say which of the two they actually meant,
+            // rather than quietly forwarding a secret that never works.
+            if !candidate.env.is_empty() && effective_network(&candidate) == "none" {
+                println!(
+                    "Error: --env {} with no network. The credential would reach the agent \
+                     and reach nothing else.",
+                    candidate.env.join(", ")
+                );
+                println!("Either drop the --env, or say --network bridge and accept that the");
+                println!("agent can then reach the whole network with that credential.");
+                return false;
+            }
+            db.sandbox = candidate;
             println!("Sandbox image: {}", db.sandbox.image);
+            println!("Confinement:   {}", sandbox_summary(&db.sandbox));
             if !db.sandbox.docker_args.is_empty() {
                 println!("Extra flags:   {}", db.sandbox.docker_args.join(" "));
             }
             if !db.sandbox.env.is_empty() {
                 println!("Forwarded env: {}", db.sandbox.env.join(", "));
                 report_unset_env(&db.sandbox.env);
+                report_credential_exposure(&db.sandbox);
             }
             println!("\nThe image must contain the agent CLI. See docker/agent.Dockerfile");
             println!("for a reference image; you are expected to supply your own.");
@@ -2839,13 +3696,19 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
                 return false;
             }
             println!("Image:       {}", db.sandbox.image);
+            println!("Confinement: {}", sandbox_summary(&db.sandbox));
             if !db.sandbox.docker_args.is_empty() {
                 println!("Extra flags: {}", db.sandbox.docker_args.join(" "));
             }
             if !db.sandbox.env.is_empty() {
                 println!("Forwarded env: {}", db.sandbox.env.join(", "));
                 report_unset_env(&db.sandbox.env);
+                report_credential_exposure(&db.sandbox);
             }
+            println!(
+                "Git:         the shared git directory is never mounted; the container gets a \
+                 copy, and what it commits is fetched back as a verified pack."
+            );
             if let Some(dir) = workdir {
                 match docker_wrapper(&db.sandbox, &dir) {
                     Ok(argv) => println!("\nFor {}:\n  {}", dir.display(), argv.join(" ")),
@@ -5072,8 +5935,7 @@ steps:
     fn docker_sandbox(image: &str) -> forge_core::SandboxConfig {
         forge_core::SandboxConfig {
             image: image.into(),
-            docker_args: Vec::new(),
-            env: Vec::new(),
+            ..forge_core::SandboxConfig::default()
         }
     }
 
@@ -5141,31 +6003,655 @@ steps:
         (repo.clone(), root.join("wt"))
     }
 
+    /// Volume specs as (source, destination, options).
+    fn mounts_of(argv: &[String]) -> Vec<(String, String, String)> {
+        argv.windows(2)
+            .filter(|w| w[0] == "-v")
+            .map(|w| {
+                let parts: Vec<&str> = w[1].split(':').collect();
+                (
+                    parts[0].to_string(),
+                    parts.get(1).copied().unwrap_or_default().to_string(),
+                    parts.get(2).copied().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Criterion 1, at the level `cargo test` can check: nothing in the argv
+    /// gives the container write access to the repository's shared git
+    /// directory. Everything writable is inside the per-run scratch tree.
     #[test]
-    fn wrapper_mounts_the_worktree_and_its_git_dir() {
+    fn the_shared_git_directory_is_never_mounted_writable() {
         let (repo, wt) = repo_with_worktree("workctl-sandbox-wrapper-test");
         let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
-
-        let joined = argv.join(" ");
-        let wt_real = wt.canonicalize().unwrap().display().to_string();
-        assert!(
-            joined.contains(&format!("{}:{}", wt_real, wt_real)),
-            "worktree not mounted: {}",
-            joined
-        );
-        // The shared git dir lives in the main repo, not the worktree — without
-        // it the agent could edit files but never commit.
-        let gitdir = repo
+        let common = repo
             .canonicalize()
             .unwrap()
             .join(".git")
             .display()
             .to_string();
-        assert!(joined.contains(&gitdir), "git dir not mounted: {}", joined);
+        let scratch = format!("{}/{}/", common, SCRATCH_DIR);
+
+        for (src, dst, opts) in mounts_of(&argv) {
+            let writable = opts != "ro";
+            let real_git = src == common
+                || (src.starts_with(&format!("{}/", common)) && !src.starts_with(&scratch));
+            assert!(
+                !(writable && real_git),
+                "{} is mounted writable at {} ({:?})",
+                src,
+                dst,
+                opts
+            );
+        }
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 3: the container still gets a usable git directory at the
+    /// shared directory's own path, but it is the scratch shadow, and the real
+    /// object database only ever appears read-only and under another name.
+    #[test]
+    fn the_container_gets_a_shadow_git_dir_and_read_only_objects() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-shadow-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+        let common = repo
+            .canonicalize()
+            .unwrap()
+            .join(".git")
+            .display()
+            .to_string();
+        let mounts = mounts_of(&argv);
+
+        let wt_real = wt.canonicalize().unwrap().display().to_string();
+        assert!(
+            mounts
+                .iter()
+                .any(|(s, d, o)| *s == wt_real && *d == wt_real && o.is_empty()),
+            "the worktree must still be writable: {:?}",
+            mounts
+        );
+        let shadow = mounts
+            .iter()
+            .find(|(_, d, _)| *d == common)
+            .unwrap_or_else(|| panic!("nothing mounted at {}: {:?}", common, mounts));
+        assert_eq!(shadow.2, "ro", "the shadow git dir must be read-only");
+        assert!(
+            shadow.0.contains(SCRATCH_DIR),
+            "the shadow must come from the scratch tree, got {}",
+            shadow.0
+        );
+        // Objects, refs, logs and this worktree's own metadata are the four
+        // places git writes when it commits; each is scratch, nested over the
+        // read-only shadow.
+        for sub in ["objects", "refs", "logs", "worktrees/wt"] {
+            let dst = format!("{}/{}", common, sub);
+            let m = mounts
+                .iter()
+                .find(|(_, d, _)| *d == dst)
+                .unwrap_or_else(|| panic!("nothing mounted at {}: {:?}", dst, mounts));
+            assert!(m.2.is_empty(), "{} must be writable, got {:?}", dst, m.2);
+            assert!(
+                m.0.contains(SCRATCH_DIR),
+                "{} must come from the scratch tree, got {}",
+                dst,
+                m.0
+            );
+        }
+        // Nothing is mounted at the config or hooks paths, so they can only be
+        // the read-only files the shadow was built with.
+        for sub in ["config", "hooks", "packed-refs", "worktrees"] {
+            let dst = format!("{}/{}", common, sub);
+            assert!(
+                !mounts.iter().any(|(_, d, _)| *d == dst),
+                "{} must stay part of the read-only shadow: {:?}",
+                dst,
+                mounts
+            );
+        }
+        // History still reads, through a read-only view at a path of its own.
+        assert!(
+            mounts
+                .iter()
+                .any(|(s, d, o)| *s == format!("{}/objects", common)
+                    && d == BASE_OBJECTS_MOUNT
+                    && o == "ro"),
+            "the real object database must be readable: {:?}",
+            mounts
+        );
         assert_eq!(argv[0], "docker");
         assert_eq!(argv.last().unwrap(), forge_agent::CMD_PLACEHOLDER);
-
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The main checkout keeps HEAD, the index and lock files in the shared git
+    /// directory itself, so there is no way to hand it a read-only shadow and
+    /// still let it commit. Refusing beats quietly mounting the real thing.
+    #[test]
+    fn the_main_checkout_cannot_be_isolated_and_says_so() {
+        let (repo, _wt) = repo_with_worktree("workctl-sandbox-mainrepo-test");
+        let err = docker_wrapper(&docker_sandbox("agent:1"), &repo).unwrap_err();
+        assert!(
+            err.contains("not a linked worktree") && err.contains("workctl work"),
+            "got: {}",
+            err
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 4: no opt-in, no network. Docker's own default is a bridge
+    /// with full egress, and the agent holds whatever credentials were
+    /// forwarded to it.
+    #[test]
+    fn the_network_defaults_to_none() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-network-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+        assert!(
+            argv.contains(&"--network=none".to_string()),
+            "no network default: {:?}",
+            argv
+        );
+
+        let opted_in = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            network: "bridge".into(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let argv = docker_wrapper(&opted_in, &wt).unwrap();
+        assert!(argv.contains(&"--network=bridge".to_string()), "{:?}", argv);
+        assert!(!argv.contains(&"--network=none".to_string()), "{:?}", argv);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// An operator who names the flag themselves gets exactly that and no
+    /// argument about it — but they have to name it.
+    #[test]
+    fn an_explicit_network_flag_is_not_overridden() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-netflag-test");
+        let config = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            docker_args: vec!["--network=host".into()],
+            ..forge_core::SandboxConfig::default()
+        };
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        assert_eq!(
+            argv.iter().filter(|a| a.starts_with("--network")).count(),
+            1,
+            "the caller's --network must stand alone: {:?}",
+            argv
+        );
+        assert!(argv.contains(&"--network=host".to_string()));
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 5: a container with no limits can take the host down without
+    /// ever escaping it.
+    #[test]
+    fn cpu_memory_and_pid_limits_are_applied_by_default() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-limits-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+        for expected in [
+            format!("--cpus={}", DEFAULT_SANDBOX_CPUS),
+            format!("--memory={}", DEFAULT_SANDBOX_MEMORY),
+            // Without this the memory limit is a suggestion the container
+            // swaps past.
+            format!("--memory-swap={}", DEFAULT_SANDBOX_MEMORY),
+            format!("--pids-limit={}", DEFAULT_SANDBOX_PIDS),
+            "--cap-drop=ALL".to_string(),
+            "--security-opt=no-new-privileges".to_string(),
+        ] {
+            assert!(argv.contains(&expected), "missing {}: {:?}", expected, argv);
+        }
+        let image_at = argv.iter().position(|a| a == "agent:1").unwrap();
+        let cpus_at = argv.iter().position(|a| a.starts_with("--cpus=")).unwrap();
+        assert!(
+            cpus_at < image_at,
+            "flags must precede the image: {:?}",
+            argv
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn configured_limits_replace_the_defaults() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-limitcfg-test");
+        let config = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            cpus: "1".into(),
+            memory: "512m".into(),
+            pids: "64".into(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        for expected in [
+            "--cpus=1",
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--pids-limit=64",
+        ] {
+            assert!(
+                argv.contains(&expected.to_string()),
+                "missing {}: {:?}",
+                expected,
+                argv
+            );
+        }
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// `unlimited` is the discoverable way to say "no limit", which is what
+    /// lets an empty value mean "use the default" — so an install that predates
+    /// this gets limits rather than keeping its unlimited container.
+    #[test]
+    fn unlimited_is_the_explicit_way_to_drop_a_limit() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-unlimited-test");
+        let config = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            memory: SANDBOX_UNLIMITED.into(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        assert!(
+            !argv.iter().any(|a| a.starts_with("--memory")),
+            "an unlimited memory setting must emit no flag: {:?}",
+            argv
+        );
+        // The other two are untouched by it.
+        assert!(argv.iter().any(|a| a.starts_with("--cpus=")), "{:?}", argv);
+        assert!(
+            argv.iter().any(|a| a.starts_with("--pids-limit=")),
+            "{:?}",
+            argv
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn an_explicit_limit_flag_is_not_overridden() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-limitflag-test");
+        let config = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            docker_args: vec!["--memory".into(), "1g".into(), "--pids-limit=8".into()],
+            ..forge_core::SandboxConfig::default()
+        };
+        let argv = docker_wrapper(&config, &wt).unwrap();
+        assert!(
+            !argv.iter().any(|a| a.starts_with("--memory=")),
+            "the caller's --memory must stand alone: {:?}",
+            argv
+        );
+        assert_eq!(
+            argv.iter()
+                .filter(|a| a.starts_with("--pids-limit"))
+                .count(),
+            1,
+            "{:?}",
+            argv
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The shadow config is written from a template with a whitelist, so a
+    /// remote, a credential helper or a hooks path in the real config does not
+    /// reach the container — and neither does a key nobody thought of.
+    #[test]
+    fn the_shadow_config_carries_no_remote_and_no_hooks_path() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-config-test");
+        let common = repo.canonicalize().unwrap().join(".git");
+        std::fs::write(
+            common.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\
+             \thooksPath = /evil/hooks\n\tsshCommand = /evil/ssh\n\
+             [remote \"origin\"]\n\turl = https://example.invalid/x.git\n\
+             [credential]\n\thelper = store\n\
+             [extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+        let shadow = std::fs::read_to_string(iso.shadow().join("config")).unwrap();
+
+        for banned in [
+            "/evil/hooks",
+            "/evil/ssh",
+            "remote",
+            "example.invalid",
+            "credential",
+            "worktreeConfig",
+        ] {
+            assert!(
+                !shadow.contains(banned),
+                "{:?} reached the container:\n{}",
+                banned,
+                shadow
+            );
+        }
+        assert!(shadow.contains("repositoryformatversion = 0"), "{}", shadow);
+        assert!(shadow.contains("filemode = true"), "{}", shadow);
+        assert!(
+            shadow.contains(&format!("hooksPath = {}", NO_HOOKS_PATH)),
+            "{}",
+            shadow
+        );
+        // Hooks exists and is empty, so even a git that ignores hooksPath finds
+        // nothing to run.
+        let hooks = iso.shadow().join("hooks");
+        assert!(hooks.is_dir());
+        assert_eq!(std::fs::read_dir(&hooks).unwrap().count(), 0);
+        // The per-worktree copy never carries the file that would make
+        // `extensions.worktreeConfig` dangerous.
+        assert!(!iso
+            .shadow()
+            .join("worktrees")
+            .join(&iso.name)
+            .join("config.worktree")
+            .exists());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Trunk is visible to the container as a value it can read, in a file it
+    /// cannot write, and the objects it names are reachable read-only.
+    #[test]
+    fn the_shadow_shows_trunk_without_offering_it() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-refs-test");
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+
+        let packed = std::fs::read_to_string(iso.shadow().join("packed-refs")).unwrap();
+        assert!(
+            packed.contains("refs/heads/main") && packed.contains("refs/heads/feature/x"),
+            "the snapshot should carry every ref:\n{}",
+            packed
+        );
+        // Loose refs start empty: whatever the agent writes there is its own.
+        assert_eq!(
+            std::fs::read_dir(iso.shadow().join("refs"))
+                .unwrap()
+                .count(),
+            0
+        );
+        // And the objects are borrowed, not copied.
+        let alternates =
+            std::fs::read_to_string(iso.shadow().join("objects").join("info").join("alternates"))
+                .unwrap();
+        assert_eq!(alternates.trim(), BASE_OBJECTS_MOUNT);
+        assert_eq!(
+            std::fs::read_dir(iso.shadow().join("objects"))
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != "info")
+                .count(),
+            0,
+            "the scratch object store starts empty"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 2, without docker: a commit made in the scratch store is
+    /// fetched back, verified, and moves exactly the branch the worktree was
+    /// on. This is the only path by which anything an agent does reaches the
+    /// real repository.
+    #[test]
+    fn a_commit_made_in_the_scratch_store_is_imported() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-import-test");
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+        let before = git_rev(&iso.worktree, "refs/heads/feature/x").unwrap();
+        let main_before = git_rev(&iso.worktree, "refs/heads/main").unwrap();
+
+        commit_in_shadow(&iso, "sandboxed.txt", "hello");
+        let in_shadow =
+            git_rev_in_gitdir(&iso.shadow().display().to_string(), "refs/heads/feature/x").unwrap();
+        assert_ne!(in_shadow, before, "the scratch commit must exist");
+        // It is not in the real repository yet: the scratch store is the only
+        // place those objects live. `cat-file -e`, not `rev-parse`, because
+        // rev-parse hands a full hex sha straight back without ever asking the
+        // object database whether it holds it.
+        assert!(git_ok(&iso.worktree, &["cat-file", "-e", &in_shadow]).is_err());
+
+        import_sandbox_work(Path::new(&iso.worktree));
+
+        assert_eq!(
+            git_rev(&iso.worktree, "refs/heads/feature/x").unwrap(),
+            in_shadow,
+            "the branch should have been moved to the imported commit"
+        );
+        assert_eq!(
+            git_rev(&iso.worktree, "refs/heads/main").unwrap(),
+            main_before,
+            "no other ref may move"
+        );
+        assert_eq!(
+            git_ok(&iso.worktree, &["show", "HEAD:sandboxed.txt"]).unwrap(),
+            "hello"
+        );
+        // The staging ref is not left behind on success.
+        assert!(git_rev(&iso.worktree, &import_ref(&iso.name)).is_err());
+        git_ok(
+            &repo.display().to_string(),
+            &["fsck", "--strict", "--no-progress"],
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A flow runs the agent once per step against the *same* prepared
+    /// sandbox, and imports after each one. The second import has to succeed
+    /// too — the first one moved the branch, so a compare-and-swap still
+    /// holding the pre-run value would refuse everything after step one.
+    #[test]
+    fn every_step_of_a_flow_imports_not_just_the_first() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-steps-test");
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+        let shadow = iso.shadow().display().to_string();
+
+        commit_in_shadow(&iso, "step-one.txt", "one");
+        import_sandbox_work(Path::new(&iso.worktree));
+        let after_one = git_rev(&iso.worktree, "refs/heads/feature/x").unwrap();
+
+        commit_in_shadow(&iso, "step-two.txt", "two");
+        let second = git_rev_in_gitdir(&shadow, "refs/heads/feature/x").unwrap();
+        assert_ne!(second, after_one, "the second step must have committed");
+        import_sandbox_work(Path::new(&iso.worktree));
+
+        assert_eq!(
+            git_rev(&iso.worktree, "refs/heads/feature/x").unwrap(),
+            second,
+            "the second step's commit never reached the repository"
+        );
+        assert_eq!(
+            git_ok(&iso.worktree, &["show", "HEAD:step-one.txt"]).unwrap(),
+            "one",
+            "the first step's work should still be there"
+        );
+        // And nothing was left staged behind either import.
+        assert!(git_rev(&iso.worktree, &import_ref(&iso.name)).is_err());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Anything that is not a fast-forward of the branch as the host last saw
+    /// it is a thing to look at, not a thing to apply.
+    #[test]
+    fn a_rewritten_history_is_refused_and_kept_for_inspection() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-rewrite-test");
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+        let before = git_rev(&iso.worktree, "refs/heads/feature/x").unwrap();
+
+        // An orphan commit: valid objects, no ancestry with the branch.
+        let shadow = iso.shadow().display().to_string();
+        act_as_the_container(&iso);
+        let blob = shadow_git(&iso, &["hash-object", "-w", "--stdin"], Some("x\n"));
+        let tree = shadow_git(
+            &iso,
+            &["mktree"],
+            Some(&format!("100644 blob {}\tf.txt\n", blob)),
+        );
+        let orphan = shadow_git(&iso, &["commit-tree", &tree, "-m", "rewritten"], None);
+        shadow_git(&iso, &["update-ref", "refs/heads/feature/x", &orphan], None);
+        assert_ne!(
+            git_rev_in_gitdir(&shadow, "refs/heads/feature/x").unwrap(),
+            before
+        );
+
+        import_sandbox_work(Path::new(&iso.worktree));
+
+        assert_eq!(
+            git_rev(&iso.worktree, "refs/heads/feature/x").unwrap(),
+            before,
+            "a non-fast-forward must not move the branch"
+        );
+        assert_eq!(
+            git_rev(&iso.worktree, &import_ref(&iso.name)).unwrap(),
+            orphan,
+            "the refused work must stay inspectable"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// `<worktree>/.git` says which git directory this worktree belongs to,
+    /// and every host-side git command trusts it. It sits inside the writable
+    /// worktree mount, so it is pinned read-only rather than checked after the
+    /// fact — a retarget the host only notices afterwards has already decided
+    /// where the host's next `git -C <worktree>` went.
+    #[test]
+    fn the_worktrees_gitfile_is_pinned_read_only() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-gitfile-test");
+        let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
+        let gitfile = format!("{}/.git", wt.canonicalize().unwrap().display());
+        assert!(
+            mounts_of(&argv)
+                .iter()
+                .any(|(s, d, o)| *s == gitfile && *d == gitfile && o == "ro"),
+            "the gitfile must be read-only: {:?}",
+            mounts_of(&argv)
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// And if it changed anyway — from outside the container, or because the
+    /// mount was overridden — the import puts it back before it runs a single
+    /// git command through it.
+    #[test]
+    fn a_changed_gitfile_is_restored_before_the_import_trusts_it() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-gitfile2-test");
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+        let gitfile = Path::new(&iso.worktree).join(".git");
+        let original = std::fs::read_to_string(&gitfile).unwrap();
+
+        // Pointed at the main checkout's git directory, which is what would
+        // make a host-side `git -C <worktree>` move the wrong ref.
+        std::fs::write(&gitfile, format!("gitdir: {}\n", iso.common)).unwrap();
+        import_sandbox_work(Path::new(&iso.worktree));
+
+        assert_eq!(std::fs::read_to_string(&gitfile).unwrap(), original);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A step that changed nothing must not move anything either — the import
+    /// runs after every invocation, so its no-op has to be a real no-op.
+    #[test]
+    fn an_import_with_nothing_new_leaves_the_repository_alone() {
+        let (repo, wt) = repo_with_worktree("workctl-sandbox-noop-test");
+        let iso = GitIsolation::plan(&wt).unwrap();
+        iso.materialise().unwrap();
+        let before = git_ok(
+            &iso.worktree,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        )
+        .unwrap();
+
+        import_sandbox_work(Path::new(&iso.worktree));
+
+        assert_eq!(
+            git_ok(
+                &iso.worktree,
+                &["for-each-ref", "--format=%(objectname) %(refname)"]
+            )
+            .unwrap(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Point the shadow's alternate at the object database as the *host* sees
+    /// it. Inside the container that same directory is bind-mounted at
+    /// `BASE_OBJECTS_MOUNT`, which does not exist out here, and git refuses an
+    /// alternate it cannot resolve. This is the one thing a test standing in
+    /// for the container has to fix up; `sanitize_for_import` does it for real.
+    fn act_as_the_container(iso: &GitIsolation) {
+        std::fs::write(
+            iso.shadow().join("objects").join("info").join("alternates"),
+            format!("{}/objects\n", iso.common),
+        )
+        .unwrap();
+    }
+
+    /// Run git against the scratch git directory the way the container's git
+    /// would: objects into the scratch store, refs into the scratch refs.
+    fn shadow_git(iso: &GitIsolation, args: &[&str], stdin: Option<&str>) -> String {
+        use std::io::Write;
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("--git-dir")
+            .arg(iso.shadow().join("worktrees").join(&iso.name))
+            .args(args)
+            .current_dir(&iso.worktree)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(text) = stdin {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Commit a file the way a confined agent would: the objects and the
+    /// branch ref land in the scratch store and nowhere else.
+    fn commit_in_shadow(iso: &GitIsolation, name: &str, body: &str) {
+        act_as_the_container(iso);
+        std::fs::write(Path::new(&iso.worktree).join(name), body).unwrap();
+        // The per-worktree git dir, not the shadow's top level: that is what
+        // `<worktree>/.git` points at, so it is what the container's git uses,
+        // and it is the one that resolves HEAD to the feature branch.
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(iso.shadow().join("worktrees").join(&iso.name))
+                .arg("--work-tree")
+                .arg(&iso.worktree)
+                .args(args)
+                .current_dir(&iso.worktree)
+                .env("GIT_AUTHOR_NAME", "agent")
+                .env("GIT_AUTHOR_EMAIL", "agent@forge.local")
+                .env("GIT_COMMITTER_NAME", "agent")
+                .env("GIT_COMMITTER_EMAIL", "agent@forge.local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "sandboxed work"]);
     }
 
     /// A container defaulting to root writes root-owned objects into the shared
@@ -5207,7 +6693,7 @@ steps:
         let config = forge_core::SandboxConfig {
             image: "agent:1".into(),
             docker_args: vec!["--user".into(), "0:0".into()],
-            env: Vec::new(),
+            ..forge_core::SandboxConfig::default()
         };
         let argv = docker_wrapper(&config, &wt).unwrap();
         assert_eq!(
@@ -5225,12 +6711,12 @@ steps:
         let (repo, wt) = repo_with_worktree("workctl-sandbox-flags-test");
         let config = forge_core::SandboxConfig {
             image: "agent:1".into(),
-            docker_args: vec!["--network".into(), "none".into()],
-            env: Vec::new(),
+            docker_args: vec!["--shm-size".into(), "1g".into()],
+            ..forge_core::SandboxConfig::default()
         };
         let argv = docker_wrapper(&config, &wt).unwrap();
         let image_at = argv.iter().position(|a| a == "agent:1").unwrap();
-        let flag_at = argv.iter().position(|a| a == "--network").unwrap();
+        let flag_at = argv.iter().position(|a| a == "--shm-size").unwrap();
         assert!(
             flag_at < image_at,
             "flags must precede the image: {:?}",
@@ -5259,8 +6745,9 @@ steps:
         let (repo, wt) = repo_with_worktree("workctl-sandbox-env-test");
         let config = forge_core::SandboxConfig {
             image: "agent:1".into(),
-            docker_args: Vec::new(),
             env: vec!["ANTHROPIC_API_KEY".into(), "OPENAI_API_KEY".into()],
+            network: "bridge".into(),
+            ..forge_core::SandboxConfig::default()
         };
         let argv = docker_wrapper(&config, &wt).unwrap();
 
@@ -5331,20 +6818,52 @@ steps:
         unsafe { std::env::remove_var("WORKCTL_TEST_SHORT") };
     }
 
+    /// Only the image is required; the confinement knobs all have defaults.
+    fn set_sandbox(image: &str, env: Vec<String>, network: Option<&str>) -> SandboxCommands {
+        SandboxCommands::Set {
+            image: image.into(),
+            docker_args: Vec::new(),
+            env,
+            network: network.map(str::to_string),
+            cpus: None,
+            memory: None,
+            pids: None,
+        }
+    }
+
     /// A value passed to --env would be written to the database in plaintext.
     #[test]
     fn set_refuses_an_env_value_and_points_at_the_alternative() {
         let mut db = Database::new();
         let dirty = execute_sandbox(
             &mut db,
-            SandboxCommands::Set {
-                image: "agent:1".into(),
-                docker_args: Vec::new(),
-                env: vec!["ANTHROPIC_API_KEY=sk-secret".into()],
-            },
+            set_sandbox(
+                "agent:1",
+                vec!["ANTHROPIC_API_KEY=sk-secret".into()],
+                Some("bridge"),
+            ),
         );
         assert!(!dirty, "a secret must not be stored");
         assert!(!db.sandbox.is_configured());
+    }
+
+    /// Forwarding a credential into a container that cannot reach anything is
+    /// a secret the agent can read for nothing. The pair has to be deliberate.
+    #[test]
+    fn set_refuses_a_credential_with_no_network() {
+        let mut db = Database::new();
+        let dirty = execute_sandbox(
+            &mut db,
+            set_sandbox("agent:1", vec!["ANTHROPIC_API_KEY".into()], None),
+        );
+        assert!(!dirty, "the pair must be refused");
+        assert!(!db.sandbox.is_configured());
+
+        assert!(execute_sandbox(
+            &mut db,
+            set_sandbox("agent:1", vec!["ANTHROPIC_API_KEY".into()], Some("bridge"))
+        ));
+        assert_eq!(db.sandbox.network, "bridge");
     }
 
     #[test]
@@ -5352,13 +6871,14 @@ steps:
         let mut db = Database::new();
         assert!(execute_sandbox(
             &mut db,
-            SandboxCommands::Set {
-                image: "agent:1".into(),
-                docker_args: vec!["--network".into()],
-                env: Vec::new(),
-            }
+            set_sandbox("agent:1", Vec::new(), None)
         ));
         assert!(db.sandbox.is_configured());
+        // Nothing chosen means the safe defaults, not "whatever docker does".
+        assert_eq!(
+            sandbox_summary(&db.sandbox),
+            "network none, cpus 2, memory 4g, pids 512"
+        );
         assert!(execute_sandbox(&mut db, SandboxCommands::Clear));
         assert!(!db.sandbox.is_configured());
     }
@@ -5371,15 +6891,67 @@ steps:
         let mut db = Database::new();
         db.sandbox = forge_core::SandboxConfig {
             image: "agent:1".into(),
-            docker_args: vec!["--memory".into(), "2g".into()],
+            docker_args: vec!["--shm-size".into(), "2g".into()],
             env: vec!["ANTHROPIC_API_KEY".into()],
+            network: "bridge".into(),
+            cpus: "1".into(),
+            memory: "512m".into(),
+            pids: "64".into(),
         };
         db.save(&db_path).unwrap();
 
         let loaded = Database::load(&db_path).unwrap();
         assert_eq!(loaded.sandbox.image, "agent:1");
-        assert_eq!(loaded.sandbox.docker_args, vec!["--memory", "2g"]);
+        assert_eq!(loaded.sandbox.docker_args, vec!["--shm-size", "2g"]);
         assert_eq!(loaded.sandbox.env, vec!["ANTHROPIC_API_KEY"]);
+        // A confinement setting that did not survive the round trip would be
+        // silently replaced by the default on the next run.
+        assert_eq!(
+            sandbox_summary(&loaded.sandbox),
+            "network bridge, cpus 1, memory 512m, pids 64"
+        );
+    }
+
+    /// Both halves of the credential/network coupling are worth saying out
+    /// loud, and the second only shows up on an upgrade: a configuration
+    /// written before the network had a default keeps its forwarded names and
+    /// now gets none, so the agent fails to authenticate for a reason its own
+    /// error message will not mention.
+    #[test]
+    fn a_forwarded_credential_is_reported_against_the_network_it_gets() {
+        let bare = forge_core::SandboxConfig {
+            image: "agent:1".into(),
+            ..forge_core::SandboxConfig::default()
+        };
+        assert!(credential_exposure_note(&bare).is_empty());
+
+        let stranded = forge_core::SandboxConfig {
+            env: vec!["ANTHROPIC_API_KEY".into()],
+            ..bare.clone()
+        };
+        let note = credential_exposure_note(&stranded).join("\n");
+        assert!(note.contains("no network"), "got: {}", note);
+        assert!(note.contains("--network bridge"), "got: {}", note);
+
+        let exposed = forge_core::SandboxConfig {
+            network: "bridge".into(),
+            ..stranded
+        };
+        let note = credential_exposure_note(&exposed).join("\n");
+        assert!(note.contains("ANTHROPIC_API_KEY"), "got: {}", note);
+        assert!(note.contains("reach the network"), "got: {}", note);
+    }
+
+    /// An install that predates these fields comes back deny-by-default rather
+    /// than keeping the open, unlimited container it used to have.
+    #[test]
+    fn a_config_written_before_these_fields_existed_fails_closed() {
+        let older: forge_core::SandboxConfig =
+            serde_json::from_str(r#"{"image":"agent:1","docker_args":[],"env":[]}"#).unwrap();
+        assert_eq!(
+            sandbox_summary(&older),
+            "network none, cpus 2, memory 4g, pids 512"
+        );
     }
 
     #[test]
