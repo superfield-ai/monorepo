@@ -77,10 +77,16 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 ### The Claude Code plugin is served from a version-keyed cache
 
 - Editing anything under `claude-plugin/` **requires** bumping `version` in
-  `.claude-plugin/plugin.json`.
+  `.claude-plugin/plugin.json`, to a number that plugin has never carried.
 - Without the bump the cache never turns over and your edits are invisible.
+  Confirmed against the real CLI, not inferred: a changed plugin whose version
+  stayed put survived a marketplace update, a plugin update and a reinstall
+  unchanged.
 - This produced two separate bugs before diagnosis: a hook firing for a script
   deleted hours earlier, and a command file serving pre-edit content.
+- `cargo test --workspace` fails when you forget, so the gates below catch it
+  before a merge; `scripts/check-plugin-version.sh` is the same check on its
+  own. Neither is a reminder to bump — they refuse the change until you have.
 
 ## Gates
 
