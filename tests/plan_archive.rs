@@ -41,6 +41,37 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .expect("the fctl binary must be runnable")
 }
 
+/// [`fctl`] with the `replan` capability granted, which `reopen` requires.
+///
+/// Granted here rather than in `fctl` itself so that every other command in
+/// this file keeps running under the default grant, and so that the one
+/// command that puts work back into the selectable set is visibly the one
+/// that needs the capability.
+fn fctl_replan(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env("FORGECTL_CAPS", "spec,plan,replan")
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .expect("the fctl binary must be runnable")
+}
+
+/// [`ok`] for a command that needs `replan`.
+fn ok_replan(store: &Path, args: &[&str]) -> String {
+    let out = fctl_replan(store, args);
+    assert!(
+        out.status.success(),
+        "`fctl {}` exited {:?}\nstdout:\n{}\nstderr:\n{}",
+        args.join(" "),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// Stdout, having insisted the command succeeded — a test that asserted on the
 /// output of a command that exited 3 would be asserting about an error
 /// message.
@@ -327,7 +358,7 @@ fn reopening_a_wontfix_feature_puts_it_back_in_the_active_set() {
     let archived = archived_feature(&store);
     let before = std::fs::read_to_string(&archived).unwrap();
 
-    let said = ok(&store, &["reopen", "dropped"]);
+    let said = ok_replan(&store, &["reopen", "dropped"]);
     assert!(said.contains("dropped"), "got:\n{}", said);
 
     assert!(
@@ -365,7 +396,7 @@ fn reopening_a_wontfix_feature_puts_it_back_in_the_active_set() {
     // Reopening something that never left is refused rather than quietly
     // doing nothing, because "reopen" on an open feature is a mistake about
     // which feature was meant.
-    let again = ok(&store, &["reopen", "dropped"]);
+    let again = ok_replan(&store, &["reopen", "dropped"]);
     assert!(
         again.contains("already in the active set"),
         "got:\n{}",
@@ -505,6 +536,305 @@ fn no_command_describes_an_archived_record_from_its_stub() {
         validated.contains("missing acceptance_criteria"),
         "while a real gap in the record is still a real gap:\n{}",
         validated
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A store whose finished phase is a dependency of its open one.
+///
+/// The shape this repository's own plan has: `e2-storage` lists `e0-truth` in
+/// its `depends_on`, and `e0-truth` shipped months ago.
+fn store_with_an_archived_phase(name: &str) -> (PathBuf, PathBuf) {
+    let root = scratch(name);
+    let store = root.join("proj.plan");
+
+    ok(
+        &store,
+        &["add-feature", "done1", "finished work", "feature/done1"],
+    );
+    ok(
+        &store,
+        &["add-feature", "open1", "still to do", "feature/open1"],
+    );
+    ok(
+        &store,
+        &["add-group", "e0", "--name", "E0 Truth", "--goal", "be true"],
+    );
+    ok(
+        &store,
+        &["add-group", "e1", "--name", "E1 Core", "--goal", "the core"],
+    );
+    ok(&store, &["group-add-feature", "e0", "done1"]);
+    ok(&store, &["group-add-feature", "e1", "open1"]);
+    ok_replan(&store, &["set-group-depends", "e1", "--depends-on", "e0"]);
+    ok(&store, &["set-status", "done1", "wontfix"]);
+
+    (root, store)
+}
+
+/// **Criterion 4 for the plan views: an archived group is not rendered from
+/// its stub.**
+///
+/// Filtering the archive out of the *roots* of the group tree is not enough,
+/// and the difference is invisible until a plan has both an archived phase and
+/// a live one that depends on it — which is every plan that has been running
+/// for a while. The render walks `depends_on` to order the roots, and the walk
+/// visits a dependency before the group that names it, so an archived group
+/// comes back in through the walk's output.
+///
+/// What a human then sees is a placeholder: `Group::archived_stub` has the id
+/// for a name and nothing for a goal, so the headline view of the plan prints
+/// a line with a bare id and a blank description where a real phase used to
+/// be.
+#[test]
+fn the_plan_views_never_render_an_archived_group() {
+    let (root, store) = store_with_an_archived_phase("archived-phase");
+
+    let filed = ok(&store, &["archive-status"]);
+    assert!(
+        filed.contains("1 groups") || filed.contains("1 group"),
+        "the fixture has to have archived e0 for this to be testing anything:\n{}",
+        filed
+    );
+
+    for view in ["show-plan", "show-waterfall"] {
+        let shown = ok(&store, &[view]);
+        assert!(
+            !shown.contains("e0 ["),
+            "{} rendered an archived group from its stub:\n{}",
+            view,
+            shown
+        );
+        assert!(
+            shown.contains("E1 Core"),
+            "{} must still render the live phase:\n{}",
+            view,
+            shown
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// **`reopen` is a reshaping of the plan, so it needs `replan`.**
+///
+/// `set-status` is ungated because it is forward-only and takes only
+/// `wontfix`: an agent can drop work from the plan and can never put it back.
+/// `reopen` is precisely that inverse — a human's decision not to do something,
+/// undone — so leaving it ungated would hand every agent a way around the one
+/// rule the capability system exists to keep.
+#[test]
+fn reopening_a_feature_requires_the_replan_capability() {
+    let (root, store) = store_with_an_archive("reopen-caps");
+    let archived = archived_feature(&store);
+
+    let refused = fctl(&store, &["reopen", "dropped"]);
+    assert_eq!(refused.status.code(), Some(3), "a capability refusal is 3");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("'replan' capability"),
+        "and it has to say which one:\n{}",
+        said
+    );
+    assert!(
+        archived.exists(),
+        "and nothing may have moved: {}",
+        archived.display()
+    );
+
+    ok_replan(&store, &["reopen", "dropped"]);
+    assert!(!archived.exists(), "granted, it goes through");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One archived group this build cannot read refuses the commands that need
+/// *that* group, and nothing else.
+///
+/// `plan-position` and `validate-feature` both read every archived group,
+/// because a feature's parent is found by scanning children and a stub group
+/// has none. Propagating the first failure out of that scan makes one file
+/// from a newer forgectl — or one corrupt one — refuse a question about an
+/// active id that has nothing to do with it, which is the opposite of what an
+/// archived file's own diagnostic promises.
+#[test]
+fn one_unreadable_archived_group_does_not_refuse_questions_about_other_ids() {
+    let (root, store) = store_with_an_archived_phase("unreadable-group");
+
+    let mut archived_groups = Vec::new();
+    walk(&store.join("archive"), &mut archived_groups);
+    archived_groups.retain(|p| p.parent().is_some_and(|d| d.ends_with("groups")));
+    assert_eq!(archived_groups.len(), 1, "got {:?}", archived_groups);
+    // A version this build does not have, which is the realistic way an
+    // archive becomes unreadable: it was written by a newer forgectl.
+    std::fs::write(
+        &archived_groups[0],
+        "format_version: 99\nid: 'e0'\nwhat: [\n",
+    )
+    .unwrap();
+
+    let position = ok(&store, &["plan-position", "open1"]);
+    assert!(
+        position.contains("group e1"),
+        "an active id's position must still be answerable:\n{}",
+        position
+    );
+    let validated = ok(&store, &["validate-feature", "open1"]);
+    assert!(
+        !validated.contains("e0"),
+        "and so must its validation:\n{}",
+        validated
+    );
+    ok(&store, &["show-plan"]);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `ensure-worktree` on an archived id uses the branch name the record
+/// actually has.
+///
+/// A stub's `branch_name` is the empty string, and git refuses that — with a
+/// message about failing to create a worktree, which is about the wrong thing
+/// entirely: the command failed because the record was never read, not because
+/// of anything about the feature or the repository.
+///
+/// Run from inside a code repository, because that is what `forge_git` talks
+/// to and the worktree it creates is a sibling of it.
+#[test]
+fn ensure_worktree_reads_an_archived_features_real_branch_name() {
+    let root = scratch("worktree");
+    let code = root.join("proj");
+    let store = root.join("proj.plan");
+    std::fs::create_dir_all(&code).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main", "."],
+        vec!["config", "user.name", "test"],
+        vec!["config", "user.email", "test@localhost"],
+        vec!["config", "commit.gpgsign", "false"],
+        vec!["commit", "-q", "--allow-empty", "-m", "the code repo"],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&code)
+            .args(&args)
+            .output()
+            .expect("git must be runnable");
+        assert!(out.status.success(), "git {:?} failed", args);
+    }
+
+    ok(
+        &store,
+        &[
+            "add-feature",
+            "dropped",
+            "not worth doing",
+            "feature/dropped",
+        ],
+    );
+    ok(&store, &["set-status", "dropped", "wontfix"]);
+    assert!(archived_feature(&store).is_file());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .current_dir(&code)
+        .arg("--db")
+        .arg(&store)
+        .args(["ensure-worktree", "dropped"])
+        .env_remove("FORGECTL_CAPS")
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .expect("the fctl binary must be runnable");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("worktree created"),
+        "an archived record's branch name has to reach git:\nstdout:\n{}\nstderr:\n{}",
+        said,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(&code)
+        .args(["worktree", "list"])
+        .output()
+        .expect("git must be runnable");
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.contains("wt-dropped"),
+        "and the worktree has to actually be there:\n{}",
+        listed
+    );
+
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&code)
+        .args(["worktree", "remove", "--force", "../wt-dropped"])
+        .output();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// **Criterion 3 for the derived half: `show-feature` and `export` report an
+/// archived record's branch, CI and review state, not zeroes.**
+///
+/// Derived facts live in `derived.json`, never in the plan file — that split is
+/// what makes a sync mechanically incapable of rewriting a file a human is
+/// editing. `load` hydrates the cache onto the *stub*, so a read that replaced
+/// the stub with the plan file's own record would answer with the zero value
+/// for every one of them, and the two commands criterion 3 names would
+/// under-report an archived feature while the facts sat in the cache all along.
+///
+/// Asserted through the binary because the failure is a plausible-looking lie
+/// rather than an error: `(not linked)` for a feature that is linked.
+#[test]
+fn an_archived_id_reports_its_derived_state_like_an_active_one() {
+    let root = scratch("derived");
+    let store = root.join("proj.plan");
+
+    ok(
+        &store,
+        &[
+            "add-feature",
+            "dropped",
+            "not worth doing",
+            "feature/dropped",
+        ],
+    );
+    let sha = "1111111111111111111111111111111111111111";
+    ok(&store, &["set-branch", "dropped", sha]);
+    ok(&store, &["set-ci", "dropped", "--green", "true"]);
+
+    let active = ok(&store, &["show-feature", "dropped"]);
+    ok(&store, &["set-status", "dropped", "wontfix"]);
+    assert!(
+        archived_feature(&store).is_file(),
+        "the fixture must archive"
+    );
+    let archived = ok(&store, &["show-feature", "dropped"]);
+
+    for line in active.lines().filter(|l| l.starts_with("  Branch:")) {
+        assert!(
+            archived.contains(line),
+            "archiving changed what show-feature says about the branch.\nwas: {}\nnow:\n{}",
+            line,
+            archived
+        );
+    }
+    assert!(
+        archived.contains(&format!("sha={}", &sha[..8])),
+        "the branch sha has to survive being archived:\n{}",
+        archived
+    );
+    assert!(
+        archived.contains("green=true"),
+        "and so does the CI verdict:\n{}",
+        archived
+    );
+
+    let exported = ok(&store, &["export"]);
+    let json: serde_json::Value =
+        serde_json::from_str(&exported).expect("export must emit parseable JSON");
+    assert_eq!(
+        json["db"]["features"]["dropped"]["branch_sha"], sha,
+        "and an export that dropped it would carry the hole into the restore"
     );
 
     let _ = std::fs::remove_dir_all(&root);

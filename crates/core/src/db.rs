@@ -218,38 +218,16 @@ impl Database {
 
     /// A feature, ready to be changed.
     ///
-    /// The thaw is not an optimisation and it is not optional: see [`wake`].
+    /// The wake is not an optimisation and it is not optional: see
+    /// [`wake_feature`].
     ///
-    /// [`wake`]: Self::wake
+    /// [`wake_feature`]: Self::wake_feature
     pub fn get_feature_mut(&mut self, id: &str) -> Option<&mut Feature> {
-        if !self.wake("features", id) {
+        if let Err(why) = self.wake_feature(id) {
+            eprintln!("{}", why);
             return None;
         }
         self.features.get_mut(id)
-    }
-
-    /// Make sure an entity's body has been read before anything is allowed to
-    /// change it.
-    ///
-    /// An archived record loads as a stub: its id, the month it is filed
-    /// under, and every other field empty for want of reading. Handing that
-    /// out mutably is the one way a deferred read can lose work — a
-    /// `group-add-feature` against an archived group would append to an empty
-    /// child list, and a record that is never projected takes the new child
-    /// down with it, silently, while the command prints success. So every
-    /// `&mut` accessor thaws first, and a thaw that cannot read the file
-    /// refuses the reference rather than handing back the stub.
-    ///
-    /// A no-op for anything already in memory, which is everything but an
-    /// archived record nobody has asked about yet.
-    fn wake(&mut self, kind: &str, id: &str) -> bool {
-        match self.thaw(kind, id) {
-            Ok(()) => true,
-            Err(why) => {
-                eprintln!("{}", why);
-                false
-            }
-        }
     }
 
     pub fn add_group(&mut self, group: Group) {
@@ -288,12 +266,13 @@ impl Database {
         Ok(())
     }
 
-    /// A group, ready to be changed. Thaws first, for the reason [`wake`]
-    /// gives.
+    /// A group, ready to be changed. Wakes first, for the reason
+    /// [`wake_feature`] gives.
     ///
-    /// [`wake`]: Self::wake
+    /// [`wake_feature`]: Self::wake_feature
     pub fn get_group_mut(&mut self, id: &str) -> Option<&mut Group> {
-        if !self.wake("groups", id) {
+        if let Err(why) = self.wake_group(id) {
+            eprintln!("{}", why);
             return None;
         }
         self.groups.get_mut(id)
@@ -444,60 +423,111 @@ impl Database {
 
     // --- The archive ---
 
-    /// Read an archived record's file and give it full membership in this
-    /// database: the real body replaces the stub the load put there, and the
-    /// file's text joins the baseline so that a save which later moves the
-    /// record out of the archive can compute the delete for the file it is
-    /// leaving.
+    /// Read an archived feature's file and put the real record in place of the
+    /// stub the load left there.
     ///
     /// A no-op — and `Ok(())` — for an id that is active, already thawed, or
     /// not in this database at all, which is what lets a caller thaw before it
-    /// knows whether it needs to. `kind` is `"features"` or `"groups"`.
+    /// knows whether it needs to.
     ///
-    /// Thawing is safe to do gratuitously and that is the point: a record that
-    /// is still done re-renders to the same path with the same bytes, so the
-    /// save that follows a thaw of the whole archive writes nothing at all.
-    pub fn thaw(&mut self, kind: &str, id: &str) -> Result<(), String> {
+    /// **A thaw does not make the record writable, and that is the point.** It
+    /// stays out of the projection and out of the baseline, so the save that
+    /// follows leaves its file byte for byte as it found it. `show-feature`,
+    /// `plan-position` and `export` may therefore read the whole archive for
+    /// free: without the separation, reading a record would admit it to the
+    /// projection, where it is re-emitted from the model rather than copied —
+    /// and an archived file written by an older format version, edited by a
+    /// human, or moved by hand would be silently rewritten by a query.
+    /// [`wake_feature`](Self::wake_feature) is what mutation calls instead.
+    ///
+    /// The derived half of the record survives the swap. `load` hydrates
+    /// `derived.json` onto the *stub*, and the plan file carries none of those
+    /// fields by construction, so replacing the record with the file's own
+    /// would zero `branch_sha`, `merge_commit`, the CI results and the review
+    /// verdict — and the next `sidecar::write` would read that as this process
+    /// having deleted the entry and drop it from disk. `merge_commit` has no
+    /// other copy for an archived feature: the plan file records the *outcome*,
+    /// not the sha.
+    pub fn thaw_feature(&mut self, id: &str) -> Result<(), String> {
         let mut state = self.store.borrow_mut();
-        match kind {
-            "features" => {
-                if let Some(feature) = crate::plan::thaw_feature(&mut state, id)? {
-                    self.features.insert(id.to_string(), feature);
-                }
-            }
-            "groups" => {
-                if let Some(group) = crate::plan::thaw_group(&mut state, id)? {
-                    self.groups.insert(id.to_string(), group);
-                }
-            }
-            other => return Err(format!("no such kind of plan entity: {}", other)),
+        let Some(mut feature) = crate::plan::thaw_feature(&mut state, id)? else {
+            return Ok(());
+        };
+        if let Some(hydrated) = self.features.get(id) {
+            crate::plan::sidecar::DerivedFeature::from_feature(hydrated).apply(&mut feature);
+        }
+        self.features.insert(id.to_string(), feature);
+        Ok(())
+    }
+
+    /// [`thaw_feature`](Self::thaw_feature) for a group. A group has no
+    /// derived half, so there is nothing to carry across.
+    pub fn thaw_group(&mut self, id: &str) -> Result<(), String> {
+        let mut state = self.store.borrow_mut();
+        if let Some(group) = crate::plan::thaw_group(&mut state, id)? {
+            self.groups.insert(id.to_string(), group);
         }
         Ok(())
     }
 
-    /// Thaw every archived group.
+    /// Read an archived feature *and* hand its file to the next save, so a
+    /// change to it is written and a move of it is a move.
+    ///
+    /// An archived record loads as a stub: its id, the month it is filed
+    /// under, and every other field empty for want of reading. Handing that
+    /// out mutably is the one way a deferred read can lose work — a
+    /// `group-add-feature` against an archived group would append to an empty
+    /// child list, and a record that is never projected takes the new child
+    /// down with it, silently, while the command prints success. So every
+    /// `&mut` accessor comes through here, and one that cannot read the file
+    /// refuses the reference rather than handing back the stub.
+    ///
+    /// A no-op for anything already in memory, which is everything but an
+    /// archived record nobody has asked about yet.
+    pub fn wake_feature(&mut self, id: &str) -> Result<(), String> {
+        self.thaw_feature(id)?;
+        crate::plan::wake_feature(&mut self.store.borrow_mut(), id)
+    }
+
+    /// [`wake_feature`](Self::wake_feature) for a group.
+    pub fn wake_group(&mut self, id: &str) -> Result<(), String> {
+        self.thaw_group(id)?;
+        crate::plan::wake_group(&mut self.store.borrow_mut(), id)
+    }
+
+    /// Thaw every archived group, and say so rather than failing when one of
+    /// them cannot be read.
     ///
     /// Groups are the one thing a question about a single archived *feature*
     /// still needs all of: a feature's parent is found by scanning every
     /// group's `children` for a reference to it, and a stub group's children
     /// are empty. There are as many groups as the plan has structure, not as
     /// many as it has history, so this is bounded by shape rather than by age.
-    pub fn thaw_groups(&mut self) -> Result<(), String> {
-        let ids = crate::plan::dormant_ids(&self.store.borrow(), "groups");
+    ///
+    /// Reading every group is also why a failure here must not be fatal. One
+    /// archived group written by a newer forgectl, or one corrupt file, would
+    /// otherwise refuse `plan-position` and `validate-feature` for ids that
+    /// have nothing to do with it — the opposite of what an archived file's
+    /// own diagnostic promises, which is that only the commands needing *that*
+    /// record are refused. The unreadable group keeps its stub, its complaint
+    /// goes to stderr, and every other group answers.
+    pub fn thaw_groups(&mut self) {
+        let ids = crate::plan::dormant_group_ids(&self.store.borrow());
         for id in ids {
-            self.thaw("groups", &id)?;
+            if let Err(why) = self.thaw_group(&id) {
+                eprintln!("{}", why);
+            }
         }
-        Ok(())
     }
 
     /// Thaw the whole archive — what `export` needs, because an export that
     /// silently dropped everything that ever shipped would make
     /// `export | import` a data-loss operation rather than a backup.
     pub fn thaw_all(&mut self) -> Result<(), String> {
-        self.thaw_groups()?;
-        let ids = crate::plan::dormant_ids(&self.store.borrow(), "features");
+        self.thaw_groups();
+        let ids = crate::plan::dormant_feature_ids(&self.store.borrow());
         for id in ids {
-            self.thaw("features", &id)?;
+            self.thaw_feature(&id)?;
         }
         Ok(())
     }
@@ -506,12 +536,21 @@ impl Database {
     /// set.
     ///
     /// The file movement is not done here and does not need to be: the save
-    /// projects every record onto the path its completion date implies, so a
-    /// feature that is no longer done renders to `features/<id>.yaml`, the
-    /// thaw put `archive/<YYYY>/<MM>/features/<id>.yaml` into the baseline,
-    /// and the write and the delete land together as one commit that git reads
-    /// as a rename. Its group follows it out by the same mechanism, because a
-    /// group's completion is derived from its children on every save.
+    /// projects every record it has been given onto the path its completion
+    /// date implies, so a feature that is no longer done renders to
+    /// `features/<id>.yaml`, the wake put
+    /// `archive/<YYYY>/<MM>/features/<id>.yaml` into the baseline, and the
+    /// write and the delete land together as one commit that git reads as a
+    /// rename.
+    ///
+    /// Its groups follow it out one at a time and only if they have to. Every
+    /// archived group is *read*, because a group that is no longer complete
+    /// has to move and there is no way to know which those are without its
+    /// children; only the ones that actually stopped being complete are then
+    /// woken. Waking all of them instead would re-emit every archived group
+    /// file from the model in the same commit as the reopen, which for a file
+    /// this build's emitter did not produce is a rewrite of history nobody
+    /// asked for.
     ///
     /// **`Merged` is refused, deliberately.** Merged-ness is derived from git —
     /// a `merge_commit`, or the `merge: <id>` subject on trunk — so reopening
@@ -521,16 +560,17 @@ impl Database {
     ///
     /// The status it comes back at is `Proposed` rather than whatever it was
     /// before it was dropped: the derived state that would justify anything
-    /// higher — a branch, a green CI run, a review — went with the archive and
-    /// with the disposable cache, and `recompute_status` lifts it again as
-    /// those facts come back.
+    /// higher — a branch, a green CI run, a review — is stale by however long
+    /// the feature spent in the archive, and `recompute_status` lifts it again
+    /// as those facts come back.
     pub fn reopen_feature(&mut self, id: &str) -> Result<(), String> {
-        // Both, and both matter: the feature's real record and outcome, and
-        // the group tree that has to follow it back out of the archive.
-        self.thaw_groups()?;
-        self.thaw("features", id)?;
+        // The feature's own record first, and only that one. Reading every
+        // archived group before knowing whether the id even exists would make
+        // a typo pay for the whole group archive — and refuse outright if any
+        // of it were unreadable.
+        self.thaw_feature(id)?;
 
-        let Some(feature) = self.features.get_mut(id) else {
+        let Some(feature) = self.features.get(id) else {
             return Err(format!("feature '{}' not found", id));
         };
         match feature.status {
@@ -551,8 +591,28 @@ impl Database {
                 ));
             }
         }
+
+        // The group tree has to be real before the question "which groups are
+        // no longer complete" can be asked of it at all.
+        self.thaw_groups();
+        self.wake_feature(id)?;
+        let feature = self
+            .features
+            .get_mut(id)
+            .expect("the record was just thawed");
         feature.status = FeatureStatus::Proposed;
         feature.archived_at = None;
+
+        let archived_groups = crate::plan::dormant_group_ids(&self.store.borrow());
+        for group_id in archived_groups {
+            if dag::group_complete(&self.features, &self.groups, &group_id) {
+                continue;
+            }
+            self.wake_group(&group_id)?;
+            if let Some(group) = self.groups.get_mut(&group_id) {
+                group.archived_at = None;
+            }
+        }
         Ok(())
     }
 
@@ -600,23 +660,21 @@ impl Database {
     pub fn archive_index(&self) -> BTreeMap<(i64, u32), ArchiveMonth> {
         let mut months: BTreeMap<(i64, u32), ArchiveMonth> = BTreeMap::new();
         for (id, feature) in &self.features {
-            match feature.archived_at {
-                Some(at) if self.feature_archived(id) => months
+            if let Some(at) = feature.archived_at.filter(|_| self.feature_archived(id)) {
+                months
                     .entry(crate::plan::schema::utc_year_month(at))
                     .or_default()
                     .features
-                    .push(id.clone()),
-                _ => continue,
+                    .push(id.clone());
             }
         }
         for (id, group) in &self.groups {
-            match group.archived_at {
-                Some(at) if self.group_archived(id) => months
+            if let Some(at) = group.archived_at.filter(|_| self.group_archived(id)) {
+                months
                     .entry(crate::plan::schema::utc_year_month(at))
                     .or_default()
                     .groups
-                    .push(id.clone()),
-                _ => continue,
+                    .push(id.clone());
             }
         }
         for month in months.values_mut() {
@@ -1605,7 +1663,7 @@ mod tests {
         let files = crate::plan::schema::render(
             db,
             &crate::plan::schema::CompletedAt::default(),
-            &crate::plan::schema::Dormant::default(),
+            &crate::plan::Dormancy::default(),
         )
         .expect("the projection must render");
         for (relative, text) in files {

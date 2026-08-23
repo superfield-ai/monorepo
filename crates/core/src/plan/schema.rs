@@ -42,7 +42,7 @@
 //! corruption, and it returns `Err`. A partial load followed by a save is how
 //! you delete a plan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -51,6 +51,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::db::Database;
 use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
 use crate::plan::yaml;
+use crate::plan::Dormancy;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, ParallelGroup};
 
 /// Version of the per-file plan format.
@@ -771,6 +772,29 @@ pub fn utc_year_month(timestamp: u64) -> (i64, u32) {
     (if month <= 2 { year + 1 } else { year }, month as u32)
 }
 
+/// `YYYY-MM`, which is how a month is written everywhere a human reads one and
+/// the spelling `archive-status --month` accepts back.
+///
+/// Here rather than in the CLI because it is the same mapping the directory
+/// names carry, and because [`month_key`] has to agree with [`archive_months`]
+/// about what a month is. Two copies in two crates is how the parse and the
+/// format drift apart.
+///
+/// [`archive_months`]: crate::plan
+pub fn month_label(key: (i64, u32)) -> String {
+    format!("{:04}-{:02}", key.0, key.1)
+}
+
+/// `YYYY-MM` back into a year and a month, or `None` for anything that is not
+/// one — the inverse of [`month_label`], and the same `1..=12` guard the load
+/// applies to an `archive/<YYYY>/<MM>` directory name.
+pub fn month_key(text: &str) -> Option<(i64, u32)> {
+    let (year, month) = text.split_once('-')?;
+    let year: i64 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    (1..=12).contains(&month).then_some((year, month))
+}
+
 /// The first second of a UTC month — the inverse of [`utc_year_month`], to the
 /// resolution an `archive/<YYYY>/<MM>` path actually carries.
 ///
@@ -915,23 +939,6 @@ pub struct CompletedAt {
     pub groups: BTreeMap<String, u64>,
 }
 
-/// The archived entities whose bodies the load did not read.
-///
-/// A load lists the archive's directory names and stops there, so what it puts
-/// in the database for a finished feature is a stub: the id, the month, and
-/// `is_done()`. That is everything the DAG asks of it and nothing a file may
-/// be written from — projecting one would replace a real record with a page of
-/// empty fields. [`render`] is therefore handed the set and skips it, which
-/// makes "an archived file is never rewritten" a property of the projection
-/// rather than a rule someone has to remember. The deletes fall out of the
-/// same fact: `Changes::between` only removes paths the baseline holds, and a
-/// file that was never read was never put there.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Dormant {
-    pub features: BTreeSet<String>,
-    pub groups: BTreeSet<String>,
-}
-
 /// Render every plan file a `Database` implies, keyed by its store-relative
 /// path.
 ///
@@ -948,7 +955,7 @@ pub struct Dormant {
 pub fn render(
     db: &Database,
     completed: &CompletedAt,
-    dormant: &Dormant,
+    dormant: &Dormancy,
 ) -> Result<BTreeMap<PathBuf, String>, String> {
     let mut out = BTreeMap::new();
     out.insert(
@@ -957,7 +964,7 @@ pub fn render(
     );
     let features: BTreeMap<&String, &Feature> = db.features.iter().collect();
     for (id, feature) in features {
-        if dormant.features.contains(id) {
+        if dormant.features.contains_key(id) {
             continue;
         }
         // Before the id becomes a path. See `validate_entity_id`: the whole
@@ -969,7 +976,7 @@ pub fn render(
     }
     let groups: BTreeMap<&String, &Group> = db.groups.iter().collect();
     for (id, group) in groups {
-        if dormant.groups.contains(id) {
+        if dormant.groups.contains_key(id) {
             continue;
         }
         validate_entity_id("group", id)?;
@@ -1308,7 +1315,7 @@ mod tests {
         }
         let completed = CompletedAt::default();
 
-        let dormant = Dormant::default();
+        let dormant = Dormancy::default();
         let first = render(&db, &completed, &dormant).unwrap();
         let second = render(&db, &completed, &dormant).unwrap();
         assert_eq!(

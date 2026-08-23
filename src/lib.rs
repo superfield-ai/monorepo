@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use forge_core::plan::schema;
 use forge_core::{
     CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group, GroupChild,
     ParallelGroup, SCHEMA_VERSION,
@@ -717,6 +718,12 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::Bump { .. }
         | Commands::BumpNow { .. }
         | Commands::ClearBumpNow { .. }
+        // `set-status` is safe to leave ungated because it is forward-only and
+        // takes only `wontfix`: an agent may drop work from the plan, never put
+        // it back. `reopen` is exactly that inverse — a decision a human made
+        // not to do something, undone — so it is gated like every other verb
+        // that returns work to the selectable set.
+        | Commands::Reopen { .. }
         | Commands::AdhocIntegrate { .. } => Some(Capability::Replan),
 
         // --- Adding work to the plan ---
@@ -747,7 +754,6 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         // reshape the plan. Exhaustiveness turns that into a compile error, so
         // the decision has to be made rather than defaulted into.
         Commands::SetStatus { .. }
-        | Commands::Reopen { .. }
         | Commands::SetBranch { .. }
         | Commands::SetCi { .. }
         | Commands::SetReview { .. }
@@ -1541,7 +1547,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // Criterion 3: an archived id answers exactly as an active one
             // does. The load left its body on disk; this is the one file that
             // reads it, and it is a no-op for everything else.
-            if let Err(why) = db.thaw("features", &id) {
+            if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
                 return false;
             }
@@ -1922,7 +1928,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // an archived group loads as a stub whose goal is empty and whose
             // child list is empty, and printing that would describe a group
             // nobody ever wrote.
-            if let Err(why) = db.thaw("groups", &id) {
+            if let Err(why) = db.thaw_group(&id) {
                 println!("{}", why);
                 return false;
             }
@@ -2277,7 +2283,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let active_groups = db.groups.keys().filter(|id| !db.group_archived(id)).count();
 
             if let Some(wanted) = &month {
-                let Some(key) = parse_month(wanted) else {
+                let Some(key) = schema::month_key(wanted) else {
                     println!("'{}' is not a month; write it as YYYY-MM.", wanted);
                     return false;
                 };
@@ -2323,7 +2329,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     .rev()
                     .map(|(key, held)| {
                         serde_json::json!({
-                            "month": month_key_label(*key),
+                            "month": schema::month_label(*key),
                             "features": held.features.len(),
                             "groups": held.groups.len(),
                         })
@@ -2350,7 +2356,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 for (key, held) in index.iter().rev() {
                     println!(
                         "  {}   {:>4} features   {:>3} groups",
-                        month_key_label(*key),
+                        schema::month_label(*key),
                         held.features.len(),
                         held.groups.len()
                     );
@@ -2458,6 +2464,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
                 return false;
             }
+            // A stub's branch name is the empty string, and git rejects that
+            // with a message about creating a worktree rather than about the
+            // record never having been read. Ask for the record.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return false;
+            }
             let f = match db.features.get(&id) {
                 Some(f) => f.clone(),
                 None => {
@@ -2491,6 +2504,14 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::FindWorktree { id } => {
+            // As in `ensure-worktree`: a stub has no branch name, and
+            // `git_worktree_list` filters empty branch names out, so an
+            // archived id would always be answered "no worktree found"
+            // whatever the truth.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return false;
+            }
             let f = match db.features.get(&id) {
                 Some(f) => f,
                 None => {
@@ -2507,6 +2528,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::CleanupWorktrees => {
+            // The whole archive, and it is the point of the command rather
+            // than an indulgence: a worktree is cleaned up when its feature is
+            // *done*, so every feature this arm exists to act on is an
+            // archived one, and the match is made on a branch name a stub does
+            // not carry. Without this, every merged feature's worktree reads
+            // as an orphan and is never removed.
+            if let Err(why) = db.thaw_all() {
+                println!("{}", why);
+                return false;
+            }
             let worktrees = forge_git::git_worktree_list();
             let mut cleaned = 0;
             for (path, branch) in &worktrees {
@@ -2535,6 +2566,12 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::WorktreeStatus => {
+            // Same reason as `cleanup-worktrees`: the id beside each worktree
+            // is found by its branch name, which a stub does not have.
+            if let Err(why) = db.thaw_all() {
+                println!("{}", why);
+                return false;
+            }
             let worktrees = forge_git::git_worktree_list();
             if worktrees.is_empty() {
                 println!("No feature worktrees.");
@@ -2680,7 +2717,8 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // asked at all. Groups are bounded by the plan's shape, not by its
             // age, which is why this is affordable and reading every archived
             // feature would not be.
-            if let Err(why) = db.thaw_groups().and_then(|()| db.thaw("features", &id)) {
+            db.thaw_groups();
+            if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
                 return false;
             }
@@ -2833,7 +2871,8 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // risk out of range for a feature whose file has all three — and
             // the groups too, because "not assigned to any group" is answered
             // by scanning every group's children and a stub group has none.
-            if let Err(why) = db.thaw_groups().and_then(|()| db.thaw("features", &id)) {
+            db.thaw_groups();
+            if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
                 return false;
             }
@@ -3669,23 +3708,13 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
     true
 }
 
-/// `YYYY-MM` for a completion timestamp — how a month is written everywhere a
-/// human reads one, and the spelling `archive-status --month` accepts back.
+/// `YYYY-MM` for a completion timestamp.
+///
+/// The mapping itself lives beside the one the archive's directory names use,
+/// so that what `archive-status --month` accepts and what the load recognises
+/// as a month cannot drift apart; see [`forge_core::plan::schema::month_label`].
 fn month_label(at: u64) -> String {
-    month_key_label(forge_core::plan::schema::utc_year_month(at))
-}
-
-fn month_key_label(key: (i64, u32)) -> String {
-    format!("{:04}-{:02}", key.0, key.1)
-}
-
-/// `YYYY-MM` back into the key [`Database::archive_index`] buckets by, or
-/// `None` for anything that is not a month.
-fn parse_month(text: &str) -> Option<(i64, u32)> {
-    let (year, month) = text.split_once('-')?;
-    let year: i64 = year.parse().ok()?;
-    let month: u32 = month.parse().ok()?;
-    (1..=12).contains(&month).then_some((year, month))
+    schema::month_label(schema::utc_year_month(at))
 }
 
 fn print_json(value: &serde_json::Value) {
@@ -3764,6 +3793,16 @@ fn ordered_root_groups(db: &Database) -> Result<Vec<String>, String> {
     for gid in &ordered_roots {
         visit(gid, &db.groups, &mut visited, &mut in_stack, &mut sorted)?;
     }
+    // And out of the walk's output as well, not just its starting points. A
+    // live group is allowed to `depends_on` a finished phase — that is the
+    // normal shape of a plan — and the walk visits a dependency before the
+    // group that names it, so filtering the roots alone puts every archived
+    // group a live one depends on straight back into the list. `show-plan`
+    // then renders it from its stub, with the id for a name and nothing for a
+    // goal, which is a placeholder printed to a human where a real phase used
+    // to be. The cycle check above still sees the whole graph, archived edges
+    // included, which is the reason this happens here and not inside `visit`.
+    sorted.retain(|id| !db.group_archived(id));
     Ok(sorted)
 }
 
@@ -4007,7 +4046,7 @@ fn run_shell(
                     println!("  check-merge-ready <id>");
                     println!("  check-group-complete <id>");
                     println!("  archive-status [--month YYYY-MM] [--json]");
-                    println!("  reopen <id>");
+                    println!("  reopen <id>   (needs replan)");
                     println!("  sync-branch <id> / run-ci <id>");
                     println!("  sync-review <id> / sync-all <id> / sync-all-features");
                     println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");

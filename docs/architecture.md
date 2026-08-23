@@ -277,6 +277,15 @@ stub in the map for each archived id — enough for `feature_deps_closed` and
 archived file opened. The commands that need the record itself — `show-feature`,
 `plan-position`, `export`, `reopen` — go back for that one file by name.
 
+Reading one back does not make it writable. A read replaces the stub with the
+real record and stops there; the file stays out of the projection and out of
+the save's baseline, so the save that follows leaves it byte for byte as it
+found it. Only a *mutation* — `reopen`, or any `set-*` aimed at an archived id
+— admits the record to the projection, which is where it is re-emitted from the
+model and where the archive move becomes a rename. Without that split an `fctl
+export` would rewrite every archived file this build's emitter did not itself
+produce, and relocate any whose `completed_at` disagreed with its directory.
+
 Every non-terminal status is **derived**, not hand-advanced. `dag::recompute_status(feature, now)` re-evaluates it from the feature's own fields, first match wins:
 
 1. `acceptance_criteria` empty and no `branch_sha` yet -> `proposed`.
@@ -425,7 +434,7 @@ Never gated: every read-only query, and everything that records what git, CI, or
 |---|---|---|
 | `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated; the problem statement may not be blank) |
 | `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)) |
-| `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed` (`merged` is refused — merged-ness is read back from git, so it would not stick) |
+| `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed` (`merged` is refused — merged-ness is read back from git, so it would not stick). Needs `replan`: `set-status` can only ever remove work from the selectable set, and this is its inverse |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
 | `set-review <id> <verdict>` | yes | Record review gate result |

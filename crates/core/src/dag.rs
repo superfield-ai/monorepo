@@ -46,10 +46,24 @@ fn direct_parent<'a>(groups: &'a HashMap<String, Group>, feature_id: &str) -> Op
 /// children at all still counts (an as-yet-empty phase is a valid bump
 /// target, same as today), which is why this filters on "has no Group
 /// children" rather than "already has a Feature child".
-fn sorted_leaf_group_ids(groups: &HashMap<String, Group>) -> Vec<&str> {
+///
+/// An archived group is not one of them, and that is why `features` is a
+/// parameter. This list is the plan's spine — it is the denominator in
+/// `plan-position`'s "#k/N" and the order `select_batch` walks — and a group
+/// that finished is not part of the shape of the work that is left. Its stub
+/// has no children, so it is always a leaf and would otherwise sit in the
+/// list forever, growing the count a human is shown with every month of
+/// history. The test is the same one `Database::group_archived` uses, both
+/// halves of it: a group that has been reopened still carries the date it was
+/// filed under, because clearing that is not what moves its file.
+fn sorted_leaf_group_ids<'a>(
+    features: &HashMap<String, Feature>,
+    groups: &'a HashMap<String, Group>,
+) -> Vec<&'a str> {
     let mut ids: Vec<&str> = groups
         .iter()
         .filter(|(_, g)| !g.children.iter().any(|c| matches!(c, GroupChild::Group(_))))
+        .filter(|(id, g)| g.archived_at.is_none() || !group_complete(features, groups, id.as_str()))
         .map(|(id, _)| id.as_str())
         .collect();
     ids.sort();
@@ -417,7 +431,7 @@ pub fn ready_ordered(
     now: u64,
 ) -> Vec<String> {
     let bumped = bumped_ready(features, history, caller, now);
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let mut scored: Vec<(String, u32)> = ready_features_for(features, groups, caller, now)
         .into_iter()
@@ -453,7 +467,7 @@ pub fn select_batch(
     max_speculative: usize,
 ) -> Vec<String> {
     let mut result = Vec::new();
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let is_spin = |fid: &str| -> bool { is_spinning(history, fid) };
 
@@ -566,7 +580,7 @@ pub fn group_position(
     let _f = features.get(feature_id)?;
     let group = direct_parent(groups, feature_id)?;
 
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let group_order = sorted_leaf_ids
         .iter()
@@ -615,7 +629,7 @@ pub fn bump_to_soonest(
         return None;
     }
 
-    let sorted_leaf_ids = sorted_leaf_group_ids(groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
     let current_group = direct_parent(groups, feature_id).map(|g| g.id.clone());
 
@@ -1073,7 +1087,7 @@ mod tests {
     fn ready_ordered_with_no_bumps_is_plan_order() {
         let (features, groups) = two_group_fixture();
         let ordered = ready_ordered(&features, &groups, &[], None, 0);
-        let sorted_leaf_ids = sorted_leaf_group_ids(&groups);
+        let sorted_leaf_ids = sorted_leaf_group_ids(&features, &groups);
         let mut expected: Vec<(String, u32)> = ready_features_for(&features, &groups, None, 0)
             .into_iter()
             .filter_map(|id| plan_score(&features, &groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
@@ -1081,6 +1095,60 @@ mod tests {
         expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let expected: Vec<String> = expected.into_iter().map(|(id, _)| id).collect();
         assert_eq!(ordered, expected);
+    }
+
+    /// The plan's spine is the *open* phases, so an archived group is not one
+    /// of them.
+    ///
+    /// Two things fall out of that and both are user-visible. `plan-position`
+    /// quotes "#k/N" over this list, so counting the archive makes the
+    /// denominator grow with every month of history and gives a finished phase
+    /// a rank ahead of every live one. And `bump_to_soonest` walks it looking
+    /// for somewhere to move a feature to, which must never be a group that
+    /// has already shipped.
+    ///
+    /// A group that has been *reopened* stays in, which is the second half of
+    /// the test: clearing the date it was filed under is not what moves its
+    /// file, so the membership test has to be completeness as well.
+    #[test]
+    fn an_archived_group_is_not_part_of_the_plans_spine() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+
+        let mut done = make_feature("finished");
+        done.status = FeatureStatus::Merged;
+        done.archived_at = Some(1_600_000_000);
+        features.insert("finished".to_string(), done);
+        features.insert("live".to_string(), make_feature("live"));
+
+        let mut old = make_group("a-old");
+        old.archived_at = Some(1_600_000_000);
+        old.children
+            .push(GroupChild::Feature("finished".to_string()));
+        groups.insert("a-old".to_string(), old);
+        let mut now = make_group("b-now");
+        now.children.push(GroupChild::Feature("live".to_string()));
+        groups.insert("b-now".to_string(), now);
+
+        assert_eq!(
+            sorted_leaf_group_ids(&features, &groups),
+            vec!["b-now"],
+            "an archived group is history, not shape"
+        );
+        let position = group_position(&features, &groups, "live").expect("live is in a group");
+        assert!(
+            position.contains("(#1/1)"),
+            "the count a human is shown must be of open phases: {}",
+            position
+        );
+
+        // Reopen the feature and the group is a phase again, date or no date.
+        features.get_mut("finished").unwrap().status = FeatureStatus::Proposed;
+        assert_eq!(
+            sorted_leaf_group_ids(&features, &groups),
+            vec!["a-old", "b-now"],
+            "a group that is no longer complete is back in the plan"
+        );
     }
 
     /// Plan order is `group_index * 10 + risk`. Held in a u8 that arithmetic
@@ -1104,7 +1172,7 @@ mod tests {
                 g
             });
         }
-        let ids = sorted_leaf_group_ids(&groups);
+        let ids = sorted_leaf_group_ids(&features, &groups);
         let s26 = plan_score(&features, &groups, &ids, "f26").unwrap();
         let s29 = plan_score(&features, &groups, &ids, "f29").unwrap();
         assert!(
