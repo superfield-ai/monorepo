@@ -37,6 +37,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The suite includes a check that the plugin's committed content
+          # still matches the version it is published under, which is a
+          # question about history — the default single-commit clone cannot
+          # answer it, and this check refuses to guess.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # --locked: a Cargo.lock drifted from Cargo.toml should fail CI, not
@@ -56,10 +62,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # This is the one job that needs history: it compares the plugin's
-          # version between two commits, and checkout's default shallow clone
-          # has only one of them.
+          # Establishing where the current version was set means reading back
+          # through that plugin.json's history. The check fails closed without
+          # it rather than reporting a green it cannot justify, so dropping
+          # this line breaks the build instead of silently disarming it.
           fetch-depth: 0
-      # On a push the range is before..after; on a pull request it is the base
-      # branch's commit. An empty base makes the check skip rather than fail.
-      - run: scripts/check-plugin-version.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
+      # Also runs as part of `cargo test --workspace`, which is the local merge
+      # gate — this job is the backstop for a merge that skipped the gates, and
+      # the only place it runs against a clone rather than a worktree.
+      - run: scripts/check-plugin-version.sh
