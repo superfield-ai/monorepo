@@ -65,8 +65,8 @@ Roughly what produced this directory, if you want to reproduce or fork it:
 > payload with nothing baked into the markup: headline counts, one tick per
 > feature clustered by group, the next feature to pick up with its acceptance
 > criteria, a hand-laid-out SVG of the group dependency DAG coloured by state,
-> the ready queue in pick order, and every group expandable down to per-feature
-> criteria and test plans. Keep expanded rows and the active filter across
+> and a features list, defaulting to whatever is in progress, where any task
+> opens a detail modal carrying its criteria, test plan, CI result and handoff. Keep expanded rows and the active filter across
 > re-renders, flash any feature whose status changed, and show whether the
 > stream is connected.
 
@@ -154,6 +154,23 @@ called it "ready" because the tool did would have hidden that.
 Groups take the most advanced state inside them, except that unspecced work
 outranks "queued": those specs need writing whether or not the group's turn has
 come.
+
+The features listing opens filtered to whatever is **in progress**; with nothing in
+progress it opens on what an agent could **start right now**, and only shows
+everything when the plan has neither. Picking a filter by hand overrides that
+for the session. There is no separate "ready" table — the one thing it carried that the listing
+did not was `fctl`'s pick order, which is now a `#n` badge on the row.
+
+**One detail view, for any task.** What used to be a fixed "Next up" card is a
+modal that opens for whatever you click: a feature row, a CI job row, or the
+next-up pointer under the stats. The next task is the first one you tend to
+want, not a different kind of thing, so it gets a `next up` pill inside the
+same view rather than a section of its own. The modal carries the problem
+statement, group and pick position, branch, dependencies, CI verdict, review,
+touchpoints, acceptance criteria, test plan and the agent handoff note — and
+for an unspecced task, it says why no agent can start it. It is a native
+`<dialog>`, so Escape, focus trapping and the backdrop come from the platform,
+and it repaints in place when a patch arrives while it is open.
 
 Risk is drawn in plain grey on purpose. It is a different axis, and giving it a
 colour would make the code ambiguous.

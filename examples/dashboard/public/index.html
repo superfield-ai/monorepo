@@ -207,6 +207,8 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .pill.st-queue{border-color:var(--s-queue-line); color:var(--s-queue-ink); background:transparent}
 .pill.wontfix{text-decoration:line-through}
 .pill.bump{border-color:var(--rule-2); color:var(--ink-2); background:transparent}
+.rank-badge{font-family:"IBM Plex Mono",monospace; font-size:10.5px; color:var(--ink-3);
+  border:1px solid var(--rule-2); border-radius:3px; padding:1px 5px; font-variant-numeric:tabular-nums}
 
 /* ---------- group listing ---------- */
 .filters{display:flex; gap:7px; flex-wrap:wrap}
@@ -256,17 +258,7 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .frow[data-done="1"] .fname{color:var(--ink-2)}
 .fprob{font-size:13px; color:var(--ink-2); margin-top:3px; overflow:hidden;
   display:-webkit-box; -webkit-line-clamp:1; line-clamp:1; -webkit-box-orient:vertical}
-.frow.open .fprob{-webkit-line-clamp:unset; line-clamp:unset; display:block}
 .fside{display:flex; align-items:center; gap:10px; padding-top:2px}
-.fdetail{display:none; margin-top:11px; padding-top:12px; border-top:1px dashed var(--rule-2)}
-.frow.open .fdetail{display:block}
-.dl{display:grid; grid-template-columns:auto 1fr; gap:6px 16px; font-size:12.5px; margin:0}
-.dl dt{font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.12em;
-  text-transform:uppercase; color:var(--ink-3); padding-top:2px; white-space:nowrap}
-.dl dd{margin:0; color:var(--ink-2); min-width:0; overflow-wrap:anywhere}
-.dl dd code{background:var(--sunk); padding:1px 5px; border-radius:2px; margin:0 5px 3px 0; display:inline-block}
-.dl dd ul{margin:0; padding-left:16px}
-.dl dd li{margin-bottom:3px}
 
 /* ---------- loop ---------- */
 .loop{border:1px solid var(--rule); border-radius:5px; background:var(--surface); padding:22px}
@@ -282,6 +274,50 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .rules p{margin:0 0 7px; max-width:80ch}
 .rules p:last-child{margin-bottom:0}
 .rules b{color:var(--ink); font-weight:600}
+
+#nextline{margin-top:16px}
+.nextptr{display:flex; align-items:center; gap:12px; flex-wrap:wrap; width:100%;
+  border:1px solid var(--rule); border-radius:5px; background:var(--surface);
+  padding:11px 16px; cursor:pointer; text-align:left; font:inherit; color:inherit;
+  transition:border-color .12s}
+.nextptr:hover{border-color:var(--ink-3)}
+.nextptr:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+.nextptr .lbl{font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.13em;
+  text-transform:uppercase; color:var(--ink-3)}
+.nextptr .who{font-family:"IBM Plex Mono",monospace; font-size:14px; font-weight:600}
+.nextptr .why{font-size:12.5px; color:var(--ink-2); margin-left:auto}
+
+dialog#detail{border:1px solid var(--rule-2); border-radius:6px; padding:0; background:var(--surface);
+  color:var(--ink); width:min(780px, calc(100% - 36px)); max-height:86vh; overflow:auto;
+  box-shadow:0 20px 60px rgba(8,11,16,.34)}
+dialog#detail::backdrop{background:rgba(8,11,16,.55)}
+.dhead{position:sticky; top:0; z-index:1; display:flex; align-items:flex-start; gap:16px;
+  padding:16px 20px; border-bottom:1px solid var(--rule); background:var(--surface-2)}
+.dhead-main{display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0}
+.dtitle{font-size:17px; font-weight:600; overflow-wrap:anywhere}
+#detail-close{margin-left:auto; flex:none; font-family:"IBM Plex Mono",monospace; font-size:11px;
+  color:var(--ink-2); background:transparent; border:1px solid var(--rule-2); border-radius:3px;
+  padding:4px 9px; cursor:pointer}
+#detail-close:hover{color:var(--ink); border-color:var(--ink-3)}
+#detail-close:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+.dbody{padding:20px}
+.dbody p.problem{margin:0 0 18px; font-size:14.5px; color:var(--ink-2); max-width:72ch}
+.dgrid{display:flex; flex-wrap:wrap; gap:14px 28px; border-top:1px solid var(--rule);
+  border-bottom:1px solid var(--rule); padding:14px 0; margin-bottom:18px}
+.dgrid .k{font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.12em;
+  text-transform:uppercase; color:var(--ink-3)}
+.dgrid .v{font-family:"IBM Plex Mono",monospace; font-size:12.5px; margin-top:3px; overflow-wrap:anywhere}
+.dsec{margin-bottom:18px}
+.dsec:last-child{margin-bottom:0}
+.dsec h4{margin:0 0 8px; font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.12em;
+  text-transform:uppercase; color:var(--ink-3); font-weight:500}
+.dsec ol,.dsec ul{margin:0; padding-left:20px; color:var(--ink-2); font-size:13.5px}
+.dsec li{margin-bottom:5px; max-width:78ch}
+.dsec .note-body{font-size:13.5px; color:var(--ink-2); max-width:78ch}
+.dsec code{background:var(--sunk); padding:1px 5px; border-radius:2px; margin:0 5px 3px 0;
+  display:inline-block; font-size:11.5px}
+tr.clickable{cursor:pointer}
+tr.clickable:focus-visible{outline:2px solid var(--accent); outline-offset:-2px}
 
 footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   font-family:"IBM Plex Mono",monospace; font-size:11.5px; color:var(--ink-3);
@@ -316,6 +352,7 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
 </header>
 
 <div class="stats" id="stats"></div>
+<div id="nextline"></div>
 
 <div class="ledger">
   <div class="ledger-rail" id="rail"></div>
@@ -330,14 +367,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
 
 <section>
   <div class="shead">
-    <h2>Next up</h2>
-    <span class="note">fctl select-next → the head of the pick order</span>
-  </div>
-  <div id="next"></div>
-</section>
-
-<section>
-  <div class="shead">
     <h2>Dependency graph</h2>
     <div class="filters" id="dag-toggle">
       <button data-v="groups" aria-pressed="true">groups</button>
@@ -348,19 +377,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <svg id="dag" viewBox="0 0 1224 400" role="img" aria-label="Dependency graph, coloured by completion state."></svg>
     <figcaption id="dag-caption"></figcaption>
   </figure>
-</section>
-
-<section>
-  <div class="shead">
-    <h2>Ready now</h2>
-    <span class="note" id="ready-note"></span>
-  </div>
-  <div class="qwrap">
-    <table>
-      <thead><tr><th></th><th>Feature</th><th>Group</th><th>Status</th><th>Risk</th><th>Problem</th></tr></thead>
-      <tbody id="queue"></tbody>
-    </table>
-  </div>
 </section>
 
 <section>
@@ -385,11 +401,13 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
 
 <section>
   <div class="shead">
-    <h2>Every group</h2>
+    <h2>Features</h2>
     <div class="filters" id="filters"></div>
   </div>
   <p style="margin:-6px 0 20px;font-size:13.5px;color:var(--ink-2);max-width:76ch">
-    Click any feature to see its dependencies, branch, touchpoints, acceptance criteria and test plan.
+    Filtered to what is being worked, or to what an agent could start if nothing is. <code>#n</code> is the
+    position in <code>fctl</code>'s pick order. Click any feature for its dependencies, branch, touchpoints,
+    acceptance criteria and test plan.
   </p>
   <div id="groups"></div>
 </section>
@@ -428,6 +446,18 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
 </footer>
 
 </div>
+
+<dialog id="detail" aria-labelledby="detail-title">
+  <div class="dhead">
+    <div class="dhead-main">
+      <span class="dtitle mono" id="detail-title"></span>
+      <span id="detail-pills"></span>
+    </div>
+    <button id="detail-close" aria-label="Close">esc ✕</button>
+  </div>
+  <div class="dbody" id="detail-body"></div>
+</dialog>
+
 <script id="plan-bootstrap" type="application/json">__PLAN_BOOTSTRAP__</script>
 <script src="/app.js"></script>
 </body>

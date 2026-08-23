@@ -84,9 +84,19 @@ const EDGES = {
 };
 
 let data = null, prev = null;
-const openRows = new Set();
 let filter = "all";
+let filterExplicit = false;
 let dagView = "groups";
+
+/* Open on what someone is actually doing. If nothing is in progress, open on
+   what an agent could start right now. Only fall back to everything when the
+   plan has neither. A filter the reader picks themselves always wins. */
+function defaultFilter(d) {
+  const all = Object.values(d.features);
+  if (all.some((f) => stateOf(f) === "prog")) return "prog";
+  if (all.some((f) => stateOf(f) === "wait")) return "wait";
+  return "all";
+}
 let lastPush = 0;
 
 /* ------------------------------------------------------------------ pieces */
@@ -137,38 +147,90 @@ function renderRail(d) {
     .join("");
 }
 
-function renderNext(d) {
+/* One detail view for every task. It was the "Next up" card; the next task is
+   just the first one you tend to want, not a different kind of thing. */
+let detailId = null;
+const dlg = () => $("detail");
+
+function openDetail(id) {
+  if (!data?.features[id]) return;
+  detailId = id;
+  paintDetail();
+  if (!dlg().open) dlg().showModal();
+}
+function closeDetail() {
+  detailId = null;
+  if (dlg().open) dlg().close();
+}
+
+function paintDetail() {
+  const f = data?.features[detailId];
+  if (!f) return closeDetail();
+  const st = stateOf(f);
+  const g = data.groups.find((x) => x.id === f.group);
+  const isNext = data.next?.id === f.id;
+  const ci = f.ci;
+
+  $("detail-title").textContent = f.id;
+  $("detail-pills").innerHTML = [
+    `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>`,
+    isNext ? '<span class="pill st-wait">next up</span>' : "",
+    f.bumped ? '<span class="pill bump">bumped</span>' : "",
+    f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : "",
+  ].join(" ");
+
+  const cell = (k, v) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`;
+  const codes = (xs) => (xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join("") : "—");
+  const list = (xs) => (xs.length ? `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : null);
+
+  const ciCell = !ci.ran
+    ? '<span style="color:var(--s-queue-ink)">never run</span>'
+    : `<span style="color:var(--s-${ciState(ci) === "done" ? "done" : "block"})">${
+        ciState(ci) === "done" ? "passed" : ci.stale ? "stale" : "failed"
+      }</span> · ${ci.passed} passed${ci.failed ? ` / ${ci.failed} failed` : ""} · ${esc((ci.headSha ?? "").slice(0, 7))}`;
+
+  $("detail-body").innerHTML = `
+    <p class="problem">${esc(f.problem)}</p>
+    <div class="dgrid">
+      ${cell("Group", g ? esc(shortName(g)) : "—")}
+      ${cell("Risk", `${f.risk}/10`)}
+      ${cell("Branch", esc(f.branch))}
+      ${cell("Depends on", codes(f.deps))}
+      ${cell("CI", ciCell)}
+      ${cell("Review", esc(String(ci.review).toLowerCase()))}
+      ${cell("Mergeable", ci.mergeable ? "yes" : "no")}
+      ${f.claimed ? cell("Claimed by", esc(f.claimed)) : ""}
+      ${f.rank !== null && f.rank !== undefined ? cell("Pick order", `#${f.rank + 1}`) : ""}
+      ${isNext && data.next.pos ? cell("Position", `${data.next.pos} of ${data.next.posOf} in group`) : ""}
+    </div>
+    ${
+      st === "block"
+        ? `<div class="dsec"><h4>Needs a human</h4><div class="note-body">No acceptance criteria and no
+             test plan, so there is nothing for an agent to build against or verify. Writing them is a spec
+             act, which the plan withholds behind <code>FORGECTL_CAPS=replan</code>.</div></div>`
+        : ""
+    }
+    <div class="dsec"><h4>Touchpoints</h4><div class="note-body">${codes(f.touch)}</div></div>
+    ${list(f.criteria) ? `<div class="dsec"><h4>Acceptance criteria — ${f.criteria.length}</h4><ol>${f.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ol></div>` : ""}
+    ${list(f.testPlan) ? `<div class="dsec"><h4>Test plan — ${f.testPlan.length}</h4><ol>${f.testPlan.map((c) => `<li>${esc(c)}</li>`).join("")}</ol></div>` : ""}
+    ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""}`;
+}
+
+/* The one thing the old section did that the listing does not: name the head
+   of the pick order. Kept as a line that opens the same detail view. */
+function renderNextPointer(d) {
   const n = d.next;
   if (!n || !d.features[n.id]) {
-    $("next").innerHTML = `<div class="grp"><div class="grp-goal">Nothing is ready to pick up — every unblocked feature is done or claimed.</div></div>`;
+    $("nextline").innerHTML = "";
     return;
   }
   const f = d.features[n.id];
-  const g = d.groups.find((x) => x.id === n.groupId);
-  const st = stateOf(f);
-  $("next").innerHTML = `<div class="next" style="color:var(--s-${st === "wait" ? "wait-ink" : st});">
-    <div class="next-top" style="background:${TONE[st].fill}">
-      <span class="next-id">${esc(f.id)}</span>
-      <span class="pill st-${st}">${LABEL[f.status]}</span>
-      ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
-      <span class="mono" style="font-size:12px;color:var(--ink-2)">risk ${f.risk}${
-        g ? ` · ${esc(shortName(g))}, position ${n.pos} of ${n.posOf}` : ""
-      }</span>
-    </div>
-    <div class="next-body">
-      <p>${esc(f.problem)}</p>
-      <div class="next-meta">
-        <div class="nm"><div class="k">Branch</div><div class="v">${esc(f.branch)}</div></div>
-        <div class="nm"><div class="k">Deps closed</div><div class="v" style="color:var(--s-${n.depsClosed ? "done" : "block"})">${n.depsClosed ? "yes" : "no"}</div></div>
-        <div class="nm"><div class="k">Blocked by</div><div class="v">${n.blocked.length ? esc(n.blocked.join(", ")) : "—"}</div></div>
-        <div class="nm"><div class="k">Touchpoints</div><div class="v">${f.touch.length ? esc(f.touch.join(" · ")) : "—"}</div></div>
-      </div>
-      <div class="crit">
-        <div class="k">Acceptance criteria — ${f.criteria.length}</div>
-        <ol>${f.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>
-      </div>
-    </div>
-  </div>`;
+  $("nextline").innerHTML = `<button class="nextptr" data-open="${esc(n.id)}">
+    <span class="lbl">next up</span>
+    <span class="who" style="color:var(--s-${stateOf(f) === "wait" ? "wait-ink" : stateOf(f)})">${esc(n.id)}</span>
+    <span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span>
+    <span class="why">risk ${f.risk}${n.pos ? ` · position ${n.pos} of ${n.posOf} in its group` : ""} — open detail</span>
+  </button>`;
 }
 
 /* Transitive downstream: every group that cannot start until `id` completes. */
@@ -432,7 +494,7 @@ function renderCi(d) {
     ? jobs.map((x) => {
         const ci = x.ci, st = ciState(ci);
         const verdict = st === "done" ? "passed" : ci.stale ? "stale" : "failed";
-        return `<tr>
+        return `<tr class="clickable" tabindex="0" data-open="${esc(x.id)}">
         <td class="fid">${esc(x.id)}</td>
         <td class="mono" style="font-size:12px;color:var(--ink-2)">${esc((ci.headSha ?? "").slice(0, 7))}</td>
         <td><span class="pill st-${st}">${verdict}</span>${ci.behind ? ' <span class="pill st-block">behind trunk</span>' : ""}</td>
@@ -445,54 +507,23 @@ function renderCi(d) {
     : `<tr><td colspan="7" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`;
 }
 
-function renderQueue(d) {
-  $("ready-note").textContent = `${d.readyOrder.length} features, in the order fctl would hand them out`;
-  const byId = new Map(d.groups.map((g) => [g.id, g]));
-  $("queue").innerHTML = d.readyOrder
-    .map((id, i) => {
-      const f = d.features[id];
-      if (!f) return "";
-      const g = byId.get(f.group);
-      return `<tr>
-      <td class="rank">${i + 1}</td>
-      <td class="fid">${esc(id)}${f.bumped ? ' <span class="pill bump">bumped</span>' : ""}</td>
-      <td class="mono" style="font-size:12px;color:var(--ink-2);white-space:nowrap">${g ? esc(shortName(g)) : "—"}</td>
-      <td><span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span></td>
-      <td>${riskCell(f.risk)}</td>
-      <td class="prob">${esc(f.problem.split(/(?<=\.)\s/)[0])}</td>
-    </tr>`;
-    })
-    .join("");
-}
-
 function featureRow(d, id) {
   const f = d.features[id];
   const done = DONE(f.status) ? 1 : 0;
   const st = stateOf(f);
   const changed = prev && prev.features[id] && prev.features[id].status !== f.status;
-  const list = (xs) => (xs.length ? `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "—");
-  const codes = (xs) => (xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join("") : "—");
-  return `<div class="frow${openRows.has(id) ? " open" : ""}${changed ? " flash" : ""}" role="button" tabindex="0"
+  return `<div class="frow${changed ? " flash" : ""}" role="button" tabindex="0"
      data-id="${esc(id)}" data-state="${st}" data-done="${done}" data-risk="${f.risk}">
     <div class="gly st-${st}">${GLYPH[st]}</div>
     <div class="fmain">
       <div class="ftop">
         <span class="fname">${esc(id)}</span>
+        ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in fctl's pick order">#${f.rank + 1}</span>` : ""}
         <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>
         ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
         ${f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : ""}
       </div>
       <div class="fprob">${esc(f.problem)}</div>
-      <div class="fdetail">
-        <dl class="dl">
-          <dt>Depends on</dt><dd>${codes(f.deps)}</dd>
-          <dt>Branch</dt><dd>${codes([f.branch])}</dd>
-          <dt>Touchpoints</dt><dd>${codes(f.touch)}</dd>
-          <dt>Criteria</dt><dd>${list(f.criteria)}</dd>
-          <dt>Test plan</dt><dd>${list(f.testPlan)}</dd>
-          ${f.claimed ? `<dt>Claimed by</dt><dd>${esc(f.claimed)}</dd>` : ""}
-        </dl>
-      </div>
     </div>
     <div class="fside">${riskCell(f.risk)}</div>
   </div>`;
@@ -571,10 +602,11 @@ function render(next) {
   renderBanner(data.meta);
   renderStats(data);
   renderRail(data);
-  renderNext(data);
+  renderNextPointer(data);
+  if (detailId) paintDetail();
   renderDag(data);
-  renderQueue(data);
   renderCi(data);
+  if (!filterExplicit) filter = defaultFilter(data);
   renderFilters(data);
   renderGroups(data);
   applyFilter();
@@ -584,19 +616,31 @@ function render(next) {
 
 /* ------------------------------------------------------------ interaction */
 
-$("groups").addEventListener("click", (e) => {
-  const row = e.target.closest(".frow");
-  if (!row) return;
-  row.classList.toggle("open");
-  row.classList.contains("open") ? openRows.add(row.dataset.id) : openRows.delete(row.dataset.id);
-});
-$("groups").addEventListener("keydown", (e) => {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  const row = e.target.closest(".frow");
-  if (!row) return;
-  e.preventDefault();
-  row.click();
-});
+/* Anything that names a task opens the detail view: feature rows, CI job rows
+   and the next-up pointer. */
+function wireOpeners(root) {
+  root.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-open], .frow");
+    if (!el) return;
+    openDetail(el.dataset.open ?? el.dataset.id);
+  });
+  root.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const el = e.target.closest("[data-open], .frow");
+    if (!el) return;
+    e.preventDefault();
+    openDetail(el.dataset.open ?? el.dataset.id);
+  });
+}
+wireOpeners($("groups"));
+wireOpeners($("ci-jobs"));
+wireOpeners($("nextline"));
+
+$("detail-close").addEventListener("click", closeDetail);
+dlg().addEventListener("close", () => { detailId = null; });
+// Clicking the backdrop lands on the dialog element itself, not its content.
+dlg().addEventListener("click", (e) => { if (e.target === dlg()) closeDetail(); });
+
 $("dag-toggle").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
@@ -608,6 +652,7 @@ $("filters").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
   filter = b.dataset.f;
+  filterExplicit = true;
   [...e.currentTarget.children].forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   applyFilter();
 });
