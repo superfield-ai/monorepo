@@ -168,13 +168,15 @@ function paintDetail() {
   if (!f) return closeDetail();
   const st = stateOf(f);
   const g = data.groups.find((x) => x.id === f.group);
-  const isNext = data.next?.id === f.id;
+  // Calling a task "next up" while somebody is working it is the same
+  // confusion the activity panel exists to remove.
+  const isNext = data.next?.id === f.id && st !== "prog";
   const ci = f.ci;
 
   $("detail-title").textContent = f.id;
   $("detail-pills").innerHTML = [
     `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>`,
-    isNext ? '<span class="pill st-wait">next up</span>' : "",
+    isNext ? '<span class="pill st-wait">next pick</span>' : "",
     f.bumped ? '<span class="pill bump">bumped</span>' : "",
     f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : "",
   ].join(" ");
@@ -216,21 +218,49 @@ function paintDetail() {
     ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""}`;
 }
 
-/* The one thing the old section did that the listing does not: name the head
-   of the pick order. Kept as a line that opens the same detail view. */
-function renderNextPointer(d) {
-  const n = d.next;
-  if (!n || !d.features[n.id]) {
-    $("nextline").innerHTML = "";
+/* What is actually happening, which is usually several things at once. fctl's
+   NEXT names a single pick, and on a plan with five workers running that reads
+   as if one task were up next when five are already underway — so this panel
+   shows the work in flight and only falls back to a single next pick when
+   there genuinely is none. */
+function renderActivity(d) {
+  const running = Object.values(d.features)
+    .filter((f) => stateOf(f) === "prog")
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const next = d.next && d.features[d.next.id] ? d.features[d.next.id] : null;
+
+  const card = (f, solo) => `<button class="actcard${solo ? " solo" : ""}" data-open="${esc(f.id)}">
+      <span class="who">${esc(f.id)}</span>
+      <span class="meta">${f.claimed ? esc(f.claimed) + " · " : ""}risk ${f.risk}${
+        f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""
+      }</span>
+    </button>`;
+
+  if (running.length) {
+    // fctl handing back a task that is already claimed is worth saying plainly.
+    const clash = next && stateOf(next) === "prog";
+    $("activity").innerHTML = `
+      <div class="act-head">
+        <span class="lbl">in progress · <b>${running.length}</b></span>
+        <span class="act-note">${
+          clash
+            ? `<code>fctl select-next</code> currently returns <code>${esc(next.id)}</code>, which is already claimed`
+            : next
+              ? `next unclaimed pick is <code>${esc(next.id)}</code>`
+              : ""
+        }</span>
+      </div>
+      <div class="act-grid">${running.map((f) => card(f, false)).join("")}</div>`;
     return;
   }
-  const f = d.features[n.id];
-  $("nextline").innerHTML = `<button class="nextptr" data-open="${esc(n.id)}">
-    <span class="lbl">next up</span>
-    <span class="who" style="color:var(--s-${stateOf(f) === "wait" ? "wait-ink" : stateOf(f)})">${esc(n.id)}</span>
-    <span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span>
-    <span class="why">risk ${f.risk}${n.pos ? ` · position ${n.pos} of ${n.posOf} in its group` : ""} — open detail</span>
-  </button>`;
+
+  if (next) {
+    $("activity").innerHTML = `
+      <div class="act-head"><span class="lbl">nothing in progress · next to pick up</span></div>
+      <div class="act-grid">${card(next, true)}</div>`;
+    return;
+  }
+  $("activity").innerHTML = "";
 }
 
 /* Transitive downstream: every group that cannot start until `id` completes. */
@@ -602,7 +632,7 @@ function render(next) {
   renderBanner(data.meta);
   renderStats(data);
   renderRail(data);
-  renderNextPointer(data);
+  renderActivity(data);
   if (detailId) paintDetail();
   renderDag(data);
   renderCi(data);
@@ -634,7 +664,7 @@ function wireOpeners(root) {
 }
 wireOpeners($("groups"));
 wireOpeners($("ci-jobs"));
-wireOpeners($("nextline"));
+wireOpeners($("activity"));
 
 $("detail-close").addEventListener("click", closeDetail);
 dlg().addEventListener("close", () => { detailId = null; });

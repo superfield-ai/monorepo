@@ -161,11 +161,19 @@ everything when the plan has neither. Picking a filter by hand overrides that
 for the session. There is no separate "ready" table — the one thing it carried that the listing
 did not was `fctl`'s pick order, which is now a `#n` badge on the row.
 
+**What is in flight, not what is "next".** `fctl show-plan` names a single NEXT,
+which reads as "one thing is up next" on a plan where five workers are already
+running — and on this plan its pick is itself already claimed. So the panel
+under the stats lists everything actually in progress, with its claimant, and
+falls back to a single next pick only when nothing is running at all. When
+`select-next` returns a task somebody already holds, it says so rather than
+presenting it as available.
+
 **One detail view, for any task.** What used to be a fixed "Next up" card is a
-modal that opens for whatever you click: a feature row, a CI job row, or the
-next-up pointer under the stats. The next task is the first one you tend to
-want, not a different kind of thing, so it gets a `next up` pill inside the
-same view rather than a section of its own. The modal carries the problem
+modal that opens for whatever you click: a feature row, a CI job row, or a card
+in the activity panel. The next task is the first one you tend to
+want, not a different kind of thing, so it gets a `next pick` pill inside the
+same view rather than a section of its own — and never while it is being worked. The modal carries the problem
 statement, group and pick position, branch, dependencies, CI verdict, review,
 touchpoints, acceptance criteria, test plan and the agent handoff note — and
 for an unspecced task, it says why no agent can start it. It is a native
