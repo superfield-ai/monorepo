@@ -6589,10 +6589,16 @@ steps:
         // Announce this agent, then refuse to finish until the other two have
         // announced themselves. The wait is bounded only so that a broken run
         // fails rather than hanging: at the bound the vendor exits non-zero,
-        // its step does not complete, and the assertion below says so.
+        // its step does not complete, and the assertion below says so. Two
+        // minutes of it, matching the plan store's `RENDEZVOUS_TIMEOUT`,
+        // because a bound that gates the assertion is a clock by another name
+        // unless it is far past anything a working run can need — ten seconds
+        // is not, on a runner busy enough to leave three freshly spawned
+        // shells unscheduled, and this test exists because the last clock in
+        // it went red for load rather than for a defect.
         let barrier = format!(
             "set -e; : > {dir}/$$; \
-             for _ in $(seq 1 1000); do \
+             for _ in $(seq 1 12000); do \
                  [ \"$(ls {dir} | wc -l)\" -ge 3 ] && exec echo done; \
                  sleep 0.01; \
              done; \

@@ -2161,6 +2161,70 @@ fn temporary_for(path: &Path) -> Result<PathBuf, String> {
     )))
 }
 
+/// Whether the process `pid` names still exists.
+///
+/// Asked of the pid inside a staged temporary's name, so that a leftover from
+/// a save that was killed mid-publish is not read for ever as "somebody is
+/// publishing right now". `/proc` answers it without a `libc` dependency,
+/// which is how `crates/supervisor` asks the same kind of question. Where
+/// `/proc` is not mounted the answer is that the process is alive, because
+/// that is the conservative direction: believing a dead writer is alive costs
+/// a bounded wait, and believing a live one is dead costs a lost entry.
+fn process_is_alive(pid: u32) -> bool {
+    if !Path::new("/proc/self").exists() {
+        return true;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// The staged temporaries beside `path` that a live process has written and
+/// not yet renamed into place or thrown away.
+///
+/// This is what makes "is anybody in the middle of publishing this file?"
+/// answerable across processes without a lock: [`temporary_for`] puts the
+/// writer's pid in the name, and the name exists for exactly the span between
+/// that writer staging its bytes and disposing of them. A caller that finds
+/// none knows that every rename still to come will be decided by a
+/// compare-and-swap against what the file holds *now* — see
+/// [`sidecar::publish`], which is the one caller and the reason this is here
+/// rather than a duration.
+///
+/// A name that cannot be read as one of ours is skipped rather than counted:
+/// the directory belongs to the user as much as to us, and a stray dotfile
+/// they left is not a publish in flight.
+fn stages_in_flight(path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Vec::new();
+    };
+    let prefix = format!(".{name}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            // `.<target>.<pid>.<counter>.tmp`, taken apart from the right
+            // because the target's own name has dots in it.
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                return false;
+            };
+            let Some(rest) = rest.strip_suffix(".tmp") else {
+                return false;
+            };
+            let Some((pid, _counter)) = rest.rsplit_once('.') else {
+                return false;
+            };
+            pid.parse::<u32>().is_ok_and(process_is_alive)
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
 /// How many times one save rebuilds its commit on a branch tip that somebody
 /// else moved first, before it gives up and says so. See [`commit`].
 ///
@@ -2785,6 +2849,20 @@ pub(crate) const TEST_PAUSE: &str = "FORGECTL_TEST_PAUSE";
 /// replaced.
 #[cfg(test)]
 pub(crate) const RENDEZVOUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Where the rendezvous socket for the store at `store` lives.
+///
+/// The parent binds this path and the child dials it, and the whole handshake
+/// rests on the two of them naming the same file. Derived in one place so that
+/// agreement is structural rather than a pair of string literals that happen
+/// to match: if they ever drifted apart there would be no compile error and no
+/// useful failure, only a child dialling a socket nobody is listening on and a
+/// parent waiting out its bound for a child that has already arrived
+/// somewhere else.
+#[cfg(test)]
+pub(crate) fn rendezvous_path(store: &Path) -> PathBuf {
+    store.with_extension("rendezvous")
+}
 
 /// Stop here until whoever is listening on `rendezvous` lets go.
 ///
@@ -6722,6 +6800,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A staged temporary is how one process tells the others that it is
+    /// part-way through publishing, so [`stages_in_flight`] has to see a live
+    /// writer's and be unmoved by anything else.
+    ///
+    /// [`sidecar::publish`] reads that answer as "no rename still to come was
+    /// decided before mine landed", and the two directions of a wrong answer
+    /// cost different things. Missing a live writer costs a lost entry, which
+    /// is the defect the sidecar compare-and-swap exists for. Counting a dead
+    /// one costs a wait, every save, for as long as the leftover sits there —
+    /// which is why a save killed between staging and renaming must not be
+    /// able to slow the store down for ever.
+    #[test]
+    fn only_a_live_writers_staged_temporary_counts_as_one_in_flight() {
+        let root = save_scratch("stages-in-flight");
+        let target = root.join("derived.json");
+        std::fs::write(&target, "{}\n").unwrap();
+        assert!(
+            stages_in_flight(&target).is_empty(),
+            "nobody has staged anything, so nobody is publishing"
+        );
+
+        let ours = temporary_for(&target).unwrap();
+        std::fs::write(&ours, "{}").unwrap();
+        assert_eq!(
+            stages_in_flight(&target),
+            vec![ours.clone()],
+            "a temporary this process staged is a publish in flight"
+        );
+
+        // A stage for a different file is a different file's business, even
+        // though it sits in the same directory.
+        let other = root.join("local.json");
+        let theirs = temporary_for(&other).unwrap();
+        std::fs::write(&theirs, "{}").unwrap();
+        assert_eq!(
+            stages_in_flight(&target),
+            vec![ours.clone()],
+            "local.json's writer says nothing about derived.json"
+        );
+        assert_eq!(stages_in_flight(&other), vec![theirs]);
+
+        std::fs::remove_file(&ours).unwrap();
+        // Names in the shape of a stage that are not one: the store directory
+        // belongs to whoever is standing in it, and an editor's leavings must
+        // not read as a writer.
+        for stray in [
+            ".derived.json.tmp",
+            ".derived.json.swp",
+            ".derived.json.mine.0.tmp",
+        ] {
+            std::fs::write(root.join(stray), "").unwrap();
+        }
+        assert!(
+            stages_in_flight(&target).is_empty(),
+            "only a name carrying a pid is a stage of ours"
+        );
+
+        // The one that would otherwise never clear. No pid is ever this high —
+        // Linux caps it far below — so the leftover is unmistakably a dead
+        // process's. Asked only where `/proc` can answer; where it cannot,
+        // `process_is_alive` says yes on purpose and the wait is bounded
+        // instead.
+        std::fs::write(root.join(".derived.json.4294967295.0.tmp"), "").unwrap();
+        if Path::new("/proc/self").exists() {
+            assert!(
+                stages_in_flight(&target).is_empty(),
+                "a stage abandoned by a dead process must not hold up every later save"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Two processes, two different features, one sidecar file.
     ///
     /// `workctl loop` holds a `Database` for minutes while its own `fctl`
@@ -7044,6 +7195,11 @@ mod tests {
     /// this end. Nothing in that ordering is a duration. The only duration
     /// left anywhere near it is [`RENDEZVOUS_TIMEOUT`], which turns a child
     /// that never arrives into a named failure instead of a hung suite.
+    ///
+    /// It is not, and must not become, a barrier that decides the ordering by
+    /// itself: [`Rendezvous::wait_for`] tells the parent that the child is in
+    /// the window, and it is the parent's own work between that and
+    /// [`Rendezvous::release`] that makes the interleaving the test is about.
     struct Rendezvous {
         path: PathBuf,
         /// Children as they turn up, one per connection. `accept` has no
@@ -7057,12 +7213,40 @@ mod tests {
         holding: Vec<std::os::unix::net::UnixStream>,
     }
 
+    /// How often a wait for children looks up from the arrivals channel to
+    /// ask whether one of them has died rather than arrived.
+    ///
+    /// No ordering is timed by this: it is the granularity of a liveness
+    /// check, so shrinking it only makes a failure quicker to notice and
+    /// growing it only makes one slower. A child that arrives still wakes the
+    /// wait immediately, because arrivals come through the channel and not
+    /// through this poll.
+    const LIVENESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// Whatever a child wrote to its pipes, for a failure message about it.
+    ///
+    /// Only for a child that has already exited: the pipes are read to the
+    /// end, which would otherwise block until it did.
+    fn what_it_printed(child: &mut std::process::Child) -> String {
+        use std::io::Read;
+
+        let mut said = String::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            let _ = pipe.read_to_string(&mut said);
+        }
+        let mut complained = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut complained);
+        }
+        format!("stdout:\n{said}\nstderr:\n{complained}")
+    }
+
     impl Rendezvous {
         /// Open a rendezvous beside `store`. It has to exist before the first
         /// child is spawned, because connecting to it is how a child says it
         /// has arrived.
         fn beside(store: &Path) -> Self {
-            let path = store.with_extension("rendezvous");
+            let path = rendezvous_path(store);
             let _ = std::fs::remove_file(&path);
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap_or_else(|e| {
                 panic!("the rendezvous socket {} must bind: {e}", path.display())
@@ -7101,27 +7285,76 @@ mod tests {
             format!("{tag}:{}", self.path.display())
         }
 
-        /// Block until `count` children are waiting here, and hold every one
-        /// of them.
-        fn wait_for(&mut self, count: usize) {
+        /// Block until every one of `children` is waiting here, and hold them
+        /// all.
+        ///
+        /// The children are named rather than counted because a child that
+        /// will never arrive is the one thing this wait cannot distinguish
+        /// from a child that has not arrived yet, and it is not a rare
+        /// accident: rename one of these tests and its `--exact` filter
+        /// matches nothing, so the re-entry runs zero tests and exits 0
+        /// without a word. Counting, the parent would sit out
+        /// [`RENDEZVOUS_TIMEOUT`] and then blame the socket; holding the
+        /// children, it can see the exit, say which child it was, and show
+        /// what the child printed. Every one of these tests takes
+        /// [`lock_process_env`], so the bounds do not overlap — ten of them
+        /// waiting out two minutes each is twenty minutes added to the
+        /// `cargo test --workspace` that is this project's CI command.
+        ///
+        /// A child that has arrived is blocked on a read it cannot finish
+        /// until [`Rendezvous::release`], so it cannot exit. Any child that
+        /// has exited while this is waiting is therefore a child that never
+        /// got here.
+        fn wait_for<N: std::fmt::Display>(&mut self, children: &mut [(N, std::process::Child)]) {
+            let count = children.len();
+            let deadline = std::time::Instant::now() + RENDEZVOUS_TIMEOUT;
             while self.holding.len() < count {
-                let arrived = self
-                    .arrivals
-                    .recv_timeout(RENDEZVOUS_TIMEOUT)
-                    .unwrap_or_else(|_| {
-                        panic!(
+                match self.arrivals.recv_timeout(LIVENESS_INTERVAL) {
+                    Ok(arrived) => self
+                        .holding
+                        .push(arrived.expect("the rendezvous must be able to accept a connection")),
+                    // The accept loop has ended, so no further child can ever
+                    // be admitted and waiting out the bound would only delay
+                    // the same failure. This is its own message because it has
+                    // its own cause — a `wait_for` after a `release`, or an
+                    // `accept` that failed — and reporting it as a timeout
+                    // would name a duration that never elapsed.
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!(
+                        "the rendezvous at {} stopped listening with only {} of {count} \
+                         processes here",
+                        self.path.display(),
+                        self.holding.len()
+                    ),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        for (name, child) in children.iter_mut() {
+                            let Ok(Some(status)) = child.try_wait() else {
+                                continue;
+                            };
+                            panic!(
+                                "{name} exited {status} without reaching {}\n{}",
+                                self.path.display(),
+                                what_it_printed(child)
+                            );
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
                             "only {} of {count} processes reached {} within \
                              {RENDEZVOUS_TIMEOUT:?}",
                             self.holding.len(),
                             self.path.display()
-                        )
-                    })
-                    .expect("the rendezvous must be able to accept a connection");
-                self.holding.push(arrived);
+                        );
+                    }
+                }
             }
         }
 
-        /// Let everybody waiting here go, at the same moment.
+        /// Let everybody waiting here go, at the same moment, and end the
+        /// rendezvous.
+        ///
+        /// The listener stops too, so nothing can arrive afterwards: a
+        /// [`Rendezvous::wait_for`] called after this one would report that
+        /// the far end has gone rather than wait for a child that can no
+        /// longer be accepted.
         fn release(&mut self) {
             assert!(
                 !self.holding.is_empty(),
@@ -7129,7 +7362,7 @@ mod tests {
                 self.path.display()
             );
             for mut held in std::mem::take(&mut self.holding) {
-                // The byte says go; dropping the socket immediately afterwards
+                // Writing says go; dropping the socket immediately afterwards
                 // says the same thing to a child that has not read it yet, and
                 // a child treats either as its release.
                 let _ = held.write_all(b"go");
@@ -7163,7 +7396,7 @@ mod tests {
     /// their own statements — after loading and mutating, before saving —
     /// rather than inside one of the windows [`pause_for_tests`] names.
     fn wait_to_be_released(store: &Path) {
-        block_until_released(&store.with_extension("rendezvous"));
+        block_until_released(&rendezvous_path(store));
     }
 
     /// The environment variable that turns a re-run of this test binary into
@@ -7240,7 +7473,7 @@ mod tests {
             children.push((id, child));
         }
 
-        rendezvous.wait_for(ids.len());
+        rendezvous.wait_for(&mut children);
         rendezvous.release();
 
         for (id, child) in children {
@@ -7888,17 +8121,20 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let child = race_child(
-            &exe,
-            "plan::tests::a_failed_save_does_not_delete_a_file_another_process_committed",
-            OVERTAKEN_SAVE,
-            &store,
-            &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
-        );
+        let mut children = [(
+            "the losing save",
+            race_child(
+                &exe,
+                "plan::tests::a_failed_save_does_not_delete_a_file_another_process_committed",
+                OVERTAKEN_SAVE,
+                &store,
+                &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
+            ),
+        )];
 
         // Arriving means the child's inspection is behind it, its projection
         // is on the disk, and its commit has not started.
-        rendezvous.wait_for(1);
+        rendezvous.wait_for(&mut children);
 
         let written = store.join("features/dup.yaml");
         let theirs = std::fs::read_to_string(&written)
@@ -7907,6 +8143,7 @@ mod tests {
         another_process_commits(&store, "features/dup.yaml", Some(&theirs));
         rendezvous.release();
 
+        let [(_, child)] = children;
         let out = child.wait_with_output().expect("a child must be waitable");
         allow_commits_again(&store);
         assert!(
@@ -8048,14 +8285,17 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let child = race_child(
-            &exe,
-            "plan::tests::a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing",
-            LATE_CONTENTION,
-            &store,
-            &rendezvous.pause(PAUSE_BEFORE_WRITING),
-        );
-        rendezvous.wait_for(1);
+        let mut children = [(
+            "the overtaken save",
+            race_child(
+                &exe,
+                "plan::tests::a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing",
+                LATE_CONTENTION,
+                &store,
+                &rendezvous.pause(PAUSE_BEFORE_WRITING),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
 
         // The winner: a separate load, so it is not sharing one in-memory
         // Database with anybody, and a full save that commits.
@@ -8070,6 +8310,7 @@ mod tests {
             .expect("the winner's save is uncontended and must land");
         rendezvous.release();
 
+        let [(_, child)] = children;
         expect_child_to_pass(child, "the overtaken save did not refuse");
 
         let on_disk = std::fs::read_to_string(store.join("features/x.yaml"))
@@ -8157,14 +8398,17 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let child = race_child(
-            &exe,
-            "plan::tests::a_derived_entry_written_during_a_merge_survives_it",
-            DERIVED_RACE,
-            &store,
-            &rendezvous.pause(&format!("{PAUSE_INSIDE_SIDECAR}-derived.json")),
-        );
-        rendezvous.wait_for(1);
+        let mut children = [(
+            "the child merging derived.json",
+            race_child(
+                &exe,
+                "plan::tests::a_derived_entry_written_during_a_merge_survives_it",
+                DERIVED_RACE,
+                &store,
+                &rendezvous.pause(&format!("{PAUSE_INSIDE_SIDECAR}-derived.json")),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
 
         let mut other = Database::load(&store).expect("the second writer must load the store");
         other
@@ -8177,6 +8421,7 @@ mod tests {
             .expect("the second writer's sidecar save must land");
         rendezvous.release();
 
+        let [(_, child)] = children;
         expect_child_to_pass(child, "the child's sidecar save failed");
 
         let back = Database::load(&store).expect("the store must load");
@@ -8228,14 +8473,17 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let child = race_child(
-            &exe,
-            "plan::tests::a_local_entry_written_during_a_merge_survives_it",
-            LOCAL_RACE,
-            &store,
-            &rendezvous.pause(&format!("{PAUSE_INSIDE_SIDECAR}-local.json")),
-        );
-        rendezvous.wait_for(1);
+        let mut children = [(
+            "the child merging local.json",
+            race_child(
+                &exe,
+                "plan::tests::a_local_entry_written_during_a_merge_survives_it",
+                LOCAL_RACE,
+                &store,
+                &rendezvous.pause(&format!("{PAUSE_INSIDE_SIDECAR}-local.json")),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
 
         let mut other = Database::load(&store).expect("the second writer must load the store");
         other.remediation_attempts.insert("other".to_string(), 3);
@@ -8244,6 +8492,7 @@ mod tests {
             .expect("the second writer's sidecar save must land");
         rendezvous.release();
 
+        let [(_, child)] = children;
         expect_child_to_pass(child, "the child's sidecar save failed");
 
         let back = Database::load(&store).expect("the store must load");
@@ -8383,7 +8632,7 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let children: Vec<(String, std::process::Child)> = ids
+        let mut children: Vec<(String, std::process::Child)> = ids
             .iter()
             .map(|id| {
                 let child = std::process::Command::new(&exe)
@@ -8403,7 +8652,7 @@ mod tests {
             })
             .collect();
 
-        rendezvous.wait_for(ids.len());
+        rendezvous.wait_for(&mut children);
         rendezvous.release();
 
         for (id, child) in children {
@@ -8581,7 +8830,7 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let children: Vec<(String, std::process::Child)> = ["one", "two"]
+        let mut children: Vec<(String, std::process::Child)> = ["one", "two"]
             .iter()
             .map(|name| {
                 (
@@ -8595,7 +8844,7 @@ mod tests {
                 )
             })
             .collect();
-        rendezvous.wait_for(children.len());
+        rendezvous.wait_for(&mut children);
         rendezvous.release();
         let codes = collect_codes(children);
 
@@ -8682,7 +8931,7 @@ mod tests {
         let values: Vec<String> = (1..=5).map(|n| format!("handoff-{n}")).collect();
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let children: Vec<(String, std::process::Child)> = values
+        let mut children: Vec<(String, std::process::Child)> = values
             .iter()
             .map(|value| {
                 (
@@ -8696,7 +8945,7 @@ mod tests {
                 )
             })
             .collect();
-        rendezvous.wait_for(children.len());
+        rendezvous.wait_for(&mut children);
         rendezvous.release();
         let codes = collect_codes(children);
 
@@ -8772,7 +9021,7 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let children: Vec<(String, std::process::Child)> = (1..=4)
+        let mut children: Vec<(String, std::process::Child)> = (1..=4)
             .map(|n| {
                 let name = format!("adder-{n}");
                 let child = fan_out_child(
@@ -8784,7 +9033,7 @@ mod tests {
                 (name, child)
             })
             .collect();
-        rendezvous.wait_for(children.len());
+        rendezvous.wait_for(&mut children);
         rendezvous.release();
         let codes = collect_codes(children);
 
@@ -8858,7 +9107,7 @@ mod tests {
         let values: Vec<String> = (1..=4).map(|n| format!("said-{n}")).collect();
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let children: Vec<(String, std::process::Child)> = values
+        let mut children: Vec<(String, std::process::Child)> = values
             .iter()
             .map(|value| {
                 (
@@ -8872,7 +9121,7 @@ mod tests {
                 )
             })
             .collect();
-        rendezvous.wait_for(children.len());
+        rendezvous.wait_for(&mut children);
         rendezvous.release();
         let codes = collect_codes(children);
 
@@ -8974,14 +9223,17 @@ mod tests {
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let child = race_child(
-            &exe,
-            "plan::tests::a_commit_on_our_entity_while_we_commit_refuses_us_rather_than_being_replaced",
-            LATE_COMMIT,
-            &store,
-            &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
-        );
-        rendezvous.wait_for(1);
+        let mut children = [(
+            "the overtaken save",
+            race_child(
+                &exe,
+                "plan::tests::a_commit_on_our_entity_while_we_commit_refuses_us_rather_than_being_replaced",
+                LATE_COMMIT,
+                &store,
+                &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
 
         let mut winner = Database::load(&store).expect("the winner must load the store");
         winner
@@ -8993,6 +9245,7 @@ mod tests {
             .expect("the winner's save is uncontended and must land");
         rendezvous.release();
 
+        let [(_, child)] = children;
         expect_child_to_pass(child, "the overtaken save did not refuse");
 
         let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))

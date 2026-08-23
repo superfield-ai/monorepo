@@ -270,21 +270,6 @@ mod tests {
         assert_eq!(spawn_count(), before);
     }
 
-    /// `-C <dir>` is not enough on its own, and the environment that proves it
-    /// is the one a git hook hands us.
-    ///
-    /// `GIT_DIR` and friends override `-C`, so a forgectl mutation run from a
-    /// `post-commit` hook, a `git rebase -x` or a `git bisect run` used to
-    /// stage and commit the *plan store's* files into the **code**
-    /// repository — leaving that repo with a commit named after an fctl
-    /// command and a plan path it believed it tracked and could not find, and
-    /// leaving the plan store's own change written but never committed. Exit
-    /// code 0, no diagnostic.
-    ///
-    /// The assertion is deliberately about `--absolute-git-dir` rather than
-    /// about any forgectl behaviour: it is the shortest question that has a
-    /// different answer before and after, and it is the exact question every
-    /// other call in this module implicitly asks.
     /// The repository variables this test sets, removed again however the
     /// test ends.
     struct InheritedEnv([&'static str; 3]);
@@ -307,6 +292,21 @@ mod tests {
         }
     }
 
+    /// `-C <dir>` is not enough on its own, and the environment that proves it
+    /// is the one a git hook hands us.
+    ///
+    /// `GIT_DIR` and friends override `-C`, so a forgectl mutation run from a
+    /// `post-commit` hook, a `git rebase -x` or a `git bisect run` used to
+    /// stage and commit the *plan store's* files into the **code**
+    /// repository — leaving that repo with a commit named after an fctl
+    /// command and a plan path it believed it tracked and could not find, and
+    /// leaving the plan store's own change written but never committed. Exit
+    /// code 0, no diagnostic.
+    ///
+    /// The assertion is deliberately about `--absolute-git-dir` rather than
+    /// about any forgectl behaviour: it is the shortest question that has a
+    /// different answer before and after, and it is the exact question every
+    /// other call in this module implicitly asks.
     #[test]
     fn an_inherited_git_dir_cannot_redirect_a_call() {
         let _guard = crate::plan::test_support::lock_process_env();
