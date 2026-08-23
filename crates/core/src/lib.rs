@@ -2,6 +2,7 @@ mod conditions;
 pub mod config;
 mod dag;
 mod db;
+pub mod exit;
 mod model;
 pub mod plan;
 mod types;

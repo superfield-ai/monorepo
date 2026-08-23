@@ -395,13 +395,16 @@ fn reopening_a_wontfix_feature_puts_it_back_in_the_active_set() {
 
     // Reopening something that never left is refused rather than quietly
     // doing nothing, because "reopen" on an open feature is a mistake about
-    // which feature was meant.
-    let again = ok_replan(&store, &["reopen", "dropped"]);
-    assert!(
-        again.contains("already in the active set"),
-        "got:\n{}",
-        again
+    // which feature was meant — and the refusal is in the exit code as well as
+    // in the sentence, so a script that reopens by id learns about its typo.
+    let again = fctl_replan(&store, &["reopen", "dropped"]);
+    assert_eq!(
+        again.status.code(),
+        Some(6),
+        "a refusal is exit 6, not success"
     );
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(said.contains("already in the active set"), "got:\n{}", said);
 
     let _ = std::fs::remove_dir_all(&root);
 }

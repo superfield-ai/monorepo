@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use forge_core::exit::CommandOutcome;
 use forge_core::{
     Budget, Database, Feature, FeatureStatus, FeedbackOutcome, FlowBranch, FlowExpect, FlowStep,
     PromptDelivery, SpinCheckConfig, StartOptions, VendorOutput, VersionOrigin, VersionStatus,
@@ -463,7 +464,7 @@ enum SupervisorCommands {
 
 // --- Command execution ---
 
-fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool {
+fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> CommandOutcome {
     match command {
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
@@ -549,13 +550,12 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> bool
                 ],
                 ..Default::default()
             };
-            run_supervised(config, db_path, dry_run);
-            false
+            run_supervised(config, db_path, dry_run)
         }
     }
 }
 
-fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
+fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome {
     match command {
         VendorCommands::Register {
             id,
@@ -585,11 +585,11 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                         db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field)
                             .unwrap();
                     }
-                    true
+                    CommandOutcome::changed()
                 }
                 Err(e) => {
                     println!("Error: {}", e);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -608,14 +608,14 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                     println!("             {}\n", p.note);
                 }
                 println!("Install one with: workctl vendor preset <id>");
-                return false;
+                return CommandOutcome::ok();
             };
             let Some(preset) = forge_agent::presets::find(&id) else {
                 println!(
                     "Unknown preset: {}. Run `workctl vendor preset` to list them.",
                     id
                 );
-                return false;
+                return CommandOutcome::refused();
             };
             let target = as_id.unwrap_or_else(|| preset.id.to_string());
             match db.vendor_register(
@@ -648,11 +648,11 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                         "\n  Verify with: workctl vendor invoke {} --prompt 'say hello'",
                         target
                     );
-                    true
+                    CommandOutcome::changed()
                 }
                 Err(e) => {
                     println!("Error: {}", e);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -665,7 +665,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                     println!("{}: {} {}", v.id, v.binary, v.args.join(" "));
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         VendorCommands::Show { id } => {
@@ -689,19 +689,22 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                         }
                     );
                 }
-                None => println!("Vendor not found: {}", id),
+                None => {
+                    println!("Vendor not found: {}", id);
+                    return CommandOutcome::refused();
+                }
             }
-            false
+            CommandOutcome::ok()
         }
 
         VendorCommands::Delete { id } => match db.vendor_delete(&id) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -712,7 +715,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
         } => {
             let Some(vendor) = db.vendor_get(&id) else {
                 println!("Vendor not found: {}", id);
-                return false;
+                return CommandOutcome::refused();
             };
             let redact_names = db.sandbox.env.clone();
             println!("Invoking {} ...", vendor.binary);
@@ -733,7 +736,7 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> bool {
                 }
                 Err(e) => println!("Error: {}", e),
             }
-            false
+            CommandOutcome::failed()
         }
     }
 }
@@ -895,7 +898,12 @@ fn apply_rewrite_if_configured(
                     } else {
                         println!("Applied to flow {} as version {} (live).", target, v);
                     }
-                    let _ = db.save(db_path);
+                    // The new version exists only in memory until this lands,
+                    // and the lines just printed say otherwise.
+                    if let Err(e) = db.save(db_path) {
+                        eprintln!("Failed to save flow {}: {}", target, e);
+                        eprintln!("Version {} is NOT on disk.", v);
+                    }
                 }
                 Err(e) => println!("Error applying to {}: {}", target, e),
             }
@@ -907,14 +915,14 @@ fn apply_rewrite_if_configured(
     }
 }
 
-fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> bool {
+fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> CommandOutcome {
     match command {
         FlowCommands::Register { id, file } => {
             let yaml = match std::fs::read_to_string(&file) {
                 Ok(content) => content,
                 Err(e) => {
                     println!("Error reading {}: {}", file.display(), e);
-                    return false;
+                    return CommandOutcome::failed();
                 }
             };
             match forge_flow::parse_flow_yaml(&yaml) {
@@ -922,11 +930,11 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                     let steps = flow.steps.into_iter().map(convert_step).collect();
                     db.register_flow(&id, &flow.name, flow.vendor, &yaml, steps);
                     println!("Registered flow: {}", id);
-                    true
+                    CommandOutcome::changed()
                 }
                 Err(e) => {
                     println!("Error: {}", e);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -945,7 +953,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                     );
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         FlowCommands::Show { id } => {
@@ -974,7 +982,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                 }
                 None => println!("Flow not found: {}", id),
             }
-            false
+            CommandOutcome::ok()
         }
 
         FlowCommands::Prompt { id, vendor } => {
@@ -983,9 +991,12 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                     let resolved = resolve_for_display(db, db_path, &id, p, vendor.as_deref());
                     println!("{}", resolved);
                 }
-                Err(e) => println!("Error: {}", e),
+                Err(e) => {
+                    println!("Error: {}", e);
+                    return CommandOutcome::failed();
+                }
             }
-            false
+            CommandOutcome::ok()
         }
 
         FlowCommands::Start { id, vendor, start } => {
@@ -1003,11 +1014,11 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                     println!("=== Step: {} ===", step);
                     println!("{}", prompt);
                     println!("\n(Agent: reply with the response to advance)");
-                    true
+                    CommandOutcome::changed()
                 }
                 Err(e) => {
                     println!("Error: {}", e);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1023,7 +1034,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                 println!("=== Next step: {} ===", next);
                 println!("{}", prompt);
                 println!("\n(Agent: reply with the response to advance)");
-                true
+                CommandOutcome::changed()
             }
             Ok(None) => {
                 println!("Flow complete. Variables:");
@@ -1037,11 +1048,11 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                     println!("  {}={}", k, v);
                 }
                 apply_rewrite_if_configured(db, db_path, &id, VersionOrigin::Human);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1073,11 +1084,11 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
         } => match db.flow_record_feedback(&id, outcome.into(), &note, by.as_deref()) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1099,28 +1110,28 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> boo
                 }
                 None => println!("Flow not found: {}", id),
             }
-            false
+            CommandOutcome::ok()
         }
 
         FlowCommands::Approve { id, version } => match db.flow_promote(&id, version) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
         FlowCommands::Rollback { id, version } => match db.flow_rollback(&id, version) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
     }
@@ -1192,14 +1203,19 @@ fn print_completion(db: &Database, exec_id: &str) {
     }
 }
 
-fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions) -> bool {
+fn run_flow_auto(
+    db: &mut Database,
+    db_path: &Path,
+    id: &str,
+    opts: &AutoOptions,
+) -> CommandOutcome {
     let vendor_id = opts.vendor_id;
     if db.vendor_get(vendor_id).is_none() {
         println!(
             "Vendor not found: {}. Run `workctl vendor list`.",
             vendor_id
         );
-        return false;
+        return CommandOutcome::refused();
     }
 
     // `id` is either an existing execution to resume or a flow to start.
@@ -1215,7 +1231,7 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
             }
             Err(e) => {
                 println!("Error: {}", e);
-                return false;
+                return CommandOutcome::refused();
             }
         }
     };
@@ -1249,18 +1265,29 @@ fn run_flow_auto(db: &mut Database, db_path: &Path, id: &str, opts: &AutoOptions
                     vendor_id: vendor_id.to_string(),
                 },
             );
-            true
+            CommandOutcome::changed()
         }
         // A reply the step can't use (bad JSON, etc.) is reported but not
         // treated as a run that made it anywhere — matches the pre-refactor
         // contract of `run_flow_auto`, which is what this dispatches to now.
+        // What has changed is that it no longer exits 0: the flow did not get
+        // where it was sent, and a harness driving `workctl flow auto` had no
+        // way to tell that from a completed run.
         Err(flow_engine::RunError::CouldNotAdvance(msg)) => {
-            println!("{}", msg);
-            false
+            eprintln!("{}", msg);
+            CommandOutcome::failed()
         }
         Err(flow_engine::RunError::Other(msg)) => {
-            println!("{}", msg);
-            true
+            eprintln!("{}", msg);
+            CommandOutcome::failed().and_changed()
+        }
+        // The engine already tried to save and could not, so this must not be
+        // reported as dirty: asking for one more save here would print a
+        // second failure for the same lost write. The code it carries is the
+        // store's own verdict on whether retrying is the fix.
+        Err(e @ flow_engine::RunError::NotSaved { .. }) => {
+            eprintln!("{}", e);
+            CommandOutcome::with_code(e.exit_code())
         }
     }
 }
@@ -1275,7 +1302,7 @@ fn run_flow_auto_with_feature(
     exec_id: &str,
     opts: &AutoOptions,
     feature: &Feature,
-) -> bool {
+) -> CommandOutcome {
     let vendor_id = opts.vendor_id;
     let max_steps = opts.max_steps;
     let verbose = opts.verbose;
@@ -1327,12 +1354,12 @@ fn run_flow_auto_with_feature(
                 Ok(resolved) => resolved,
                 Err(e) => {
                     println!("Error: {}", e);
-                    return true;
+                    return CommandOutcome::changed();
                 }
             },
             Err(e) => {
                 println!("Error: {}", e);
-                return true;
+                return CommandOutcome::changed();
             }
         };
         // Bind the forge's decision into the prompt before the agent sees it.
@@ -1343,7 +1370,7 @@ fn run_flow_auto_with_feature(
             Ok(p) => p,
             Err(e) => {
                 println!("Error: {}", e);
-                return false;
+                return CommandOutcome::failed();
             }
         };
 
@@ -1371,7 +1398,7 @@ fn run_flow_auto_with_feature(
                     exec_id, step_name
                 );
                 println!("  workctl flow auto {} --vendor {}", exec_id, vendor_id);
-                return true;
+                return CommandOutcome::changed();
             }
         };
         if run.timed_out {
@@ -1380,7 +1407,7 @@ fn run_flow_auto_with_feature(
                 "Resume with: workctl flow auto {} --vendor {}",
                 exec_id, vendor_id
             );
-            return true;
+            return CommandOutcome::changed();
         }
 
         // Redact before printing or persisting: the execution log keeps replies
@@ -1407,21 +1434,29 @@ fn run_flow_auto_with_feature(
                 println!("Could not advance: {}", e);
                 println!("The vendor's reply may not match what the step expects (e.g. non-JSON");
                 println!("for an `expect: json` step). Inspect it with --verbose.");
+                // The spend this step cost is recorded whether or not it
+                // advanced, so the save still matters — and if it did not
+                // land, the store's own code outranks the advance failure,
+                // because retrying is the fix for one and not the other.
                 if let Err(e) = db.save(db_path) {
                     eprintln!("Failed to save: {}", e);
+                    return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
                 }
-                return false;
+                return CommandOutcome::failed();
             }
         }
 
-        // Persist after each step so an interrupted run stays resumable.
+        // Persist after each step so an interrupted run stays resumable — and
+        // stop when it is not, rather than paying for another step whose
+        // record will not survive either.
         if let Err(e) = db.save(db_path) {
             eprintln!("Failed to save: {}", e);
+            return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
         }
     }
 
     print_completion(db, exec_id);
-    true
+    CommandOutcome::changed()
 }
 
 // --- Work: the forge/harness bridge ---
@@ -2957,7 +2992,11 @@ fn run_batch(
     }
     let redact_names = db.sandbox.env.clone();
     if let Err(e) = db.save(db_path) {
-        eprintln!("Failed to save: {}", e);
+        eprintln!(
+            "Failed to save: {} — this round's claims are in memory only, so another \
+             loop may pick the same features up",
+            e
+        );
     }
 
     println!(
@@ -3123,9 +3162,11 @@ fn run_batch(
 /// The harness never decides readiness — it asks, and `forgectl merge-feature`
 /// re-checks for itself, so neither a harness bug nor an agent's claims can
 /// produce a merge the forge would refuse.
-/// Returns false if the merge was attempted and failed, so the caller can stop
-/// retrying: a feature the forge calls ready stays ready, and a merge that keeps
-/// failing would otherwise be attempted every iteration.
+/// Returns false if the merge was attempted and did not happen, so the caller
+/// can stop retrying: a feature the forge calls ready stays ready, and a merge
+/// that keeps failing would otherwise be attempted every iteration. "Did not
+/// happen" now includes a forge that refused, which used to come back as
+/// success and put the id straight back in the queue for the next iteration.
 fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> bool {
     let blockers = db.check_merge_ready(id);
     if !blockers.is_empty() {
@@ -3143,7 +3184,9 @@ fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> b
             true
         }
         Err(e) => {
-            println!("[loop] merge failed for {}: {}", id, e);
+            // stderr, because this line is the loop giving up on a feature and
+            // the surrounding `[loop]` chatter is not.
+            eprintln!("[loop] {} was not merged: {}", id, e);
             false
         }
     }
@@ -3153,14 +3196,42 @@ fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> b
 ///
 /// The forge owns merging: it re-checks readiness itself, so a harness bug
 /// cannot talk it into merging something that is not ready.
+///
+/// **Two checks, not one.** The status is the contract — `merge-feature` exits
+/// [`EXIT_REFUSED`] when it will not merge and [`EXIT_FAILED`] when the merge
+/// itself broke. The announcement on stdout is checked as well, and that is
+/// belt and braces on purpose: `--forge` names *a* binary, not this build, so
+/// an older `forgectl` on `PATH` — one that still reports a refusal as exit 0
+/// — must not be able to talk this loop into recording a merge that never
+/// happened. That is exactly the shape this whole check is here to stop, and
+/// it is not hypothetical: the previous version of this function trusted the
+/// status alone, so `"slugify: NOT ready — checks-not-green"` came back as
+/// `Ok` and the loop reloaded the plan as though a merge had landed.
 fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String, String> {
     let out = std::process::Command::new(forge)
         .args(["merge-feature", feature_id, "--db"])
         .arg(db_path)
         .output()
         .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        // The reason goes to stderr, but an older forge put it on stdout, and
+        // "the merge failed" with nothing after it is not a report.
+        let why = if stderr.is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr
+        };
+        return Err(format!("exit {}: {}", out.status.code().unwrap_or(-1), why));
+    }
+    if !announces_a_merge(&stdout, feature_id) {
+        return Err(format!(
+            "{} exited 0 without reporting a merge of {}. Its output was: {}",
+            forge,
+            feature_id,
+            stdout.trim()
+        ));
     }
     // The branch is gone; its worktree would otherwise linger, and a stale
     // worktree makes the next ensure-worktree for that id ambiguous.
@@ -3168,7 +3239,19 @@ fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String
         .args(["cleanup-worktrees", "--db"])
         .arg(db_path)
         .output();
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(stdout)
+}
+
+/// Whether `merge-feature`'s output actually claims the merge happened.
+///
+/// It prints `Merged <id> (<branch>) into <trunk>. Branch deleted.` and prints
+/// that line only after `git merge` returned successfully. Matching the line
+/// rather than the whole blob keeps a refusal that merely *mentions* the word
+/// from passing: `"<id>: NOT ready — ..."` does not start with `Merged`.
+fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
+    stdout
+        .lines()
+        .any(|line| line.starts_with("Merged ") && line.contains(feature_id))
 }
 
 /// Ask the forge to create the feature's worktree if needed, and report its path.
@@ -3260,17 +3343,17 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
 /// forge derives state from git and CI — deterministic checks — so a model
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
-fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
+fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> CommandOutcome {
     if db.vendor_get(&args.vendor).is_none() {
         println!(
             "Vendor not found: {}. Run `workctl vendor list`.",
             args.vendor
         );
-        return false;
+        return CommandOutcome::refused();
     }
     if db.flow_get(&args.flow).is_none() {
         println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
-        return false;
+        return CommandOutcome::refused();
     }
 
     // Selection: explicit feature, else ask the forge.
@@ -3278,7 +3361,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
         Some(id) => {
             if !db.features.contains_key(&id) {
                 println!("Feature not found: {}", id);
-                return false;
+                return CommandOutcome::refused();
             }
             id
         }
@@ -3287,7 +3370,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
             None => {
                 println!("The forge has nothing ready to work on.");
                 println!("Try `forgectl idle-work` to see what would unblock it.");
-                return false;
+                return CommandOutcome::ok();
             }
         },
     };
@@ -3316,13 +3399,13 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
                     Ok(p) => println!("{}", p),
                     Err(e) => {
                         println!("Error: {}", e);
-                        return false;
+                        return CommandOutcome::failed();
                     }
                 }
             }
             None => println!("(flow has no steps)"),
         }
-        return false;
+        return CommandOutcome::ok();
     }
 
     // Claim and persist immediately, before the agent runs: a second
@@ -3331,7 +3414,14 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     // selection reads the file. This is the same window `select-next --claim`
     // closes for forgectl's own CLI, just from the harness side.
     claim_feature(db, &feature_id, &caller_identity(), now_secs());
-    let _ = db.save(db_path);
+    if let Err(e) = db.save(db_path) {
+        // Discarding this used to make the comment above a wish: the claim
+        // closes the window only if it is on disk, so a save that failed left
+        // two processes free to pick the same feature while this one carried
+        // on as though it had reserved it.
+        eprintln!("Could not claim {}: {}", feature_id, e);
+        return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
+    }
     // Re-read: claiming may have advanced status to in-progress, and the
     // agent's prompt context (`{{feature.status}}`) should see that, not the
     // stale snapshot taken before the claim.
@@ -3348,7 +3438,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
             }
             Err(e) => {
                 println!("Could not prepare a worktree for {}: {}", feature.id, e);
-                return false;
+                return CommandOutcome::failed();
             }
         }
     } else {
@@ -3370,7 +3460,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
         }
         Err(e) => {
             println!("Error: {}", e);
-            return false;
+            return CommandOutcome::failed();
         }
     };
 
@@ -3390,9 +3480,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
     );
 
     if args.sync {
-        forge_sync(db, db_path, &args.forge, &feature.id);
-        // The forge owns the file now; saving our copy would undo its work.
-        return false;
+        let synced = forge_sync(db, db_path, &args.forge, &feature.id);
+        // The forge owns the file now; saving our copy would undo its work, so
+        // this returns clean whatever happened — but it still carries both
+        // verdicts, because a run that broke and then synced cleanly is not a
+        // run that worked.
+        return CommandOutcome::with_code(completed.then(synced).exit_code());
     }
 
     completed
@@ -3404,7 +3497,14 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> bool {
 /// the forge to observe reality rather than asserting anything itself. The
 /// reload matters — the forge rewrites the DB file, so a later save of our
 /// in-memory copy would undo it.
-fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) {
+/// Re-derive one feature's state from git and CI, by asking the forge.
+///
+/// Reports whether the refresh actually happened. The answer used to go
+/// nowhere — a `sync-all` that exited non-zero was printed and the function
+/// returned `()` — which mattered most in the loop, where the very next thing
+/// it does is decide whether to merge, on a picture of the world it has just
+/// failed to refresh.
+fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> CommandOutcome {
     println!("\n=== forge sync: {} ===", feature_id);
     let status = std::process::Command::new(forge)
         .args(["sync-all", feature_id, "--db"])
@@ -3417,11 +3517,28 @@ fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) 
                 if let Some(f) = db.features.get(feature_id) {
                     println!("now: status={} ci_green={}", f.status, f.ci_checks_green);
                 }
+                CommandOutcome::ok()
             }
-            Err(e) => eprintln!("Warning: could not reload after sync: {}", e),
+            Err(e) => {
+                // The forge wrote the store and this process cannot read what
+                // it wrote, so every decision after this one is made against a
+                // snapshot the forge has already superseded.
+                eprintln!("Could not reload after sync: {}", e);
+                CommandOutcome::failed()
+            }
         },
-        Ok(s) => println!("Forge sync exited with {}", s.code().unwrap_or(-1)),
-        Err(e) => println!("Could not run {}: {}", forge, e),
+        Ok(s) => {
+            eprintln!(
+                "Forge sync of {} exited with {}",
+                feature_id,
+                s.code().unwrap_or(-1)
+            );
+            CommandOutcome::failed()
+        }
+        Err(e) => {
+            eprintln!("Could not run {}: {}", forge, e);
+            CommandOutcome::failed()
+        }
     }
 }
 
@@ -3475,18 +3592,18 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 /// feature stalls: selected again and again with nothing the forge can observe
 /// having changed. Without that last check the loop would happily burn tokens
 /// re-attempting an impossible feature forever.
-fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
+fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome {
     let args_ref = &args;
     if db.vendor_get(&args.vendor).is_none() {
         println!(
             "Vendor not found: {}. Run `workctl vendor list`.",
             args.vendor
         );
-        return false;
+        return CommandOutcome::refused();
     }
     if db.flow_get(&args.flow).is_none() {
         println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
-        return false;
+        return CommandOutcome::refused();
     }
 
     let mut stalls: HashMap<String, u32> = HashMap::new();
@@ -3559,7 +3676,12 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
             for id in &batch {
                 claim_feature(db, id, &caller, now);
             }
-            let _ = db.save(db_path);
+            if let Err(e) = db.save(db_path) {
+                // As in `run_work`: unclaimed features are features a second
+                // `workctl loop --parallel` will pick up underneath this one.
+                eprintln!("Could not claim this round's batch: {}", e);
+                return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
+            }
         }
 
         // Report them once rather than every iteration: with --merge they are
@@ -3610,15 +3732,25 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
 
         run_batch(db, db_path, args_ref, &batch);
 
-        // Re-observe reality for everything worked this round.
+        // Re-observe reality for everything worked this round. A feature whose
+        // refresh failed is not merged on this pass: `check_merge_ready` would
+        // be answering from the state this loop already knows is stale, and a
+        // "ready" derived from it is the harness certifying its own guess.
+        let mut stale: HashSet<String> = HashSet::new();
         for id in &batch {
-            forge_sync(db, db_path, &args.forge, id);
+            if !forge_sync(db, db_path, &args.forge, id).succeeded() {
+                eprintln!(
+                    "[loop] {}: not merging on a state that would not refresh",
+                    id
+                );
+                stale.insert(id.clone());
+            }
         }
 
         // Merge only what the forge certifies — the harness never second-guesses
         // that verdict, and never merges on the agent's say-so.
         if args.merge {
-            for id in &batch {
+            for id in batch.iter().filter(|id| !stale.contains(*id)) {
                 if !merge_if_ready(db, db_path, &args.forge, id) {
                     println!("[loop] giving up on {}: it is ready but will not merge", id);
                     skip.insert(id.clone());
@@ -3655,8 +3787,13 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> bool {
             skip.iter().cloned().collect::<Vec<_>>().join(", ")
         );
         println!("Inspect with: forgectl check-merge-ready <id>");
+        // Non-zero, because the loop was asked to drive these to a merge and
+        // stopped trying. A feature merely waiting on a gate is not in here:
+        // `skip` only collects the ones whose agent run failed, whose merge
+        // failed, or that hit --max-stalls without moving.
+        return CommandOutcome::failed();
     }
-    false
+    CommandOutcome::ok()
 }
 
 // --- Feature context interpolation ---
@@ -3964,7 +4101,11 @@ fn terminate_group(pid: u32) -> bool {
 }
 
 /// Supervise the forge auto-loop, pointing it at the same DB file workctl uses.
-fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path, dry_run: bool) {
+fn run_supervised(
+    mut config: forge_supervisor::SupervisorConfig,
+    db_path: &Path,
+    dry_run: bool,
+) -> CommandOutcome {
     config.vendor_args.push("--db".to_string());
     config.vendor_args.push(db_path.display().to_string());
 
@@ -3985,7 +4126,7 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
 
     if dry_run {
         println!("(dry run — not spawning)");
-        return;
+        return CommandOutcome::ok();
     }
 
     let pid_path = pid_file_path(db_path);
@@ -4055,17 +4196,29 @@ fn run_supervised(mut config: forge_supervisor::SupervisorConfig, db_path: &Path
 
     let _ = std::fs::remove_file(&pid_path);
 
+    // A supervisor that ran out of restarts and one that finished the work are
+    // the two answers this command exists to give, and until now both of them
+    // were exit 0 — so whatever runs `workctl run` learned nothing from it.
     match result {
-        Ok(forge_supervisor::SupervisorOutcome::Completed) => println!("\nForge run complete."),
-        Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) => println!(
-            "\nForge failed {} times in a row; supervisor stopped.",
-            restarts + 1
-        ),
-        Err(e) => println!("\nSupervisor error: {}", e),
+        Ok(forge_supervisor::SupervisorOutcome::Completed) => {
+            println!("\nForge run complete.");
+            CommandOutcome::ok()
+        }
+        Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) => {
+            eprintln!(
+                "\nForge failed {} times in a row; supervisor stopped.",
+                restarts + 1
+            );
+            CommandOutcome::failed()
+        }
+        Err(e) => {
+            eprintln!("\nSupervisor error: {}", e);
+            CommandOutcome::failed()
+        }
     }
 }
 
-fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
+fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcome {
     match command {
         SandboxCommands::Set {
             image,
@@ -4084,7 +4237,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
                     "The host's value is forwarded at run time, so the secret is never stored."
                 );
                 println!("To set a literal value anyway: --arg=-e --arg={}", bad);
-                return false;
+                return CommandOutcome::refused();
             }
             let candidate = forge_core::SandboxConfig {
                 image,
@@ -4107,7 +4260,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
                 );
                 println!("Either drop the --env, or say --network bridge and accept that the");
                 println!("agent can then reach the whole network with that credential.");
-                return false;
+                return CommandOutcome::refused();
             }
             db.sandbox = candidate;
             println!("Sandbox image: {}", db.sandbox.image);
@@ -4122,14 +4275,14 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
             }
             println!("\nThe image must contain the agent CLI. See docker/agent.Dockerfile");
             println!("for a reference image; you are expected to supply your own.");
-            true
+            CommandOutcome::changed()
         }
 
         SandboxCommands::Show { workdir } => {
             if !db.sandbox.is_configured() {
                 println!("No sandbox configured. Agents refuse to run without --no-sandbox.");
                 println!("Set one up: workctl sandbox set --image <image-with-the-agent-cli>");
-                return false;
+                return CommandOutcome::ok();
             }
             println!("Image:       {}", db.sandbox.image);
             println!("Confinement: {}", sandbox_summary(&db.sandbox));
@@ -4151,18 +4304,18 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> bool {
                     Err(e) => println!("\nCannot expand for {}: {}", dir.display(), e),
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         SandboxCommands::Clear => {
             db.sandbox = forge_core::SandboxConfig::default();
             println!("Sandbox cleared. Agents now refuse to run without --no-sandbox.");
-            true
+            CommandOutcome::changed()
         }
     }
 }
 
-fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
+fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> CommandOutcome {
     let pid_path = pid_file_path(db_path);
     let pids = read_pid_file(&pid_path);
 
@@ -4205,13 +4358,13 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
                     }
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         SupervisorCommands::Stop => {
             let Some(pids) = pids else {
                 println!("No supervisor running (no {}).", pid_path.display());
-                return false;
+                return CommandOutcome::ok();
             };
             if !process_matches(pids.supervisor, pids.supervisor_started.as_deref()) {
                 if process_alive(pids.supervisor) {
@@ -4225,7 +4378,7 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
                     println!("No supervisor running; removing stale PID file.");
                 }
                 let _ = std::fs::remove_file(&pid_path);
-                return false;
+                return CommandOutcome::ok();
             }
             // Stop the forge first so killing the supervisor cannot orphan it.
             // Its whole process group, not just its own pid: forge-supervisor
@@ -4252,7 +4405,7 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> bool {
             } else {
                 println!("Failed to signal supervisor (pid {}).", pids.supervisor);
             }
-            false
+            CommandOutcome::failed()
         }
     }
 }
@@ -4301,8 +4454,8 @@ fn main() {
         }
     };
 
-    let dirty = execute_command(&mut db, &db_path, cli.command);
-    if dirty {
+    let outcome = execute_command(&mut db, &db_path, cli.command);
+    if outcome.is_dirty() {
         // The same arm, and the same fix, as `fctl`'s own dispatch: the
         // command has reported what it did, and this is the only place that
         // can say whether any of it outlived the process. Printing and falling
@@ -4316,6 +4469,14 @@ fn main() {
             eprintln!("Failed to save: {}", e);
             std::process::exit(db.last_save_outcome().failure_exit_code());
         }
+    }
+    // After the save, never instead of it: work that landed is worth keeping
+    // even when the command as a whole did not do what it was asked. Only once
+    // it is on disk does the process admit the failure — and until now it
+    // never did, so a `flow auto` that broke, a `loop` that gave up on every
+    // feature and a supervisor that exhausted its restarts all exited 0.
+    if !outcome.succeeded() {
+        std::process::exit(outcome.exit_code());
     }
 }
 
@@ -4488,7 +4649,8 @@ steps:
                     file: yaml_path,
                 },
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         db.save(&db_path).unwrap();
 
@@ -4505,7 +4667,8 @@ steps:
                     start: StartArgs::none(),
                 },
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         db.save(&db_path).unwrap();
 
@@ -4522,7 +4685,8 @@ steps:
                     vendor: None,
                 },
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(
             db.flow_executions[&exec_id].state.current_step,
@@ -4640,7 +4804,8 @@ steps:
                 usage_tokens_field: Some("tokens".to_string()),
                 usage_cost_field: Some("cost_usd".to_string()),
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         let v = db.vendor_get("v").unwrap();
         assert_eq!(v.usage_tokens_field, Some("tokens".to_string()));
@@ -4650,7 +4815,7 @@ steps:
     #[test]
     fn vendor_preset_install_wires_claudes_cost_field() {
         let mut db = Database::new();
-        execute_vendor(
+        let _ = execute_vendor(
             &mut db,
             VendorCommands::Preset {
                 id: Some("claude".to_string()),
@@ -4699,7 +4864,8 @@ steps:
                 timeout: 10,
                 ..AutoOptions::new("nope")
             },
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert!(
             db.flow_executions.is_empty(),
@@ -4728,7 +4894,8 @@ steps:
                 timeout: 30,
                 ..AutoOptions::new("fake")
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
 
         let exec = db.flow_executions.values().next().unwrap();
@@ -4794,7 +4961,8 @@ steps:
                 timeout: 30,
                 ..AutoOptions::new("fake")
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
 
         let exec = db.flow_executions.values().next().unwrap();
@@ -4855,7 +5023,7 @@ steps:
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
         // One step only: the flow needs two, so it must stop unfinished.
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             "test-flow",
@@ -4880,7 +5048,7 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
 
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             "test-flow",
@@ -4894,7 +5062,7 @@ steps:
         assert!(!db.flow_executions[&exec_id].state.done);
 
         // Resume by execution id rather than flow id — no second execution.
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             &exec_id,
@@ -4932,7 +5100,8 @@ steps:
                 timeout: 30,
                 ..AutoOptions::new("fake")
             },
-        );
+        )
+        .is_dirty();
         assert!(!dirty, "a reply the step cannot parse is a failure");
         let exec = db.flow_executions.values().next().unwrap();
         assert!(!exec.state.done);
@@ -5224,7 +5393,7 @@ steps:
             None,
         );
 
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             "meta",
@@ -5274,7 +5443,8 @@ steps:
                 }),
                 ..AutoOptions::new("fake")
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
 
         let target = db.flow_get("target").unwrap();
@@ -5297,7 +5467,7 @@ steps:
         echo_vendor(&mut db, "fake", revised_yaml);
         single_step_flow(&mut db, "meta", "propose a rewrite", "revised_yaml", None);
 
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             "meta",
@@ -5333,7 +5503,7 @@ steps:
         echo_vendor(&mut db, "fake", "not valid flow yaml at all: [[[");
         single_step_flow(&mut db, "meta", "propose a rewrite", "revised_yaml", None);
 
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             "meta",
@@ -5374,7 +5544,8 @@ steps:
                     by: Some("lucas".to_string()),
                 },
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         let fb = db.flow_executions[&exec_id].feedback.as_ref().unwrap();
         assert_eq!(fb.outcome, FeedbackOutcome::Failure);
@@ -5407,7 +5578,8 @@ steps:
                     version: 2,
                 },
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(db.flow_get("f").unwrap().live_version, 2);
 
@@ -5420,7 +5592,8 @@ steps:
                     version: 1,
                 },
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(db.flow_get("f").unwrap().live_version, 1);
     }
@@ -5442,7 +5615,7 @@ steps:
         )
         .unwrap();
 
-        run_flow_auto(
+        let _ = run_flow_auto(
             &mut db,
             &db_path,
             "test-flow",
@@ -5661,7 +5834,8 @@ steps:
                 vendor: "nope".into(),
                 ..base()
             }
-        ));
+        )
+        .is_dirty());
         assert!(!run_work(
             &mut db,
             p,
@@ -5669,7 +5843,8 @@ steps:
                 flow: "nope".into(),
                 ..base()
             }
-        ));
+        )
+        .is_dirty());
         assert!(!run_work(
             &mut db,
             p,
@@ -5677,7 +5852,8 @@ steps:
                 feature: Some("nope".into()),
                 ..base()
             }
-        ));
+        )
+        .is_dirty());
         assert!(
             db.flow_executions.is_empty(),
             "nothing should start on a bad reference"
@@ -5706,7 +5882,8 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert!(db.flow_executions.is_empty());
     }
@@ -5761,7 +5938,8 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
 
         let exec = db.flow_executions.values().next().unwrap();
@@ -5810,7 +5988,8 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert!(db.flow_executions.values().next().unwrap().state.done);
     }
@@ -5848,7 +6027,8 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(
             db.features["auth"].claimed_by.as_deref(),
@@ -5882,7 +6062,7 @@ steps:
         )
         .unwrap();
 
-        run_work(
+        let _ = run_work(
             &mut db,
             Path::new("unused.plan"),
             WorkArgs {
@@ -5934,7 +6114,8 @@ steps:
                 verbose: false,
                 dry_run: true,
             },
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert!(
             db.flow_executions.is_empty(),
@@ -5971,7 +6152,7 @@ steps:
         echo_vendor(&mut db, "v", "hi");
         let p = Path::new("unused.plan");
 
-        run_loop(
+        let _ = run_loop(
             &mut db,
             p,
             LoopArgs {
@@ -5979,7 +6160,7 @@ steps:
                 ..loop_args("v", "test-flow")
             },
         );
-        run_loop(
+        let _ = run_loop(
             &mut db,
             p,
             LoopArgs {
@@ -5999,7 +6180,7 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", "hi");
         // No features at all, so there is nothing to select.
-        run_loop(
+        let _ = run_loop(
             &mut db,
             Path::new("unused.plan"),
             loop_args("v", "test-flow"),
@@ -6023,7 +6204,7 @@ steps:
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
         // Budget of 10 iterations, but it should stop after 2 stalls.
-        run_loop(
+        let _ = run_loop(
             &mut db,
             &db_path,
             LoopArgs {
@@ -6060,7 +6241,7 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
-        run_loop(
+        let _ = run_loop(
             &mut db,
             &db_path,
             LoopArgs {
@@ -6100,7 +6281,7 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
-        run_loop(
+        let _ = run_loop(
             &mut db,
             &db_path,
             LoopArgs {
@@ -6261,7 +6442,7 @@ steps:
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
         // --merge is off, so it cannot be taken off the queue by merging.
-        run_loop(
+        let _ = run_loop(
             &mut db,
             &db_path,
             LoopArgs {
@@ -6294,7 +6475,7 @@ steps:
         register_test_flow(&mut db);
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
-        run_loop(
+        let _ = run_loop(
             &mut db,
             &db_path,
             LoopArgs {
@@ -6322,7 +6503,7 @@ steps:
         echo_vendor(&mut db, "v", r#"{"novel": true}"#);
 
         // A stall budget above the iteration budget, so iterations bind first.
-        run_loop(
+        let _ = run_loop(
             &mut db,
             &db_path,
             LoopArgs {
@@ -7141,7 +7322,8 @@ steps:
                 memory: None,
                 pids: None,
             },
-        );
+        )
+        .is_dirty();
         assert!(
             !dirty,
             "the pair must be refused however the flag is spelled"
@@ -7938,7 +8120,8 @@ steps:
                 vec!["ANTHROPIC_API_KEY=sk-secret".into()],
                 Some("bridge"),
             ),
-        );
+        )
+        .is_dirty();
         assert!(!dirty, "a secret must not be stored");
         assert!(!db.sandbox.is_configured());
     }
@@ -7951,31 +8134,30 @@ steps:
         let dirty = execute_sandbox(
             &mut db,
             set_sandbox("agent:1", vec!["ANTHROPIC_API_KEY".into()], None),
-        );
+        )
+        .is_dirty();
         assert!(!dirty, "the pair must be refused");
         assert!(!db.sandbox.is_configured());
 
         assert!(execute_sandbox(
             &mut db,
             set_sandbox("agent:1", vec!["ANTHROPIC_API_KEY".into()], Some("bridge"))
-        ));
+        )
+        .is_dirty());
         assert_eq!(db.sandbox.network, "bridge");
     }
 
     #[test]
     fn set_then_clear_round_trips() {
         let mut db = Database::new();
-        assert!(execute_sandbox(
-            &mut db,
-            set_sandbox("agent:1", Vec::new(), None)
-        ));
+        assert!(execute_sandbox(&mut db, set_sandbox("agent:1", Vec::new(), None)).is_dirty());
         assert!(db.sandbox.is_configured());
         // Nothing chosen means the safe defaults, not "whatever docker does".
         assert_eq!(
             sandbox_summary(&db.sandbox),
             "network none, cpus 2, memory 4g, pids 512"
         );
-        assert!(execute_sandbox(&mut db, SandboxCommands::Clear));
+        assert!(execute_sandbox(&mut db, SandboxCommands::Clear).is_dirty());
         assert!(!db.sandbox.is_configured());
     }
 
@@ -8225,7 +8407,7 @@ steps:
             },
         );
 
-        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop);
+        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop).is_dirty();
         assert!(!dirty);
         assert!(
             !pid_path.exists(),
@@ -8260,7 +8442,7 @@ steps:
         );
         assert!(pid_path.exists());
 
-        execute_supervisor(&db_path, SupervisorCommands::Status);
+        let _ = execute_supervisor(&db_path, SupervisorCommands::Status);
         assert!(!pid_path.exists(), "stale PID file should be cleaned up");
     }
 
@@ -8269,7 +8451,7 @@ steps:
         let store = TempStore::new("stop-nothing-test");
         let db_path = store.path();
         // No PID file at all — must not panic, and must not create one.
-        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop);
+        let dirty = execute_supervisor(&db_path, SupervisorCommands::Stop).is_dirty();
         assert!(!dirty);
         assert!(!pid_file_path(&db_path).exists());
     }
@@ -8403,6 +8585,306 @@ steps:
         assert_eq!(
             in_dir(&repo, &|| resolve_db_path(Some(explicit.clone()))),
             explicit
+        );
+    }
+
+    // --- Outcomes that used to be discarded ---
+
+    /// A store path occupied by something that is not a plan store.
+    ///
+    /// Every save into it fails, and re-running will not help, so it is
+    /// `SaveOutcome::Failed` and exit 5 — the same fixture
+    /// `tests/save_exit_codes.rs` uses on the `fctl` side, for the same
+    /// reason: it is the one way to make a save fail that does not depend on
+    /// timing.
+    fn unsaveable(store: &TempStore) -> PathBuf {
+        let path = store.path();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("someone-elses-file.txt"), "not a plan\n").unwrap();
+        path
+    }
+
+    /// The plan store's code for a save that re-running cannot fix. A literal
+    /// on purpose, as in `tests/save_exit_codes.rs`: 5 is the part callers
+    /// depend on.
+    const SAVE_FAILED: i32 = 5;
+
+    /// A budget halt the store would not accept is not a halt anybody can act
+    /// on: the marker exists only in memory, and the next `flow auto` resumes
+    /// an execution that never learned it was stopped.
+    #[test]
+    fn a_budget_halt_that_cannot_be_written_down_is_reported() {
+        let store = TempStore::new("flow-budget-halt-unsaved");
+        let db_path = unsaveable(&store);
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
+        let exec_id = db
+            .flow_start_with_options(
+                "test-flow",
+                StartOptions {
+                    // Spent before the first step, so the budget check is the
+                    // first thing in the loop that touches the store.
+                    budget: Some(Budget {
+                        max_tokens: Some(0),
+                        max_usd: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let err = flow_engine::run_flow_to_completion(
+            &mut db,
+            &db_path,
+            &exec_id,
+            &exec_id,
+            &test_run_config("fake"),
+        )
+        .expect_err("an unsaved halt must not read as a clean stop");
+        assert_eq!(err.exit_code(), SAVE_FAILED, "got: {}", err);
+        assert!(
+            err.to_string().contains("spend past its budget"),
+            "the report must say what the lost write costs: {}",
+            err
+        );
+    }
+
+    /// A step that ran, was paid for, and whose record did not land ends the
+    /// run rather than buying the next one.
+    #[test]
+    fn a_step_whose_result_cannot_be_saved_stops_the_run() {
+        let store = TempStore::new("flow-advance-unsaved");
+        let db_path = unsaveable(&store);
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
+        let exec_id = db.flow_start("test-flow").unwrap();
+
+        let err = flow_engine::run_flow_to_completion(
+            &mut db,
+            &db_path,
+            &exec_id,
+            &exec_id,
+            &test_run_config("fake"),
+        )
+        .expect_err("an advance nobody can resume from must not read as progress");
+        assert_eq!(err.exit_code(), SAVE_FAILED, "got: {}", err);
+        assert!(
+            err.to_string().contains("pay for it twice"),
+            "the report must say what re-running would cost: {}",
+            err
+        );
+    }
+
+    /// When the advance fails *and* the save fails, the save is the one the
+    /// caller hears about: "could not advance" claims the record is on disk.
+    #[test]
+    fn a_failed_advance_that_also_could_not_save_reports_the_lost_write() {
+        let store = TempStore::new("flow-badreply-unsaved");
+        let db_path = unsaveable(&store);
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        // The first step expects JSON; this vendor returns prose.
+        echo_vendor(&mut db, "fake", "I am not JSON");
+        let exec_id = db.flow_start("test-flow").unwrap();
+
+        let err = flow_engine::run_flow_to_completion(
+            &mut db,
+            &db_path,
+            &exec_id,
+            &exec_id,
+            &test_run_config("fake"),
+        )
+        .expect_err("a reply the step cannot use is still an error");
+        assert!(
+            matches!(err, flow_engine::RunError::NotSaved { .. }),
+            "the lost write outranks the unusable reply: {:?}",
+            err
+        );
+        assert_eq!(err.exit_code(), SAVE_FAILED);
+    }
+
+    /// A claim that never reached the disk closes no race, so `run_work` stops
+    /// rather than running an agent on a feature it only thinks it holds.
+    #[test]
+    fn work_stops_when_its_claim_could_not_be_saved() {
+        let store = TempStore::new("work-claim-unsaved");
+        let db_path = unsaveable(&store);
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", "hi");
+        db.add_feature(ready_to_work_feature());
+
+        let outcome = run_work(
+            &mut db,
+            &db_path,
+            WorkArgs {
+                vendor: "v".into(),
+                flow: "test-flow".into(),
+                feature: Some("auth".into()),
+                sync: false,
+                forge: "forgectl".into(),
+                worktree: false,
+                allow_unsandboxed: true,
+                max_steps: 1,
+                timeout: 10,
+                verbose: false,
+                dry_run: false,
+            },
+        );
+        assert_eq!(
+            outcome.exit_code(),
+            SAVE_FAILED,
+            "an unsaved claim must not read as a claim"
+        );
+        assert!(
+            !outcome.is_dirty(),
+            "the save already failed; asking for it again would print the same loss twice"
+        );
+    }
+
+    /// A feature with no dependencies, so `run_work` gets past selection.
+    fn ready_to_work_feature() -> Feature {
+        Feature {
+            dependencies: Vec::new(),
+            ..work_feature()
+        }
+    }
+
+    // --- The forge's merge verdict, as workctl reads it ---
+
+    /// Write an executable stand-in for the forge binary.
+    ///
+    /// `body` is a shell script; it is handed the same argv the real forge
+    /// gets, so it can answer `merge-feature` one way and `cleanup-worktrees`
+    /// another.
+    fn fake_forge(store: &TempStore, name: &str, body: &str) -> PathBuf {
+        let path = store.dir().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{}\n", body)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Then wait until it will actually run. Writing a program and
+        // immediately executing it races with every other test in this binary:
+        // the tests run in parallel, and a `fork` in any of them during the
+        // window where this file was open for writing leaves the child holding
+        // that descriptor, which is `ETXTBSY` to the exec here. The file is
+        // finished and correct; the only question is when the unrelated child
+        // exits, so this asks rather than assuming.
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").output() {
+                Ok(_) => return path,
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("the fake forge must be runnable: {}", e),
+            }
+        }
+        panic!("the fake forge at {} never became runnable", path.display());
+    }
+
+    /// The defect this whole feature is named for, from the harness side: a
+    /// forge that refuses and exits 0 must not be read as a forge that merged.
+    ///
+    /// This is what an older `forgectl` on `PATH` does, and `--forge` names a
+    /// binary rather than a build, so it is reachable today.
+    #[test]
+    fn a_refusal_that_exits_zero_is_not_a_merge() {
+        let store = TempStore::new("merge-refusal-exit-zero");
+        let forge = fake_forge(
+            &store,
+            "old-forge",
+            "echo \"auth: NOT ready — checks-not-green\"; exit 0",
+        );
+
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect_err("a refusal must not come back as Ok");
+        assert!(
+            err.contains("without reporting a merge"),
+            "the harness must say why it did not believe it: {}",
+            err
+        );
+    }
+
+    /// A forge that refuses with a non-zero status — what this build does —
+    /// reports the reason it printed rather than an empty string.
+    #[test]
+    fn a_refusal_that_exits_non_zero_carries_its_reason() {
+        let store = TempStore::new("merge-refusal-exit-six");
+        let forge = fake_forge(
+            &store,
+            "forge",
+            "echo \"auth: NOT ready — checks-not-green\" >&2; exit 6",
+        );
+
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect_err("exit 6 is a refusal");
+        assert!(err.contains("exit 6"), "got: {}", err);
+        assert!(err.contains("checks-not-green"), "got: {}", err);
+    }
+
+    /// And a forge that actually merged is still believed.
+    #[test]
+    fn a_reported_merge_is_a_merge() {
+        let store = TempStore::new("merge-reported");
+        let forge = fake_forge(
+            &store,
+            "forge",
+            "case \"$1\" in merge-feature) echo \"Merged auth (feature/auth) into main. \
+             Branch deleted.\";; esac",
+        );
+
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect("a reported merge must be accepted");
+        assert!(said.contains("Merged auth"), "got: {}", said);
+    }
+
+    /// The loop gives up on a feature the forge would not merge, instead of
+    /// re-offering it every iteration on the strength of a zero exit.
+    #[test]
+    fn the_loop_stops_retrying_a_feature_the_forge_refused() {
+        let store = TempStore::new("merge-loop-gives-up");
+        let forge = fake_forge(
+            &store,
+            "old-forge",
+            "echo \"auth: NOT ready — checks-not-green\"; exit 0",
+        );
+
+        let mut db = Database::new();
+        // Every gate green, so the harness itself has no objection and the
+        // question is entirely what it does with the forge's answer.
+        db.add_feature(Feature {
+            dependencies: Vec::new(),
+            draft: false,
+            mergeable: true,
+            branch_behind: false,
+            branch_sha: Some("a".repeat(40)),
+            ci_checks_green: true,
+            ci_tests_collected: 1,
+            ci_tests_executed: 1,
+            ci_head_sha: Some("a".repeat(40)),
+            review_verdict: forge_core::GateVerdict::Pass,
+            review_head_sha: Some("a".repeat(40)),
+            ..work_feature()
+        });
+
+        assert!(
+            db.check_merge_ready("auth").is_empty(),
+            "the fixture must reach the forge call: {:?}",
+            db.check_merge_ready("auth")
+        );
+
+        let keep_going = merge_if_ready(&mut db, &store.path(), forge.to_str().unwrap(), "auth");
+        assert!(
+            !keep_going,
+            "a merge the forge refused must take the feature out of the retry set"
         );
     }
 }

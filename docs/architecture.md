@@ -396,6 +396,34 @@ forgectl [--db <path>] shell
 
 Loads the DB on startup, then presents a REPL. Each line is parsed as a command. The DB is saved after every mutating command. Type `help` for available commands, `exit` or `quit` to quit.
 
+### Exit codes
+
+Both binaries are driven by other programs far more often than by a human — `workctl` shells out to `fctl` across six subprocess boundaries, the supervisor restarts a loop on what it thinks it sees, and the plugin's command files and hooks branch on what they get back. For all of them the exit status *is* the report; nobody parses prose. The table is defined once, in `forge_core::exit`, so `fctl` and `workctl` cannot come to mean different things by a number.
+
+| Code | Meaning |
+|---|---|
+| `0` | The command did what it was asked, **or** answered the question it was asked — including when the answer is "no". |
+| `1` | The operation was attempted and failed unexpectedly: git refused, a subprocess died, a file would not open. Also `check-clean`/`tree-status` on a dirty trunk, and `backup` when the push did not land. |
+| `2` | The tool could not start: unparseable arguments, `FORGECTL_CAPS`, or configuration. Nothing was read and nothing was written. |
+| `3` | The caller does not hold the capability the command needs. Checked before the store is touched. |
+| `4` | The work happened in memory and the store **refused** the write. Running the same command again is the fix. |
+| `5` | The work happened in memory and the write **failed**. Running it again will not help. |
+| `6` | The command started, checked, and **correctly refused**. A precondition was not met and nothing was done. |
+| `128` | The question does not apply here: no plan store, or not a git repository. |
+
+Three lines separate the codes that are easy to confuse:
+
+- **Refused (6) versus failed (1).** 6 says the tool is fine, the world is fine, and the answer is no: the feature is not merge-ready, the id is not in the plan, the trunk has uncommitted work. 1 says something went wrong that neither the tool nor the caller predicted. Scripts want the split because 6 is a normal branch in a workflow and 1 is an incident.
+- **Refused (6) versus could-not-start (2, 3).** 2 and 3 fire before the command runs, so they say nothing about the plan. 6 is a verdict about the plan.
+- **Refused (6) versus a negative answer (0).** A command whose job is to *do* something exits non-zero when it did not do it — `merge-feature`, `capture`, `ensure-worktree`, `set-*`, `bump`. A command whose job is to *answer* something exits 0 when it answered, however unwelcome the answer — `check-merge-ready`, `check-group-complete`, `validate-feature`, `audit-*`, `show-*`, `list-*`. Naming an entity the plan does not contain is the one case where an inspection command still refuses, because then it did not answer: there was nothing to look at.
+
+Two deliberate asymmetries, both long-standing:
+
+- A push that fails **after** a successful local merge is exit 0 for `merge-feature` — the merge happened, and it has to stay happened regardless of network state — and exit 1 for `backup`, whose entire job is the push. `fctl backup` is the retry.
+- `check-clean` and `tree-status` predate this table and keep the numbers their callers already match on (1 for a dirty trunk, 128 for "not forge-managed"). `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches 1 exactly and blocks the session on it.
+
+Anything a command changed is saved **before** the process reports a failure, never instead of it: an operation can both fail and leave work worth keeping, and losing that work is the worse of the two outcomes. `fctl shell` is the exception to reporting at all — a refusal inside the session is printed on the line that caused it, and the session's own exit code answers one question only, "is anything still in memory that never reached the disk?"
+
 ## Commands
 
 ### Capabilities
