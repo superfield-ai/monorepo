@@ -1,0 +1,660 @@
+/* forgectl plan dashboard — renders entirely from the SSE payload. */
+
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const DONE = (s) => s === "Merged" || s === "Wontfix";
+const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
+
+/* The state code, and the only thing allowed to pick a colour:
+     done  green   — complete
+     prog  blue    — being worked right now
+     wait  filled  — unblocked and fully specced: an agent can start it today
+     queue no colour — correctly waiting its turn behind the DAG. Nothing is
+                       wrong with these and nobody needs to look at them.
+     block orange  — an agent cannot start it, and no amount of upstream
+                     progress will change that. A person has to act.
+
+   `block` is deliberately narrow. Waiting on a dependency is not blocking:
+   the upstream work is on the plan and an agent will do it. What an agent
+   genuinely cannot get past is a feature with no acceptance criteria and no
+   test plan — the loop says "read its criteria and test plan, then implement",
+   and there is nothing to read. Writing them is a spec act, which the plan
+   withholds from agents behind FORGECTL_CAPS=replan. */
+const SPECCED = (f) => f.criteria.length > 0 && f.testPlan.length > 0;
+
+function stateOf(f) {
+  if (DONE(f.status)) return "done";
+  if (f.status === "InProgress") return "prog";
+  if (!SPECCED(f)) return "block";
+  return f.ready ? "wait" : "queue";
+}
+
+/* A group shows the most advanced thing happening inside it, except that
+   unspecced work outranks "queued": someone must write those specs whether or
+   not the group's turn has come. */
+function groupStateOf(d, g) {
+  if (g.n && g.done === g.n) return "done";
+  const kids = g.kids.map((k) => d.features[k]).filter(Boolean);
+  if (kids.some((f) => f.status === "InProgress")) return "prog";
+  if (kids.some((f) => !DONE(f.status) && !SPECCED(f))) return "block";
+  if (kids.some((f) => f.ready)) return "wait";
+  return "queue";
+}
+
+const GLYPH = { done: "✓", prog: "▸", wait: "○", queue: "·", block: "!" };
+const TONE = {
+  done:  { line: "var(--s-done)",      fill: "var(--s-done-soft)",  ink: "var(--s-done)" },
+  prog:  { line: "var(--s-prog)",      fill: "var(--s-prog-soft)",  ink: "var(--s-prog)" },
+  wait:  { line: "var(--s-wait-line)", fill: "var(--s-wait-fill)",  ink: "var(--s-wait-ink)" },
+  queue: { line: "var(--s-queue-line)", fill: "transparent",         ink: "var(--s-queue-ink)" },
+  block: { line: "var(--s-block)",     fill: "var(--s-block-soft)", ink: "var(--s-block)" },
+};
+
+/* Hand-authored layout: positions are deliberate, state is not. Any group the
+   plan grows that is missing here is drawn in an overflow row rather than
+   silently dropped. */
+const NODE_W = 152, NODE_H = 44;
+const LAYOUT = {
+  "e0-truth":              { x: 20,   y: 70,  label: "E0 Ledger truth" },
+  "e2-storage":            { x: 192,  y: 70,  label: "E2 Storage" },
+  "e4-identity":           { x: 364,  y: 70,  label: "E4 Identity" },
+  "e5-sync":               { x: 536,  y: 70,  label: "E5 Peer sync" },
+  "e6-distributed-ci":     { x: 708,  y: 70,  label: "E6 Distributed CI" },
+  "e7-dsl-surface":        { x: 880,  y: 70,  label: "E7 DSL surface" },
+  "e9-docs":               { x: 1052, y: 70,  label: "E9 Docs" },
+  "gh-compat":             { x: 364,  y: 146, label: "gh compat" },
+  "e3-dsl-core":           { x: 192,  y: 225, label: "E3 DSL core" },
+  "e1-foundations":        { x: 20,   y: 320, label: "E1 Foundations" },
+  "external-review-codex": { x: 192,  y: 320, label: "Codex review" },
+  "gate-model":            { x: 364,  y: 320, label: "Merge gates" },
+  "trunk-hygiene":         { x: 536,  y: 320, label: "Trunk hygiene" },
+  "fctl-defects":          { x: 708,  y: 320, label: "fctl defects" },
+};
+const EDGES = {
+  "e0-truth->e2-storage":            "M 172 92 L 188 92",
+  "e2-storage->e4-identity":         "M 344 92 L 360 92",
+  "e4-identity->e5-sync":            "M 516 92 L 532 92",
+  "e5-sync->e6-distributed-ci":      "M 688 92 L 704 92",
+  "e6-distributed-ci->e7-dsl-surface":"M 860 92 L 876 92",
+  "e7-dsl-surface->e9-docs":         "M 1032 92 L 1048 92",
+  "e2-storage->gh-compat":           "M 268 114 L 268 132 L 440 132 L 440 146",
+  "e0-truth->e3-dsl-core":           "M 96 114 L 96 247 L 188 247",
+  "e3-dsl-core->e6-distributed-ci":  "M 344 247 L 784 247 L 784 118",
+  "trunk-hygiene->fctl-defects":     "M 688 342 L 704 342",
+};
+
+let data = null, prev = null;
+const openRows = new Set();
+let filter = "all";
+let dagView = "groups";
+let lastPush = 0;
+
+/* ------------------------------------------------------------------ pieces */
+
+const riskCell = (r) =>
+  `<div class="riskcell"><span class="riskn">${r}</span>
+   <span class="riskbar${r >= 7 ? " hi" : ""}"><i style="width:${r * 10}%"></i></span></div>`;
+
+const shortName = (g) => LAYOUT[g.id]?.label ?? g.name.split(":")[0].slice(0, 20);
+
+function renderBanner(m) {
+  const clean = m.trunkClean;
+  $("banner").innerHTML = [
+    `forgectl <b>${esc(m.version ?? "?")}</b>`,
+    `build <b>${esc(m.commit ?? "?")}</b>`,
+    `<span class="dot${clean ? "" : " dirty"}"></span>trunk <b>${esc(m.trunk ?? "?")}</b> ${esc(m.trunkState ?? "unknown")}`,
+    `CI <b>${esc(m.ci)}</b>`,
+    `poll <b>${m.pollMs / 1000}s</b>`,
+  ].map((h) => `<div>${h}</div>`).join("");
+}
+
+function renderStats(d) {
+  const m = d.meta;
+  const waiting = m.featuresTotal - m.featuresDone - d.readyOrder.length;
+  const all = Object.values(d.features);
+  const n = (st) => all.filter((f) => stateOf(f) === st).length;
+  const cards = [
+    ["done", `${m.featuresDone}<small>/${m.featuresTotal}</small>`, "complete", `${m.merged} merged · ${m.wontfix} won't fix`],
+    ["prog", `${n("prog")}`, "in progress", "claimed and being worked"],
+    ["wait", `${n("wait")}`, "ready for an agent", "unblocked and fully specced"],
+    ["queue", `${n("queue")}`, "queued", "waiting their turn in the DAG"],
+    ["block", `${n("block")}`, "needs a human", "no criteria, no test plan"],
+  ];
+  $("stats").innerHTML = cards
+    .map(([c, v, l, sub]) => `<div class="stat"><div class="n c-${c}">${v}</div><div class="l">${l}</div><div class="s">${esc(sub)}</div></div>`)
+    .join("");
+}
+
+function renderRail(d) {
+  $("rail").innerHTML = d.groups
+    .map(
+      (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
+      <div class="ticks">${g.kids
+        .map((k) => `<span class="tick st-${stateOf(d.features[k])}${d.features[k].status === "Wontfix" ? " wontfix" : ""}" title="${esc(k)} — ${LABEL[d.features[k].status]}"></span>`)
+        .join("")}</div>
+      <div class="cl">${esc(shortName(g))}</div></div>`,
+    )
+    .join("");
+}
+
+function renderNext(d) {
+  const n = d.next;
+  if (!n || !d.features[n.id]) {
+    $("next").innerHTML = `<div class="grp"><div class="grp-goal">Nothing is ready to pick up — every unblocked feature is done or claimed.</div></div>`;
+    return;
+  }
+  const f = d.features[n.id];
+  const g = d.groups.find((x) => x.id === n.groupId);
+  const st = stateOf(f);
+  $("next").innerHTML = `<div class="next" style="color:var(--s-${st === "wait" ? "wait-ink" : st});">
+    <div class="next-top" style="background:${TONE[st].fill}">
+      <span class="next-id">${esc(f.id)}</span>
+      <span class="pill st-${st}">${LABEL[f.status]}</span>
+      ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
+      <span class="mono" style="font-size:12px;color:var(--ink-2)">risk ${f.risk}${
+        g ? ` · ${esc(shortName(g))}, position ${n.pos} of ${n.posOf}` : ""
+      }</span>
+    </div>
+    <div class="next-body">
+      <p>${esc(f.problem)}</p>
+      <div class="next-meta">
+        <div class="nm"><div class="k">Branch</div><div class="v">${esc(f.branch)}</div></div>
+        <div class="nm"><div class="k">Deps closed</div><div class="v" style="color:var(--s-${n.depsClosed ? "done" : "block"})">${n.depsClosed ? "yes" : "no"}</div></div>
+        <div class="nm"><div class="k">Blocked by</div><div class="v">${n.blocked.length ? esc(n.blocked.join(", ")) : "—"}</div></div>
+        <div class="nm"><div class="k">Touchpoints</div><div class="v">${f.touch.length ? esc(f.touch.join(" · ")) : "—"}</div></div>
+      </div>
+      <div class="crit">
+        <div class="k">Acceptance criteria — ${f.criteria.length}</div>
+        <ol>${f.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* Transitive downstream: every group that cannot start until `id` completes. */
+function downstream(d, id) {
+  const out = new Set();
+  const queue = [id];
+  while (queue.length) {
+    const cur = queue.pop();
+    for (const g of d.groups) {
+      if (g.deps.includes(cur) && !out.has(g.id)) {
+        out.add(g.id);
+        queue.push(g.id);
+      }
+    }
+  }
+  return [...out].map((gid) => d.groups.find((g) => g.id === gid));
+}
+
+function renderGroupDag(d) {
+  const byId = new Map(d.groups.map((g) => [g.id, g]));
+  const placed = d.groups.filter((g) => LAYOUT[g.id]);
+  const unplaced = d.groups.filter((g) => !LAYOUT[g.id]);
+
+  const node = (g, x, y) => {
+    const lbl = LAYOUT[g.id]?.label ?? shortName(g);
+    const st = groupStateOf(d, g);
+    const t = TONE[st];
+    const word = { done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs specs" }[st];
+    return `<rect x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="3"
+        fill="${t.fill}" stroke="${t.line}" stroke-width="${st === "wait" ? 1.1 : 1.4}"></rect>
+      <text x="${x + 11}" y="${y + 20}" font-size="11" font-weight="${st === "done" ? 500 : 600}" fill="${t.ink}">${esc(lbl)}</text>
+      <text x="${x + 11}" y="${y + 35}" font-size="9.5" fill="${t.ink}" opacity=".8">${g.done}/${g.n} · ${word}</text>`;
+  };
+
+  // Only draw edges we have a hand-authored route for; report any we don't.
+  const wanted = [];
+  for (const g of d.groups) for (const dep of g.deps) wanted.push(`${dep}->${g.id}`);
+  const drawn = wanted.filter((k) => EDGES[k]);
+  const missing = wanted.filter((k) => !EDGES[k]);
+
+  let overflow = "";
+  if (unplaced.length) {
+    overflow =
+      `<line x1="20" y1="388" x2="1204" y2="388" stroke="currentColor" opacity=".18"></line>` +
+      `<text x="20" y="409" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">NOT PLACED IN LAYOUT</text>` +
+      unplaced.map((g, i) => node(g, 20 + i * 172, 420)).join("");
+  }
+  const height = unplaced.length ? 500 : 400;
+
+  $("dag").setAttribute("viewBox", `0 0 1224 ${height}`);
+  $("dag").innerHTML = `
+    <defs>
+      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
+      </marker>
+    </defs>
+    <text x="20" y="26" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">THE CRITICAL PATH — E-SERIES</text>
+    <g stroke="currentColor" stroke-width="1.3" opacity=".55" marker-end="url(#ar)" fill="none">
+      ${drawn.map((k) => `<path d="${EDGES[k]}"></path>`).join("")}
+    </g>
+    <line x1="20" y1="288" x2="1204" y2="288" stroke="currentColor" opacity=".18"></line>
+    <text x="20" y="309" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">NO UPSTREAM DEPENDENCY</text>
+    <g font-family="IBM Plex Mono, monospace">
+      ${placed.map((g) => node(g, LAYOUT[g.id].x, LAYOUT[g.id].y)).join("")}
+      ${overflow}
+    </g>`;
+
+  // Caption: name the real keystone rather than a remembered one.
+  const candidates = d.groups
+    .filter((g) => g.state !== "done")
+    .map((g) => {
+      const ds = downstream(d, g.id).filter((x) => x.state !== "done");
+      return { g, groups: ds.length, features: ds.reduce((a, x) => a + x.n, 0) };
+    })
+    .sort((a, b) => b.features - a.features);
+  const top = candidates[0];
+  const waiting = d.meta.featuresTotal - d.meta.featuresDone - d.readyOrder.length;
+  const openGroups = d.groups.filter((g) => g.state === "open");
+
+  $("dag-caption").innerHTML =
+    (top && top.features
+      ? `<b>${esc(shortName(top.g))} is the keystone.</b> ${top.groups} group${top.groups === 1 ? "" : "s"} and
+         ${top.features} features sit behind it. `
+      : "") +
+    `Uncoloured groups are queued behind the DAG — correct, and needing nobody. Orange marks the
+     ${d.groups.filter((g) => groupStateOf(d, g) === "block").length} holding unspecced work, which no
+     amount of upstream progress will clear.` +
+    (missing.length ? ` <b>Note:</b> ${missing.length} dependency edge(s) have no route in the layout table: ${esc(missing.join(", "))}.` : "");
+}
+
+/* ---------------------------------------------------- feature-level graph */
+
+const F_W = 250, F_H = 26, F_COL = 290, F_ROW = 34, F_TOP = 56;
+
+/** Longest-path layering: a feature sits one column right of its deepest
+ *  dependency, so every edge points strictly rightward. */
+function layerFeatures(d, nodes) {
+  const depth = new Map();
+  const visit = (id, seen) => {
+    if (depth.has(id)) return depth.get(id);
+    if (seen.has(id)) return 0; // defensive: the plan DAG should be acyclic
+    seen.add(id);
+    const ds = d.features[id].deps.filter((x) => nodes.has(x));
+    const v = ds.length ? 1 + Math.max(...ds.map((x) => visit(x, seen))) : 0;
+    seen.delete(id);
+    depth.set(id, v);
+    return v;
+  };
+  for (const id of nodes) visit(id, new Set());
+  return depth;
+}
+
+function renderFeatureDag(d) {
+  const targets = new Set();
+  for (const f of Object.values(d.features)) f.deps.forEach((x) => targets.add(x));
+  const nodes = new Set(Object.keys(d.features).filter((id) => d.features[id].deps.length || targets.has(id)));
+  const isolated = Object.keys(d.features).length - nodes.size;
+
+  const depth = layerFeatures(d, nodes);
+  const maxLayer = Math.max(0, ...depth.values());
+  const cols = [];
+  for (let i = 0; i <= maxLayer; i++) cols.push([...nodes].filter((id) => depth.get(id) === i));
+
+  // Column 0 by group, then each later column by the mean row of its deps —
+  // a single barycentre pass, which is enough to keep 22 edges legible.
+  const row = new Map();
+  cols[0].sort((a, b) => (d.features[a].group ?? "").localeCompare(d.features[b].group ?? "") || a.localeCompare(b));
+  cols[0].forEach((id, i) => row.set(id, i));
+  for (let i = 1; i < cols.length; i++) {
+    const bary = (id) => {
+      const ds = d.features[id].deps.filter((x) => row.has(x));
+      return ds.length ? ds.reduce((a, x) => a + row.get(x), 0) / ds.length : 99;
+    };
+    cols[i].sort((a, b) => bary(a) - bary(b) || a.localeCompare(b));
+    cols[i].forEach((id, j) => row.set(id, j));
+  }
+
+  const pos = new Map();
+  cols.forEach((col, i) => col.forEach((id, j) => pos.set(id, { x: 20 + i * F_COL, y: F_TOP + j * F_ROW })));
+
+  const tallest = Math.max(...cols.map((c) => c.length));
+  const W = 20 + maxLayer * F_COL + F_W + 20;
+  const H = F_TOP + tallest * F_ROW + 24;
+
+  const node = (id) => {
+    const f = d.features[id], { x, y } = pos.get(id), st = stateOf(f), t = TONE[st];
+    return `<rect x="${x}" y="${y}" width="${F_W}" height="${F_H}" rx="3"
+        fill="${t.fill}" stroke="${t.line}" stroke-width="${st === "wait" ? 1 : 1.3}"></rect>
+      <text x="${x + 10}" y="${y + 17}" font-size="10" fill="${t.ink}">${GLYPH[st]}</text>
+      <text x="${x + 24}" y="${y + 17}" font-size="10" font-weight="${st === "done" ? 400 : 600}" fill="${t.ink}">${esc(id)}</text>
+      <text x="${x + F_W - 10}" y="${y + 17}" font-size="9" text-anchor="end" fill="${t.ink}" opacity=".65">r${f.risk}</text>`;
+  };
+
+  const edges = [];
+  for (const id of nodes) {
+    for (const dep of d.features[id].deps) {
+      if (!pos.has(dep)) continue;
+      const a = pos.get(dep), b = pos.get(id);
+      const x1 = a.x + F_W, y1 = a.y + F_H / 2, x2 = b.x - 3, y2 = b.y + F_H / 2;
+      const mid = x1 + (x2 - x1) / 2;
+      edges.push(`<path d="M ${x1} ${y1} H ${mid} V ${y2} H ${x2}"></path>`);
+    }
+  }
+
+  $("dag").setAttribute("viewBox", `0 0 ${W} ${H}`);
+  $("dag").style.minWidth = W > 940 ? "940px" : `${W}px`;
+  $("dag").innerHTML = `
+    <defs>
+      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
+      </marker>
+    </defs>
+    ${cols
+      .map((c, i) => `<text x="${20 + i * F_COL}" y="34" font-family="IBM Plex Mono, monospace" font-size="10" letter-spacing="1.2" fill="currentColor" opacity=".6">${
+        i === 0 ? "NO DEPENDENCIES" : `DEPTH ${i}`
+      } · ${c.length}</text>`)
+      .join("")}
+    <g stroke="currentColor" stroke-width="1.1" opacity=".45" marker-end="url(#ar)" fill="none">${edges.join("")}</g>
+    <g font-family="IBM Plex Mono, monospace">${[...nodes].map(node).join("")}</g>`;
+
+  const needsHuman = [...nodes].filter((id) => stateOf(d.features[id]) === "block").length;
+  const queued = [...nodes].filter((id) => stateOf(d.features[id]) === "queue").length;
+
+  $("dag-caption").innerHTML =
+    `<b>${nodes.size} of ${d.meta.featuresTotal} features carry a dependency edge</b> — the other ${isolated} are
+     independent and not drawn, which is why so much of the plan can run in parallel once a group opens.
+     Columns are longest-path depth. Of the drawn features ${queued} are simply queued behind upstream
+     work — no colour, nothing to do — and ${needsHuman} need a person to write a spec before any agent
+     can touch them. Arrows point from a dependency to the feature that needs it.`;
+}
+
+function renderDag(d) {
+  if (dagView === "features") renderFeatureDag(d);
+  else {
+    $("dag").style.minWidth = "940px";
+    renderGroupDag(d);
+  }
+}
+
+function renderQueue(d) {
+  $("ready-note").textContent = `${d.readyOrder.length} features, in the order fctl would hand them out`;
+  const byId = new Map(d.groups.map((g) => [g.id, g]));
+  $("queue").innerHTML = d.readyOrder
+    .map((id, i) => {
+      const f = d.features[id];
+      if (!f) return "";
+      const g = byId.get(f.group);
+      return `<tr>
+      <td class="rank">${i + 1}</td>
+      <td class="fid">${esc(id)}${f.bumped ? ' <span class="pill bump">bumped</span>' : ""}</td>
+      <td class="mono" style="font-size:12px;color:var(--ink-2);white-space:nowrap">${g ? esc(shortName(g)) : "—"}</td>
+      <td><span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span></td>
+      <td>${riskCell(f.risk)}</td>
+      <td class="prob">${esc(f.problem.split(/(?<=\.)\s/)[0])}</td>
+    </tr>`;
+    })
+    .join("");
+}
+
+function featureRow(d, id) {
+  const f = d.features[id];
+  const done = DONE(f.status) ? 1 : 0;
+  const st = stateOf(f);
+  const changed = prev && prev.features[id] && prev.features[id].status !== f.status;
+  const list = (xs) => (xs.length ? `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : "—");
+  const codes = (xs) => (xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join("") : "—");
+  return `<div class="frow${openRows.has(id) ? " open" : ""}${changed ? " flash" : ""}" role="button" tabindex="0"
+     data-id="${esc(id)}" data-state="${st}" data-done="${done}" data-risk="${f.risk}">
+    <div class="gly st-${st}">${GLYPH[st]}</div>
+    <div class="fmain">
+      <div class="ftop">
+        <span class="fname">${esc(id)}</span>
+        <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>
+        ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
+        ${f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : ""}
+      </div>
+      <div class="fprob">${esc(f.problem)}</div>
+      <div class="fdetail">
+        <dl class="dl">
+          <dt>Depends on</dt><dd>${codes(f.deps)}</dd>
+          <dt>Branch</dt><dd>${codes([f.branch])}</dd>
+          <dt>Touchpoints</dt><dd>${codes(f.touch)}</dd>
+          <dt>Criteria</dt><dd>${list(f.criteria)}</dd>
+          <dt>Test plan</dt><dd>${list(f.testPlan)}</dd>
+          ${f.claimed ? `<dt>Claimed by</dt><dd>${esc(f.claimed)}</dd>` : ""}
+        </dl>
+      </div>
+    </div>
+    <div class="fside">${riskCell(f.risk)}</div>
+  </div>`;
+}
+
+function renderGroups(d) {
+  $("groups").innerHTML = d.groups
+    .map((g) => {
+      const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
+      const gst = groupStateOf(d, g);
+      const gword = { done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs specs" }[gst];
+      const names = g.blockedBy.map((b) => shortName(d.groups.find((x) => x.id === b) ?? { id: b, name: b }));
+      const blocked = g.blockedBy.length
+        ? `<div class="blockline">blocked by ${esc(names.join(", "))} — ${g.n} features unreachable</div>`
+        : "";
+      return `<div class="grp">
+      <div class="grp-head">
+        <h3>${esc(g.name)}</h3>
+        <span class="grp-id">${esc(g.id)}</span>
+        <span class="grp-state st-${gst}">${gword}</span>
+        <span class="grp-prog"><span class="pbar"><i style="width:${pct}%"></i></span>
+        <span class="grp-count">${g.done}/${g.n}</span></span>
+      </div>
+      <div class="grp-goal">${esc(g.goal)}</div>
+      ${blocked}
+      <div>${g.kids.map((k) => featureRow(d, k)).join("")}</div>
+    </div>`;
+    })
+    .join("");
+}
+
+const TESTS = {
+  all: () => true,
+  done: (r) => r.dataset.state === "done",
+  prog: (r) => r.dataset.state === "prog",
+  wait: (r) => r.dataset.state === "wait",
+  queue: (r) => r.dataset.state === "queue",
+  block: (r) => r.dataset.state === "block",
+};
+
+function renderFilters(d) {
+  const all = Object.values(d.features);
+  const n = (st) => all.filter((f) => stateOf(f) === st).length;
+  const counts = {
+    all: all.length,
+    done: n("done"),
+    prog: n("prog"),
+    wait: n("wait"),
+    queue: n("queue"),
+    block: n("block"),
+  };
+  const names = { all: "all", done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs a human" };
+  $("filters").innerHTML = Object.keys(TESTS)
+    .map((k) => `<button data-f="${k}" aria-pressed="${k === filter}">${names[k]} ${counts[k]}</button>`)
+    .join("");
+}
+
+function applyFilter() {
+  const t = TESTS[filter];
+  document.querySelectorAll(".grp").forEach((grp) => {
+    let shown = 0;
+    grp.querySelectorAll(".frow").forEach((r) => {
+      const ok = t(r);
+      r.style.display = ok ? "" : "none";
+      if (ok) shown++;
+    });
+    grp.style.display = shown ? "" : "none";
+  });
+}
+
+/* --------------------------------------------------------------- rendering */
+
+function render(next) {
+  prev = data;
+  data = next;
+  renderBanner(data.meta);
+  renderStats(data);
+  renderRail(data);
+  renderNext(data);
+  renderDag(data);
+  renderQueue(data);
+  renderFilters(data);
+  renderGroups(data);
+  applyFilter();
+  $("foot-left").textContent = `${data.meta.featuresTotal} features · ${data.meta.groupsTotal} groups · ${data.meta.binary}`;
+  $("foot-right").textContent = `live from fctl export · forgectl ${data.meta.version} (${data.meta.commit})`;
+}
+
+/* ------------------------------------------------------------ interaction */
+
+$("groups").addEventListener("click", (e) => {
+  const row = e.target.closest(".frow");
+  if (!row) return;
+  row.classList.toggle("open");
+  row.classList.contains("open") ? openRows.add(row.dataset.id) : openRows.delete(row.dataset.id);
+});
+$("groups").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const row = e.target.closest(".frow");
+  if (!row) return;
+  e.preventDefault();
+  row.click();
+});
+$("dag-toggle").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  dagView = b.dataset.v;
+  [...e.currentTarget.children].forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+  renderDag(data);
+});
+$("filters").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  filter = b.dataset.f;
+  [...e.currentTarget.children].forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+  applyFilter();
+});
+
+/* ---------------------------------------------------------------- streaming */
+
+function setLive(state, text) {
+  $("live").dataset.state = state;
+  $("live-text").textContent = text;
+}
+
+function ago() {
+  if (!lastPush) return;
+  const s = Math.round((Date.now() - lastPush) / 1000);
+  if ($("live").dataset.state === "up") {
+    const word = mode === "poll" ? "polling" : "live";
+    setLive("up", s < 2 ? `${word} · just now` : `${word} · ${s}s ago`);
+  }
+}
+setInterval(ago, 1000);
+
+/* Some proxies (Cloudflare quick tunnels among them) buffer text/event-stream
+   and never flush the body. Rather than sit on a dead stream, give SSE a
+   deadline: if no frame lands, fall back to polling the same snapshot. */
+const SSE_DEADLINE_MS = 10_000;
+let mode = "sse";
+let gotFrame = false;
+let pollTimer = null;
+
+function startPolling(why) {
+  if (mode === "poll") return;
+  mode = "poll";
+  es.close();
+  console.warn(`SSE delivered nothing (${why}) — falling back to polling /api/plan`);
+  const tick = async () => {
+    try {
+      const res = await fetch("/api/plan", { cache: "no-store" });
+      const snap = await res.json();
+      if (!data || (snap.generatedAt !== data.generatedAt && snap.generatedAt !== bootstrapAt)) {
+        lastPush = Date.now();
+        render(snap);
+      }
+      setLive("up", "polling · just now");
+      $("errbar").classList.remove("on");
+    } catch {
+      setLive("down", "reconnecting…");
+    }
+  };
+  tick();
+  pollTimer = setInterval(tick, data?.meta?.pollMs ?? 5000);
+}
+
+/* Hydrate from the island the server embedded, so the first paint is the real
+   plan rather than an empty shell. */
+let bootstrapAt = 0;
+try {
+  const island = $("plan-bootstrap")?.textContent?.trim();
+  if (island && island !== "__PLAN_BOOTSTRAP__") {
+    const snap = JSON.parse(island);
+    bootstrapAt = snap.generatedAt;
+    lastPush = Date.now();
+    render(snap);
+    setLive("up", "live · just now");
+  }
+} catch (err) {
+  console.warn("bootstrap island unusable, waiting for the stream", err);
+}
+
+/* Merge a patch onto the current snapshot immutably, so `prev` stays intact
+   for the status-change diff that drives the row flash. */
+function applyPatch(p) {
+  const merged = {
+    generatedAt: p.generatedAt,
+    meta: p.meta,
+    readyOrder: p.readyOrder,
+    next: p.next,
+    groups: p.groups ?? data.groups,
+    features: { ...data.features, ...p.features },
+  };
+  for (const id of p.removedFeatures ?? []) delete merged.features[id];
+  return merged;
+}
+
+// Tell the server which version the island gave us, so it can open with a
+// patch — or nothing at all — instead of resending the whole plan.
+const es = new EventSource(`/events${bootstrapAt ? `?since=${bootstrapAt}` : ""}`);
+es.addEventListener("plan", (e) => {
+  gotFrame = true;
+  const snap = JSON.parse(e.data);
+  $("errbar").classList.remove("on");
+  setLive("up", "live · just now");
+  if (snap.generatedAt === data?.generatedAt) return;
+  lastPush = Date.now();
+  render(snap);
+});
+
+es.addEventListener("patch", (e) => {
+  gotFrame = true;
+  const p = JSON.parse(e.data);
+  $("errbar").classList.remove("on");
+  setLive("up", "live · just now");
+  if (!data) return; // nothing to merge onto; the stream will resend in full
+  lastPush = Date.now();
+  render(applyPatch(p));
+});
+
+// Already current — the island was up to date, so there was nothing to send.
+es.addEventListener("synced", () => {
+  gotFrame = true;
+  setLive("up", "live · just now");
+});
+es.addEventListener("planerror", (e) => {
+  try {
+    const { message } = JSON.parse(e.data);
+    $("errbar").textContent = `fctl poll failed — showing the last good snapshot. ${message}`;
+    $("errbar").classList.add("on");
+  } catch {}
+});
+es.addEventListener("planok", () => $("errbar").classList.remove("on"));
+es.onerror = () => {
+  if (mode === "sse") setLive("down", "reconnecting…");
+};
+es.onopen = () => {
+  if (mode === "sse") setLive("up", "live · just now");
+};
+setTimeout(() => {
+  if (!gotFrame) startPolling("no frame within " + SSE_DEADLINE_MS / 1000 + "s");
+}, SSE_DEADLINE_MS);
