@@ -109,25 +109,61 @@ pub enum FeatureKind {
     Chore,
 }
 
-impl std::fmt::Display for FeatureKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
+impl FeatureKind {
+    /// Every kind, in the order a reader should be shown them. Whatever names
+    /// the valid kinds — the CLI's `--help`, a parse rejection, the shell's
+    /// help listing — reads this array, so a set of values advertised in one
+    /// place and forgotten in another is not expressible.
+    pub const ALL: [FeatureKind; 3] = [
+        FeatureKind::Feature,
+        FeatureKind::DevScout,
+        FeatureKind::Chore,
+    ];
+
+    /// The spelling the CLI accepts and prints. Both `Display` and `FromStr`
+    /// go through here, so the set of strings that parse and the set that get
+    /// printed are the same strings rather than two copies of one list.
+    ///
+    /// Taken by value, like the CLI's own `Capability::as_str`: the kind is
+    /// `Copy`, so a reference to it buys the caller nothing.
+    pub const fn as_str(self) -> &'static str {
+        match self {
             FeatureKind::Feature => "feature",
             FeatureKind::DevScout => "dev-scout",
             FeatureKind::Chore => "chore",
-        };
-        write!(f, "{}", s)
+        }
+    }
+
+    /// The accepted spellings joined for a message — a rejection, a usage
+    /// line. Derived from `ALL` so it cannot name a different set than
+    /// `from_str` accepts.
+    pub fn value_list(separator: &str) -> String {
+        FeatureKind::ALL.map(|kind| kind.as_str()).join(separator)
+    }
+}
+
+impl std::fmt::Display for FeatureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
     }
 }
 
 impl std::str::FromStr for FeatureKind {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "feature" => Ok(FeatureKind::Feature),
-            "dev-scout" => Ok(FeatureKind::DevScout),
-            "chore" => Ok(FeatureKind::Chore),
-            _ => Err(format!("unknown kind: {}", s)),
-        }
+        // Searching `ALL` rather than matching literals keeps the accepted
+        // values and the advertised ones provably identical, and lets the
+        // rejection name them: an operator who typed `--kind bug` learns what
+        // to type instead from the error itself.
+        FeatureKind::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown kind: {} (valid values: {})",
+                    s,
+                    FeatureKind::value_list(", ")
+                )
+            })
     }
 }
