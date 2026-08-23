@@ -66,6 +66,107 @@ fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
         .any(|line| line.starts_with("Merged ") && line.contains(feature_id))
 }
 
+/// Run `fctl --db <store> <args…>` from `dir`, so the git-facing commands see
+/// the repository this test built rather than the one it is running inside.
+fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(fctl())
+        .current_dir(dir)
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env_remove("FORGECTL_CAPS")
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .expect("the fctl binary must be runnable")
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git must be runnable");
+    assert!(
+        out.status.success(),
+        "git {:?} failed:\n{}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The other direction, and the one no running test covered: a real merge, by
+/// the real binary, must satisfy the predicate the harness now gates on.
+///
+/// `announces_a_merge` couples `workctl` to a prose string across a process
+/// boundary — `merge-feature` prints `Merged <id> (<branch>) into <trunk>.` and
+/// anything else is turned into "give up on this id". Every other test of that
+/// coupling feeds a hand-typed copy of the line to a fake forge, so rewording
+/// the `println!` would have turned every genuine merge into a skipped
+/// feature with nothing red anywhere. This drives the real thing end to end.
+#[test]
+fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
+    let root = scratch("real-merge");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let store = repo.join("proj.plan");
+
+    git(&repo, &["init", "-q", "-b", "main", "."]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("README.md"), "start\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    // A branch with a commit of its own, which is what makes it mergeable.
+    git(&repo, &["checkout", "-q", "-b", "feature/auth"]);
+    std::fs::write(repo.join("auth.rs"), "fn login() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "auth"]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    for args in [
+        vec!["add-feature", "auth", "users cannot log in", "feature/auth"],
+        vec!["set-criteria", "auth", "--criterion", "login works"],
+        // Observes the branch: records its SHA, that it is not a draft, and
+        // that it merges cleanly.
+        vec!["sync-branch", "auth"],
+        vec!["set-ci", "auth", "--green", "true", "--executed", "1"],
+        vec!["set-review", "auth", "pass"],
+    ] {
+        let out = fctl_in(&repo, &store, &args);
+        assert!(
+            out.status.success(),
+            "{:?} failed:\n{}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let ready = fctl_in(&repo, &store, &["check-merge-ready", "auth"]);
+    assert!(
+        String::from_utf8_lossy(&ready.stdout).contains("READY"),
+        "the fixture has to actually be mergeable:\n{}",
+        String::from_utf8_lossy(&ready.stdout)
+    );
+
+    // Exactly the argv `workctl::merge_feature` builds.
+    let out = fctl_in(&repo, &store, &["merge-feature", "auth"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "a merge that happened must exit 0;\nstdout:\n{}\nstderr:\n{}",
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        announces_a_merge(&stdout, "auth"),
+        "the harness gates on this exact shape, and would skip a merged \
+         feature as failed without it:\n{}",
+        stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn the_forge_refuses_a_feature_that_is_not_ready_in_a_way_the_harness_can_see() {
     let root = scratch("not-ready");

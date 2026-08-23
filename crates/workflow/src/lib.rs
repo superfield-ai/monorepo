@@ -332,24 +332,71 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
     ))
 }
 
+/// What running every gate for one feature said, and whether they all ran.
+///
+/// The messages were the whole return value until callers started needing the
+/// second half. `fctl sync-all` printed them and exited 0 whatever they said,
+/// which made `workctl`'s "do not merge on a state that would not refresh"
+/// guard unreachable: the harness decides staleness from this command's exit
+/// status, and the status could not go non-zero.
+pub struct SyncReport {
+    /// One line per gate, in the order they ran, plus any status change.
+    pub messages: Vec<String>,
+    /// Gates that returned an error rather than a verdict.
+    pub failed_gates: usize,
+}
+
+impl SyncReport {
+    /// Whether every gate that applies to this feature actually ran.
+    ///
+    /// A gate that ran and said "no" — CI red, review fail, a branch that does
+    /// not exist yet — is not a failure: it is the answer, and the feature's
+    /// own record now carries it.
+    pub fn every_gate_ran(&self) -> bool {
+        self.failed_gates == 0
+    }
+}
+
 /// Run every gate for a feature, reporting what each one said.
 ///
 /// Failures are reported, not dropped. Silently swallowing them hid a bug where
 /// CI never ran for any feature that had a worktree, leaving `ci_checks_green`
 /// false forever with nothing in the output to explain why.
-pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
+pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> SyncReport {
     // Order matters: sync_branch records the SHA the later gates report against.
-    let mut msgs: Vec<String> = [
+    let mut gates = vec![
         ("sync-branch", sync_branch(db, feature_id)),
         ("ci", run_ci(db, feature_id)),
-        ("review", sync_review(db, feature_id)),
-    ]
-    .into_iter()
-    .map(|(gate, result)| match result {
-        Ok(m) => m,
-        Err(e) => format!("{}: {} FAILED: {}", feature_id, gate, e),
-    })
-    .collect();
+    ];
+    // Review is asked for only once there is something to review. It reports
+    // "no SHA (run sync-branch first)" as an error, which is the right answer
+    // to `fctl sync-review` run out of order but not to a proposed feature
+    // whose branch does not exist yet — and counting that as a failed gate
+    // would make `sync-all-features` red on every plan that has one.
+    if db
+        .features
+        .get(feature_id)
+        .is_some_and(|f| f.branch_sha.is_some())
+    {
+        gates.push(("review", sync_review(db, feature_id)));
+    } else {
+        gates.push((
+            "review",
+            Ok(format!("{}: review skipped: no branch yet", feature_id)),
+        ));
+    }
+
+    let mut failed_gates = 0;
+    let mut messages: Vec<String> = gates
+        .into_iter()
+        .map(|(gate, result)| match result {
+            Ok(m) => m,
+            Err(e) => {
+                failed_gates += 1;
+                format!("{}: {} FAILED: {}", feature_id, gate, e)
+            }
+        })
+        .collect();
 
     // Recomputed again here, not just inside sync_branch above: only once CI
     // and review have also run does the feature have enough fresh state to
@@ -357,13 +404,16 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> Vec<String> {
     if let Some(f) = db.features.get_mut(feature_id) {
         let old_status = f.status;
         if recompute_status(f, now_secs()) {
-            msgs.push(format!(
+            messages.push(format!(
                 "{}: status: {} -> {}",
                 feature_id, old_status, f.status
             ));
         }
     }
-    msgs
+    SyncReport {
+        messages,
+        failed_gates,
+    }
 }
 
 /// Truncate to `max` characters.
@@ -962,15 +1012,54 @@ mod tests {
         let mut db = Database::new();
         db.add_feature(feature("x", "feature/x"));
         // No ci_command configured, so the CI gate errors.
-        let msgs = sync_all_feature(&mut db, "x");
+        let report = sync_all_feature(&mut db, "x");
         std::env::set_current_dir(&previous).unwrap();
 
+        let msgs = &report.messages;
         assert_eq!(msgs.len(), 3, "every gate should report: {:?}", msgs);
         assert!(
             msgs.iter()
                 .any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
             "the CI failure should be visible, got: {:?}",
             msgs
+        );
+        assert!(
+            !report.every_gate_ran(),
+            "and the caller must be able to see it without reading prose: {:?}",
+            msgs
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A feature whose branch does not exist yet is the ordinary state of
+    /// everything in a fresh plan. Every gate that applies to it ran, so
+    /// `sync-all-features` over such a plan must not come back red.
+    #[test]
+    fn a_feature_with_no_branch_yet_fails_no_gate() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-sync-no-branch");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("unstarted", "feature/never-created"));
+        set_ci_command(&mut db, "true");
+        let report = sync_all_feature(&mut db, "unstarted");
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            report.every_gate_ran(),
+            "nothing here is broken: {:?}",
+            report.messages
+        );
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.contains("review skipped: no branch yet")),
+            "and the skip is still said out loud: {:?}",
+            report.messages
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());

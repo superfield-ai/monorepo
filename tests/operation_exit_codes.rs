@@ -23,6 +23,12 @@ use std::process::{Command, Output};
 /// The operation was correctly refused and nothing was done.
 const REFUSED: i32 = 6;
 
+/// The question this command answers does not apply here.
+const NOT_APPLICABLE: i32 = 128;
+
+/// The operation was attempted and failed.
+const FAILED: i32 = 1;
+
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "forgectl-operation-codes-{}-{}",
@@ -39,6 +45,20 @@ fn scratch(name: &str) -> PathBuf {
 /// under test.
 fn fctl(store: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env_remove("FORGECTL_CAPS")
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .expect("the fctl binary must be runnable")
+}
+
+/// The same, run from `dir` — for the commands whose answer is about the
+/// working tree the process is standing in.
+fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .current_dir(dir)
         .arg("--db")
         .arg(store)
         .args(args)
@@ -194,8 +214,26 @@ fn an_inspection_of_an_unknown_id_is_refused_rather_than_answered() {
         stdout(&out)
     );
 
-    let shown = fctl(&store, &["show-feature", "no-such-feature"]);
-    assert_eq!(code(&shown), REFUSED, "stdout:\n{}", stdout(&shown));
+    // Every inspection, not just the two that happened to be right. The
+    // group half of each pair was the half that was wrong: `show-group` and
+    // `validate-feature` answered a typo as though the record had been read.
+    for args in [
+        vec!["show-feature", "no-such-feature"],
+        vec!["show-group", "no-such-group"],
+        vec!["check-group-complete", "no-such-group"],
+        vec!["plan-position", "no-such-feature"],
+        vec!["find-worktree", "no-such-feature"],
+        vec!["validate-feature", "no-such-feature"],
+    ] {
+        let shown = fctl(&store, &args);
+        assert_eq!(
+            code(&shown),
+            REFUSED,
+            "{:?} answered about an id the plan does not hold;\nstdout:\n{}",
+            args,
+            stdout(&shown)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -227,6 +265,166 @@ fn the_refusal_code_does_not_collide_with_the_codes_already_in_use() {
     for taken in [0, 1, 2, 3, 4, 5, 128] {
         assert_ne!(REFUSED, taken, "the refusal code must be its own");
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `check-clean` may not answer for a tree it never looked at.
+///
+/// `tree_report` hands back an empty dirty list both when the trunk is clean
+/// and when the question does not apply — outside a repository, in a linked
+/// worktree, off the trunk — and the arm read only that list, so all four
+/// answered "<trunk> is clean." and exited 0. That is the exact failure this
+/// whole table exists to close, on the command `/forgectl:done` runs as step
+/// 0, and the table itself already promised 128 here.
+#[test]
+fn check_clean_says_the_question_does_not_apply_rather_than_answering_it() {
+    let root = scratch("check-clean-not-applicable");
+    let store = root.join("proj.plan");
+    let outside = root.join("not-a-repo");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let out = fctl_in(&outside, &store, &["check-clean"]);
+    assert_eq!(
+        code(&out),
+        NOT_APPLICABLE,
+        "there is no trunk here to be clean;\nstdout:\n{}",
+        stdout(&out)
+    );
+    assert!(
+        !stdout(&out).contains("is clean"),
+        "and nothing may claim there is:\n{}",
+        stdout(&out)
+    );
+
+    // The command it shares its report with has always said this, and the two
+    // must not disagree about the same tree.
+    let sibling = fctl_in(&outside, &store, &["tree-status"]);
+    assert_eq!(code(&sibling), NOT_APPLICABLE, "{}", stdout(&sibling));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `tree-status` must not take an `fctl shell` session down with it.
+///
+/// Its arm used to call `std::process::exit` from inside the dispatch, so a
+/// `tree-status` typed mid-session ended the shell: every line after it was
+/// skipped, and the session reported tree-status's verdict instead of the one
+/// thing a shell's exit code is for — "is anything still only in memory?".
+#[test]
+fn a_tree_status_inside_the_shell_does_not_end_the_session() {
+    let root = scratch("shell-survives-tree-status");
+    let store = root.join("proj.plan");
+    let out = fctl(
+        &store,
+        &["add-feature", "auth", "a problem", "feature/auth"],
+    );
+    assert_eq!(code(&out), 0, "stderr:\n{}", stderr(&out));
+
+    let session = Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .current_dir(&root)
+        .arg("--db")
+        .arg(&store)
+        .arg("shell")
+        .env_remove("FORGECTL_CAPS")
+        .env_remove("FORGECTL_AGENT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the fctl binary must be runnable");
+    use std::io::Write;
+    session
+        .stdin
+        .as_ref()
+        .unwrap()
+        .write_all(b"tree-status\nadd-feature after \"a problem\" feature/after\nexit\n")
+        .unwrap();
+    let out = session.wait_with_output().unwrap();
+
+    assert!(
+        stdout(&out).contains("Added feature"),
+        "the command after tree-status must still run:\n{}",
+        stdout(&out)
+    );
+    assert_eq!(
+        code(&out),
+        0,
+        "and the session's own code answers for the session, not for tree-status"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `sync-all` is the second forge subprocess boundary `workctl` decides on,
+/// and it decides from the status alone: `run_loop` refuses to merge a feature
+/// whose refresh failed. A gate that could not run at all therefore has to
+/// reach the exit code, the way every single-gate sibling already reports it.
+#[test]
+fn a_sync_whose_gate_could_not_run_says_so_in_the_status() {
+    let (root, store) = store_with_a_feature("sync-all-gate-failure");
+
+    // Run from the scratch directory, not the crate root: the repository this
+    // test lives in configures a `ci_command`, and the gate under test is the
+    // one that errors because there is none.
+    let out = fctl_in(&root, &store, &["sync-all", "auth"]);
+    assert_eq!(
+        code(&out),
+        FAILED,
+        "a refresh that did not happen must not read as a refresh;\nstdout:\n{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("ci FAILED"),
+        "and it still says which gate:\n{}",
+        stdout(&out)
+    );
+    // The sibling that runs the same gate on its own has always said this.
+    let one = fctl_in(&root, &store, &["run-ci", "auth"]);
+    assert_eq!(code(&one), FAILED, "stdout:\n{}", stdout(&one));
+
+    // A gate that *ran* and said no is still exit 0: that is the answer, and
+    // the whole point of the split. Run from this repository, which does
+    // configure a `ci_command`, so every gate has something to run — and a
+    // feature whose branch does not exist yet is the ordinary state of most of
+    // a plan, which must not make `sync-all-features` red.
+    let answered = fctl(&store, &["sync-all", "auth"]);
+    assert_eq!(
+        code(&answered),
+        0,
+        "a branch that does not exist yet fails no gate;\nstdout:\n{}",
+        stdout(&answered)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An argument the command validates for itself is a refusal, not a usage
+/// error: the process started, the store loaded, and the command looked at
+/// what it was handed and said no. 2 belongs to the invocations that never got
+/// that far, and the two have to stay tellable apart.
+#[test]
+fn an_argument_the_command_rejects_is_refused_not_a_usage_error() {
+    let (root, store) = store_with_a_feature("argument-refusals");
+
+    for args in [
+        vec!["archive-status", "--month", "bogus"],
+        vec!["set-risk", "auth", "99"],
+    ] {
+        let out = fctl(&store, &args);
+        assert_eq!(
+            code(&out),
+            REFUSED,
+            "{:?} is the command refusing, not clap;\nstdout:\n{}",
+            args,
+            stdout(&out)
+        );
+    }
+
+    // And what clap itself rejects stays 2, so a caller can still separate
+    // "this build has no such flag" from "the plan says no".
+    let usage = fctl(&store, &["archive-status", "--no-such-flag"]);
+    assert_eq!(code(&usage), 2, "stdout:\n{}", stdout(&usage));
 
     let _ = std::fs::remove_dir_all(&root);
 }

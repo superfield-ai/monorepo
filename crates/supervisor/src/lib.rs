@@ -76,6 +76,10 @@ pub struct SupervisorStatus {
 pub enum SupervisorOutcome {
     /// The vendor exited successfully; nothing to restart.
     Completed,
+    /// The vendor refused: a precondition it checked was not met, and it said
+    /// so with [`forge_core::exit::EXIT_REFUSED`]. Not a crash, so no restart
+    /// was spent on it — see [`RunOutcome::Refused`].
+    Refused { code: i32 },
     /// The vendor kept failing and the restart budget ran out.
     RestartsExhausted { restarts: u32 },
 }
@@ -84,6 +88,19 @@ pub enum SupervisorOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     Success,
+    /// The vendor exited [`forge_core::exit::EXIT_REFUSED`]: it started,
+    /// checked, and correctly refused.
+    ///
+    /// Kept apart from `Failed` because the two want opposite treatment. A
+    /// crash is worth retrying — that is what this supervisor is for — while
+    /// a refusal means the world has to change first, so restarting five
+    /// times with backoff only converts a deterministic "no" into "forge
+    /// failed 6 times in a row" a minute later. `fctl auto-loop`'s refusal on
+    /// a dirty trunk is exactly that shape, and it is the supervisor's own
+    /// default vendor.
+    Refused {
+        code: i32,
+    },
     Failed {
         code: Option<i32>,
     },
@@ -177,6 +194,16 @@ impl Supervisor {
 
             if outcome == RunOutcome::Success {
                 return Ok(SupervisorOutcome::Completed);
+            }
+
+            // A refusal ends the supervision instead of consuming it. The
+            // vendor did not break: it checked a precondition, said no, and
+            // will say the same thing to every restart until something
+            // outside this process changes. Handing the code back lets the
+            // caller report the refusal as a refusal rather than as a run
+            // that crashed its way through the whole budget.
+            if let RunOutcome::Refused { code } = outcome {
+                return Ok(SupervisorOutcome::Refused { code });
             }
 
             if self.restart_count >= self.config.max_restarts {
@@ -321,6 +348,11 @@ impl Supervisor {
                 .map_err(|e| format!("failed to poll child: {}", e))?
             {
                 Some(status) if status.success() => return Ok(RunOutcome::Success),
+                Some(status) if status.code() == Some(forge_core::exit::EXIT_REFUSED) => {
+                    return Ok(RunOutcome::Refused {
+                        code: forge_core::exit::EXIT_REFUSED,
+                    })
+                }
                 Some(status) => {
                     return Ok(RunOutcome::Failed {
                         code: status.code(),
@@ -390,6 +422,44 @@ mod tests {
             .any(|e| matches!(e, SupervisorEvent::Restarting { .. })));
     }
 
+    /// The refusal has to survive as a refusal all the way to the caller. A
+    /// vendor that exits 6 has said "the world is not in a state I will act
+    /// on"; restarting it five times with backoff and then reporting a crash
+    /// is how a dirty trunk used to kill a supervised loop for good.
+    #[test]
+    fn a_refusing_vendor_is_not_restarted_and_is_not_a_crash() {
+        let (result, events) = run_collecting(sh_config("exit 6"));
+        assert_eq!(
+            result.unwrap(),
+            SupervisorOutcome::Refused {
+                code: forge_core::exit::EXIT_REFUSED
+            }
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SupervisorEvent::Restarting { .. })),
+            "a refusal must not spend a restart: {:?}",
+            events
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SupervisorEvent::GaveUp { .. })),
+            "and must not be reported as giving up: {:?}",
+            events
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SupervisorEvent::Exited {
+                outcome: RunOutcome::Refused { .. },
+                ..
+            }
+        )));
+    }
+
+    /// Every other non-zero status is still a crash, so the split above buys
+    /// something rather than turning the supervisor off.
     #[test]
     fn failing_vendor_exhausts_restart_budget() {
         let (result, events) = run_collecting(sh_config("exit 3"));

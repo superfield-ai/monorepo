@@ -840,22 +840,25 @@ fn apply_rewrite_if_configured(
     db_path: &Path,
     exec_id: &str,
     origin: VersionOrigin,
-) {
+) -> CommandOutcome {
     let Some(exec) = db.flow_executions.get(exec_id) else {
-        return;
+        return CommandOutcome::ok();
     };
     let Some(target) = exec.apply_to.clone() else {
-        return;
+        return CommandOutcome::ok();
     };
     if !exec.state.done {
-        return;
+        return CommandOutcome::ok();
     }
     if let Some(reason) = &exec.halted {
+        // Exit 0: the halt is the run's own verdict and the caller hears about
+        // it from the engine. Not applying a half-finished answer is this
+        // function working, not failing.
         println!(
             "Execution {} halted ({:?}); not applying to {} — nothing written.",
             exec_id, reason, target
         );
-        return;
+        return CommandOutcome::ok();
     }
     let var_name = exec
         .apply_var
@@ -863,11 +866,14 @@ fn apply_rewrite_if_configured(
         .unwrap_or_else(|| "revised_yaml".to_string());
     let draft = exec.apply_draft;
     let Some(raw) = exec.state.variables.get(&var_name).cloned() else {
-        println!(
+        // Non-zero: `--apply-to` names a write the caller asked for, and it
+        // did not happen. The run itself finished, which is why this is the
+        // command failing rather than the flow refusing.
+        eprintln!(
             "Execution {} finished but variable '{}' was never set; not applying to {}.",
             exec_id, var_name, target
         );
-        return;
+        return CommandOutcome::failed();
     };
     match forge_flow::parse_flow_yaml(&raw) {
         Ok(parsed) => {
@@ -899,19 +905,31 @@ fn apply_rewrite_if_configured(
                         println!("Applied to flow {} as version {} (live).", target, v);
                     }
                     // The new version exists only in memory until this lands,
-                    // and the lines just printed say otherwise.
+                    // and the lines just printed say otherwise. Handed back as
+                    // dirty rather than reported here and dropped: the caller
+                    // saves once more before it exits, and only if *that*
+                    // fails is the version really not on disk — claiming it
+                    // outright at this point was a line that the retry a
+                    // moment later routinely made false.
                     if let Err(e) = db.save(db_path) {
                         eprintln!("Failed to save flow {}: {}", target, e);
-                        eprintln!("Version {} is NOT on disk.", v);
+                        return CommandOutcome::changed();
                     }
+                    CommandOutcome::ok()
                 }
-                Err(e) => println!("Error applying to {}: {}", target, e),
+                Err(e) => {
+                    eprintln!("Error applying to {}: {}", target, e);
+                    CommandOutcome::failed()
+                }
             }
         }
-        Err(e) => println!(
-            "Execution {} output for '{}' is not valid flow YAML, nothing applied: {}",
-            exec_id, var_name, e
-        ),
+        Err(e) => {
+            eprintln!(
+                "Execution {} output for '{}' is not valid flow YAML, nothing applied: {}",
+                exec_id, var_name, e
+            );
+            CommandOutcome::failed()
+        }
     }
 }
 
@@ -980,7 +998,13 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                         }
                     }
                 }
-                None => println!("Flow not found: {}", id),
+                // Refused, the same as `vendor show`: an id the plan does not
+                // contain is the one case where an inspection did not answer,
+                // because there was nothing to look at.
+                None => {
+                    println!("Flow not found: {}", id);
+                    return CommandOutcome::refused();
+                }
             }
             CommandOutcome::ok()
         }
@@ -1047,8 +1071,8 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 for (k, v) in vars {
                     println!("  {}={}", k, v);
                 }
-                apply_rewrite_if_configured(db, db_path, &id, VersionOrigin::Human);
-                CommandOutcome::changed()
+                let applied = apply_rewrite_if_configured(db, db_path, &id, VersionOrigin::Human);
+                CommandOutcome::changed().then(applied)
             }
             Err(e) => {
                 println!("Error: {}", e);
@@ -1108,7 +1132,10 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                         );
                     }
                 }
-                None => println!("Flow not found: {}", id),
+                None => {
+                    println!("Flow not found: {}", id);
+                    return CommandOutcome::refused();
+                }
             }
             CommandOutcome::ok()
         }
@@ -1257,7 +1284,7 @@ fn run_flow_auto(
     match flow_engine::run_flow_to_completion(db, db_path, &exec_id, &exec_id, &cfg) {
         Ok(()) => {
             print_completion(db, &exec_id);
-            apply_rewrite_if_configured(
+            let applied = apply_rewrite_if_configured(
                 db,
                 db_path,
                 &exec_id,
@@ -1265,7 +1292,7 @@ fn run_flow_auto(
                     vendor_id: vendor_id.to_string(),
                 },
             );
-            CommandOutcome::changed()
+            CommandOutcome::changed().then(applied)
         }
         // A reply the step can't use (bad JSON, etc.) is reported but not
         // treated as a run that made it anywhere — matches the pre-refactor
@@ -1349,17 +1376,26 @@ fn run_flow_auto_with_feature(
             .map(|e| e.state.current_step.clone())
             .unwrap_or_default();
 
+        // Every exit from this loop that is not "the flow finished" carries a
+        // failure. This is the path `workctl work` takes, and the non-feature
+        // path through `flow_engine` has always reported these same four
+        // events as `RunError::Other` — so until now the two implementations
+        // of one loop disagreed about whether a vendor that would not even
+        // start was a successful run, and the one the harness drives was the
+        // one saying yes. `and_changed` because the execution's own record
+        // still has to reach the disk: work already done must not be thrown
+        // away by the report that the rest of it did not happen.
         let prompt = match db.flow_current_prompt(exec_id) {
             Ok(p) => match flow_engine::resolve_flow_references(db, db_path, &p, exec_id, &cfg) {
                 Ok(resolved) => resolved,
                 Err(e) => {
-                    println!("Error: {}", e);
-                    return CommandOutcome::changed();
+                    eprintln!("Error: {}", e);
+                    return CommandOutcome::failed().and_changed();
                 }
             },
             Err(e) => {
-                println!("Error: {}", e);
-                return CommandOutcome::changed();
+                eprintln!("Error: {}", e);
+                return CommandOutcome::failed().and_changed();
             }
         };
         // Bind the forge's decision into the prompt before the agent sees it.
@@ -1369,8 +1405,8 @@ fn run_flow_auto_with_feature(
         let prompt = match interpolate_feature(&prompt, Some(&ctx)) {
             Ok(p) => p,
             Err(e) => {
-                println!("Error: {}", e);
-                return CommandOutcome::failed();
+                eprintln!("Error: {}", e);
+                return CommandOutcome::failed().and_changed();
             }
         };
 
@@ -1388,26 +1424,34 @@ fn run_flow_auto_with_feature(
         // Before the reply is even looked at: a vendor that errored or timed
         // out may still have committed, and those objects live only in the
         // container's scratch store until they are fetched out of it.
-        import_after_sandboxed_run(&invoke_opts);
+        let imported = import_after_sandboxed_run(&invoke_opts);
         let run = match run {
             Ok(run) => run,
             Err(e) => {
-                println!("Vendor error: {}", e);
-                println!(
+                eprintln!("Vendor error: {}", e);
+                eprintln!(
                     "Execution {} left at step {}; fix the vendor and resume with:",
                     exec_id, step_name
                 );
-                println!("  workctl flow auto {} --vendor {}", exec_id, vendor_id);
-                return CommandOutcome::changed();
+                eprintln!("  workctl flow auto {} --vendor {}", exec_id, vendor_id);
+                return CommandOutcome::failed().and_changed();
             }
         };
         if run.timed_out {
-            println!("Vendor timed out after {}s and was killed.", opts.timeout);
-            println!(
+            eprintln!("Vendor timed out after {}s and was killed.", opts.timeout);
+            eprintln!(
                 "Resume with: workctl flow auto {} --vendor {}",
                 exec_id, vendor_id
             );
-            return CommandOutcome::changed();
+            return CommandOutcome::failed().and_changed();
+        }
+        // As in `flow_engine`: the agent's commits live in a scratch directory
+        // the next sandboxed run rebuilds, so an import that refused means the
+        // work is not in the worktree and is about to be destroyed.
+        if let Err(e) = imported {
+            eprintln!("The sandbox's work did not come back: {}", e);
+            eprintln!("Nothing after this step would have seen it, so the run stops here.");
+            return CommandOutcome::failed().and_changed();
         }
 
         // Redact before printing or persisting: the execution log keeps replies
@@ -2190,15 +2234,22 @@ fn docker_argv(
 /// and only after git has checked every incoming object. Anything else the
 /// agent left in its scratch git directory — a tag, an invented branch, a
 /// rewritten history — is reported and discarded, never merged.
-fn import_sandbox_work(workdir: &Path) {
+/// Reports whether the work made it back. An import that refused leaves the
+/// agent's commits in a scratch directory the next sandboxed run on this
+/// worktree rebuilds over the top of — so a caller that carries on treats a
+/// worktree without the work as a worktree with it, syncs it, finds nothing
+/// changed, and exits 0 having lost the whole step.
+fn import_sandbox_work(workdir: &Path) -> Result<(), String> {
     // Nothing prepared for this directory means nothing was isolated: an
     // unconfined run, or a step that never entered a container.
     let Some(iso) = prepared_isolation(workdir) else {
-        return;
+        return Ok(());
     };
-    for line in import_and_report(&iso) {
+    let (lines, imported) = import_and_report(&iso);
+    for line in lines {
         println!("{}", line);
     }
+    imported
 }
 
 /// Run the import and hand back exactly what it wants said, so a test can
@@ -2207,22 +2258,25 @@ fn import_sandbox_work(workdir: &Path) {
 /// The reporting is not decoration here: an import that refuses, or that finds
 /// work on a branch it will not move, is the only warning anybody gets before
 /// the next run rebuilds the scratch tree over the top of it.
-fn import_and_report(iso: &GitIsolation) -> Vec<String> {
+fn import_and_report(iso: &GitIsolation) -> (Vec<String>, Result<(), String>) {
     match import_from_scratch(iso) {
         Ok(lines) => {
             let _ = std::fs::remove_file(iso.scratch.join(FAILED_IMPORT_MARKER));
-            lines
+            (lines, Ok(()))
         }
         Err(e) => {
             let _ = write_file(&iso.scratch.join(FAILED_IMPORT_MARKER), &e);
-            vec![
-                format!("sandbox import: {}", e),
-                format!(
-                    "  The agent's work is still in {}, and stays there until the next \
-                     sandboxed run on this worktree rebuilds that directory.",
-                    iso.shadow().display()
-                ),
-            ]
+            (
+                vec![
+                    format!("sandbox import: {}", e),
+                    format!(
+                        "  The agent's work is still in {}, and stays there until the next \
+                         sandboxed run on this worktree rebuilds that directory.",
+                        iso.shadow().display()
+                    ),
+                ],
+                Err(e),
+            )
         }
     }
 }
@@ -2231,12 +2285,13 @@ fn import_and_report(iso: &GitIsolation) -> Vec<String> {
 ///
 /// A run with no sandbox, or one with no working directory, has nothing
 /// isolated to bring back.
-pub(crate) fn import_after_sandboxed_run(opts: &forge_agent::InvokeOptions) {
+pub(crate) fn import_after_sandboxed_run(opts: &forge_agent::InvokeOptions) -> Result<(), String> {
     if opts.sandbox.is_none() {
-        return;
+        return Ok(());
     }
-    if let Some(cwd) = opts.cwd.as_deref() {
-        import_sandbox_work(cwd);
+    match opts.cwd.as_deref() {
+        Some(cwd) => import_sandbox_work(cwd),
+        None => Ok(()),
     }
 }
 
@@ -2925,6 +2980,29 @@ struct BatchItem {
     finished: bool,
 }
 
+/// What one round of `run_batch` did: which features it drove, and what the
+/// process owes its caller for the ones it could not.
+///
+/// `run_batch` used to return only the ids, and `run_loop` discarded even
+/// those — so a round in which every agent errored, every save was refused and
+/// the vendor was missing entirely reported exactly what a clean round did.
+struct BatchReport {
+    /// The features this round actually started a flow for.
+    worked: Vec<String>,
+    /// Whether the round did what it was asked, and what to exit with if not.
+    outcome: CommandOutcome,
+}
+
+impl BatchReport {
+    /// A round that dispatched nobody, for the reason `outcome` carries.
+    fn nothing(outcome: CommandOutcome) -> Self {
+        BatchReport {
+            worked: Vec::new(),
+            outcome,
+        }
+    }
+}
+
 /// Drive several features through a flow at once.
 ///
 /// Only the slow part runs concurrently. Prompt building, flow advancement, and
@@ -2941,26 +3019,40 @@ fn run_batch(
     db_path: &Path,
     args: &LoopArgs,
     feature_ids: &[String],
-) -> Vec<String> {
+) -> BatchReport {
     let vendor = match db.vendor_get(&args.vendor) {
         Some(v) => v.clone(),
         None => {
+            // Refused, and said so in the status: a round that dispatched
+            // nobody because the vendor does not exist used to be
+            // indistinguishable from a round in which every agent worked.
             println!("Vendor not found: {}", args.vendor);
-            return Vec::new();
+            return BatchReport::nothing(CommandOutcome::refused());
         }
     };
+    // Everything this round could not do. Each one is printed where it
+    // happens and the batch carries on — that part is deliberate, one bad
+    // feature must not strand the others — but the round as a whole is not a
+    // success, and `run_loop` reads that from here.
+    let mut failures = 0usize;
 
     // Serial setup: worktrees and flow executions.
     let mut items: Vec<BatchItem> = Vec::new();
     for id in feature_ids {
         let Some(feature) = db.features.get(id).cloned() else {
+            // Unreachable from `run_loop`, which only ever passes ids the
+            // forge just selected — which is exactly why it must not be
+            // swallowed if it ever happens.
+            eprintln!("[batch] skipping {}: not in the plan", id);
+            failures += 1;
             continue;
         };
         let cwd = if args.worktree {
             match ensure_worktree(&args.forge, db_path, id) {
                 Ok(path) => Some(path),
                 Err(e) => {
-                    println!("[batch] skipping {}: {}", id, e);
+                    eprintln!("[batch] skipping {}: {}", id, e);
+                    failures += 1;
                     continue;
                 }
             }
@@ -2971,7 +3063,8 @@ fn run_batch(
         let sandbox = match sandbox_for(db, cwd.as_ref(), args.allow_unsandboxed) {
             Ok(s) => s,
             Err(e) => {
-                println!("[batch] skipping {}: {}", id, e);
+                eprintln!("[batch] skipping {}: {}", id, e);
+                failures += 1;
                 continue;
             }
         };
@@ -2984,19 +3077,31 @@ fn run_batch(
                 steps: 0,
                 finished: false,
             }),
-            Err(e) => println!("[batch] skipping {}: {}", id, e),
+            Err(e) => {
+                eprintln!("[batch] skipping {}: {}", id, e);
+                failures += 1;
+            }
         }
     }
     if items.is_empty() {
-        return Vec::new();
+        return BatchReport::nothing(outcome_for(failures));
     }
     let redact_names = db.sandbox.env.clone();
     if let Err(e) = db.save(db_path) {
+        // Stop, exactly as `run_work` does with the same event. The comment on
+        // the claim loop in `run_loop` says unclaimed features are features a
+        // second `workctl loop --parallel` picks up underneath this one, and
+        // that is true here too — dispatching agents anyway is running the
+        // race the claim exists to close, and doing it in the path where two
+        // processes racing for the same features actually matters.
         eprintln!(
             "Failed to save: {} — this round's claims are in memory only, so another \
              loop may pick the same features up",
             e
         );
+        return BatchReport::nothing(CommandOutcome::with_code(
+            db.last_save_outcome().failure_exit_code(),
+        ));
     }
 
     println!(
@@ -3045,15 +3150,17 @@ fn run_batch(
                     {
                         Ok(resolved) => resolved,
                         Err(e) => {
-                            println!("[batch] {}: {}", item.feature.id, e);
+                            eprintln!("[batch] {}: {}", item.feature.id, e);
                             item.finished = true;
+                            failures += 1;
                             continue;
                         }
                     }
                 }
                 Err(e) => {
-                    println!("[batch] {}: {}", item.feature.id, e);
+                    eprintln!("[batch] {}: {}", item.feature.id, e);
                     item.finished = true;
+                    failures += 1;
                     continue;
                 }
             };
@@ -3067,8 +3174,9 @@ fn run_batch(
                     round.push((idx, p));
                 }
                 Err(e) => {
-                    println!("[batch] {}: {}", item.feature.id, e);
+                    eprintln!("[batch] {}: {}", item.feature.id, e);
                     item.finished = true;
+                    failures += 1;
                 }
             }
         }
@@ -3103,21 +3211,35 @@ fn run_batch(
             // Serial on purpose, unlike the agent calls above: the import
             // writes packs and moves refs in one shared repository, and this
             // loop is where the batch already does its shared-state work.
+            let mut import_failed = None;
             if items[idx].sandbox.is_some() {
                 if let Some(cwd) = items[idx].cwd.clone() {
-                    import_sandbox_work(&cwd);
+                    if let Err(e) = import_sandbox_work(&cwd) {
+                        import_failed = Some(e);
+                    }
                 }
+            }
+            if let Some(e) = import_failed {
+                // This feature is done for this run: its work never left the
+                // container, so advancing the flow would prompt the next step
+                // against a worktree that does not contain it.
+                eprintln!("[batch] {} sandbox work did not come back: {}", id, e);
+                items[idx].finished = true;
+                failures += 1;
+                continue;
             }
             let run = match result {
                 Ok(run) if run.timed_out => {
-                    println!("[batch] {} timed out after {}s", id, args.timeout);
+                    eprintln!("[batch] {} timed out after {}s", id, args.timeout);
                     items[idx].finished = true;
+                    failures += 1;
                     continue;
                 }
                 Ok(run) => run,
                 Err(e) => {
-                    println!("[batch] {} vendor error: {}", id, e);
+                    eprintln!("[batch] {} vendor error: {}", id, e);
                     items[idx].finished = true;
+                    failures += 1;
                     continue;
                 }
             };
@@ -3144,17 +3266,42 @@ fn run_batch(
                     items[idx].finished = true;
                 }
                 Err(e) => {
-                    println!("[batch] {} could not advance: {}", id, e);
+                    eprintln!("[batch] {} could not advance: {}", id, e);
                     items[idx].finished = true;
+                    failures += 1;
                 }
             }
         }
+        // Persist after each round, and stop when it did not land: the manual
+        // twin's comment applies unchanged here — an interrupted run stays
+        // resumable only if the round it just paid for is on disk, and the
+        // next round would be bought on top of a transcript nobody can resume.
         if let Err(e) = db.save(db_path) {
-            eprintln!("Failed to save: {}", e);
+            eprintln!(
+                "Failed to save: {} — this round's steps are in memory only, so the run \
+                 stops rather than paying for another",
+                e
+            );
+            return BatchReport {
+                worked: items.into_iter().map(|i| i.feature.id).collect(),
+                outcome: CommandOutcome::with_code(db.last_save_outcome().failure_exit_code()),
+            };
         }
     }
 
-    items.into_iter().map(|i| i.feature.id).collect()
+    BatchReport {
+        worked: items.into_iter().map(|i| i.feature.id).collect(),
+        outcome: outcome_for(failures),
+    }
+}
+
+/// Whether a round that hit `failures` per-feature problems did its job.
+fn outcome_for(failures: usize) -> CommandOutcome {
+    if failures == 0 {
+        CommandOutcome::ok()
+    } else {
+        CommandOutcome::failed()
+    }
 }
 
 /// Merge a feature if the forge says every gate passed, reporting either way.
@@ -3214,16 +3361,12 @@ fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String
         .output()
         .map_err(|e| format!("could not run {}: {}", forge, e))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !out.status.success() {
-        // The reason goes to stderr, but an older forge put it on stdout, and
-        // "the merge failed" with nothing after it is not a report.
-        let why = if stderr.is_empty() {
-            stdout.trim().to_string()
-        } else {
-            stderr
-        };
-        return Err(format!("exit {}: {}", out.status.code().unwrap_or(-1), why));
+        return Err(format!(
+            "exit {}: {}",
+            out.status.code().unwrap_or(-1),
+            why_it_failed(&out.stderr, &stdout)
+        ));
     }
     if !announces_a_merge(&stdout, feature_id) {
         return Err(format!(
@@ -3234,12 +3377,59 @@ fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String
         ));
     }
     // The branch is gone; its worktree would otherwise linger, and a stale
-    // worktree makes the next ensure-worktree for that id ambiguous.
-    let _ = std::process::Command::new(forge)
+    // worktree makes the next ensure-worktree for that id ambiguous. Reported
+    // and not returned: the merge has happened, and nothing about a worktree
+    // that failed to go away can un-happen it — but the consequence this
+    // comment names is one the next run meets, so somebody has to be told.
+    if let Err(e) = cleanup_worktrees(forge, db_path) {
+        eprintln!(
+            "{} merged, but its worktree was not cleaned up: {}. The next \
+             ensure-worktree for it may find two.",
+            feature_id, e
+        );
+    }
+    Ok(stdout)
+}
+
+/// Ask the forge to remove the worktrees of features that are done.
+fn cleanup_worktrees(forge: &str, db_path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(forge)
         .args(["cleanup-worktrees", "--db"])
         .arg(db_path)
-        .output();
-    Ok(stdout)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    Err(format!(
+        "exit {}: {}",
+        out.status.code().unwrap_or(-1),
+        why_it_failed(&out.stderr, &stdout)
+    ))
+}
+
+/// What the forge said about a subprocess that did not succeed.
+///
+/// stderr is where a refusal now goes, but "stderr is not empty" is useless as
+/// a test for "the forge explained itself": `print_version_banner` writes one
+/// line there on every single invocation. Reading that stream raw is how
+/// `ensure-worktree failed: forgectl 0.1.0 (45477b3) · by superfield.co`
+/// became the harness's account of a dirty trunk. The banner is dropped, and
+/// only if nothing is left does this fall back to stdout — which is where an
+/// older forge named by `--forge` put its reasons.
+fn why_it_failed(stderr: &[u8], stdout: &str) -> String {
+    let said: String = String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|line| !forge_core::is_version_banner(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if said.is_empty() {
+        return stdout.trim().to_string();
+    }
+    said
 }
 
 /// Whether `merge-feature`'s output actually claims the merge happened.
@@ -3267,7 +3457,7 @@ fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<Path
     if !ensure.status.success() {
         return Err(format!(
             "forge ensure-worktree failed: {}",
-            String::from_utf8_lossy(&ensure.stderr).trim()
+            why_it_failed(&ensure.stderr, &String::from_utf8_lossy(&ensure.stdout))
         ));
     }
 
@@ -3608,6 +3798,10 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
 
     let mut stalls: HashMap<String, u32> = HashMap::new();
     let mut skip: HashSet<String> = HashSet::new();
+    // Everything that went wrong along the way, folded. The loop keeps going
+    // past most of it on purpose — one broken feature is not a reason to stop
+    // working the rest — but the exit status has to carry it out.
+    let mut trouble = CommandOutcome::ok();
     let mut reported_ready: HashSet<String> = HashSet::new();
     let mut iteration = 0;
     let caller = caller_identity();
@@ -3730,20 +3924,46 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
         );
         let before: Vec<Option<Progress>> = batch.iter().map(|id| progress_of(db, id)).collect();
 
-        run_batch(db, db_path, args_ref, &batch);
+        // The round's own verdict, folded into the loop's. Discarding it left
+        // `loop --max-iterations 1` reporting success after a round in which
+        // every agent failed to spawn — the only thing that could ever make
+        // this command non-zero was a feature stalling `--max-stalls` times.
+        let round = run_batch(db, db_path, args_ref, &batch);
+        trouble = trouble.then(round.outcome);
+        // A save this round could not make is not something the next round
+        // recovers from: it is the same store, and the next round would buy
+        // more work on top of a claim and a transcript that are not on disk.
+        if matches!(
+            round.outcome.exit_code(),
+            forge_core::plan::EXIT_SAVE_REFUSED | forge_core::plan::EXIT_SAVE_FAILED
+        ) {
+            return trouble;
+        }
 
         // Re-observe reality for everything worked this round. A feature whose
         // refresh failed is not merged on this pass: `check_merge_ready` would
         // be answering from the state this loop already knows is stale, and a
         // "ready" derived from it is the harness certifying its own guess.
         let mut stale: HashSet<String> = HashSet::new();
-        for id in &batch {
-            if !forge_sync(db, db_path, &args.forge, id).succeeded() {
+        // A feature the round could not even start is exactly as unrefreshed
+        // as one whose sync failed: nothing observed it, so nothing may be
+        // merged on the strength of what the loop already believed.
+        for id in batch.iter().filter(|id| !round.worked.contains(id)) {
+            stale.insert(id.clone());
+        }
+        for id in &round.worked {
+            let synced = forge_sync(db, db_path, &args.forge, id);
+            if !synced.succeeded() {
                 eprintln!(
                     "[loop] {}: not merging on a state that would not refresh",
                     id
                 );
                 stale.insert(id.clone());
+                // And it counts against the run. A loop asked to drive a
+                // feature to a merge that then refuses to merge it, because it
+                // could not tell what state the feature is in, has not done
+                // what it was asked however quietly it stopped.
+                trouble = trouble.then(synced);
             }
         }
 
@@ -3791,9 +4011,9 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
         // stopped trying. A feature merely waiting on a gate is not in here:
         // `skip` only collects the ones whose agent run failed, whose merge
         // failed, or that hit --max-stalls without moving.
-        return CommandOutcome::failed();
+        return trouble.then(CommandOutcome::failed());
     }
-    CommandOutcome::ok()
+    trouble
 }
 
 // --- Feature context interpolation ---
@@ -4169,6 +4389,10 @@ fn run_supervised(
                 forge_supervisor::RunOutcome::Success => {
                     println!("[supervisor] forge exited cleanly after {:.1}s", secs)
                 }
+                forge_supervisor::RunOutcome::Refused { code } => println!(
+                    "[supervisor] forge refused with {} after {:.1}s — not a crash, so not restarted",
+                    code, secs
+                ),
                 forge_supervisor::RunOutcome::Failed { code } => {
                     let code = code
                         .map(|c| c.to_string())
@@ -4203,6 +4427,13 @@ fn run_supervised(
         Ok(forge_supervisor::SupervisorOutcome::Completed) => {
             println!("\nForge run complete.");
             CommandOutcome::ok()
+        }
+        // A refusal is the vendor working correctly, so it is neither a
+        // completed run nor a crash: the code it chose is handed straight
+        // back, and nothing here dresses it up as an incident.
+        Ok(forge_supervisor::SupervisorOutcome::Refused { code }) => {
+            eprintln!("\nForge refused; nothing to restart until that changes.");
+            CommandOutcome::with_code(code)
         }
         Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) => {
             eprintln!(
@@ -5503,7 +5734,7 @@ steps:
         echo_vendor(&mut db, "fake", "not valid flow yaml at all: [[[");
         single_step_flow(&mut db, "meta", "propose a rewrite", "revised_yaml", None);
 
-        let _ = run_flow_auto(
+        let outcome = run_flow_auto(
             &mut db,
             &db_path,
             "meta",
@@ -5525,6 +5756,17 @@ steps:
             "nothing should be written on a parse failure"
         );
         assert_eq!(target.versions.len(), 1);
+        // And nothing written is the whole of what `--apply-to` was asked for,
+        // so the status says so rather than reporting a rewrite that is not
+        // there.
+        assert!(
+            !outcome.succeeded(),
+            "an apply that did not happen is not a successful run"
+        );
+        assert!(
+            outcome.is_dirty(),
+            "the execution's own record still has to reach the disk"
+        );
     }
 
     #[test]
@@ -6352,7 +6594,11 @@ steps:
         let worked = run_batch(&mut db, &db_path, &args, &ids);
         let elapsed = started.elapsed();
 
-        assert_eq!(worked.len(), 3, "all three should have run");
+        assert_eq!(worked.worked.len(), 3, "all three should have run");
+        assert!(
+            worked.outcome.succeeded(),
+            "and a round in which everything worked reports success"
+        );
         assert_eq!(db.flow_executions.len(), 3);
         assert!(
             db.flow_executions.values().all(|e| e.state.done),
@@ -6380,8 +6626,11 @@ steps:
             &args,
             &["auth".to_string()],
         );
-        assert!(worked.is_empty());
+        assert!(worked.worked.is_empty());
         assert!(db.flow_executions.is_empty());
+        // A round that dispatched nobody because the vendor does not exist is
+        // not a round in which every agent worked.
+        assert_eq!(worked.outcome.exit_code(), REFUSED);
     }
 
     /// A feature that cannot be prepared must not stop the rest of the batch.
@@ -6407,7 +6656,10 @@ steps:
             &args,
             &["ghost".to_string(), "auth".to_string()],
         );
-        assert_eq!(worked, vec!["auth".to_string()]);
+        assert_eq!(worked.worked, vec!["auth".to_string()]);
+        // The rest of the batch still ran, and the skip is still a failure the
+        // caller hears about.
+        assert!(!worked.outcome.succeeded());
     }
 
     /// Selection scores by phase and risk, not by merge readiness, so a
@@ -7027,7 +7279,7 @@ steps:
         // object database whether it holds it.
         assert!(git_ok(&iso.worktree, &["cat-file", "-e", &in_shadow]).is_err());
 
-        import_sandbox_work(Path::new(&iso.worktree));
+        import_sandbox_work(Path::new(&iso.worktree)).expect("the import must report success");
 
         assert_eq!(
             git_rev(&iso.worktree, "refs/heads/feature/x").unwrap(),
@@ -7065,13 +7317,13 @@ steps:
         let shadow = iso.shadow().display().to_string();
 
         commit_in_shadow(&iso, "step-one.txt", "one");
-        import_sandbox_work(Path::new(&iso.worktree));
+        import_sandbox_work(Path::new(&iso.worktree)).expect("step one must import");
         let after_one = git_rev(&iso.worktree, "refs/heads/feature/x").unwrap();
 
         commit_in_shadow(&iso, "step-two.txt", "two");
         let second = git_rev_in_gitdir(&shadow, "refs/heads/feature/x").unwrap();
         assert_ne!(second, after_one, "the second step must have committed");
-        import_sandbox_work(Path::new(&iso.worktree));
+        import_sandbox_work(Path::new(&iso.worktree)).expect("step two must import");
 
         assert_eq!(
             git_rev(&iso.worktree, "refs/heads/feature/x").unwrap(),
@@ -7113,8 +7365,13 @@ steps:
             before
         );
 
-        import_sandbox_work(Path::new(&iso.worktree));
+        let imported = import_sandbox_work(Path::new(&iso.worktree));
 
+        // And the refusal is the run's answer, not a note in the log: the
+        // worktree does not contain the agent's work, so a caller that carries
+        // on syncs a branch that never moved and calls the step a success.
+        let why = imported.expect_err("a refused import must be reported as one");
+        assert!(why.contains("does not descend from"), "got: {}", why);
         assert_eq!(
             git_rev(&iso.worktree, "refs/heads/feature/x").unwrap(),
             before,
@@ -7162,7 +7419,7 @@ steps:
         // Pointed at the main checkout's git directory, which is what would
         // make a host-side `git -C <worktree>` move the wrong ref.
         std::fs::write(&gitfile, format!("gitdir: {}\n", iso.common)).unwrap();
-        import_sandbox_work(Path::new(&iso.worktree));
+        import_sandbox_work(Path::new(&iso.worktree)).expect("the import must report success");
 
         assert_eq!(std::fs::read_to_string(&gitfile).unwrap(), original);
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
@@ -7181,7 +7438,7 @@ steps:
         )
         .unwrap();
 
-        import_sandbox_work(Path::new(&iso.worktree));
+        import_sandbox_work(Path::new(&iso.worktree)).expect("a no-op import still succeeds");
 
         assert_eq!(
             git_ok(
@@ -7272,7 +7529,7 @@ steps:
             "the write followed the link anyway"
         );
         // And the import as a whole stops there rather than carrying on.
-        let report = import_and_report(&iso).join("\n");
+        let report = import_and_report(&iso).0.join("\n");
         assert!(report.contains("is not a directory"), "got: {}", report);
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -7472,7 +7729,7 @@ steps:
         let stray =
             git_rev_in_gitdir(&iso.shadow().display().to_string(), "refs/heads/invented").unwrap();
 
-        let report = import_and_report(&iso).join("\n");
+        let report = import_and_report(&iso).0.join("\n");
 
         assert!(
             report.contains("sandbox import: feature/x -> "),
@@ -7522,7 +7779,7 @@ steps:
         )
         .unwrap();
 
-        let report = import_and_report(&iso).join("\n");
+        let report = import_and_report(&iso).0.join("\n");
         assert!(report.contains("detached HEAD"), "got:\n{}", report);
         assert!(
             report.contains(&stray[..7]),
@@ -7547,7 +7804,7 @@ steps:
         let before = git_rev(&iso.worktree, "refs/heads/main").unwrap();
         commit_in_shadow(&iso, "trunk-grab.txt", "no");
 
-        let report = import_and_report(&iso).join("\n");
+        let report = import_and_report(&iso).0.join("\n");
         assert!(
             report.contains("which an import will not move"),
             "got:\n{}",
@@ -7596,7 +7853,7 @@ steps:
         let info = iso.shadow().join("objects").join("info");
         std::fs::remove_dir_all(&info).unwrap();
         std::os::unix::fs::symlink(iso.scratch.join("elsewhere"), &info).unwrap();
-        let report = import_and_report(&iso).join("\n");
+        let report = import_and_report(&iso).0.join("\n");
         assert!(
             report.contains("until the next sandboxed run"),
             "got:\n{}",
@@ -7715,7 +7972,7 @@ steps:
         // And the import still works over a shallow boundary, which is the
         // half a copied `shallow` file could plausibly have broken instead.
         commit_in_shadow(&iso, "shallow-work.txt", "yes");
-        let report = import_and_report(&iso).join("\n");
+        let report = import_and_report(&iso).0.join("\n");
         assert!(
             report.contains("sandbox import: feature/x -> "),
             "got:\n{}",
@@ -8609,6 +8866,10 @@ steps:
     /// depend on.
     const SAVE_FAILED: i32 = 5;
 
+    /// The command started, checked, and correctly refused. A literal for the
+    /// same reason.
+    const REFUSED: i32 = 6;
+
     /// A budget halt the store would not accept is not a halt anybody can act
     /// on: the marker exists only in memory, and the next `flow auto` resumes
     /// an execution that never learned it was stopped.
@@ -8886,5 +9147,279 @@ steps:
             !keep_going,
             "a merge the forge refused must take the feature out of the retry set"
         );
+    }
+
+    /// Every forge invocation writes a version banner to stderr, so "stderr is
+    /// not empty" says nothing about whether the forge explained itself. Read
+    /// raw, that banner *became* the explanation: `forge ensure-worktree
+    /// failed: forgectl 0.1.0 (…) · by superfield.co`.
+    #[test]
+    fn the_forges_version_banner_is_never_the_reason_something_failed() {
+        let banner = forge_core::version_line("forgectl", "0.1.0");
+
+        let real = why_it_failed(
+            format!(
+                "{}\nRefusing to ensure-worktree: main has 1 uncommitted path(s).\n",
+                banner
+            )
+            .as_bytes(),
+            "",
+        );
+        assert_eq!(
+            real,
+            "Refusing to ensure-worktree: main has 1 uncommitted path(s)."
+        );
+
+        // With nothing but the banner on stderr, the fallback to stdout is
+        // reachable at last — which is the whole point of having it: an older
+        // forge named by `--forge` printed its reasons there.
+        let older = why_it_failed(
+            format!("{}\n", banner).as_bytes(),
+            "auth: NOT ready — checks-not-green\n",
+        );
+        assert_eq!(older, "auth: NOT ready — checks-not-green");
+    }
+
+    /// End to end through the subprocess boundary: a forge that refuses on
+    /// stderr behind its banner must be reported by what it said.
+    #[test]
+    fn a_refused_ensure_worktree_is_reported_by_its_reason() {
+        let store = TempStore::new("ensure-worktree-refusal");
+        let banner = forge_core::version_line("forgectl", "0.1.0");
+        let forge = fake_forge(
+            &store,
+            "forge",
+            &format!(
+                "echo \"{}\" >&2\ncase \"$1\" in ensure-worktree) \
+                 echo 'Refusing to ensure-worktree: main has 1 uncommitted path(s).' >&2; \
+                 exit 6;; esac",
+                banner
+            ),
+        );
+
+        let err = ensure_worktree(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect_err("a refusing forge must not yield a worktree");
+        assert!(
+            err.contains("uncommitted path(s)"),
+            "the operator needs the refusal, not the build id: {}",
+            err
+        );
+        assert!(
+            !err.contains("superfield.co"),
+            "and must not be handed the banner instead: {}",
+            err
+        );
+    }
+
+    /// The merge happened, so it is still a merge — but a worktree that would
+    /// not go away makes the next `ensure-worktree` for that id ambiguous, and
+    /// discarding the forge's answer meant nobody ever heard about it.
+    #[test]
+    fn a_cleanup_that_failed_is_reported_without_unmaking_the_merge() {
+        let store = TempStore::new("merge-cleanup-failed");
+        let forge = fake_forge(
+            &store,
+            "forge",
+            "case \"$1\" in \
+               merge-feature) echo \"Merged auth (feature/auth) into main. Branch deleted.\";; \
+               cleanup-worktrees) echo 'thaw failed' >&2; exit 1;; \
+             esac",
+        );
+
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect("a cleanup failure must not undo a merge that happened");
+        assert!(said.contains("Merged auth"), "got: {}", said);
+
+        // And the failure itself is a value, not just a line of output.
+        let why = cleanup_worktrees(forge.to_str().unwrap(), &store.path())
+            .expect_err("a non-zero cleanup is a failed cleanup");
+        assert!(why.contains("thaw failed"), "got: {}", why);
+    }
+
+    /// The `--parallel` twin of the claim `run_work` already stops for. Two
+    /// processes racing for the same features is exactly what this path is
+    /// for, so dispatching agents on a claim that is not on disk is running
+    /// the race the claim exists to close.
+    #[test]
+    fn a_batch_whose_claims_cannot_be_saved_dispatches_nobody() {
+        let store = TempStore::new("batch-claim-unsaved");
+        let db_path = unsaveable(&store);
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"novel": true}"#);
+        db.add_feature(work_feature());
+
+        let args = LoopArgs {
+            worktree: false,
+            ..loop_args("v", "test-flow")
+        };
+        let report = run_batch(&mut db, &db_path, &args, &["auth".to_string()]);
+
+        assert_eq!(
+            report.outcome.exit_code(),
+            SAVE_FAILED,
+            "an unsaved claim must not read as a claim"
+        );
+        assert!(
+            report.worked.is_empty(),
+            "and no agent may have been dispatched under it"
+        );
+    }
+
+    /// `workctl work` and `workctl flow auto` are two implementations of one
+    /// loop, and they must not disagree about whether a vendor that would not
+    /// start is a successful run. The feature-bound one — the path the harness
+    /// actually drives — was the one saying yes.
+    #[test]
+    fn work_reports_a_vendor_that_will_not_start() {
+        let store = TempStore::new("work-vendor-error");
+        let db_path = store.path();
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        db.vendor_register(
+            "broken",
+            "/nonexistent-vendor-xyz",
+            Vec::new(),
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        db.add_feature(ready_to_work_feature());
+
+        let outcome = run_work(
+            &mut db,
+            &db_path,
+            WorkArgs {
+                vendor: "broken".into(),
+                flow: "test-flow".into(),
+                feature: Some("auth".into()),
+                sync: false,
+                forge: "true".into(),
+                worktree: false,
+                allow_unsandboxed: true,
+                max_steps: 1,
+                timeout: 10,
+                verbose: false,
+                dry_run: false,
+            },
+        );
+
+        assert!(
+            !outcome.succeeded(),
+            "a run in which no agent ever ran is not a run that worked"
+        );
+        assert!(
+            outcome.is_dirty(),
+            "and the claim it did make still has to reach the disk"
+        );
+    }
+
+    /// The fourth save the flow engine stopped discarding, and the only one
+    /// with no test: a spin-check that judged the run stuck, halted it, and
+    /// could not write the halt down. An unrecorded halt is picked straight
+    /// back up by the next `flow auto`, which resumes an execution already
+    /// judged stuck — the same event as the budget halt, one judge along.
+    #[test]
+    fn a_spin_check_halt_that_cannot_be_written_down_is_reported() {
+        let store = TempStore::new("spin-check-halt-unsaved");
+        let db_path = unsaveable(&store);
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        echo_vendor(&mut db, "fake", r#"{"novel": true}"#);
+        echo_vendor(
+            &mut db,
+            "judge",
+            r#"{"progressing": false, "reason": "going in circles"}"#,
+        );
+
+        let exec_id = db
+            .flow_start_with_options(
+                "test-flow",
+                StartOptions {
+                    spin_check: Some(SpinCheckConfig {
+                        vendor_id: "judge".to_string(),
+                        every_n_steps: 1,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // One step in the transcript and the flow still running, which is the
+        // only state a spin-check is consulted in.
+        db.flow_advance(&exec_id, r#"{"novel": true}"#).unwrap();
+        assert!(!db.flow_executions[&exec_id].state.done);
+
+        let err =
+            flow_engine::maybe_spin_check(&mut db, &db_path, &exec_id, &test_run_config("fake"))
+                .expect_err("a halt nobody recorded must not read as a run still going");
+        assert_eq!(err.exit_code(), SAVE_FAILED, "got: {}", err);
+        assert!(
+            err.to_string().contains("already judged stuck"),
+            "the report must say what resuming would do: {}",
+            err
+        );
+    }
+
+    /// The loop's own status has to carry the round's. `run_batch` returned
+    /// ids nobody read, so the only thing that could ever make `workctl loop`
+    /// non-zero was a feature stalling `--max-stalls` times — and a run that
+    /// stops before then, `--max-iterations 1` most obviously, reported
+    /// success no matter how much of it failed.
+    #[test]
+    fn a_loop_whose_round_failed_does_not_report_success() {
+        let store = TempStore::new("loop-round-failed");
+        let db_path = store.path();
+
+        let mut db = Database::new();
+        register_test_flow(&mut db);
+        db.vendor_register(
+            "broken",
+            "/nonexistent-vendor-xyz",
+            Vec::new(),
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        db.add_feature(ready_to_work_feature());
+
+        let outcome = run_loop(
+            &mut db,
+            &db_path,
+            LoopArgs {
+                max_iterations: 1,
+                ..loop_args("broken", "test-flow")
+            },
+        );
+
+        assert!(
+            !outcome.succeeded(),
+            "one iteration in which the agent never started is not a successful loop"
+        );
+    }
+
+    /// `flow show`/`flow versions` obey the rule `vendor show` already does:
+    /// an id the plan does not hold is not an answer.
+    #[test]
+    fn a_flow_inspection_of_an_unknown_id_is_refused() {
+        let store = TempStore::new("flow-unknown-id");
+        let db_path = store.path();
+        let mut db = Database::new();
+
+        for command in [
+            FlowCommands::Show { id: "nope".into() },
+            FlowCommands::Versions { id: "nope".into() },
+        ] {
+            let outcome = execute_flow(&mut db, &db_path, command);
+            assert_eq!(
+                outcome.exit_code(),
+                REFUSED,
+                "a typo must read as a typo, as it does for `vendor show`"
+            );
+        }
     }
 }

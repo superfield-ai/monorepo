@@ -34,7 +34,10 @@
 //!   is an incident.
 //! - **Refused (6) versus could-not-start (2 and 3).** 2 and 3 fire before the
 //!   command runs at all, so they say nothing about the plan. 6 is a verdict
-//!   about the plan.
+//!   about the plan. An argument the *command* validates rather than clap —
+//!   `archive-status --month bogus`, a risk outside 1-10, an unknown
+//!   `--completion` — is therefore 6 and not 2: the process started, the
+//!   store loaded, and the command looked at what it was given and said no.
 //! - **Refused (6) versus a negative answer (0).** A command whose job is to
 //!   *do* something exits non-zero when it did not do it. A command whose job
 //!   is to *answer* something exits 0 when it answered, however unwelcome the
@@ -43,12 +46,34 @@
 //!   where an inspection command still refuses (6), because then it did not
 //!   answer — there was nothing to look at.
 //!
-//! `check-clean` and `tree-status` predate this table and keep the codes their
-//! callers already match on: 1 for a dirty trunk, 128 for "not forge-managed".
-//! A dirty trunk is a refusal in spirit, but
-//! `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches 1 exactly and
-//! blocks the session on it, so renumbering it would silently unblock the hook
-//! it exists to drive.
+//! # What a supervisor does with a refusal
+//!
+//! The split above is only worth having if the code that restarts things
+//! honours it. `forge-supervisor` therefore treats [`EXIT_REFUSED`] as a
+//! stopping answer rather than a crash: restarting a process that refused
+//! spends a restart budget on a condition the module doc says re-running will
+//! not change, and then reports the refusal as "failed N times in a row". A
+//! loop that is meant to outlive the condition — `auto-loop --max 0`, the
+//! supervisor's own default vendor — keeps polling in its own process
+//! instead, where the next iteration can actually notice the world changed.
+//!
+//! # Two deliberate asymmetries
+//!
+//! - **A push that fails after the work already landed is not that command's
+//!   failure.** `merge-feature` and `capture --push` both exit 0 with the
+//!   push reported on stdout: the merge, or the commit, already happened
+//!   locally and has to stay happened whatever the network did. `backup`
+//!   exits 1 for the same event, because pushing is the whole of its job and
+//!   `fctl backup` is itself the retry.
+//! - **`check-clean` and `tree-status` predate this table** and keep the codes
+//!   their callers already match on: 1 for a dirty trunk, 128 for "not
+//!   forge-managed". A dirty trunk is a refusal in spirit, but
+//!   `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches 1 exactly
+//!   and blocks the session on it, so renumbering it would silently unblock
+//!   the hook it exists to drive. Both answer 128 for the three states in
+//!   which the question does not apply — not a git repository, a linked
+//!   worktree, or a HEAD that is not on the trunk — because "clean" and "not
+//!   looked at" are the two answers a caller must never confuse.
 
 pub use crate::plan::{EXIT_SAVE_FAILED, EXIT_SAVE_REFUSED};
 

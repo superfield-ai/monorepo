@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use forge_core::exit::CommandOutcome;
+use forge_core::exit::{CommandOutcome, EXIT_NOT_APPLICABLE, EXIT_REFUSED};
 use forge_core::plan::schema;
 use forge_core::{
     CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group, GroupChild,
@@ -2091,8 +2091,13 @@ fn execute_command(
                     CommandOutcome::ok()
                 }
                 None => {
+                    // Refused, like every other inspection handed an id the
+                    // plan does not contain: this did not answer the question,
+                    // because there was nothing to look at, and a script that
+                    // reads `show-group <id>` to test existence got "yes" for
+                    // every typo.
                     println!("Group {} not found", id);
-                    CommandOutcome::ok()
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -2396,12 +2401,11 @@ fn execute_command(
                 let empty = forge_core::ArchiveMonth::default();
                 let held = index.get(&key).unwrap_or(&empty);
                 if json {
-                    print_json(&serde_json::json!({
+                    return print_json(&serde_json::json!({
                         "month": wanted,
                         "features": held.features,
                         "groups": held.groups,
                     }));
-                    return CommandOutcome::ok();
                 }
                 println!(
                     "{} — {} feature(s), {} group(s)",
@@ -2441,7 +2445,7 @@ fn execute_command(
                         })
                     })
                     .collect();
-                print_json(&serde_json::json!({
+                return print_json(&serde_json::json!({
                     "months": months,
                     "totals": {
                         "features": features,
@@ -2453,7 +2457,6 @@ fn execute_command(
                         "groups": active_groups,
                     },
                 }));
-                return CommandOutcome::ok();
             }
 
             if index.is_empty() {
@@ -2551,11 +2554,23 @@ fn execute_command(
             }
         },
 
+        // Both of these report a gate that could not run the way their
+        // single-gate siblings above do. They used to flatten every `Err` into
+        // an ordinary line of output and exit 0, and `workctl` reads this
+        // command's *status* to decide whether a feature's state is fresh
+        // enough to merge on — so the guard that refuses to merge on a state
+        // that would not refresh could never fire. A gate that ran and said
+        // "no" is still exit 0: that is the answer, and it is on the feature.
         Commands::SyncAll { id } => {
-            for msg in forge_workflow::sync_all_feature(db, &id) {
+            let report = forge_workflow::sync_all_feature(db, &id);
+            for msg in &report.messages {
                 println!("{}", msg);
             }
-            CommandOutcome::changed()
+            if report.every_gate_ran() {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::failed().and_changed()
+            }
         }
 
         Commands::SyncAllFeatures => {
@@ -2565,12 +2580,19 @@ fn execute_command(
                 .filter(|id| !db.features[*id].status.is_done())
                 .cloned()
                 .collect();
+            let mut all_ran = true;
             for id in &ids {
-                for msg in forge_workflow::sync_all_feature(db, id) {
+                let report = forge_workflow::sync_all_feature(db, id);
+                for msg in &report.messages {
                     println!("{}", msg);
                 }
+                all_ran &= report.every_gate_ran();
             }
-            CommandOutcome::changed()
+            if all_ran {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::failed().and_changed()
+            }
         }
 
         // --- Worktree lifecycle ---
@@ -2734,6 +2756,18 @@ fn execute_command(
             // has always rendered it. A second copy of "is trunk dirty" is
             // exactly the duplication that let the Stop hook drift.
             let report = tree_report(db);
+            // Before the dirty list, because an empty one means two different
+            // things. `tree_report` returns no dirty paths both when the trunk
+            // really is clean and when it never looked — outside a repository,
+            // inside a linked worktree, or on a branch that is not the trunk —
+            // and this arm used to answer "<trunk> is clean." to all four. A
+            // command answering confidently about a question it never asked is
+            // the failure this whole table exists to close, and `tree-status`
+            // has always said 128 for exactly these three.
+            if let Some(reason) = &report.not_applicable {
+                println!("not applicable: {}", reason.explain());
+                return CommandOutcome::with_code(EXIT_NOT_APPLICABLE);
+            }
             if report.dirty.is_empty() {
                 println!("{} is clean.", report.trunk);
                 return CommandOutcome::ok();
@@ -3014,6 +3048,15 @@ fn execute_command(
                 println!("{}", why);
                 return CommandOutcome::failed();
             }
+            // The unknown-id exception, before the issue list. `validate_feature`
+            // reports "feature 'x' not found" as an ordinary issue line, so the
+            // deliberate exit 0 below — right for a real feature with real
+            // problems — also covered a typo, and answered it as though the
+            // record had been read and found wanting.
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            }
             let issues = db.validate_feature(&id);
             if issues.is_empty() {
                 println!("{}: validated OK", id);
@@ -3230,6 +3273,13 @@ fn execute_command(
                 println!("  commit {}", &sha[..sha.len().min(8)]);
             }
             if push {
+                // A failed push does not fail the capture, for the reason
+                // `merge-feature` gives: the commit already exists on the
+                // branch, and that has to stay true whatever the network did.
+                // `capture` is asked to get the work off the trunk and onto a
+                // branch; pushing it is the part `fctl backup` is the retry
+                // for, and backup is the command that exits 1 when a push is
+                // the whole of the job.
                 if forge_git::git_push(&branch) {
                     println!("  pushed to origin/{}", branch);
                 } else {
@@ -3309,11 +3359,19 @@ fn execute_command(
                 .cloned()
                 .collect();
 
+            // Folded rather than printed and forgotten, for the reason
+            // `sync-all` gives above: a tick whose gates could not run has not
+            // observed the reality the rest of the tick then selects against.
+            let mut synced = CommandOutcome::ok();
             if !ids.is_empty() {
                 println!("Syncing {} features...", ids.len());
                 for id in &ids {
-                    for msg in forge_workflow::sync_all_feature(db, id) {
+                    let report = forge_workflow::sync_all_feature(db, id);
+                    for msg in &report.messages {
                         println!("  {}", msg);
+                    }
+                    if !report.every_gate_ran() {
+                        synced = synced.then(CommandOutcome::failed());
                     }
                 }
             }
@@ -3382,7 +3440,7 @@ fn execute_command(
                 // Phase 5: Compact — agent handles commit/push
                 println!("\nAgent: commit, push, then run `forgectl sync-all <id>`.");
             }
-            CommandOutcome::changed()
+            CommandOutcome::changed().then(synced)
         }
 
         Commands::AutoLoop { max, allow_dirty } => {
@@ -3401,11 +3459,7 @@ fn execute_command(
                 println!("=== tick {} ===", count);
                 let tick = execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
                 so_far = so_far.then(tick);
-                // A tick that refused refuses for a reason the next tick will
-                // meet unchanged — a dirty trunk does not clean itself — so
-                // spinning on it just prints the same refusal until the loop
-                // runs out.
-                if !tick.succeeded() {
+                if auto_loop_stops_here(max, tick) {
                     break;
                 }
                 if max == 0 {
@@ -3772,8 +3826,15 @@ fn tree_report(db: &Database) -> TreeReport {
     report
 }
 
-/// Render a report in whichever form was asked for, and exit with the answer.
-fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> ! {
+/// Render a report in whichever form was asked for, and hand back the answer.
+///
+/// This used to be `-> !` and end in `std::process::exit`, which is the one
+/// thing a command arm must not do: inside `fctl shell` it took the session
+/// down with it, so a `tree-status` typed mid-session ended the shell, skipped
+/// every line after it, and reported its own verdict as the session's — over
+/// the top of an earlier save that had failed and was the only thing the
+/// shell's exit code is supposed to answer for.
+fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> CommandOutcome {
     if json {
         let out = serde_json::json!({
             "applicable": report.not_applicable.is_none(),
@@ -3832,7 +3893,7 @@ fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> ! {
         }
         println!("Capture them with: fctl capture <id> [-- <paths>]");
     }
-    std::process::exit(report.exit_code())
+    CommandOutcome::with_code(report.exit_code())
 }
 
 /// Features whose declared touchpoints cover `path`.
@@ -3855,6 +3916,26 @@ fn features_claiming(db: &Database, path: &str) -> Vec<String> {
     ids
 }
 
+/// Whether `auto-loop` should stop after a tick that came back with `tick`.
+///
+/// A refusal means the tick did nothing, and the reason it gave — a dirty
+/// trunk, almost always — is one the next tick meets unchanged. For a bounded
+/// run that is the end of the story: it was asked for `max` ticks and there is
+/// nothing left for them to do, so it stops and reports the refusal.
+///
+/// `--max 0` is a different question. That is the daemon shape, and it is
+/// verbatim what `forge-supervisor` spawns by default: it was asked to keep
+/// going until something stops it, and a trunk somebody cleans a minute from
+/// now is precisely what the next tick should pick up. Breaking there turned a
+/// loop that used to wait out a dirty trunk into one that exits 6 immediately
+/// and takes its supervisor's whole restart budget down with it.
+///
+/// A tick that *failed* never stops the loop: one feature's gate erroring says
+/// nothing about the next tick, and the folded outcome still carries it.
+fn auto_loop_stops_here(max: u32, tick: CommandOutcome) -> bool {
+    max > 0 && tick.exit_code() == EXIT_REFUSED
+}
+
 /// Refuse to hand out new work on a dirty trunk, unless told not to care.
 /// Returns true when the caller should stop.
 fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
@@ -3866,17 +3947,22 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
         _ => return false,
     };
     let trunk = db.effective_default_branch();
-    println!(
+    // stderr, like every other refusal that carries a non-zero status. The
+    // caller that reads this is `workctl`, which builds its report of a failed
+    // forge subprocess out of stderr — with the refusal on stdout it had
+    // nothing there but the version banner, and duly reported
+    // "forge ensure-worktree failed: forgectl 0.1.0 (…) · by superfield.co".
+    eprintln!(
         "Refusing to {}: {} has {} uncommitted path(s).",
         what,
         trunk,
         dirt.len()
     );
-    println!(
+    eprintln!(
         "  Starting work on a dirty base strands those edits where no branch will carry them."
     );
-    println!("  Capture them first:  fctl capture <id>");
-    println!("  Or override:         fctl {} --allow-dirty", what);
+    eprintln!("  Capture them first:  fctl capture <id>");
+    eprintln!("  Or override:         fctl {} --allow-dirty", what);
     true
 }
 
@@ -4002,10 +4088,22 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
     }
 }
 
-fn print_json(value: &serde_json::Value) {
+/// Render `value` on stdout, reporting whether it got there.
+///
+/// The failure goes to stderr and the status, not to stdout: `--json` output
+/// is redirected into a file or piped into a parser, and an `Error:` line
+/// where the JSON should be, behind a zero exit, is a truncated document the
+/// caller has no way to notice. Same shape, and same fix, as `export`.
+fn print_json(value: &serde_json::Value) -> CommandOutcome {
     match serde_json::to_string_pretty(value) {
-        Ok(text) => println!("{}", text),
-        Err(e) => println!("Error: {}", e),
+        Ok(text) => {
+            println!("{}", text);
+            CommandOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("Failed to render JSON: {}", e);
+            CommandOutcome::failed()
+        }
     }
 }
 
@@ -4626,7 +4724,10 @@ pub fn run() {
                 dirty: Vec::new(),
                 not_applicable: Some(NotApplicable::NoDatabase),
             };
-            print_tree_report(&report, *porcelain, *json);
+            // The one place that still exits from inside: this runs before
+            // the database is loaded, so there is no dispatch to hand an
+            // outcome back to and nothing in memory that an exit could lose.
+            std::process::exit(print_tree_report(&report, *porcelain, *json).exit_code());
         }
     }
     if !forge_core::plan::is_managed(&db_path) {
@@ -7744,5 +7845,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `--max 0` is the daemon, and the supervisor's default vendor. A refusal
+    /// it can wait out — a dirty trunk somebody is about to capture — must not
+    /// end it: exiting 6 there took the supervisor's whole restart budget with
+    /// it and reported a self-healing condition as a crash a minute later.
+    #[test]
+    fn an_unbounded_auto_loop_waits_out_a_refusal_that_a_bounded_one_reports() {
+        assert!(
+            !auto_loop_stops_here(0, CommandOutcome::refused()),
+            "the daemon has to still be there when the trunk is cleaned"
+        );
+        assert!(
+            auto_loop_stops_here(1, CommandOutcome::refused()),
+            "a bounded run was asked for N ticks and has nothing left to do"
+        );
+        assert!(
+            !auto_loop_stops_here(5, CommandOutcome::ok()),
+            "a tick that worked never stops the loop"
+        );
+        // A failing gate on one feature says nothing about the next tick. The
+        // fold still carries it out to the exit status.
+        assert!(!auto_loop_stops_here(5, CommandOutcome::failed()));
+        assert!(!auto_loop_stops_here(0, CommandOutcome::failed()));
     }
 }

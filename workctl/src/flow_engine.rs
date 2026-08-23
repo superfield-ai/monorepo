@@ -176,7 +176,8 @@ fn run_flow_to_completion_at_depth(
             if let Err(save) = db.save(db_path) {
                 return Err(RunError::NotSaved {
                     message: format!(
-                        "[{}] halted on budget, but the halt did not reach {}: {}.                          Until it does, resuming this execution will spend past its budget.",
+                        "[{}] halted on budget, but the halt did not reach {}: {}. \
+                         Until it does, resuming this execution will spend past its budget.",
                         exec_id,
                         db_path.display(),
                         save
@@ -222,12 +223,25 @@ fn run_flow_to_completion_at_depth(
         // Even on a vendor error or a timeout: the container may still have
         // committed before it died, and those objects only exist in its own
         // scratch store until they are fetched out of it.
-        crate::import_after_sandboxed_run(&invoke_opts);
+        let imported = crate::import_after_sandboxed_run(&invoke_opts);
         let run = run
             .map_err(|e| RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, e, exec_id, vendor_id)))?;
         if run.timed_out {
             return Err(RunError::Other(format!("[{}] vendor timed out after {}s and was killed. Resume with `workctl flow auto {} --vendor {}`", exec_id, cfg.timeout, exec_id, vendor_id)));
         }
+        // Checked after the vendor's own verdict, because a vendor that died
+        // explains an import that found nothing usable. On its own, though, a
+        // refused import ends the run: the commits the agent made are in a
+        // scratch directory the next sandboxed run rebuilds over the top of,
+        // the worktree does not contain them, and every step after this one
+        // would be prompted against work that is not there.
+        imported.map_err(|e| {
+            RunError::Other(format!(
+                "[{}] the sandbox's work did not come back: {}. Nothing after this step \
+                 would have seen it.",
+                exec_id, e
+            ))
+        })?;
 
         let redact_names = db.sandbox.env.clone();
         let reply = redact_secrets(&run.reply, &redact_names);
@@ -468,7 +482,11 @@ fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<St
 /// the judge failing softly, it is this function having decided to stop the
 /// run and then not managing to record the decision — and an unrecorded halt
 /// is picked straight back up by the next `flow auto`.
-fn maybe_spin_check(
+/// `pub(crate)` for the test beside it: the one thing this function reports is
+/// a halt it could not write down, and the only way to reach that from
+/// `run_flow_to_completion` is a store that accepts the step save and then
+/// refuses the halt save a moment later.
+pub(crate) fn maybe_spin_check(
     db: &mut Database,
     db_path: &Path,
     exec_id: &str,
