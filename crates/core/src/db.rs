@@ -2500,9 +2500,25 @@ mod tests {
 
     #[test]
     fn kind_parse_roundtrip() {
-        for s in &["feature", "dev-scout", "chore"] {
-            let parsed: FeatureKind = s.parse().unwrap();
-            assert_eq!(parsed.to_string(), *s);
+        // Driven off `ALL` rather than a literal list: a kind that were added
+        // to the enum but left out of `ALL` would stop being parseable, and
+        // this test would keep passing on a hand-written list that no longer
+        // matched the type.
+        for kind in FeatureKind::ALL {
+            let parsed: FeatureKind = kind.as_str().parse().unwrap();
+            assert_eq!(parsed, kind);
+            assert_eq!(parsed.to_string(), kind.as_str());
+        }
+    }
+
+    /// An operator who mistypes a kind should learn what to type instead from
+    /// the rejection, without having to go looking for the list.
+    #[test]
+    fn kind_rejection_names_every_valid_value() {
+        let err = "bug".parse::<FeatureKind>().unwrap_err();
+        assert!(err.contains("bug"), "{}", err);
+        for kind in FeatureKind::ALL {
+            assert!(err.contains(kind.as_str()), "{} omits {}", err, kind);
         }
     }
 

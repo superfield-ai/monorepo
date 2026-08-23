@@ -383,7 +383,7 @@ Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space
 
 | Capability | Gates |
 |---|---|
-| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
+| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
 | `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `set-group-serialization-reason` |
 | `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` |
 
@@ -418,9 +418,10 @@ Never gated: every read-only query, and everything that records what git, CI, or
 | `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
 | `set-parallel-safe <id> --safe <true|false>` | yes | Set parallel_safe flag (default: false) |
 | `set-parallel-group <id> --group <name|none>` | yes | Set parallel group membership |
-| `set-kind <id> <kind>` | yes | Change feature kind |
+| `set-kind <id> <feature\|dev-scout\|chore>` | yes | Change feature kind |
 | `set-risk <id> <1-10>` | yes | Set risk level |
 | `set-handoff <id> <text>` | yes | Update agent handoff text |
+| `set-problem <id> <text>` | yes | Rewrite the problem statement (rejects an empty one) |
 | `set-spec-quality <id> <quality|none>` | yes | Set spec quality rating |
 | `set-touchpoints <id> <t1,t2,...>` | yes | Set expected touchpoints |
 | `set-test-surfaces <id> <s1,s2,...>` | yes | Set test surfaces |

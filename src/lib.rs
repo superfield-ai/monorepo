@@ -89,6 +89,26 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
     }
 }
 
+/// The clap parser for a `FeatureKind` argument.
+///
+/// clap cannot see the valid kinds through `FromStr`, so `--kind bug` used to
+/// be rejected without ever naming `feature`, `dev-scout` or `chore` — neither
+/// in the error nor in `--help`. Handing clap the possible values makes it
+/// print them in both places, and taking them from `FeatureKind::ALL` means
+/// the advertised list is the parsed list rather than a copy of it that a new
+/// kind could leave behind.
+fn kind_value_parser() -> impl clap::builder::TypedValueParser<Value = FeatureKind> {
+    // Imported here rather than at the top of the file: `map` is the only
+    // thing this needs from the trait, and nothing else in the module wants it.
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(FeatureKind::ALL.map(|kind| kind.as_str())).map(|s| {
+        // Infallible by construction: clap only hands back one of the strings
+        // it was given, and those come from the same array `from_str` searches.
+        s.parse::<FeatureKind>()
+            .expect("clap yields only the possible values, all of which parse")
+    })
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     // --- Feature commands ---
@@ -106,7 +126,7 @@ enum Commands {
         test_plan: Vec<String>,
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         agent_handoff: String,
-        #[arg(long, default_value = "feature")]
+        #[arg(long, default_value = "feature", value_parser = kind_value_parser())]
         kind: FeatureKind,
         #[arg(long, default_value = "5")]
         risk: u8,
@@ -160,6 +180,7 @@ enum Commands {
     },
     SetKind {
         id: String,
+        #[arg(value_parser = kind_value_parser())]
         kind: FeatureKind,
     },
     SetRisk {
@@ -170,6 +191,11 @@ enum Commands {
         id: String,
         #[arg(allow_hyphen_values = true)]
         handoff: String,
+    },
+    SetProblem {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        problem: String,
     },
     SetSpecQuality {
         id: String,
@@ -647,6 +673,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         Commands::SetCriteria { .. }
         | Commands::SetTestPlan { .. }
         | Commands::SetHandoff { .. }
+        | Commands::SetProblem { .. }
         | Commands::SetKind { .. }
         | Commands::SetRisk { .. }
         | Commands::SetSpecQuality { .. }
@@ -1276,6 +1303,29 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 false
             }
         },
+
+        Commands::SetProblem { id, problem } => {
+            // A problem statement can go stale, and until now the only cure
+            // was hand-editing the store. It must not be curable by emptying
+            // it, though: a blank problem is worse than a false one, because
+            // nothing downstream can tell it apart from work nobody has
+            // specified yet. Checked before the lookup, like set-risk's range.
+            if problem.trim().is_empty() {
+                println!("Problem must not be empty");
+                return false;
+            }
+            match db.get_feature_mut(&id) {
+                Some(f) => {
+                    f.problem = problem;
+                    println!("Updated problem for {}", id);
+                    true
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    false
+                }
+            }
+        }
 
         Commands::SetSpecQuality { id, quality } => match db.get_feature_mut(&id) {
             Some(f) => {
@@ -3508,9 +3558,10 @@ fn run_shell(
                     println!("  remove-dependency <feature> --depends-on <dep>");
                     println!("  set-parallel-safe <id> --safe <true|false>");
                     println!("  set-parallel-group <id> --group <name|none>");
-                    println!("  set-kind <id> <kind>");
+                    println!("  set-kind <id> <{}>", FeatureKind::value_list("|"));
                     println!("  set-risk <id> <1-10>");
                     println!("  set-handoff <id> <text>");
+                    println!("  set-problem <id> <text>");
                     println!("  set-spec-quality <id> <quality|none>");
                     println!("  set-touchpoints <id> <t1,t2,...>");
                     println!("  set-test-surfaces <id> <s1,s2,...>");
@@ -4525,6 +4576,135 @@ mod tests {
         assert_eq!(db.features["a"].kind, FeatureKind::DevScout);
     }
 
+    /// A problem statement that has gone false is the one spec field the tool
+    /// could not correct, so `set-problem` exists to correct it in place —
+    /// without disturbing anything else the spec says. Compared as serialized
+    /// JSON rather than field by field, so a field added to `Feature` later is
+    /// covered here without anyone having to remember this test.
+    #[test]
+    fn cmd_set_problem_replaces_the_text_and_leaves_every_other_field_alone() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let corrected = "the branch is gone, not merely stale";
+        let mut expected = serde_json::to_value(&db.features["a"]).unwrap();
+        expected["problem"] = serde_json::Value::String(corrected.to_string());
+
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetProblem {
+                id: "a".to_string(),
+                problem: corrected.to_string(),
+            },
+            None,
+            0,
+        );
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].problem, corrected);
+        assert_eq!(
+            serde_json::to_value(&db.features["a"]).unwrap(),
+            expected,
+            "set-problem changed a field other than the problem"
+        );
+    }
+
+    /// A mistyped id must not read as a successful correction. Refusing it
+    /// also has to leave the database clean: reporting a change that never
+    /// happened would have the caller save a file for nothing, and would hide
+    /// the typo behind a write that looks like success.
+    #[test]
+    fn cmd_set_problem_reports_a_missing_feature() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let dirty = execute_command(
+            &mut db,
+            Commands::SetProblem {
+                id: "nope".to_string(),
+                problem: "something true".to_string(),
+            },
+            None,
+            0,
+        );
+        assert!(!dirty);
+        assert_eq!(
+            db.features["a"].problem, "problem a",
+            "an unknown id must not touch some other feature"
+        );
+    }
+
+    /// A blank problem is worse than a stale one: nothing downstream can tell
+    /// an emptied statement from work nobody has specified yet, so whitespace
+    /// is not an escape hatch for deleting one.
+    #[test]
+    fn cmd_set_problem_rejects_an_empty_statement() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        for blank in ["", "   ", "\n\t "] {
+            let dirty = execute_command(
+                &mut db,
+                Commands::SetProblem {
+                    id: "a".to_string(),
+                    problem: blank.to_string(),
+                },
+                None,
+                0,
+            );
+            assert!(!dirty, "a blank problem {:?} was accepted", blank);
+            assert_eq!(
+                db.features["a"].problem, "problem a",
+                "a blank problem {:?} overwrote the real one",
+                blank
+            );
+        }
+    }
+
+    /// The kinds have to reach the operator from the parser itself. clap gets
+    /// them from `FeatureKind::ALL`, so pin that the argument really carries
+    /// that list and that every entry in it still parses — the failure this
+    /// guards against is a kind added to the enum but left out of `ALL`,
+    /// which would be unlistable and unparseable at once.
+    #[test]
+    fn kind_arguments_offer_every_kind_as_a_possible_value() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let expected: Vec<String> = FeatureKind::ALL
+            .iter()
+            .map(|kind| kind.as_str().to_string())
+            .collect();
+
+        for (subcommand, argument) in [("set-kind", "kind"), ("add-feature", "kind")] {
+            let sub = cli
+                .get_subcommands()
+                .find(|c| c.get_name() == subcommand)
+                .unwrap_or_else(|| panic!("{} is missing", subcommand));
+            let arg = sub
+                .get_arguments()
+                .find(|a| a.get_id() == argument)
+                .unwrap_or_else(|| panic!("{} has no {} argument", subcommand, argument));
+            let offered: Vec<String> = arg
+                .get_possible_values()
+                .iter()
+                .map(|v| v.get_name().to_string())
+                .collect();
+            assert_eq!(
+                offered, expected,
+                "{} {} does not offer every kind",
+                subcommand, argument
+            );
+        }
+
+        for kind in FeatureKind::ALL {
+            match Cli::try_parse_from(["fctl", "set-kind", "a", kind.as_str()]).map(|c| c.command) {
+                Ok(Commands::SetKind { kind: parsed, .. }) => assert_eq!(parsed, kind),
+                other => panic!(
+                    "set-kind rejected {}: {:?}",
+                    kind,
+                    other.map(|c| command_name(&c))
+                ),
+            }
+        }
+    }
+
     #[test]
     fn cmd_set_spec_quality() {
         let mut db = Database::new();
@@ -5174,6 +5354,10 @@ mod tests {
                 id: "a".into(),
                 handoff: "h".into(),
             },
+            Commands::SetProblem {
+                id: "a".into(),
+                problem: "p".into(),
+            },
         ];
         for cmd in &cmds {
             assert!(
@@ -5187,6 +5371,22 @@ mod tests {
                 cmd
             );
         }
+    }
+
+    /// `set-problem` edits the spec, so it belongs behind the same capability
+    /// as the other spec editors — and holding a different capability must
+    /// not be mistaken for holding that one.
+    #[test]
+    fn caps_set_problem_needs_the_spec_capability() {
+        let cmd = Commands::SetProblem {
+            id: "a".into(),
+            problem: "p".into(),
+        };
+        assert_eq!(required_capability(&cmd), Some(Capability::Spec));
+        assert!(check_capability(&cmd, &[Capability::Spec], None).is_ok());
+        let refused = check_capability(&cmd, &[Capability::Plan], None).unwrap_err();
+        assert!(refused.contains("set-problem"), "{}", refused);
+        assert!(refused.contains("spec"), "{}", refused);
     }
 
     #[test]
@@ -5304,6 +5504,16 @@ mod tests {
             }
             other => panic!(
                 "set-handoff rejected a dash-leading handoff: {:?}",
+                other.map(|c| command_name(&c))
+            ),
+        }
+
+        match parse(&["fctl", "set-problem", "f", "--force is never used here"]) {
+            Ok(Commands::SetProblem { problem, .. }) => {
+                assert_eq!(problem, "--force is never used here")
+            }
+            other => panic!(
+                "set-problem rejected a dash-leading problem: {:?}",
                 other.map(|c| command_name(&c))
             ),
         }
