@@ -327,11 +327,83 @@ const UNGROUPED_ORDER: u32 = 99;
 /// that a crashed or abandoned session does not block a feature indefinitely.
 const CLAIM_LEASE_SECS: u64 = 4 * 3600;
 
+/// What a feature's claim actually means right now.
+///
+/// Every surface that reports a claim reads this rather than testing
+/// `claimed_by` for `Some`. That distinction is the whole point: a claim is a
+/// lease, not a lock, so `claimed_by` on its own says who *last* took the
+/// feature and nothing about whether anyone still holds it. Reading the field
+/// directly is how a dead claim came to render identically to a live one on
+/// every surface but the selector — which had been quietly reclaiming expired
+/// work all along without anything telling a reader so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimState {
+    /// Nobody has ever claimed it, or the claim was released.
+    Unclaimed,
+    /// Held right now: the lease has not run out.
+    Held { by: String, secs_held: u64 },
+    /// Claimed once, lease since run out. Free for the next caller to take.
+    Expired { by: String, secs_ago: u64 },
+    /// The work is finished, so no claim on it can mean anything. Reported
+    /// separately from `Unclaimed` because the row may still carry a
+    /// `claimed_by`: releasing on merge fixes that going forward, and this
+    /// arm makes every row already written before that read correctly
+    /// without a migration.
+    Released { by: String },
+}
+
+/// Read `f`'s claim as one of the four states above.
+pub fn claim_state(f: &Feature, now: u64) -> ClaimState {
+    let Some(by) = f.claimed_by.clone() else {
+        return ClaimState::Unclaimed;
+    };
+    if f.status.is_done() {
+        return ClaimState::Released { by };
+    }
+    let age = now.saturating_sub(f.claimed_at.unwrap_or(0));
+    if age < CLAIM_LEASE_SECS {
+        ClaimState::Held { by, secs_held: age }
+    } else {
+        ClaimState::Expired {
+            by,
+            secs_ago: age - CLAIM_LEASE_SECS,
+        }
+    }
+}
+
+impl ClaimState {
+    /// Who last took the feature, whatever the claim now means.
+    pub fn holder(&self) -> Option<&str> {
+        match self {
+            ClaimState::Unclaimed => None,
+            ClaimState::Held { by, .. }
+            | ClaimState::Expired { by, .. }
+            | ClaimState::Released { by } => Some(by.as_str()),
+        }
+    }
+
+    /// Whether the next caller may take this feature without waiting.
+    pub fn is_reclaimable(&self) -> bool {
+        !matches!(self, ClaimState::Held { .. })
+    }
+}
+
 /// Whether `f` is currently held by anyone, lease still unexpired — claim
 /// facts without regard to who's asking. `is_claim_blocking` and
 /// `recompute_status` each add their own "who" question on top of this.
 fn claim_active(f: &Feature, now: u64) -> bool {
     f.claimed_by.is_some() && now.saturating_sub(f.claimed_at.unwrap_or(0)) < CLAIM_LEASE_SECS
+}
+
+/// Drop any claim on `f`. Returns whether there was one to drop.
+///
+/// Called when the work reaches trunk: a merged feature that still names a
+/// holder is the state that made 22 of this plan's claims read live forever.
+pub fn release_claim(f: &mut Feature) -> bool {
+    let had = f.claimed_by.is_some() || f.claimed_at.is_some();
+    f.claimed_by = None;
+    f.claimed_at = None;
+    had
 }
 
 /// Whether `f`'s claim should keep `caller` from selecting it: someone else
@@ -1639,6 +1711,93 @@ mod tests {
             !is_claim_blocking(&f, Some("agent-2"), 1_000 + CLAIM_LEASE_SECS),
             "a lease that has fully elapsed must stop blocking other callers"
         );
+    }
+
+    #[test]
+    fn claim_state_reads_unclaimed_held_and_expired_apart() {
+        let mut f = make_feature("a");
+        assert_eq!(claim_state(&f, 1_000), ClaimState::Unclaimed);
+
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert_eq!(
+            claim_state(&f, 1_000 + CLAIM_LEASE_SECS - 1),
+            ClaimState::Held {
+                by: "agent-1".to_string(),
+                secs_held: CLAIM_LEASE_SECS - 1
+            },
+            "inside the lease the claim is held"
+        );
+        assert_eq!(
+            claim_state(&f, 1_000 + CLAIM_LEASE_SECS + 60),
+            ClaimState::Expired {
+                by: "agent-1".to_string(),
+                secs_ago: 60
+            },
+            "past the lease it is expired, and says by how long"
+        );
+    }
+
+    #[test]
+    fn a_done_feature_reports_its_claim_released_whatever_the_field_says() {
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        f.status = FeatureStatus::Merged;
+        assert_eq!(
+            claim_state(&f, 1_001),
+            ClaimState::Released {
+                by: "agent-1".to_string()
+            },
+            "finished work is never held, even inside the lease window — this is \
+             what makes rows written before merge released claims read correctly"
+        );
+    }
+
+    #[test]
+    fn only_a_held_claim_is_not_reclaimable() {
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(!claim_state(&f, 1_000).is_reclaimable());
+        assert!(claim_state(&f, 1_000 + CLAIM_LEASE_SECS).is_reclaimable());
+        assert!(claim_state(&make_feature("b"), 1_000).is_reclaimable());
+    }
+
+    #[test]
+    fn claim_state_agrees_with_the_selector_about_who_is_blocked() {
+        // The two must not drift: a state the display calls expired is
+        // exactly one the selector will hand to somebody else.
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        for now in [
+            1_000,
+            1_000 + CLAIM_LEASE_SECS - 1,
+            1_000 + CLAIM_LEASE_SECS,
+        ] {
+            assert_eq!(
+                claim_state(&f, now).is_reclaimable(),
+                !is_claim_blocking(&f, Some("agent-2"), now),
+                "display and selector disagreed at now={}",
+                now
+            );
+        }
+    }
+
+    #[test]
+    fn release_claim_clears_both_fields_and_reports_whether_it_had_to() {
+        let mut f = make_feature("a");
+        assert!(
+            !release_claim(&mut f),
+            "nothing to release on a fresh feature"
+        );
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(release_claim(&mut f));
+        assert_eq!(f.claimed_by, None);
+        assert_eq!(f.claimed_at, None);
+        assert_eq!(claim_state(&f, 1_000), ClaimState::Unclaimed);
     }
 
     #[test]
