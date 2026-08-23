@@ -46,11 +46,26 @@ If nothing resolves, say so and name the four as the fix (`cargo build --release
 ## The loop
 
 0. **Check the tree is clean**: `fctl check-clean`. If trunk is dirty, `fctl capture <id>` it first — the selection commands refuse on a dirty trunk anyway, and starting new work on top of stray edits strands them.
-1. **Pick work**: `fctl show-plan` prints the whole picture in one shot — the next feature, everything ready now, the full group tree, and this loop — and is the best first command in an unfamiliar repo. Then `fctl show-ready` to see what's unblocked, or `fctl select-next --claim` to have forgectl pick the single best next feature (plan order + risk) *and* take it — this stamps you as `claimed_by` and advances the feature to `in-progress`, so a second concurrent session (another agent, or a human) asking `select-next` doesn't get handed the same feature while your lease is active (`CLAIM_LEASE_SECS`, 4 hours). Drop `--claim` for a look-but-don't-take query. `fctl show-group <id>` and `fctl plan-position <id>` give context on where a feature sits.
-2. **Do the work** on the feature's branch (`fctl show-feature <id>` has the branch name, acceptance criteria, and test plan).
-3. **Record git/CI reality as it changes** — `fctl set-branch <id> --sha <sha>`, `fctl sync-all <id>` (re-derives status from git + CI). **You cannot hand-set a feature's status** — `set-status` now only accepts `wontfix`; every other status (`specced`, `in-progress`, `coded`, `qa`) is derived automatically from git/CI/review reality by `sync-branch`/`sync-all`, and `merged` is only ever set by `merge-feature`. forgectl derives readiness from git and CI, not from a model's claim — that's the whole point of using it instead of freeform tracking. The only status nudge left to you is `fctl set-status <id> wontfix`, for marking something out of scope.
-4. **Check before merging**: `fctl check-merge-ready <id>` lists every blocking reason (draft branch, missing criteria, CI not green or stale, stale/failing review, not mergeable, …). Don't merge past a reason you haven't actually resolved.
-5. **Merge**: `fctl merge-feature <id>`. This does a local `git merge --no-ff` into the configured trunk branch (`fctl show-default-branch`), deletes the feature branch, and — when an `origin` remote exists — pushes trunk to `origin` itself. Pass `--no-push` to keep a merge fully local.
+1. **Pick work**: `fctl show-plan` prints the whole picture in one shot — the next feature, everything ready now, the full group tree, and this loop — and is the best first command in an unfamiliar repo. Then `fctl show-ready` to see what's unblocked, or `fctl select-next --claim` to have forgectl pick the single best next feature (plan order + risk) *and* take it — this stamps you as `claimed_by` and advances the feature to `in-progress`. A claim excludes only a caller whose identity *differs* from the one holding it, and that identity is `$FORGECTL_AGENT`: unset, it resolves to `unidentified` for everybody, so two sessions that both leave it unset are a single caller to forgectl and the second is handed the feature the first just claimed. Export a distinct `FORGECTL_AGENT` before claiming, or the claim isolates nothing. The lease runs 4 hours from `claimed_at` (`CLAIM_LEASE_SECS`), is refreshed only by claiming again, and nothing else ever releases it. Drop `--claim` for a look-but-don't-take query. `fctl show-group <id>` and `fctl plan-position <id>` give context on where a feature sits.
+2. **Do the work** on the feature's branch, in a worktree of its own: `fctl ensure-worktree <id>` puts that branch in `../wt-<id>`, and `fctl show-feature <id>` has the branch name, acceptance criteria, and test plan.
+3. **Commit it, on that branch, in that worktree**, before any gate runs. Every gate reads git refs, so uncommitted files count for nothing: a branch with no commit of its own is a draft, and `check-merge-ready` answers `branch-has-no-commits` (or `no-branch`) rather than "you forgot to commit". A commit on trunk is not a substitute — `merge-feature` merges the branch. `check-clean` won't warn you, because it only ever looks at trunk and reports `not applicable` from inside a linked worktree; `fctl worktree-status` is what names a dirty feature worktree.
+4. **Record git/CI reality as it changes** — `fctl set-branch <id> --sha <sha>`, `fctl sync-all <id>` (re-derives status from git + CI). **You cannot hand-set a feature's status** — `set-status` now only accepts `wontfix`; every other status (`specced`, `in-progress`, `coded`, `qa`) is derived automatically from git/CI/review reality by `sync-branch`/`sync-all`, and `merged` is only ever set by `merge-feature`. forgectl derives readiness from git and CI, not from a model's claim — that's the whole point of using it instead of freeform tracking. The only status nudge left to you is `fctl set-status <id> wontfix`, for marking something out of scope. `sync-all` is also the CI gate: it runs `sync-branch`, then `run-ci`, then review, in that order, because `run-ci` stamps its result against the SHA `sync-branch` just recorded and review reads the CI-side test counts and stamps its verdict against that same SHA. `run-ci` runs the configured command (`fctl show-ci-command`) inside the branch's worktree and is the only thing that writes the green/red result — a `cargo test` you ran yourself records nothing, so the feature still reads `checks-not-green` however green your terminal was.
+5. **Check before merging**: `fctl check-merge-ready <id>` lists every blocking reason (draft branch — meaning nothing is committed on it, missing criteria, CI not green or stale, stale/failing review, not mergeable, …). Don't merge past a reason you haven't actually resolved.
+6. **Merge**: `fctl merge-feature <id>`, run from the main checkout rather than from inside the feature worktree, since the merge checks trunk out and git refuses to check out a branch another worktree already holds. This does a local `git merge --no-ff` into the configured trunk branch (`fctl show-default-branch`), deletes the feature branch, and — when an `origin` remote exists — pushes trunk to `origin` itself. Pass `--no-push` to keep a merge fully local.
+
+## Running several features at once
+
+Several workers can drive this loop against one plan at the same time. The store is shared whichever checkout they run from — it resolves through the repository's common git dir, so a linked worktree finds the same `<root>.plan` as the main checkout, and a concurrent save that loses the race exits 4 and just wants the command re-run. Three things have to hold for a wave to be worth running, and forgectl enforces none of them.
+
+**A distinct `$FORGECTL_AGENT` per worker.** It is the identity a claim is recorded under; leave it unset and every worker is the same caller, claims exclude nobody, and two workers start the same feature.
+
+**One worktree per feature.** `fctl ensure-worktree <id>` creates `../wt-<id>` on the feature's branch and refuses if another worktree already holds that branch, `fctl find-worktree <id>` returns the path, and `fctl worktree-status` reports each feature worktree clean or dirty — the only command that surfaces uncommitted feature work, since `check-clean` answers for trunk alone. One checkout cannot be on two branches.
+
+**A wave whose files don't overlap.** Compare `expected_touchpoints` across the candidates — `fctl show-feature <id>` prints them — and don't hand two workers features that name the same files. Nothing checks this for you: no selector, gate or audit compares two features' touchpoints. Overlap doesn't cost anything while the workers are editing, because each has its own worktree; it costs at the end, when merges serialize on trunk and the second feature's diff conflicts at `merge-feature` time, long after both workers thought they were done.
+
+`fctl select-batch` proposes a wave of its own — one primary pick, the only one `--claim` claims, plus speculative picks drawn from features that are `parallel_safe` and sit in a different group from the primary. `parallel_safe` gates that speculative slot and nothing else; it is `false` on every feature `add-feature` creates, and set with `fctl set-parallel-safe <id> --safe true`, which needs `replan`. The suggestion never looks at touchpoints, so that check stays yours.
+
+Trunk stays shared however many workers there are: `select-next`, `select-batch`, `ensure-worktree` and `tick` all refuse while it is dirty, so one worker's stray edits in the main checkout stall everyone else's selection.
 
 ## Work that isn't a feature yet
 
@@ -96,7 +111,7 @@ For direct control instead of conversational flow, this plugin provides:
 | `/forgectl:spec <id>` | Add or update a feature's spec fields |
 | `/forgectl:replan [change]` | Inspect or reorganize the DAG (needs `replan`) |
 | `/forgectl:capture <id>` | Commit stray trunk work onto a branch and into the ledger |
-| `/forgectl:done <feature-id>` | Sync, check merge-readiness, merge |
+| `/forgectl:done <feature-id>` | Commit the branch, sync, check merge-readiness, merge |
 | `/forgectl:backup` | Manual trunk push (the normal path is automatic) |
 
 ## Planning new work
@@ -116,10 +131,10 @@ Capabilities come from `$FORGECTL_CAPS` (comma- or space-separated; `all` grants
 | Capability | Gates | Default |
 | --- | --- | --- |
 | `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` | granted |
-| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start` | granted |
+| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` | granted |
 | `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` | **denied** |
 
-Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI/review reality (`sync-*`, `set-branch`, `set-ci`, `merge-feature`, …) are never gated: they describe reality rather than reshaping the plan.
+Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI/review reality (`sync-*`, `run-ci`, `set-branch`, `set-ci`, `ensure-worktree`, `merge-feature`, …) are never gated: they describe reality rather than reshaping the plan.
 
 Run `fctl show-capabilities` to see what the current caller holds. A refusal exits 3 and names the command, the capability, and what to grant.
 
@@ -139,4 +154,4 @@ Run `fctl show-capabilities` to see what the current caller holds. A refusal exi
 
 A 4 is the one worth retrying automatically, and the only one. Retrying a 5 loops.
 
-**Do not set `$FORGECTL_CAPS` to get past a refusal.** It's trivially self-granted — that's exactly why granting it must be the user's deliberate act, not an agent's convenience. When you hit the gate, write up the exact commands you would run and hand them to the user. `$FORGECTL_AGENT`, if set, only labels the caller in refusal messages; it grants nothing.
+**Do not set `$FORGECTL_CAPS` to get past a refusal.** It's trivially self-granted — that's exactly why granting it must be the user's deliberate act, not an agent's convenience. When you hit the gate, write up the exact commands you would run and hand them to the user. `$FORGECTL_AGENT` grants nothing — in a refusal it only labels who was refused. It is not inert, though: it is the identity claims are recorded under, so export a distinct one per worker anyway.
