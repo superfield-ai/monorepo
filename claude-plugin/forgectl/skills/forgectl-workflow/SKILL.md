@@ -79,7 +79,7 @@ Sometimes work happens in the trunk working tree before any feature tracks it �
 
 `fctl merge-feature <id>` pushes the trunk branch to `origin` itself, right after the local merge, whenever an `origin` remote is configured. This lives in `merge-feature` rather than a plugin hook, so it happens the same way whether the caller is Claude Code, a `workctl`-supervised loop, or anything else that shells out to it — not just Bash commands run directly in this session. **After a merge, don't push yourself** — it's redundant and produces a confusing double-push message. Pass `--no-push` to keep a merge fully local.
 
-At any other time pushing is yours to do — `merge-feature` only pushes as a side effect of an actual merge. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `/forgectl:backup` for the trunk (also the right tool after a `--no-push` merge, or when the automatic push failed), `fctl capture <id> --push` when capturing, or push the specific branch explicitly — don't assume the trunk is called `main`, ask `fctl show-default-branch`.
+At any other time pushing is yours to do — `merge-feature` only pushes as a side effect of an actual merge. Nothing pushes a feature branch that hasn't been merged yet, and nothing pushes trunk if no merge ran. Use `fctl backup` (or `/forgectl:backup`) for the trunk — also the right tool after a `--no-push` merge, or when the automatic push failed. It resolves the configured trunk itself and runs the same push `merge-feature` does, so nothing outside the binary has to know what the trunk is called; `fctl backup <branch>` pushes a named branch instead, which is how a long-running feature branch gets backed up before it is merge-ready. `fctl capture <id> --push` pushes as part of capturing. Don't compose `git push` yourself, and don't assume the trunk is called `main`.
 
 ## Before a change to the plan's file format: read the history, don't export
 
@@ -112,7 +112,7 @@ For direct control instead of conversational flow, this plugin provides:
 | `/forgectl:replan [change]` | Inspect or reorganize the DAG (needs `replan`) |
 | `/forgectl:capture <id>` | Commit stray trunk work onto a branch and into the ledger |
 | `/forgectl:done <feature-id>` | Commit the branch, sync, check merge-readiness, merge |
-| `/forgectl:backup` | Manual trunk push (the normal path is automatic) |
+| `/forgectl:backup [branch]` | Manual push of the trunk, or of a named branch (the normal path is automatic) |
 
 ## Planning new work
 

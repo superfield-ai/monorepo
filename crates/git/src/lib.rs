@@ -399,8 +399,48 @@ pub fn git_operation_in_progress() -> Option<&'static str> {
     None
 }
 
+/// What one push to `origin` did.
+///
+/// Richer than a `bool` because the callers disagree about what to make of
+/// each case: `merge-feature` treats a refused push as a footnote on a merge
+/// that already succeeded locally, while `backup` treats it as the command
+/// failing outright — and both have to be able to repeat what git said rather
+/// than inventing a message of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The branch reached `origin`.
+    Pushed,
+    /// There is no `origin` remote to push to. Deliberately distinct from a
+    /// push that ran and was refused: the old plugin hook treated the two the
+    /// same and stayed silent, which read as the push having succeeded.
+    NoRemote,
+    /// git ran and refused. Carries git's own stderr, trimmed.
+    Failed(String),
+}
+
+/// Push `branch` to `origin`, setting it as the upstream.
+///
+/// The one push in the tree. `merge-feature`'s automatic push of the trunk and
+/// `backup`'s manual one both come through here, so the two cannot come to
+/// disagree about what pushing a branch means — a second spelling elsewhere is
+/// how the argv, the `origin` precheck and the error handling drift apart.
+pub fn git_push_to_origin(branch: &str) -> PushOutcome {
+    if !git_has_remote("origin") {
+        return PushOutcome::NoRemote;
+    }
+    let push = run("git", &["push", "-u", "origin", branch]);
+    if push.exit_ok {
+        PushOutcome::Pushed
+    } else {
+        PushOutcome::Failed(push.stderr.trim().to_string())
+    }
+}
+
+/// Whether `branch` reached `origin`, for the caller that only wants the
+/// verdict. Expressed on top of [`git_push_to_origin`] so that this stays one
+/// push path rather than becoming a second copy of the same argv.
 pub fn git_push(branch: &str) -> bool {
-    run("git", &["push", "-u", "origin", branch]).exit_ok
+    matches!(git_push_to_origin(branch), PushOutcome::Pushed)
 }
 
 /// Whether `name` is a configured remote. `merge-feature` uses this to decide
@@ -716,6 +756,61 @@ mod tests {
         assert!(!main_says, "the main checkout is not a linked worktree");
         assert!(wt_says, "a linked worktree should report as one");
         let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The shared push path's happy case, against a bare repo created beside
+    /// the work repo — never a real remote.
+    #[test]
+    fn push_to_origin_reports_a_branch_that_reached_a_real_remote() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-push-origin-test");
+        let origin = repo
+            .parent()
+            .unwrap()
+            .join("forge-git-push-origin-test-origin.git");
+        let _ = std::fs::remove_dir_all(&origin);
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(
+            &repo,
+            &format!("git remote add origin {}", origin.display()),
+        );
+
+        let outcome = in_repo(&repo, || git_push_to_origin("main"));
+
+        assert_eq!(outcome, PushOutcome::Pushed);
+        let refs = run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
+        assert!(
+            refs.exit_ok && !refs.stdout.trim().is_empty(),
+            "origin should hold the pushed branch"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// No remote at all is its own outcome, not a failure with a made-up
+    /// message: the callers word it differently, and only one of them treats
+    /// it as an error.
+    #[test]
+    fn push_to_origin_distinguishes_a_missing_remote_from_a_refused_push() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-push-noremote-test");
+
+        let missing = in_repo(&repo, || git_push_to_origin("main"));
+        sh(
+            &repo,
+            "git remote add origin /nonexistent/does-not-exist.git",
+        );
+        let refused = in_repo(&repo, || git_push_to_origin("main"));
+
+        assert_eq!(missing, PushOutcome::NoRemote);
+        match refused {
+            PushOutcome::Failed(err) => assert!(
+                !err.is_empty(),
+                "a refused push must carry git's own words, not an empty string"
+            ),
+            other => panic!("a push to a nonexistent remote should fail: {:?}", other),
+        }
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

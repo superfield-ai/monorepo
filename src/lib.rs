@@ -405,6 +405,13 @@ enum Commands {
         #[arg(long)]
         no_push: bool,
     },
+    /// Push a branch to origin — the configured trunk unless one is named
+    Backup {
+        /// The branch to push. Defaults to the configured trunk, which this
+        /// command resolves itself: naming one is for backing up a
+        /// long-running feature branch that is not merge-ready yet.
+        branch: Option<String>,
+    },
     /// Validate a feature (check deps, phase assignment, criteria)
     ValidateFeature {
         id: String,
@@ -685,6 +692,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::PlanPosition { .. }
         | Commands::StatusSummary { .. }
         | Commands::MergeFeature { .. }
+        | Commands::Backup { .. }
         | Commands::ValidateFeature { .. }
         | Commands::Tick { .. }
         | Commands::AutoLoop { .. }
@@ -929,6 +937,58 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
             _ => None,
         },
     }
+}
+
+/// What `fctl backup` did: which branch it pushed, and how that went.
+///
+/// Split out from the command arm the same way `TreeReport` is, and for the
+/// same reason: the arm ends in `std::process::exit` on failure, which would
+/// take the test harness down with it, so the tests drive this instead and the
+/// arm is left with nothing but printing and the exit code.
+struct BackupReport {
+    branch: String,
+    outcome: forge_git::PushOutcome,
+}
+
+impl BackupReport {
+    /// The single line the command prints. A failed push repeats git's own
+    /// words rather than summarising them — "push failed" alone leaves the
+    /// operator to re-run git by hand just to find out why.
+    fn message(&self) -> String {
+        match &self.outcome {
+            forge_git::PushOutcome::Pushed => format!("pushed origin/{}", self.branch),
+            forge_git::PushOutcome::NoRemote => format!(
+                "no 'origin' remote configured — nothing to push {} to",
+                self.branch
+            ),
+            forge_git::PushOutcome::Failed(err) => {
+                format!("push of {} to origin failed: {}", self.branch, err)
+            }
+        }
+    }
+
+    /// 1, the ordinary failure code, for anything that left the branch
+    /// unpushed. Missing remote included: pushing is the whole of this
+    /// command's job, so having nowhere to push to is a failure of it, even
+    /// though `merge-feature` reasonably treats the same outcome as a note.
+    fn exit_code(&self) -> i32 {
+        match self.outcome {
+            forge_git::PushOutcome::Pushed => 0,
+            _ => 1,
+        }
+    }
+}
+
+/// Push `branch`, or the configured trunk when no branch is named.
+///
+/// Resolving the trunk is deliberately this function's job rather than the
+/// caller's: the point of the command is that a caller — a shell script, a
+/// Claude Code command file — never has to know the trunk's name, ask for it,
+/// or compose a push out of it.
+fn backup(db: &Database, branch: Option<String>) -> BackupReport {
+    let branch = branch.unwrap_or_else(|| db.effective_default_branch().to_string());
+    let outcome = forge_git::git_push_to_origin(&branch);
+    BackupReport { branch, outcome }
 }
 
 // --- Command execution ---
@@ -2344,20 +2404,37 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // branch delete above rather than gating it.
             if no_push {
                 // Silent: --no-push is an explicit request to stay local.
-            } else if !forge_git::git_has_remote("origin") {
-                println!("no 'origin' remote — merge stayed local");
             } else {
-                let push = forge_git::run("git", &["push", "-u", "origin", &trunk]);
-                if push.exit_ok {
-                    println!("pushed origin/{}", trunk);
-                } else {
-                    println!(
-                        "push failed — local merge is intact; retry with git push or /forgectl:backup: {}",
-                        push.stderr.trim()
-                    );
+                // The same push `backup` runs, so the two can never come to
+                // mean different things by "push the trunk"; only the wording
+                // of the outcome is this caller's own.
+                match forge_git::git_push_to_origin(&trunk) {
+                    forge_git::PushOutcome::Pushed => println!("pushed origin/{}", trunk),
+                    forge_git::PushOutcome::NoRemote => {
+                        println!("no 'origin' remote — merge stayed local")
+                    }
+                    forge_git::PushOutcome::Failed(err) => println!(
+                        "push failed — local merge is intact; retry with fctl backup: {}",
+                        err
+                    ),
                 }
             }
             true
+        }
+
+        Commands::Backup { branch } => {
+            let report = backup(db, branch);
+            if report.exit_code() == 0 {
+                println!("{}", report.message());
+                false
+            } else {
+                // A failure goes to stderr and takes the process down with a
+                // non-zero status: the only reason to run this command is to
+                // learn whether the push landed, and a caller that has to
+                // parse stdout to find out is a caller that will miss it.
+                eprintln!("{}", report.message());
+                std::process::exit(report.exit_code());
+            }
         }
 
         Commands::ValidateFeature { id } => {
@@ -3445,6 +3522,7 @@ fn run_shell(
                     println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");
                     println!("  select-next / select-batch [--max-spec N] / plan-position <id> / status-summary");
                     println!("  merge-feature <id> / validate-feature <id>");
+                    println!("  backup [branch]");
                     println!("  bump <id> / bump-now <id> / clear-bump-now <id>");
                     println!("  adhoc-start <id> --branch <branch> / adhoc-status / adhoc-integrate <id> --group <group>");
                     println!("  tick / auto-loop [--max N] / retry-stalled");
@@ -6174,6 +6252,150 @@ mod tests {
         assert!(
             branch_gone,
             "feature branch should still be deleted despite the push failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // --- backup: the manual push ---
+    //
+    // `backup` is the manual half of the push `merge-feature` does
+    // automatically, and it runs the same `forge_git::git_push_to_origin`.
+    // These exercise the report rather than the command arm: the arm ends in
+    // `std::process::exit` on failure, which would end the test harness too.
+
+    /// A repo whose trunk is deliberately not called `main`, with a bare repo
+    /// beside it as `origin`. `main` does not exist at all, so a push that
+    /// assumed the name rather than resolving it cannot pass by accident.
+    fn repo_with_named_trunk(name: &str, trunk: &str) -> (PathBuf, PathBuf) {
+        let repo = init_repo(name);
+        sh(&repo, &format!("git branch -m main {}", trunk));
+        let origin = repo.parent().unwrap().join(format!("{}-origin.git", name));
+        let _ = std::fs::remove_dir_all(&origin);
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(
+            &repo,
+            &format!("git remote add origin {}", origin.display()),
+        );
+        (repo, origin)
+    }
+
+    fn db_with_configured_trunk(trunk: &str) -> Database {
+        let mut db = Database::new();
+        db.set_config(forge_core::config::Config {
+            trunk: Resolved {
+                value: trunk.to_string(),
+                layer: Layer::Project,
+            },
+            ..Default::default()
+        });
+        db
+    }
+
+    /// Criterion 1: `backup` resolves the trunk through the config layer
+    /// itself. The old plugin prompt made the caller run `show-default-branch`
+    /// and compose the push, which only worked for one caller.
+    #[test]
+    fn backup_pushes_the_configured_trunk_rather_than_a_hardcoded_main() {
+        let _guard = lock_cwd();
+        let (repo, origin) = repo_with_named_trunk("forgectl-backup-trunk-test", "trunk");
+        let db = db_with_configured_trunk("trunk");
+
+        let report = in_dir(&repo, || backup(&db, None));
+
+        assert_eq!(report.exit_code(), 0, "{}", report.message());
+        assert_eq!(report.message(), "pushed origin/trunk");
+        let pushed = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "trunk"]);
+        assert!(
+            pushed.exit_ok && !pushed.stdout.trim().is_empty(),
+            "origin should hold the configured trunk, not something called main"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// Criterion 2: the optional argument is what replaces
+    /// `FORGECTL_BACKUP_BRANCH` — backing up a long-running feature branch
+    /// that is nowhere near merge-ready.
+    #[test]
+    fn backup_pushes_a_named_branch_instead_of_the_trunk() {
+        let _guard = lock_cwd();
+        let (repo, origin) = repo_with_named_trunk("forgectl-backup-named-test", "trunk");
+        sh(
+            &repo,
+            "git checkout -qb feature/long && echo work > work.txt && git add -A && git commit -qm work",
+        );
+        let db = db_with_configured_trunk("trunk");
+
+        let report = in_dir(&repo, || backup(&db, Some("feature/long".to_string())));
+
+        assert_eq!(report.exit_code(), 0, "{}", report.message());
+        let pushed = forge_git::run(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "feature/long"],
+        );
+        assert!(
+            pushed.exit_ok && !pushed.stdout.trim().is_empty(),
+            "origin should hold the branch that was named"
+        );
+        let trunk_pushed = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "trunk"]);
+        assert!(
+            trunk_pushed.exit_ok && trunk_pushed.stdout.trim().is_empty(),
+            "naming a branch must push that branch and nothing else"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// No `origin` is a failure of this command specifically: pushing is the
+    /// whole of its job, so there is nothing left for it to have done. That is
+    /// a different verdict from `merge-feature`'s over the same outcome, which
+    /// is why the shared push path reports the outcome and lets each caller
+    /// decide.
+    #[test]
+    fn backup_with_no_origin_says_so_plainly_and_fails() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-backup-noorigin-test");
+        let db = Database::new();
+
+        let report = in_dir(&repo, || backup(&db, None));
+
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(
+            report.message(),
+            "no 'origin' remote configured — nothing to push main to"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Criterion 4: git's own words, not "push failed". Anything less leaves
+    /// the operator re-running git by hand just to learn why.
+    #[test]
+    fn backup_surfaces_gits_own_error_text_when_the_push_fails() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-backup-pushfail-test");
+        sh(
+            &repo,
+            "git remote add origin /nonexistent/does-not-exist.git",
+        );
+        let db = Database::new();
+
+        let report = in_dir(&repo, || backup(&db, None));
+
+        assert_eq!(report.exit_code(), 1);
+        let message = report.message();
+        assert!(
+            message.starts_with("push of main to origin failed: "),
+            "unexpected message: {}",
+            message
+        );
+        assert!(
+            message.contains("/nonexistent/does-not-exist.git"),
+            "git names the remote it could not reach; that text must survive: {}",
+            message
         );
 
         let _ = std::fs::remove_dir_all(&repo);
