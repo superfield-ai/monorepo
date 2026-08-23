@@ -368,6 +368,83 @@ function renderDag(d) {
   }
 }
 
+/* ------------------------------------------------------------------- CI */
+
+/* CI takes the same state code: green passing, orange needs a human, no
+   colour for a branch that has never been run. A verdict recorded against a
+   commit that is no longer the branch head is orange, not green — it is not
+   evidence about the branch as it stands. */
+function ciState(ci) {
+  if (!ci.ran) return "queue";
+  if (!ci.green || ci.failed > 0) return "block";
+  if (ci.stale) return "block";
+  return "done";
+}
+
+function renderCi(d) {
+  const c = d.ciSummary;
+  $("ci-note").textContent = `last recorded run per branch · forgectl keeps no run history`;
+
+  $("ci-stats").innerHTML = [
+    `command <b>${esc(c.command)}</b>`,
+    `runs <b>${c.runs}</b> of ${c.branches} branches`,
+    `<span class="dot"></span>passing <b>${c.green}</b>`,
+    `<span class="dot${c.red ? " dirty" : ""}"></span>failing <b>${c.red}</b>`,
+    `<span class="dot${c.stale ? " dirty" : ""}"></span>stale <b>${c.stale}</b>`,
+    `never run <b>${c.neverRun}</b>`,
+    `tests <b>${c.passed}</b> passed${c.failed ? ` · <b>${c.failed}</b> failed` : ""} across ${c.suites} suites`,
+  ].map((h) => `<div>${h}</div>`).join("");
+
+  // forgectl's own counters disagreeing with its own stored logs is worth
+  // saying out loud rather than quietly preferring one of them.
+  const counters = $("ci-counters");
+  if (c.countersBlank && c.passed > 0) {
+    counters.innerHTML = `forgectl records <b>ci_tests_executed=0</b> and <b>ci_tests_collected=0</b> for every
+      branch, while the stored logs show <b>${c.passed}</b> tests actually run across ${c.suites} suites.
+      The counters are not being populated from the log — which is what the <b>ci-zero-tests-blocks-merge</b>
+      feature is about. Numbers above are parsed from the logs, not from the counters.`;
+    counters.classList.add("on");
+  } else counters.classList.remove("on");
+
+  // --- distinct failures ---
+  const f = d.ciFailures ?? [];
+  if (!f.length) {
+    $("ci-failures").innerHTML = `<div class="empty"><b>No failures.</b> ${c.runs} recorded run${c.runs === 1 ? "" : "s"},
+      ${c.passed} test${c.passed === 1 ? "" : "s"} passed, ${c.failed} failed, and no error, panic or warning line in any
+      stored log. When runs do go red this lists one row per distinct problem — the same compile error on six
+      branches is one row with six features, not six rows.</div>`;
+  } else {
+    $("ci-failures").innerHTML = `<div class="qwrap"><table>
+      <thead><tr><th>Kind</th><th>Problem</th><th>Branches</th><th>Seen</th></tr></thead>
+      <tbody>${f.map((r) => `<tr>
+        <td><span class="kind" style="color:var(--s-${r.kind === "warning" ? "queue-ink" : "block"})">${esc(r.kind)}</span></td>
+        <td><div class="sig">${esc(r.sig)}</div>
+            <div class="affected">${r.features.map((x) => `<code>${esc(x)}</code>`).join("")}</div></td>
+        <td class="blast">${r.features.length}</td>
+        <td class="blast">${r.count}×</td>
+      </tr>`).join("")}</tbody></table></div>`;
+  }
+
+  // --- the runs themselves ---
+  const jobs = Object.values(d.features).filter((x) => x.ci.ran)
+    .sort((a, b) => Number(ciState(a.ci) === "done") - Number(ciState(b.ci) === "done") || a.id.localeCompare(b.id));
+  $("ci-jobs").innerHTML = jobs.length
+    ? jobs.map((x) => {
+        const ci = x.ci, st = ciState(ci);
+        const verdict = st === "done" ? "passed" : ci.stale ? "stale" : "failed";
+        return `<tr>
+        <td class="fid">${esc(x.id)}</td>
+        <td class="mono" style="font-size:12px;color:var(--ink-2)">${esc((ci.headSha ?? "").slice(0, 7))}</td>
+        <td><span class="pill st-${st}">${verdict}</span>${ci.behind ? ' <span class="pill st-block">behind trunk</span>' : ""}</td>
+        <td class="mono" style="font-size:12px">${ci.suites}</td>
+        <td class="mono" style="font-size:12px">${ci.passed}${ci.failed ? ` <span style="color:var(--s-block)">/ ${ci.failed} failed</span>` : ""}</td>
+        <td><span class="pill st-${ci.review === "Pass" ? "done" : "queue"}">${esc(String(ci.review).toLowerCase())}</span></td>
+        <td><span class="pill st-${ci.mergeable ? "done" : "queue"}">${ci.mergeable ? "yes" : "no"}</span></td>
+      </tr>`;
+      }).join("")
+    : `<tr><td colspan="7" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`;
+}
+
 function renderQueue(d) {
   $("ready-note").textContent = `${d.readyOrder.length} features, in the order fctl would hand them out`;
   const byId = new Map(d.groups.map((g) => [g.id, g]));
@@ -497,6 +574,7 @@ function render(next) {
   renderNext(data);
   renderDag(data);
   renderQueue(data);
+  renderCi(data);
   renderFilters(data);
   renderGroups(data);
   applyFilter();
@@ -607,6 +685,8 @@ function applyPatch(p) {
     readyOrder: p.readyOrder,
     next: p.next,
     groups: p.groups ?? data.groups,
+    ciSummary: p.ciSummary ?? data.ciSummary,
+    ciFailures: p.ciFailures ?? data.ciFailures,
     features: { ...data.features, ...p.features },
   };
   for (const id of p.removedFeatures ?? []) delete merged.features[id];

@@ -158,6 +158,47 @@ come.
 Risk is drawn in plain grey on purpose. It is a different axis, and giving it a
 colour would make the code ambiguous.
 
+## CI
+
+forgectl records one CI result per feature branch — verdict, head sha, and the
+raw command output — and keeps **no run history**: `flow_executions` and
+`remediation_attempts` are empty in the export. So this section is a snapshot of
+the last recorded run per branch, not a timeline, and it says so on the page
+rather than implying a history it does not have.
+
+Parsing happens on the server. The stored logs are ~70 KB in total and the
+browser only needs totals and distinct problems, so none of the raw output
+crosses the wire.
+
+**Deduplicated failures.** One row per distinct problem, not one per
+occurrence. The same compile error on six branches is one row listing six
+features, ordered by blast radius. Signatures are normalised first — absolute
+paths, `line:col`, durations, hex addresses, shas and "due to N previous
+errors" are all stripped — so the same failure on two machines collapses
+instead of appearing twice. Failing test names are *not* stripped: those are
+the identity of the problem, not noise. Kinds are ranked `test`, `panic`,
+`compile`, `error`, `warning`.
+
+The live plan has no red run right now, so that path would ship unexercised.
+`ci.test.ts` covers it with fixtures from two machines carrying the same two
+problems at different paths and line numbers:
+
+```sh
+bun test examples/dashboard
+```
+
+**Two things the section surfaces that the tool does not.** A CI verdict bound
+to a commit that is no longer the branch head is shown as `stale`, not
+`passed` — it is not evidence about the branch as it stands, which is the
+`gate-sha-binding` concern. And forgectl records `ci_tests_collected=0` and
+`ci_tests_executed=0` for every branch while its own stored logs show 830 tests
+across 36 suites; the page reports the parsed numbers and says plainly that the
+counters are blank, which is the `ci-zero-tests-blocks-merge` concern with real
+numbers attached.
+
+CI takes the same state code as everything else: green passing, orange needs a
+human (failed, or stale), no colour for a branch never run.
+
 ## Endpoints
 
 | Path | |

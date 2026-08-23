@@ -11,6 +11,7 @@
 
 import { resolve, join } from "node:path";
 import { existsSync } from "node:fs";
+import { parseTestTotals, dedupeCiFailures } from "./ci.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const PUBLIC_DIR = join(import.meta.dir, "public");
@@ -132,9 +133,30 @@ async function snapshot() {
     g.state = g.done === g.n ? "done" : g.blockedBy.length ? "blocked" : "open";
   }
 
+  const ciRuns: Array<{ id: string; output: string }> = [];
   const features: Record<string, any> = {};
   for (const [id, f] of Object.entries(db.features) as [string, any][]) {
+    const out: string = f.ci_output ?? "";
+    if (out) ciRuns.push({ id, output: out });
+    const totals = out ? parseTestTotals(out) : { suites: 0, passed: 0, failed: 0, ignored: 0 };
+    const ci = {
+      ran: Boolean(f.ci_head_sha),
+      green: f.ci_checks_green,
+      headSha: f.ci_head_sha,
+      branchSha: f.branch_sha,
+      // A verdict recorded against a commit that is no longer the branch head
+      // is not evidence about the branch — see the gate-sha-binding feature.
+      stale: Boolean(f.ci_head_sha && f.branch_sha && f.ci_head_sha !== f.branch_sha),
+      behind: f.branch_behind,
+      review: f.review_verdict,
+      mergeable: f.mergeable,
+      // What forgectl recorded, versus what the stored log actually shows.
+      collected: f.ci_tests_collected,
+      executed: f.ci_tests_executed,
+      ...totals,
+    };
     features[id] = {
+      ci,
       id,
       group: groupOf[id] ?? null,
       status: f.status,
@@ -155,6 +177,26 @@ async function snapshot() {
 
   const all = Object.values(features);
   const doneCount = all.filter((f: any) => DONE.has(f.status)).length;
+
+  const ran = all.filter((f: any) => f.ci.ran);
+  const ciFailures = dedupeCiFailures(ciRuns);
+  const ciSummary = {
+    command: db.ci_command,
+    branches: all.length,
+    runs: ran.length,
+    green: ran.filter((f: any) => f.ci.green).length,
+    red: ran.filter((f: any) => !f.ci.green).length,
+    neverRun: all.length - ran.length,
+    stale: ran.filter((f: any) => f.ci.stale).length,
+    suites: ran.reduce((a: number, f: any) => a + f.ci.suites, 0),
+    passed: ran.reduce((a: number, f: any) => a + f.ci.passed, 0),
+    failed: ran.reduce((a: number, f: any) => a + f.ci.failed, 0),
+    ignored: ran.reduce((a: number, f: any) => a + f.ci.ignored, 0),
+    // forgectl's own counters, which are not currently populated from the log.
+    reportedExecuted: ran.reduce((a: number, f: any) => a + (f.ci.executed || 0), 0),
+    countersBlank: ran.length > 0 && ran.every((f: any) => !f.ci.executed && !f.ci.collected),
+    distinctFailures: ciFailures.length,
+  };
 
   return {
     generatedAt: Date.now(),
@@ -180,6 +222,8 @@ async function snapshot() {
     features,
     readyOrder: plan.ready.map((r) => r.id),
     next: plan.next,
+    ciSummary,
+    ciFailures,
   };
 }
 
@@ -213,8 +257,10 @@ function makePatch(from: any, to: any) {
     meta: to.meta,          // ~15 scalars
     readyOrder: to.readyOrder,
     next: to.next,
+    ciSummary: to.ciSummary,
     features,
   };
+  if (!same(from.ciFailures, to.ciFailures)) patch.ciFailures = to.ciFailures;
   if (!same(from.groups, to.groups)) patch.groups = to.groups;
   if (removed.length) patch.removedFeatures = removed;
   return patch;
