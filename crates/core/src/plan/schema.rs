@@ -65,9 +65,12 @@ pub const PLAN_FORMAT_VERSION: u32 = 1;
 
 /// `plan.yaml`: the settings that belong to the project rather than to a node.
 ///
-/// `ci_command` and `default_branch` live here as a transitional home.
-/// `config-layering` turns `set-ci-command` and `set-default-branch` into
-/// edits of a committed project file, and this is that file until it lands.
+/// `ci_command` and `default_branch` are now the **lowest configuration
+/// layer** and nothing writes them. `set-ci-command` and `set-default-branch`
+/// edit the committed `.forgectl.yaml` at the code repo root instead — see
+/// [`crate::config`] — and clear the copy here the first time they supersede
+/// it. These two keys stay readable so that a store written before that split
+/// keeps answering, and they leave when the last such store has been migrated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanFile {
     pub format_version: u32,
@@ -104,11 +107,13 @@ impl PlanFile {
         }
     }
 
-    /// Copy the project settings back onto a `Database`.
+    /// Copy the project settings back onto a `Database`, into the legacy layer.
     ///
     /// Both are "empty means unset" by the convention `ci_command` already
     /// uses, so a missing `plan.yaml` and an empty one mean the same thing and
-    /// `effective_default_branch()` still answers `"main"`.
+    /// `effective_default_branch()` still answers `"main"`. Anything
+    /// `.forgectl.yaml`, the environment or a flag has to say out-votes what
+    /// lands here.
     pub fn apply(&self, db: &mut Database) {
         db.ci_command = self.ci_command.clone();
         db.default_branch = self.default_branch.clone();

@@ -93,6 +93,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-- `cargo test --workspace` is also the configured CI command, so a red suite
-  blocks the merge gate rather than merely being untidy.
+- `cargo test --workspace` is also the configured CI command — it is written
+  down in `.forgectl.yaml` at the repo root, which this project commits like
+  any other project file — so a red suite blocks the merge gate rather than
+  merely being untidy.
 - Tests must cover the behaviour, not just compile alongside it.

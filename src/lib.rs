@@ -16,6 +16,15 @@ struct Cli {
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
+    /// Trunk branch for this invocation, overriding `.forgectl.yaml`.
+    ///
+    /// The flag layer of the `trunk` configuration key — the top of the
+    /// precedence chain in [`forge_core::config`]. Global, like `--db`, and for
+    /// the same reason: the branch every worktree, merge and sync is measured
+    /// against is not a property of one subcommand.
+    #[arg(long, global = true)]
+    trunk: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -35,8 +44,20 @@ struct Cli {
 /// and let the next mutating command silently fork a second, disconnected
 /// plan. Going through git's common dir finds the main checkout root from any
 /// worktree, so every worktree shares the one real store.
-fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
-    forge_core::plan::resolve_plan_path(explicit)
+///
+/// What changed with the configuration split is only where the explicit path
+/// comes from: `--db` and `$FORGECTL_DB` are the flag and environment layers
+/// of the `plan_path` key, and `.forgectl.yaml` can name it too, so this asks
+/// the resolved configuration rather than reading the flag itself. The derived
+/// sibling remains the answer when no layer has one.
+///
+/// The shared function moved down one step with the key: it is
+/// `config::plan_store_path`, which `workctl` calls too, rather than
+/// `plan::resolve_plan_path`, which knows nothing about the configuration
+/// layers and would therefore have `workctl` deriving a sibling store in a
+/// repository whose project file names another one.
+fn resolve_db_path(config: &forge_core::config::Config) -> PathBuf {
+    forge_core::config::plan_store_path(config)
 }
 
 /// Current unix time for claim stamps and lease checks. `dag`/`db` stay pure
@@ -744,6 +765,170 @@ fn check_capability(
         granted_list,
         grant_value,
     ))
+}
+
+// --- Configuration ---
+
+/// One configurable value, as `show-ci-command` and `show-default-branch` have
+/// to talk about it: its name in the file, the two overrides above the file,
+/// and the command that moves the deprecated plan-store copy into the file.
+///
+/// A struct rather than four `match` arms keyed off a string, because every
+/// one of these spellings is user-visible and the compiler should be the thing
+/// that notices when a key gains a flag.
+struct ConfigKey {
+    /// The key's path in `.forgectl.yaml`, as a reader would grep for it.
+    name: &'static str,
+    /// The CLI flag that overrides it, when one exists.
+    flag: Option<&'static str>,
+    /// The environment variable that overrides it.
+    env: &'static str,
+    /// The subcommand that writes it into the project file.
+    setter: &'static str,
+}
+
+const TRUNK_KEY: ConfigKey = ConfigKey {
+    name: "trunk",
+    flag: Some("--trunk"),
+    env: "FORGECTL_TRUNK",
+    setter: "set-default-branch",
+};
+
+const CI_COMMAND_KEY: ConfigKey = ConfigKey {
+    name: "ci.command",
+    // No flag, deliberately: a CI command handed to one invocation is a CI run
+    // nobody can reproduce. `set-ci-command` is how it changes.
+    flag: None,
+    env: "FORGECTL_CI_COMMAND",
+    setter: "set-ci-command",
+};
+
+/// One sentence saying which layer answered, for stderr.
+///
+/// Pure, so the wording is pinned by a unit test rather than by capturing a
+/// subprocess's output — and so that adding a layer cannot quietly produce a
+/// sentence nobody has read.
+fn provenance(
+    key: &ConfigKey,
+    value: &str,
+    layer: forge_core::config::Layer,
+    config: &forge_core::config::Config,
+) -> String {
+    use forge_core::config::Layer;
+    match layer {
+        Layer::Flag => match key.flag {
+            Some(flag) => format!("{} '{}' came from the {} flag.", key.name, value, flag),
+            None => format!("{} '{}' came from a command-line flag.", key.name, value),
+        },
+        Layer::Env => format!("{} '{}' came from ${}.", key.name, value, key.env),
+        Layer::Project | Layer::Global => {
+            format!(
+                "{} '{}' came from {}.",
+                key.name,
+                value,
+                layer.describe(config)
+            )
+        }
+        // The one layer whose sentence carries an instruction, because it is
+        // the one layer a reader is expected to leave. The command comes last
+        // and unwrapped so that it is pasteable: a CI command full of spaces
+        // has to be quoted, and quoting it inside a quoted sentence is how a
+        // reader ends up pasting one apostrophe too many.
+        Layer::PlanStore => format!(
+            "{} '{}' came from plan.yaml in the plan store, which is deprecated. \
+             Move it into {} with: fctl {} {}",
+            key.name,
+            value,
+            forge_core::config::PROJECT_CONFIG_NAME,
+            key.setter,
+            shell_quote(value),
+        ),
+        Layer::Default => format!(
+            "{} '{}' is the built-in default; no layer sets it.",
+            key.name, value
+        ),
+    }
+}
+
+/// A value as it would have to be typed back into a shell. Only ever used
+/// inside the migration sentence above, where the value is a branch name or a
+/// whole CI command and the reader is meant to be able to paste the line.
+fn shell_quote(value: &str) -> String {
+    match shlex::try_quote(value) {
+        Ok(quoted) => quoted.into_owned(),
+        // `try_quote` refuses only on an interior NUL, which no shell can
+        // carry anyway; printing it raw is more honest than inventing an
+        // escape for it.
+        Err(_) => value.to_string(),
+    }
+}
+
+/// Apply one edit to the committed `.forgectl.yaml` at the code repo root, or
+/// exit saying why it could not.
+///
+/// Exiting from inside a command arm is the established idiom here
+/// (`print_tree_report` is `-> !`), and it is what keeps `execute_command`'s
+/// signature — and its two hundred positional call sites in the tests —
+/// untouched. Exit 1, the ordinary failure code: 4 and 5 belong to the plan
+/// store's save outcomes and mean something specific about a different file.
+fn edit_project_config<F>(db: &mut Database, command: &str, edit: F) -> PathBuf
+where
+    F: FnOnce(&mut forge_core::config::ProjectConfig),
+{
+    let Some(root) = db.config().project_root.clone() else {
+        eprintln!(
+            "Error: {} edits {} at the code repo root, and there is no git working tree \
+             here to put it in. Run it from inside the repository.",
+            command,
+            forge_core::config::PROJECT_CONFIG_NAME
+        );
+        std::process::exit(1);
+    };
+    let path = match forge_core::config::update_project(&root, edit) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    // The database is holding a configuration resolved *before* that write, and
+    // in `fctl shell` the next command reads it. Re-resolving is how the answer
+    // this process gives after a setter matches the answer the next process
+    // would give — including the case where a `--trunk` on the command line
+    // goes on out-voting the file that was just edited.
+    let flags = flags_from(db.config());
+    match forge_core::config::resolve_from_process(&flags) {
+        Ok(config) => db.set_config(config),
+        Err(e) => {
+            eprintln!(
+                "Error: {} was written, but re-reading it failed: {}",
+                path.display(),
+                e
+            );
+            std::process::exit(1);
+        }
+    }
+    path
+}
+
+/// Recover the flag layer from a configuration that has already been resolved.
+///
+/// A value stamped `Layer::Flag` *is* the flag that was passed, so the two
+/// overrides `Overrides` carries can be read back off the result rather than
+/// threaded through every command arm — the same trick `run_shell` uses to
+/// re-inject `--trunk` into each line it parses.
+fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overrides {
+    use forge_core::config::Layer;
+    forge_core::config::Overrides {
+        trunk: match config.trunk.layer {
+            Layer::Flag => Some(config.trunk.value.clone()),
+            _ => None,
+        },
+        plan_path: match config.plan_path.layer {
+            Layer::Flag => config.plan_path.value.clone(),
+            _ => None,
+        },
+    }
 }
 
 // --- Command execution ---
@@ -2710,25 +2895,51 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::SetCiCommand { command } => {
-            db.ci_command = command;
-            println!("CI command updated.");
-            true
+            let path =
+                edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone());
+            println!("CI command updated in {}.", path.display());
+            // The plan store's copy is now the stale one. Clearing it is the
+            // migration, and it is the only reason this arm reports a dirty
+            // database at all — the setting itself no longer lives there.
+            let migrated = !db.ci_command.is_empty();
+            db.ci_command.clear();
+            migrated
         }
         Commands::ShowCiCommand => {
-            if db.ci_command.is_empty() {
+            let command = db.effective_ci_command().to_string();
+            if command.is_empty() {
                 println!("No CI command configured.");
             } else {
-                println!("{}", db.ci_command);
+                println!("{}", command);
             }
+            // Provenance on stderr, never stdout: the plugin's Stop hook, the
+            // skill and the backup command all parse this command's stdout,
+            // and it has to stay the bare value it has always been.
+            eprintln!(
+                "{}",
+                provenance(
+                    &CI_COMMAND_KEY,
+                    &command,
+                    db.ci_command_source(),
+                    db.config()
+                )
+            );
             false
         }
         Commands::SetDefaultBranch { branch } => {
-            db.default_branch = branch;
-            println!("Default branch set to {}.", db.effective_default_branch());
-            true
+            let path = edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone());
+            println!("Default branch set to {} in {}.", branch, path.display());
+            let migrated = !db.default_branch.is_empty();
+            db.default_branch.clear();
+            migrated
         }
         Commands::ShowDefaultBranch => {
-            println!("{}", db.effective_default_branch());
+            let trunk = db.effective_default_branch().to_string();
+            println!("{}", trunk);
+            eprintln!(
+                "{}",
+                provenance(&TRUNK_KEY, &trunk, db.trunk_source(), db.config())
+            );
             false
         }
         Commands::ShowCapabilities => unreachable!("show-capabilities is handled by main"),
@@ -3163,6 +3374,17 @@ fn run_shell(
     agent: Option<&str>,
 ) -> i32 {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
+    // Every line is re-parsed as a fresh argv, so a `--trunk` given to `fctl
+    // --trunk x shell` has to be handed back in or the REPL silently drops it
+    // after the first command. Only the flag layer is re-injected: the file and
+    // environment layers are resolved again by nobody here, because the loop
+    // reuses the database — and its configuration — that was loaded once.
+    let trunk_flag: Vec<String> = match db.config().trunk.layer {
+        forge_core::config::Layer::Flag => {
+            vec!["--trunk".to_string(), db.config().trunk.value.clone()]
+        }
+        _ => Vec::new(),
+    };
     let stdin = std::io::stdin();
     let mut line = String::new();
     let mut unsaved = 0;
@@ -3246,6 +3468,7 @@ fn run_shell(
                 match Cli::try_parse_from(
                     std::iter::once("forgectl".to_string())
                         .chain(["--db".to_string(), db_path.display().to_string()])
+                        .chain(trunk_flag.clone())
                         .chain(args),
                 ) {
                     Ok(cli) => {
@@ -3429,7 +3652,32 @@ pub fn run() {
             std::process::exit(2);
         }
     };
-    let agent = std::env::var("FORGECTL_AGENT").ok();
+    // Resolved before the store is located, because `plan_path` is one of the
+    // keys it answers: `--db` and `$FORGECTL_DB` are its flag and environment
+    // layers, and `.forgectl.yaml` may name it too. Exit 2 is the code
+    // `parse_caps` already uses for bad input, and it fires before anything is
+    // read or written, so a misplaced key leaves no plan store behind exactly
+    // as a refused capability does.
+    let flags = forge_core::config::Overrides {
+        trunk: cli.trunk.clone(),
+        plan_path: cli.db.clone(),
+    };
+    let config = match forge_core::config::resolve_from_process(&flags) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+    };
+    // `$FORGECTL_AGENT` is now the environment layer of the `agent_name` key
+    // rather than a one-off read, so this is identical when no global config
+    // names an agent — and a global `agent_name:` becomes the default identity
+    // on this node.
+    let agent = if config.agent_name.value.is_empty() {
+        None
+    } else {
+        Some(config.agent_name.value.clone())
+    };
     // Checked before the database is loaded: a refused command must not create
     // or touch the plan store, so that a capability-less caller leaves no
     // trace — no bootstrap, no commit, no store where there was none.
@@ -3449,11 +3697,11 @@ pub fn run() {
     // the running binary cannot read (a schema mismatch, most often) gets
     // recovered, so it must not depend on that load having already succeeded.
     if let Commands::Import { path, force } = &cli.command {
-        run_import(&resolve_db_path(cli.db.clone()), path.as_deref(), *force);
+        run_import(&resolve_db_path(&config), path.as_deref(), *force);
         return;
     }
 
-    let db_path = resolve_db_path(cli.db);
+    let db_path = resolve_db_path(&config);
     // Answered before the load, like import above: a hook asking "is this repo
     // forge-managed?" must not first get "No plan found" on stderr and then an
     // answer computed against an empty plan. no-database *is* the answer.
@@ -3470,7 +3718,9 @@ pub fn run() {
     if let Commands::TreeStatus { porcelain, json } = &cli.command {
         if !forge_core::plan::is_managed(&db_path) {
             let report = TreeReport {
-                trunk: Database::new().effective_default_branch().to_string(),
+                // Criterion 6's canary: with no store at all, the answer is
+                // still the configured trunk rather than a hardcoded "main".
+                trunk: config.trunk.value.clone(),
                 branch: forge_git::git_current_branch(),
                 dirty: Vec::new(),
                 not_applicable: Some(NotApplicable::NoDatabase),
@@ -3488,7 +3738,7 @@ pub fn run() {
     // means the store exists and cannot be read. Continuing would hand back an
     // empty database that the next mutating command would save straight over
     // the top of the user's real one.
-    let mut db = match Database::load(&db_path) {
+    let mut db = match Database::load_with_config(&db_path, config) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -3528,6 +3778,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_core::config::{Layer, ProjectConfig, Resolved};
 
     fn make_feature(id: &str) -> Feature {
         Feature {
@@ -4207,35 +4458,182 @@ mod tests {
         assert!(db.features["a"].spec_quality.is_none());
     }
 
-    #[test]
-    fn cmd_set_ci_command() {
+    /// A database standing in `repo`, configured the way `run()` configures
+    /// one: by resolving the real layers from inside the working tree. Returns
+    /// it alongside the code repo root the setters will write into, which is
+    /// git's own answer and may not be spelled the way `repo` is.
+    fn db_in(repo: &Path) -> (Database, PathBuf) {
+        let config = in_dir(repo, || {
+            forge_core::config::resolve_from_process(&forge_core::config::Overrides::default())
+                .expect("a repository with no configuration files resolves to the defaults")
+        });
+        let root = config
+            .project_root
+            .clone()
+            .expect("a git working tree is a project root");
         let mut db = Database::new();
-        assert!(db.ci_command.is_empty());
-        execute_command(
-            &mut db,
-            Commands::SetCiCommand {
-                command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string(),
-            },
-            None,
-            0,
+        db.set_config(config);
+        (db, root)
+    }
+
+    /// Criterion 5, at the command level: the setting goes into the committed
+    /// file at the code repo root, and the database it used to live in is left
+    /// alone — which is what lets a second host reading the same repository get
+    /// the same answer.
+    #[test]
+    fn set_default_branch_writes_the_project_file_and_not_the_database() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-set-default-branch-test");
+        let (mut db, root) = db_in(&repo);
+
+        in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::SetDefaultBranch {
+                    branch: "master".to_string(),
+                },
+                None,
+                0,
+            )
+        });
+
+        assert_eq!(
+            db.default_branch, "",
+            "the setter must not write the plan store's copy"
         );
-        assert_eq!(db.ci_command, "docker run --rm -v .:/w -w /w myimage ci.sh");
+        let written = ProjectConfig::load(&root)
+            .expect("the file it just wrote must parse")
+            .expect("the file must exist");
+        assert_eq!(written.trunk, "master");
+
+        // And the next invocation — on this host or any other clone — reads it
+        // back out of the file rather than out of anybody's ledger.
+        let reread = in_dir(&repo, || {
+            forge_core::config::resolve_from_process(&forge_core::config::Overrides::default())
+                .unwrap()
+        });
+        assert_eq!(reread.trunk.value, "master");
+        assert_eq!(reread.trunk.layer, Layer::Project);
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn cmd_set_default_branch() {
-        let mut db = Database::new();
-        assert_eq!(db.effective_default_branch(), "main");
-        let dirty = execute_command(
-            &mut db,
-            Commands::SetDefaultBranch {
-                branch: "master".to_string(),
-            },
-            None,
-            0,
+    fn set_ci_command_writes_the_project_file() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-set-ci-command-test");
+        let (mut db, root) = db_in(&repo);
+
+        in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::SetCiCommand {
+                    command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string(),
+                },
+                None,
+                0,
+            )
+        });
+
+        assert_eq!(db.ci_command, "");
+        let written = ProjectConfig::load(&root).unwrap().unwrap();
+        assert_eq!(
+            written.ci.command,
+            "docker run --rm -v .:/w -w /w myimage ci.sh"
         );
-        assert!(dirty);
-        assert_eq!(db.effective_default_branch(), "master");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The migration, and the only reason either setter still reports a dirty
+    /// database: the value it just wrote into the file supersedes the copy in
+    /// the plan store, so that copy is deleted — once, and only when there was
+    /// one to delete.
+    #[test]
+    fn setting_a_value_clears_the_deprecated_copy_in_the_plan_store() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-config-migration-test");
+        let (mut db, _root) = db_in(&repo);
+        db.default_branch = "old".to_string();
+
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::SetDefaultBranch {
+                    branch: "new".to_string(),
+                },
+                None,
+                0,
+            )
+        });
+        assert!(dirty, "the store has a stale copy to clear, so it is dirty");
+        assert_eq!(db.default_branch, "");
+        assert_eq!(db.effective_default_branch(), "new");
+
+        // The second time there is nothing left to migrate, so the command
+        // touches the file and leaves the store entirely alone.
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::SetDefaultBranch {
+                    branch: "newer".to_string(),
+                },
+                None,
+                0,
+            )
+        });
+        assert!(!dirty, "nothing in the store changed, so nothing to save");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The sentence `show-default-branch` and `show-ci-command` put on stderr,
+    /// one per layer. Pinned here rather than by capturing a subprocess,
+    /// because the wording is the whole product of the function.
+    #[test]
+    fn a_shown_value_says_which_layer_it_came_from() {
+        let config = forge_core::config::Config {
+            project_file: Some(PathBuf::from("/w/.forgectl.yaml")),
+            global_file: Some(PathBuf::from("/h/.config/forgectl/config.yaml")),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            provenance(&TRUNK_KEY, "master", Layer::Flag, &config),
+            "trunk 'master' came from the --trunk flag."
+        );
+        assert_eq!(
+            provenance(&TRUNK_KEY, "master", Layer::Env, &config),
+            "trunk 'master' came from $FORGECTL_TRUNK."
+        );
+        assert_eq!(
+            provenance(&TRUNK_KEY, "master", Layer::Project, &config),
+            "trunk 'master' came from /w/.forgectl.yaml."
+        );
+        assert_eq!(
+            provenance(&CI_COMMAND_KEY, "make", Layer::Global, &config),
+            "ci.command 'make' came from /h/.config/forgectl/config.yaml."
+        );
+        assert_eq!(
+            provenance(&TRUNK_KEY, "main", Layer::Default, &config),
+            "trunk 'main' is the built-in default; no layer sets it."
+        );
+
+        // The deprecated layer is the one that has to say what to do about it,
+        // and the command it prints has to be pasteable — which is why a CI
+        // command full of spaces comes back quoted.
+        assert_eq!(
+            provenance(&TRUNK_KEY, "master", Layer::PlanStore, &config),
+            "trunk 'master' came from plan.yaml in the plan store, which is deprecated. \
+             Move it into .forgectl.yaml with: fctl set-default-branch master"
+        );
+        assert!(provenance(
+            &CI_COMMAND_KEY,
+            "cargo test --workspace",
+            Layer::PlanStore,
+            &config
+        )
+        .ends_with("with: fctl set-ci-command 'cargo test --workspace'"));
     }
 
     #[test]
@@ -4465,6 +4863,12 @@ mod tests {
     /// judged selectable.
     #[test]
     fn tick_agrees_with_select_next_about_the_unidentified_caller() {
+        // `tick` syncs every open feature, which shells git into the *current*
+        // directory: whether feature "a" reads as merged depends on which
+        // repository the process happens to be standing in. So this belongs
+        // under the same lock as the tests that move the current directory,
+        // even though it does not move it itself.
+        let _guard = lock_cwd();
         let mut db = Database::new();
         let mut f = make_feature("a");
         f.claimed_by = Some(UNIDENTIFIED_CALLER.to_string());
@@ -5122,6 +5526,23 @@ mod tests {
         out
     }
 
+    /// A configuration where no layer names a plan store, so the sibling
+    /// derivation is what has to answer.
+    fn no_plan_path() -> forge_core::config::Config {
+        forge_core::config::Config::default()
+    }
+
+    /// A configuration whose `plan_path` was supplied by one named layer.
+    fn plan_path_at(layer: Layer, path: &str) -> forge_core::config::Config {
+        forge_core::config::Config {
+            plan_path: Resolved {
+                value: Some(PathBuf::from(path)),
+                layer,
+            },
+            ..Default::default()
+        }
+    }
+
     /// An explicit `--db` must never be second-guessed by git resolution —
     /// every existing caller that already passes `--db` has to keep working
     /// exactly as before, worktree or not.
@@ -5130,9 +5551,92 @@ mod tests {
         let _guard = lock_cwd();
         let repo = init_repo("forgectl-lib-explicit-db-test");
         let resolved = in_dir(&repo, || {
-            resolve_db_path(Some(PathBuf::from("/tmp/explicit.plan")))
+            resolve_db_path(&plan_path_at(Layer::Flag, "/tmp/explicit.plan"))
         });
         assert_eq!(resolved, PathBuf::from("/tmp/explicit.plan"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `--db` is the flag layer of the same `plan_path` key the project file
+    /// can set, so it has to beat the file as well as the derivation.
+    ///
+    /// The precedence chain is run rather than assumed: handing
+    /// `resolve_db_path` a value already stamped `Layer::Flag` asserts nothing
+    /// about which layer would have won, because `resolve_db_path` never looks
+    /// at the layer — it is `config::resolve` that decides, and it is
+    /// `config::resolve` that has to be asked.
+    #[test]
+    fn explicit_db_wins_over_the_project_files_plan_path() {
+        use forge_core::config::{Env, Overrides, ProjectConfig};
+
+        let project = ProjectConfig {
+            plan_path: "../filed.plan".to_string(),
+            ..Default::default()
+        };
+        let root = Path::new("/srv/code/proj");
+        let resolve = |flags: Overrides, env: Env| {
+            forge_core::config::resolve(&flags, &env, Some(&project), None, Some(root)).unwrap()
+        };
+
+        let filed = resolve(Overrides::default(), Env::default());
+        assert_eq!(filed.plan_path.layer, Layer::Project);
+        assert_eq!(
+            resolve_db_path(&filed),
+            PathBuf::from("/srv/code/proj/../filed.plan")
+        );
+
+        let envish = resolve(
+            Overrides::default(),
+            Env::from_pairs(&[("FORGECTL_DB", "/tmp/envish.plan")]),
+        );
+        assert_eq!(envish.plan_path.layer, Layer::Env);
+        assert_eq!(resolve_db_path(&envish), PathBuf::from("/tmp/envish.plan"));
+
+        let flagged = resolve(
+            Overrides {
+                trunk: None,
+                plan_path: Some(PathBuf::from("/tmp/explicit.plan")),
+            },
+            Env::from_pairs(&[("FORGECTL_DB", "/tmp/envish.plan")]),
+        );
+        assert_eq!(flagged.plan_path.layer, Layer::Flag);
+        assert_eq!(
+            resolve_db_path(&flagged),
+            PathBuf::from("/tmp/explicit.plan"),
+            "the flag has to beat both the environment and the file"
+        );
+    }
+
+    /// A project file that names the store displaces the sibling derivation —
+    /// the point being that a fresh clone on a second host finds the same
+    /// ledger without being told where it is.
+    #[test]
+    fn the_project_files_plan_path_beats_the_sibling_derivation() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-plan-path-test");
+        std::fs::write(
+            repo.join(forge_core::config::PROJECT_CONFIG_NAME),
+            "plan_path: '../custom.plan'\n",
+        )
+        .unwrap();
+
+        let (config, derived) = in_dir(&repo, || {
+            let config =
+                forge_core::config::resolve_from_process(&forge_core::config::Overrides::default())
+                    .unwrap();
+            let derived = resolve_db_path(&no_plan_path());
+            (config, derived)
+        });
+        let root = config.project_root.clone().unwrap();
+
+        assert_eq!(config.plan_path.layer, Layer::Project);
+        assert_eq!(resolve_db_path(&config), root.join("../custom.plan"));
+        assert_ne!(
+            resolve_db_path(&config),
+            derived,
+            "naming the store must actually displace the derived sibling"
+        );
+
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -5153,8 +5657,8 @@ mod tests {
             .unwrap()
             .join("forgectl-lib-worktree-db-test-wt");
 
-        let from_main = in_dir(&repo, || resolve_db_path(None));
-        let from_wt = in_dir(&wt, || resolve_db_path(None));
+        let from_main = in_dir(&repo, || resolve_db_path(&no_plan_path()));
+        let from_wt = in_dir(&wt, || resolve_db_path(&no_plan_path()));
 
         let expected = std::fs::canonicalize(repo.parent().unwrap())
             .unwrap()
@@ -5187,7 +5691,7 @@ mod tests {
         let wt = root.join("wt");
 
         let expected = std::fs::canonicalize(&root).unwrap().join("proj.plan");
-        let from_wt = in_dir(&wt, || resolve_db_path(None));
+        let from_wt = in_dir(&wt, || resolve_db_path(&no_plan_path()));
         assert_eq!(
             from_wt, expected,
             "must anchor on the bare repo itself, not one level above it"
@@ -5210,7 +5714,7 @@ mod tests {
         let dir = std::env::temp_dir().join("forgectl-lib-non-git-db-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let resolved = in_dir(&dir, || resolve_db_path(None));
+        let resolved = in_dir(&dir, || resolve_db_path(&no_plan_path()));
         assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5326,7 +5830,7 @@ mod tests {
         let scratch = std::env::temp_dir().join("forgectl-lib-oracle-scratch");
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).unwrap();
-        let resolved = in_dir(&scratch, || resolve_db_path(None));
+        let resolved = in_dir(&scratch, || resolve_db_path(&no_plan_path()));
         assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
         assert!(
             !in_dir(&scratch, || forge_core::plan::is_managed(&resolved)),
@@ -5334,7 +5838,7 @@ mod tests {
         );
 
         let repo = init_repo("forgectl-lib-oracle-repo");
-        let resolved = in_dir(&repo, || resolve_db_path(None));
+        let resolved = in_dir(&repo, || resolve_db_path(&no_plan_path()));
         assert!(
             !forge_core::plan::is_managed(&resolved),
             "a git repo with no plan store is not forge-managed: {}",
@@ -5478,6 +5982,13 @@ mod tests {
     /// compiled unconditionally: this assertion lives in a different crate.
     /// It is thread-local, so the parallel tests bootstrapping their own
     /// stores alongside this one cannot contribute to it.
+    ///
+    /// `load_with_config` rather than `load`, because that is what `run()`
+    /// calls: resolving the configuration layers costs one `git rev-parse` in
+    /// the *code* repo, and `run()` has already spent it — along with the one
+    /// `resolve_plan_path` spends — before it reaches the point this window
+    /// begins at. What must stay at zero is git against the plan store, and
+    /// counting from here is what isolates that.
     #[test]
     fn status_makes_no_git_calls_against_the_plan_repo() {
         let store = scratch_store("status");
@@ -5488,7 +5999,8 @@ mod tests {
         seed.save(&store).unwrap();
 
         let before = forge_core::plan::git::spawn_count();
-        let mut db = Database::load(&store).unwrap();
+        let mut db =
+            Database::load_with_config(&store, forge_core::config::Config::default()).unwrap();
         let dirty = execute_command(&mut db, Commands::StatusSummary, None, 0);
         assert!(!dirty, "a status summary must not ask to be saved");
         assert_eq!(

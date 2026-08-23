@@ -228,7 +228,8 @@ Database
    vendors:               HashMap<String, RegisteredVendor> // headless agent CLIs
    flows:                 HashMap<String, RegisteredFlow>  // flow definitions — a skill is just a flow, see Flow control
    flow_executions:       HashMap<String, FlowExecution>   // running flow state — budget/spend/feedback live here too
-   ci_command:            String              // shell command run for CI
+   ci_command:            String              // deprecated: the pre-config-layering CI command, read-only (see Configuration)
+   default_branch:        String              // deprecated: the pre-config-layering trunk, read-only (see Configuration)
 ```
 
 ### How the waterfall works
@@ -330,6 +331,29 @@ Store dynamic JSON as a `String` of raw JSON text and re-parse on demand. `FlowE
 | SIGINT (Ctrl+C) | None (last mutation was saved) |
 | SIGKILL / OOM kill | None (last mutation was saved) |
 | Crash during write | None (atomic rename) |
+
+## Configuration
+
+Settings are **files, not database writes** — split in two along the line between what a project is and what an operator's machine is, per `docs/technical/multimaster-forge.md` §4. The resolver is `crates/core/src/config.rs`.
+
+| File | Scope | Committed | Holds |
+|---|---|---|---|
+| `.forgectl.yaml` at the code repo root | project | **yes** | `trunk`, `ci.command` / `ci.workflow` / `ci.required_checks`, `sandbox.image`, `peers`, `arbiter`, `forge_protocol_version`, `plan_path` |
+| `$XDG_CONFIG_HOME/forgectl/config.yaml` (`~/.config/...`) | operator + node | never | `node.key_path` / `node.label`, `agent_name`, `sandbox.image`, `state_dir`, `credentials.env`, `cluster.secret_env`, `logs.*` |
+
+The project file is committed rather than local because the requirement is multi-host: a fresh clone on a new node has to find the same trunk, the same image and the same peers without being told separately. Log retention (`logs.retention_days`, `logs.grep_horizon_days`, `logs.compress_beyond_horizon`) is operator-scoped because it describes this node's disk, not the project.
+
+**Secrets are in neither file.** Both hold *pointers* — the name of an environment variable, never its value — which is git's own `.gitmodules`-plus-credential-helper split. A `credentials.env` entry containing `=` is refused.
+
+**Precedence**: CLI flag → environment (`FORGECTL_TRUNK`, `FORGECTL_CI_COMMAND`, `FORGECTL_DB`, `FORGECTL_AGENT`, …; an empty value counts as unset) → project file → global file → built-in default. Every resolved value carries the layer that supplied it, which is what `show-ci-command`/`show-default-branch` print on **stderr** — their stdout stays the bare value, because the plugin's hooks parse it.
+
+**A key valid in only one layer is refused in the other**, by name and with the reason, rather than ignored: a `trunk:` in the global file is a setting that silently does nothing on a machine whose operator believes they set it. Unknown keys are refused too, at this build's format version and **at any depth** — `ci.comand` is named by its full path, because serde drops a field it has never heard of without a word and the writer re-renders the whole struct. A file declaring a *newer* `format_version` still loads (unknown keys ignored, nested ones included) but becomes unwritable, the same asymmetry the plan store applies.
+
+**Which repo, and which store.** The project file belongs to the working tree the command is run in — `git rev-parse --show-toplevel`, so an agent in a linked worktree reads its own branch's file — with one exclusion: the plan checkout is a working tree too, and standing in `ctl.plan` resolves to the code repo it is the ledger for, not to itself. Outside any working tree (`fctl --db /srv/x.plan` from `/tmp`) the store names the repo instead, by inverting the sibling rule. `plan_path` is resolved by `config::plan_store_path`, which **both** binaries call, so `fctl` and `workctl` in one directory cannot end up editing two different ledgers.
+
+**A repo with no `.forgectl.yaml` works with defaults** — trunk `main`, no CI command — and nothing is created until a `set-*` command writes one, so single-player needs no setup.
+
+`set-ci-command` and `set-default-branch` are the writers: they read-modify-write `.forgectl.yaml` atomically (staging file, `fsync`, rename), re-render the whole struct — so comments and hand-chosen key order are **not** preserved — and clear the deprecated `ci_command`/`default_branch` copies still sitting in the plan store's `plan.yaml`. Those two keys are now the lowest layer above the built-in default: readable so pre-split stores keep answering, written by nothing.
 
 ## CLI Modes
 
@@ -678,7 +702,7 @@ CI is not hardcoded to any language, framework, or tool. The user defines a **sh
 
 ### How it works
 
-1. User sets the CI command: `forgectl set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`
+1. User sets the CI command: `forgectl set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`. That writes `ci.command` into the committed `.forgectl.yaml` at the code repo root — not into the plan store — so a second host cloning the repo runs the same CI without being told (see [Configuration](#configuration)). The edit is left uncommitted for review, like any other change to the working tree.
 2. `run-ci <feature>` checks out the feature branch, runs `sh -c "<ci_command>"`, records exit code, switches back to main.
 3. The CI command can be anything: `cargo test`, `docker compose up`, `make ci`, a script that spins up a docker-compose cluster inside a container, etc.
 

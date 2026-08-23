@@ -1,4 +1,5 @@
 mod conditions;
+pub mod config;
 mod dag;
 mod db;
 mod model;

@@ -127,7 +127,9 @@ pub mod schema;
 pub mod sidecar;
 pub mod yaml;
 
-pub use paths::{bare_dir, is_managed, resolve_plan_path, sibling_plan_path, sidecar_dir};
+pub use paths::{
+    bare_dir, is_managed, is_plan_checkout, resolve_plan_path, sibling_plan_path, sidecar_dir,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -1645,7 +1647,12 @@ impl Inspection {
 /// Split into its two halves below because two callers need to do something
 /// *between* them — re-read the target and decide whether publishing is still
 /// the right thing to do. See [`stage_atomically`].
-fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
+///
+/// Visible to the crate rather than to this module because
+/// [`crate::config::update_project`] writes `.forgectl.yaml` outside the
+/// store: a config file truncated by a full disk is a repository whose trunk
+/// silently became `main`, which is the same failure this exists to prevent.
+pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     let staged = stage_atomically(path, text)?;
     publish_staged(&staged, path)
 }
