@@ -635,7 +635,7 @@ function render(next) {
   renderFilters(data);
   renderGroups(data);
   applyFilter();
-  setText($("foot-left"), `${data.meta.featuresTotal} features · ${data.meta.groupsTotal} groups · ${data.meta.binary}`);
+  setText($("foot-left"), `${data.meta.featuresTotal} features · ${data.meta.groupsTotal} groups`);
   setText($("foot-right"), `live from fctl export · forgectl ${data.meta.version} (${data.meta.commit})`);
 }
 

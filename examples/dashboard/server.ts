@@ -207,7 +207,6 @@ async function snapshot() {
       trunkState: plan.trunkState,
       trunkClean: plan.trunkClean,
       ci: db.ci_command,
-      binary: FCTL,
       pollMs: POLL_MS,
       featuresTotal: all.length,
       featuresDone: doneCount,
