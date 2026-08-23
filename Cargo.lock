@@ -209,6 +209,7 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-git",
+ "serde_json",
 ]
 
 [[package]]

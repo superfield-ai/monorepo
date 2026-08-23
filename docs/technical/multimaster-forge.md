@@ -215,6 +215,16 @@ They are written straight into a date partition:
 <state-dir>/<repo>/logs/ci/<YYYY>/<MM>/<DD>/<run-id>.jsonl
 ```
 
+`<repo>` is the *repository*, named after the plan store that ledgers it
+(`<x>.plan` → `<x>`), not after the checkout a command was run from. A
+repository is worked in several linked worktrees at once here, and `git
+rev-parse --show-toplevel` answers whichever of them you are standing in — so
+naming the segment after the checkout gives one repository a log root per
+worktree, and then "one root" is false, `grep -r` misses whatever an agent
+recorded from a worktree, and a worktree that is later removed strands a log
+root nothing will ever prune. The store is what every worktree of a repository
+shares.
+
 Unlike plan files, logs are **born into their final directory and never move**.
 A run finishes in minutes, so an "active then archived" split would buy nothing
 and cost a second write. The date partition *is* the archive, and rotation is

@@ -97,7 +97,7 @@ pub fn local_path(store: &Path) -> PathBuf {
 /// Everything about one feature that git, CI, review or a claim decided, and
 /// that no human authored.
 ///
-/// Fourteen fields, and the list is exhaustive by construction: it is exactly
+/// Fifteen fields, and the list is exhaustive by construction: it is exactly
 /// `Feature` minus the sixteen keys a plan file carries minus `status`. Every
 /// one of them is absent from every committed plan file, which is what makes a
 /// sync mechanically incapable of rewriting a file someone is editing — there
@@ -130,6 +130,8 @@ pub struct DerivedFeature {
     pub ci_tests_executed: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
+    #[serde(default)]
+    pub ci_run_id: Option<String>,
     #[serde(default)]
     pub ci_output: Option<String>,
 
@@ -169,6 +171,7 @@ impl Default for DerivedFeature {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
+            ci_run_id: None,
             ci_output: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
@@ -191,6 +194,7 @@ impl DerivedFeature {
             ci_tests_collected: feature.ci_tests_collected,
             ci_tests_executed: feature.ci_tests_executed,
             ci_head_sha: feature.ci_head_sha.clone(),
+            ci_run_id: feature.ci_run_id.clone(),
             ci_output: feature.ci_output.clone(),
             review_verdict: feature.review_verdict,
             review_head_sha: feature.review_head_sha.clone(),
@@ -214,6 +218,7 @@ impl DerivedFeature {
         feature.ci_tests_collected = self.ci_tests_collected;
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;
+        feature.ci_run_id = self.ci_run_id;
         feature.ci_output = self.ci_output;
         feature.review_verdict = self.review_verdict;
         feature.review_head_sha = self.review_head_sha;
@@ -1122,6 +1127,7 @@ mod tests {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
+            ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -1403,6 +1409,7 @@ mod tests {
         f.ci_tests_collected = 42;
         f.ci_tests_executed = 41;
         f.ci_head_sha = Some("cccc333".to_string());
+        f.ci_run_id = Some("20260823T141530Z-auth".to_string());
         f.ci_output = Some("test result: FAILED. 1 failed".to_string());
         f.review_verdict = GateVerdict::Advisory;
         f.review_head_sha = Some("dddd444".to_string());
@@ -1428,6 +1435,11 @@ mod tests {
         assert_eq!(got.ci_tests_collected, 42);
         assert_eq!(got.ci_tests_executed, 41);
         assert_eq!(got.ci_head_sha.as_deref(), Some("cccc333"));
+        assert_eq!(
+            got.ci_run_id.as_deref(),
+            Some("20260823T141530Z-auth"),
+            "the link from a gate verdict to its CI log is cached, not committed"
+        );
         assert_eq!(
             got.ci_output.as_deref(),
             Some("test result: FAILED. 1 failed")

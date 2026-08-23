@@ -368,6 +368,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// The CI logs this node has written, and the policy that trims them.
+    ///
+    /// A group rather than two flat commands because both halves address the
+    /// same log root, and because §2 of the multimaster design names more of
+    /// them (`fctl ci log <run-id>`) than this ships.
+    Ci {
+        #[command(subcommand)]
+        command: CiCommands,
+    },
     Export,
     /// Import a database previously produced by `export`, restoring it from JSON.
     ///
@@ -583,6 +592,41 @@ enum Commands {
     ShowCapabilities,
 }
 
+/// The `fctl ci` group: what this node's CI logs hold, and what may leave.
+///
+/// The first nested subcommand in the binary. `command_name` derives the
+/// printed name from the derived `Debug`, so a refusal would call either of
+/// these "ci" rather than "ci grep" — cosmetic only, because both are ungated
+/// and nothing else prints it.
+#[derive(Subcommand, Debug)]
+enum CiCommands {
+    /// Search every CI log partition for a substring, oldest run first.
+    ///
+    /// A substring, not a regular expression: what this adds over `grep -r`
+    /// over the same root is the run id, the date, and reading the compressed
+    /// partitions — so an answer never depends on how old a file is. An
+    /// operator who wants a pattern has `grep -rE` and the layout is built to
+    /// keep that working.
+    Grep {
+        #[arg(allow_hyphen_values = true)]
+        pattern: String,
+        /// Emit the same content as JSON, for consumption rather than reading.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply the configured retention and compression policy to the log root.
+    ///
+    /// The operator's handle on the same pass a CI run applies for itself.
+    /// Retention lives here rather than in a cron job running `find -delete`
+    /// because this is the code that knows which day still holds the run a
+    /// live gate verdict came out of.
+    Prune {
+        /// Say what would go, and remove nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 // --- Capabilities ---
 //
 // Some commands re-wire the plan itself rather than record what happened to it.
@@ -767,6 +811,11 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::CheckMergeReady { .. }
         | Commands::CheckGroupComplete { .. }
         | Commands::ArchiveStatus { .. }
+        // Reading this node's own CI logs, and enforcing the operator's own
+        // retention policy over them: neither reshapes the plan, and `ci
+        // prune` is exactly the "recording what actually happened to the
+        // disk" case the ungated set is for.
+        | Commands::Ci { .. }
         | Commands::Export { .. }
         | Commands::Import { .. }
         | Commands::Shell { .. }
@@ -1172,6 +1221,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 ci_tests_collected: 0,
                 ci_tests_executed: 0,
                 ci_head_sha: None,
+                ci_run_id: None,
                 review_verdict: GateVerdict::None,
                 review_head_sha: None,
                 spec_quality: None,
@@ -2377,6 +2427,8 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             );
             false
         }
+
+        Commands::Ci { command } => run_ci_command(db, command, now),
 
         Commands::Export => {
             // Everything, history included. An export that quietly dropped
@@ -3717,6 +3769,119 @@ fn month_label(at: u64) -> String {
     schema::month_label(schema::utc_year_month(at))
 }
 
+/// What `fctl ci grep` prints, a line at a time.
+///
+/// Pure, and separate from the arm that prints it, so the format criterion 5
+/// names — run id, date, matching line — is covered by a test rather than by
+/// reading the code. Unreadable partitions are listed after the hits and never
+/// instead of them: one bad `.gz` must not turn "here are three matches" into
+/// silence, which is the whole point of `grep` handing back both lists.
+fn grep_lines(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> Vec<String> {
+    let mut out = Vec::new();
+    // Date, run and line on one line each, so the output of a search is itself
+    // something to grep.
+    for hit in &report.matches {
+        out.push(format!(
+            "{}  {}  {}  {}",
+            forge_ci::log::day_label(hit.day),
+            hit.run_id,
+            hit.kind,
+            hit.line
+        ));
+    }
+    if report.matches.is_empty() {
+        out.push(format!(
+            "No CI log under {} holds '{}'.",
+            root.display(),
+            pattern
+        ));
+    } else {
+        out.push(format!(
+            "{} line(s) in {}",
+            report.matches.len(),
+            root.display()
+        ));
+    }
+    for why in &report.unreadable {
+        out.push(format!("unsearched: {}", why));
+    }
+    out
+}
+
+/// The same content as JSON, for consumption rather than reading.
+fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> serde_json::Value {
+    let matches: Vec<serde_json::Value> = report
+        .matches
+        .iter()
+        .map(|hit| {
+            serde_json::json!({
+                "date": forge_ci::log::day_label(hit.day),
+                "run_id": hit.run_id,
+                "kind": hit.kind,
+                "line": hit.line,
+                "file": hit.file.display().to_string(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "root": root.display().to_string(),
+        "pattern": pattern,
+        "matches": matches,
+        "unsearched": report.unreadable,
+    })
+}
+
+/// The `fctl ci` group. Returns `false` in both arms: neither touches the
+/// plan, so there is nothing for the caller to save.
+fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
+    let root = forge_ci::log::log_root(db.config());
+    match command {
+        CiCommands::Grep { pattern, json } => {
+            let report = match forge_ci::log::grep(&root, &pattern) {
+                Ok(report) => report,
+                Err(why) => {
+                    eprintln!("Error: {}", why);
+                    std::process::exit(1);
+                }
+            };
+            if json {
+                print_json(&grep_json(&root, &pattern, &report));
+            } else {
+                for line in grep_lines(&root, &pattern, &report) {
+                    println!("{}", line);
+                }
+            }
+            // A search that could not open a partition is not an empty search,
+            // and a script has no other way to tell the two apart.
+            if !report.unreadable.is_empty() {
+                std::process::exit(1);
+            }
+            false
+        }
+
+        CiCommands::Prune { dry_run } => {
+            match forge_ci::log::prune(&root, db, now, dry_run) {
+                Ok(report) => {
+                    for line in report.lines() {
+                        println!("{}", line);
+                    }
+                }
+                // The report travels with the failure: this command deletes
+                // directories oldest first, so what it managed before it
+                // stopped is the half that cannot be undone and has to be
+                // printed.
+                Err(failure) => {
+                    for line in failure.lines() {
+                        println!("{}", line);
+                    }
+                    std::process::exit(1);
+                }
+            }
+            false
+        }
+    }
+}
+
 fn print_json(value: &serde_json::Value) {
     match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{}", text),
@@ -4046,6 +4211,7 @@ fn run_shell(
                     println!("  check-merge-ready <id>");
                     println!("  check-group-complete <id>");
                     println!("  archive-status [--month YYYY-MM] [--json]");
+                    println!("  ci grep <pattern> [--json] / ci prune [--dry-run]");
                     println!("  reopen <id>   (needs replan)");
                     println!("  sync-branch <id> / run-ci <id>");
                     println!("  sync-review <id> / sync-all <id> / sync-all-features");
@@ -4418,6 +4584,7 @@ mod tests {
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
+            ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
@@ -4568,7 +4735,8 @@ mod tests {
 
     /// The other half of the same bump shape: fields this binary has that an
     /// older export doesn't. `#[serde(default)]` on `claimed_by`/`claimed_at`/
-    /// `ci_head_sha` is what makes this succeed instead of failing to parse.
+    /// `ci_head_sha`/`ci_run_id` is what makes this succeed instead of failing
+    /// to parse.
     #[test]
     fn import_defaults_fields_missing_from_an_older_export() {
         let path = import_test_path("field-addition");
@@ -4601,6 +4769,7 @@ mod tests {
         assert_eq!(loaded.features["x"].claimed_by, None);
         assert_eq!(loaded.features["x"].claimed_at, None);
         assert_eq!(loaded.features["x"].ci_head_sha, None);
+        assert_eq!(loaded.features["x"].ci_run_id, None);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -6004,6 +6173,97 @@ mod tests {
         }
     }
 
+    /// A log root a test built, with two runs in it, so the `fctl ci` arms are
+    /// exercised against something real rather than against an empty
+    /// directory.
+    fn ci_log_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let state =
+            std::env::temp_dir().join(format!("forgectl-ci-cmd-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let root = state.join("logs").join("ci");
+        // 2026-08-23T14:15:30Z and the day before it.
+        for (at, line) in [
+            (1_787_408_130u64, "thread 'x' panicked at plan/mod.rs:412"),
+            (1_787_494_530, "all good here"),
+        ] {
+            let log = forge_ci::log::RunLog::open(&root, "flaky", at).unwrap();
+            log.output("stdout", at, line).unwrap();
+        }
+        (state, root)
+    }
+
+    /// Criterion 5 names the command, not just the library underneath it: a
+    /// search reports the run id, the date and the matching line. Formatting
+    /// is a pure function precisely so this can be asserted.
+    #[test]
+    fn ci_grep_reports_the_date_run_and_line_of_every_hit() {
+        let (state, root) = ci_log_fixture("grep");
+        let report = forge_ci::log::grep(&root, "panicked").unwrap();
+        let lines = grep_lines(&root, "panicked", &report);
+
+        assert_eq!(
+            lines[0],
+            format!(
+                "2026-08-22  20260822T141530Z-flaky  stdout  {}",
+                "thread 'x' panicked at plan/mod.rs:412"
+            )
+        );
+        assert_eq!(lines[1], format!("1 line(s) in {}", root.display()));
+        assert_eq!(lines.len(), 2);
+
+        // The same content as JSON, which is what a caller consumes.
+        let json = grep_json(&root, "panicked", &report);
+        assert_eq!(json["root"], root.display().to_string());
+        assert_eq!(json["pattern"], "panicked");
+        assert_eq!(json["unsearched"], serde_json::json!([]));
+        let hit = &json["matches"][0];
+        assert_eq!(hit["date"], "2026-08-22");
+        assert_eq!(hit["run_id"], "20260822T141530Z-flaky");
+        assert_eq!(hit["kind"], "stdout");
+        assert_eq!(hit["line"], "thread 'x' panicked at plan/mod.rs:412");
+        assert!(hit["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("2026/08/22/20260822T141530Z-flaky.jsonl"));
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A search that found nothing says so, and a search that could not open a
+    /// partition says *that* rather than reporting an absence — an unsearched
+    /// archive is not evidence the flake never happened.
+    #[test]
+    fn ci_grep_separates_finding_nothing_from_failing_to_look() {
+        let (state, root) = ci_log_fixture("grep-empty");
+        let empty = forge_ci::log::grep(&root, "no such thing").unwrap();
+        assert_eq!(
+            grep_lines(&root, "no such thing", &empty),
+            vec![format!(
+                "No CI log under {} holds 'no such thing'.",
+                root.display()
+            )]
+        );
+
+        let broken = forge_ci::log::GrepReport {
+            matches: empty.matches.clone(),
+            unreadable: vec!["cannot read /x.jsonl.gz: gzip -dc failed".to_string()],
+        };
+        let lines = grep_lines(&root, "no such thing", &broken);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("unsearched: cannot read /x.jsonl.gz")),
+            "{:?}",
+            lines
+        );
+        assert_eq!(
+            grep_json(&root, "no such thing", &broken)["unsearched"],
+            serde_json::json!(["cannot read /x.jsonl.gz: gzip -dc failed"])
+        );
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     #[test]
     fn caps_queries_and_reality_recording_are_ungated() {
         // Read-only queries and "what git/CI actually did" are never gated:
@@ -6028,6 +6288,18 @@ mod tests {
             },
             Commands::CheckMergeReady { id: "a".into() },
             Commands::IdleWork,
+            // Reading this node's own CI logs, and applying the operator's own
+            // retention policy to them, are both facts about this machine's
+            // disk rather than edits to the plan.
+            Commands::Ci {
+                command: CiCommands::Grep {
+                    pattern: "panicked".into(),
+                    json: false,
+                },
+            },
+            Commands::Ci {
+                command: CiCommands::Prune { dry_run: true },
+            },
         ];
         for cmd in &ungated {
             assert_eq!(

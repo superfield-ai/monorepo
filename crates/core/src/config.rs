@@ -700,6 +700,27 @@ impl GlobalConfig {
                 file, self.logs.retention_days, self.logs.grep_horizon_days
             ));
         }
+        // Equality is the same defect one day short of it, but only once
+        // compression is actually asked for. Retention and compression are
+        // tested with the same predicate, so a horizon *equal* to the retention
+        // window means retention reaches every ordinary partition first and
+        // 'logs.compress_beyond_horizon: true' is configuration that can never
+        // fire. It is refused only when the flag is set, because the horizon
+        // defaults to 30 and refusing it for a file that merely says
+        // 'retention_days: 30' would reject a perfectly coherent config over a
+        // key its author never wrote.
+        if self.logs.compress_beyond_horizon
+            && self.logs.retention_days > 0
+            && self.logs.grep_horizon_days == self.logs.retention_days
+        {
+            return Err(format!(
+                "{} asks for compression beyond a grep horizon of {} days but keeps CI \
+                 logs for exactly {} days. Retention removes a partition on the same day \
+                 compression would reach it, so nothing would ever be compressed. Lower \
+                 'logs.grep_horizon_days', or raise 'logs.retention_days'.",
+                file, self.logs.grep_horizon_days, self.logs.retention_days
+            ));
+        }
         Ok(())
     }
 }
@@ -1109,6 +1130,21 @@ pub struct Config {
     pub project_root: Option<PathBuf>,
     pub project_file: Option<PathBuf>,
     pub global_file: Option<PathBuf>,
+    /// The plan store this invocation resolved to — the answer
+    /// [`plan_store_path`] gives, recorded once rather than recomputed.
+    ///
+    /// It is here because it is the only *stable* name this configuration has
+    /// for the repository. `project_root` is the checkout a command was run
+    /// from, and `fctl ensure-worktree` means one repository has several of
+    /// those; the store is shared by all of them, which is exactly why
+    /// `plan::resolve_plan_path` goes through git's common directory to find
+    /// it. Anything anchored on "this repository" — the CI log root, and so
+    /// what retention deletes — has to be anchored on this rather than on the
+    /// cwd's toplevel, or one repository grows one log root per worktree.
+    ///
+    /// `None` only for a `Config` built by hand: [`resolve_from_process`]
+    /// always fills it in.
+    pub store_path: Option<PathBuf>,
 }
 
 /// Hand-written, and it has to be: the default *is* the bottom layer of the
@@ -1139,6 +1175,7 @@ impl Default for Config {
             project_root: None,
             project_file: None,
             global_file: None,
+            store_path: None,
         }
     }
 }
@@ -1174,6 +1211,10 @@ pub fn resolve(
     if project.is_some() {
         config.project_file = project_root.map(ProjectConfig::path_in);
     }
+    // Only what a layer actually named, because deriving the sibling store
+    // takes a git subprocess and this function is pure by contract.
+    // `resolve_from_process` fills in the derived answer.
+    config.store_path = config.plan_path.value.clone();
     Ok(config)
 }
 
@@ -1239,6 +1280,10 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
             config.state_dir.value = dir;
         }
     }
+    // Resolved here, where a git subprocess is allowed, so that every consumer
+    // of "which repository is this" reads one recorded answer instead of asking
+    // again and possibly getting a different one.
+    config.store_path = Some(plan_store_path(&config));
     Ok(config)
 }
 
@@ -1988,6 +2033,26 @@ mod tests {
 
         // Keeping logs forever is the default, and any horizon is inside it.
         GlobalConfig::parse("logs:\n  retention_days: 0\n  grep_horizon_days: 365\n").unwrap();
+    }
+
+    /// A horizon *equal* to the retention window is the same defect one day
+    /// short of it — retention and compression are tested with the same
+    /// predicate, so retention reaches an ordinary partition on the very day
+    /// compression would have — but only once compression is asked for.
+    #[test]
+    fn compression_at_exactly_the_retention_window_is_refused_only_when_asked_for() {
+        let err = GlobalConfig::parse(
+            "logs:\n  retention_days: 7\n  grep_horizon_days: 7\n  compress_beyond_horizon: true\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("nothing would ever be compressed"), "{}", err);
+
+        // Without the flag it is merely a horizon nothing reads, which is the
+        // default state of every config that never mentions logs at all.
+        GlobalConfig::parse("logs:\n  retention_days: 7\n  grep_horizon_days: 7\n").unwrap();
+        // And the horizon defaults to 30, so a file that says only
+        // `retention_days: 30` must not be refused over a key it never wrote.
+        GlobalConfig::parse("logs:\n  retention_days: 30\n").unwrap();
     }
 
     /// A number forgectl cannot read is a refusal, not a shrug: ignoring it is
