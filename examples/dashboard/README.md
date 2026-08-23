@@ -107,6 +107,15 @@ Against 114 KB for resending the plan, that is a 19–80× reduction. Diffing
 inside a feature would shrink it further and is not worth the complexity: the
 whole point is that a plan edit is already cheap to describe.
 
+**Re-rendering is idempotent at the DOM level.** Every write compares the new
+markup against what is already there and does nothing when they match, so a
+patch that does not touch a region leaves its live nodes alone. This matters
+because the plan moves constantly with several workers on it, and replacing
+`innerHTML` under the pointer drops `:hover` and restarts CSS transitions —
+which showed up as rows flickering on mouseover. An identical re-render now
+performs zero DOM writes; a single risk edit touches one region instead of
+seventeen.
+
 Some proxies buffer `text/event-stream` and never flush the body — Cloudflare
 quick tunnels do exactly this. If no frame arrives within ten seconds the client
 closes the stream and falls back to polling `/api/plan` on the same interval,
@@ -163,9 +172,10 @@ did not was `fctl`'s pick order, which is now a `#n` badge on the row.
 
 **What is in flight, not what is "next".** `fctl show-plan` names a single NEXT,
 which reads as "one thing is up next" on a plan where five workers are already
-running — and on this plan its pick is itself already claimed. So the panel below the dependency graph lists everything actually in progress —
+running — and on this plan its pick is itself already claimed. So the panel above the dependency graph lists everything actually in progress —
 one full-width row each, labelled with its claimant — and falls back to a single
-next pick only when nothing is running at all. When
+next pick only when nothing is running at all. The rows are neutral: six tinted
+cards read as six alerts, and the state pill already says what they are. When
 `select-next` returns a task somebody already holds, it says so rather than
 presenting it as available.
 

@@ -1,6 +1,13 @@
 /* forgectl plan dashboard — renders entirely from the SSE payload. */
 
 const $ = (id) => document.getElementById(id);
+/* Writing innerHTML destroys and rebuilds the subtree, which drops :hover and
+   restarts CSS transitions. With several workers mutating the plan a patch can
+   land every few seconds, so every write is guarded: if the markup is byte
+   identical, leave the live nodes alone. */
+const setHTML = (el, html) => { if (el.innerHTML !== html) el.innerHTML = html; };
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const DONE = (s) => s === "Merged" || s === "Wontfix";
 const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
@@ -109,13 +116,13 @@ const shortName = (g) => LAYOUT[g.id]?.label ?? g.name.split(":")[0].slice(0, 20
 
 function renderBanner(m) {
   const clean = m.trunkClean;
-  $("banner").innerHTML = [
+  setHTML($("banner"), [
     `forgectl <b>${esc(m.version ?? "?")}</b>`,
     `build <b>${esc(m.commit ?? "?")}</b>`,
     `<span class="dot${clean ? "" : " dirty"}"></span>trunk <b>${esc(m.trunk ?? "?")}</b> ${esc(m.trunkState ?? "unknown")}`,
     `CI <b>${esc(m.ci)}</b>`,
     `poll <b>${m.pollMs / 1000}s</b>`,
-  ].map((h) => `<div>${h}</div>`).join("");
+  ].map((h) => `<div>${h}</div>`).join(""));
 }
 
 function renderStats(d) {
@@ -130,13 +137,13 @@ function renderStats(d) {
     ["queue", `${n("queue")}`, "queued", "waiting their turn in the DAG"],
     ["block", `${n("block")}`, "needs a human", "no criteria, no test plan"],
   ];
-  $("stats").innerHTML = cards
+  setHTML($("stats"), cards
     .map(([c, v, l, sub]) => `<div class="stat"><div class="n c-${c}">${v}</div><div class="l">${l}</div><div class="s">${esc(sub)}</div></div>`)
-    .join("");
+    .join(""));
 }
 
 function renderRail(d) {
-  $("rail").innerHTML = d.groups
+  setHTML($("rail"), d.groups
     .map(
       (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
       <div class="ticks">${g.kids
@@ -144,7 +151,7 @@ function renderRail(d) {
         .join("")}</div>
       <div class="cl">${esc(shortName(g))}</div></div>`,
     )
-    .join("");
+    .join(""));
 }
 
 /* One detail view for every task. It was the "Next up" card; the next task is
@@ -173,13 +180,13 @@ function paintDetail() {
   const isNext = data.next?.id === f.id && st !== "prog";
   const ci = f.ci;
 
-  $("detail-title").textContent = f.id;
-  $("detail-pills").innerHTML = [
+  setText($("detail-title"), f.id);
+  setHTML($("detail-pills"), [
     `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>`,
     isNext ? '<span class="pill st-wait">next pick</span>' : "",
     f.bumped ? '<span class="pill bump">bumped</span>' : "",
     f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : "",
-  ].join(" ");
+  ].join(" "));
 
   const cell = (k, v) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`;
   const codes = (xs) => (xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join("") : "—");
@@ -191,7 +198,7 @@ function paintDetail() {
         ciState(ci) === "done" ? "passed" : ci.stale ? "stale" : "failed"
       }</span> · ${ci.passed} passed${ci.failed ? ` / ${ci.failed} failed` : ""} · ${esc((ci.headSha ?? "").slice(0, 7))}`;
 
-  $("detail-body").innerHTML = `
+  setHTML($("detail-body"), `
     <p class="problem">${esc(f.problem)}</p>
     <div class="dgrid">
       ${cell("Group", g ? esc(shortName(g)) : "—")}
@@ -215,7 +222,7 @@ function paintDetail() {
     <div class="dsec"><h4>Touchpoints</h4><div class="note-body">${codes(f.touch)}</div></div>
     ${list(f.criteria) ? `<div class="dsec"><h4>Acceptance criteria — ${f.criteria.length}</h4><ol>${f.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ol></div>` : ""}
     ${list(f.testPlan) ? `<div class="dsec"><h4>Test plan — ${f.testPlan.length}</h4><ol>${f.testPlan.map((c) => `<li>${esc(c)}</li>`).join("")}</ol></div>` : ""}
-    ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""}`;
+    ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""}`);
 }
 
 /* What is actually happening, which is usually several things at once. fctl's
@@ -229,9 +236,9 @@ function renderActivity(d) {
     .sort((a, b) => a.id.localeCompare(b.id));
   const next = d.next && d.features[d.next.id] ? d.features[d.next.id] : null;
 
-  const row = (f, label, solo) => `<button class="actrow${solo ? " solo" : ""}" data-open="${esc(f.id)}">
+  const row = (f, label) => `<button class="actrow" data-open="${esc(f.id)}">
       <span class="lbl">${esc(label)}</span>
-      <span class="who" style="color:var(--s-${solo ? "wait-ink" : "prog"})">${esc(f.id)}</span>
+      <span class="who">${esc(f.id)}</span>
       <span class="pill st-${stateOf(f)}">${LABEL[f.status]}</span>
       <span class="why">risk ${f.risk}${
         f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""
@@ -239,23 +246,23 @@ function renderActivity(d) {
     </button>`;
 
   if (running.length) {
-    $("act-title").textContent = `In progress · ${running.length}`;
+    setText($("act-title"), `In progress · ${running.length}`);
     // fctl handing back a task somebody already holds is worth saying plainly.
     const clash = next && stateOf(next) === "prog";
-    $("act-note").innerHTML = clash
+    setHTML($("act-note"), clash
       ? `fctl select-next returns ${esc(next.id)}, which is already claimed`
       : next
         ? `next unclaimed pick is ${esc(next.id)}`
-        : "";
-    $("act-list").innerHTML = running.map((f) => row(f, f.claimed || "unclaimed", false)).join("");
+        : "");
+    setHTML($("act-list"), running.map((f) => row(f, f.claimed || "unclaimed")).join(""));
     $("activity").style.display = "";
     return;
   }
 
   if (next) {
-    $("act-title").textContent = "Next up";
-    $("act-note").textContent = "nothing is in progress";
-    $("act-list").innerHTML = row(next, "next pick", true);
+    setText($("act-title"), "Next up");
+    setText($("act-note"), "nothing is in progress");
+    setHTML($("act-list"), row(next, "next pick"));
     $("activity").style.display = "";
     return;
   }
@@ -310,7 +317,7 @@ function renderGroupDag(d) {
   const height = unplaced.length ? 500 : 400;
 
   $("dag").setAttribute("viewBox", `0 0 1224 ${height}`);
-  $("dag").innerHTML = `
+  setHTML($("dag"), `
     <defs>
       <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
@@ -325,7 +332,7 @@ function renderGroupDag(d) {
     <g font-family="IBM Plex Mono, monospace">
       ${placed.map((g) => node(g, LAYOUT[g.id].x, LAYOUT[g.id].y)).join("")}
       ${overflow}
-    </g>`;
+    </g>`);
 
   // Caption: name the real keystone rather than a remembered one.
   const candidates = d.groups
@@ -426,7 +433,7 @@ function renderFeatureDag(d) {
 
   $("dag").setAttribute("viewBox", `0 0 ${W} ${H}`);
   $("dag").style.minWidth = W > 940 ? "940px" : `${W}px`;
-  $("dag").innerHTML = `
+  setHTML($("dag"), `
     <defs>
       <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
@@ -438,7 +445,7 @@ function renderFeatureDag(d) {
       } · ${c.length}</text>`)
       .join("")}
     <g stroke="currentColor" stroke-width="1.1" opacity=".45" marker-end="url(#ar)" fill="none">${edges.join("")}</g>
-    <g font-family="IBM Plex Mono, monospace">${[...nodes].map(node).join("")}</g>`;
+    <g font-family="IBM Plex Mono, monospace">${[...nodes].map(node).join("")}</g>`);
 
   const needsHuman = [...nodes].filter((id) => stateOf(d.features[id]) === "block").length;
   const queued = [...nodes].filter((id) => stateOf(d.features[id]) === "queue").length;
@@ -474,9 +481,9 @@ function ciState(ci) {
 
 function renderCi(d) {
   const c = d.ciSummary;
-  $("ci-note").textContent = `last recorded run per branch · forgectl keeps no run history`;
+  setText($("ci-note"), `last recorded run per branch · forgectl keeps no run history`);
 
-  $("ci-stats").innerHTML = [
+  setHTML($("ci-stats"), [
     `command <b>${esc(c.command)}</b>`,
     `runs <b>${c.runs}</b> of ${c.branches} branches`,
     `<span class="dot"></span>passing <b>${c.green}</b>`,
@@ -484,17 +491,17 @@ function renderCi(d) {
     `<span class="dot${c.stale ? " dirty" : ""}"></span>stale <b>${c.stale}</b>`,
     `never run <b>${c.neverRun}</b>`,
     `tests <b>${c.passed}</b> passed${c.failed ? ` · <b>${c.failed}</b> failed` : ""} across ${c.suites} suites`,
-  ].map((h) => `<div>${h}</div>`).join("");
+  ].map((h) => `<div>${h}</div>`).join(""));
 
   // --- distinct failures ---
   const f = d.ciFailures ?? [];
   if (!f.length) {
-    $("ci-failures").innerHTML = `<div class="empty"><b>No failures.</b> ${c.runs} recorded run${c.runs === 1 ? "" : "s"},
+    setHTML($("ci-failures"), `<div class="empty"><b>No failures.</b> ${c.runs} recorded run${c.runs === 1 ? "" : "s"},
       ${c.passed} test${c.passed === 1 ? "" : "s"} passed, ${c.failed} failed, and no error, panic or warning line in any
       stored log. When runs do go red this lists one row per distinct problem — the same compile error on six
-      branches is one row with six features, not six rows.</div>`;
+      branches is one row with six features, not six rows.</div>`);
   } else {
-    $("ci-failures").innerHTML = `<div class="qwrap"><table>
+    setHTML($("ci-failures"), `<div class="qwrap"><table>
       <thead><tr><th>Kind</th><th>Problem</th><th>Branches</th><th>Seen</th></tr></thead>
       <tbody>${f.map((r) => `<tr>
         <td><span class="kind" style="color:var(--s-${r.kind === "warning" ? "queue-ink" : "block"})">${esc(r.kind)}</span></td>
@@ -502,13 +509,13 @@ function renderCi(d) {
             <div class="affected">${r.features.map((x) => `<code>${esc(x)}</code>`).join("")}</div></td>
         <td class="blast">${r.features.length}</td>
         <td class="blast">${r.count}×</td>
-      </tr>`).join("")}</tbody></table></div>`;
+      </tr>`).join("")}</tbody></table></div>`);
   }
 
   // --- the runs themselves ---
   const jobs = Object.values(d.features).filter((x) => x.ci.ran)
     .sort((a, b) => Number(ciState(a.ci) === "done") - Number(ciState(b.ci) === "done") || a.id.localeCompare(b.id));
-  $("ci-jobs").innerHTML = jobs.length
+  setHTML($("ci-jobs"), jobs.length
     ? jobs.map((x) => {
         const ci = x.ci, st = ciState(ci);
         const verdict = st === "done" ? "passed" : ci.stale ? "stale" : "failed";
@@ -522,7 +529,7 @@ function renderCi(d) {
         <td><span class="pill st-${ci.mergeable ? "done" : "queue"}">${ci.mergeable ? "yes" : "no"}</span></td>
       </tr>`;
       }).join("")
-    : `<tr><td colspan="7" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`;
+    : `<tr><td colspan="7" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`);
 }
 
 function featureRow(d, id) {
@@ -548,7 +555,7 @@ function featureRow(d, id) {
 }
 
 function renderGroups(d) {
-  $("groups").innerHTML = d.groups
+  setHTML($("groups"), d.groups
     .map((g) => {
       const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
       const gst = groupStateOf(d, g);
@@ -570,7 +577,7 @@ function renderGroups(d) {
       <div>${g.kids.map((k) => featureRow(d, k)).join("")}</div>
     </div>`;
     })
-    .join("");
+    .join(""));
 }
 
 const TESTS = {
@@ -594,9 +601,9 @@ function renderFilters(d) {
     block: n("block"),
   };
   const names = { all: "all", done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs a human" };
-  $("filters").innerHTML = Object.keys(TESTS)
+  setHTML($("filters"), Object.keys(TESTS)
     .map((k) => `<button data-f="${k}" aria-pressed="${k === filter}">${names[k]} ${counts[k]}</button>`)
-    .join("");
+    .join(""));
 }
 
 function applyFilter() {
@@ -628,8 +635,8 @@ function render(next) {
   renderFilters(data);
   renderGroups(data);
   applyFilter();
-  $("foot-left").textContent = `${data.meta.featuresTotal} features · ${data.meta.groupsTotal} groups · ${data.meta.binary}`;
-  $("foot-right").textContent = `live from fctl export · forgectl ${data.meta.version} (${data.meta.commit})`;
+  setText($("foot-left"), `${data.meta.featuresTotal} features · ${data.meta.groupsTotal} groups · ${data.meta.binary}`);
+  setText($("foot-right"), `live from fctl export · forgectl ${data.meta.version} (${data.meta.commit})`);
 }
 
 /* ------------------------------------------------------------ interaction */
@@ -679,7 +686,7 @@ $("filters").addEventListener("click", (e) => {
 
 function setLive(state, text) {
   $("live").dataset.state = state;
-  $("live-text").textContent = text;
+  setText($("live-text"), text);
 }
 
 function ago() {
@@ -787,7 +794,7 @@ es.addEventListener("synced", () => {
 es.addEventListener("planerror", (e) => {
   try {
     const { message } = JSON.parse(e.data);
-    $("errbar").textContent = `fctl poll failed — showing the last good snapshot. ${message}`;
+    setText($("errbar"), `fctl poll failed — showing the last good snapshot. ${message}`);
     $("errbar").classList.add("on");
   } catch {}
 });
