@@ -2,8 +2,8 @@ use clap::{Parser, Subcommand};
 use forge_core::exit::{CommandOutcome, EXIT_NOT_APPLICABLE, EXIT_REFUSED};
 use forge_core::plan::schema;
 use forge_core::{
-    CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group, GroupChild,
-    ParallelGroup, SCHEMA_VERSION,
+    claim_state, ClaimState, CompletionRule, Database, Feature, FeatureKind, FeatureStatus,
+    GateVerdict, Group, GroupChild, ParallelGroup, SCHEMA_VERSION,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -81,13 +81,46 @@ const UNIDENTIFIED_CALLER: &str = "unidentified";
 /// status to `in-progress` only if the feature hasn't started yet —
 /// reclaiming an already-`coded`-or-further feature to resume it must not
 /// regress it back to square one.
-fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+/// Returns the claim it displaced, when that was somebody else's — so the
+/// caller can say so. An agent that silently inherits an expired claim has no
+/// way to know it is resuming part-finished work rather than starting clean,
+/// and `claim_feature` deliberately does not reset the status it finds, so
+/// that half-done state is exactly what it gets.
+fn claim_feature(
+    db: &mut Database,
+    feature_id: &str,
+    caller: &str,
+    now: u64,
+) -> Option<ClaimState> {
+    let mut displaced = None;
     if let Some(f) = db.get_feature_mut(feature_id) {
+        let prior = claim_state(f, now);
+        if prior.holder().is_some_and(|by| by != caller) {
+            displaced = Some(prior);
+        }
         f.claimed_by = Some(caller.to_string());
         f.claimed_at = Some(now);
         if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
             f.status = FeatureStatus::InProgress;
         }
+    }
+    displaced
+}
+
+/// What `select-next --claim` and `select-batch --claim` print on taking a
+/// feature, including the takeover note when one is owed.
+fn print_claim_taken(id: &str, caller: &str, displaced: Option<ClaimState>) {
+    println!("Claimed {} for {}", id, caller);
+    match displaced {
+        Some(ClaimState::Expired { by, secs_ago }) => println!(
+            "  Took over an expired claim from {} (lease ran out {} ago) \u{2014} this work may be part-finished; read its branch and status before starting.",
+            by,
+            human_duration(secs_ago)
+        ),
+        Some(ClaimState::Released { by }) => {
+            println!("  Reclaimed from {}, whose claim was already released.", by)
+        }
+        _ => {}
     }
 }
 
@@ -1690,9 +1723,9 @@ fn execute_command(
                         f.review_verdict,
                         f.review_head_sha.as_deref().unwrap_or("none")
                     );
-                    match (&f.claimed_by, f.claimed_at) {
-                        (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
-                        _ => println!("  Claimed by: none"),
+                    match claim_line(&claim_state(f, now)) {
+                        Some(line) => println!("  Claim: {}", line),
+                        None => println!("  Claim: none"),
                     }
                     CommandOutcome::ok()
                 }
@@ -2165,6 +2198,8 @@ fn execute_command(
                             "depends_on": f.dependencies,
                             "ready": ready.contains(id),
                             "claimed_by": f.claimed_by,
+                            "claim_state": claim_state_label(&claim_state(f, now)),
+                            "claim_reclaimable": claim_state(f, now).is_reclaimable(),
                             "merge_blockers": db.check_merge_ready(id),
                         })
                     })
@@ -2278,7 +2313,7 @@ fn execute_command(
                 if i > 0 {
                     println!();
                 }
-                print_group_tree(db, gid, 1);
+                print_group_tree(db, gid, 1, now);
             }
             println!();
             println!("  \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
@@ -2313,7 +2348,7 @@ fn execute_command(
                 if i > 0 {
                     println!();
                 }
-                print_group_tree(db, gid, 0);
+                print_group_tree(db, gid, 0, now);
             }
             println!();
             println!("Legend: \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
@@ -2819,8 +2854,8 @@ fn execute_command(
             }
             match selected {
                 Some(id) if claim => {
-                    claim_feature(db, &id, caller, now);
-                    println!("Claimed {} for {}", id, caller);
+                    let displaced = claim_feature(db, &id, caller, now);
+                    print_claim_taken(&id, caller, displaced);
                     CommandOutcome::changed()
                 }
                 _ => CommandOutcome::ok(),
@@ -2859,8 +2894,8 @@ fn execute_command(
             // parallelism speculative selection exists for.
             match batch.first() {
                 Some(id) if claim => {
-                    claim_feature(db, id, caller, now);
-                    println!("Claimed {} for {}", id, caller);
+                    let displaced = claim_feature(db, id, caller, now);
+                    print_claim_taken(id, caller, displaced);
                     CommandOutcome::changed()
                 }
                 _ => CommandOutcome::ok(),
@@ -2985,6 +3020,11 @@ fn execute_command(
             if let Some(f) = db.features.get_mut(&id) {
                 f.merge_commit = merge_sha;
                 f.status = FeatureStatus::Merged;
+                // The work reached trunk, so nobody holds it any more. Left
+                // set, the claim outlives the feature: every merged row in
+                // this plan still names the agent that took it, which is what
+                // made 22 dead claims read live.
+                forge_core::release_claim(f);
             }
             let _ = forge_git::run("git", &["branch", "-d", &branch]);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
@@ -3966,6 +4006,56 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
     true
 }
 
+/// A span of seconds as the coarsest unit that still says something useful.
+///
+/// Claim ages are read to answer one question — is this worth waiting for, or
+/// is it dead — and a raw epoch (which is what the feature view used to print)
+/// answers it only for a reader willing to do arithmetic.
+fn human_duration(secs: u64) -> String {
+    match secs {
+        0..=89 => format!("{}s", secs),
+        90..=5399 => format!("{}m", secs / 60),
+        5400..=172_799 => format!("{:.1}h", secs as f64 / 3600.0),
+        _ => format!("{:.1}d", secs as f64 / 86_400.0),
+    }
+}
+
+/// One line describing what a claim currently means, or `None` when there is
+/// nothing to say about it.
+///
+/// Shared by every surface that reports a claim so they cannot drift into
+/// disagreeing about the same feature — the drift that let `show-plan` call a
+/// two-day-dead claim "claimed by worker-race" while `select-next` was
+/// already handing that very feature to whoever asked next.
+fn claim_line(state: &ClaimState) -> Option<String> {
+    match state {
+        ClaimState::Unclaimed => None,
+        ClaimState::Held { by, secs_held } => Some(format!(
+            "claimed by {} ({} ago)",
+            by,
+            human_duration(*secs_held)
+        )),
+        ClaimState::Expired { by, secs_ago } => Some(format!(
+            "claim expired ({}, lease ran out {} ago) \u{2014} free to take",
+            by,
+            human_duration(*secs_ago)
+        )),
+        ClaimState::Released { by } => Some(format!("claim released ({}, done)", by)),
+    }
+}
+
+/// The claim state as a stable machine-readable token for JSON consumers.
+/// Separate from [`claim_line`] on purpose: the prose there is free to be
+/// reworded, these tokens are not.
+fn claim_state_label(state: &ClaimState) -> &'static str {
+    match state {
+        ClaimState::Unclaimed => "unclaimed",
+        ClaimState::Held { .. } => "held",
+        ClaimState::Expired { .. } => "expired",
+        ClaimState::Released { .. } => "released",
+    }
+}
+
 /// `YYYY-MM` for a completion timestamp.
 ///
 /// The mapping itself lives beside the one the archive's directory names use,
@@ -4191,7 +4281,7 @@ fn ordered_root_groups(db: &Database) -> Result<Vec<String>, String> {
 }
 
 /// Render one group and its children, recursively. Shared by both plan views.
-fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
+fn print_group_tree(db: &Database, group_id: &str, depth: usize, now: u64) {
     let indent = "  ".repeat(depth);
     let Some(group) = db.groups.get(group_id) else {
         return;
@@ -4255,8 +4345,8 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
                         suffix = format!("  needs: {}", unmet.join(", "));
                     }
                 }
-                if let Some(who) = &f.claimed_by {
-                    suffix.push_str(&format!("  claimed by {}", who));
+                if let Some(line) = claim_line(&claim_state(f, now)) {
+                    suffix.push_str(&format!("  {}", line));
                 }
                 println!(
                     "{}  {} {} [{}] risk={} \u{2014} {}{}",
@@ -4280,7 +4370,7 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
                     );
                     continue;
                 }
-                print_group_tree(db, gid, depth + 1)
+                print_group_tree(db, gid, depth + 1, now)
             }
         }
     }
@@ -6096,6 +6186,110 @@ mod tests {
     }
 
     #[test]
+    fn claim_feature_reports_the_expired_claim_it_displaced() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("worker-race".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+        // Far enough past the 4h lease that the claim is unambiguously dead.
+        let displaced = claim_feature(&mut db, "a", "agent-2", 1_000 + 6 * 3600);
+        assert!(
+            matches!(displaced, Some(ClaimState::Expired { ref by, .. }) if by == "worker-race"),
+            "taking over a dead claim must name who held it, got {:?}",
+            displaced
+        );
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-2"));
+    }
+
+    #[test]
+    fn claim_feature_reports_nothing_when_the_caller_already_held_it() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+        assert!(
+            claim_feature(&mut db, "a", "agent-1", 1_000 + 6 * 3600).is_none(),
+            "refreshing your own lease is not a takeover and must not read as one"
+        );
+    }
+
+    #[test]
+    fn claim_feature_reports_nothing_when_the_feature_was_free() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        assert!(claim_feature(&mut db, "a", "agent-1", 1_000).is_none());
+    }
+
+    #[test]
+    fn human_duration_picks_the_unit_that_says_something() {
+        assert_eq!(human_duration(45), "45s");
+        assert_eq!(human_duration(600), "10m");
+        assert_eq!(human_duration(6 * 3600), "6.0h");
+        assert_eq!(human_duration(3 * 86_400), "3.0d");
+    }
+
+    /// The line each surface prints has to make the three states tellable
+    /// apart at a glance — that they were not is the whole defect.
+    #[test]
+    fn claim_line_distinguishes_held_from_expired_from_released() {
+        let held = claim_line(&ClaimState::Held {
+            by: "agent-1".to_string(),
+            secs_held: 600,
+        })
+        .unwrap();
+        assert!(held.contains("claimed by agent-1"), "{}", held);
+        assert!(!held.contains("expired"), "{}", held);
+
+        let expired = claim_line(&ClaimState::Expired {
+            by: "worker-race".to_string(),
+            secs_ago: 6 * 3600,
+        })
+        .unwrap();
+        assert!(expired.contains("expired"), "{}", expired);
+        assert!(expired.contains("worker-race"), "{}", expired);
+        assert!(
+            expired.contains("free to take"),
+            "an expired claim must say it is available: {}",
+            expired
+        );
+
+        let released = claim_line(&ClaimState::Released {
+            by: "agent-1".to_string(),
+        })
+        .unwrap();
+        assert!(released.contains("released"), "{}", released);
+
+        assert!(claim_line(&ClaimState::Unclaimed).is_none());
+    }
+
+    #[test]
+    fn claim_state_labels_are_stable_tokens_for_json_callers() {
+        assert_eq!(claim_state_label(&ClaimState::Unclaimed), "unclaimed");
+        assert_eq!(
+            claim_state_label(&ClaimState::Held {
+                by: "a".to_string(),
+                secs_held: 0
+            }),
+            "held"
+        );
+        assert_eq!(
+            claim_state_label(&ClaimState::Expired {
+                by: "a".to_string(),
+                secs_ago: 0
+            }),
+            "expired"
+        );
+        assert_eq!(
+            claim_state_label(&ClaimState::Released {
+                by: "a".to_string()
+            }),
+            "released"
+        );
+    }
+
+    #[test]
     fn cmd_select_next_without_claim_never_mutates() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
@@ -7560,6 +7754,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// Reaching trunk ends the claim. Left set, it outlives the work: every
+    /// merged feature in a long-lived plan goes on naming the agent that took
+    /// it, and a reader has no way to tell that from a live hold.
+    #[test]
+    fn merge_feature_releases_the_claim() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-claim-test", "a");
+        if let Some(f) = db.get_feature_mut("a") {
+            f.claimed_by = Some("agent-1".to_string());
+            f.claimed_at = Some(1_000);
+        }
+
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::MergeFeature {
+                    id: "a".to_string(),
+                    no_push: true,
+                },
+                None,
+                1_000,
+            )
+            .is_dirty()
+        });
+
+        assert!(dirty);
+        assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+        assert_eq!(
+            db.features["a"].claimed_by, None,
+            "a merged feature must not still name a holder"
+        );
+        assert_eq!(db.features["a"].claimed_at, None);
+        assert_eq!(claim_state(&db.features["a"], 1_000), ClaimState::Unclaimed);
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// No `origin` at all must not be silent about it (the old hook's silent
