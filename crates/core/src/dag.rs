@@ -676,6 +676,18 @@ pub fn audit_groups(
 ) -> Vec<String> {
     let mut issues = Vec::new();
     for (id, g) in groups {
+        // A finished group is not something anyone can act on, and once it is
+        // archived the record here is a stub built from a directory name — so
+        // "missing goal" and "no children" would be reports about the deferred
+        // read rather than about the plan, and they would accumulate one pair
+        // per month for the life of the project. `audit_features` has always
+        // skipped done features for the first of those reasons; this is the
+        // same rule a level up. Completeness is checked as well as the date,
+        // because clearing the date is not what brings a group back out of the
+        // archive — one of its features ceasing to be done is.
+        if g.archived_at.is_some() && group_complete(features, groups, id) {
+            continue;
+        }
         if g.goal.is_empty() {
             issues.push(format!("{}: missing goal", id));
         }
@@ -742,6 +754,7 @@ mod tests {
 
     fn make_feature(id: &str) -> Feature {
         Feature {
+            archived_at: None,
             id: id.to_string(),
             problem: format!("problem {}", id),
             branch_name: format!("feature/{}", id),
@@ -794,6 +807,7 @@ mod tests {
 
     fn make_group(id: &str) -> Group {
         Group {
+            archived_at: None,
             id: id.to_string(),
             name: format!("Group {}", id),
             goal: "g".to_string(),
@@ -928,6 +942,70 @@ mod tests {
             Some(&"b".to_string()),
             "select_batch and select_next must pick the same bumped feature first"
         );
+    }
+
+    // --- The archive, as the selection algorithms see it ---
+    //
+    // A load leaves an archived record's body on disk and puts a stub in the
+    // map instead: the id, the month, and `is_done()`. These pin the contract
+    // that makes that safe, at the level where it is decided — none of the
+    // functions below were changed for the archive, and the point of these
+    // tests is that they did not need to be.
+
+    /// A stub is done, so a dependency on it is closed.
+    ///
+    /// The alternative design — leave archived ids out of the map altogether —
+    /// fails here and fails silently: `features.get(dep)` is `None`,
+    /// `is_some_and` is `false`, the dependency never closes, and a plan whose
+    /// first phase has shipped reports that there is nothing ready to work on.
+    /// One entry per finished id is the price of not having that happen, and
+    /// it buys it without any of this file changing.
+    #[test]
+    fn a_dependency_on_an_archived_feature_is_a_closed_dependency() {
+        let mut features = HashMap::new();
+        let mut next = make_feature("next");
+        next.dependencies = vec!["shipped".to_string()];
+        features.insert("next".to_string(), next);
+        features.insert(
+            "shipped".to_string(),
+            Feature::archived_stub("shipped", 1_772_000_000),
+        );
+
+        assert!(feature_deps_closed(&features, "next"));
+        assert_eq!(
+            ready_features(&features, &HashMap::new()),
+            vec!["next".to_string()],
+            "and the archived feature is not itself offered as work"
+        );
+    }
+
+    /// An archived group is complete, so nothing that depends on it is
+    /// blocked.
+    ///
+    /// A stub group has no children, which makes `group_complete` vacuously
+    /// true of it. That reads like an accident and is not one: a group is only
+    /// ever archived once every feature beneath it is done, so there is no
+    /// open work an empty child list could be hiding. The failure it avoids is
+    /// the same shape as the one above and just as total — every phase that
+    /// follows a finished phase blocked, permanently.
+    #[test]
+    fn an_archived_group_blocks_nothing_that_depends_on_it() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        features.insert("open".to_string(), make_feature("open"));
+        let mut live = make_group("e2");
+        live.children = vec![GroupChild::Feature("open".to_string())];
+        live.depends_on = vec!["e1".to_string()];
+        groups.insert("e2".to_string(), live);
+        groups.insert("e1".to_string(), Group::archived_stub("e1", 1_772_000_000));
+
+        assert!(group_complete(&features, &groups, "e1"));
+        assert!(
+            group_blocked(&features, &groups, "e2").is_empty(),
+            "got {:?}",
+            group_blocked(&features, &groups, "e2")
+        );
+        assert_eq!(ready_features(&features, &groups), vec!["open".to_string()]);
     }
 
     /// Two groups, three ready features, in the style the other selector tests

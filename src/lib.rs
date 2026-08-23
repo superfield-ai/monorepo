@@ -159,6 +159,14 @@ enum Commands {
         id: String,
         status: FeatureStatus,
     },
+    /// Take a wontfix feature back out of the archive and into the active set.
+    ///
+    /// Its own verb rather than a widening of `set-status`, so that status
+    /// stays forward-only everywhere else. Merged is refused: merged-ness is
+    /// read back from git, so reopening it would not stick.
+    Reopen {
+        id: String,
+    },
     SetBranch {
         id: String,
         sha: String,
@@ -343,6 +351,21 @@ enum Commands {
     },
     CheckGroupComplete {
         id: String,
+    },
+    /// What the archive holds, by the month each record completed in.
+    ///
+    /// The query the `archive/<YYYY>/<MM>` layout exists to answer — "what
+    /// shipped in August" — and the counterpart of the plan views, which show
+    /// only what is still open. Read-only, and it opens no file and spawns no
+    /// git: a load already read the archive's directory names, which is the
+    /// whole of what this reports.
+    ArchiveStatus {
+        /// One month, as `YYYY-MM`, listed by id instead of counted.
+        #[arg(long)]
+        month: Option<String>,
+        /// Emit the same content as JSON, for consumption rather than reading.
+        #[arg(long)]
+        json: bool,
     },
     Export,
     /// Import a database previously produced by `export`, restoring it from JSON.
@@ -724,6 +747,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         // reshape the plan. Exhaustiveness turns that into a compile error, so
         // the decision has to be made rather than defaulted into.
         Commands::SetStatus { .. }
+        | Commands::Reopen { .. }
         | Commands::SetBranch { .. }
         | Commands::SetCi { .. }
         | Commands::SetReview { .. }
@@ -736,6 +760,7 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::ShowPlan { .. }
         | Commands::CheckMergeReady { .. }
         | Commands::CheckGroupComplete { .. }
+        | Commands::ArchiveStatus { .. }
         | Commands::Export { .. }
         | Commands::Import { .. }
         | Commands::Shell { .. }
@@ -1117,6 +1142,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 problem,
                 branch_name,
                 status,
+                archived_at: None,
                 acceptance_criteria,
                 test_plan,
                 agent_handoff,
@@ -1179,6 +1205,22 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
             }
         }
+
+        Commands::Reopen { id } => match db.reopen_feature(&id) {
+            Ok(()) => {
+                println!(
+                    "{} is back in the active set as proposed. Its file leaves the \
+                     archive when this command saves, and its group follows it out if \
+                     that was the last open thing in it.",
+                    id
+                );
+                true
+            }
+            Err(why) => {
+                println!("{}", why);
+                false
+            }
+        },
 
         Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
             Some(f) => {
@@ -1456,7 +1498,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         },
 
         Commands::ListFeatures => {
+            let mut archived = 0;
             for (id, feature) in &db.features {
+                // The active set, which is what "the features" means once a
+                // plan is old enough to have a history. `archive-status`
+                // lists the rest, by the month each of them completed in.
+                if db.feature_archived(id) {
+                    archived += 1;
+                    continue;
+                }
                 let deps = if feature.dependencies.is_empty() {
                     String::new()
                 } else {
@@ -1481,79 +1531,100 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     deps
                 );
             }
+            if archived > 0 {
+                println!("({} archived — fctl archive-status)", archived);
+            }
             false
         }
 
-        Commands::ShowFeature { id } => match db.features.get(&id) {
-            Some(f) => {
-                println!("Feature: {} ({})", f.id, f.kind);
-                println!("  Problem: {}", f.problem);
-                println!("  Branch: {}", f.branch_name);
-                println!("  Status: {}", f.status);
-                println!("  Risk: {}/10", f.risk);
-                if let Some(ref q) = f.spec_quality {
-                    println!("  Spec quality: {}", q);
-                }
-                if !f.acceptance_criteria.is_empty() {
-                    println!("  Acceptance Criteria:");
-                    for c in &f.acceptance_criteria {
-                        println!("    - {}", c);
-                    }
-                }
-                if !f.test_plan.is_empty() {
-                    println!("  Test Plan:");
-                    for t in &f.test_plan {
-                        println!("    - {}", t);
-                    }
-                }
-                println!("  Agent Handoff: {}", f.agent_handoff);
-                if !f.dependencies.is_empty() {
-                    println!("  Dependencies: {}", f.dependencies.join(", "));
-                }
-                println!(
-                    "  Parallel safe: {} | Parallel group: {}",
-                    f.parallel_safe,
-                    f.parallel_group.as_deref().unwrap_or("none")
-                );
-                if !f.expected_touchpoints.is_empty() {
-                    println!("  Touchpoints: {}", f.expected_touchpoints.join(", "));
-                }
-                if !f.test_surfaces.is_empty() {
-                    println!("  Test surfaces: {}", f.test_surfaces.join(", "));
-                }
-                match f.branch_sha {
-                    Some(ref sha) => println!(
-                        "  Branch: {} (sha={}, draft={}, mergeable={})",
-                        f.branch_name,
-                        &sha[..8],
-                        f.draft,
-                        f.mergeable
-                    ),
-                    None => println!("  Branch: {} (not linked)", f.branch_name),
-                }
-                println!(
-                    "  CI: green={} collected={} executed={} (sha={})",
-                    f.ci_checks_green,
-                    f.ci_tests_collected,
-                    f.ci_tests_executed,
-                    f.ci_head_sha.as_deref().unwrap_or("none")
-                );
-                println!(
-                    "  Review: {} (sha={})",
-                    f.review_verdict,
-                    f.review_head_sha.as_deref().unwrap_or("none")
-                );
-                match (&f.claimed_by, f.claimed_at) {
-                    (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
-                    _ => println!("  Claimed by: none"),
-                }
-                false
+        Commands::ShowFeature { id } => {
+            // Criterion 3: an archived id answers exactly as an active one
+            // does. The load left its body on disk; this is the one file that
+            // reads it, and it is a no-op for everything else.
+            if let Err(why) = db.thaw("features", &id) {
+                println!("{}", why);
+                return false;
             }
-            None => {
-                println!("Feature {} not found", id);
-                false
+            let archived_month = db
+                .features
+                .get(&id)
+                .filter(|_| db.feature_archived(&id))
+                .and_then(|f| f.archived_at)
+                .map(month_label);
+            match db.features.get(&id) {
+                Some(f) => {
+                    println!("Feature: {} ({})", f.id, f.kind);
+                    println!("  Problem: {}", f.problem);
+                    println!("  Branch: {}", f.branch_name);
+                    println!("  Status: {}", f.status);
+                    if let Some(month) = &archived_month {
+                        println!("  Archived: {}", month);
+                    }
+                    println!("  Risk: {}/10", f.risk);
+                    if let Some(ref q) = f.spec_quality {
+                        println!("  Spec quality: {}", q);
+                    }
+                    if !f.acceptance_criteria.is_empty() {
+                        println!("  Acceptance Criteria:");
+                        for c in &f.acceptance_criteria {
+                            println!("    - {}", c);
+                        }
+                    }
+                    if !f.test_plan.is_empty() {
+                        println!("  Test Plan:");
+                        for t in &f.test_plan {
+                            println!("    - {}", t);
+                        }
+                    }
+                    println!("  Agent Handoff: {}", f.agent_handoff);
+                    if !f.dependencies.is_empty() {
+                        println!("  Dependencies: {}", f.dependencies.join(", "));
+                    }
+                    println!(
+                        "  Parallel safe: {} | Parallel group: {}",
+                        f.parallel_safe,
+                        f.parallel_group.as_deref().unwrap_or("none")
+                    );
+                    if !f.expected_touchpoints.is_empty() {
+                        println!("  Touchpoints: {}", f.expected_touchpoints.join(", "));
+                    }
+                    if !f.test_surfaces.is_empty() {
+                        println!("  Test surfaces: {}", f.test_surfaces.join(", "));
+                    }
+                    match f.branch_sha {
+                        Some(ref sha) => println!(
+                            "  Branch: {} (sha={}, draft={}, mergeable={})",
+                            f.branch_name,
+                            &sha[..8],
+                            f.draft,
+                            f.mergeable
+                        ),
+                        None => println!("  Branch: {} (not linked)", f.branch_name),
+                    }
+                    println!(
+                        "  CI: green={} collected={} executed={} (sha={})",
+                        f.ci_checks_green,
+                        f.ci_tests_collected,
+                        f.ci_tests_executed,
+                        f.ci_head_sha.as_deref().unwrap_or("none")
+                    );
+                    println!(
+                        "  Review: {} (sha={})",
+                        f.review_verdict,
+                        f.review_head_sha.as_deref().unwrap_or("none")
+                    );
+                    match (&f.claimed_by, f.claimed_at) {
+                        (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
+                        _ => println!("  Claimed by: none"),
+                    }
+                    false
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    false
+                }
             }
-        },
+        }
 
         Commands::AddGroup {
             id,
@@ -1582,6 +1653,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 id: id.clone(),
                 name,
                 goal,
+                archived_at: None,
                 children: Vec::new(),
                 depends_on: Vec::new(),
                 completion: rule,
@@ -1806,7 +1878,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         },
 
         Commands::ListGroups => {
+            let mut archived = 0;
             for (id, group) in &db.groups {
+                // The active set, as in `list-features`. An archived group's
+                // record is a stub until its file is read, so listing one here
+                // would print an empty name and no children — a description of
+                // a group that does not exist rather than of the one that did.
+                if db.group_archived(id) {
+                    archived += 1;
+                    continue;
+                }
                 let done = db.group_complete(id);
                 let blocked = !db.group_blocked(id).is_empty();
                 let status = if done {
@@ -1830,81 +1911,107 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     deps
                 );
             }
+            if archived > 0 {
+                println!("({} archived — fctl archive-status)", archived);
+            }
             false
         }
 
-        Commands::ShowGroup { id } => match db.groups.get(&id) {
-            Some(g) => {
-                let done = db.group_complete(&id);
-                let blocked = db.group_blocked(&id);
-                let status = if done {
-                    "DONE"
-                } else if !blocked.is_empty() {
-                    "BLOCKED"
-                } else {
-                    "OPEN"
-                };
-                println!("Group: {} ({})", g.id, g.name);
-                println!("  Goal: {}", g.goal);
-                println!("  Completion: {:?}", g.completion);
-                println!(
-                    "  Status: {} | Parallelizable: {}",
-                    status, g.parallelizable
-                );
-                if !blocked.is_empty() {
-                    println!("  Blocked by: {}", blocked.join(", "));
-                }
-                if !g.depends_on.is_empty() {
-                    println!("  Depends on: {}", g.depends_on.join(", "));
-                }
-                let parents = db.group_parents(&id);
-                println!(
-                    "  Parents: {}",
-                    if parents.is_empty() {
-                        "none".to_string()
+        Commands::ShowGroup { id } => {
+            // Its own record, for the same reason `show-feature` reads one:
+            // an archived group loads as a stub whose goal is empty and whose
+            // child list is empty, and printing that would describe a group
+            // nobody ever wrote.
+            if let Err(why) = db.thaw("groups", &id) {
+                println!("{}", why);
+                return false;
+            }
+            match db.groups.get(&id) {
+                Some(g) => {
+                    let done = db.group_complete(&id);
+                    let blocked = db.group_blocked(&id);
+                    let status = if done {
+                        "DONE"
+                    } else if !blocked.is_empty() {
+                        "BLOCKED"
                     } else {
-                        parents.join(", ")
+                        "OPEN"
+                    };
+                    println!("Group: {} ({})", g.id, g.name);
+                    println!("  Goal: {}", g.goal);
+                    println!("  Completion: {:?}", g.completion);
+                    println!(
+                        "  Status: {} | Parallelizable: {}",
+                        status, g.parallelizable
+                    );
+                    if !blocked.is_empty() {
+                        println!("  Blocked by: {}", blocked.join(", "));
                     }
-                );
-                if let Some(ref reason) = g.serialization_reason {
-                    println!("  Serialization reason: {}", reason);
-                }
-                if let Some(ref sid) = g.scout_feature_id {
-                    println!("  Scout feature: {}", sid);
-                }
-                println!("  Children ({}):", g.children.len());
-                for child in &g.children {
-                    match child {
-                        GroupChild::Feature(fid) => {
-                            let status = db
-                                .features
-                                .get(fid)
-                                .map_or("?".to_string(), |f| f.status.to_string());
-                            println!("    feature {} [{}]", fid, status);
+                    if !g.depends_on.is_empty() {
+                        println!("  Depends on: {}", g.depends_on.join(", "));
+                    }
+                    let parents = db.group_parents(&id);
+                    println!(
+                        "  Parents: {}",
+                        if parents.is_empty() {
+                            "none".to_string()
+                        } else {
+                            parents.join(", ")
                         }
-                        GroupChild::Group(gid) => {
-                            let status = if db.group_complete(gid) {
-                                "DONE"
-                            } else {
-                                "OPEN"
-                            };
-                            println!("    group {} [{}]", gid, status);
+                    );
+                    if let Some(ref reason) = g.serialization_reason {
+                        println!("  Serialization reason: {}", reason);
+                    }
+                    if let Some(ref sid) = g.scout_feature_id {
+                        println!("  Scout feature: {}", sid);
+                    }
+                    println!("  Children ({}):", g.children.len());
+                    for child in &g.children {
+                        match child {
+                            GroupChild::Feature(fid) => {
+                                // An archived child is named by where it is filed
+                                // rather than by its status. The status would be a
+                                // guess: a record whose file has not been read is
+                                // a stub that reports `merged`, because that and
+                                // `wontfix` are indistinguishable to everything
+                                // that asks — but they are not indistinguishable
+                                // to a human reading this line.
+                                let status = if db.feature_archived(fid) {
+                                    db.features[fid]
+                                        .archived_at
+                                        .map(|at| format!("archived {}", month_label(at)))
+                                        .unwrap_or_else(|| "archived".to_string())
+                                } else {
+                                    db.features
+                                        .get(fid)
+                                        .map_or("?".to_string(), |f| f.status.to_string())
+                                };
+                                println!("    feature {} [{}]", fid, status);
+                            }
+                            GroupChild::Group(gid) => {
+                                let status = if db.group_complete(gid) {
+                                    "DONE"
+                                } else {
+                                    "OPEN"
+                                };
+                                println!("    group {} [{}]", gid, status);
+                            }
                         }
                     }
-                }
-                if !g.parallel_groups.is_empty() {
-                    println!("  Parallel groups:");
-                    for pg in &g.parallel_groups {
-                        println!("    {}: {}", pg.name, pg.feature_ids.join(", "));
+                    if !g.parallel_groups.is_empty() {
+                        println!("  Parallel groups:");
+                        for pg in &g.parallel_groups {
+                            println!("    {}: {}", pg.name, pg.feature_ids.join(", "));
+                        }
                     }
+                    false
                 }
-                false
+                None => {
+                    println!("Group {} not found", id);
+                    false
+                }
             }
-            None => {
-                println!("Group {} not found", id);
-                false
-            }
-        },
+        }
 
         Commands::ShowReady => {
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
@@ -1933,8 +2040,17 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let trunk = db.effective_default_branch().to_string();
             let dirty = trunk_dirt(db).unwrap_or_default();
 
+            // Counted over the whole map, archived records included, and that
+            // costs nothing: an archived record is a stub the load built out
+            // of a directory name, so `done` and `total` are the real numbers
+            // without a file having been opened for any of them.
             let total = db.features.len();
             let done = db.features.values().filter(|f| f.status.is_done()).count();
+            let archived = db
+                .features
+                .keys()
+                .filter(|id| db.feature_archived(id))
+                .count();
             let groups_total = db.groups.len();
             let groups_done = db.groups.keys().filter(|g| db.group_complete(g)).count();
 
@@ -1950,6 +2066,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 let features: Vec<serde_json::Value> = db
                     .features
                     .iter()
+                    .filter(|(id, _)| !db.feature_archived(id))
                     .map(|(id, f)| {
                         serde_json::json!({
                             "id": id,
@@ -1966,6 +2083,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 let groups: Vec<serde_json::Value> = db
                     .groups
                     .iter()
+                    .filter(|(id, _)| !db.group_archived(id))
                     .map(|(id, g)| {
                         serde_json::json!({
                             "id": id,
@@ -1984,6 +2102,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     "summary": {
                         "features_total": total,
                         "features_done": done,
+                        "features_archived": archived,
                         "features_ready": ready.len(),
                         "groups_total": groups_total,
                         "groups_complete": groups_done,
@@ -2012,6 +2131,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 groups_done,
                 groups_total
             );
+            if archived > 0 {
+                println!(
+                    "  {} of those are archived and are not read by this view \
+                     — fctl archive-status",
+                    archived
+                );
+            }
             if dirty.is_empty() {
                 println!("  trunk: {} (clean)", trunk);
             } else {
@@ -2141,7 +2267,122 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             false
         }
 
+        Commands::ArchiveStatus { month, json } => {
+            let index = db.archive_index();
+            let active_features = db
+                .features
+                .keys()
+                .filter(|id| !db.feature_archived(id))
+                .count();
+            let active_groups = db.groups.keys().filter(|id| !db.group_archived(id)).count();
+
+            if let Some(wanted) = &month {
+                let Some(key) = parse_month(wanted) else {
+                    println!("'{}' is not a month; write it as YYYY-MM.", wanted);
+                    return false;
+                };
+                let empty = forge_core::ArchiveMonth::default();
+                let held = index.get(&key).unwrap_or(&empty);
+                if json {
+                    print_json(&serde_json::json!({
+                        "month": wanted,
+                        "features": held.features,
+                        "groups": held.groups,
+                    }));
+                    return false;
+                }
+                println!(
+                    "{} — {} feature(s), {} group(s)",
+                    wanted,
+                    held.features.len(),
+                    held.groups.len()
+                );
+                if !held.features.is_empty() {
+                    println!("  features:");
+                    for id in &held.features {
+                        println!("    {}", id);
+                    }
+                }
+                if !held.groups.is_empty() {
+                    println!("  groups:");
+                    for id in &held.groups {
+                        println!("    {}", id);
+                    }
+                }
+                return false;
+            }
+
+            let features: usize = index.values().map(|m| m.features.len()).sum();
+            let groups: usize = index.values().map(|m| m.groups.len()).sum();
+
+            if json {
+                // Newest first here too, so the reading and the machine views
+                // do not disagree about what "the last month" is.
+                let months: Vec<serde_json::Value> = index
+                    .iter()
+                    .rev()
+                    .map(|(key, held)| {
+                        serde_json::json!({
+                            "month": month_key_label(*key),
+                            "features": held.features.len(),
+                            "groups": held.groups.len(),
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::json!({
+                    "months": months,
+                    "totals": {
+                        "features": features,
+                        "groups": groups,
+                        "months": index.len(),
+                    },
+                    "active": {
+                        "features": active_features,
+                        "groups": active_groups,
+                    },
+                }));
+                return false;
+            }
+
+            if index.is_empty() {
+                println!("Nothing is archived yet.");
+            } else {
+                for (key, held) in index.iter().rev() {
+                    println!(
+                        "  {}   {:>4} features   {:>3} groups",
+                        month_key_label(*key),
+                        held.features.len(),
+                        held.groups.len()
+                    );
+                }
+                println!(
+                    "  total     {:>4} features   {:>3} groups   across {} month(s)",
+                    features,
+                    groups,
+                    index.len()
+                );
+                println!("  fctl archive-status --month <YYYY-MM> lists one month by id.");
+            }
+            println!();
+            println!(
+                "Active: {} feature(s), {} group(s) — this is what every invocation \
+                 actually reads.",
+                active_features, active_groups
+            );
+            false
+        }
+
         Commands::Export => {
+            // Everything, history included. An export that quietly dropped
+            // what shipped would make `export | import` a way to lose the
+            // archive rather than a way to move it between machines — and it
+            // is the completion dates it carries that let a restore into a
+            // fresh store file each record under the month it really shipped
+            // in instead of collapsing all of them onto one fallback.
+            if let Err(why) = db.thaw_all() {
+                eprintln!("Failed to export: {}", why);
+                return false;
+            }
             let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &*db });
             match serde_json::to_string_pretty(&envelope) {
                 Ok(json) => println!("{}", json),
@@ -2432,16 +2673,28 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
         }
 
-        Commands::PlanPosition { id } => match db.group_position(&id) {
-            Some(pos) => {
-                println!("{}: {}", id, pos);
-                false
+        Commands::PlanPosition { id } => {
+            // A feature's group is found by scanning every group's children
+            // for a reference to it, and a stub group's children are empty —
+            // so the group tree has to be real before the question can be
+            // asked at all. Groups are bounded by the plan's shape, not by its
+            // age, which is why this is affordable and reading every archived
+            // feature would not be.
+            if let Err(why) = db.thaw_groups().and_then(|()| db.thaw("features", &id)) {
+                println!("{}", why);
+                return false;
             }
-            None => {
-                println!("{}: not found or not in any group", id);
-                false
+            match db.group_position(&id) {
+                Some(pos) => {
+                    println!("{}: {}", id, pos);
+                    false
+                }
+                None => {
+                    println!("{}: not found or not in any group", id);
+                    false
+                }
             }
-        },
+        }
 
         Commands::StatusSummary => {
             let total = db.features.len();
@@ -2574,6 +2827,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         }
 
         Commands::ValidateFeature { id } => {
+            // Validation is about the record, so the record has to be here.
+            // Judging an archived feature by the stub the load left in its
+            // place would report a missing problem, a missing test plan and a
+            // risk out of range for a feature whose file has all three — and
+            // the groups too, because "not assigned to any group" is answered
+            // by scanning every group's children and a stub group has none.
+            if let Err(why) = db.thaw_groups().and_then(|()| db.thaw("features", &id)) {
+                println!("{}", why);
+                return false;
+            }
             let issues = db.validate_feature(&id);
             if issues.is_empty() {
                 println!("{}: validated OK", id);
@@ -3406,16 +3669,51 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
     true
 }
 
+/// `YYYY-MM` for a completion timestamp — how a month is written everywhere a
+/// human reads one, and the spelling `archive-status --month` accepts back.
+fn month_label(at: u64) -> String {
+    month_key_label(forge_core::plan::schema::utc_year_month(at))
+}
+
+fn month_key_label(key: (i64, u32)) -> String {
+    format!("{:04}-{:02}", key.0, key.1)
+}
+
+/// `YYYY-MM` back into the key [`Database::archive_index`] buckets by, or
+/// `None` for anything that is not a month.
+fn parse_month(text: &str) -> Option<(i64, u32)> {
+    let (year, month) = text.split_once('-')?;
+    let year: i64 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    (1..=12).contains(&month).then_some((year, month))
+}
+
+fn print_json(value: &serde_json::Value) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{}", text),
+        Err(e) => println!("Error: {}", e),
+    }
+}
+
 /// Root groups in dependency order — the spine both `show-waterfall` and
 /// `show-plan` render. Roots are groups no other group lists as a child;
 /// ordering is a topological walk over `depends_on`. Returns the cycle as an
 /// error rather than looping, since a cycle is a real plan defect and audits
 /// are what should report it.
 fn ordered_root_groups(db: &Database) -> Result<Vec<String>, String> {
+    // Archived groups are not part of the plan tree, and they are taken out of
+    // *both* halves of this. Out of the roots for the obvious reason: the plan
+    // views are about open work. Out of the containment set for a less obvious
+    // one — a group is archived only once everything beneath it is done, but
+    // an empty subgroup is vacuously done, so an archived group can still be
+    // the only thing naming a live group as a child. Leaving it in the set
+    // would make that live group contained by something nobody renders, and it
+    // would disappear from the plan entirely.
     let contained: HashSet<String> = db
         .groups
-        .values()
-        .flat_map(|g| {
+        .iter()
+        .filter(|(id, _)| !db.group_archived(id))
+        .flat_map(|(_, g)| {
             g.children.iter().filter_map(|c| match c {
                 GroupChild::Group(gid) => Some(gid.clone()),
                 GroupChild::Feature(_) => None,
@@ -3425,7 +3723,7 @@ fn ordered_root_groups(db: &Database) -> Result<Vec<String>, String> {
     let roots: Vec<String> = db
         .groups
         .keys()
-        .filter(|id| !contained.contains(*id))
+        .filter(|id| !contained.contains(*id) && !db.group_archived(id))
         .cloned()
         .collect();
 
@@ -3500,6 +3798,20 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
                     println!("{}  ? {} [missing]", indent, fid);
                     continue;
                 };
+                // An archived child is named and nothing more. Its record is a
+                // stub until somebody reads its file, so risk and problem
+                // would print as `0` and blank — and this line is the reason
+                // `? <id> [missing]` above stopped firing for merged children,
+                // which is what it used to do when they left the map.
+                if db.feature_archived(fid) {
+                    println!(
+                        "{}  \u{2713} {} [archived {}]",
+                        indent,
+                        fid,
+                        f.archived_at.map(month_label).unwrap_or_default()
+                    );
+                    continue;
+                }
                 let deps_closed = db.feature_deps_closed(fid);
                 let marker = if f.status.is_done() {
                     "\u{2713}"
@@ -3534,7 +3846,19 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize) {
                     suffix
                 );
             }
-            GroupChild::Group(gid) => print_group_tree(db, gid, depth + 1),
+            GroupChild::Group(gid) => {
+                if db.group_archived(gid) {
+                    let at = db.groups.get(gid).and_then(|g| g.archived_at);
+                    println!(
+                        "{}  {} [ARCHIVED {}]",
+                        indent,
+                        gid,
+                        at.map(month_label).unwrap_or_default()
+                    );
+                    continue;
+                }
+                print_group_tree(db, gid, depth + 1)
+            }
         }
     }
 }
@@ -3682,6 +4006,8 @@ fn run_shell(
                     println!("  show-ready / show-waterfall");
                     println!("  check-merge-ready <id>");
                     println!("  check-group-complete <id>");
+                    println!("  archive-status [--month YYYY-MM] [--json]");
+                    println!("  reopen <id>");
                     println!("  sync-branch <id> / run-ci <id>");
                     println!("  sync-review <id> / sync-all <id> / sync-all-features");
                     println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");
@@ -4025,6 +4351,7 @@ mod tests {
 
     fn make_feature(id: &str) -> Feature {
         Feature {
+            archived_at: None,
             id: id.to_string(),
             problem: format!("problem {}", id),
             branch_name: format!("feature/{}", id),
@@ -4078,6 +4405,7 @@ mod tests {
 
     fn make_group(id: &str) -> Group {
         Group {
+            archived_at: None,
             id: id.to_string(),
             name: format!("Group {}", id),
             goal: format!("goal {}", id),
