@@ -1065,6 +1065,7 @@ fn array(value: Option<&Value>) -> Option<&Vec<Value>> {
 mod tests {
     use super::*;
     use crate::model::{FeatureKind, FeatureStatus};
+    use crate::plan::test_support::scratch_name;
     use crate::types::{
         Budget, CompletionRule, FeedbackOutcome, FlowBranch, FlowExecutedStep, FlowExpect,
         FlowState, FlowStep, FlowVariable, FlowVersion, HaltReason, HumanFeedback, PromptDelivery,
@@ -1076,7 +1077,7 @@ mod tests {
     /// repository: the sidecars are plain files under `<P>.git/forgectl/`, and
     /// `write` creates that directory itself.
     fn store(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(name);
+        let path = std::env::temp_dir().join(scratch_name(name));
         cleanup(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
@@ -1272,8 +1273,12 @@ mod tests {
 
         db.sandbox = SandboxConfig {
             image: "agent:1".to_string(),
-            docker_args: vec!["--memory".to_string(), "2g".to_string()],
+            docker_args: vec!["--shm-size".to_string(), "1g".to_string()],
             env: vec!["ANTHROPIC_API_KEY".to_string()],
+            network: "bridge".to_string(),
+            cpus: "2".to_string(),
+            memory: "2g".to_string(),
+            pids: "512".to_string(),
         };
 
         db.select_history.push(SelectRecord {
@@ -1345,8 +1350,14 @@ mod tests {
         assert_eq!(vendor.usage_cost_field.as_deref(), Some("total_cost_usd"));
 
         assert_eq!(loaded.sandbox.image, "agent:1");
-        assert_eq!(loaded.sandbox.docker_args, vec!["--memory", "2g"]);
+        assert_eq!(loaded.sandbox.docker_args, vec!["--shm-size", "1g"]);
         assert_eq!(loaded.sandbox.env, vec!["ANTHROPIC_API_KEY"]);
+        // The confinement knobs are as load-bearing as the image: a run that
+        // came back with an empty `network` would silently reopen the network.
+        assert_eq!(loaded.sandbox.network, "bridge");
+        assert_eq!(loaded.sandbox.cpus, "2");
+        assert_eq!(loaded.sandbox.memory, "2g");
+        assert_eq!(loaded.sandbox.pids, "512");
 
         assert_eq!(loaded.select_history.len(), 1);
         assert_eq!(loaded.select_history[0].feature_id, "auth");

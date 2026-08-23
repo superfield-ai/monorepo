@@ -86,7 +86,8 @@ mod tests {
 
     #[test]
     fn runs_inside_the_given_directory() {
-        let dir = std::env::temp_dir().join("forge-ci-run-dir-test");
+        let dir =
+            std::env::temp_dir().join(format!("forge-ci-run-dir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker.txt"), "x").unwrap();

@@ -516,8 +516,17 @@ mod tests {
     /// A repo on `main` with one commit, a .gitignore covering `*.db`, and a
     /// dirty working tree: one modified tracked file, one untracked file, and
     /// one ignored file.
+    /// A scratch directory name no other *process* can be using: these
+    /// fixtures live at fixed paths under the system temp directory and each
+    /// deletes its root on the way in, so two copies of this test binary —
+    /// two worktrees of this repository running the same gate at once — would
+    /// otherwise delete each other's.
+    fn scratch_name(name: &str) -> String {
+        format!("{}-{}", name, std::process::id())
+    }
+
     fn dirty_repo(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(name);
+        let root = std::env::temp_dir().join(scratch_name(name));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -537,7 +546,7 @@ mod tests {
     #[test]
     fn git_commit_with_subject_finds_the_merge_commit_by_exact_subject() {
         let _guard = lock_cwd();
-        let root = std::env::temp_dir().join("fg-subject-find");
+        let root = std::env::temp_dir().join(scratch_name("fg-subject-find"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -565,7 +574,7 @@ mod tests {
     #[test]
     fn git_commit_with_subject_treats_regex_metacharacters_literally() {
         let _guard = lock_cwd();
-        let root = std::env::temp_dir().join("fg-subject-regex");
+        let root = std::env::temp_dir().join(scratch_name("fg-subject-regex"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(

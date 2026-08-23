@@ -4466,7 +4466,11 @@ mod tests {
     /// parent is what keeps the ones that run in parallel from bootstrapping
     /// on top of each other.
     fn import_test_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("forgectl-import-test-{}", name));
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-import-test-{}-{}",
+            name,
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(".forgectl.plan")
@@ -6417,9 +6421,22 @@ mod tests {
         );
     }
 
+    /// The directory every fixture below that needs siblings lives under.
+    fn per_process_root() -> PathBuf {
+        std::env::temp_dir().join(format!("forgectl-lib-tests-{}", std::process::id()))
+    }
+
     /// A git repo with one commit, ready to have a linked worktree added onto it.
+    ///
+    /// Under a parent directory of this *process's* own, not straight in the
+    /// system temp directory, because several of these tests derive a sibling
+    /// path from `repo.parent()` — a linked worktree, a bare origin, the
+    /// derived `.plan` store — and those siblings have to be private to the
+    /// process too. Two copies of this test binary at once is the ordinary
+    /// case here: this repository is worked on in several worktrees, and two
+    /// agents running the same gate were deleting each other's fixtures.
     fn init_repo(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(name);
+        let root = per_process_root().join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -6603,7 +6620,8 @@ mod tests {
     #[test]
     fn bare_repo_worktree_anchors_on_the_bare_dir_not_its_parent() {
         let _guard = lock_cwd();
-        let root = std::env::temp_dir().join("forgectl-lib-bare-db-test");
+        let root =
+            std::env::temp_dir().join(format!("forgectl-lib-bare-db-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let bare = root.join("proj.git");
@@ -6632,7 +6650,10 @@ mod tests {
     #[test]
     fn non_git_directory_falls_back_to_the_relative_default() {
         let _guard = lock_cwd();
-        let dir = std::env::temp_dir().join("forgectl-lib-non-git-db-test");
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-lib-non-git-db-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let resolved = in_dir(&dir, || resolve_db_path(&no_plan_path()));
@@ -6644,7 +6665,11 @@ mod tests {
 
     /// A store directory with a plan in it, at a path nothing else is using.
     fn scratch_store(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("forgectl-lib-oracle-{}", name));
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-lib-oracle-{}-{}",
+            name,
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("store.plan")
@@ -6656,6 +6681,7 @@ mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(&bare)
+            .current_dir(&bare)
             .args(["log", "--oneline", "refs/heads/plan"])
             .output()
             .expect("failed to run git");
@@ -6748,7 +6774,10 @@ mod tests {
     fn neither_a_bare_directory_nor_a_plain_repo_looks_forge_managed() {
         let _guard = lock_cwd();
 
-        let scratch = std::env::temp_dir().join("forgectl-lib-oracle-scratch");
+        let scratch = std::env::temp_dir().join(format!(
+            "forgectl-lib-oracle-scratch-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).unwrap();
         let resolved = in_dir(&scratch, || resolve_db_path(&no_plan_path()));

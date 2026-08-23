@@ -29,7 +29,11 @@ const REFUSED: i32 = 4;
 const FAILED: i32 = 5;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("forgectl-exit-codes-{}", name));
+    let root = std::env::temp_dir().join(format!(
+        "forgectl-exit-codes-{}-{}",
+        name,
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -308,6 +312,7 @@ fn git(store: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(store)
+        .current_dir(store)
         .args(args)
         .output()
         .expect("git must be runnable");

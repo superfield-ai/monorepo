@@ -3595,13 +3595,28 @@ pub(crate) mod test_support {
     pub(crate) fn lock_process_env() -> MutexGuard<'static, ()> {
         PROCESS_ENV.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// A scratch directory name no other *process* can be using.
+    ///
+    /// These fixtures live under the system temp directory at fixed names, and
+    /// every one of them starts by deleting its root. That is fine within one
+    /// test binary, where the names are unique — and it is not fine at all
+    /// across two, which is the ordinary case here: this repository is worked
+    /// on in several worktrees at once, and two agents running the same gate
+    /// deleted each other's fixtures mid-save. The symptom was a handful of
+    /// `plan::tests::*` failing differently on every run, all of them passing
+    /// in isolation, none of them caused by the change under test. Reproduced
+    /// deterministically by running two copies of the test binary at once.
+    pub(crate) fn scratch_name(name: &str) -> String {
+        format!("{}-{}", name, std::process::id())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
-    use crate::plan::test_support::lock_process_env;
+    use crate::plan::test_support::{lock_process_env, scratch_name};
 
     /// Restores `GIT_CONFIG_GLOBAL` on the way out, so a panicking test cannot
     /// leave every later git subprocess in the run reading a fixture.
@@ -3635,7 +3650,7 @@ mod tests {
     #[test]
     fn bootstrap_creates_a_plan_repo_that_a_hostile_global_cannot_break() {
         let _guard = lock_process_env();
-        let root = std::env::temp_dir().join("forgectl-plan-bootstrap-test");
+        let root = std::env::temp_dir().join(scratch_name("forgectl-plan-bootstrap-test"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -3694,7 +3709,7 @@ mod tests {
     #[test]
     fn bootstrap_supplies_an_identity_only_when_git_has_none() {
         let _guard = lock_process_env();
-        let root = std::env::temp_dir().join("forgectl-plan-bootstrap-identity-test");
+        let root = std::env::temp_dir().join(scratch_name("forgectl-plan-bootstrap-identity-test"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -3753,7 +3768,7 @@ mod tests {
     /// No git repository anywhere in these: `load` runs no subprocesses, and a
     /// fixture that needed one would be quietly disproving that.
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("forgectl-plan-load-{}", name));
+        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-plan-load-{}", name)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -4354,7 +4369,7 @@ mod tests {
     /// these stores are real git repositories, so the cleanup at the end of
     /// each test has a bare repo and a linked worktree to take with it.
     fn save_scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("forgectl-plan-save-{}", name));
+        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-plan-save-{}", name)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root

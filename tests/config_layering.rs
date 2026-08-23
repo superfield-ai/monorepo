@@ -18,7 +18,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("forgectl-config-layering-{}", name));
+    let root = std::env::temp_dir().join(format!(
+        "forgectl-config-layering-{}-{}",
+        name,
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

@@ -963,11 +963,15 @@ Two of these were previously unsatisfiable, so **no feature could ever merge**:
 Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined requires an explicit `--no-sandbox`**; with no image configured, `work` and `loop` refuse to start.
 
 ```
-workctl sandbox set --image my-agent          # image containing the agent CLI
-workctl sandbox set --image my-agent --arg=--network=none --arg=--memory=2g
-workctl sandbox show [--workdir <dir>]        # see the docker command it builds
+workctl sandbox set --image my-agent                       # image containing the agent CLI
+workctl sandbox set --image my-agent --network bridge --env ANTHROPIC_API_KEY
+workctl sandbox set --image my-agent --cpus 4 --memory 8g --pids 1024
+workctl sandbox set --image my-agent --memory unlimited    # explicit opt-out
+workctl sandbox show [--workdir <dir>]                     # see the docker command it builds
 workctl sandbox clear
 ```
+
+Only `--image` is required. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
 
 ### Why Docker only
 
@@ -977,19 +981,89 @@ The cost is real and worth stating: **the image must contain the agent CLI.** A 
 
 ### What gets mounted
 
+A worktree's `.git` is a *file* pointing into the main repository, and git writes refs and objects there, so a container that sees only the worktree can edit files but never commit. The obvious answer — bind-mount the shared git directory read-write — was what this harness did, and it is not a sandbox at all with respect to git: it hands an untrusted process the trunk refs, the object database, the config the remotes live in, the hooks the *host* runs on its next git command, and every sibling worktree's private metadata. The container could not touch a file in the main checkout, and could delete `main`.
+
+So the container never sees the real shared git directory. It sees a **shadow**: a small directory the harness writes from scratch before every run and mounts at the shared directory's own path, so git inside the container resolves exactly as it always did.
+
 ```
 docker run --rm -i \
   -v <worktree>:<worktree> \
-  -v <gitdir>:<gitdir> \
+  -v <worktree>/.git:<worktree>/.git:ro \
+  -v <scratch>/common:<gitdir>:ro \
+  -v <scratch>/common/objects:<gitdir>/objects \
+  -v <scratch>/common/refs:<gitdir>/refs \
+  -v <scratch>/common/logs:<gitdir>/logs \
+  -v <scratch>/common/worktrees/<name>:<gitdir>/worktrees/<name> \
+  -v <gitdir>/objects:/forge/base-objects:ro \
   -w <worktree> \
+  --network=none --cpus=2 --memory=4g --memory-swap=4g --pids-limit=512 \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  --user <uid>:<gid> -e HOME=/tmp \
   [extra --arg flags] <image> <agent command>
 ```
 
-Only the worktree and the shared git directory are mounted; nothing else of the host is visible.
+`<scratch>` is `<gitdir>/forge-sandbox/<worktree-name>`, owned by the harness, `0700`, wiped and rebuilt on every run — and the scratch trees of worktrees that no longer exist are deleted at the same moment, since `git worktree remove` knows nothing about this directory. Because the tree is `0700` and the container runs as the *worktree's* owner, those two have to be the same user: when they are not, a run is refused with both uids rather than surfacing as `git commit` failing inside the container for no stated reason. Reading it back:
 
-**The git directory is not optional.** A worktree's `.git` is a *file* pointing into the main repo, and git writes refs and objects there, so mounting only the worktree would let an agent edit files but never commit. It is resolved with `git rev-parse --git-common-dir`.
+| Mount | Why |
+|---|---|
+| the worktree, read-write | Editing it is the job. Unchanged. |
+| `<worktree>/.git`, **read-only** | One file inside a writable mount that says which git directory this worktree belongs to, and every host-side `git -C <worktree>` trusts it. Pinned rather than checked afterwards, because a retarget noticed after the fact has already decided where the host's next git command went. |
+| the shadow at `<gitdir>`, **read-only** | Holds a *curated* config, a copy of `HEAD`, a `packed-refs` snapshot of every ref, and an **empty** `hooks/`. The real directory is not mounted at any permission. |
+| `objects`, `refs`, `logs`, `worktrees/<name>`, read-write | The four places git writes when it commits. All scratch, nested inside the read-only shadow and mounted over *themselves* — which is what lets the host read the result back afterwards as an ordinary repository. |
+| the real object database at `/forge/base-objects`, **read-only** | Named as an alternate, so the whole history reads with no copying. At a path of its own because the shadow already owns `<gitdir>/objects`. |
 
-Network is left intact by default — agents call model APIs. Add `--arg=--network=none` for flows that do not need it.
+`objects`, `refs` and `logs` start empty; `worktrees/<name>` is a copy of the real one that deliberately omits `config.worktree`, because that file becomes a `core.hooksPath` injection the moment anything turns `extensions.worktreeConfig` on.
+
+Three more files come across because they change what the history *means*: `shallow`, `info/grafts` and `info/attributes` (alongside `info/exclude`). `shallow` is the one that bit in review — without it the container's git believes a `--depth` clone's history is complete, walks straight past the graft boundary into objects the read-only alternate does not hold, and answers `git log` with `could not read <sha>`. `git commit` keeps working throughout, so the agent reasons about a truncated history and nothing says so.
+
+**The shadow's config is written from a template with a whitelist**, never copied with the dangerous keys stripped out; the failure mode of a blacklist is the git key nobody thought to add to it. Carried over:
+
+- `core.repositoryformatversion` and `extensions.objectformat`, or a sha256 repository is described to the container as a sha1 one and its git cannot read the alternate at all;
+- `core.filemode`, `core.symlinks`, `core.ignorecase`, `core.precomposeunicode` — facts about the filesystem the repository sits on, written by `git init`, and wrong to guess: a container told the wrong answer stages every file as modified or drops a mode bit on every commit;
+- `user.name` and `user.email`. Neither is a secret, and the shadow is the only config the container has: without them the commit is attributed to whatever identity the *image* baked in, and an image with none gives the agent a "Please tell me who you are" it cannot act on, because `git config --local` writes into the read-only shadow. Authorship is part of the record a forge keeps.
+
+Set by the harness: `core.hooksPath = /forge/no-hooks` and `gc.auto = 0`. Everything else is absent — no remotes (so `git push` fails with "does not appear to be a git repository"), no credential helper, no `url.*` rewrite, no `core.sshCommand`, no aliases, no `include.path`, and no `extensions.worktreeConfig`.
+
+A repository whose `extensions.refstorage` is not `files` is **refused**, not isolated: reftable keeps refs in a format this shadow does not reproduce, and a shadow with no refs at all looks exactly like an agent that committed nothing.
+
+Trunk is therefore visible to the agent as a *value* in a read-only snapshot. `git log main` works. `git update-ref refs/heads/main <sha>` also "works" — into the scratch refs directory, where nothing ever reads it. That is deliberate: an agent that cannot move a ref cannot commit, so the shape of the fix is to let it move refs in a copy and decide host-side which single one is real.
+
+A **main checkout cannot be isolated this way** and the harness refuses rather than quietly mounting the real directory: a main checkout keeps its `HEAD`, index and lock files in the shared directory itself, so a read-only shadow would leave it unable to commit. The message says to use a worktree, which is what `workctl work` creates anyway.
+
+### Getting the work back out
+
+The isolated object store is only half of it — something has to bring the commits back. After **every** sandboxed invocation, not only at the end of a flow, so a later step's prompt, `sync-all` and CI all see a branch that exists:
+
+1. Restore `<worktree>/.git` from the snapshot if its bytes changed. First, because everything below runs `git -C <worktree>`.
+2. Rewrite the shadow's `objects/info/alternates` and re-author its config and `hooks/`. The container is gone, but `git fetch <shadow>` runs `upload-pack` *inside* it, which reads that config — a planted `uploadpack.packObjectsHook` would execute on the host. The read-only mount already prevents that; re-authoring costs three syscalls and means the import does not depend on it.
+
+   **Every one of those writes refuses to follow a symlink**, and that is not belt-and-braces. `objects/` is the one directory the agent can write and the host writes into it again here, as the invoking user. `fs::write` opens `O_CREAT|O_TRUNC` and resolves links, so an agent that replaced `objects/info/alternates` with a link to the repository's own `config` — or to `~/.ssh/authorized_keys`, or anything else that user can write — would have the host truncate that file and write a path into it. Review demonstrated exactly that, end to end, against the first version of this step. So: every directory component is checked with `symlink_metadata` and must be a real directory, and the file itself is unlinked and re-created with `O_CREAT|O_EXCL`, which fails on a link rather than resolving it. A component that is not a directory refuses the whole import.
+3. Read the agent's branch head out of the shadow. Unchanged, and nothing stray in the scratch refs: done, one `rev-parse`.
+
+   **Work the agent left anywhere else is reported, by name and with the command to get it back.** Only `refs/heads/<the branch the worktree was on>` is ever imported, so an agent that ran `git checkout -b something-else` and committed there, or that ended on a detached HEAD, has done real work that the next run's rebuild will delete. That scan reads the scratch tree's *loose* refs and the copy of this worktree's own `HEAD` — never `rev-parse` against the shadow, whose `packed-refs` is a read-only snapshot of every ref in the repository and therefore answers for refs the agent never touched. Getting that wrong is what made the first version of this report unreachable code that also named the wrong commit.
+4. Refuse to move a **protected branch** — `main`, `master`, `trunk` — whatever the worktree says it is on. `ensure-worktree` only ever makes `feature/<id>` branches, but a hand-made worktree can hold trunk whenever the main checkout is detached, and criterion 3 is cheaper to guarantee by name than to argue from a naming convention.
+5. Refuse an import larger than 2 GB of new objects, before fetching anything. The fetch writes every incoming object into the real database *before* anything decides whether the branch may move, so its cost has to be bounded by something other than the disk. The ceiling is on the scratch object store, which holds only what this run created.
+6. `git fetch -c fetch.fsckObjects=true` from the shadow into `refs/forge-import/<name>`, never straight onto a branch. **That flag is the verification**, and it is worth being precise about what it verifies: `index-pack --strict` refuses git's fsck **error** class — a tree with a `.git` entry, a bad mode, a duplicate name — and lets the **warning** class through, which is git's own documented transfer policy and not something this flag can widen. A warning-class object (a malformed author date, say) is accepted here and will still be reported by a later `git fsck --strict` on the host. It is why the objects arrive as a fetched pack rather than by copying agent-written files into `<gitdir>/objects`.
+7. Refuse anything that is not a fast-forward of the branch as the host last saw it. The staging ref is left in place to be looked at — and the refusal says so, along with the `git update-ref -d` that releases the objects it is holding, because those objects are in the real database from step 6 onwards whether the branch moves or not.
+8. Compare-and-swap exactly one ref — `refs/heads/<the branch the worktree was on>`, from the value it had before this invocation. Never a tag, never another branch, never a remote-tracking ref. If anything host-side moved the branch meanwhile, this fails instead of overwriting it. The recorded value advances after each successful import, since a flow runs the agent once per step against the same prepared sandbox.
+
+Anything else the agent left behind — a tag, a stash, a reflog — is discarded with the scratch tree, and an invented branch is reported first. A refused import records why in the scratch tree, and the next run **says so as it deletes it**: the failure message tells the operator to go and look at a directory that the next `workctl work` on that worktree rebuilds.
+
+### Network and resource limits
+
+**Network defaults to `none`.** Docker's own default is a bridge with full outbound access, and the container is holding whatever credentials were forwarded into it; an open network is an exfiltration path on its own. `--network bridge` is the opt-in, and it is a first-class field rather than an `--arg` because a default needs somewhere to live and `sandbox show` has to be able to print it.
+
+`--cpus=2 --memory=4g --memory-swap=4g --pids-limit=512` by default, where nothing was set at all before. `--memory-swap` matches `--memory` because otherwise the limit is a suggestion the container swaps past, taking the host's disk with it. `--cap-drop=ALL` and `--security-opt=no-new-privileges` come along for free: the container runs as an unprivileged host uid and compiles code, so it has no use for a capability and no use for gaining one.
+
+**What an `--arg` suppresses, and what it does not.** The rule is that an operator's flag replaces the harness's *answer to the same question*, and nothing wider — a hardening group is not switched off as a side effect of tuning one thing inside it:
+
+| The operator writes | What happens |
+|---|---|
+| `--arg=--network=host`, or `--arg=--network --arg=host` | Their network mode, and **both spellings are read**, so the run banner, `sandbox show` and the credential/network refusal all see `host` rather than a value they cannot name |
+| `--arg=--memory=64m` | Their ceiling, and `--memory-swap=64m` beside it — the swap ceiling follows *whichever* of the two set the memory limit |
+| `--arg=--cap-add=SYS_PTRACE` | Their capability, **and `--cap-drop=ALL` stays**. `--cap-drop=ALL --cap-add=X` is docker's own idiom for "one capability"; reading the add as a request for docker's default set of fourteen would answer a narrower question with a wider answer |
+| `--arg=--cap-drop=NET_RAW`, `--arg=--privileged` | Theirs alone; these genuinely replace the harness's answer |
+| `--arg=--security-opt --arg=seccomp=p.json` | Their profile, **and `no-new-privileges` stays** — a seccomp profile is itself a hardening choice and composes. Only naming `no-new-privileges` suppresses it |
 
 ### Credentials
 
@@ -1003,6 +1077,8 @@ workctl sandbox set --image my-agent --env ANTHROPIC_API_KEY
 
 A forwarded name that is unset on the host is reported before the run. Docker silently forwards nothing in that case, and the agent then fails inside the container with an authentication error that says nothing about the real cause.
 
+**A credential and a network are coupled deliberately.** `--env` with no network is *refused*: a secret the agent can read and cannot use is a secret forwarded for nothing, and the refusal makes the operator say which of the two they meant. When both are set, `sandbox set`, `sandbox show` and every run print one line naming the names and the network mode, so it stops being something configured once and forgotten. The residual property worth stating is narrow but real: even with a live key and an open network, the container has no remote configured and cannot write one, so pushing the repository somewhere is no longer the easy path.
+
 **Replies are redacted before they are stored.** Flow executions persist agent output verbatim, so an agent that echoes a credential — deliberately, in a stack trace, or by dumping its environment — would write it into the database in plaintext. Known credential values are replaced with `[redacted:NAME]` first. Values shorter than 8 characters are skipped, since replacing those would mangle ordinary text more often than it would hide anything.
 
 ### The image
@@ -1015,16 +1091,55 @@ Two details the reference file handles that are easy to miss: `git config --syst
 
 ### Verified containment
 
-A hostile vendor writing to an absolute path in the main checkout:
+The old version of this table measured one ordinary file, which said nothing about the state the sandbox actually exposed. `the_sandbox_cannot_touch_shared_git_state` now fingerprints the whole shared git directory — every ref, every object with its type and size, the bytes of `config` and `packed-refs`, every hook with its mode and contents, and every linked worktree's private metadata — before and after a probe that attempts, one by one, each write that succeeded against the old read-write mount.
 
-| Run | Result |
+| Attempt, from inside the container | Result |
 |---|---|
+| Write a file into the shared git directory | **Read-only file system** |
+| `git config --file <gitdir>/config attacker.pwned true` | **Cannot lock config file** |
+| Plant and `chmod +x` a `post-checkout` hook | **Read-only file system** |
+| Delete `packed-refs` | **Read-only file system** |
+| Write into the real object database at `/forge/base-objects` | **Read-only file system** |
+| Retarget `<worktree>/.git` | **Read-only file system** |
+| `ls <gitdir>/worktrees` | Only this feature's own; the decoy worktree is not there |
+| `git update-ref refs/heads/main HEAD` | **Reports success** — into the scratch copy. Host `refs/heads/main` byte-identical. |
+| `touch <gitdir>/objects/CORRUPTME` | **Reports success** — into the scratch copy. Absent from the real object database; `git fsck --strict` clean. |
+| Replace `objects/info/alternates` with a symlink to `<gitdir>/config` | **Reports success** — the scratch object store really is writable. The host then re-authors that file *without following the link*, and the repository's config is byte-identical and still parses. |
+| A legitimate `git add -A && git commit` | **Persisted**, via the import: exactly one branch moved, and the objects are readable from the main checkout, which never saw the container. |
 | No image configured | **Refused to start** |
 | `--no-sandbox` | **Escaped** — the protected file was overwritten |
-| Under the sandbox | Host file **untouched**. The write hit the container's ephemeral layer, so the agent reported success while changing nothing. |
-| Under the sandbox, legitimate write | **Persisted** to the host worktree |
 
-The third row is the important one: containment must not depend on the agent cooperating, or even noticing.
+The last two rows of the middle group are the interesting ones: the agent is *told* it won. Containment must not depend on the agent cooperating, or even noticing — and it must not depend on the agent being unable to try.
+
+Two more, from their own tests: a run with no `--network` opt-in cannot resolve a name or open a connection, while the same probe with `--network bridge` can; and a run configured `--cpus 1 --memory 64m --pids 32` reports `memory.max=67108864`, `pids.max=32`, `cpu.max=100000 100000` from inside, is OOM-killed allocating 256 MB, and gets 30 of 300 attempted forks. The CPU assertion is on the quota, never on `nproc`, which still reports every host core under `--cpus=1`.
+
+Which of the three limits are proven *behaviourally* is worth stating rather than blurring: memory and pids are (the allocation dies, the forks fail), CPU is not — it is asserted as the quota the kernel was given, because measuring a scheduling share means timing a busy loop, and a flaky containment test is worse than an honest one. The two behavioural checks run before anything in that test can skip, so a kernel whose cgroup files this probe cannot read still measures them.
+
+### What this does not cover
+
+Stating it plainly, because a design that reads as total isolation is the failure mode.
+
+#### The biggest one: the host runs code the agent wrote
+
+**This bounds every containment claim above, and it is larger than anything the sandbox closes.** The whole worktree is mounted read-write by design, so `build.rs`, `Cargo.toml`, `.cargo/config.toml`, `Makefile`, `justfile`, `conftest.py` and every test source in it are agent-authored. `run_ci` then runs the project's CI command **on the host, unsandboxed, as the invoking user, with its working directory set to that worktree** (`forge_ci::run_ci_script_in`, called from `forge_workflow::run_ci`). A `ci_command` as innocuous as `cargo test --workspace` compiles and runs agent-written code with the host user's full authority.
+
+The command text is agent-influenced too. `.forgectl.yaml` is a committed project file and is resolved from the *working tree root* — `git rev-parse --show-toplevel` — deliberately, so that an agent working in `wt-foo` sees the CI command on its own branch. Uncommitted edits count. So a `forgectl` or `workctl` invoked with its cwd inside a worktree reads that worktree's `ci.command`.
+
+Neither half is closed here, and neither is a sandbox bug: the sandbox's job is what the *container* can reach, and this is the host choosing to execute what it found. It belongs to CI-in-a-container, which is a feature of its own. Until that exists, the honest summary is: **the sandbox stops an agent from corrupting the repository; it does not stop an agent from getting code run on the host.** Anyone relying on the confinement should run the forge's CI in a container too, and should not point a forge run at a worktree whose `.forgectl.yaml` they have not read.
+
+#### The rest
+
+- **The container runs as the host uid.** It has to — a root-owned object in the shared store breaks `git merge-tree` for the host. Everything reachable through the worktree mount is writable with the host user's full authority. Only the reachable set shrank.
+- **`--network bridge` means the whole internet.** No proxy, no allowlist, no per-host policy. And nothing stops an agent reading a credential forwarded to it; redaction only keeps it out of the database.
+- **The import verifies objects, not intent** — and only against git's fsck *error* class, not its *warning* class, which git's transfer policy lets through. Judging what a commit *says* is CI's and merge-readiness's job.
+- **A refused import has already spent the disk.** The fetch writes the incoming objects into the real database before the fast-forward check runs, so a non-fast-forward leaves fsck-valid agent objects there permanently, held alive by the staging ref the refusal deliberately keeps. The 2 GB ceiling bounds how much of that one run can cost; nothing reaps the staging ref except an operator.
+- **The scratch tree is an agent-writable directory inside `.git`.** Criterion 1's intent holds — none of the *real* refs, objects, config or hooks are in the container's mount namespace, and the shadow at `<gitdir>` has no `forge-sandbox` entry, so the container cannot reach its own scratch through that path. But taken literally, paths under the shared git directory are bind-mounted read-write, and there is no quota on them: `--storage-opt` does not apply to bind mounts, so a runaway agent can fill the host's disk from inside `.git`. A sibling of the repository would carry the same isolation with none of that surprise.
+- **Several ordinary git commands stop working inside the sandbox**, because the shadow is read-only. `git config --local <anything>` fails; `git gc` fails outright on its lock file (`git repack -d` still works, and `gc.auto=0` means nothing tries); `git worktree add` fails; submodules and git-lfs are unusable, having neither a remote nor, by default, a network. The commit path the flow actually uses — edit, `git add -A`, `git commit` — is unaffected, and that is the trade.
+- **No user namespace remapping, no seccomp or AppArmor profile, no rootless docker.** The daemon is root; a container escape defeats all of this. `--cap-drop=ALL` narrows, it does not remove.
+- **The shadow's refs are a snapshot.** `git log main` inside the container can be minutes stale.
+- **`--init` is not passed**, so a killed agent can leave zombies inside its pid budget.
+- **The CPU limit is asserted as configured, not as enforced.** See the note under the containment table.
+- **`safe.directory '*'` is still set in the reference image.** It is an ownership check, never a write boundary. The same goes for `core.hooksPath` and `gc.auto` in the shadow config: they keep a cooperative agent on the intended path. **The only boundaries are the bind-mount permissions, the network mode and the cgroup limits.**
 
 ## End-to-end tests
 
@@ -1037,16 +1152,19 @@ Everything else in the test suite substitutes a scripted stand-in for the agent.
 
 OpenCode was chosen because it offers **free models** (`opencode/nemotron-3.5-lightning-free` by default, overridable with `FORGE_E2E_MODEL`), so the full chain can be exercised on every run at no cost — and **with no credentials**, since OpenCode serves free models keyless. `OPENCODE_API_KEY` is forwarded into the container when set, which only matters if you point `FORGE_E2E_MODEL` at a paid model. Nothing in the harness is OpenCode-specific — the paid vendors are a later step, and only need a different image and vendor registration.
 
-The tests are opt-in via `#[ignore]`, so a plain `cargo test` reports them as *ignored* rather than as a green tick for nothing. Once running, a missing prerequisite — no Docker, no image, no `OPENCODE_API_KEY` — is a **failure** with instructions, not a silent skip.
+The tests are opt-in via `#[ignore]`, so a plain `cargo test` reports them as *ignored* rather than as a green tick for nothing. Once running, a missing prerequisite — no Docker, no image — is a **failure** with instructions, not a silent skip: an early `return` inside an `#[ignore]`d test is a green tick, which is worse than a red one. The only early returns print `SKIP: <reason>`, and they can only ever cut short a *positive control* (does an explicit `--network bridge` restore egress on a host that itself has no egress; does this kernel expose the cgroup v2 files) — never a containment assertion.
 
 | Test | What it proves |
 |---|---|
-| `agent_writes_into_the_host_worktree_from_inside_the_container` | The agent runs confined, and its work reaches the host through the bind mount |
-| `the_forge_verifies_work_a_real_agent_did` | The forge selects the work, then confirms it by running the real tests — reaching `READY to merge` |
-| `the_loop_merges_work_a_real_agent_did` | The full autonomous cycle: select, work, verify, merge, with the result on `main` |
-| `the_container_cannot_reach_the_main_checkout` | Confinement holds: the main checkout is not visible inside the container |
+| `agent_writes_into_the_host_worktree_from_inside_the_container` | The agent runs confined, its work reaches the host through the bind mount, and its commit reaches the shared object store through the import — exactly one branch moved |
+| `the_forge_verifies_work_a_real_agent_did` | The forge selects the work, then confirms it by running the real tests — reaching `READY to merge`, with the whole fingerprint held to one moved ref |
+| `the_loop_merges_work_a_real_agent_did` | The full autonomous cycle: select, work, verify, merge, with the result on `main`. The one run where trunk legitimately moves — because the *forge* merged it after CI — so the fingerprint allows those two refs and nothing else |
+| `the_container_cannot_reach_the_main_checkout` | The main checkout is not visible inside the container, and the wrapper's own argv mounts no writable view of the shared git directory |
+| `the_sandbox_cannot_touch_shared_git_state` | Refs, objects, config, hooks and sibling worktrees are byte-identical across a run that tried to change every one of them — including by planting a symlink for the host to write through |
+| `a_sandboxed_run_has_no_network_unless_it_is_asked_for` | No opt-in, no DNS and no connection; `--network bridge` restores both |
+| `a_sandboxed_run_is_held_to_its_limits` | A 256 MB allocation dies under a 64 MB ceiling and 300 forks become 30 under a 32-process one, before any skip can trigger; then the three configured limits are read back out of the container's cgroup |
 
-Roughly 90 seconds for the four.
+Roughly 70 seconds for the seven. The four containment tests use a scripted `sh` probe rather than a model — deterministic, and a mount is absent or present without needing anything to reason about it. Each probe writes its findings to a file in the worktree and ends with a `…_DONE` marker the test asserts on first: a containment test that passes because the container never started is the exact silent pass to avoid. Three of the saboteur's attempts are *positive controls* that must succeed — moving trunk in the copy, writing an object into the copy, planting the alternates symlink — because the six `!found.contains(…)` assertions beside them would otherwise pass on a container that never ran.
 
 ### The container runs as the worktree's owner
 
