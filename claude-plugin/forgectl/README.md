@@ -15,17 +15,63 @@ This plugin isn't listed anywhere — it's discovered through a private local ma
 
 **Persistent (recommended)** — one-time setup, survives across sessions on this machine:
 ```
-/plugin marketplace add /path/to/superfield/mini
+/plugin marketplace add /path/to/superfield/ctl
 /plugin install forgectl@superfield-forgectl
 ```
-Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. After editing anything under `claude-plugin/forgectl/`, run `/plugin marketplace update superfield-forgectl` to pick the changes up; editing the source alone has no effect on an already-installed copy.
+Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. Editing the source has no effect on an already-installed copy, and picking the edits up takes more than one step. Read *Version-keyed cache* below before you change anything under `claude-plugin/forgectl/`.
 
-**Try it for one session without installing anything** (always reflects the current files, no update step needed):
+**Try it for one session without installing anything** (always reflects the current files, no cache and no refresh step):
 ```
 claude --plugin-dir claude-plugin/forgectl
 ```
 
+This is the honest way to test a plugin edit. The installed copy is a snapshot; `--plugin-dir` reads the files you are actually editing.
+
 Either way, the repo you run Claude Code in needs a forgectl plan store — the sibling `<repo-root>.plan` directory, created by the first mutating `fctl` command (see the root `architecture.md` for how `forgectl` itself is used) — and an `origin` git remote for `merge-feature`'s automatic push to have somewhere to go.
+
+## Version-keyed cache
+
+An installed plugin is served from
+
+```
+~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/
+```
+
+— for this one, `~/.claude/plugins/cache/superfield-forgectl/forgectl/0.8.0/`. The last path segment is the `version` field in `.claude-plugin/plugin.json`, and the directory is a byte-exact frozen copy of `claude-plugin/forgectl/` as it stood when that version was installed. **A local marketplace changes none of this.** The marketplace is read in place from the repo, which makes it easy to assume the plugin is too; it isn't, and that gap is the whole trap.
+
+So: **editing plugin content without bumping the version leaves the cache serving the old copy, forever.** There is no staleness detection to lose a race with — the version is the only key, and if it hasn't moved there is nothing for a refresh to replace. Your source is correct, your session is running something else, and nothing anywhere reports a discrepancy.
+
+That cost two bugs before anyone worked out they were one bug. A `PostToolUse` hook kept invoking `scripts/backup-push.sh` for 21 hours and 682 failed firings after that script was deleted from source, because the deleting commit didn't bump the version; and `/forgectl:next` served content predating the same session's edits to `commands/next.md`, because those edits didn't either. One stale directory, one symptom that looked like a hook bug and one that looked like a command bug.
+
+**The bump is enforced, not remembered.** `scripts/check-plugin-version.sh` fails CI when a change touches `claude-plugin/` without moving `version` in `plugin.json`. Run it by hand against any two revisions — `scripts/check-plugin-version.sh HEAD~1` — if you want the answer before pushing.
+
+### Forcing a refresh
+
+Bumping the version is necessary but, on the evidence, **not sufficient on its own**. Do all of this:
+
+```
+/plugin marketplace add /path/to/superfield/ctl   # if the registered path is stale, see below
+/plugin marketplace update superfield-forgectl
+/plugin install forgectl@superfield-forgectl      # reinstall, to materialise the new version
+/reload-plugins                                   # required for hooks; see below
+```
+
+Then confirm it actually took, rather than trusting that it did:
+
+```
+diff -rq ~/.claude/plugins/cache/superfield-forgectl/forgectl/<new-version>/ \
+         claude-plugin/forgectl/
+```
+
+Silence means the installed plugin is the source. Anything else means you are still running the snapshot.
+
+Three things that will waste your time otherwise:
+
+- **The registered marketplace path can be dead.** `~/.claude/plugins/known_marketplaces.json` records the absolute directory you first added, and this repo was renamed `mini` → `ctl` — an `update` against the old path cannot succeed, and the cache stays frozen at whatever it last held. Re-`add` at the current path first.
+- **Commands and skills pick the new cache up almost immediately; hooks do not.** Observed on the one turnover in the logs: the skill listing reflected the new version within three seconds, while the stale hook went on firing for another two and a half minutes and stopped only at an explicit `/reload-plugins`. Treat a reload (or a session restart) as mandatory whenever hooks changed.
+- **A version bump alone was never observed to turn the cache over.** Seven bumps — 0.2.0 through 0.4.2, then 0.6.x and 0.7.x — left no cache directory behind at all; the one turnover on record happened eleven seconds after someone opened `/plugin` interactively, and jumped straight from 0.1.0 to 0.5.0, skipping every version in between.
+
+**What is not settled:** that last point is read off install timestamps and logs, not from a controlled experiment. Which specific action inside the `/plugin` UI did the work — the marketplace update, the reinstall, or an "update available" prompt — is unknown, and so is whether a refresh would have worked *without* the preceding bump. The procedure above is deliberately belt-and-braces for that reason. If you run the experiment properly, replace this paragraph with what you find.
 
 ## Finding the binary
 

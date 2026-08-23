@@ -50,3 +50,16 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  plugin-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # This is the one job that needs history: it compares the plugin's
+          # version between two commits, and checkout's default shallow clone
+          # has only one of them.
+          fetch-depth: 0
+      # On a push the range is before..after; on a pull request it is the base
+      # branch's commit. An empty base makes the check skip rather than fail.
+      - run: scripts/check-plugin-version.sh "${{ github.event.pull_request.base.sha || github.event.before }}"
