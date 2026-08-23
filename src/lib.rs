@@ -4863,11 +4863,12 @@ mod tests {
     /// judged selectable.
     #[test]
     fn tick_agrees_with_select_next_about_the_unidentified_caller() {
-        // `tick` syncs every open feature, which shells git into the *current*
-        // directory: whether feature "a" reads as merged depends on which
-        // repository the process happens to be standing in. So this belongs
-        // under the same lock as the tests that move the current directory,
-        // even though it does not move it itself.
+        // `tick` syncs against whatever git repository the process is standing
+        // in, and the tests that chdir into a fixture repo move it out from
+        // under this one. When that race was lost, sync found the fixture's
+        // `merge: a` commit, marked feature `a` merged, and left nothing
+        // selectable — a failure that looked like the claim bug this test
+        // guards rather than the borrowed working directory it actually was.
         let _guard = lock_cwd();
         let mut db = Database::new();
         let mut f = make_feature("a");
