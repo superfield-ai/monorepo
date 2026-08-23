@@ -2,6 +2,7 @@ mod conditions;
 pub mod config;
 mod dag;
 mod db;
+pub mod exit;
 mod model;
 pub mod plan;
 mod types;
@@ -28,6 +29,19 @@ pub const GIT_COMMIT: &str = env!("FORGE_GIT_COMMIT");
 /// `show-default-branch`. A banner on stdout silently corrupts all three.
 pub fn version_line(binary: &str, version: &str) -> String {
     format!("{} {} ({}) · by superfield.co", binary, version, GIT_COMMIT)
+}
+
+/// Whether `line` is one of these banners, whoever printed it.
+///
+/// The banner goes to stderr on every invocation, which makes "stderr is
+/// empty" useless as a test for "the tool said nothing about why it failed":
+/// `workctl` builds its report of a failed forge subprocess out of that
+/// stream, and without this it reported the forge's version string as the
+/// reason the merge did not happen. Matching on the suffix rather than on the
+/// whole line is deliberate — `--forge` may name an older build with a
+/// different version and a different commit, and it is still a banner.
+pub fn is_version_banner(line: &str) -> bool {
+    line.trim_end().ends_with("· by superfield.co")
 }
 
 /// The same identity without the leading binary name, as a `&'static str`,
@@ -83,5 +97,22 @@ mod build_identity_tests {
     fn commit_is_always_a_renderable_string() {
         assert!(!GIT_COMMIT.is_empty());
         assert!(version_line("x", "0").contains(GIT_COMMIT));
+    }
+
+    /// Every banner this project prints is recognisable as one, including a
+    /// banner from a build with a different version — that is the case
+    /// `workctl` has to strip out of a `--forge` subprocess's stderr before
+    /// deciding what the forge said about a refusal.
+    #[test]
+    fn a_banner_is_recognised_whatever_build_printed_it() {
+        assert!(is_version_banner(&version_line("forgectl", "0.1.0")));
+        assert!(is_version_banner(&version_line("workctl", "9.9.9")));
+        assert!(is_version_banner(
+            "forgectl 0.0.1 (deadbee) \u{b7} by superfield.co\n"
+        ));
+        assert!(!is_version_banner(
+            "auth: NOT ready \u{2014} checks-not-green"
+        ));
+        assert!(!is_version_banner(""));
     }
 }

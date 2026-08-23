@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use forge_core::exit::{CommandOutcome, EXIT_NOT_APPLICABLE, EXIT_REFUSED};
 use forge_core::plan::schema;
 use forge_core::{
     CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group, GroupChild,
@@ -1017,10 +1018,12 @@ fn shell_quote(value: &str) -> String {
 /// Apply one edit to the committed `.forgectl.yaml` at the code repo root, or
 /// exit saying why it could not.
 ///
-/// Exiting from inside a command arm is the established idiom here
-/// (`print_tree_report` is `-> !`), and it is what keeps `execute_command`'s
-/// signature — and its two hundred positional call sites in the tests —
-/// untouched. Exit 1, the ordinary failure code: 4 and 5 belong to the plan
+/// This one still exits from inside the arm, where the rest now hand back a
+/// [`CommandOutcome`]: every failure here happens while the on-disk
+/// `.forgectl.yaml` and the in-memory configuration disagree about what the
+/// project is configured to do, and there is nothing sensible for the caller
+/// to go on doing with a database in that state. Exit 1, the ordinary failure
+/// code, as [`forge_core::exit`] documents it: 4 and 5 belong to the plan
 /// store's save outcomes and mean something specific about a different file.
 fn edit_project_config<F>(db: &mut Database, command: &str, edit: F) -> PathBuf
 where
@@ -1144,11 +1147,29 @@ fn backup(db: &Database, branch: Option<String>) -> BackupReport {
 
 // --- Command execution ---
 
+/// Run one command and say what it did.
+///
+/// The return used to be a bare `bool` meaning "the database is dirty, save
+/// it", and it was the only thing an arm could tell its caller. So an arm that
+/// refused — a merge that was not ready, an id that is not in the plan — said
+/// `false`, `run` read that as "nothing to save", and the process exited 0.
+/// [`CommandOutcome`] carries both facts, and
+/// [`forge_core::exit`] holds the table that says which code an arm owes for
+/// which kind of outcome. The short of it: a command that was asked to *do*
+/// something and did not reports [`CommandOutcome::refused`] or
+/// [`CommandOutcome::failed`]; a command that was asked to *answer* something
+/// and answered reports [`CommandOutcome::ok`], however unwelcome the answer.
+///
 /// `agent`/`now` are only consulted by the handful of arms that touch claims
 /// or selection (`SelectNext`, `SelectBatch`, `Tick`, `AutoLoop`) — threaded
 /// through here rather than re-read per arm so every arm in one dispatch
 /// agrees on who's asking and what time it is.
-fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, now: u64) -> bool {
+fn execute_command(
+    db: &mut Database,
+    command: Commands,
+    agent: Option<&str>,
+    now: u64,
+) -> CommandOutcome {
     match command {
         Commands::AddFeature {
             id,
@@ -1170,7 +1191,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // this one is the one that reads well.
             if let Err(why) = forge_core::plan::schema::validate_entity_id("feature", &id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::refused();
             }
             // The same rule `set-problem` enforces, applied to the other way
             // in: a feature added with a blank problem would be a feature
@@ -1181,16 +1202,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Ok(text) => text,
                 Err(why) => {
                     println!("{}", why);
-                    return false;
+                    return CommandOutcome::refused();
                 }
             };
             if risk == 0 || risk > 10 {
                 println!("Risk must be 1-10, got {}", risk);
-                return false;
+                return CommandOutcome::refused();
             }
             if db.features.contains_key(&id) {
                 println!("Feature {} already exists", id);
-                return false;
+                return CommandOutcome::refused();
             }
             let feature = Feature {
                 id: id.clone(),
@@ -1229,7 +1250,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
-            true
+            CommandOutcome::changed()
         }
 
         Commands::SetStatus { id, status } => {
@@ -1240,7 +1261,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                      this out of scope: fctl set-status {} wontfix.",
                     id
                 );
-                return false;
+                return CommandOutcome::refused();
             }
             match db.get_feature_mut(&id) {
                 Some(f) => {
@@ -1249,15 +1270,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                             "Invalid transition: {} -> {} (status can only move forward)",
                             f.status, status
                         );
-                        return false;
+                        return CommandOutcome::refused();
                     }
                     f.status = status;
                     println!("Updated {} status to {}", id, f.status);
-                    true
+                    CommandOutcome::changed()
                 }
                 None => {
                     println!("Feature {} not found", id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1270,11 +1291,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                      that was the last open thing in it.",
                     id
                 );
-                true
+                CommandOutcome::changed()
             }
             Err(why) => {
                 println!("{}", why);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1283,11 +1304,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 f.branch_sha = Some(sha);
                 f.draft = false;
                 println!("Linked branch to {}", id);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1311,11 +1332,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     "Updated CI for {}: green={} collected={} executed={}",
                     id, f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed
                 );
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1324,11 +1345,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 f.review_verdict = verdict;
                 f.review_head_sha = f.branch_sha.clone();
                 println!("Review for {}: {}", id, verdict);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1338,11 +1359,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         } => {
             if !db.features.contains_key(&depends_on) {
                 println!("Dependency {} not found", depends_on);
-                return false;
+                return CommandOutcome::refused();
             }
             if db.has_cycle(&feature, &depends_on) {
                 println!("Adding {} -> {} would create a cycle", feature, depends_on);
-                return false;
+                return CommandOutcome::refused();
             }
             match db.get_feature_mut(&feature) {
                 Some(f) => {
@@ -1350,11 +1371,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         f.dependencies.push(depends_on.clone());
                     }
                     println!("{} now depends on {}", feature, depends_on);
-                    true
+                    CommandOutcome::changed()
                 }
                 None => {
                     println!("Feature {} not found", feature);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1368,15 +1389,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 f.dependencies.retain(|d| d != &depends_on);
                 if f.dependencies.len() == len {
                     println!("{} does not depend on {}", feature, depends_on);
-                    false
+                    CommandOutcome::ok()
                 } else {
                     println!("Removed dependency {} from {}", depends_on, feature);
-                    true
+                    CommandOutcome::changed()
                 }
             }
             None => {
                 println!("Feature {} not found", feature);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1384,11 +1405,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(f) => {
                 f.parallel_safe = safe;
                 println!("{} parallel_safe={}", id, safe);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1400,11 +1421,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     id,
                     group.as_deref().unwrap_or("none")
                 );
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1412,28 +1433,28 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(f) => {
                 f.kind = kind;
                 println!("{} kind={}", id, f.kind);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
         Commands::SetRisk { id, risk } => {
             if risk == 0 || risk > 10 {
                 println!("Risk must be 1-10, got {}", risk);
-                return false;
+                return CommandOutcome::refused();
             }
             match db.get_feature_mut(&id) {
                 Some(f) => {
                     f.risk = risk;
                     println!("{} risk={}", id, risk);
-                    true
+                    CommandOutcome::changed()
                 }
                 None => {
                     println!("Feature {} not found", id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1442,11 +1463,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(f) => {
                 f.agent_handoff = handoff;
                 println!("Updated handoff for {}", id);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1461,13 +1482,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // leave them to discover the wrong id on the next attempt.
             if !db.features.contains_key(&id) {
                 println!("Feature {} not found", id);
-                return false;
+                return CommandOutcome::refused();
             }
             let problem = match clean_problem(&problem) {
                 Ok(text) => text,
                 Err(why) => {
                     println!("{}", why);
-                    return false;
+                    return CommandOutcome::refused();
                 }
             };
             let feature = db
@@ -1475,7 +1496,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 .expect("the feature was found a few lines above");
             feature.problem = problem;
             println!("Updated problem for {}", id);
-            true
+            CommandOutcome::changed()
         }
 
         Commands::SetSpecQuality { id, quality } => match db.get_feature_mut(&id) {
@@ -1486,11 +1507,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     id,
                     quality.as_deref().unwrap_or("none")
                 );
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1498,11 +1519,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(f) => {
                 f.expected_touchpoints = touchpoints;
                 println!("Updated touchpoints for {}", id);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1510,11 +1531,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(f) => {
                 f.test_surfaces = surfaces;
                 println!("Updated test surfaces for {}", id);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1529,11 +1550,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     id,
                     f.acceptance_criteria.len()
                 );
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1545,11 +1566,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     id,
                     f.test_plan.len()
                 );
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Feature {} not found", id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1590,7 +1611,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if archived > 0 {
                 println!("({} archived — fctl archive-status)", archived);
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::ShowFeature { id } => {
@@ -1599,7 +1620,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // reads it, and it is a no-op for everything else.
             if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             let archived_month = db
                 .features
@@ -1673,11 +1694,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         (Some(by), Some(at)) => println!("  Claimed by: {} (at {})", by, at),
                         _ => println!("  Claimed by: none"),
                     }
-                    false
+                    CommandOutcome::ok()
                 }
                 None => {
                     println!("Feature {} not found", id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1692,7 +1713,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // Same reason as `add-feature`: a group id is a file name too.
             if let Err(why) = forge_core::plan::schema::validate_entity_id("group", &id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::refused();
             }
             let rule = match n_of_m {
                 Some(n) => CompletionRule::NOfM(n),
@@ -1701,7 +1722,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     "any" => CompletionRule::AnyChildDone,
                     other => {
                         println!("Unknown --completion '{}' (expected 'all' or 'any')", other);
-                        return false;
+                        return CommandOutcome::refused();
                     }
                 },
             };
@@ -1719,7 +1740,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 scout_feature_id: None,
             });
             println!("Added group {}", id);
-            true
+            CommandOutcome::changed()
         }
 
         Commands::GroupAddFeature {
@@ -1728,7 +1749,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         } => {
             if !db.features.contains_key(&feature_id) {
                 println!("Feature {} not found", feature_id);
-                return false;
+                return CommandOutcome::refused();
             }
             let child = GroupChild::Feature(feature_id.clone());
             match db.get_group_mut(&group_id) {
@@ -1737,11 +1758,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         g.children.push(child);
                     }
                     println!("Added {} to group {}", feature_id, group_id);
-                    true
+                    CommandOutcome::changed()
                 }
                 None => {
                     println!("Group {} not found", group_id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1756,15 +1777,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     .retain(|c| c != &GroupChild::Feature(feature_id.clone()));
                 if g.children.len() == len {
                     println!("Group {} does not contain feature {}", group_id, feature_id);
-                    false
+                    CommandOutcome::ok()
                 } else {
                     println!("Removed {} from group {}", feature_id, group_id);
-                    true
+                    CommandOutcome::changed()
                 }
             }
             None => {
                 println!("Group {} not found", group_id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1774,11 +1795,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         } => match db.add_child_group(&parent_id, &child_id) {
             Ok(()) => {
                 println!("Added {} to group {}", child_id, parent_id);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("{}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1786,17 +1807,24 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             parent_id,
             child_id,
         } => {
-            let existed = db
-                .groups
-                .get(&parent_id)
-                .is_some_and(|g| g.children.contains(&GroupChild::Group(child_id.clone())));
-            if !existed {
+            // The parent is checked separately from the child, because the
+            // two answers are different events: a group that is not there is a
+            // refusal, while a child that is already not in it is the state
+            // the caller asked for.
+            let Some(parent) = db.groups.get(&parent_id) else {
+                println!("Group {} not found", parent_id);
+                return CommandOutcome::refused();
+            };
+            if !parent
+                .children
+                .contains(&GroupChild::Group(child_id.clone()))
+            {
                 println!("Group {} does not contain {}", parent_id, child_id);
-                return false;
+                return CommandOutcome::ok();
             }
             db.remove_child_group(&parent_id, &child_id);
             println!("Removed {} from group {}", child_id, parent_id);
-            true
+            CommandOutcome::changed()
         }
 
         Commands::SetGroupDepends {
@@ -1805,7 +1833,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         } => {
             if !db.groups.contains_key(&depends_on) {
                 println!("Group {} not found", depends_on);
-                return false;
+                return CommandOutcome::refused();
             }
             match db.get_group_mut(&group_id) {
                 Some(g) => {
@@ -1813,11 +1841,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         g.depends_on.push(depends_on.clone());
                     }
                     println!("{} now depends on {}", group_id, depends_on);
-                    true
+                    CommandOutcome::changed()
                 }
                 None => {
                     println!("Group {} not found", group_id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1831,15 +1859,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 g.depends_on.retain(|d| d != &depends_on);
                 if g.depends_on.len() == len {
                     println!("{} does not depend on {}", group_id, depends_on);
-                    false
+                    CommandOutcome::ok()
                 } else {
                     println!("Removed dependency {} from group {}", depends_on, group_id);
-                    true
+                    CommandOutcome::changed()
                 }
             }
             None => {
                 println!("Group {} not found", group_id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1847,11 +1875,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             Some(g) => {
                 g.parallelizable = parallel;
                 println!("Group {} parallelizable={}", group_id, parallel);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Group {} not found", group_id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1864,11 +1892,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         group_id,
                         reason.as_deref().unwrap_or("none")
                     );
-                    true
+                    CommandOutcome::changed()
                 }
                 None => {
                     println!("Group {} not found", group_id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -1884,11 +1912,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     group_id,
                     feature_id.as_deref().unwrap_or("none")
                 );
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Group {} not found", group_id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1904,11 +1932,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     depends_on: Vec::new(),
                 });
                 println!("Added group '{}' to group {}", group_name, group_id);
-                true
+                CommandOutcome::changed()
             }
             None => {
                 println!("Group {} not found", group_id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1921,15 +1949,15 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 g.parallel_groups.retain(|pg| pg.name != group_name);
                 if g.parallel_groups.len() == len {
                     println!("Group {} has no parallel group '{}'", group_id, group_name);
-                    false
+                    CommandOutcome::ok()
                 } else {
                     println!("Removed group '{}' from group {}", group_name, group_id);
-                    true
+                    CommandOutcome::changed()
                 }
             }
             None => {
                 println!("Group {} not found", group_id);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -1970,7 +1998,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if archived > 0 {
                 println!("({} archived — fctl archive-status)", archived);
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::ShowGroup { id } => {
@@ -1980,7 +2008,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // nobody ever wrote.
             if let Err(why) = db.thaw_group(&id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             match db.groups.get(&id) {
                 Some(g) => {
@@ -2060,11 +2088,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                             println!("    {}: {}", pg.name, pg.feature_ids.join(", "));
                         }
                     }
-                    false
+                    CommandOutcome::ok()
                 }
                 None => {
+                    // Refused, like every other inspection handed an id the
+                    // plan does not contain: this did not answer the question,
+                    // because there was nothing to look at, and a script that
+                    // reads `show-group <id>` to test existence got "yes" for
+                    // every typo.
                     println!("Group {} not found", id);
-                    false
+                    CommandOutcome::refused()
                 }
             }
         }
@@ -2086,7 +2119,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     );
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::ShowPlan { json } => {
@@ -2114,7 +2147,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Ok(r) => r,
                 Err(e) => {
                     println!("Error: {}", e);
-                    return false;
+                    return CommandOutcome::failed();
                 }
             };
 
@@ -2173,9 +2206,12 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 });
                 match serde_json::to_string_pretty(&out) {
                     Ok(j) => println!("{}", j),
-                    Err(e) => println!("Error: {}", e),
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
                 }
-                return false;
+                return CommandOutcome::ok();
             }
 
             println!("PLAN — {} features, {} groups", total, groups_total);
@@ -2262,7 +2298,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             println!("  Reshaping the DAG (dependencies, groups, bump) needs FORGECTL_CAPS=replan, which is");
             println!("  withheld by default: write up the commands and hand them over rather than self-granting.");
             println!("  There are no pull requests and no GitHub issues here; this plan is the source of truth.");
-            false
+            CommandOutcome::ok()
         }
 
         Commands::ShowWaterfall => {
@@ -2270,7 +2306,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Ok(r) => r,
                 Err(e) => {
                     println!("Error: {}", e);
-                    return false;
+                    return CommandOutcome::failed();
                 }
             };
             for (i, gid) in roots.iter().enumerate() {
@@ -2281,20 +2317,45 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
             println!();
             println!("Legend: \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
-            false
+            CommandOutcome::ok()
         }
 
         Commands::CheckMergeReady { id } => {
+            // An id the plan does not hold is refused rather than answered:
+            // `check_merge_ready` would report it as the blocking reason
+            // `feature-not-found`, which reads exactly like a real verdict
+            // about a real feature, and a typo would then be indistinguishable
+            // from a branch with no commits on it.
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            }
             let reasons = db.check_merge_ready(&id);
             if reasons.is_empty() {
                 println!("{}: READY to merge", id);
             } else {
                 println!("{}: NOT ready — {}", id, reasons.join(", "));
             }
-            false
+            // Exit 0 for both answers, deliberately, and this is a contract
+            // rather than an oversight: the command's job is to answer, and
+            // "not ready" is the answer working. `/forgectl:done` runs it as
+            // step 3 of a checklist and the operator's own loop runs it before
+            // deciding whether to merge; either would break if the answer they
+            // ask for arrived as a failure. `merge-feature` is the command
+            // that refuses, because it is the command that was asked to do
+            // something.
+            CommandOutcome::ok()
         }
 
         Commands::CheckGroupComplete { id } => {
+            // As in `check-merge-ready`: an unknown group is not "incomplete",
+            // it is a question with nothing to ask about. `group_complete`
+            // answers `false` for one, which would print an empty open-list
+            // and read as a real verdict.
+            if !db.groups.contains_key(&id) {
+                println!("Group {} not found", id);
+                return CommandOutcome::refused();
+            }
             if db.group_complete(&id) {
                 println!("{}: COMPLETE", id);
             } else {
@@ -2320,7 +2381,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     .unwrap_or_default();
                 println!("{}: INCOMPLETE — open: {}", id, incomplete.join(", "));
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::ArchiveStatus { month, json } => {
@@ -2335,17 +2396,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if let Some(wanted) = &month {
                 let Some(key) = schema::month_key(wanted) else {
                     println!("'{}' is not a month; write it as YYYY-MM.", wanted);
-                    return false;
+                    return CommandOutcome::refused();
                 };
                 let empty = forge_core::ArchiveMonth::default();
                 let held = index.get(&key).unwrap_or(&empty);
                 if json {
-                    print_json(&serde_json::json!({
+                    return print_json(&serde_json::json!({
                         "month": wanted,
                         "features": held.features,
                         "groups": held.groups,
                     }));
-                    return false;
                 }
                 println!(
                     "{} — {} feature(s), {} group(s)",
@@ -2365,7 +2425,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         println!("    {}", id);
                     }
                 }
-                return false;
+                return CommandOutcome::ok();
             }
 
             let features: usize = index.values().map(|m| m.features.len()).sum();
@@ -2385,7 +2445,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         })
                     })
                     .collect();
-                print_json(&serde_json::json!({
+                return print_json(&serde_json::json!({
                     "months": months,
                     "totals": {
                         "features": features,
@@ -2397,7 +2457,6 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         "groups": active_groups,
                     },
                 }));
-                return false;
             }
 
             if index.is_empty() {
@@ -2425,7 +2484,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                  actually reads.",
                 active_features, active_groups
             );
-            false
+            CommandOutcome::ok()
         }
 
         Commands::Ci { command } => run_ci_command(db, command, now),
@@ -2439,14 +2498,20 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // in instead of collapsing all of them onto one fallback.
             if let Err(why) = db.thaw_all() {
                 eprintln!("Failed to export: {}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &*db });
             match serde_json::to_string_pretty(&envelope) {
                 Ok(json) => println!("{}", json),
-                Err(e) => eprintln!("Failed to export: {}", e),
+                Err(e) => {
+                    // `fctl export > backup.json` has already created the file
+                    // by the time this runs, so the only thing separating a
+                    // truncated export from a good one is this status.
+                    eprintln!("Failed to export: {}", e);
+                    return CommandOutcome::failed();
+                }
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::Import { .. } => {
@@ -2459,41 +2524,53 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
         Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::failed()
             }
         },
 
         Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::failed()
             }
         },
 
         Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::failed()
             }
         },
 
+        // Both of these report a gate that could not run the way their
+        // single-gate siblings above do. They used to flatten every `Err` into
+        // an ordinary line of output and exit 0, and `workctl` reads this
+        // command's *status* to decide whether a feature's state is fresh
+        // enough to merge on — so the guard that refuses to merge on a state
+        // that would not refresh could never fire. A gate that ran and said
+        // "no" is still exit 0: that is the answer, and it is on the feature.
         Commands::SyncAll { id } => {
-            for msg in forge_workflow::sync_all_feature(db, &id) {
+            let report = forge_workflow::sync_all_feature(db, &id);
+            for msg in &report.messages {
                 println!("{}", msg);
             }
-            true
+            if report.every_gate_ran() {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::failed().and_changed()
+            }
         }
 
         Commands::SyncAllFeatures => {
@@ -2503,56 +2580,68 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 .filter(|id| !db.features[*id].status.is_done())
                 .cloned()
                 .collect();
+            let mut all_ran = true;
             for id in &ids {
-                for msg in forge_workflow::sync_all_feature(db, id) {
+                let report = forge_workflow::sync_all_feature(db, id);
+                for msg in &report.messages {
                     println!("{}", msg);
                 }
+                all_ran &= report.every_gate_ran();
             }
-            true
+            if all_ran {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::failed().and_changed()
+            }
         }
 
         // --- Worktree lifecycle ---
         Commands::EnsureWorktree { id, allow_dirty } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
-                return false;
+                return CommandOutcome::refused();
             }
             // A stub's branch name is the empty string, and git rejects that
             // with a message about creating a worktree rather than about the
             // record never having been read. Ask for the record.
             if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             let f = match db.features.get(&id) {
                 Some(f) => f.clone(),
                 None => {
                     println!("Feature {} not found", id);
-                    return false;
+                    return CommandOutcome::refused();
                 }
             };
             let wt_path = format!("../wt-{}", id);
             let existing = forge_git::git_worktree_list();
             if existing.iter().any(|(_, b)| b == &f.branch_name) {
+                // Exit 0: the command is `ensure`, and the state it exists to
+                // ensure holds. `workctl`'s own `ensure_worktree` runs this and
+                // then `find-worktree`, and treats a non-zero status here as a
+                // hard error — a feature whose worktree already existed would
+                // stop being workable the moment this became a refusal.
                 println!(
                     "{}: worktree already exists for branch '{}'",
                     id, f.branch_name
                 );
-                return false;
+                return CommandOutcome::ok();
             }
             let trunk = db.effective_default_branch();
             if forge_git::git_branch_exists(&f.branch_name) {
                 if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
                     println!("{}: failed to create worktree", id);
-                    return false;
+                    return CommandOutcome::failed();
                 }
             } else {
                 if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
                     println!("{}: failed to create worktree + branch", id);
-                    return false;
+                    return CommandOutcome::failed();
                 }
             }
             println!("{}: worktree created at {}", id, wt_path);
-            true
+            CommandOutcome::changed()
         }
 
         Commands::FindWorktree { id } => {
@@ -2562,13 +2651,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // whatever the truth.
             if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             let f = match db.features.get(&id) {
                 Some(f) => f,
                 None => {
                     println!("Feature {} not found", id);
-                    return false;
+                    return CommandOutcome::refused();
                 }
             };
             let worktrees = forge_git::git_worktree_list();
@@ -2576,7 +2665,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Some((path, _)) => println!("{}: {}", id, path),
                 None => println!("{}: no worktree found", id),
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::CleanupWorktrees => {
@@ -2588,7 +2677,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // as an orphan and is never removed.
             if let Err(why) = db.thaw_all() {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             let worktrees = forge_git::git_worktree_list();
             let mut cleaned = 0;
@@ -2614,7 +2703,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             }
             forge_git::git_worktree_prune();
             println!("Cleaned {} worktrees", cleaned);
-            false
+            CommandOutcome::ok()
         }
 
         Commands::WorktreeStatus => {
@@ -2622,12 +2711,12 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // is found by its branch name, which a stub does not have.
             if let Err(why) = db.thaw_all() {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
             }
             let worktrees = forge_git::git_worktree_list();
             if worktrees.is_empty() {
                 println!("No feature worktrees.");
-                return false;
+                return CommandOutcome::ok();
             }
             for (path, branch) in &worktrees {
                 let feature_id = db
@@ -2658,7 +2747,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     path, feature_id, branch, head, status
                 );
             }
-            false
+            CommandOutcome::ok()
         }
 
         // --- Tier 2: Selection ---
@@ -2667,9 +2756,21 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // has always rendered it. A second copy of "is trunk dirty" is
             // exactly the duplication that let the Stop hook drift.
             let report = tree_report(db);
+            // Before the dirty list, because an empty one means two different
+            // things. `tree_report` returns no dirty paths both when the trunk
+            // really is clean and when it never looked — outside a repository,
+            // inside a linked worktree, or on a branch that is not the trunk —
+            // and this arm used to answer "<trunk> is clean." to all four. A
+            // command answering confidently about a question it never asked is
+            // the failure this whole table exists to close, and `tree-status`
+            // has always said 128 for exactly these three.
+            if let Some(reason) = &report.not_applicable {
+                println!("not applicable: {}", reason.explain());
+                return CommandOutcome::with_code(EXIT_NOT_APPLICABLE);
+            }
             if report.dirty.is_empty() {
                 println!("{} is clean.", report.trunk);
-                return false;
+                return CommandOutcome::ok();
             }
             println!(
                 "{} has {} uncommitted path(s):",
@@ -2683,7 +2784,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
             }
             println!("Capture them with: fctl capture <id> [-- <paths>]");
-            std::process::exit(1);
+            // Still exit 1, and still exactly 1: this predates the outcome
+            // table and `claude-plugin/forgectl/scripts/trunk-clean-check.sh`
+            // matches the number. Renumbering a dirty trunk to the refusal
+            // code would silently unblock the Stop hook it exists to drive.
+            CommandOutcome::with_code(1)
         }
 
         Commands::TreeStatus { porcelain, json } => {
@@ -2692,7 +2797,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
 
         Commands::SelectNext { allow_dirty, claim } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
-                return false;
+                return CommandOutcome::refused();
             }
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
             let selected = db.select_next(Some(caller), now);
@@ -2716,9 +2821,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Some(id) if claim => {
                     claim_feature(db, &id, caller, now);
                     println!("Claimed {} for {}", id, caller);
-                    true
+                    CommandOutcome::changed()
                 }
-                _ => false,
+                _ => CommandOutcome::ok(),
             }
         }
 
@@ -2728,13 +2833,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             claim,
         } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
-                return false;
+                return CommandOutcome::refused();
             }
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
             let batch = db.select_batch(Some(caller), now, max_speculative);
             if batch.is_empty() {
                 println!("No features ready to develop.");
-                return false;
+                return CommandOutcome::ok();
             }
             for (i, id) in batch.iter().enumerate() {
                 let f = &db.features[id];
@@ -2756,9 +2861,9 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Some(id) if claim => {
                     claim_feature(db, id, caller, now);
                     println!("Claimed {} for {}", id, caller);
-                    true
+                    CommandOutcome::changed()
                 }
-                _ => false,
+                _ => CommandOutcome::ok(),
             }
         }
 
@@ -2772,16 +2877,22 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             db.thaw_groups();
             if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
+            }
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
             }
             match db.group_position(&id) {
                 Some(pos) => {
                     println!("{}: {}", id, pos);
-                    false
+                    CommandOutcome::ok()
                 }
                 None => {
-                    println!("{}: not found or not in any group", id);
-                    false
+                    // A real feature that no group holds. That is an answer,
+                    // so it is exit 0; only the unknown id above is a refusal.
+                    println!("{}: not in any group", id);
+                    CommandOutcome::ok()
                 }
             }
         }
@@ -2820,22 +2931,29 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 by_status(FeatureStatus::Coded),
                 by_status(FeatureStatus::Qa)
             );
-            false
+            CommandOutcome::ok()
         }
 
         // --- Tier 3: Mutation workflows ---
         Commands::MergeFeature { id, no_push } => {
+            // Every way out of this arm short of an actual merge goes to
+            // stderr and takes a non-zero status with it, for the reason
+            // `backup` gives: the only callers of merge-feature that are not a
+            // human are `workctl`'s loop and the plugin's `/forgectl:done`,
+            // neither of which reads stdout for a verdict. A refusal that
+            // arrived as exit 0 with the reason on stdout is precisely how a
+            // correct "not ready" was being read downstream as a merge.
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
-                println!("{}: NOT ready — {}", id, reasons.join(", "));
-                println!("Run `forgectl sync-all {}` to refresh state.", id);
-                return false;
+                eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
+                eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
+                return CommandOutcome::refused();
             }
             let branch = match db.features.get(&id) {
                 Some(f) => f.branch_name.clone(),
                 None => {
-                    println!("Feature {} not found", id);
-                    return false;
+                    eprintln!("Feature {} not found", id);
+                    return CommandOutcome::refused();
                 }
             };
             let trunk = db.effective_default_branch().to_string();
@@ -2843,8 +2961,8 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             if current != trunk {
                 let r = forge_git::run("git", &["checkout", &trunk]);
                 if !r.exit_ok {
-                    println!("Failed to checkout {}: {}", trunk, r.stderr);
-                    return false;
+                    eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
+                    return CommandOutcome::failed();
                 }
             }
             let r = forge_git::run(
@@ -2852,11 +2970,11 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
             );
             if !r.exit_ok {
-                println!("Merge failed: {}", r.stderr);
+                eprintln!("Merge failed: {}", r.stderr);
                 if current != trunk {
                     let _ = forge_git::run("git", &["checkout", &current]);
                 }
-                return false;
+                return CommandOutcome::failed();
             }
             // Record the commit just written, so merged-ness is a fact from
             // here on rather than a status someone set. The grep fallback in
@@ -2898,21 +3016,23 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     ),
                 }
             }
-            true
+            CommandOutcome::changed()
         }
 
         Commands::Backup { branch } => {
             let report = backup(db, branch);
             if report.exit_code() == 0 {
                 println!("{}", report.message());
-                false
+                CommandOutcome::ok()
             } else {
-                // A failure goes to stderr and takes the process down with a
-                // non-zero status: the only reason to run this command is to
-                // learn whether the push landed, and a caller that has to
-                // parse stdout to find out is a caller that will miss it.
+                // A failure goes to stderr and takes a non-zero status with
+                // it: the only reason to run this command is to learn whether
+                // the push landed, and a caller that has to parse stdout to
+                // find out is a caller that will miss it. It is handed back
+                // rather than exited on, so the same refusal inside `fctl
+                // shell` ends the command instead of the session.
                 eprintln!("{}", report.message());
-                std::process::exit(report.exit_code());
+                CommandOutcome::with_code(report.exit_code())
             }
         }
 
@@ -2926,7 +3046,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             db.thaw_groups();
             if let Err(why) = db.thaw_feature(&id) {
                 println!("{}", why);
-                return false;
+                return CommandOutcome::failed();
+            }
+            // The unknown-id exception, before the issue list. `validate_feature`
+            // reports "feature 'x' not found" as an ordinary issue line, so the
+            // deliberate exit 0 below — right for a real feature with real
+            // problems — also covered a typo, and answered it as though the
+            // record had been read and found wanting.
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
             }
             let issues = db.validate_feature(&id);
             if issues.is_empty() {
@@ -2936,36 +3065,40 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     println!("  {}: {}", id, i);
                 }
             }
-            false
+            // Exit 0 either way, like `check-merge-ready` and the audits: this
+            // reports on a record, it does not gate anything, and
+            // `/forgectl:add` and `/forgectl:spec` both run it expecting a
+            // list rather than a verdict on their own success.
+            CommandOutcome::ok()
         }
 
         // --- Priority management ---
         Commands::Bump { id } => match db.bump_to_soonest(&id) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
         Commands::BumpNow { id } => match db.bump_now(&id) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
         Commands::ClearBumpNow { id } => {
             db.clear_bump_now(&id);
             println!("{}: bump_now cleared", id);
-            true
+            CommandOutcome::changed()
         }
 
         // --- Adhoc work ---
@@ -2985,7 +3118,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // no-op rather than a partial one.
             if db.features.contains_key(&id) {
                 println!("Error: feature {} already exists — pick another id", id);
-                return false;
+                return CommandOutcome::refused();
             }
             // `-m` is both the commit subject and the new feature's problem
             // statement, so an empty one would write a blank subject and file
@@ -2996,7 +3129,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 Ok(text) => text,
                 Err(why) => {
                     println!("{}", why);
-                    return false;
+                    return CommandOutcome::refused();
                 }
             };
             if forge_git::git_is_linked_worktree() {
@@ -3005,12 +3138,12 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     trunk
                 );
                 println!("  Capture commits trunk's working tree; run it from the main checkout.");
-                return false;
+                return CommandOutcome::refused();
             }
             if let Some(op) = forge_git::git_operation_in_progress() {
                 println!("Error: a {} is in progress — finish or abort it first.", op);
                 println!("  Capturing now would commit its intermediate state.");
-                return false;
+                return CommandOutcome::refused();
             }
             match forge_git::git_current_branch() {
                 Some(b) if b == trunk => {}
@@ -3020,23 +3153,27 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                         b, trunk
                     );
                     println!("  Work on a feature branch is already captured — commit it there.");
-                    return false;
+                    return CommandOutcome::refused();
                 }
                 None => {
                     println!(
                         "Error: HEAD is detached; capture needs to be on '{}'.",
                         trunk
                     );
-                    return false;
+                    return CommandOutcome::refused();
                 }
             }
             if forge_git::git_branch_exists(&branch) {
                 println!("Error: branch '{}' already exists", branch);
-                return false;
+                return CommandOutcome::refused();
             }
             if forge_git::git_is_worktree_clean() {
+                // Exit 0: nothing to capture because there is nothing wrong.
+                // The pathspec case below is the opposite — the caller named
+                // paths and none of them exist, which is a request that could
+                // not be honoured.
                 println!("Nothing to capture: {} is clean.", trunk);
-                return false;
+                return CommandOutcome::ok();
             }
 
             // Ignored files never appear here — `git status --porcelain` omits
@@ -3050,7 +3187,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             let captured = forge_git::git_dirty_paths_for(&pathspecs);
             if captured.is_empty() {
                 println!("Nothing to capture: no dirty path matches the given pathspecs.");
-                return false;
+                return CommandOutcome::refused();
             }
             let subject = message
                 .clone()
@@ -3068,16 +3205,16 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
                 println!("Commit subject: {}", subject);
                 println!("Nothing was changed.");
-                return false;
+                return CommandOutcome::ok();
             }
 
             if !forge_git::git_switch_new_branch(&branch) {
                 println!("Error: could not create branch '{}'", branch);
-                return false;
+                return CommandOutcome::failed();
             }
             // From here a failure must put HEAD back on trunk, or the caller is
             // left on a branch they did not ask to be on.
-            let restore = |why: &str| -> bool {
+            let restore = |why: &str| -> CommandOutcome {
                 println!("Error: {}", why);
                 if !forge_git::git_checkout(&trunk) {
                     println!(
@@ -3087,7 +3224,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 } else {
                     forge_git::git_delete_branch(&branch);
                 }
-                false
+                CommandOutcome::failed()
             };
             if !forge_git::git_add(&pathspecs) {
                 return restore("git add failed; nothing was committed");
@@ -3108,7 +3245,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     "Warning: work is committed on '{}' but the ledger rejected it: {}",
                     branch, e
                 );
-                return false;
+                return CommandOutcome::failed();
             }
             if let Some(f) = db.features.get_mut(&id) {
                 f.branch_sha = sha.clone();
@@ -3136,23 +3273,30 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 println!("  commit {}", &sha[..sha.len().min(8)]);
             }
             if push {
+                // A failed push does not fail the capture, for the reason
+                // `merge-feature` gives: the commit already exists on the
+                // branch, and that has to stay true whatever the network did.
+                // `capture` is asked to get the work off the trunk and onto a
+                // branch; pushing it is the part `fctl backup` is the retry
+                // for, and backup is the command that exits 1 when a push is
+                // the whole of the job.
                 if forge_git::git_push(&branch) {
                     println!("  pushed to origin/{}", branch);
                 } else {
                     println!("  push failed — the work is committed locally; retry with git push");
                 }
             }
-            true
+            CommandOutcome::changed()
         }
 
         Commands::AdhocStart { id, branch } => match db.adhoc_start(&id, &branch) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
@@ -3168,24 +3312,24 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     );
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::AdhocIntegrate { id, group } => match db.adhoc_integrate(&id, &group) {
             Ok(msg) => {
                 println!("{}", msg);
-                true
+                CommandOutcome::changed()
             }
             Err(e) => {
                 println!("Error: {}", e);
-                false
+                CommandOutcome::refused()
             }
         },
 
         // --- Tier 4: Auto loop ---
         Commands::Tick { allow_dirty } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "tick") {
-                return false;
+                return CommandOutcome::refused();
             }
             // Phase 1: Cleanup — remove worktrees for merged features
             let worktrees = forge_git::git_worktree_list();
@@ -3215,11 +3359,19 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 .cloned()
                 .collect();
 
+            // Folded rather than printed and forgotten, for the reason
+            // `sync-all` gives above: a tick whose gates could not run has not
+            // observed the reality the rest of the tick then selects against.
+            let mut synced = CommandOutcome::ok();
             if !ids.is_empty() {
                 println!("Syncing {} features...", ids.len());
                 for id in &ids {
-                    for msg in forge_workflow::sync_all_feature(db, id) {
+                    let report = forge_workflow::sync_all_feature(db, id);
+                    for msg in &report.messages {
                         println!("  {}", msg);
+                    }
+                    if !report.every_gate_ran() {
+                        synced = synced.then(CommandOutcome::failed());
                     }
                 }
             }
@@ -3288,23 +3440,33 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 // Phase 5: Compact — agent handles commit/push
                 println!("\nAgent: commit, push, then run `forgectl sync-all <id>`.");
             }
-            true
+            CommandOutcome::changed().then(synced)
         }
 
         Commands::AutoLoop { max, allow_dirty } => {
             let mut count = 0;
+            // Every tick's outcome, folded. Dropping them is what this loop
+            // used to do, and it cost more than a status: a tick records
+            // selections and sync results, so the loop reported "not dirty",
+            // `run` skipped the save, and a bounded auto-loop threw away
+            // everything all of its ticks had learned.
+            let mut so_far = CommandOutcome::ok();
             loop {
                 count += 1;
                 if max > 0 && count > max {
                     break;
                 }
                 println!("=== tick {} ===", count);
-                execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
+                let tick = execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
+                so_far = so_far.then(tick);
+                if auto_loop_stops_here(max, tick) {
+                    break;
+                }
                 if max == 0 {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                 }
             }
-            false
+            so_far
         }
 
         Commands::RetryStalled => {
@@ -3319,23 +3481,35 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 .collect();
             if stalled.is_empty() {
                 println!("No stalled features.");
-                return false;
+                return CommandOutcome::ok();
             }
+            let mut outcome = CommandOutcome::changed();
             for id in &stalled {
                 match forge_workflow::run_ci(db, id) {
                     Ok(msg) => println!("  {}", msg),
-                    Err(e) => println!("  {} error: {}", id, e),
+                    Err(e) => {
+                        // The other features' results are still worth saving,
+                        // so this stays dirty; what it stops doing is claiming
+                        // that every stalled feature was retried.
+                        eprintln!("  {} error: {}", id, e);
+                        outcome = outcome.then(CommandOutcome::failed().and_changed());
+                    }
                 }
             }
-            true
+            outcome
         }
 
         Commands::Remediate { id } => {
             let reasons = db.check_merge_ready(&id);
             if reasons.is_empty() {
                 println!("{}: already ready", id);
+                // `clear_remediation` removes the attempt counter, so this arm
+                // reports a dirty database rather than a clean one. It used to
+                // say "nothing to save" and the reset was thrown away with the
+                // process — the same discarded-result defect as everywhere
+                // else here, just pointing the other way.
                 db.clear_remediation(&id);
-                return false;
+                return CommandOutcome::changed();
             }
             let max_attempts = 3;
             let attempts = db.remediation_attempts(&id);
@@ -3344,7 +3518,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     "{}: max remediation attempts ({}) reached, needs human intervention",
                     id, max_attempts
                 );
-                return false;
+                return CommandOutcome::refused();
             }
             println!(
                 "{}: remediation attempt {}/{}",
@@ -3387,7 +3561,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 }
             }
             db.record_remediation(&id);
-            true
+            CommandOutcome::changed()
         }
 
         Commands::IdleWork => {
@@ -3398,7 +3572,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     let f = &db.features[id];
                     println!("  {} [{}] {}", id, f.status, f.problem);
                 }
-                return false;
+                return CommandOutcome::ok();
             }
 
             let open: Vec<(&String, &Feature)> = db
@@ -3408,7 +3582,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 .collect();
             if open.is_empty() {
                 println!("No open features.");
-                return false;
+                return CommandOutcome::ok();
             }
 
             let mut blockers: Vec<(&String, Vec<&String>)> = Vec::new();
@@ -3437,7 +3611,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     println!("  {} waiting on: {}", id, dep_names.join(", "));
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         // --- Tier 5: Audit ---
@@ -3450,7 +3624,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     println!("  {}", i);
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::AuditGroups => {
@@ -3462,7 +3636,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     println!("  {}", i);
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::AuditGates => {
@@ -3474,7 +3648,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     println!("  {}", i);
                 }
             }
-            false
+            CommandOutcome::ok()
         }
 
         Commands::SetCiCommand { command } => {
@@ -3486,7 +3660,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
             // database at all — the setting itself no longer lives there.
             let migrated = !db.ci_command.is_empty();
             db.ci_command.clear();
-            migrated
+            CommandOutcome::from_dirty(migrated)
         }
         Commands::ShowCiCommand => {
             let command = db.effective_ci_command().to_string();
@@ -3507,14 +3681,14 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     db.config()
                 )
             );
-            false
+            CommandOutcome::ok()
         }
         Commands::SetDefaultBranch { branch } => {
             let path = edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone());
             println!("Default branch set to {} in {}.", branch, path.display());
             let migrated = !db.default_branch.is_empty();
             db.default_branch.clear();
-            migrated
+            CommandOutcome::from_dirty(migrated)
         }
         Commands::ShowDefaultBranch => {
             let trunk = db.effective_default_branch().to_string();
@@ -3523,7 +3697,7 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                 "{}",
                 provenance(&TRUNK_KEY, &trunk, db.trunk_source(), db.config())
             );
-            false
+            CommandOutcome::ok()
         }
         Commands::ShowCapabilities => unreachable!("show-capabilities is handled by main"),
     }
@@ -3652,8 +3826,15 @@ fn tree_report(db: &Database) -> TreeReport {
     report
 }
 
-/// Render a report in whichever form was asked for, and exit with the answer.
-fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> ! {
+/// Render a report in whichever form was asked for, and hand back the answer.
+///
+/// This used to be `-> !` and end in `std::process::exit`, which is the one
+/// thing a command arm must not do: inside `fctl shell` it took the session
+/// down with it, so a `tree-status` typed mid-session ended the shell, skipped
+/// every line after it, and reported its own verdict as the session's — over
+/// the top of an earlier save that had failed and was the only thing the
+/// shell's exit code is supposed to answer for.
+fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> CommandOutcome {
     if json {
         let out = serde_json::json!({
             "applicable": report.not_applicable.is_none(),
@@ -3712,7 +3893,7 @@ fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> ! {
         }
         println!("Capture them with: fctl capture <id> [-- <paths>]");
     }
-    std::process::exit(report.exit_code())
+    CommandOutcome::with_code(report.exit_code())
 }
 
 /// Features whose declared touchpoints cover `path`.
@@ -3735,6 +3916,26 @@ fn features_claiming(db: &Database, path: &str) -> Vec<String> {
     ids
 }
 
+/// Whether `auto-loop` should stop after a tick that came back with `tick`.
+///
+/// A refusal means the tick did nothing, and the reason it gave — a dirty
+/// trunk, almost always — is one the next tick meets unchanged. For a bounded
+/// run that is the end of the story: it was asked for `max` ticks and there is
+/// nothing left for them to do, so it stops and reports the refusal.
+///
+/// `--max 0` is a different question. That is the daemon shape, and it is
+/// verbatim what `forge-supervisor` spawns by default: it was asked to keep
+/// going until something stops it, and a trunk somebody cleans a minute from
+/// now is precisely what the next tick should pick up. Breaking there turned a
+/// loop that used to wait out a dirty trunk into one that exits 6 immediately
+/// and takes its supervisor's whole restart budget down with it.
+///
+/// A tick that *failed* never stops the loop: one feature's gate erroring says
+/// nothing about the next tick, and the folded outcome still carries it.
+fn auto_loop_stops_here(max: u32, tick: CommandOutcome) -> bool {
+    max > 0 && tick.exit_code() == EXIT_REFUSED
+}
+
 /// Refuse to hand out new work on a dirty trunk, unless told not to care.
 /// Returns true when the caller should stop.
 fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
@@ -3746,17 +3947,22 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
         _ => return false,
     };
     let trunk = db.effective_default_branch();
-    println!(
+    // stderr, like every other refusal that carries a non-zero status. The
+    // caller that reads this is `workctl`, which builds its report of a failed
+    // forge subprocess out of stderr — with the refusal on stdout it had
+    // nothing there but the version banner, and duly reported
+    // "forge ensure-worktree failed: forgectl 0.1.0 (…) · by superfield.co".
+    eprintln!(
         "Refusing to {}: {} has {} uncommitted path(s).",
         what,
         trunk,
         dirt.len()
     );
-    println!(
+    eprintln!(
         "  Starting work on a dirty base strands those edits where no branch will carry them."
     );
-    println!("  Capture them first:  fctl capture <id>");
-    println!("  Or override:         fctl {} --allow-dirty", what);
+    eprintln!("  Capture them first:  fctl capture <id>");
+    eprintln!("  Or override:         fctl {} --allow-dirty", what);
     true
 }
 
@@ -3833,7 +4039,7 @@ fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> 
 
 /// The `fctl ci` group. Returns `false` in both arms: neither touches the
 /// plan, so there is nothing for the caller to save.
-fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
+fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcome {
     let root = forge_ci::log::log_root(db.config());
     match command {
         CiCommands::Grep { pattern, json } => {
@@ -3841,22 +4047,23 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                 Ok(report) => report,
                 Err(why) => {
                     eprintln!("Error: {}", why);
-                    std::process::exit(1);
+                    return CommandOutcome::failed();
                 }
             };
-            if json {
-                print_json(&grep_json(&root, &pattern, &report));
+            let rendered = if json {
+                print_json(&grep_json(&root, &pattern, &report))
             } else {
                 for line in grep_lines(&root, &pattern, &report) {
                     println!("{}", line);
                 }
-            }
+                CommandOutcome::ok()
+            };
             // A search that could not open a partition is not an empty search,
             // and a script has no other way to tell the two apart.
             if !report.unreadable.is_empty() {
-                std::process::exit(1);
+                return CommandOutcome::failed();
             }
-            false
+            rendered
         }
 
         CiCommands::Prune { dry_run } => {
@@ -3865,6 +4072,7 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                     for line in report.lines() {
                         println!("{}", line);
                     }
+                    CommandOutcome::ok()
                 }
                 // The report travels with the failure: this command deletes
                 // directories oldest first, so what it managed before it
@@ -3874,18 +4082,29 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> bool {
                     for line in failure.lines() {
                         println!("{}", line);
                     }
-                    std::process::exit(1);
+                    CommandOutcome::failed()
                 }
             }
-            false
         }
     }
 }
 
-fn print_json(value: &serde_json::Value) {
+/// Render `value` on stdout, reporting whether it got there.
+///
+/// The failure goes to stderr and the status, not to stdout: `--json` output
+/// is redirected into a file or piped into a parser, and an `Error:` line
+/// where the JSON should be, behind a zero exit, is a truncated document the
+/// caller has no way to notice. Same shape, and same fix, as `export`.
+fn print_json(value: &serde_json::Value) -> CommandOutcome {
     match serde_json::to_string_pretty(value) {
-        Ok(text) => println!("{}", text),
-        Err(e) => println!("Error: {}", e),
+        Ok(text) => {
+            println!("{}", text);
+            CommandOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("Failed to render JSON: {}", e);
+            CommandOutcome::failed()
+        }
     }
 }
 
@@ -4256,8 +4475,15 @@ fn run_shell(
                             println!("{}", msg);
                             continue;
                         }
-                        let dirty = execute_command(db, cli.command, agent, now_secs());
-                        if dirty {
+                        let outcome = execute_command(db, cli.command, agent, now_secs());
+                        // A refusal inside the shell is reported on the line
+                        // that caused it and nowhere else. The session's exit
+                        // code answers one question — "is anything still only
+                        // in memory?" — and folding "and by the way, four
+                        // commands ago one was refused" into that number would
+                        // make a scripted caller retry a session in which
+                        // nothing was lost.
+                        if outcome.is_dirty() {
                             match db.save(db_path) {
                                 Ok(()) => unsaved = 0,
                                 Err(e) => {
@@ -4499,7 +4725,10 @@ pub fn run() {
                 dirty: Vec::new(),
                 not_applicable: Some(NotApplicable::NoDatabase),
             };
-            print_tree_report(&report, *porcelain, *json);
+            // The one place that still exits from inside: this runs before
+            // the database is loaded, so there is no dispatch to hand an
+            // outcome back to and nothing in memory that an exit could lose.
+            std::process::exit(print_tree_report(&report, *porcelain, *json).exit_code());
         }
     }
     if !forge_core::plan::is_managed(&db_path) {
@@ -4533,8 +4762,8 @@ pub fn run() {
         // Computed once here rather than re-read per command: every arm in
         // one dispatch should agree on who's asking and what time it is.
         let now = now_secs();
-        let dirty = execute_command(&mut db, cli.command, agent.as_deref(), now);
-        if dirty {
+        let outcome = execute_command(&mut db, cli.command, agent.as_deref(), now);
+        if outcome.is_dirty() {
             // The command reported what it did; this says whether any of it
             // survived the process. Exiting rather than falling off the end is
             // the entire point — the mutation is in memory only, and the
@@ -4543,6 +4772,14 @@ pub fn run() {
                 eprintln!("Failed to save: {}", e);
                 std::process::exit(db.last_save_outcome().failure_exit_code());
             }
+        }
+        // Reported after the save and not instead of it: an operation can both
+        // fail and leave work worth keeping, and losing that work would be the
+        // worse of the two outcomes. Only once it is on disk does the process
+        // say that what the caller asked for did not happen — until now it said
+        // nothing at all, and every caller read the silence as success.
+        if !outcome.succeeded() {
+            std::process::exit(outcome.exit_code());
         }
     }
 }
@@ -4917,7 +5154,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(db.features["a"].acceptance_criteria.len(), 2);
         assert_eq!(
@@ -4937,7 +5175,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
     }
 
@@ -4953,7 +5192,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(db.features["a"].test_plan, vec!["unit, then integration"]);
     }
@@ -4973,7 +5213,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert!(db.features["b"].dependencies.is_empty());
     }
@@ -4992,7 +5233,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Qa);
     }
@@ -5021,7 +5263,8 @@ mod tests {
                 },
                 None,
                 0,
-            );
+            )
+            .is_dirty();
             assert!(!dirty, "{:?} must be rejected", status);
             assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
         }
@@ -5048,7 +5291,8 @@ mod tests {
                 },
                 None,
                 0,
-            );
+            )
+            .is_dirty();
             assert!(dirty, "wontfix from {:?} should be accepted", status);
             assert_eq!(db.features["a"].status, FeatureStatus::Wontfix);
         }
@@ -5058,7 +5302,7 @@ mod tests {
     fn cmd_set_branch_resets_draft() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::SetBranch {
                 id: "a".to_string(),
@@ -5077,7 +5321,7 @@ mod tests {
         a.ci_checks_green = true;
         a.ci_tests_executed = 5;
         db.add_feature(a);
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::SetCi {
                 id: "a".to_string(),
@@ -5113,7 +5357,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert!(!db.features.contains_key("a"));
     }
@@ -5133,7 +5378,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert!(db.groups["p1"].children.is_empty());
     }
@@ -5151,7 +5397,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert!(db.groups["r1"]
             .children
@@ -5175,7 +5422,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert!(!db.groups["r1"]
             .children
@@ -5187,7 +5435,7 @@ mod tests {
     fn cmd_set_parallel_safe() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::SetParallelSafe {
                 id: "a".to_string(),
@@ -5203,7 +5451,7 @@ mod tests {
     fn cmd_set_kind() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::SetKind {
                 id: "a".to_string(),
@@ -5236,7 +5484,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
 
         assert!(dirty);
         assert_eq!(db.features["a"].problem, corrected);
@@ -5263,7 +5512,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
         assert_eq!(
             db.features["a"].problem, "problem a",
@@ -5287,7 +5537,8 @@ mod tests {
                 },
                 None,
                 0,
-            );
+            )
+            .is_dirty();
             assert!(!dirty, "a blank problem {:?} was accepted", blank);
             assert_eq!(
                 db.features["a"].problem, "problem a",
@@ -5313,7 +5564,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(
             db.features["a"].problem,
@@ -5346,7 +5598,8 @@ mod tests {
                 },
                 None,
                 0,
-            );
+            )
+            .is_dirty();
             assert!(!dirty, "a blank problem {:?} was accepted", blank);
             assert!(
                 !db.features.contains_key("a"),
@@ -5374,7 +5627,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty, "a blank capture message was accepted");
         assert!(
             db.features.is_empty(),
@@ -5485,7 +5739,7 @@ mod tests {
     fn cmd_set_spec_quality() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::SetSpecQuality {
                 id: "a".to_string(),
@@ -5495,7 +5749,7 @@ mod tests {
             0,
         );
         assert_eq!(db.features["a"].spec_quality.as_deref(), Some("complete"));
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::SetSpecQuality {
                 id: "a".to_string(),
@@ -5536,14 +5790,14 @@ mod tests {
         let (mut db, root) = db_in(&repo);
 
         in_dir(&repo, || {
-            execute_command(
+            let _ = execute_command(
                 &mut db,
                 Commands::SetDefaultBranch {
                     branch: "master".to_string(),
                 },
                 None,
                 0,
-            )
+            );
         });
 
         assert_eq!(
@@ -5574,14 +5828,14 @@ mod tests {
         let (mut db, root) = db_in(&repo);
 
         in_dir(&repo, || {
-            execute_command(
+            let _ = execute_command(
                 &mut db,
                 Commands::SetCiCommand {
                     command: "docker run --rm -v .:/w -w /w myimage ci.sh".to_string(),
                 },
                 None,
                 0,
-            )
+            );
         });
 
         assert_eq!(db.ci_command, "");
@@ -5614,6 +5868,7 @@ mod tests {
                 None,
                 0,
             )
+            .is_dirty()
         });
         assert!(dirty, "the store has a stale copy to clear, so it is dirty");
         assert_eq!(db.default_branch, "");
@@ -5630,6 +5885,7 @@ mod tests {
                 None,
                 0,
             )
+            .is_dirty()
         });
         assert!(!dirty, "nothing in the store changed, so nothing to save");
 
@@ -5688,7 +5944,7 @@ mod tests {
     #[test]
     fn cmd_add_feature_rejects_duplicate() {
         let mut db = Database::new();
-        execute_command(
+        let _ = execute_command(
             &mut db,
             Commands::AddFeature {
                 id: "a".to_string(),
@@ -5723,7 +5979,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
     }
 
@@ -5740,7 +5997,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty);
     }
 
@@ -5798,7 +6056,8 @@ mod tests {
             },
             Some("agent-1"),
             1_000,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert_eq!(db.features["a"].claimed_at, Some(1_000));
@@ -5821,7 +6080,8 @@ mod tests {
             },
             Some("agent-1"),
             1_000,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(
             db.features["a"].claimed_by.as_deref(),
@@ -5847,7 +6107,8 @@ mod tests {
             },
             Some("agent-1"),
             1_000,
-        );
+        )
+        .is_dirty();
         assert!(!dirty, "a plain select must stay a pure read");
         assert!(db.features["a"].claimed_by.is_none());
         assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
@@ -5875,7 +6136,8 @@ mod tests {
             },
             Some("agent-1"),
             1_000,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert!(
@@ -5895,7 +6157,7 @@ mod tests {
             Commands::SelectNext { claim, .. } => assert!(*claim),
             other => panic!("wrong command: {}", command_name(other)),
         }
-        let dirty = execute_command(&mut db, cli.command, Some("agent-1"), 1_000);
+        let dirty = execute_command(&mut db, cli.command, Some("agent-1"), 1_000).is_dirty();
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
@@ -5929,7 +6191,7 @@ mod tests {
         f.bumped_now = true;
         db.add_feature(f);
 
-        execute_command(&mut db, Commands::Tick { allow_dirty: true }, None, 1_000);
+        let _ = execute_command(&mut db, Commands::Tick { allow_dirty: true }, None, 1_000);
 
         assert!(db.select_history.iter().any(|r| r.feature_id == "a"),
             "tick must treat an unset $FORGECTL_AGENT as the same caller that already holds the claim");
@@ -7100,7 +7362,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty, "add-feature must ask to be saved");
         db.save(&store).unwrap();
 
@@ -7142,7 +7405,8 @@ mod tests {
                 },
                 None,
                 0,
-            );
+            )
+            .is_dirty();
             assert!(!dirty, "'{hostile}' must not ask to be saved");
             assert!(
                 db.features.is_empty(),
@@ -7168,7 +7432,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(dirty);
         assert!(db.features.contains_key("plan-file-format"));
     }
@@ -7189,7 +7454,8 @@ mod tests {
             },
             None,
             0,
-        );
+        )
+        .is_dirty();
         assert!(!dirty, "a hostile group id must not ask to be saved");
         assert!(db.groups.is_empty());
     }
@@ -7223,7 +7489,7 @@ mod tests {
         let before = forge_core::plan::git::spawn_count();
         let mut db =
             Database::load_with_config(&store, forge_core::config::Config::default()).unwrap();
-        let dirty = execute_command(&mut db, Commands::StatusSummary, None, 0);
+        let dirty = execute_command(&mut db, Commands::StatusSummary, None, 0).is_dirty();
         assert!(!dirty, "a status summary must not ask to be saved");
         assert_eq!(
             forge_core::plan::git::spawn_count(),
@@ -7281,6 +7547,7 @@ mod tests {
                 None,
                 0,
             )
+            .is_dirty()
         });
 
         assert!(dirty);
@@ -7313,6 +7580,7 @@ mod tests {
                 None,
                 0,
             )
+            .is_dirty()
         });
 
         assert!(dirty);
@@ -7350,6 +7618,7 @@ mod tests {
                 None,
                 0,
             )
+            .is_dirty()
         });
 
         assert!(dirty);
@@ -7387,6 +7656,7 @@ mod tests {
                 None,
                 0,
             )
+            .is_dirty()
         });
 
         assert!(dirty, "the local merge must still count as a change");
@@ -7576,5 +7846,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `--max 0` is the daemon, and the supervisor's default vendor. A refusal
+    /// it can wait out — a dirty trunk somebody is about to capture — must not
+    /// end it: exiting 6 there took the supervisor's whole restart budget with
+    /// it and reported a self-healing condition as a crash a minute later.
+    #[test]
+    fn an_unbounded_auto_loop_waits_out_a_refusal_that_a_bounded_one_reports() {
+        assert!(
+            !auto_loop_stops_here(0, CommandOutcome::refused()),
+            "the daemon has to still be there when the trunk is cleaned"
+        );
+        assert!(
+            auto_loop_stops_here(1, CommandOutcome::refused()),
+            "a bounded run was asked for N ticks and has nothing left to do"
+        );
+        assert!(
+            !auto_loop_stops_here(5, CommandOutcome::ok()),
+            "a tick that worked never stops the loop"
+        );
+        // A failing gate on one feature says nothing about the next tick. The
+        // fold still carries it out to the exit status.
+        assert!(!auto_loop_stops_here(5, CommandOutcome::failed()));
+        assert!(!auto_loop_stops_here(0, CommandOutcome::failed()));
     }
 }

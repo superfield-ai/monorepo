@@ -14,6 +14,7 @@
 //! charged against the *root* execution) and an optional model-judged
 //! spin-check, not structural recursion limits.
 
+use forge_core::exit::EXIT_FAILED;
 use forge_core::{Database, HaltReason, Spend};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,19 +23,44 @@ use crate::redact_secrets;
 
 /// A hard failure that aborts the run. `CouldNotAdvance` is distinguished
 /// from everything else because it means a step's reply simply didn't fit
-/// what that step expects (bad JSON, etc.) — the DB was saved but nothing new
-/// happened, as opposed to `Other` (vendor spawn failure, timeout, unknown
-/// vendor/flow, a halted nested reference) where the run genuinely broke.
+/// what that step expects (bad JSON, etc.) — the execution's record is on disk
+/// and nothing new happened, as opposed to `Other` (vendor spawn failure,
+/// timeout, unknown vendor/flow, a halted nested reference) where the run
+/// genuinely broke.
+///
+/// `NotSaved` is neither: the run itself did what it was told and the *record*
+/// of it did not reach the disk. It is separate because it is the only one a
+/// caller can do something about by simply trying again, and because the
+/// engine used to have no way to say it at all — every `db.save` in here was
+/// `let _ =`, so a lost halt, a lost advance and a clean step were the same
+/// event to everyone upstream.
 #[derive(Debug)]
 pub enum RunError {
     CouldNotAdvance(String),
+    NotSaved { message: String, code: i32 },
     Other(String),
+}
+
+impl RunError {
+    /// The exit status a process owes after this error.
+    ///
+    /// A lost save keeps the code [`forge_core::plan::SaveOutcome`] chose for
+    /// it, so "retry, it will work" and "retrying changes nothing" survive the
+    /// trip up through the flow engine instead of collapsing into 1.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            RunError::NotSaved { code, .. } => *code,
+            RunError::CouldNotAdvance(_) | RunError::Other(_) => EXIT_FAILED,
+        }
+    }
 }
 
 impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RunError::CouldNotAdvance(msg) | RunError::Other(msg) => write!(f, "{}", msg),
+            RunError::CouldNotAdvance(msg)
+            | RunError::Other(msg)
+            | RunError::NotSaved { message: msg, .. } => write!(f, "{}", msg),
         }
     }
 }
@@ -143,7 +169,22 @@ fn run_flow_to_completion_at_depth(
         if let Err(e) = db.flow_check_budget(root_exec_id) {
             println!("[{}] halted: {}", exec_id, e);
             db.flow_set_halted(exec_id, HaltReason::BudgetExhausted);
-            let _ = db.save(db_path);
+            // The halt marker is the only record that the budget stopped this
+            // run. Discarding the save left the execution looking merely
+            // paused, so the next `flow auto` picked it straight back up and
+            // spent past a budget it had already exhausted.
+            if let Err(save) = db.save(db_path) {
+                return Err(RunError::NotSaved {
+                    message: format!(
+                        "[{}] halted on budget, but the halt did not reach {}: {}. \
+                         Until it does, resuming this execution will spend past its budget.",
+                        exec_id,
+                        db_path.display(),
+                        save
+                    ),
+                    code: db.last_save_outcome().failure_exit_code(),
+                });
+            }
             break;
         }
         steps += 1;
@@ -182,12 +223,25 @@ fn run_flow_to_completion_at_depth(
         // Even on a vendor error or a timeout: the container may still have
         // committed before it died, and those objects only exist in its own
         // scratch store until they are fetched out of it.
-        crate::import_after_sandboxed_run(&invoke_opts);
+        let imported = crate::import_after_sandboxed_run(&invoke_opts);
         let run = run
             .map_err(|e| RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, e, exec_id, vendor_id)))?;
         if run.timed_out {
             return Err(RunError::Other(format!("[{}] vendor timed out after {}s and was killed. Resume with `workctl flow auto {} --vendor {}`", exec_id, cfg.timeout, exec_id, vendor_id)));
         }
+        // Checked after the vendor's own verdict, because a vendor that died
+        // explains an import that found nothing usable. On its own, though, a
+        // refused import ends the run: the commits the agent made are in a
+        // scratch directory the next sandboxed run rebuilds over the top of,
+        // the worktree does not contain them, and every step after this one
+        // would be prompted against work that is not there.
+        imported.map_err(|e| {
+            RunError::Other(format!(
+                "[{}] the sandbox's work did not come back: {}. Nothing after this step \
+                 would have seen it.",
+                exec_id, e
+            ))
+        })?;
 
         let redact_names = db.sandbox.env.clone();
         let reply = redact_secrets(&run.reply, &redact_names);
@@ -214,12 +268,42 @@ fn run_flow_to_completion_at_depth(
         }
 
         if let Err(e) = db.flow_advance(exec_id, &reply) {
-            let _ = db.save(db_path);
+            // The step did not advance, but the spend it cost was recorded a
+            // few lines above and has to survive. Saying "could not advance"
+            // while that record is still only in memory is the claim this
+            // arm's own documentation makes and could not back.
+            if let Err(save) = db.save(db_path) {
+                return Err(RunError::NotSaved {
+                    message: format!(
+                        "[{}] could not advance: {} — and the spend it cost did not reach {}: {}",
+                        exec_id,
+                        e,
+                        db_path.display(),
+                        save
+                    ),
+                    code: db.last_save_outcome().failure_exit_code(),
+                });
+            }
             return Err(RunError::CouldNotAdvance(format!(
                 "[{}] could not advance: {}. The vendor's reply may not match what the step expects \
                  (e.g. non-JSON for an `expect: json` step). Inspect it with --verbose.", exec_id, e)));
         }
-        let _ = db.save(db_path);
+        // Every step is paid for whether or not its record survives, so a save
+        // that failed here ends the run rather than buying the next step on
+        // top of a transcript nobody can resume from.
+        if let Err(save) = db.save(db_path) {
+            return Err(RunError::NotSaved {
+                message: format!(
+                    "[{}] step {} ran, but its result did not reach {}: {}. \
+                     Re-running this execution would repeat the step and pay for it twice.",
+                    exec_id,
+                    steps,
+                    db_path.display(),
+                    save
+                ),
+                code: db.last_save_outcome().failure_exit_code(),
+            });
+        }
 
         // Only judge a still-running execution. Checking after the advance
         // that finishes it would ask the judge to read a now-static,
@@ -231,7 +315,7 @@ fn run_flow_to_completion_at_depth(
             .map(|e| !e.state.done)
             .unwrap_or(false);
         if still_running {
-            maybe_spin_check(db, db_path, exec_id, cfg);
+            maybe_spin_check(db, db_path, exec_id, cfg)?;
         }
     }
     Ok(())
@@ -391,28 +475,42 @@ fn interpolate_target(prompt: &str, target: Option<&TargetContext>) -> Result<St
 /// A model-judged, deliberately soft signal — not a structural check. Reuses
 /// the ordinary vendor mechanism: the judge can be an LLM, a cheap
 /// classifier, or any other registered vendor. A broken/unreachable judge
-/// must not be able to kill otherwise-healthy work, so any failure here just
-/// logs and continues.
-fn maybe_spin_check(db: &mut Database, db_path: &Path, exec_id: &str, cfg: &RunConfig) {
+/// must not be able to kill otherwise-healthy work, so any failure of the
+/// *judge* just logs and returns `Ok`.
+///
+/// The one thing it does report is a halt it could not write down. That is not
+/// the judge failing softly, it is this function having decided to stop the
+/// run and then not managing to record the decision — and an unrecorded halt
+/// is picked straight back up by the next `flow auto`.
+/// `pub(crate)` for the test beside it: the one thing this function reports is
+/// a halt it could not write down, and the only way to reach that from
+/// `run_flow_to_completion` is a store that accepts the step save and then
+/// refuses the halt save a moment later.
+pub(crate) fn maybe_spin_check(
+    db: &mut Database,
+    db_path: &Path,
+    exec_id: &str,
+    cfg: &RunConfig,
+) -> Result<(), RunError> {
     let Some(exec) = db.flow_executions.get(exec_id) else {
-        return;
+        return Ok(());
     };
     let Some(spin) = exec.spin_check.clone() else {
-        return;
+        return Ok(());
     };
     if spin.every_n_steps == 0 {
-        return;
+        return Ok(());
     }
     let done_steps = exec.state.executed.len() as u32;
     if done_steps == 0 || !done_steps.is_multiple_of(spin.every_n_steps) {
-        return;
+        return Ok(());
     }
     let Some(vendor) = db.vendor_get(&spin.vendor_id).cloned() else {
         println!(
             "[{}] spin-check vendor {} not found; skipping check",
             exec_id, spin.vendor_id
         );
-        return;
+        return Ok(());
     };
 
     let window_start = exec.state.executed.len().saturating_sub(5);
@@ -438,11 +536,11 @@ fn maybe_spin_check(db: &mut Database, db_path: &Path, exec_id: &str, cfg: &RunC
         Ok(run) if !run.timed_out => run,
         Ok(_) => {
             println!("[{}] spin-check vendor timed out; continuing", exec_id);
-            return;
+            return Ok(());
         }
         Err(e) => {
             println!("[{}] spin-check vendor error ({}); continuing", exec_id, e);
-            return;
+            return Ok(());
         }
     };
     let Ok(verdict) = serde_json::from_str::<serde_json::Value>(run.reply.trim()) else {
@@ -450,7 +548,7 @@ fn maybe_spin_check(db: &mut Database, db_path: &Path, exec_id: &str, cfg: &RunC
             "[{}] spin-check reply was not valid JSON; continuing",
             exec_id
         );
-        return;
+        return Ok(());
     };
     let progressing = verdict
         .get("progressing")
@@ -464,6 +562,18 @@ fn maybe_spin_check(db: &mut Database, db_path: &Path, exec_id: &str, cfg: &RunC
             .to_string();
         println!("[{}] halted by spin-check: {}", exec_id, reason);
         db.flow_set_halted(exec_id, HaltReason::JudgedStalled { reason });
-        let _ = db.save(db_path);
+        if let Err(save) = db.save(db_path) {
+            return Err(RunError::NotSaved {
+                message: format!(
+                    "[{}] halted by the spin-check, but the halt did not reach {}: {}. \
+                     Until it does, the next run resumes an execution already judged stuck.",
+                    exec_id,
+                    db_path.display(),
+                    save
+                ),
+                code: db.last_save_outcome().failure_exit_code(),
+            });
+        }
     }
+    Ok(())
 }

@@ -396,6 +396,38 @@ forgectl [--db <path>] shell
 
 Loads the DB on startup, then presents a REPL. Each line is parsed as a command. The DB is saved after every mutating command. Type `help` for available commands, `exit` or `quit` to quit.
 
+### Exit codes
+
+Both binaries are driven by other programs far more often than by a human — `workctl` shells out to `fctl` across six subprocess boundaries, the supervisor restarts a loop on what it thinks it sees, and the plugin's command files and hooks branch on what they get back. For all of them the exit status *is* the report; nobody parses prose. The table is defined once, in `forge_core::exit`, so `fctl` and `workctl` cannot come to mean different things by a number.
+
+| Code | Meaning |
+|---|---|
+| `0` | The command did what it was asked, **or** answered the question it was asked — including when the answer is "no". |
+| `1` | The operation was attempted and failed unexpectedly: git refused, a subprocess died, a file would not open. Also `check-clean`/`tree-status` on a dirty trunk, and `backup` when the push did not land. |
+| `2` | The tool could not start: unparseable arguments, `FORGECTL_CAPS`, or configuration. Nothing was read and nothing was written. |
+| `3` | The caller does not hold the capability the command needs. Checked before the store is touched. |
+| `4` | The work happened in memory and the store **refused** the write. Running the same command again is the fix. |
+| `5` | The work happened in memory and the write **failed**. Running it again will not help. |
+| `6` | The command started, checked, and **correctly refused**. A precondition was not met and nothing was done. |
+| `128` | The question does not apply here: no plan store, or not a git repository. |
+
+Three lines separate the codes that are easy to confuse:
+
+- **Refused (6) versus failed (1).** 6 says the tool is fine, the world is fine, and the answer is no: the feature is not merge-ready, the id is not in the plan, the trunk has uncommitted work. 1 says something went wrong that neither the tool nor the caller predicted. Scripts want the split because 6 is a normal branch in a workflow and 1 is an incident.
+- **Refused (6) versus could-not-start (2, 3).** 2 and 3 fire before the command runs, so they say nothing about the plan. 6 is a verdict about the plan. An argument the *command* validates rather than clap — `archive-status --month bogus`, a risk outside 1-10, an unknown `--completion` — is 6 for the same reason: the process started and the store loaded, and then the command looked at what it was handed and said no.
+- **Refused (6) versus a negative answer (0).** A command whose job is to *do* something exits non-zero when it did not do it — `merge-feature`, `capture`, `ensure-worktree`, `set-*`, `bump`. A command whose job is to *answer* something exits 0 when it answered, however unwelcome the answer — `check-merge-ready`, `check-group-complete`, `validate-feature`, `audit-*`, `show-*`, `list-*`. Naming an entity the plan does not contain is the one case where an inspection command still refuses, because then it did not answer: there was nothing to look at.
+
+Two deliberate asymmetries, both long-standing:
+
+- A push that fails **after** the work already landed locally is exit 0 for the command that landed it: `merge-feature` (the merge happened, and it has to stay happened regardless of network state) and `capture --push` (the commit is on the branch either way). It is exit 1 for `backup`, whose entire job is the push. `fctl backup` is the retry for all three.
+- `check-clean` and `tree-status` predate this table and keep the numbers their callers already match on (1 for a dirty trunk, 128 for "not forge-managed"). `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches 1 exactly and blocks the session on it. Both answer 128 for all three states in which the question does not apply — not a git repository, a linked worktree, or a HEAD that is not on the trunk — because "clean" and "never looked" are the two answers a caller must never confuse. `check-clean` used to print `<trunk> is clean.` and exit 0 for every one of them.
+
+**A refusal is not a crash, and a supervisor must not treat it as one.** `forge-supervisor` restarts a vendor that failed, with exponential backoff, up to `--max-restarts`. Restarting a vendor that *refused* spends that budget on a condition re-running cannot change, and then reports it as "Forge failed N times in a row" — so 6 ends the supervision instead, and `workctl run` hands the code straight back. The loop that is meant to outlive the condition is the vendor's own: `fctl auto-loop --max 0` — the supervisor's default argv, and the daemon shape — keeps ticking through a refusal rather than exiting on it, because a trunk somebody cleans a minute from now is exactly what the next tick should pick up. A *bounded* `auto-loop --max N` stops and reports: it was asked for N ticks and a refusal means there is nothing left for them to do.
+
+**`sync-all` and `sync-all-features` report a gate that could not run**, the way their single-gate siblings (`sync-branch`, `run-ci`, `sync-review`) always have. A gate that *ran* and said no — CI red, a review fail, a branch that does not exist yet — is exit 0: that is the answer, and it is now on the feature. The difference is load-bearing rather than tidy: `workctl`'s loop shells out to `sync-all` and refuses to merge a feature whose refresh did not happen, since `check-merge-ready` would otherwise be answering from state the harness already knows is stale.
+
+Anything a command changed is saved **before** the process reports a failure, never instead of it: an operation can both fail and leave work worth keeping, and losing that work is the worse of the two outcomes. `fctl shell` is the exception to reporting at all — a refusal inside the session is printed on the line that caused it, and the session's own exit code answers one question only, "is anything still in memory that never reached the disk?"
+
 ## Commands
 
 ### Capabilities
@@ -539,7 +571,7 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `capture <id> [-m msg] [--push] [--dry-run] [-- <paths>]` | yes | Commit trunk's working tree onto a new branch, register it as an adhoc feature, leave trunk clean |
 | `check-clean` | no | Report uncommitted trunk paths, attributed to the features whose touchpoints cover them |
 
-`select-next`, `select-batch`, `ensure-worktree`, `tick` and `auto-loop` refuse to hand out work while trunk is dirty, naming `capture` as the way out; `--allow-dirty` overrides. The guard fires only in the main checkout with HEAD on the configured trunk — a dirty *feature* worktree is work in progress, not a problem.
+`select-next`, `select-batch`, `ensure-worktree`, `tick` and `auto-loop` refuse to hand out work while trunk is dirty, naming `capture` as the way out; `--allow-dirty` overrides. The refusal goes to **stderr** and exits 6, like every other refusal that carries a status: `workctl` builds its account of a failed forge subprocess out of stderr, and with the refusal on stdout the only thing there was the version banner — which duly became the harness's explanation of why `ensure-worktree` failed. The guard fires only in the main checkout with HEAD on the configured trunk — a dirty *feature* worktree is work in progress, not a problem.
 
 `capture` runs `git add`, which makes it the most destructive thing forgectl does, so every refusal path returns before anything is staged or switched: clean tree, HEAD off trunk, linked worktree, in-progress merge/rebase/revert/cherry-pick, existing feature id or branch, or pathspecs matching nothing. Ignored files never reach the commit.
 
@@ -1208,6 +1240,8 @@ Backoff starts at `initial_backoff_secs` and doubles per restart, capped at `max
 **A live PID is not on its own proof of identity.** The OS reuses PIDs, and on a long-running host a stale record's PID can end up pointing at some unrelated process. Before signaling, `process_matches` checks the live process's current start time against what was recorded — a mismatch means "alive, but not the process we tracked," and both `status` and `stop` refuse to treat it as the real supervisor/vendor rather than silently signaling whatever now holds that number. A record with no start time (written before this check existed, or from a host where `ps` was unavailable) falls back to the plain aliveness check, since there is nothing to verify against.
 
 Because SIGTERM kills the supervisor without unwinding, a stopped supervisor leaves its PID file behind. `status` detects that the recorded process is gone (or no longer matches) and removes the stale file.
+
+**A refusal is not a crash.** `wait_for` reads exit 6 ([`forge_core::exit::EXIT_REFUSED`]) as `RunOutcome::Refused` rather than `Failed`, and `run` returns `SupervisorOutcome::Refused` from it without spending a restart. The vendor did not break — it checked a precondition, said no, and will say the same to every restart until something outside the process changes — so backing off five times and then reporting "Forge failed 6 times in a row" turns a self-healing condition into a permanent stop. `workctl run` hands the code straight back. Waiting the condition out is the vendor's own job: `fctl auto-loop --max 0`, the default argv here, keeps ticking through a refusal.
 
 ### Resource limits
 
