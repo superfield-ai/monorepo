@@ -147,7 +147,11 @@ function renderRail(d) {
     .map(
       (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
       <div class="ticks">${g.kids
-        .map((k) => `<span class="tick st-${stateOf(d.features[k])}${d.features[k].status === "Wontfix" ? " wontfix" : ""}" title="${esc(k)} — ${LABEL[d.features[k].status]}"></span>`)
+        .map((k) => {
+          const f = d.features[k];
+          return `<button class="tick st-${stateOf(f)}${f.status === "Wontfix" ? " wontfix" : ""}" data-open="${esc(k)}"
+            title="${esc(k)} — ${LABEL[f.status]} — open detail"></button>`;
+        })
         .join("")}</div>
       <div class="cl">${esc(shortName(g))}</div></div>`,
     )
@@ -726,6 +730,7 @@ function wireOpeners(root) {
     openDetail(el.dataset.open ?? el.dataset.id);
   });
 }
+wireOpeners($("rail"));
 wireOpeners($("groups"));
 wireOpeners($("ci-jobs"));
 wireOpeners($("act-list"));
