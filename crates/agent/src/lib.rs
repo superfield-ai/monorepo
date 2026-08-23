@@ -804,7 +804,7 @@ mod tests {
     /// wherever the harness was invoked.
     #[test]
     fn cwd_decides_which_directory_the_agent_acts_in() {
-        let dir = std::env::temp_dir().join("forge-agent-cwd-test");
+        let dir = std::env::temp_dir().join(format!("forge-agent-cwd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let v = vendor("pwd", &[], PromptDelivery::Stdin, VendorOutput::Text);

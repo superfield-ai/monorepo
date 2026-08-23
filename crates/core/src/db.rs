@@ -1613,6 +1613,7 @@ impl Database {
 mod tests {
     use super::*;
     use crate::model::FeatureKind;
+    use crate::plan::test_support::scratch_name;
 
     fn make_feature(id: &str) -> Feature {
         Feature {
@@ -2132,7 +2133,7 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip() {
-        let dir = std::env::temp_dir().join("forgectl-test");
+        let dir = std::env::temp_dir().join(scratch_name("forgectl-test"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -2197,7 +2198,7 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip_after_json_flow_step() {
-        let dir = std::env::temp_dir().join("forgectl-test-json-flow");
+        let dir = std::env::temp_dir().join(scratch_name("forgectl-test-json-flow"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -2453,7 +2454,7 @@ mod tests {
 
     #[test]
     fn flow_record_feedback_round_trips_through_persistence() {
-        let dir = std::env::temp_dir().join("forgectl-test-feedback-roundtrip");
+        let dir = std::env::temp_dir().join(scratch_name("forgectl-test-feedback-roundtrip"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -2633,7 +2634,7 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip_with_a_pending_draft_alongside_a_live_version() {
-        let dir = std::env::temp_dir().join("forgectl-test-draft-roundtrip");
+        let dir = std::env::temp_dir().join(scratch_name("forgectl-test-draft-roundtrip"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");
@@ -2683,7 +2684,7 @@ mod tests {
 
     #[test]
     fn default_branch_override_survives_persistence() {
-        let dir = std::env::temp_dir().join("forgectl-default-branch-test");
+        let dir = std::env::temp_dir().join(scratch_name("forgectl-default-branch-test"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("plan");

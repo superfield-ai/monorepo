@@ -421,7 +421,10 @@ mod tests {
     #[test]
     fn vendor_that_recovers_stops_restarting() {
         // Fails once, then succeeds, using a marker file to carry state across runs.
-        let marker = std::env::temp_dir().join("forge-supervisor-recover-test");
+        let marker = std::env::temp_dir().join(format!(
+            "forge-supervisor-recover-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&marker);
         let script = format!(
             "if [ -f {m} ]; then exit 0; else touch {m}; exit 1; fi",
@@ -470,7 +473,10 @@ mod tests {
     /// before fixing it, not assumed from reading the code.
     #[test]
     fn timeout_kill_reaps_a_grandchild_the_vendor_backgrounded() {
-        let marker = std::env::temp_dir().join("forge-supervisor-grandchild-test.pid");
+        let marker = std::env::temp_dir().join(format!(
+            "forge-supervisor-grandchild-test-{}.pid",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&marker);
         // The vendor backgrounds a long-lived grandchild, records its pid,
         // then hangs itself — hanging is what triggers the timeout kill.

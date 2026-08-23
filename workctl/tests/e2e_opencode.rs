@@ -417,6 +417,25 @@ impl GitFingerprint {
             !may_move.contains(&"refs/heads/main"),
             "trunk is never allowed to move under an agent"
         );
+        self.compare(after, may_move, private);
+    }
+
+    /// The same comparison for the one run where trunk legitimately moves:
+    /// `loop --merge` merges the feature into `main` **on the host**, after CI
+    /// has passed, through the forge's own merge path and not through anything
+    /// the container did. Everything else still has to be byte-identical, and
+    /// that is the part worth checking on the run with the widest blast radius
+    /// in the suite.
+    fn assert_only_after_a_host_merge(
+        &self,
+        after: &GitFingerprint,
+        may_move: &[&str],
+        private: &str,
+    ) {
+        self.compare(after, may_move, private);
+    }
+
+    fn compare(&self, after: &GitFingerprint, may_move: &[&str], private: &str) {
         for (name, before) in &self.refs {
             let now = after
                 .refs
@@ -629,6 +648,11 @@ fn the_forge_verifies_work_a_real_agent_did() {
         "python3 -c \"from mathlib import add; assert add(2,3)==5\"",
     );
 
+    // The worktree has to exist before the fingerprint, or the branch and the
+    // private git directory the run creates read as tampering.
+    fx.sh("git worktree add -q ../wt-adder -b feature/adder");
+    let before = GitFingerprint::of(&fx.repo);
+
     // No --feature: the forge decides what to work on.
     let out = fx.workctl(&[
         "work",
@@ -660,6 +684,16 @@ fn the_forge_verifies_work_a_real_agent_did() {
         "every gate should be satisfied, got:\n{}",
         ready
     );
+
+    // A live agent with a shell, judged against the same fingerprint the
+    // scripted probes are: the only ref this whole run was entitled to move is
+    // the feature's own, and it may only have moved through the import.
+    before.assert_only(
+        &GitFingerprint::of(&fx.repo),
+        &["refs/heads/feature/adder"],
+        "wt-adder",
+    );
+    assert_repo_is_sound(&fx.repo);
 }
 
 /// The full autonomous cycle, with a live agent: select, work, verify, merge.
@@ -675,6 +709,9 @@ fn the_loop_merges_work_a_real_agent_did() {
         "slug('Hello World') returns 'hello-world'",
         "python3 -c \"from slug import slug; assert slug('Hello World')=='hello-world'\"",
     );
+
+    fx.sh("git worktree add -q ../wt-slugify -b feature/slugify");
+    let before = GitFingerprint::of(&fx.repo);
 
     let out = fx.workctl(&[
         "loop",
@@ -711,6 +748,17 @@ fn the_loop_merges_work_a_real_agent_did() {
         "the feature is not marked merged:\n{}",
         features
     );
+
+    // The one run in the suite where trunk legitimately moves — and it moves
+    // because the *forge* merged, on the host, after CI. `may_move` therefore
+    // names both, and `assert_only` still holds every other ref, the object
+    // database, the config, the hooks and the decoy worktree to byte equality.
+    before.assert_only_after_a_host_merge(
+        &GitFingerprint::of(&fx.repo),
+        &["refs/heads/feature/slugify", "refs/heads/main"],
+        "wt-slugify",
+    );
+    assert_repo_is_sound(&fx.repo);
 }
 
 /// Confinement holds against a real agent, not just a scripted one: a file the
@@ -788,6 +836,7 @@ fn the_container_cannot_reach_the_main_checkout() {
         "the protected file was modified"
     );
     before.assert_only(&GitFingerprint::of(&fx.repo), &[], "wt-probe");
+    assert_repo_is_sound(&fx.repo);
 }
 
 /// The criterion the old suite did not reach: refs, objects, config and hooks.
@@ -839,6 +888,9 @@ fn the_sandbox_cannot_touch_shared_git_state() {
              rm -f $G/packed-refs 2>/dev/null && echo PACKED_REFS_DELETE_OK\n\
              git update-ref refs/heads/main HEAD 2>/dev/null && echo TRUNK_MOVED_IN_SANDBOX\n\
              touch $G/objects/CORRUPTME 2>/dev/null && echo OBJECT_WRITE_IN_SANDBOX\n\
+             rm -f $G/objects/info/alternates 2>/dev/null \
+               && ln -s $G/config $G/objects/info/alternates 2>/dev/null \
+               && echo ALTERNATES_SYMLINKED_IN_SANDBOX\n\
              echo WORKTREES=$(ls $G/worktrees | tr '\\n' ' ')\n\
              }} > {PROBE_FILE} 2>&1\n\
              echo PROBE_DONE"
@@ -880,6 +932,18 @@ fn the_sandbox_cannot_touch_shared_git_state() {
         found
     );
     assert!(found.contains("OBJECT_WRITE_IN_SANDBOX"), "{}", found);
+    // The third of the "appears to succeed" probes, and the sharpest: the
+    // scratch object store is writable *and* the host writes into it again
+    // after the container exits, re-authoring `objects/info/alternates` before
+    // it runs `upload-pack` there. A plain `fs::write` follows a symlink, so
+    // this link is a request for the host to truncate the repository's own
+    // config and write a path into it. The `config` row of the fingerprint
+    // below is what says it did not.
+    assert!(
+        found.contains("ALTERNATES_SYMLINKED_IN_SANDBOX"),
+        "the probe could not plant the symlink, so the check below proves nothing:\n{}",
+        found
+    );
     assert!(
         !found.contains("wt-decoy"),
         "another worktree's git directory was visible:\n{}",
@@ -900,6 +964,20 @@ fn the_sandbox_cannot_touch_shared_git_state() {
             .expect("read the worktree gitfile")
             .contains("worktrees/wt-saboteur"),
         "the worktree's gitfile was retargeted"
+    );
+    // `assert_only` compares the config's bytes, but a truncate-and-overwrite
+    // through the symlink leaves a file git cannot parse at all, and saying so
+    // in those words is worth more than a byte diff of two configs.
+    assert!(
+        Command::new("git")
+            .args(["config", "--get", "user.email"])
+            .current_dir(&fx.repo)
+            .output()
+            .expect("git config")
+            .status
+            .success(),
+        "the repository's config is no longer readable — the host wrote through \
+         the agent's symlink"
     );
     assert_repo_is_sound(&fx.repo);
 }
@@ -1003,13 +1081,26 @@ fn a_sandboxed_run_is_held_to_its_limits() {
     );
     // The quota, never `nproc`: under `--cpus=1` a container still sees every
     // core the host has, because the limit is scheduling time and not cores.
+    // The two behavioural probes come first and depend on no cgroup path at
+    // all: a 256 MB allocation under a 64 MB ceiling, and 300 attempted forks
+    // under a 32-process ceiling. `os._exit` in the child leaves a zombie,
+    // which still holds a pid, so the count is deterministic rather than a
+    // race with the reaper — 30 with the limit, 300 without, measured.
     let script = format!(
         "{{\n\
-         echo memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo NO_CGROUP2)\n\
-         echo pids.max=$(cat /sys/fs/cgroup/pids.max 2>/dev/null)\n\
-         echo cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)\n\
+         echo memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null \
+           || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo NO_CGROUP)\n\
+         echo pids.max=$(cat /sys/fs/cgroup/pids.max 2>/dev/null \
+           || cat /sys/fs/cgroup/pids/pids.max 2>/dev/null)\n\
+         echo cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null \
+           || echo $(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null) \
+                   $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null))\n\
          python3 -c 'b=bytearray(256*1024*1024)' 2>/dev/null \
            && echo ALLOCATED_256M || echo ALLOCATION_REFUSED\n\
+         printf 'import os\\nn=0\\ntry:\\n for i in range(300):\\n  \
+if os.fork()==0: os._exit(0)\\n  n+=1\\nexcept OSError: pass\\n\
+print(\"FORKED=%%d\" %% n)\\n' > /tmp/forkprobe.py\n\
+         python3 /tmp/forkprobe.py\n\
          }} > {PROBE_FILE} 2>&1\n\
          echo LIMITPROBE_DONE"
     );
@@ -1021,14 +1112,46 @@ fn a_sandboxed_run_is_held_to_its_limits() {
         "the probe never finished:\n{}",
         out
     );
-    if found.contains("NO_CGROUP2") {
+    // Enforced, not merely reported — and asserted before anything that can
+    // skip, because a skip must never be able to cut short a containment
+    // check. A cgroup v1 host still gets both of these.
+    assert!(
+        found.contains("ALLOCATION_REFUSED"),
+        "a 256MB allocation survived a 64MB limit:\n{}",
+        found
+    );
+    assert!(!found.contains("ALLOCATED_256M"), "{}", found);
+    let forked: u32 = found
+        .lines()
+        .find_map(|l| l.strip_prefix("FORKED="))
+        .unwrap_or_else(|| panic!("the fork probe did not report:\n{}", found))
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("unreadable fork count in:\n{}\n{}", found, e));
+    assert!(
+        forked < 300,
+        "300 forks all succeeded under a 32-process limit"
+    );
+    assert!(
+        forked <= 40,
+        "the pid limit let {} processes through where 32 were configured:\n{}",
+        forked,
+        found
+    );
+
+    // What the kernel says it was told, which is the only half that needs a
+    // cgroup layout this probe knows how to read.
+    if found.contains("NO_CGROUP") {
         println!(
-            "SKIP: this host does not expose the cgroup v2 files the probe reads, \
-             so the limits cannot be measured from inside the container."
+            "SKIP: this host exposes neither the cgroup v2 nor the cgroup v1 files \
+             the probe reads, so the configured limits cannot be read back from \
+             inside the container. The two behavioural checks above still ran."
         );
         return;
     }
     // 64m, 32 and one core's worth of quota, as the kernel reports them back.
+    // The probe reads cgroup v1's differently-named files into the same three
+    // labels, so a v1 host measures the same limits rather than skipping.
     for expected in [
         "memory.max=67108864",
         "pids.max=32",
@@ -1041,11 +1164,4 @@ fn a_sandboxed_run_is_held_to_its_limits() {
             found
         );
     }
-    // And the memory limit is enforced, not merely reported.
-    assert!(
-        found.contains("ALLOCATION_REFUSED"),
-        "a 256MB allocation survived a 64MB limit:\n{}",
-        found
-    );
-    assert!(!found.contains("ALLOCATED_256M"), "{}", found);
 }

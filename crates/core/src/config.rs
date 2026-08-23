@@ -1532,10 +1532,10 @@ where
 mod tests {
     use super::*;
 
-    use crate::plan::test_support::lock_process_env;
+    use crate::plan::test_support::{lock_process_env, scratch_name};
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(name);
+        let dir = std::env::temp_dir().join(scratch_name(name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

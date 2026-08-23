@@ -114,7 +114,13 @@ pub fn run(dir: &Path, args: &[&str]) -> GitOutput {
 pub fn run_with_index(dir: &Path, index: Option<&Path>, args: &[&str]) -> GitOutput {
     SPAWNS.with(|c| c.set(c.get() + 1));
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    // Both `-C` and `current_dir`, deliberately. `-C` is what git acts on;
+    // `current_dir` is what the *child process* starts in, and without it the
+    // child inherits whatever the calling process's directory happens to be —
+    // which in a test binary is a directory another test may have just
+    // deleted, and git says "Unable to read current working directory" before
+    // it ever looks at `-C`.
+    command.arg("-C").arg(dir).current_dir(dir).args(args);
     for name in INHERITED_REPOSITORY_ENV {
         command.env_remove(name);
     }
@@ -230,7 +236,10 @@ mod tests {
     /// this ever hangs, the shim stopped nulling stdin.
     #[test]
     fn stdin_is_closed_so_mktree_reads_an_empty_tree() {
-        let dir = std::env::temp_dir().join("forgectl-plan-git-shim-mktree");
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-plan-git-shim-mktree-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         output(&dir, &["init", "-q", "--bare", "."]).unwrap();
@@ -279,7 +288,8 @@ mod tests {
     #[test]
     fn an_inherited_git_dir_cannot_redirect_a_call() {
         let _guard = crate::plan::test_support::lock_process_env();
-        let root = std::env::temp_dir().join("forgectl-plan-git-shim-env");
+        let root =
+            std::env::temp_dir().join(format!("forgectl-plan-git-shim-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let aimed_at = root.join("aimed-at");
         let inherited = root.join("inherited");

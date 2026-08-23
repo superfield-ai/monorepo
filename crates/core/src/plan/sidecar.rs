@@ -1065,6 +1065,7 @@ fn array(value: Option<&Value>) -> Option<&Vec<Value>> {
 mod tests {
     use super::*;
     use crate::model::{FeatureKind, FeatureStatus};
+    use crate::plan::test_support::scratch_name;
     use crate::types::{
         Budget, CompletionRule, FeedbackOutcome, FlowBranch, FlowExecutedStep, FlowExpect,
         FlowState, FlowStep, FlowVariable, FlowVersion, HaltReason, HumanFeedback, PromptDelivery,
@@ -1076,7 +1077,7 @@ mod tests {
     /// repository: the sidecars are plain files under `<P>.git/forgectl/`, and
     /// `write` creates that directory itself.
     fn store(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(name);
+        let path = std::env::temp_dir().join(scratch_name(name));
         cleanup(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
