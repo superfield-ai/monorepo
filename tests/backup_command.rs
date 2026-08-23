@@ -181,3 +181,49 @@ fn the_plugin_prompt_composes_no_git_of_its_own() {
         "the retired env var must be accounted for, not silently dropped"
     );
 }
+
+/// The argument a caller types reaches `git push` in refspec position, and
+/// `:refs/heads/x` is git's spelling for deleting `x` on the remote — which
+/// git does, and exits 0 doing. `commands/backup.md` forwards `$ARGUMENTS`
+/// straight through, so this is the shape a mistyped or hostile argument
+/// takes, and the whole point of the command is that the branch survives it.
+#[test]
+fn a_backup_argument_that_is_really_a_refspec_is_refused_not_pushed() {
+    let root = scratch("refspec");
+    let repo = repo_with_commit(&root);
+    let origin = root.join("origin.git");
+    sh(&repo, &format!("git init -q --bare {}", origin.display()));
+    sh(
+        &repo,
+        &format!("git remote add origin {}", origin.display()),
+    );
+    sh(
+        &repo,
+        "git branch precious && git push -q origin main precious",
+    );
+
+    let out = backup_in(&repo, &root.join("proj.plan"), &[":refs/heads/precious"]);
+
+    assert_eq!(
+        code(&out),
+        1,
+        "stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not a valid git branch name"),
+        "the refusal has to say what was wrong with the argument: {}",
+        stderr
+    );
+    let refs = Command::new("git")
+        .args(["ls-remote", origin.to_str().unwrap(), "precious"])
+        .output()
+        .expect("git ls-remote must run");
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+        "origin/precious was deleted by the command that was asked to back it up"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

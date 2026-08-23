@@ -416,6 +416,14 @@ pub enum PushOutcome {
     NoRemote,
     /// git ran and refused. Carries git's own stderr, trimmed.
     Failed(String),
+    /// The name is not one git would accept as a branch, so no push ran.
+    ///
+    /// Separate from `Failed` because git never saw it: the argument was
+    /// refused on the way in. That is the point — in `git push` a branch name
+    /// sits in *refspec* position, where `:refs/heads/x` means delete `x` on
+    /// the remote and exits 0 having done it, so a name that is not a branch
+    /// name must never reach git at all.
+    InvalidBranch,
 }
 
 /// Push `branch` to `origin`, setting it as the upstream.
@@ -425,15 +433,42 @@ pub enum PushOutcome {
 /// disagree about what pushing a branch means — a second spelling elsewhere is
 /// how the argv, the `origin` precheck and the error handling drift apart.
 pub fn git_push_to_origin(branch: &str) -> PushOutcome {
+    // The name is checked before anything else because of what the push
+    // argument actually is: git reads it as a refspec, not as a branch. An
+    // empty source side — `:refs/heads/x` — is git's spelling for deleting
+    // `x` on the remote, and git exits 0 having deleted it, which this
+    // function would otherwise report as a successful push. A command whose
+    // whole job is backing a branch up has to be incapable of destroying one
+    // instead, so anything git would not accept as a branch name is turned
+    // away here rather than handed on.
+    if !git_is_valid_branch_name(branch) {
+        return PushOutcome::InvalidBranch;
+    }
     if !git_has_remote("origin") {
         return PushOutcome::NoRemote;
     }
-    let push = run("git", &["push", "-u", "origin", branch]);
+    // Spelled out on both sides for the same reason: a fully qualified
+    // refspec can only ever mean "put this local branch on the remote under
+    // the same name", so even if the check above were ever loosened, the argv
+    // itself still cannot be read as a deletion or as an option.
+    let refspec = format!("refs/heads/{}:refs/heads/{}", branch, branch);
+    let push = run("git", &["push", "-u", "origin", &refspec]);
     if push.exit_ok {
         PushOutcome::Pushed
     } else {
         PushOutcome::Failed(push.stderr.trim().to_string())
     }
+}
+
+/// Whether git itself would accept `name` as a branch name.
+///
+/// Asked of `git check-ref-format` rather than approximated in Rust: the rule
+/// is git's, it has grown over the years, and a near-miss reimplementation of
+/// it is a hole in the very thing it is guarding. The config layer's own
+/// `trunk` check is a different, narrower thing — it catches the shapes that
+/// misfire in `git checkout` and `git merge`, where a bad name merely fails.
+pub fn git_is_valid_branch_name(name: &str) -> bool {
+    run("git", &["check-ref-format", "--branch", name]).exit_ok
 }
 
 /// Whether `branch` reached `origin`, for the caller that only wants the
@@ -786,6 +821,86 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// A push argument is a *refspec*, and `:refs/heads/x` is git's spelling
+    /// for deleting `x` on the remote — which git does, and exits 0 doing.
+    /// So the branch that a backup was asked to save has to still be on the
+    /// remote afterwards, and the caller has to be told that nothing was
+    /// pushed rather than that the push landed.
+    #[test]
+    fn push_to_origin_refuses_a_refspec_instead_of_deleting_the_remote_branch() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-push-refspec-test");
+        let origin = repo
+            .parent()
+            .unwrap()
+            .join("forge-git-push-refspec-test-origin.git");
+        let _ = std::fs::remove_dir_all(&origin);
+        sh(&repo, &format!("git init -q --bare {}", origin.display()));
+        sh(
+            &repo,
+            &format!("git remote add origin {}", origin.display()),
+        );
+        sh(
+            &repo,
+            "git branch precious && git push -q origin main precious",
+        );
+
+        let outcome = in_repo(&repo, || git_push_to_origin(":refs/heads/precious"));
+
+        assert_eq!(outcome, PushOutcome::InvalidBranch);
+        let refs = run("git", &["ls-remote", origin.to_str().unwrap(), "precious"]);
+        assert!(
+            refs.exit_ok && !refs.stdout.trim().is_empty(),
+            "the remote branch a backup was pointed at must survive it"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// The same guard, over the other shape a stray argument takes: anything
+    /// beginning with `-` is an option to git, not a branch. Nothing here can
+    /// reach `git push`, so none of these can turn a push into some other
+    /// command.
+    #[test]
+    fn push_to_origin_refuses_names_git_would_not_accept_as_branches() {
+        let _guard = lock_cwd();
+        let repo = dirty_repo("forge-git-push-badname-test");
+        sh(
+            &repo,
+            "git remote add origin /nonexistent/does-not-exist.git",
+        );
+
+        for name in [
+            ":refs/heads/precious",
+            "--receive-pack=/bin/false",
+            "-x",
+            "main branch",
+            "",
+        ] {
+            assert!(
+                !git_is_valid_branch_name(name),
+                "'{}' must not pass as a branch name",
+                name
+            );
+            assert_eq!(
+                in_repo(&repo, || git_push_to_origin(name)),
+                PushOutcome::InvalidBranch,
+                "'{}' reached git",
+                name
+            );
+        }
+        // The names that must keep working, checked in the same place so the
+        // guard cannot be tightened into refusing ordinary branches.
+        for name in ["main", "feature/fctl-backup-command", "v1.0"] {
+            assert!(
+                git_is_valid_branch_name(name),
+                "'{}' is an ordinary branch name and must pass",
+                name
+            );
+        }
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// No remote at all is its own outcome, not a failure with a made-up

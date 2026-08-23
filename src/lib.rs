@@ -964,6 +964,14 @@ impl BackupReport {
             forge_git::PushOutcome::Failed(err) => {
                 format!("push of {} to origin failed: {}", self.branch, err)
             }
+            // Worded as a refusal rather than a failure because git was never
+            // run: the argument reaches `git push` in refspec position, where
+            // a name like ':refs/heads/x' would delete that branch on the
+            // remote and report success, so it is turned away first.
+            forge_git::PushOutcome::InvalidBranch => format!(
+                "'{}' is not a valid git branch name — nothing was pushed",
+                self.branch
+            ),
         }
     }
 
@@ -2416,6 +2424,13 @@ fn execute_command(db: &mut Database, command: Commands, agent: Option<&str>, no
                     forge_git::PushOutcome::Failed(err) => println!(
                         "push failed — local merge is intact; retry with fctl backup: {}",
                         err
+                    ),
+                    // Unreachable through a config file, which validates
+                    // 'trunk' as it loads, but reachable through --trunk and
+                    // $FORGECTL_TRUNK, which do not go through that check.
+                    forge_git::PushOutcome::InvalidBranch => println!(
+                        "trunk '{}' is not a valid branch name — merge stayed local",
+                        trunk
                     ),
                 }
             }
@@ -6343,6 +6358,40 @@ mod tests {
         assert!(
             trunk_pushed.exit_ok && trunk_pushed.stdout.trim().is_empty(),
             "naming a branch must push that branch and nothing else"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&origin);
+    }
+
+    /// The branch argument is not free-form text on its way to a shell — it
+    /// lands in `git push`'s refspec position, where `:refs/heads/x` means
+    /// *delete* `x` on the remote and git exits 0 having done it. `backup`
+    /// existing to save a branch, the one thing it must never be able to do
+    /// is destroy one and call that a push.
+    #[test]
+    fn backup_refuses_a_refspec_argument_rather_than_deleting_the_remote_branch() {
+        let _guard = lock_cwd();
+        let (repo, origin) = repo_with_named_trunk("forgectl-backup-refspec-test", "trunk");
+        sh(
+            &repo,
+            "git branch precious && git push -q origin trunk precious",
+        );
+        let db = db_with_configured_trunk("trunk");
+
+        let report = in_dir(&repo, || {
+            backup(&db, Some(":refs/heads/precious".to_string()))
+        });
+
+        assert_eq!(report.exit_code(), 1, "a deletion must not report success");
+        assert_eq!(
+            report.message(),
+            "':refs/heads/precious' is not a valid git branch name — nothing was pushed"
+        );
+        let survived = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "precious"]);
+        assert!(
+            survived.exit_ok && !survived.stdout.trim().is_empty(),
+            "origin/precious was deleted by a command whose job is backing it up"
         );
 
         let _ = std::fs::remove_dir_all(&repo);
