@@ -53,9 +53,38 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
                 }
             ));
         }
+        // No branch and no marker: the branch is gone and nothing says it
+        // landed. Clearing is the point — this path used to write nothing at
+        // all, so a deleted branch left `branch_sha` and `draft` frozen at
+        // whatever the branch last was, and the derivation kept answering from
+        // a branch that no longer exists. Deleting the branch was therefore
+        // not a way to correct the record either.
+        //
+        // Guarded on `merge_commit`, because for a *merged* feature the sha is
+        // the record of what landed and `merge-feature` deletes the branch on
+        // its way out. Only an unmerged feature's pointer is stale rather than
+        // historical.
+        let f = db.features.get_mut(feature_id).unwrap();
+        let mut cleared = false;
+        if f.merge_commit.is_none() && f.branch_sha.is_some() {
+            f.branch_sha = None;
+            f.draft = false;
+            f.mergeable = false;
+            f.branch_behind = false;
+            cleared = true;
+        }
+        let old_status = f.status;
+        let changed = recompute_status(f, now_secs());
         return Ok(format!(
-            "{}: branch '{}' does not exist",
-            feature_id, branch
+            "{}: branch '{}' does not exist{}{}",
+            feature_id,
+            branch,
+            if cleared { "; cleared the stale branch pointer" } else { "" },
+            if changed {
+                format!(" status: {} -> {}", old_status, f.status)
+            } else {
+                String::new()
+            }
         ));
     }
 
@@ -704,9 +733,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
-    /// `sync_branch` derives status as it goes, and reports the change in its
-    /// own message: linking a branch (even an empty, draft one) is enough to
-    /// tell `specced` apart from `in-progress`.
+    /// `sync_branch` derives status as it goes and reports the change in its
+    /// own message. The claim is what separates `specced` from `in-progress`:
+    /// an empty branch is not evidence of work, so linking one on its own must
+    /// not advance the status.
     #[test]
     fn sync_branch_derives_status_and_reports_the_change() {
         let _guard = lock_cwd();
@@ -718,19 +748,66 @@ mod tests {
         db.add_feature(feature("x", "feature/x"));
         assert_eq!(db.features["x"].status, FeatureStatus::Specced);
 
-        let msg = sync_branch(&mut db, "x").unwrap();
+        let unclaimed = sync_branch(&mut db, "x").unwrap();
+        assert_eq!(
+            db.features["x"].status,
+            FeatureStatus::Specced,
+            "an empty branch nobody holds is a branch that was cut, not work in flight"
+        );
+        assert!(
+            !unclaimed.contains("status:"),
+            "nothing changed, so nothing should be reported: {}",
+            unclaimed
+        );
+
+        let f = db.features.get_mut("x").unwrap();
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(now_secs());
+        let claimed = sync_branch(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
         assert_eq!(
             db.features["x"].status,
             FeatureStatus::InProgress,
-            "a linked branch means work has started, even before it has commits"
+            "a claim is what says somebody is working, commits or not"
         );
         assert!(
-            msg.contains("status: specced -> in-progress"),
+            claimed.contains("status: specced -> in-progress"),
             "got: {}",
-            msg
+            claimed
         );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// A branch that is gone and never landed leaves no pointer behind. This
+    /// path used to write nothing at all, so deleting the branch was not a way
+    /// to correct a record that pointed at it.
+    #[test]
+    fn sync_branch_clears_a_stale_pointer_when_the_branch_is_gone() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-gone-branch-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/does-not-exist"));
+        let f = db.features.get_mut("x").unwrap();
+        f.branch_sha = Some("deadbeef".to_string());
+        f.draft = true;
+        f.status = FeatureStatus::InProgress;
+        // Specced rather than proposed once the pointer is gone: with no
+        // criteria and no branch the first arm of the ladder correctly answers
+        // `proposed`, which is a different case from the one under test.
+        f.acceptance_criteria = vec!["it works".to_string()];
+
+        let msg = sync_branch(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_eq!(db.features["x"].branch_sha, None, "the pointer is stale, not history");
+        assert!(!db.features["x"].draft);
+        assert_eq!(db.features["x"].status, FeatureStatus::Specced);
+        assert!(msg.contains("cleared the stale branch pointer"), "got: {}", msg);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

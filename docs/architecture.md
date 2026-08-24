@@ -289,10 +289,32 @@ produce, and relocate any whose `completed_at` disagreed with its directory.
 Every non-terminal status is **derived**, not hand-advanced. `dag::recompute_status(feature, now)` re-evaluates it from the feature's own fields, first match wins:
 
 1. `acceptance_criteria` empty and no `branch_sha` yet -> `proposed`.
-2. No `branch_sha`, and not currently claimed (or the claim's lease has expired) -> `specced`.
-3. Claimed with an unexpired lease, **or** a `branch_sha` exists but the branch is still `draft` (no commits of its own) -> `in-progress`.
+2. Claimed with an unexpired lease -> `in-progress`.
+3. No `branch_sha`, **or** a branch that is still `draft` (no commits of its own) -> `specced`.
 4. A `branch_sha` with real commits (`!draft`), but CI/review aren't both green *and* fresh against that exact SHA -> `coded`.
 5. Otherwise (commits exist, CI is green and fresh, review is acceptable and fresh) -> `qa`.
+
+**A live claim is the only thing that says work is underway.** Rule 3 used to
+read the other way — a `branch_sha` with a draft branch derived `in-progress` on
+its own — and that made an abandoned branch indistinguishable from an active
+one, because `draft` means `ahead == 0`: the branch has no commits. The fact
+that most strongly says nobody has done anything was being read as somebody is
+working, and the state had no exit, since `release-claim` deliberately leaves
+status as found, `set-status` accepts only `wontfix`, and every `sync-*`
+re-derives the same value. A feature sat `in-progress` with no worker and no
+commits, offered by `select-batch` the whole time.
+
+The cost is real and worth stating: work started without a claim now reads as
+`specced` until it has a commit. That is the honest reading — the ledger does
+not invent a worker it has no evidence for — and it is why claiming is the
+worker's own responsibility rather than something `ensure-worktree` does for
+them.
+
+A branch that is gone and left no merge marker has its `branch_sha` cleared
+rather than kept: an unmerged feature's pointer to a deleted branch is stale,
+not historical, and leaving it in place meant deleting the branch was not a way
+to correct a record that pointed at it. A *merged* feature keeps its SHA, which
+is the record of what landed.
 
 This deliberately does **not** go through the forward-only transition check: it's reading reality back, not an agent hand-stepping status, so it may legitimately move a feature backward too (a rebase that makes CI stale can drop a `qa` feature back to `coded`). It runs at the end of `sync-branch` (enough is known there to separate proposed/specced/in-progress) and again at the end of `sync-all`/`sync-all-features`, after CI and review have all run — only then is there enough fresh state to potentially reach `coded` or `qa`. Either call reports a `status: X -> Y` line when it actually changes something.
 

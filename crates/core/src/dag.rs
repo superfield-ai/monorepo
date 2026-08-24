@@ -320,18 +320,38 @@ pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
         return false;
     }
     let held = claim_active(f, now);
+    // A live claim is the *only* thing that says work is underway, and that is
+    // the correction this ladder needed. It used to read `held || (branch_sha
+    // .is_some() && f.draft)`, and `draft` means `ahead == 0` — the branch has
+    // no commits of its own. So the one fact that most strongly says nobody has
+    // done anything was being read as somebody is working, and because
+    // `release-claim` deliberately leaves status as found, `set-status` accepts
+    // only `wontfix`, and every `sync-*` re-derives the same value, the state
+    // had no exit: `ci-runs-unconfined` sat `in-progress` with no worker, no
+    // commits and a branch pointing at a commit that was already on trunk,
+    // being offered by `select-batch` the whole time.
+    //
+    // A claimed feature with nothing committed yet is still in progress —
+    // that is what a claim is for, and it is the case the old disjunct was
+    // reaching for. What it could not do was tell that apart from a branch cut
+    // and abandoned, because neither has commits and only one has a claim.
+    //
+    // The cost, stated because it is real: work someone started without
+    // claiming now reads as `specced`. That is the honest reading — the ledger
+    // no longer invents a worker it has no evidence for — and it is the
+    // argument for `unclaimed-work-is-invisible`'s detector rather than against
+    // this, since the alternative is a status that is right by accident for
+    // active work and permanently wrong for abandoned work.
     let derived = if f.acceptance_criteria.is_empty() && f.branch_sha.is_none() {
         FeatureStatus::Proposed
-    } else if f.branch_sha.is_none() && !held {
-        FeatureStatus::Specced
-    } else if held || (f.branch_sha.is_some() && f.draft) {
+    } else if held {
         FeatureStatus::InProgress
-    } else if f.branch_sha.is_some()
-        && !f.draft
-        && !(f.ci_checks_green
-            && f.ci_head_sha.as_deref() == f.branch_sha.as_deref()
-            && f.review_verdict.is_acceptable()
-            && f.review_head_sha.as_deref() == f.branch_sha.as_deref())
+    } else if f.branch_sha.is_none() || f.draft {
+        FeatureStatus::Specced
+    } else if !(f.ci_checks_green
+        && f.ci_head_sha.as_deref() == f.branch_sha.as_deref()
+        && f.review_verdict.is_acceptable()
+        && f.review_head_sha.as_deref() == f.branch_sha.as_deref())
     {
         FeatureStatus::Coded
     } else {
@@ -2608,14 +2628,70 @@ mod tests {
         assert_eq!(f.status, crate::model::FeatureStatus::InProgress);
     }
 
+    /// A claim is what says work is underway, even with nothing committed
+    /// yet — the case the old `held || draft` disjunct was reaching for, and
+    /// the half of it that was right.
     #[test]
-    fn recompute_status_draft_branch_is_in_progress() {
+    fn recompute_status_claimed_draft_branch_is_in_progress() {
         let mut f = make_feature("a");
         f.status = crate::model::FeatureStatus::Specced;
         f.branch_sha = Some("abc".to_string());
         f.draft = true;
-        assert!(recompute_status(&mut f, 0));
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        assert!(recompute_status(&mut f, 1_000));
         assert_eq!(f.status, crate::model::FeatureStatus::InProgress);
+    }
+
+    /// This assertion used to run the other way, and that is the bug: `draft`
+    /// means the branch has no commits of its own, so an unclaimed draft is a
+    /// branch that was cut and abandoned. Reading it as `in-progress` left
+    /// `ci-runs-unconfined` reporting work in flight, with no worker and no
+    /// commits, and no command able to say otherwise.
+    #[test]
+    fn recompute_status_unclaimed_draft_branch_is_specced_not_in_progress() {
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::InProgress;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = true;
+        assert!(recompute_status(&mut f, 0));
+        assert_eq!(f.status, crate::model::FeatureStatus::Specced);
+    }
+
+    /// A lease running out has to clear the status the same way handing the
+    /// claim back does, or the fix only works for workers that exit tidily.
+    #[test]
+    fn recompute_status_expired_claim_on_a_draft_branch_falls_back_to_specced() {
+        let mut f = make_feature("a");
+        f.status = crate::model::FeatureStatus::InProgress;
+        f.branch_sha = Some("abc".to_string());
+        f.draft = true;
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        // Well past CLAIM_LEASE_SECS.
+        assert!(recompute_status(&mut f, 1_000 + 60 * 60 * 24));
+        assert_eq!(f.status, crate::model::FeatureStatus::Specced);
+    }
+
+    /// The whole point of the fix, phrased as the live case that found it: a
+    /// feature stuck at `in-progress` comes back on its own once nobody holds
+    /// it, with no hand-editing and no `wontfix`.
+    #[test]
+    fn a_stuck_in_progress_feature_clears_itself_when_the_claim_goes() {
+        let mut f = make_feature("ci-runs-unconfined");
+        f.status = crate::model::FeatureStatus::InProgress;
+        f.branch_sha = Some("13b9006e".to_string());
+        f.draft = true;
+        f.claimed_by = Some("ultracode-iso".to_string());
+        f.claimed_at = Some(1_000);
+        // Still held: nothing changes.
+        assert!(!recompute_status(&mut f, 1_000));
+        assert_eq!(f.status, crate::model::FeatureStatus::InProgress);
+        // Released.
+        f.claimed_by = None;
+        f.claimed_at = None;
+        assert!(recompute_status(&mut f, 1_000));
+        assert_eq!(f.status, crate::model::FeatureStatus::Specced);
     }
 
     #[test]
