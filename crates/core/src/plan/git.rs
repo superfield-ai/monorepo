@@ -113,6 +113,33 @@ pub fn run(dir: &Path, args: &[&str]) -> GitOutput {
 /// and cannot leak into a call that wanted the checkout's.
 pub fn run_with_index(dir: &Path, index: Option<&Path>, args: &[&str]) -> GitOutput {
     SPAWNS.with(|c| c.set(c.get() + 1));
+    // The pairing below resolves `dir` twice, so a relative one names two
+    // different directories: the child lands in `./p` and git then tries to
+    // change into `./p` from there. Every mutating command against a relative
+    // store died that way — `fctl --db ./p add-feature x` said "Added feature
+    // x" and then `fatal: cannot change to ./p` — and the store had looked
+    // healthy until then because reads never spawn git. Absolutizing here
+    // would paper over the one layer that still knows what the path was
+    // relative *to*, so `paths::anchored` does it at resolution and this only
+    // refuses to let a relative one back in.
+    //
+    // Two exemptions, both of them load-bearing. `.` is the one relative name
+    // meant literally: the callers that ask git about the current directory
+    // rather than about a store spell it exactly that way, and it is the one
+    // name that survives being resolved twice. And an unreadable working
+    // directory is the single case in which `paths::anchored` hands a name
+    // back unanchored, on purpose — there is no anchor to be had, and the
+    // deliberate choice to let git report that must not be overruled here by a
+    // panic. Testing `current_dir()` is how the guard says "the invariant is
+    // that anchoring happened", not "paths are absolute by luck"; it costs a
+    // syscall in debug builds only.
+    debug_assert!(
+        dir.is_absolute() || dir == Path::new(".") || std::env::current_dir().is_err(),
+        "git {} was handed the relative directory {}; a store path is absolute \
+         from `paths::resolve_plan_path` onward",
+        args.join(" "),
+        dir.display()
+    );
     let mut command = Command::new("git");
     // Both `-C` and `current_dir`, deliberately. `-C` is what git acts on;
     // `current_dir` is what the *child process* starts in, and without it the
@@ -339,6 +366,62 @@ mod tests {
         assert!(
             answered.starts_with(aimed_at.to_str().unwrap()),
             "`-C` was overridden by the inherited environment: {answered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The guard on the `-C`/`current_dir` pairing, checked rather than
+    /// merely commented.
+    ///
+    /// It is what makes every other test in the workspace an assertion that no
+    /// store path reaches git relative: a resolution that forgot to anchor one
+    /// would trip this in whichever test first spawned git against it, instead
+    /// of shipping a build whose every save fails at the last step. Debug only,
+    /// because that is where `debug_assert!` exists — the fix a user relies on
+    /// is the anchoring in `paths::resolve_plan_path`, not this.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "relative directory")]
+    fn a_relative_directory_is_refused_in_debug_builds() {
+        let _ = run(Path::new("some/store.plan"), &["rev-parse", "--git-dir"]);
+    }
+
+    /// `.` is the exception, and it has to keep working: the callers that ask
+    /// git about the current directory rather than about a store spell it
+    /// exactly that way, and it is the one relative name that means the same
+    /// thing after being resolved twice.
+    ///
+    /// Asked in a repository of this test's own making, and asserted against
+    /// *that* repository, because the two weaker versions of this test are
+    /// both worthless. Reading whatever directory the test binary happens to
+    /// run in is a test of somebody's checkout, and turns the suite red for
+    /// the wrong reason. Asserting only "git either answered or complained" is
+    /// satisfied by every possible outcome, including the exemption being
+    /// deleted and the guard firing in a release build. Naming the repo pins
+    /// both halves at once: the guard let `.` through, and git acted on the
+    /// current directory rather than on some other one.
+    #[test]
+    fn the_current_directory_is_still_a_directory_git_may_be_asked_about() {
+        let _guard = crate::plan::test_support::lock_process_env();
+        let root = std::env::temp_dir().join(crate::plan::test_support::scratch_name(
+            "forgectl-plan-git-shim-dot",
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        output(&root, &["init", "-q", "."]).unwrap();
+
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let asked = run(Path::new("."), &["rev-parse", "--absolute-git-dir"]);
+        std::env::set_current_dir(previous).unwrap();
+
+        assert!(asked.ok, "`.` was not asked about at all: {}", asked.stderr);
+        let answered = std::fs::canonicalize(asked.stdout.trim()).unwrap();
+        assert_eq!(
+            answered,
+            std::fs::canonicalize(root.join(".git")).unwrap(),
+            "`.` reached git as some directory other than the current one"
         );
 
         let _ = std::fs::remove_dir_all(&root);

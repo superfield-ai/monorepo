@@ -1211,9 +1211,11 @@ pub fn resolve(
     if project.is_some() {
         config.project_file = project_root.map(ProjectConfig::path_in);
     }
-    // Only what a layer actually named, because deriving the sibling store
-    // takes a git subprocess and this function is pure by contract.
-    // `resolve_from_process` fills in the derived answer.
+    // Only what a layer actually named, and exactly as it named it: deriving
+    // the sibling store takes a git subprocess and anchoring a relative one
+    // takes the process's working directory, and this function is pure by
+    // contract. `resolve_from_process` overwrites this with the derived,
+    // absolute answer, and it is the constructor everything but a test uses.
     config.store_path = config.plan_path.value.clone();
     Ok(config)
 }
@@ -1299,12 +1301,14 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
 /// one that reads the resolved key, not the one underneath it.
 ///
 /// `plan::resolve_plan_path` stays exactly where it is and keeps deriving the
-/// sibling store, which is the answer whenever no layer named one.
+/// sibling store, which is the answer whenever no layer named one — and it is
+/// also where a relative store becomes absolute, which is why the layered
+/// answer is handed *to* it rather than returned around it. A store path that
+/// stayed relative is one `git -C <store>` resolves twice and cannot find, so
+/// there is exactly one function that may produce a store path and exactly one
+/// place inside it where that stops being possible.
 pub fn plan_store_path(config: &Config) -> PathBuf {
-    match &config.plan_path.value {
-        Some(path) => path.clone(),
-        None => crate::plan::resolve_plan_path(None),
-    }
+    crate::plan::resolve_plan_path(config.plan_path.value.clone())
 }
 
 fn set_str(slot: &mut Resolved<String>, value: &str, layer: Layer) {
@@ -1506,8 +1510,24 @@ fn apply_flags(config: &mut Config, flags: &Overrides) {
         set_str(&mut config.trunk, trunk, Layer::Flag);
     }
     if let Some(path) = &flags.plan_path {
-        // Verbatim, relative or not: `--db` has always been used exactly as
-        // typed, and six subprocess hand-offs depend on that.
+        // Verbatim, relative or not, because this slot records *what the flag
+        // said*, and two readers want that rather than a resolved store.
+        // `fctl`'s `flags_from` rebuilds an `Overrides` out of an
+        // already-resolved `Config` by picking up whatever is stamped
+        // `Layer::Flag`, so that a setter which rewrites `.forgectl.yaml` can
+        // re-resolve and still have `--db` out-vote the file it just wrote —
+        // a value rewritten here would go back out as a flag nobody typed.
+        // `resolve_from_process` reads the same raw value to find the project
+        // root near a store named from outside any working tree.
+        //
+        // It is emphatically not the path anything opens. That is
+        // `config.store_path`, which `plan_store_path` anchors at this
+        // process's working directory before any consumer sees it: a store
+        // that stayed relative is resolved twice — once by the OS starting the
+        // child, once by `git -C <store>` from inside where it landed — and
+        // names a directory that is not there. The six subprocess hand-offs
+        // inherit this process's working directory, so a relative value would
+        // happen to survive *them*; it is git that it does not survive.
         config.plan_path = Resolved {
             value: Some(path.clone()),
             layer: Layer::Flag,

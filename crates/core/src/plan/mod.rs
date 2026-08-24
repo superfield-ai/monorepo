@@ -233,13 +233,15 @@ pub enum Bootstrapped {
 /// by it. The identity is only written when git cannot already find one, so a
 /// human's own `user.name`/`user.email` keeps authoring their plan commits.
 pub fn bootstrap(store: &Path) -> Result<Bootstrapped, String> {
-    let store = absolutize(store)?;
+    let store = paths::anchored(store.to_path_buf());
     let bare = paths::bare_dir(&store);
     let parent = match bare.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         // A relative store name like `.forgectl.plan` has no parent to speak
-        // of; `absolutize` should already have prevented this, so this is a
-        // belt to its braces rather than a live path.
+        // of. `paths::anchored` has already ruled that out for every store
+        // that reached a working directory to be anchored against, so this is
+        // a belt to its braces — live only when `current_dir()` itself failed,
+        // which is the one case it hands a name back unanchored.
         _ => PathBuf::from("."),
     };
 
@@ -352,23 +354,6 @@ fn refuse_an_occupied_store_path(store: &Path) -> Result<(), String> {
         store.display(),
         paths::bare_dir(store).display()
     ))
-}
-
-/// Make `path` absolute without touching the filesystem.
-///
-/// `git worktree add` resolves a relative target against the repo it is run
-/// in — which here is the *bare* repo, not the caller's directory — so a
-/// relative store path would silently check out in the wrong place. Resolving
-/// against the process's own directory first is what keeps `--db
-/// .forgectl.plan` meaning what it reads as. Deliberately not
-/// `fs::canonicalize`: the store does not exist yet at bootstrap time.
-fn absolutize(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("could not read the current directory: {e}"))?;
-    Ok(cwd.join(path))
 }
 
 // --- Load ---
@@ -2386,7 +2371,7 @@ struct TemporaryIndex {
 impl TemporaryIndex {
     fn beside(store: &Path) -> Result<Self, String> {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let directory = absolutize(&paths::bare_dir(store))?;
+        let directory = paths::anchored(paths::bare_dir(store));
         let path = directory.join(format!(
             "forgectl-save.{}.{}.index",
             std::process::id(),
