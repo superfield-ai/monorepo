@@ -14,7 +14,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the full design.
 
 ## workctl
 
-**workctl** is the headless-agent harness built on forgectl's data model — it drives inference by spawning headless agent CLIs (Claude Code, Codex, or another registered vendor) as subprocesses. It owns flows (scripted, repeatable procedures), vendor/model routing and failover, and sandboxing. Where forgectl answers "what should be worked on next?", workctl answers "what prompt do I send the agent now, and what do I do with its response?"
+**workctl** is the headless-agent harness built on forgectl's data model — it drives inference by spawning headless agent CLIs (Claude Code, Codex, or another registered vendor) as subprocesses. It owns flows (scripted, repeatable procedures) and vendor/model routing and failover. Confinement is *shared* rather than owned: one isolation policy covers both the agent workctl spawns and the CI command forgectl runs, per `docs/technical/universal-isolation.md`. Where forgectl answers "what should be worked on next?", workctl answers "what prompt do I send the agent now, and what do I do with its response?"
 
 It runs standalone as a flow/vendor runner, or paired with forgectl for unattended, end-to-end automation (`workctl work` / `workctl loop`). See [Usage modes](docs/architecture.md#usage-modes) for details.
 
