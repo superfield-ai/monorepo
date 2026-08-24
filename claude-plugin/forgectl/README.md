@@ -105,7 +105,7 @@ Entry 2 is a probe, not an assumption. In a repo that doesn't build a binary the
 
 `target/debug` is excluded at every position, deliberately: a build sitting in a tree someone is editing is not a build anyone decided was good enough, and resolution has no way to tell the difference. A release build is one somebody had to promote.
 
-Which build a *forgectl* checkout should promote, when, and how to tell that it didn't is the host repo's business, not this plugin's — it lives in that repo's `AGENTS.md`. This plugin builds nothing and knows nothing about how the binary it finds was produced.
+This plugin builds nothing and knows nothing about how the binary it finds was produced. Which build a repo should be running, and when it gets replaced, is that repo's business.
 
 ## Replanning is capability-gated
 

@@ -118,6 +118,10 @@ git rev-parse --short HEAD
   show` away rather than gone.
 - A plan file written by a newer binary than yours loads and upgrades forward
   instead of refusing. `SCHEMA_VERSION` now versions only the export envelope.
+- Changing that on-disk shape is a change to the tool, so it is one of the
+  moments the two builds diverge: change it, rebuild, load. The release binary
+  is still writing the old shape until you promote it, and nothing warns you —
+  the plugin cannot, because it does not know a build is under way.
 - This retired the hazard that had bitten hardest: the single-file store became
   unreadable on every `SCHEMA_VERSION` bump, which destroyed the plan three
   times, each recovery losing detail.

@@ -41,7 +41,7 @@ echo "$FCTL"
 
 Entry 2 is a probe, not an assumption that the repo builds anything: where that path does not exist, resolution falls through at no cost. `target/debug` is excluded at every position because a build sitting in a tree someone is editing is not a build anyone decided was good enough, and nothing here can tell the difference from outside.
 
-If nothing resolves, say so and name the four as the fix (`cargo build --release`, or `cargo install --path .` to get it onto `PATH`) — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
+If nothing resolves, say so, name the four positions that were tried, and stop. Don't guess at a path, don't skip the command, and don't build one: obtaining a `forgectl` binary — and deciding which build a repo should be running — is the operator's job, and a repo that builds the tool from source has its own rules about that which this plugin cannot know. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
 
 ## The loop
 
@@ -85,7 +85,7 @@ At any other time pushing is yours to do — `merge-feature` only pushes as a si
 
 A format change no longer risks the plan, and there is no export-before-rebuild dance to remember. Each file in the plan store carries a `format_version`. A file written at an *older* version is upgraded forward when it loads; a file written at a *newer* version still loads, with the keys this build doesn't know about ignored — it just refuses to be rewritten until you're on a build that understands it. Nothing refuses to load because a version number moved, which is exactly what the old single-file store did, three times, each time losing detail.
 
-So if you're implementing a feature whose acceptance criteria change the plan's on-disk shape: change it, rebuild, and load. If something does go wrong, the plan's own git history is the recovery path, because every mutating command commits to it:
+If something does go wrong, the plan's own git history is the recovery path, because every mutating command commits to it:
 
 ```bash
 git -C "$ROOT.plan" log --oneline
