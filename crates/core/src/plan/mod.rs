@@ -8757,8 +8757,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Names the store and the feature for one member of the fan-out below.
+    /// Names the store and the feature for one member of the fan-outs below.
     const SIDECAR_FANOUT: &str = "FORGECTL_TEST_SIDECAR_FANOUT";
+
+    /// Start one member of the ten-writer fan-out: a re-entry of this test
+    /// binary in the child mode [`SIDECAR_FANOUT`] names, which records one
+    /// feature's branch sha and saves — a change set that is empty in the plan
+    /// files and lands entirely in `derived.json`.
+    ///
+    /// `pause` is `None` for a member left to collide however it collides, and
+    /// `Some` for the one member a test means to hold *inside* its own save.
+    ///
+    /// [`lock::TEST_WAIT_LIMIT`] is cleared for every child, and that is not
+    /// tidiness: a test that shortens its own lock wait would otherwise shorten
+    /// theirs too, and the members queued behind a held one would be refused
+    /// for running out of patience — a refusal manufactured by the test rather
+    /// than anything the store did.
+    fn fanout_child(
+        exe: &Path,
+        store: &Path,
+        id: &str,
+        pause: Option<&str>,
+    ) -> std::process::Child {
+        let mut command = std::process::Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "plan::tests::ten_concurrent_processes_lose_no_derived_state",
+                "--test-threads",
+                "1",
+            ])
+            .env(SIDECAR_FANOUT, format!("{}|{}", store.display(), id))
+            .env_remove(lock::TEST_WAIT_LIMIT)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(pause) = pause {
+            command.env(TEST_PAUSE, pause);
+        }
+        command
+            .spawn()
+            .expect("the test binary must be re-runnable")
+    }
+
+    /// What the ten children of a fan-out wrote, read back from `store`, and
+    /// which of them is missing.
+    fn lost_by_the_fanout<'a>(store: &Path, ids: &'a [String]) -> Vec<&'a String> {
+        let back = Database::load(store).expect("the store must load");
+        ids.iter()
+            .filter(|id| back.features[*id].branch_sha.as_deref() != Some(&format!("SHA-{id}")))
+            .collect()
+    }
+
+    /// Wait for a whole fan-out, insisting every member's own save succeeded.
+    fn expect_the_fanout_to_pass(children: Vec<(String, std::process::Child)>) {
+        for (id, child) in children {
+            let out = child.wait_with_output().expect("a child must be waitable");
+            assert!(
+                out.status.success(),
+                "the save of {id} failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Seed a store with the ten features one fan-out writes.
+    fn fanout_store(root: &Path) -> (PathBuf, Vec<String>) {
+        let store = root.join("proj.plan");
+        let ids: Vec<String> = (1..=10).map(|n| format!("f{n}")).collect();
+        let mut seed = Database::new();
+        for id in &ids {
+            seed.add_feature(feature(id));
+        }
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+        (store, ids)
+    }
 
     /// Ten short-lived processes writing ten different features' derived state
     /// at once must lose none of it.
@@ -8778,6 +8853,58 @@ mod tests {
     /// narrower window is needed: ten processes started together run the same
     /// code at the same speed and arrive at the check *in phase*, so the
     /// interleaving it catches is the one that does not happen.
+    ///
+    /// # Why it went on flaking, and what closed it
+    ///
+    /// Even with the read-back this stayed flaky under oversubscription and
+    /// was the last of the concurrency tests that was: six concurrent copies
+    /// of this binary under twenty-four busy-loops on a sixteen-core box
+    /// failed five of thirty-six runs, and none at `--test-threads 8`.
+    ///
+    /// A run count is not what settled it, and this is worth knowing before
+    /// reaching for one: thirty-six runs in that same shape now pass, and so
+    /// do thirty-six runs of a build with `lock::hold` stubbed out to hand
+    /// back an unheld guard. On this box, at this load, the flake will not
+    /// come back either way, so passing runs cannot tell the two builds apart.
+    ///
+    /// What tells them apart is watching the children rather than counting
+    /// the runs. Timestamping entry to and exit from `sidecar`'s `publish` in
+    /// every child says the same thing every time. With the lock stubbed out,
+    /// all ten enter within five milliseconds of each other and the last
+    /// leaves a hundred and sixty milliseconds after the first entered;
+    /// twenty-five runs produced upwards of six hundred publishes abandoned
+    /// because the bytes they merged from had already been replaced, and over
+    /// a hundred entries that were published, overwritten by another writer,
+    /// and put back by the read-back repair. With the lock, the same
+    /// twenty-five runs produce not one of either, and in the run whose spans
+    /// were timestamped no two of the ten publishes overlapped at all.
+    ///
+    /// So the question this feature was opened to answer — a genuine
+    /// contention limit in the store, or a fixture that cannot survive its own
+    /// concurrency — has a measured answer, and it is the first. The fixture
+    /// is sound: the ten writers really do collide on one file, entries really
+    /// are written and then overwritten (not never written, and not rolled
+    /// back), and what kept this test green was the repair loop winning every
+    /// one of those races. That loop is exactly where oversubscription bit —
+    /// `settle` waits for an observable quiet before reading back, and a
+    /// process that is not scheduled is what turns a wait for the store to go
+    /// quiet into a wait that expires.
+    ///
+    /// The store's write lock closed it by removing the collision rather than
+    /// by improving the repair: held across the whole of [`save`], the
+    /// empty-change-set path included, it admits the ten writers one at a
+    /// time and leaves the repair with nothing to repair.
+    ///
+    /// # What it is still worth
+    ///
+    /// Not what it used to be worth. It is no longer the only thing between
+    /// this store and a lost entry, and — as the run counts above show — it is
+    /// no longer able to fail on demand when the mechanism is taken away. What
+    /// it still says, and what nothing else says, is that the guarantee holds
+    /// for ten *real* processes with nothing about their interleaving forced:
+    /// that is the end-to-end measurement, and a test that forces an ordering
+    /// cannot make it. The mechanism it now rests on is pinned deterministically
+    /// next door, in [`a_fan_out_of_savers_is_admitted_one_at_a_time`].
     #[test]
     fn ten_concurrent_processes_lose_no_derived_state() {
         if let Ok(spec) = std::env::var(SIDECAR_FANOUT) {
@@ -8800,57 +8927,21 @@ mod tests {
 
         let _guard = lock_process_env();
         let root = save_scratch("sidecar-fanout");
-        let store = root.join("proj.plan");
-
-        let ids: Vec<String> = (1..=10).map(|n| format!("f{n}")).collect();
-        let mut seed = Database::new();
-        for id in &ids {
-            seed.add_feature(feature(id));
-        }
-        seed.default_branch = NO_TRUNK.to_string();
-        seed.save(&store).expect("the first save creates the store");
+        let (store, ids) = fanout_store(&root);
         let before = commits(&store);
 
         let mut rendezvous = Rendezvous::beside(&store);
         let exe = std::env::current_exe().expect("a test binary knows its own path");
         let mut children: Vec<(String, std::process::Child)> = ids
             .iter()
-            .map(|id| {
-                let child = std::process::Command::new(&exe)
-                    .args([
-                        "--exact",
-                        "plan::tests::ten_concurrent_processes_lose_no_derived_state",
-                        "--test-threads",
-                        "1",
-                    ])
-                    .env(SIDECAR_FANOUT, format!("{}|{}", store.display(), id))
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .expect("the test binary must be re-runnable");
-                (id.clone(), child)
-            })
+            .map(|id| (id.clone(), fanout_child(&exe, &store, id, None)))
             .collect();
 
         rendezvous.wait_for(&mut children);
         rendezvous.release();
+        expect_the_fanout_to_pass(children);
 
-        for (id, child) in children {
-            let out = child.wait_with_output().expect("a child must be waitable");
-            assert!(
-                out.status.success(),
-                "the save of {id} failed:\n{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        let back = Database::load(&store).expect("the store must load");
-        let lost: Vec<&String> = ids
-            .iter()
-            .filter(|id| back.features[*id].branch_sha.as_deref() != Some(&format!("SHA-{id}")))
-            .collect();
+        let lost = lost_by_the_fanout(&store, &ids);
         assert!(
             lost.is_empty(),
             "{} of {} concurrent writes were lost: {:?}",
@@ -8862,6 +8953,132 @@ mod tests {
             commits(&store),
             before,
             "derived state must never reach git, however many processes write it"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The ten writers are admitted one at a time — and *that*, not the
+    /// sidecar's read-back repair, is why the fan-out above loses nothing.
+    ///
+    /// The test above cannot say this. It observes ten processes going in and
+    /// an intact store coming out, and both of the store's two mechanisms
+    /// produce exactly that picture: writers that never met, and writers that
+    /// met and then cleaned up after each other. Telling those apart was the
+    /// whole question behind `concurrent-save-fanout-flake`, and it had to be
+    /// answered with instrumentation because the two are indistinguishable
+    /// from the outcome — which is also why that test could not be made to
+    /// fail on demand once the lock was in place. This one is the part of the
+    /// answer that can be kept as an assertion.
+    ///
+    /// It is the *same* fan-out, not a synthetic holder: ten real processes,
+    /// released together, each saving one feature's branch sha and nothing
+    /// else, so what is being locked is the empty-change-set path every sync
+    /// arm, both claim arms and every one of `workctl`'s saves take. One of
+    /// the ten is held inside its own `sidecar::publish` — inside `save`, and
+    /// therefore inside the guard — and while it is there the store is closed
+    /// to this process's own sidecar-only save, which is refused and names the
+    /// child it queued behind. Then the child is let go and all ten land.
+    ///
+    /// Blocked before, succeeds after — and it is the first half that carries
+    /// the evidence, because the second passes with or without a lock: with
+    /// [`lock::hold`] handing back an unheld guard the refusal becomes a
+    /// success and the test fails there, immediately, on an idle machine,
+    /// every time. That is what this test is for — the failure it
+    /// stands in for needed a saturated sixteen-core box and even then turned
+    /// up in about one run in seven.
+    ///
+    /// The parent's wait is shortened and the children's deliberately is not;
+    /// see [`fanout_child`]. Nine of the ten are queued on the `flock` while
+    /// the tenth is held, and they must wait it out rather than run out of
+    /// patience — the queue draining is the second half of what is being
+    /// asserted.
+    #[test]
+    fn a_fan_out_of_savers_is_admitted_one_at_a_time() {
+        let _guard = lock_process_env();
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
+        let root = save_scratch("fanout-exclusion");
+        let (store, ids) = fanout_store(&root);
+        let before = commits(&store);
+
+        // The writer the store is asked about below, and the establishing half
+        // of the question it is asked: run uncontended, its change set is
+        // empty, so what it makes is the sidecar-only save rather than a
+        // commit. A save that committed would be queueing for a different
+        // guard than the one this test is about.
+        let idle = Database::load(&store).expect("the store must load");
+        idle.save(&store)
+            .expect("a save with nothing to commit must still succeed");
+        assert_eq!(
+            commits(&store),
+            before,
+            "this save was supposed to have an empty change set, and it committed"
+        );
+
+        let mut gate = Rendezvous::beside(&store);
+        // A second meeting point, because one cannot serve both halves: the
+        // children stop at `gate` *before* their saves and inside `mid_save`
+        // *during* one, and releasing a rendezvous ends it.
+        let mut mid_save = Rendezvous::beside(&root.join("mid-save"));
+        let held_at = mid_save.pause(&format!("{PAUSE_INSIDE_SIDECAR}-derived.json"));
+
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let mut children: Vec<(String, std::process::Child)> = ids
+            .iter()
+            .enumerate()
+            .map(|(n, id)| {
+                // Exactly one of the ten stops inside its save. The other nine
+                // are the ordinary fan-out, and they are what makes the queue
+                // behind it a real one.
+                let pause = (n == 0).then_some(held_at.as_str());
+                (id.clone(), fanout_child(&exe, &store, id, pause))
+            })
+            .collect();
+
+        gate.wait_for(&mut children);
+        let held = children[0].1.id();
+        gate.release();
+
+        // Returns when that child is inside `publish`, which it can only reach
+        // through `save`, which takes the store's guard on the way in. Which
+        // of the ten got there first does not matter and is not assumed: this
+        // waits for the one that was told to stop, however far down the queue
+        // it was.
+        mid_save.wait_for(&mut children[..1]);
+
+        let report = idle
+            .save(&store)
+            .expect_err("a store somebody is inside must not be written past");
+        assert!(
+            report.contains(&format!("pid {held}")),
+            "the refusal must name the member of the fan-out it queued behind ({held}): {report}"
+        );
+        assert_eq!(
+            idle.last_save_outcome(),
+            SaveOutcome::Refused,
+            "queueing behind a live writer is retryable, not a broken store"
+        );
+
+        mid_save.release();
+        expect_the_fanout_to_pass(children);
+
+        let lost = lost_by_the_fanout(&store, &ids);
+        assert!(
+            lost.is_empty(),
+            "{} of {} writes were lost while the queue drained: {:?}",
+            lost.len(),
+            ids.len(),
+            lost
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "nothing in this test ever had anything to commit"
+        );
+        assert_eq!(
+            divergence(&store),
+            "",
+            "the checkout must be clean after eleven writers have queued through it"
         );
 
         let _ = std::fs::remove_dir_all(&root);
