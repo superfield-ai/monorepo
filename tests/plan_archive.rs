@@ -24,14 +24,26 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` with a clean environment.
+/// Run `fctl --db <store> <args…>` with a clean environment, standing beside
+/// the store rather than wherever `cargo test` was launched.
 ///
 /// `FORGECTL_CAPS` and `FORGECTL_AGENT` are unset rather than inherited: a
 /// capability refusal prints nothing these tests are about, and one inherited
 /// from the developer's own shell would make them pass or fail for a reason
 /// that has nothing to do with the archive.
+///
+/// The working directory is the same kind of inherited input, and it bit for
+/// real: `select-next` refuses when the trunk of the repository the process is
+/// standing in has uncommitted paths, and a child process inherits this test
+/// binary's directory — this project's own checkout. So a stray untracked file
+/// in the tree made `select_next_and_show_plan_answer_from_the_active_set`
+/// exit 6 with a refusal about *this* repo, in a test about archived features
+/// in a scratch store. `store.parent()` is the scratch root [`scratch`] made
+/// under the system temp directory — no checkout this suite can dirty — so the
+/// question no longer has an answer that varies.
 fn fctl(store: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .current_dir(beside(store))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -39,6 +51,14 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .output()
         .expect("the fctl binary must be runnable")
+}
+
+/// The scratch directory a store lives in — every store in this file is a
+/// direct child of one, created by [`scratch`].
+fn beside(store: &Path) -> &Path {
+    store
+        .parent()
+        .expect("every store here sits inside a scratch directory")
 }
 
 /// [`fctl`] with the `replan` capability granted, which `reopen` requires.
@@ -49,6 +69,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
 /// that needs the capability.
 fn fctl_replan(store: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .current_dir(beside(store))
         .arg("--db")
         .arg(store)
         .args(args)

@@ -6771,16 +6771,18 @@ mod tests {
     fn cmd_select_next_claim_advances_proposed_to_in_progress() {
         let mut db = Database::new();
         db.add_feature(make_feature("a")); // starts proposed, no branch
-        let dirty = execute_command(
-            &mut db,
-            Commands::SelectNext {
-                allow_dirty: false,
-                claim: true,
-            },
-            Some("agent-1"),
-            1_000,
-        )
-        .is_dirty();
+        let dirty = in_clean_trunk("forgectl-lib-select-next-claim-test", || {
+            execute_command(
+                &mut db,
+                Commands::SelectNext {
+                    allow_dirty: false,
+                    claim: true,
+                },
+                Some("agent-1"),
+                1_000,
+            )
+            .is_dirty()
+        });
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert_eq!(db.features["a"].claimed_at, Some(1_000));
@@ -6795,16 +6797,18 @@ mod tests {
         f.branch_sha = Some("abc".to_string());
         f.draft = false;
         db.add_feature(f);
-        let dirty = execute_command(
-            &mut db,
-            Commands::SelectNext {
-                allow_dirty: false,
-                claim: true,
-            },
-            Some("agent-1"),
-            1_000,
-        )
-        .is_dirty();
+        let dirty = in_clean_trunk("forgectl-lib-select-next-coded-test", || {
+            execute_command(
+                &mut db,
+                Commands::SelectNext {
+                    allow_dirty: false,
+                    claim: true,
+                },
+                Some("agent-1"),
+                1_000,
+            )
+            .is_dirty()
+        });
         assert!(dirty);
         assert_eq!(
             db.features["a"].claimed_by.as_deref(),
@@ -7303,16 +7307,18 @@ mod tests {
     fn cmd_select_next_without_claim_never_mutates() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let dirty = execute_command(
-            &mut db,
-            Commands::SelectNext {
-                allow_dirty: false,
-                claim: false,
-            },
-            Some("agent-1"),
-            1_000,
-        )
-        .is_dirty();
+        let dirty = in_clean_trunk("forgectl-lib-select-next-pure-read-test", || {
+            execute_command(
+                &mut db,
+                Commands::SelectNext {
+                    allow_dirty: false,
+                    claim: false,
+                },
+                Some("agent-1"),
+                1_000,
+            )
+            .is_dirty()
+        });
         assert!(!dirty, "a plain select must stay a pure read");
         assert!(db.features["a"].claimed_by.is_none());
         assert_eq!(db.features["a"].status, FeatureStatus::Proposed);
@@ -7331,17 +7337,19 @@ mod tests {
         db.add_feature(a);
         db.add_feature(b);
         db.assign_feature("a", "p1").unwrap();
-        let dirty = execute_command(
-            &mut db,
-            Commands::SelectBatch {
-                max_speculative: 2,
-                allow_dirty: false,
-                claim: true,
-            },
-            Some("agent-1"),
-            1_000,
-        )
-        .is_dirty();
+        let dirty = in_clean_trunk("forgectl-lib-select-batch-claim-test", || {
+            execute_command(
+                &mut db,
+                Commands::SelectBatch {
+                    max_speculative: 2,
+                    allow_dirty: false,
+                    claim: true,
+                },
+                Some("agent-1"),
+                1_000,
+            )
+            .is_dirty()
+        });
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert!(
@@ -7361,7 +7369,11 @@ mod tests {
             Commands::SelectNext { claim, .. } => assert!(*claim),
             other => panic!("wrong command: {}", command_name(other)),
         }
-        let dirty = execute_command(&mut db, cli.command, Some("agent-1"), 1_000).is_dirty();
+        // `select-next` with no `--allow-dirty` parses to `allow_dirty: false`,
+        // so this reaches the same working-tree probe the handler tests do.
+        let dirty = in_clean_trunk("forgectl-lib-select-next-e2e-test", || {
+            execute_command(&mut db, cli.command, Some("agent-1"), 1_000).is_dirty()
+        });
         assert!(dirty);
         assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
         assert_eq!(db.features["a"].status, FeatureStatus::InProgress);
@@ -8194,6 +8206,92 @@ mod tests {
         let out = f();
         std::env::set_current_dir(previous).unwrap();
         out
+    }
+
+    /// Run `f` standing in a fresh, clean, single-commit git repo on `main`.
+    ///
+    /// `select-next`, `select-batch` and `tick` all begin with
+    /// [`refuse_on_dirty_trunk`], which asks git about the *process's* working
+    /// directory. Under `cargo test` that is whatever checkout the suite was
+    /// launched from, so the answer depended on the state of the repo being
+    /// worked on rather than on anything the test set up: a leftover `pb.log`
+    /// sitting untracked in the tree made every one of these commands refuse,
+    /// and the claim assertions failed for a reason unrelated to claiming.
+    /// Because `cargo test --workspace` is this repo's configured CI command,
+    /// that was a false red on the merge gate rather than mere untidiness.
+    ///
+    /// The fixture is on `main` and clean, which is exactly the case
+    /// `refuse_on_dirty_trunk` lets through — `Database::new()` resolves trunk
+    /// to `main` with no config, and `init_repo` runs `git init -qb main`, so
+    /// the branch matches and the working tree probe finds nothing. Its dirty
+    /// twin is covered by `select_next_refuses_on_a_dirty_trunk` below, so
+    /// standing in a clean fixture hides no behaviour: the refusal is still
+    /// asserted, just against a tree the suite owns.
+    ///
+    /// Passing `allow_dirty: true` instead was the cheaper alternative and it
+    /// loses: it would silence the probe in tests while leaving the real
+    /// default path — the one every caller takes — unexercised by any of them.
+    fn in_clean_trunk<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        let _guard = lock_cwd();
+        let repo = init_repo(name);
+        let out = in_dir(&repo, f);
+        let _ = std::fs::remove_dir_all(&repo);
+        out
+    }
+
+    /// The behaviour `in_clean_trunk` must not have swept away: an untracked
+    /// file on trunk makes `select-next` refuse rather than hand out work,
+    /// because starting on a dirty base strands those edits where no branch
+    /// carries them.
+    ///
+    /// The dirt is a file this test writes into its own fixture, never the
+    /// suite's own checkout — that is the whole point of the fixture.
+    #[test]
+    fn select_next_refuses_on_a_dirty_trunk() {
+        let _guard = lock_cwd();
+        let repo = init_repo("forgectl-lib-dirty-trunk-test");
+        std::fs::write(repo.join("stray.txt"), "untracked\n").unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        let refused = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::SelectNext {
+                    allow_dirty: false,
+                    claim: true,
+                },
+                Some("agent-1"),
+                1_000,
+            )
+        });
+        assert_eq!(
+            refused.exit_code(),
+            EXIT_REFUSED,
+            "an untracked file on trunk must stop select-next handing out work"
+        );
+        assert!(
+            db.features["a"].claimed_by.is_none(),
+            "a refused select must not have claimed anything"
+        );
+
+        // And `--allow-dirty` is the documented override, on the same tree.
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::SelectNext {
+                    allow_dirty: true,
+                    claim: true,
+                },
+                Some("agent-1"),
+                1_000,
+            )
+            .is_dirty()
+        });
+        assert!(dirty, "--allow-dirty must get past the same tree");
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// A configuration where no layer names a plan store, so the sibling
