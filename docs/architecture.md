@@ -804,6 +804,10 @@ CI is not hardcoded to any language, framework, or tool. The user defines a **sh
 2. `run-ci <feature>` checks out the feature branch, runs `sh -c "<ci_command>"`, records exit code, switches back to main.
 3. The CI command can be anything: `cargo test`, `docker compose up`, `make ci`, a script that spins up a docker-compose cluster inside a container, etc.
 
+**Today that `sh -c` runs on the host and inherits the caller's entire environment.** Nothing confines it, and this is the single largest gap between what this document describes and what a reader would reasonably assume, given that the section below confines agents so carefully. Two consequences are observed rather than theoretical: a gate verdict can depend on the shell that invoked it (a `sync-all` carrying `FORGECTL_AGENT` fails two workctl tests that the same commit passes under `env -u`), and a CI run can reach and modify host state outside the repository entirely.
+
+[`technical/universal-isolation.md`](technical/universal-isolation.md), adopted 2026-08-24, rules that this must change: a CI job runs in a container the way a GitHub Actions job does, with no ambient environment, no access to other binaries or files, only the source at the branch under evaluation, and the same confinement mechanism agents get. `ci-runs-unconfined` is the feature that closes it. Until it lands, treat every statement in this section as describing an **unconfined** host process.
+
 ### Review
 
 Review is a derived gate — it computes a verdict from stored CI test counts and feature status. No script execution. It evaluates whether tests ran and whether coverage meets a threshold.
@@ -1045,9 +1049,24 @@ workctl sandbox clear
 
 Only `--image` is required. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
 
+### What is confined, and what is not
+
+Sandboxing is documented under workctl because that is where the feature lives, and organising by component is how the gap above went unnoticed for so long: no page asked the question that spans components. This table asks it. It is an inventory of **everything the system spawns**, so that an uncovered row is visible by reading rather than by grepping for a negative.
+
+| Spawned | By | Runs where | Confined by | Inherits |
+|---|---|---|---|---|
+| Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; `--no-sandbox` is an explicit opt-out | Only variables named with `--env` |
+| `ci_command` | `forgectl run-ci` / `sync-all` | **Host** | **Nothing** | **The caller's entire environment** |
+| Plan-store git plumbing | `forgectl` (every mutating command) | Host | Not confined, and deliberately so — these are forgectl's own calls with arguments forgectl chose, not untrusted input | Environment minus the six repository variables `plan/git.rs` clears |
+| Code-repo git calls | `forge_git` | Host | Not confined, same reasoning | The caller's environment, on purpose: these are meant to see the caller's repository |
+
+Row 2 is the adopted-but-unbuilt one. When `ci-runs-unconfined` lands it should read like row 1, because [`technical/universal-isolation.md`](technical/universal-isolation.md) rules that there is one policy rather than two. **A new kind of spawned process is expected to add a row here**; that is the point of the table, and a row saying "not confined, and here is why that is acceptable" is a perfectly good row. A missing row is not.
+
 ### Why Docker only
 
-Docker is the sole mechanism, deliberately. This project already runs CI commands in containers, so it is the established convention here, and one mechanism that is actually exercised beats several that are not. There is no bubblewrap or per-host wrapper option to keep working.
+Docker is the sole mechanism, deliberately: one mechanism that is actually exercised beats several that are not, and there is no bubblewrap or per-host wrapper option to keep working.
+
+This paragraph used to justify the choice by saying "this project already runs CI commands in containers, so it is the established convention here". That was false and is worth leaving a scar on rather than quietly deleting, because of *how* it was false. What is true is that the CI **examples** above show an operator writing `docker run` inside their own command string — a convention among users of the tool, not a property of the tool. `forge_ci::run_ci_script_in` is `sh -c` on the host. A sentence that reads as a statement about the system, and is really a statement about what its users tend to type, is exactly the kind of claim the trust-boundary table below exists to make uninferrable.
 
 The cost is real and worth stating: **the image must contain the agent CLI.** A host-installed `claude` or `opencode` will not run inside a stock image — it needs its runtime, its `node_modules`, and its credentials. Building that image is a prerequisite for using a real agent under confinement, not an optional extra.
 

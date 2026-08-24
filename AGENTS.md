@@ -170,6 +170,35 @@ cargo fmt --all -- --check
   any other project file — so a red suite blocks the merge gate rather than
   merely being untidy.
 - Tests must cover the behaviour, not just compile alongside it.
+- **The gate runs on the host, not in a container, and inherits your shell.**
+  So `FORGECTL_AGENT=me fctl sync-all <id>` hands that variable to `cargo test`
+  and two workctl tests fail on a commit that passes under
+  `env -u FORGECTL_AGENT`. Until `tests-read-ambient-environment` and
+  `ci-runs-unconfined` land, run every `sync-all` and `run-ci` with
+  `env -u FORGECTL_AGENT`, and read a red gate against a clean tree before
+  believing it. `docs/technical/universal-isolation.md` is where this is going.
+
+## What forgectl does not do
+
+Kept because a boundary nobody wrote down cannot be noticed to be missing —
+which is exactly how "the sandbox confines agents, and nothing confines CI"
+survived in a codebase whose docs describe confinement at length.
+
+- **It does not confine the CI command.** `run_ci` is `sh -c` on the host. The
+  sandbox is workctl's, and it wraps the agent that writes code, not the
+  command that judges it. Adopted to change; see above.
+- **It does not know an LLM exists.** Prompts, vendors, flows and model routing
+  are workctl's, one layer up. A change that teaches forgectl about an agent is
+  in the wrong crate.
+- **It does not read your CI command's output for structure.** Exit code 0 is
+  green and that is all. Parsing counts out of arbitrary output would mean
+  hardcoding pytest/cargo assumptions, which is what making CI a user command
+  was meant to avoid — see `crates/ci/src/lib.rs`.
+- **It does not review code.** There are no PRs and no human review gate. The
+  `review` verdict is derived from recorded CI facts, not from reading a diff.
+- **It does not claim work for you.** `ensure-worktree` is a git operation and
+  writes nothing to the ledger; taking a feature is `fctl claim <id>`, and it
+  is the worker's job.
 - Green gates and a merge still leave the change invisible to the workflow.
   The last step of finishing a feature is promoting it into the tools that run
   the next one: rebuild `target/release/fctl`, and — if the feature touched
