@@ -900,6 +900,7 @@ impl Database {
                 if f.problem.is_empty() {
                     errs.push("missing problem".to_string());
                 }
+                errs.extend(dag::touchpoint_findings(f));
                 if f.branch_name.is_empty() {
                     errs.push("missing branch_name".to_string());
                 }
@@ -3571,6 +3572,192 @@ mod tests {
         db.add_feature(f);
         let issues = db.audit_features_pure();
         assert!(issues.iter().any(|i| i.contains("acceptance_criteria")));
+    }
+
+    /// A specced feature with no touchpoints is a feature whose conflict
+    /// surface is unknowable, and the audit has to say so. Filed against a
+    /// feature that also has criteria and a test plan, so the finding cannot
+    /// be the old spec-gap complaints under a new name.
+    #[test]
+    fn audit_features_flags_a_specced_feature_with_no_touchpoints() {
+        let mut db = Database::new();
+        let mut f = make_feature("blind");
+        f.status = FeatureStatus::Specced;
+        f.expected_touchpoints = Vec::new();
+        db.add_feature(f);
+        assert!(
+            db.audit_features_pure()
+                .iter()
+                .any(|i| i == "blind: missing expected_touchpoints"),
+            "issues were {:?}",
+            db.audit_features_pure()
+        );
+
+        // The other half of the pair: fill the list and the finding goes away,
+        // so what fired was the empty list and not the feature's mere presence.
+        db.features
+            .get_mut("blind")
+            .unwrap()
+            .expected_touchpoints
+            .push("src/lib.rs".to_string());
+        assert!(
+            !db.audit_features_pure()
+                .iter()
+                .any(|i| i.contains("expected_touchpoints")),
+            "issues were {:?}",
+            db.audit_features_pure()
+        );
+    }
+
+    /// Archived records are exempt, like the archived groups `audit_groups`
+    /// skips: the load leaves a stub whose empty vectors say nothing about the
+    /// plan.
+    #[test]
+    fn audit_features_exempts_an_archived_feature_from_the_touchpoint_check() {
+        let mut db = Database::new();
+        let mut f = make_feature("filed");
+        f.status = FeatureStatus::Specced;
+        f.expected_touchpoints = Vec::new();
+        db.add_feature(f);
+        assert!(
+            db.audit_features_pure()
+                .iter()
+                .any(|i| i.contains("expected_touchpoints")),
+            "the same record must be flagged while it is active"
+        );
+
+        db.features.get_mut("filed").unwrap().archived_at = Some(1);
+        assert!(
+            !db.audit_features_pure()
+                .iter()
+                .any(|i| i.contains("expected_touchpoints")),
+            "issues were {:?}",
+            db.audit_features_pure()
+        );
+
+        // And wontfix, the other exemption the existing checks already make.
+        let mut w = make_feature("dropped");
+        w.status = FeatureStatus::Wontfix;
+        w.expected_touchpoints = Vec::new();
+        db.add_feature(w);
+        assert!(
+            !db.audit_features_pure()
+                .iter()
+                .any(|i| i.starts_with("dropped:")),
+            "issues were {:?}",
+            db.audit_features_pure()
+        );
+    }
+
+    /// `parallel_safe` with nothing to check it against is its own finding,
+    /// and it names the flag — an assertion of disjointness nothing can
+    /// verify is a different problem from missing data.
+    #[test]
+    fn audit_features_names_parallel_safe_when_the_touchpoints_are_empty() {
+        let mut db = Database::new();
+        let mut f = make_feature("claims-safe");
+        f.status = FeatureStatus::Specced;
+        f.parallel_safe = true;
+        f.expected_touchpoints = Vec::new();
+        db.add_feature(f);
+        let issues = db.audit_features_pure();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i == "claims-safe: parallel_safe=true with empty expected_touchpoints"),
+            "issues were {:?}",
+            issues
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i == "claims-safe: missing expected_touchpoints"),
+            "the plain finding stays too, so the two are distinct lines: {:?}",
+            issues
+        );
+
+        // Clear the flag and only the plain finding is left, so the second
+        // line is the flag's and not a duplicate of the first.
+        db.features.get_mut("claims-safe").unwrap().parallel_safe = false;
+        assert!(
+            !db.audit_features_pure()
+                .iter()
+                .any(|i| i.contains("parallel_safe")),
+            "issues were {:?}",
+            db.audit_features_pure()
+        );
+    }
+
+    /// A proposed feature has no spec yet, so an empty touchpoint list is not
+    /// news — the missing criteria and test plan already say it.
+    #[test]
+    fn audit_features_does_not_flag_a_proposed_feature_for_touchpoints() {
+        let mut db = Database::new();
+        let mut f = make_feature("idea");
+        f.status = FeatureStatus::Proposed;
+        f.parallel_safe = true;
+        f.expected_touchpoints = Vec::new();
+        db.add_feature(f);
+        let issues = db.audit_features_pure();
+        assert!(
+            !issues.iter().any(|i| i.contains("touchpoints")),
+            "issues were {:?}",
+            issues
+        );
+
+        // Spec it and the same record is flagged, so the exemption is the
+        // status and not some other reason the check never ran.
+        db.features.get_mut("idea").unwrap().status = FeatureStatus::Specced;
+        let issues = db.audit_features_pure();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i == "idea: missing expected_touchpoints")
+                && issues
+                    .iter()
+                    .any(|i| i == "idea: parallel_safe=true with empty expected_touchpoints"),
+            "issues were {:?}",
+            issues
+        );
+    }
+
+    /// `validate-feature` and `audit-features` answer the same question about
+    /// one record, which is the whole reason the check lives in one function.
+    #[test]
+    fn validate_feature_reports_the_same_touchpoint_gap_as_the_audit() {
+        let mut db = Database::new();
+        let mut f = make_feature("blind");
+        f.status = FeatureStatus::Specced;
+        f.parallel_safe = true;
+        f.expected_touchpoints = Vec::new();
+        db.add_feature(f);
+        db.add_group({
+            let mut g = make_group("p1");
+            g.children = vec![GroupChild::Feature("blind".to_string())];
+            g
+        });
+        let errs = db.validate_feature("blind");
+        assert!(
+            errs.iter().any(|e| e == "missing expected_touchpoints")
+                && errs
+                    .iter()
+                    .any(|e| e == "parallel_safe=true with empty expected_touchpoints"),
+            "errs were {:?}",
+            errs
+        );
+
+        db.features
+            .get_mut("blind")
+            .unwrap()
+            .expected_touchpoints
+            .push("crates/core/src/dag.rs".to_string());
+        assert!(
+            !db.validate_feature("blind")
+                .iter()
+                .any(|e| e.contains("touchpoints")),
+            "errs were {:?}",
+            db.validate_feature("blind")
+        );
     }
 
     #[test]

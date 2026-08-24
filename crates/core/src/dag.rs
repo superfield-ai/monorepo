@@ -838,6 +838,39 @@ pub fn bump_to_soonest(
     None
 }
 
+/// The touchpoint findings for one feature — the shared body behind
+/// `audit_features`' sweep and `Database::validate_feature`'s single-record
+/// check, so the two cannot disagree about what an unusable touchpoint list
+/// is. The caller prefixes the id if its output convention wants one.
+///
+/// Empty touchpoints are a finding only once a spec exists. A `Proposed`
+/// feature has not been specced yet, and both callers already report it
+/// incomplete through its missing criteria and test plan, so a third line
+/// would say the same thing a third time. Done and archived records are
+/// exempt for the reason `audit_groups` skips an archived group: nothing is
+/// going to act on them, and the load leaves a stub in an archived record's
+/// place whose empty vectors are an artefact of the deferred read rather than
+/// a fact about the plan.
+///
+/// `parallel_safe` earns a second line instead of a longer first one. An
+/// empty list is missing data; an empty list flagged safe to run beside
+/// anything is an assertion of disjointness with nothing behind it, and the
+/// reader has to be told which of the two they are looking at.
+pub fn touchpoint_findings(f: &Feature) -> Vec<String> {
+    let mut findings = Vec::new();
+    if f.status == FeatureStatus::Proposed || f.status.is_done() || f.archived_at.is_some() {
+        return findings;
+    }
+    if !f.expected_touchpoints.is_empty() {
+        return findings;
+    }
+    findings.push("missing expected_touchpoints".to_string());
+    if f.parallel_safe {
+        findings.push("parallel_safe=true with empty expected_touchpoints".to_string());
+    }
+    findings
+}
+
 pub fn audit_features(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -855,6 +888,9 @@ pub fn audit_features(
         }
         if f.problem.is_empty() {
             issues.push(format!("{}: missing problem", id));
+        }
+        for finding in touchpoint_findings(f) {
+            issues.push(format!("{}: {}", id, finding));
         }
         if f.risk == 0 || f.risk > 10 {
             issues.push(format!("{}: risk {} out of range 1-10", id, f.risk));
