@@ -682,14 +682,16 @@ leading `!` — those are operators wherever they appear outside parentheses.
 **There is no truthiness.** A bare path is not a condition: `.ok` does not mean
 "`.ok` is present and truthy", because that would mean this language deciding
 what `0`, `""` and `[]` are worth in somebody else's JSON. Write `.ok == true`.
-This document used to list negation as `! .field`, which was never readable —
-the evaluator answered `true` to it unconditionally, so the branch fired on
-every response. `flow register` now refuses a bare path (and a `!` on one) with
-the reason, along with a condition whose parentheses do not balance and one
-whose grouping puts a parenthesis on the left of a comparison — both of which
-also used to answer `true` unconditionally under a leading `!`. A flow that
-predates the check takes its `default:`, and note that one unreadable operand
-is enough: an unreadable fragment poisons the whole condition rather than
+Negation follows from that: `! .field` is not a condition either, since there is
+no bare path for it to negate — write `!(.field == true)` or `.field != true`.
+
+`flow register` refuses a bare path and a `!` on one, with the reason, along
+with a condition whose parentheses do not balance and one whose grouping puts a
+parenthesis on the left of a comparison (`(.a == 1) == 2`). Each of those is a
+condition no reader can assign a meaning to, and the refusal happens at
+registration because that is the last moment a human is still watching. A flow
+registered before the check takes its `default:`, and note that one unreadable
+operand is enough: an unreadable fragment poisons the whole condition rather than
 counting as locally false, so `.a == 1 || .ok` matches nothing even when `.a`
 is `1`. Half-working is how a mistyped branch sits in a flow for months
 looking correct.
@@ -1066,7 +1068,7 @@ Row 2 is the adopted-but-unbuilt one. When `ci-runs-unconfined` lands it should 
 
 Docker is the sole mechanism, deliberately: one mechanism that is actually exercised beats several that are not, and there is no bubblewrap or per-host wrapper option to keep working.
 
-This paragraph used to justify the choice by saying "this project already runs CI commands in containers, so it is the established convention here". That was false and is worth leaving a scar on rather than quietly deleting, because of *how* it was false. What is true is that the CI **examples** above show an operator writing `docker run` inside their own command string — a convention among users of the tool, not a property of the tool. `forge_ci::run_ci_script_in` is `sh -c` on the host. A sentence that reads as a statement about the system, and is really a statement about what its users tend to type, is exactly the kind of claim the trust-boundary table below exists to make uninferrable.
+Note what this choice does *not* rest on. The CI **examples** above show an operator writing `docker run` inside their own command string, and that is a convention among users of the tool rather than a property of the tool: `forge_ci::run_ci_script_in` is `sh -c` on the host. Confinement of CI is the adopted design in [`technical/universal-isolation.md`](technical/universal-isolation.md), not something the current code already does.
 
 The cost is real and worth stating: **the image must contain the agent CLI.** A host-installed `claude` or `opencode` will not run inside a stock image — it needs its runtime, its `node_modules`, and its credentials. Building that image is a prerequisite for using a real agent under confinement, not an optional extra.
 
