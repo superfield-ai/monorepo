@@ -105,6 +105,21 @@ pub fn check_condition(condition: &str) -> Result<(), String> {
 fn parse(condition: &str) -> Result<Cond<'_>, String> {
     let cond = condition.trim();
 
+    // Before anything else, because every step below is written for an
+    // expression whose parentheses close. An unbalanced one does not fail
+    // those steps, it slips past them: `strip_wrapping_parens` declines,
+    // `split_top_level` finds no operator at depth zero because the depth
+    // never returns to zero, and what reaches the comparison is `(.a == 1`,
+    // whose *path* is `(.a`. No response has a key called `(.a`, so the
+    // comparison is false — and under a leading `!` that false became
+    // `true` for every response the flow would ever see. A branch that is
+    // unconditionally taken is the exact failure this module exists to stop,
+    // so the malformed input is refused here rather than allowed to decay
+    // into a lookup miss.
+    if !parens_balance(cond) {
+        return Err(unbalanced_parens(cond));
+    }
+
     if let Some(inner) = strip_wrapping_parens(cond) {
         return parse(inner);
     }
@@ -135,11 +150,26 @@ fn parse(condition: &str) -> Result<Cond<'_>, String> {
         .min_by_key(|(idx, _, _)| *idx);
 
     match comparison {
-        Some((idx, op, negated)) => Ok(Cond::Compare {
-            path: cond[..idx].trim(),
-            expected: cond[idx + op.len()..].trim(),
-            negated,
-        }),
+        Some((idx, op, negated)) => {
+            let path = cond[..idx].trim();
+            // A balanced expression can still hand a parenthesis to the path:
+            // `(.a == 1) == 2` closes every bracket it opens, yet the leftmost
+            // operator splits it into the path `(.a` and the expected value
+            // `1) == 2`. That is the same always-false lookup the balance
+            // check above was added to prevent, arriving by a different route,
+            // so the path is checked on its own rather than trusted because
+            // the whole string balanced. The expected value is deliberately
+            // *not* checked: it is bare unquoted text, and `.msg == (hello)`
+            // is a legitimate thing to compare against.
+            if path.contains('(') || path.contains(')') {
+                return Err(not_a_path(path));
+            }
+            Ok(Cond::Compare {
+                path,
+                expected: cond[idx + op.len()..].trim(),
+                negated,
+            })
+        }
         // A bare path is not a truth test in this grammar. There is no
         // `.field` meaning "field is present and truthy", and inventing one
         // would mean deciding what `0`, `""` and `[]` are worth — a guess this
@@ -149,6 +179,51 @@ fn parse(condition: &str) -> Result<Cond<'_>, String> {
         // whatever `.ok` holds, which is how the old `-> bool` shape composed.
         None => Err(not_a_condition(cond)),
     }
+}
+
+/// Whether every `(` in `cond` is closed, and none closes before it opens.
+///
+/// Deliberately a whole-string question asked once at the top of [`parse`],
+/// rather than a check inside [`strip_wrapping_parens`]: that function answers
+/// "are these parentheses wrapping the whole expression", and returning `None`
+/// is its honest answer for `(.a == 1) && (.b == 2)` as much as for `(.a == 1`.
+/// Only one of those two is malformed, and telling them apart is not its job.
+fn parens_balance(cond: &str) -> bool {
+    let mut depth = 0i32;
+    for ch in cond.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// Why the left side of a comparison cannot be read as a path.
+fn not_a_path(path: &str) -> String {
+    format!(
+        "`{}` is not a path: a parenthesis reached the left of a comparison, \
+         which means the grouping does not say what it looks like it says. \
+         Write `(.a == 1) && (.b == 2)` rather than `(.a == 1) == 2`.",
+        path
+    )
+}
+
+/// Why `cond`'s parentheses do not close, phrased for whoever wrote the flow.
+fn unbalanced_parens(cond: &str) -> String {
+    format!(
+        "`{}` has unbalanced parentheses. Every `(` must be closed — an \
+         unclosed one used to be read as part of a field name, which made the \
+         comparison false and, under a leading `!`, made the branch always \
+         taken.",
+        cond
+    )
 }
 
 /// Why `cond` is not a condition, phrased for whoever wrote the flow file.
@@ -323,6 +398,22 @@ fn matches_simple(val: Option<&Value>, expected: &str) -> bool {
 /// crate, and forge-core is built without `cfg(test)` for that crate's test
 /// binary, so a test-only table would simply not exist where it is needed.
 pub const CONDITION_TRUTH_TABLE: &[(&str, &str, bool)] = &[
+    // Unbalanced parentheses. Each of these used to be `true` for every
+    // response, because the unclosed `(` became part of the path, the lookup
+    // missed, and the leading `!` inverted the miss. They are pinned against
+    // responses that would satisfy the condition the author plainly meant, so
+    // a regression that resurrects the old reading shows up as `true` here.
+    ("!(.a == 1", r#"{"a": 1}"#, false),
+    ("!(.a == 1", r#"{"a": 9}"#, false),
+    ("!(.a == 1", r#"{}"#, false),
+    ("! (.a == 1", r#"{"a": 1}"#, false),
+    ("!(.ok == true && .b == 2", r#"{"ok": true, "b": 2}"#, false),
+    ("!(.a == 1 || .b == 2", r#"{"a": 1}"#, false),
+    (".a == 1)", r#"{"a": 1}"#, false),
+    // Balanced, and still not readable: the leftmost operator hands `(.a` to
+    // the path, so the grouping does not mean what it looks like it means.
+    ("(.a == 1) == 2", r#"{"a": 1}"#, false),
+    ("!((.a == 1) == 2)", r#"{"a": 1}"#, false),
     // Equality, the shapes `matches_simple` distinguishes.
     (".ok == true", r#"{"ok": true}"#, true),
     (".ok == true", r#"{"ok": false}"#, false),
@@ -519,18 +610,53 @@ mod tests {
         ));
     }
 
-    /// A `(` that never closes must not take the rest of the condition down
-    /// with it into a panic or a silent `false` for the wrong reason.
+    /// A parenthesis that does not close makes the whole condition
+    /// unreadable, and unreadable matches nothing.
+    ///
+    /// This test used to assert the opposite of its last line: that
+    /// `.a == 1) || .b == 2` still routed on its `||`, on the reasoning that
+    /// a stray `)` "must not hide the operator after it". That reasoning
+    /// guessed at what the author meant, and guessing is what made the
+    /// sibling case dangerous — `!(.a == 1` guessed too, decided the path was
+    /// `(.a`, found nothing there, and handed `!` a `false` to invert, so the
+    /// branch was taken for every response the flow would ever see. There is
+    /// no reading of a malformed condition that is safe to act on, so all of
+    /// these refuse, and [`check_condition`] refuses them at registration
+    /// where a human is still watching.
     #[test]
-    fn unbalanced_parentheses_are_answered_not_panicked_on() {
-        assert!(!evaluate_condition("(.a == 1", &json!({"a": 1})));
-        assert!(!evaluate_condition(
+    fn unbalanced_parentheses_match_nothing_rather_than_being_guessed_at() {
+        for cond in [
+            "(.a == 1",
             ".a == 1) && .b == 2",
+            ".a == 1) || .b == 2",
+            "!(.a == 1",
+            "! (.a == 1",
+        ] {
+            assert!(
+                !evaluate_condition(cond, &json!({"a": 1, "b": 2})),
+                "`{cond}` matched a response that satisfies the condition it \
+                 looks like it means, which is how an unreadable branch gets \
+                 taken"
+            );
+            assert!(
+                check_condition(cond).is_err(),
+                "`{cond}` was accepted at registration"
+            );
+        }
+    }
+
+    /// Balanced, and still not readable: the leftmost operator hands `(.a` to
+    /// the path, so the grouping does not mean what it looks like it means.
+    /// The balance check cannot catch this one — every bracket closes.
+    #[test]
+    fn a_parenthesis_that_reaches_the_path_is_refused_though_it_balances() {
+        assert!(!evaluate_condition("(.a == 1) == 2", &json!({"a": 1})));
+        assert!(check_condition("(.a == 1) == 2").is_err());
+        // The grouping the author almost certainly meant still parses.
+        assert!(evaluate_condition(
+            "(.a == 1) && (.b == 2)",
             &json!({"a": 1, "b": 2})
         ));
-        // The stray `)` must not hide the operator after it: depth saturates
-        // at zero instead of going negative, so this is still a top-level `||`.
-        assert!(evaluate_condition(".a == 1) || .b == 2", &json!({"b": 2})));
     }
 
     /// Multi-byte characters anywhere in the condition — before the operator,

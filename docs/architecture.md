@@ -677,8 +677,14 @@ what `0`, `""` and `[]` are worth in somebody else's JSON. Write `.ok == true`.
 This document used to list negation as `! .field`, which was never readable —
 the evaluator answered `true` to it unconditionally, so the branch fired on
 every response. `flow register` now refuses a bare path (and a `!` on one) with
-the reason; a flow that predates the check matches nothing on that branch and
-takes its `default:`.
+the reason, along with a condition whose parentheses do not balance and one
+whose grouping puts a parenthesis on the left of a comparison — both of which
+also used to answer `true` unconditionally under a leading `!`. A flow that
+predates the check takes its `default:`, and note that one unreadable operand
+is enough: an unreadable fragment poisons the whole condition rather than
+counting as locally false, so `.a == 1 || .ok` matches nothing even when `.a`
+is `1`. Half-working is how a mistyped branch sits in a flow for months
+looking correct.
 
 ### Skills are flows
 
