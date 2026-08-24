@@ -8189,9 +8189,17 @@ mod tests {
         let root = per_process_root().join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        // `commit.gpgsign false` for the same reason the plan store's own
+        // bootstrap sets it (see `plan::bootstrap`): a developer whose global
+        // config turns signing on gets a fixture that either fails outright or
+        // blocks on a passphrase prompt. Leaving it out would trade the
+        // ambient input this helper exists to remove — the working tree the
+        // suite happens to stand in — for a different one, which is not a
+        // fix.
         sh(
             &root,
-            "git init -qb main && git config user.email t@t.t && git config user.name t",
+            "git init -qb main && git config user.email t@t.t && git config user.name t \
+             && git config commit.gpgsign false",
         );
         sh(
             &root,
@@ -8210,9 +8218,9 @@ mod tests {
 
     /// Run `f` standing in a fresh, clean, single-commit git repo on `main`.
     ///
-    /// `select-next`, `select-batch` and `tick` all begin with
-    /// [`refuse_on_dirty_trunk`], which asks git about the *process's* working
-    /// directory. Under `cargo test` that is whatever checkout the suite was
+    /// `ensure-worktree`, `select-next`, `select-batch` and `tick` all begin
+    /// with [`refuse_on_dirty_trunk`], which asks git about the *process's*
+    /// working directory. Under `cargo test` that is whatever checkout the suite was
     /// launched from, so the answer depended on the state of the repo being
     /// worked on rather than on anything the test set up: a leftover `pb.log`
     /// sitting untracked in the tree made every one of these commands refuse,
