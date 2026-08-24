@@ -393,3 +393,272 @@ fn worktree_status_names_the_claim_state_of_each_worktrees_feature() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A finished feature's worktree is not unclaimed work, and saying so is not a
+/// wording preference: `claim` refuses merged and wontfix features outright
+/// with exit 6, so the `UNCLAIMED — … fctl claim <id>` line was telling the
+/// operator to run a command this same binary rejects. It is also the
+/// commonest row there is — a worktree outlives the merge that finished its
+/// feature, which is what `cleanup-worktrees` exists to clear up — so the
+/// string this feature teaches a guard to scan for would have meant nothing.
+#[test]
+fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
+    let root = scratch("worktree-finished");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let script = "git init -q -b main . && git config user.email t@example.com && \
+                  git config user.name t && echo seed > seed.txt && git add . && \
+                  git commit -qm init";
+    let out = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(&repo)
+        .output()
+        .expect("failed to run shell");
+    assert!(
+        out.status.success(),
+        "repo setup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let store = root.join("proj.plan");
+    let added = fctl_as(
+        &repo,
+        &store,
+        None,
+        &[
+            "add-feature",
+            "aa",
+            "the first thing",
+            "feature/aa",
+            "--risk",
+            "3",
+        ],
+    );
+    assert!(added.status.success(), "{}", stdout(&added));
+    let made = fctl_as(&repo, &store, Some("agent-1"), &["ensure-worktree", "aa"]);
+    assert!(made.status.success(), "{}", stdout(&made));
+    let done = fctl_as(
+        &repo,
+        &store,
+        Some("agent-1"),
+        &["set-status", "aa", "wontfix"],
+    );
+    assert!(done.status.success(), "{}", stdout(&done));
+
+    let listed = stdout(&fctl_as(
+        &repo,
+        &store,
+        Some("agent-2"),
+        &["worktree-status"],
+    ));
+    let row = listed
+        .lines()
+        .find(|l| l.contains("[aa]"))
+        .unwrap_or_else(|| panic!("no row for aa: {}", listed))
+        .to_string();
+    assert!(
+        !row.to_uppercase().contains("UNCLAIMED"),
+        "finished work is counted as work nobody has taken: {}",
+        row
+    );
+    assert!(
+        row.contains("cleanup-worktrees"),
+        "the row names no way to deal with a leftover worktree: {}",
+        row
+    );
+
+    // The whole point: the command the row hands the operator has to be one
+    // the binary will actually run. The old row named `claim`, and this is
+    // what `claim` says to it.
+    let refused = fctl_as(&repo, &store, Some("agent-2"), &["claim", "aa"]);
+    assert_eq!(
+        refused.status.code(),
+        Some(6),
+        "fixture assumption: claim refuses finished work: {}",
+        stdout(&refused)
+    );
+    assert!(
+        !row.contains("fctl claim"),
+        "the row advises a command that exits 6: {}",
+        row
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The refusal names a status, so it has to have read one. An archived record
+/// loads as a stub whose status is a hardcoded `merged` placeholder, and
+/// `claim` reported that placeholder — telling the operator a feature they had
+/// marked `wontfix` was merged, which is a different fact about where the work
+/// went.
+#[test]
+fn claim_names_the_status_it_read_not_the_archive_stubs_placeholder() {
+    let (root, store) = store_with_two_loose_features("claim-archived-status");
+
+    let done = fctl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
+    assert!(done.status.success(), "{}", stdout(&done));
+    assert!(
+        stdout(&fctl_as(&root, &store, None, &["show-feature", "aa"])).contains("Archived:"),
+        "fixture assumption: finished work is filed into the archive"
+    );
+
+    let out = fctl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
+    assert_eq!(out.status.code(), Some(6), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("aa is wontfix"),
+        "the refusal names a status nobody read: {}",
+        stdout(&out)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Releasing a claim on finished work is a real thing to do — it is how the
+/// dead claims left on already-merged features get tidied away — but the
+/// closing line promised the feature was "selectable by anyone", which the
+/// sibling `claim` command refuses in the very next breath.
+#[test]
+fn release_claim_does_not_promise_finished_work_is_selectable() {
+    let (root, store) = store_with_two_loose_features("release-finished");
+
+    let claimed = fctl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
+    assert!(claimed.status.success(), "{}", stdout(&claimed));
+    let done = fctl_as(&root, &store, None, &["set-status", "bb", "wontfix"]);
+    assert!(done.status.success(), "{}", stdout(&done));
+
+    let out = fctl_as(&root, &store, Some("agent-1"), &["release-claim", "bb"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    let said = stdout(&out);
+    assert!(
+        said.contains("Released the claim agent-1 held on bb."),
+        "the release itself did not happen: {}",
+        said
+    );
+    assert!(
+        !said.contains("selectable by anyone"),
+        "release-claim promises what claim refuses: {}",
+        said
+    );
+    assert!(
+        said.contains("finished"),
+        "the line says nothing about why nobody can take it: {}",
+        said
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Finding the record is not the same as being able to read it. An archived
+/// feature is present in the roster as a stub, so the existence check passed
+/// and the write path then found nothing behind it — and unwrapping that
+/// turned a damaged file into a panic and exit 101, moments after the store
+/// had printed its promise that only the commands needing that one record are
+/// refused. A crash is not a refusal: it names no way forward and, on a
+/// session-end hook, is indistinguishable from the tool being broken.
+#[test]
+fn release_claim_refuses_a_damaged_archived_record_instead_of_panicking() {
+    let (root, store) = store_with_two_loose_features("release-damaged");
+
+    let claimed = fctl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
+    assert!(claimed.status.success(), "{}", stdout(&claimed));
+    let done = fctl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
+    assert!(done.status.success(), "{}", stdout(&done));
+
+    // The claim survives archiving in the sidecar, which is what puts this
+    // command past its early "nothing to release" exit and onto the write
+    // path in the first place.
+    assert!(
+        derived_json(&store).contains("agent-1"),
+        "fixture assumption: the claim outlives archiving in the sidecar"
+    );
+    let archived = find_archived_yaml(&store.join("archive"), "aa.yaml")
+        .expect("fixture assumption: the archived record is a file on disk");
+    std::fs::write(&archived, "not: [valid: yaml\n").unwrap();
+
+    let out = fctl_as(&root, &store, Some("agent-1"), &["release-claim", "aa"]);
+    assert_ne!(
+        out.status.code(),
+        Some(101),
+        "release-claim panicked instead of refusing:\n{}\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+        "a panic is not a refusal: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a record that could not be read must not report a release: {}",
+        stdout(&out)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The archive is filed by year and month, so the path is a function of the
+/// day the test runs. Walking for the name keeps that out of the fixture.
+fn find_archived_yaml(dir: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.is_dir() {
+            if let Some(found) = find_archived_yaml(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|f| f == name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The plugin is the file an agent actually reads before deciding what to do
+/// with a claim, and both of its claim paragraphs told it the lease was the
+/// only thing that ever ends one. That was already half-wrong —
+/// `merge-feature` has released on merge since `stale-claim-visibility` — and
+/// flatly wrong once `release-claim` existed: an agent that followed it left a
+/// feature it had abandoned locked to itself for four hours because it
+/// believed there was nothing else to run.
+///
+/// Pinned as a test rather than trusted to review because docs shipping to
+/// other repos are exactly what nobody re-reads. Editing these files also
+/// costs a version bump, which `plugin_version_check.rs` enforces separately.
+#[test]
+fn the_plugin_does_not_tell_agents_the_lease_is_the_only_way_out_of_a_claim() {
+    for rel in [
+        "claude-plugin/forgectl/commands/next.md",
+        "claude-plugin/forgectl/skills/forgectl-workflow/SKILL.md",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} must be readable: {}", path.display(), e));
+        assert!(
+            !text.contains("nothing else ever releases it"),
+            "{} still says a claim has no deliberate exit",
+            rel
+        );
+        assert!(
+            text.contains("release-claim"),
+            "{} never names the command that gives a claim back",
+            rel
+        );
+        assert!(
+            text.contains("claim <id>"),
+            "{} never names the command that takes one by id",
+            rel
+        );
+    }
+
+    // The operator's ruling, and the reason `ensure-worktree` takes no claim:
+    // /forgectl:next is where an agent is told to make a worktree, so it is
+    // where the agent has to learn that making one records nothing.
+    let next = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("claude-plugin/forgectl/commands/next.md"),
+    )
+    .unwrap();
+    assert!(
+        next.contains("A worktree is not a claim"),
+        "/forgectl:next lets an agent believe a worktree records the work"
+    );
+}

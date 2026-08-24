@@ -107,8 +107,8 @@ fn claim_feature(
     displaced
 }
 
-/// What `select-next --claim` and `select-batch --claim` print on taking a
-/// feature, including the takeover note when one is owed.
+/// What `select-next --claim`, `select-batch --claim` and `claim` print on
+/// taking a feature, including the takeover note when one is owed.
 fn print_claim_taken(id: &str, caller: &str, displaced: Option<ClaimState>) {
     println!("Claimed {} for {}", id, caller);
     match displaced {
@@ -3103,6 +3103,15 @@ fn execute_command(
 
         Commands::Claim { id } => {
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            // Read the record before judging it. An archived feature loads as
+            // a stub whose status is hardcoded `merged`
+            // (`Feature::archived_stub`), so refusing off the stub told the
+            // caller a `wontfix` feature was "merged" — a status nobody had
+            // read. `show-feature` thaws first for the same reason.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
             let Some(f) = db.features.get(&id) else {
                 println!("Feature {} not found", id);
                 return CommandOutcome::refused();
@@ -3139,6 +3148,15 @@ fn execute_command(
 
         Commands::ReleaseClaim { id, force } => {
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            // Same reason as `claim` above: the closing line names the
+            // feature's status, and a stub's status is a placeholder rather
+            // than a fact. Doing it here also means a record too damaged to
+            // read is refused by the store's own diagnostic instead of
+            // failing later, deeper in.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
             let Some(f) = db.features.get(&id) else {
                 println!("Feature {} not found", id);
                 return CommandOutcome::refused();
@@ -3172,9 +3190,18 @@ fn execute_command(
                 .expect("the unclaimed arm returned a few lines above")
                 .to_string();
             let forced = matches!(&state, ClaimState::Held { by, .. } if by != caller);
-            db.get_feature_mut(&id)
-                .map(forge_core::release_claim)
-                .expect("the feature was found a few lines above");
+            // Refused, not unwrapped. Finding the record with
+            // `db.features.get` above is not proof that `get_feature_mut` can
+            // hand it over: the first is satisfied by an archive stub, while
+            // the second reads the file behind it and answers `None` when that
+            // read fails. Unwrapping here turned a damaged archived record
+            // into a panic and exit 101, moments after the store had promised
+            // that only the commands needing that one record are refused.
+            let Some(f) = db.get_feature_mut(&id) else {
+                println!("Refusing to release {}: its record could not be read.", id);
+                return CommandOutcome::refused();
+            };
+            forge_core::release_claim(f);
             let status = db.features[&id].status;
             println!("Released the claim {} held on {}.", holder, id);
             if forced {
@@ -3184,10 +3211,24 @@ fn execute_command(
             // up the claim is not giving up the work, and a feature that got
             // as far as `coded` still reads `coded` afterwards. Rewinding it
             // here would destroy the only record of how far the work got.
-            println!(
-                "  Status is unchanged at {}; it is now selectable by anyone.",
-                status
-            );
+            //
+            // Finished work is the exception, and it gets the opposite
+            // sentence: `claim` refuses a merged or wontfix feature outright,
+            // so telling the caller it is "selectable by anyone" would
+            // promise what the sibling command immediately denies. Releasing
+            // one is still worth doing — it is how the dead claims left on
+            // already-merged features get tidied away.
+            if status.is_done() {
+                println!(
+                    "  Status is unchanged at {}; the work is finished, so nobody can claim it again.",
+                    status
+                );
+            } else {
+                println!(
+                    "  Status is unchanged at {}; it is now selectable by anyone.",
+                    status
+                );
+            }
             CommandOutcome::changed()
         }
 
@@ -4720,10 +4761,26 @@ fn plan_feature_line(db: &Database, fid: &str, f: &Feature, group_open: bool, no
 /// included: a worktree on a branch no feature names has no claim state to
 /// report, and saying so beats printing a state for a feature that is not
 /// there.
+///
+/// A finished feature's worktree is reported as finished rather than as
+/// unclaimed, and that is not a nicety. `claim` refuses merged and wontfix
+/// work outright — `<id> is <status> — finished work cannot be claimed.`,
+/// exit 6 — so the UNCLAIMED line would be handing the operator a command
+/// this same binary rejects, and not on a rare row: a worktree outlives the
+/// merge that finished its feature, which is the whole reason
+/// `cleanup-worktrees` exists at all. Counting those rows as unclaimed also
+/// costs the string its meaning, since "a worktree exists but nobody claimed
+/// it" is the state criterion 5 exists to make visible.
 fn worktree_claim_note(db: &Database, feature_id: &str, now: u64) -> String {
     let Some(f) = db.features.get(feature_id) else {
         return "claim=? (no feature has this branch)".to_string();
     };
+    if f.status.is_done() {
+        return format!(
+            "{} \u{2014} finished; leftover worktree, fctl cleanup-worktrees",
+            f.status
+        );
+    }
     match claim_line(&claim_state(f, now)) {
         Some(line) => line,
         None => format!(
@@ -4737,9 +4794,12 @@ fn worktree_claim_note(db: &Database, feature_id: &str, now: u64) -> String {
 ///
 /// Containment is read off the groups rather than off the feature, because
 /// that is where the plan records it: `parallel_group` is a scheduling hint
-/// and says nothing about the tree. Archived groups count as containers too —
-/// an archived group's features are archived with it, and treating it as no
-/// container would list them here as loose work.
+/// and says nothing about the tree. Archived work is kept out by the
+/// `feature_archived` filter below and by nothing else — an archived group is
+/// no help, because it loads as a stub with an empty `children`
+/// (`Group::archived_stub`) and so contains nothing as far as this scan can
+/// see. Without that filter every archived feature would be listed here as
+/// loose work.
 fn ungrouped_features(db: &Database) -> Vec<&str> {
     let contained: HashSet<&str> = db
         .groups
@@ -7104,6 +7164,40 @@ mod tests {
             "the two states must not read alike: {}",
             note
         );
+    }
+
+    /// The same string, withheld from finished work. `claim` refuses a merged
+    /// or wontfix feature with exit 6, so a row reading
+    /// `UNCLAIMED — nobody holds it; fctl claim <id>` would be advice this
+    /// binary rejects — and a worktree left behind by a merge is the ordinary
+    /// case, not a corner, which is why `cleanup-worktrees` exists.
+    #[test]
+    fn worktree_status_calls_a_finished_features_worktree_finished() {
+        for status in [FeatureStatus::Merged, FeatureStatus::Wontfix] {
+            let mut db = Database::new();
+            let mut f = make_feature("a");
+            f.status = status;
+            db.add_feature(f);
+
+            let note = worktree_claim_note(&db, "a", 1_000);
+            assert!(
+                !note.to_uppercase().contains("UNCLAIMED"),
+                "{} work is not work nobody has taken: {}",
+                status,
+                note
+            );
+            assert!(
+                !note.contains("fctl claim"),
+                "the row advises a command that refuses {}: {}",
+                status,
+                note
+            );
+            assert!(
+                note.contains("cleanup-worktrees"),
+                "nothing tells the operator what the leftover worktree is for: {}",
+                note
+            );
+        }
     }
 
     /// A worktree on a branch no feature names has no claim state to report,
