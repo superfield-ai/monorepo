@@ -35,33 +35,30 @@ Concretely, and every clause here is load-bearing:
   the same escape hatches. Two isolation systems means the weaker one is the
   real one.
 
-## Why this is a correction rather than a new feature
+## Where the requirement already exists
 
-The documentation already assumed it. `architecture.md`'s "Why Docker only"
-argues that Docker should be the sole sandbox mechanism because "this project
-already runs CI commands in containers, so it is the established convention
-here". That sentence is false and has been: `forge_ci::run_ci_script_in` is
-`sh -c` on the host, inheriting the caller's entire environment. What was true
-is narrower and very different — the *examples* in the CI section show an
-operator writing `docker run` inside their own command string, which is a
-convention among users of the tool, not a property of the tool.
+Containerised CI is load-bearing in an adopted design one layer out.
+[`multimaster-forge.md`](multimaster-forge.md) § Execution, adopted 2026-08-22,
+specifies `fctl ci-exec` as "makes a worktree at the SHA, **runs the step in the
+sandbox container**, writes JSONL, cleans up", keyed on `(sha, step, image)` —
+with the image in the key because a CI result is only comparable across nodes
+if the thing that produced it is named. A distributed plan that merges CI
+records from several machines needs every one of them produced under stated,
+identical conditions; a host run satisfies neither.
 
-It is not the only page that assumed this. [`multimaster-forge.md`](multimaster-forge.md)
-§ Execution, adopted 2026-08-22, specifies `fctl ci-exec` as
-"makes a worktree at the SHA, **runs the step in the sandbox container**,
-writes JSONL, cleans up" — keyed on `(sha, step, image)`, with the image in the
-key because a CI result is only comparable across nodes if the thing that
-produced it is named. So containerised CI was already load-bearing in an
-adopted design, one layer out, before anyone noticed the current path was not.
-This document does not introduce that requirement so much as stop two adopted
-designs from disagreeing with the code and with each other.
+So this document does not introduce the requirement so much as make it uniform,
+and give it one implementation instead of two.
 
-So the gap was never a disagreement about what ought to happen. It was a
-component-shaped blind spot: sandboxing was filed under workctl, CI was filed
-under forgectl, and no page asked the question that spans them — for each thing
-the system executes, what confines it? That question now has a table, in
-`architecture.md`, and it is meant to be read as an inventory rather than as
-prose.
+## Why the gap was invisible
+
+It was not a disagreement about what ought to happen. It was a component-shaped
+blind spot: sandboxing is filed under workctl, CI under forgectl, and no page
+asked the question that spans them — for each thing the system executes, what
+confines it? That question now has a table in
+[`architecture.md`](../architecture.md), and it is meant to be read as an
+inventory rather than as prose. A new kind of spawned process is expected to add
+a row; a row reading "not confined, and here is why that is acceptable" is a
+good row, and a missing row is the failure this is guarding against.
 
 ## What it costs, stated up front
 
