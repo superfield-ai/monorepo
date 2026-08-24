@@ -724,8 +724,17 @@ pub fn select_batch(
 /// so for a group whose `children` order and risk order disagree this reports
 /// `pos 1/2` for a feature `select-next` and `select_batch` will hand out
 /// second. Deliberately left as-is: which of the two a human should be shown
-/// is `docs/technical/grouping-vs-scheduling.md`'s question, and the `#k/N`
-/// group number beside it is already the scorer's own ranking.
+/// is `docs/technical/grouping-vs-scheduling.md`'s question.
+///
+/// The `#k/N` beside it is the scorer's ranking **only when the feature's
+/// direct parent is a leaf group**, and it is worth saying which case is not
+/// covered rather than leaving the number looking authoritative everywhere.
+/// `group_order` is a lookup into [`sorted_leaf_group_ids`], so a parent that
+/// also holds sub-groups is not in that list at all and the `unwrap_or(0)`
+/// below reports it as `#1` — a fallback standing in for "not ranked here",
+/// not a claim that it sorts first. Ranking nested parents is the same open
+/// question as the one above, and inventing an order for them here would
+/// answer it by accident.
 pub fn group_position(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -1081,6 +1090,51 @@ mod tests {
             select_next(&features, &groups, &history, None, 0),
             Some("stuck".to_string()),
             "a spinning bumped feature must not be selected"
+        );
+    }
+
+    /// Every bumped feature goes out in the batch, not just the first.
+    ///
+    /// This needs *two* bumped features to say anything, and that is the whole
+    /// point of it. `select_batch` reads its bumped set off the front of
+    /// `ready_ordered` as a prefix, and with only one such feature the prefix
+    /// and the plain "take the head" fallback give the same answer — so a
+    /// broken prefix computation still returns that one feature and every
+    /// single-bump test passes. That was measured, not guessed: replacing the
+    /// `take_while` predicate with `false` left the whole workspace suite
+    /// green before this test existed. With two bumped features the fallback
+    /// returns one and the prefix returns both, which is what `bump-now` on a
+    /// pair is asking for.
+    #[test]
+    fn every_bumped_feature_reaches_the_batch_not_only_the_first() {
+        let mut features = HashMap::new();
+        features.insert("plain".to_string(), make_feature("plain"));
+        for id in ["first", "second"] {
+            features.insert(id.to_string(), {
+                let mut f = make_feature(id);
+                f.bumped_now = true;
+                f
+            });
+        }
+        let mut groups = HashMap::new();
+        groups.insert("g".to_string(), {
+            let mut g = make_group("g");
+            for id in ["plain", "first", "second"] {
+                g.children.push(GroupChild::Feature(id.to_string()));
+            }
+            g
+        });
+
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
+        for id in ["first", "second"] {
+            assert!(
+                batch.contains(&id.to_string()),
+                "`{id}` was bumped and did not reach the batch: {batch:?}"
+            );
+        }
+        assert!(
+            !batch.starts_with(&["plain".to_string()]),
+            "unbumped work led a batch that had bumped work in it: {batch:?}"
         );
     }
 
