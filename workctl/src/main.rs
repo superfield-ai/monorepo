@@ -498,6 +498,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 verbose,
                 dry_run,
             },
+            &caller_identity(),
         ),
         Commands::Loop {
             vendor,
@@ -529,6 +530,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 timeout,
                 verbose,
             },
+            &caller_identity(),
         ),
         Commands::Run {
             max_restarts,
@@ -3503,6 +3505,23 @@ fn now_secs() -> u64 {
 /// Caller identity for claims, from `$FORGECTL_AGENT` — same env var and same
 /// "unidentified" fallback forgectl's CLI uses, so a claim recorded by either
 /// binary reads the same way.
+///
+/// Called once, at the command dispatcher, and the answer is threaded into
+/// `run_work`/`run_loop` as an argument — the shape forgectl's own
+/// `execute_command` already uses for its `agent` parameter. It used to be
+/// called from inside those two functions instead, which made the ambient
+/// environment an undeclared input to every test that drives them: with
+/// `FORGECTL_AGENT` exported, `loop_claims_every_feature_it_dispatches_work_to`
+/// and `work_claims_the_feature_it_selects_and_persists_it` both read back the
+/// exported name where they asserted "unidentified" and failed. Since
+/// `cargo test --workspace` is this repo's configured CI command, that turned
+/// the merge gate red for anyone whose session had an agent identity — which
+/// is precisely the setup the forgectl plugin tells operators to adopt.
+///
+/// Having the tests set `FORGECTL_AGENT` themselves was the alternative and it
+/// loses twice: `std::env::set_var` is process-global, so it races the other
+/// tests in the same binary running in parallel, and it would leave the
+/// identity still arriving through a channel no caller declares.
 fn caller_identity() -> String {
     std::env::var("FORGECTL_AGENT").unwrap_or_else(|_| "unidentified".to_string())
 }
@@ -3533,7 +3552,7 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
 /// forge derives state from git and CI — deterministic checks — so a model
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
-fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> CommandOutcome {
+fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
     if db.vendor_get(&args.vendor).is_none() {
         println!(
             "Vendor not found: {}. Run `workctl vendor list`.",
@@ -3555,7 +3574,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> CommandOutcome
             }
             id
         }
-        None => match db.select_next(Some(&caller_identity()), now_secs()) {
+        None => match db.select_next(Some(caller), now_secs()) {
             Some(id) => id,
             None => {
                 println!("The forge has nothing ready to work on.");
@@ -3603,7 +3622,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs) -> CommandOutcome
     // claim, and it only can if it's on disk before that other process's own
     // selection reads the file. This is the same window `select-next --claim`
     // closes for forgectl's own CLI, just from the harness side.
-    claim_feature(db, &feature_id, &caller_identity(), now_secs());
+    claim_feature(db, &feature_id, caller, now_secs());
     if let Err(e) = db.save(db_path) {
         // Discarding this used to make the comment above a wish: the claim
         // closes the window only if it is on disk, so a save that failed left
@@ -3782,7 +3801,7 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 /// feature stalls: selected again and again with nothing the forge can observe
 /// having changed. Without that last check the loop would happily burn tokens
 /// re-attempting an impossible feature forever.
-fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome {
+fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     let args_ref = &args;
     if db.vendor_get(&args.vendor).is_none() {
         println!(
@@ -3804,7 +3823,6 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
     let mut trouble = CommandOutcome::ok();
     let mut reported_ready: HashSet<String> = HashSet::new();
     let mut iteration = 0;
-    let caller = caller_identity();
 
     loop {
         if args.max_iterations > 0 && iteration >= args.max_iterations {
@@ -3834,7 +3852,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
         let mut batch: Vec<String> = Vec::new();
         let mut finished: Vec<String> = Vec::new();
         if let Some(primary) = db
-            .select_next(Some(&caller), now)
+            .select_next(Some(caller), now)
             .filter(|id| !skip.contains(id))
         {
             if done_here(db, &primary) {
@@ -3844,7 +3862,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
             }
         }
         if args.parallel > 1 {
-            for id in db.select_batch(Some(&caller), now, args.parallel - 1) {
+            for id in db.select_batch(Some(caller), now, args.parallel - 1) {
                 if batch.len() >= args.parallel {
                     break;
                 }
@@ -3868,7 +3886,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs) -> CommandOutcome
         // same features mid-run.
         if !batch.is_empty() {
             for id in &batch {
-                claim_feature(db, id, &caller, now);
+                claim_feature(db, id, caller, now);
             }
             if let Err(e) = db.save(db_path) {
                 // As in `run_work`: unclaimed features are features a second
@@ -4716,6 +4734,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The caller identity every test in this module drives `run_work` and
+    /// `run_loop` with. Passed explicitly so the claims those functions stamp
+    /// are the ones the test asked for rather than whatever `$FORGECTL_AGENT`
+    /// happens to hold in the shell running the suite; it is deliberately not
+    /// "unidentified", so a regression that reintroduced the environment read
+    /// would show up as a mismatch rather than passing by coincidence on an
+    /// unset variable.
+    const TEST_CALLER: &str = "test-caller";
 
     const TEST_FLOW_YAML: &str = r#"
 name: test-flow
@@ -6075,7 +6102,8 @@ steps:
             WorkArgs {
                 vendor: "nope".into(),
                 ..base()
-            }
+            },
+            TEST_CALLER
         )
         .is_dirty());
         assert!(!run_work(
@@ -6084,7 +6112,8 @@ steps:
             WorkArgs {
                 flow: "nope".into(),
                 ..base()
-            }
+            },
+            TEST_CALLER
         )
         .is_dirty());
         assert!(!run_work(
@@ -6093,7 +6122,8 @@ steps:
             WorkArgs {
                 feature: Some("nope".into()),
                 ..base()
-            }
+            },
+            TEST_CALLER
         )
         .is_dirty());
         assert!(
@@ -6124,6 +6154,7 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
+            TEST_CALLER,
         )
         .is_dirty();
         assert!(!dirty);
@@ -6180,6 +6211,7 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
+            TEST_CALLER,
         )
         .is_dirty();
         assert!(dirty);
@@ -6230,6 +6262,7 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
+            TEST_CALLER,
         )
         .is_dirty();
         assert!(dirty);
@@ -6269,19 +6302,20 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
+            TEST_CALLER,
         )
         .is_dirty();
         assert!(dirty);
         assert_eq!(
             db.features["auth"].claimed_by.as_deref(),
-            Some("unidentified"),
+            Some(TEST_CALLER),
             "the selected feature must be claimed, not just filtered on"
         );
 
         let on_disk = Database::load(&db_path).unwrap();
         assert_eq!(
             on_disk.features["auth"].claimed_by.as_deref(),
-            Some("unidentified"),
+            Some(TEST_CALLER),
             "the claim must be on disk, not only in this process's memory, or a \
              concurrent workctl reading the file would never see it"
         );
@@ -6320,6 +6354,7 @@ steps:
                 verbose: false,
                 dry_run: true,
             },
+            TEST_CALLER,
         );
         assert!(db.features["auth"].claimed_by.is_none());
     }
@@ -6356,6 +6391,7 @@ steps:
                 verbose: false,
                 dry_run: true,
             },
+            TEST_CALLER,
         )
         .is_dirty();
         assert!(!dirty);
@@ -6401,6 +6437,7 @@ steps:
                 vendor: "nope".into(),
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
         let _ = run_loop(
             &mut db,
@@ -6409,6 +6446,7 @@ steps:
                 flow: "nope".into(),
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
         assert!(
             db.flow_executions.is_empty(),
@@ -6426,6 +6464,7 @@ steps:
             &mut db,
             Path::new("unused.plan"),
             loop_args("v", "test-flow"),
+            TEST_CALLER,
         );
         assert!(db.flow_executions.is_empty());
     }
@@ -6454,6 +6493,7 @@ steps:
                 max_stalls: 2,
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
 
         // Two attempts, then the feature is skipped and the loop goes idle.
@@ -6490,6 +6530,7 @@ steps:
                 max_iterations: 1,
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
         assert_eq!(
             db.flow_executions.len(),
@@ -6531,12 +6572,13 @@ steps:
                 parallel: 2,
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
 
         for id in ["a", "b"] {
             assert_eq!(
                 db.features[id].claimed_by.as_deref(),
-                Some("unidentified"),
+                Some(TEST_CALLER),
                 "{} was dispatched agent work but never claimed",
                 id
             );
@@ -6545,7 +6587,7 @@ steps:
         for id in ["a", "b"] {
             assert_eq!(
                 on_disk.features[id].claimed_by.as_deref(),
-                Some("unidentified"),
+                Some(TEST_CALLER),
                 "{}'s claim must be on disk for a concurrent workctl to see it",
                 id
             );
@@ -6727,6 +6769,7 @@ steps:
                 max_iterations: 5,
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
         assert!(
             db.flow_executions.is_empty(),
@@ -6760,6 +6803,7 @@ steps:
                 max_iterations: 1,
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
         assert_eq!(
             db.flow_executions.len(),
@@ -6789,6 +6833,7 @@ steps:
                 max_stalls: 99,
                 ..loop_args("v", "test-flow")
             },
+            TEST_CALLER,
         );
         assert_eq!(db.flow_executions.len(), 1);
     }
@@ -9023,6 +9068,7 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
+            TEST_CALLER,
         );
         assert_eq!(
             outcome.exit_code(),
@@ -9331,6 +9377,7 @@ steps:
                 verbose: false,
                 dry_run: false,
             },
+            TEST_CALLER,
         );
 
         assert!(
@@ -9420,6 +9467,7 @@ steps:
                 max_iterations: 1,
                 ..loop_args("broken", "test-flow")
             },
+            TEST_CALLER,
         );
 
         assert!(
