@@ -198,7 +198,27 @@ survived in a codebase whose docs describe confinement at length.
   `review` verdict is derived from recorded CI facts, not from reading a diff.
 - **It does not claim work for you.** `ensure-worktree` is a git operation and
   writes nothing to the ledger; taking a feature is `fctl claim <id>`, and it
-  is the worker's job.
+  is the worker's job. That division is deliberate — the operator ruled on it
+  on 2026-08-24 — so nothing upstream of you will do it, and three features
+  were worked in parallel for the better part of an hour while the ledger read
+  all three unclaimed. Three things about doing it:
+  - **The identity goes on the claiming command itself**:
+    `FORGECTL_AGENT=<name> fctl claim <id>`. The binary reads the variable
+    once from its own environment at startup, and every Bash call an agent
+    makes is a fresh shell, so an `export` in an earlier call is already gone
+    and the claim silently lands as `unidentified`. Read the
+    `Claimed <id> for <caller>` line back: `for unidentified` is the tell. An
+    operator who wants it for a whole session puts it in the `env` block of
+    `.claude/settings.json`.
+  - **The lease runs 4 hours from `claimed_at` and is refreshed only by
+    claiming again.** Nothing else extends it — not committing, not syncing,
+    not a worktree that still exists — so a session outliving four hours is
+    holding a feature the selectors will hand to the next caller who asks.
+  - **Give it back rather than letting it lapse**: `fctl release-claim <id>`,
+    and `merge-feature` releases it on the way through.
+  The Stop hook refuses to end a session standing in a feature worktree that
+  carries commits of its own whose feature no live claim covers, which is the
+  only thing that notices — see `claude-plugin/forgectl/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
   The last step of finishing a feature is promoting it into the tools that run
   the next one: rebuild `target/release/fctl`, and — if the feature touched
