@@ -304,6 +304,12 @@ A group is done per its `CompletionRule` evaluated over its direct children, rec
 
 `select-next --claim` and `select-batch --claim` (only the primary pick, not the speculative ones — those stay open for whoever actually selects them) are how a caller actually takes a feature: on a successful selection they stamp `claimed_by`/`claimed_at` for the resolved caller (`$FORGECTL_AGENT`, or `unidentified` if unset) and advance status to `in-progress` — but only if the feature hasn't started yet (`proposed`/`specced`); reclaiming or resuming a feature already at `coded` or further never regresses it. A plain select (no `--claim`) stays a pure read, same as before. `show-ready` filters out anything currently claimed by someone else, so a feature another caller holds doesn't look available; `status-summary`'s raw ready count does not filter by claim — it's meant to answer "how much is left", not "what can I personally start right now".
 
+`claim <id>` and `release-claim <id> [--force]` are the same two acts without the selector attached. `claim` exists because every other way to take a feature picks the feature for you: `select-next` and `select-batch` take no id, and `tick`/`auto-loop` choose for themselves, so an operator fanning out across a wave they picked by touchpoint — the method the workflow skill prescribes, and one nothing in forgectl computes — could reach their features only by claiming everything ahead of them in the ready order first. On 2026-08-24 three features were worked in parallel worktrees while the ledger showed all three unclaimed; the workaround was hand-writing `claimed_by`/`claimed_at` into `<store>.git/forgectl/derived.json`. `claim` stamps the same two fields `--claim` does, on the same terms (no regression past `in-progress`), and refuses — exit 6, nothing written — when someone else's lease is still live, naming the holder and the time left. Finished work is refused too: a claim on a merged feature is the state releasing-on-merge exists to prevent.
+
+`release-claim` is the deliberate exit from a claim. Before it, the only two ways out were `merge-feature` and the lease running out, so an agent that ended a session without finishing left its feature locked to itself for four hours. It clears both fields and leaves `status` exactly as found — giving up the claim is not giving up the work, and a feature that reached `coded` still reads `coded` with nobody holding it. Releasing what nobody holds exits 0 (the caller asked for a state that already obtains); releasing a claim somebody else still holds is refused without `--force`, while an expired one needs no force, because it was blocking nobody. Neither command is subject to the dirty-trunk refusal below: they hand out no work and create no branch or worktree.
+
+**Claiming is the worker's job, not the forge's** (operator ruling, 2026-08-24). `ensure-worktree` stays a pure git operation and takes no claim, so "a worktree exists but nobody claimed it" is a real state — which is why `worktree-status` names each worktree's claim state beside git's own verdict on it, and why a missed claim is meant to be caught by a guard reading that, not by a command claiming as a side effect.
+
 ### Dependency cycles
 
 Adding a feature dependency that would create a cycle is rejected (`has_cycle`, a DFS from the dependent feature through its transitive dependency graph). The same DFS shape exists for groups — `has_group_depends_cycle` over `Group.depends_on` edges, and `has_group_containment_cycle` over `Group` nesting itself (a group cannot contain itself, directly or transitively) — but group mutations don't preventively reject a cycle; `validate-group`/`audit-groups` is what surfaces one, matching how feature-dependency cycles are only ever caught by `validate-feature`, not blocked at `add-dependency` time. The one exception is direct self-containment (`group-add-child a a`), rejected inline since it's a free check and never legitimate.
@@ -546,7 +552,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `ensure-worktree <id>` | yes | Create worktree + branch from main if not exists |
 | `find-worktree <id>` | no | Show worktree path for a feature |
 | `cleanup-worktrees` | yes | Remove worktrees for merged/wontfix features |
-| `worktree-status` | no | Show dirty/detached status for all feature worktrees |
+| `worktree-status` | no | Show dirty/detached status for all feature worktrees, each with its feature's claim state |
 
 ### Selection
 
@@ -556,6 +562,8 @@ Selection and [merge readiness](#merge-readiness-checks) are the two halves of o
 |---|---|---|
 | `select-next [--allow-dirty] [--claim]` | with `--claim` | Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
 | `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
+| `claim <id>` | yes | Claim the feature named, rather than the one the selectors would pick; refuses a live claim held by anyone else |
+| `release-claim <id> [--force]` | yes | Give up a claim without merging or waiting out the lease; `--force` breaks somebody else's live one |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
 | `status-summary` | no | Dashboard: counts by status, group completion, uncommitted trunk paths |
 | `check-clean` | no | List uncommitted trunk paths and who claims them; exits non-zero when dirty |

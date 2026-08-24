@@ -386,6 +386,23 @@ impl ClaimState {
     pub fn is_reclaimable(&self) -> bool {
         !matches!(self, ClaimState::Held { .. })
     }
+
+    /// How long a live claim has left before anyone may take it, or `None`
+    /// when nothing is holding it.
+    ///
+    /// The answer a refused caller actually needs: told only that `agent-1`
+    /// holds the feature, they have no way to tell a lease that lapses in ten
+    /// minutes from one with four hours to run, and the choice between waiting
+    /// and going elsewhere turns on exactly that. Kept here rather than
+    /// computed by the caller because `CLAIM_LEASE_SECS` is private — a second
+    /// copy of the lease length outside this module is how the lease and the
+    /// prose about it drift apart.
+    pub fn secs_remaining(&self) -> Option<u64> {
+        match self {
+            ClaimState::Held { secs_held, .. } => Some(CLAIM_LEASE_SECS.saturating_sub(*secs_held)),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `f` is currently held by anyone, lease still unexpired — claim

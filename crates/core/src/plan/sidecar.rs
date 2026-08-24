@@ -1839,8 +1839,11 @@ mod tests {
     /// `auth`'s derived record are in genuine conflict and the last one to
     /// write is the one whose record stands, whole. Removal is the case a
     /// merge is most likely to get wrong by unioning the two sides, and it is
-    /// the case that matters most: `release-claim` empties a feature's derived
-    /// entry, and a merge that resurrected it would hand one feature to two
+    /// the case that matters most: giving up a claim — `release-claim`, or
+    /// `merge-feature` releasing on the way through — nulls both claim fields,
+    /// and on a feature the claim was the only derived fact about,
+    /// `from_database` then drops the whole entry rather than writing a block
+    /// of nulls. A merge that resurrected it would hand one feature to two
     /// agents. Last-writer-wins on a contended entry is the documented limit
     /// of what this shape can offer, and the store's write lock does not lift
     /// it: being advisory, it excludes forgectl processes from this window and
