@@ -31,6 +31,25 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   export, nothing to install.
 - Every command prints its version and build commit. If the plugin misbehaves,
   the banner tells you which build you are actually talking to.
+- The `target/debug` exclusion is scar tissue, not fastidiousness. The plugin
+  used to prefer that path so working *on* forgectl exercised local changes
+  automatically; the effect was that a half-built binary broke the very
+  commands you would use to fix it.
+
+### This is where dogfooding lives
+
+- Everything above and below — which build gets promoted, when to rebuild it,
+  how to tell it went stale — is a property of *this checkout*, and belongs in
+  this file.
+- It does not belong in `claude-plugin/`. That plugin ships to repos that
+  merely *use* forgectl: they have no `target/release` of their own, no
+  release binary to promote, and no stake in which of two builds this repo is
+  running. The plugin resolves a binary and says outright that it builds none;
+  teaching it this repo's build discipline would be teaching every other repo
+  a rule that cannot apply to it.
+- So when promotion advice needs to change, it changes here. A plugin file is
+  the wrong place to notice the release binary is stale, and editing one costs
+  a version bump on top (see the hazard below).
 
 ### When to rebuild the release binary
 

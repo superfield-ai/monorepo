@@ -39,7 +39,7 @@ echo "$FCTL"
 
 **This plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-The `target/release` entry matters most in the one repo that *is* forgectl, where it means dogfooding works with no setup at all. `target/debug` is excluded deliberately, and that exclusion is the whole point: this plugin used to prefer it so dogfooding would pick up local changes automatically, and the effect was that the tool driving the workflow was the tool being edited — a half-built binary took `next` and `done` down with it and left no way to recover. A release build is one you had to decide was good enough, which is the same convenience without that failure.
+Entry 2 is a probe, not an assumption that the repo builds anything: where that path does not exist, resolution falls through at no cost. `target/debug` is excluded at every position because a build sitting in a tree someone is editing is not a build anyone decided was good enough, and nothing here can tell the difference from outside.
 
 If nothing resolves, say so and name the four as the fix (`cargo build --release`, or `cargo install --path .` to get it onto `PATH`) — don't guess at a path or skip the command. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
 
