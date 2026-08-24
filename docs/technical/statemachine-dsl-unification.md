@@ -3,9 +3,11 @@
 **Status: adopted 2026-08-22.** Written 2026-08-21, accepted with
 [`multimaster-forge.md`](multimaster-forge.md) — which decides *where* state
 lives, where this decides *what drives it*. Groups E3 and E7 proceed on this
-basis. Nothing here is implemented yet: adoption commits to the design, not to a
-delivery date. Questions that gated later work are answered under
-[Decisions at adoption](#decisions-at-adoption).
+basis. Adoption committed to the design, not to a delivery date; the only part
+built so far is the single condition evaluator from phase 1, and it landed in
+`forge-core` rather than `forge-flow` — see [Consolidation](#8-consolidation).
+Everything else below is still a proposal. Questions that gated later work are
+answered under [Decisions at adoption](#decisions-at-adoption).
 
 ## Summary
 
@@ -34,13 +36,15 @@ Three implementations of one idea, two of them unused or stale:
 | Where | What | Status |
 |---|---|---|
 | `forge_core::Database::flow_*` + `workctl/src/flow_engine.rs` | the production path: persisted `FlowExecution`, `flow_start`/`flow_advance`, nested `@skill:` runs, budget, spin-check, versioning, feedback, `--apply-to` | live |
-| `crates/flow` (`FlowExecutor`, `parse_flow_yaml`, its own `conditions.rs`) | the parser is used; the executor and the second condition evaluator are dead code | duplicated |
+| `crates/flow` (`FlowExecutor`, `parse_flow_yaml`, `conditions.rs`) | the parser is used; `FlowExecutor` is still dead code. The second condition evaluator is gone — `conditions.rs` re-exports `forge-core`'s | half-consolidated |
 | `forge-ci` + `ci_command` string | CI is one shell string, run on the branch, exit code → green | live, but not a state machine at all |
 
-The condition language is implemented twice and both copies share the same
-precedence bug (`==` is matched before `&&`/`||` and before a leading `!`,
-so the documented compound example misparses — tracked as
-`flow-condition-precedence`). That bug is itself an argument for one engine.
+The condition language *was* implemented twice, and both copies shared the same
+precedence bug (`==` matched before `&&`/`||` and before a leading `!`, so the
+documented compound example misparsed). That bug was itself the argument for one
+engine, and `flow-condition-precedence` has since closed it — see
+[Consolidation](#8-consolidation) for the direction the single evaluator ended
+up going, which is the opposite of what this document first proposed.
 
 The current schema, for reference:
 
@@ -233,11 +237,22 @@ then the database registry stays and the engine reads from it.
 
 One engine means deleting two of the three implementations:
 
-- `forge-flow` becomes the canonical crate: types, parser, **the** condition
-  evaluator (precedence fixed, truth-table tested), the pure state-machine
-  step function. `forge-core`'s `flow_*` persistence methods call into it
-  rather than carrying their own evaluator; the dead `FlowExecutor` and the
-  duplicate `conditions.rs` go.
+- The condition evaluator has already landed, in **`forge-core`** rather than
+  in `forge-flow` as this section originally proposed. The direction was
+  decided by which copy production calls: `Database::flow_advance`
+  (`crates/core/src/db.rs`) routes through `crate::dag::evaluate_condition_on`,
+  so the `forge-core` copy is the one every real flow has always used, and the
+  `forge-flow` copy was the one with the tests on it. Moving the evaluator out
+  of `forge-core` would have made the crate that owns flow persistence depend
+  on `forge-flow`; re-exporting into `forge-flow` cost one line
+  (`pub use forge_core::evaluate_condition;`) and left the dependency arrow
+  pointing the way it already did. `forge-flow` keeps the YAML surface, and
+  `parse_flow_yaml` refuses a branch condition the evaluator cannot read.
+- `forge-flow` still becomes the canonical crate for the rest: types, parser,
+  the pure state-machine step function; the dead `FlowExecutor` goes. Whether
+  the evaluator then follows it across, or `forge-core` keeps depending on
+  `forge-flow` the other way round, is a question for the phase that moves the
+  step function — not one this phase had to answer.
 - Executors are traits implemented where the I/O lives: `RunExecutor` in
   `forge-ci` (used by `fctl ci-exec`), `PromptExecutor` in `forge-agent`
   (used by `workctl`). The engine asks "can you run this step kind?" and
@@ -251,9 +266,12 @@ One engine means deleting two of the three implementations:
 
 Each phase is independently useful and leaves the tree green.
 
-1. **Consolidate.** Single evaluator in `forge-flow`, precedence fixed, dead
-   code removed. Closes `flow-condition-precedence` and the duplicate-evaluator
-   half of `remove-duplicate-stale-core-methods`. No schema change.
+1. **Consolidate.** *Evaluator half done.* Single evaluator, precedence fixed
+   and truth-table tested through `flow_advance` — it lives in `forge-core`
+   with `forge-flow` re-exporting it, for the reason under Consolidation above.
+   Closed `flow-condition-precedence` and the duplicate-evaluator half of
+   `remove-duplicate-stale-core-methods`. The rest of the phase — removing the
+   dead `FlowExecutor` — is still open. No schema change.
 2. **Outcome model + `run` steps.** `RunExecutor` in `forge-ci`; `fctl ci-exec`
    runs a single `run` step; `ci_command` desugars to a one-step flow. `if:`,
    `success()/failure()/always()`, per-step status/conclusion on the record.

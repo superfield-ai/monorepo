@@ -92,7 +92,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
 | `forge-ci` | `crates/ci` | CI suite, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
-| `forge-flow` | `crates/flow` | YAML flow definitions, condition evaluation, step execution (control plane) |
+| `forge-flow` | `crates/flow` | YAML flow definitions, step execution (control plane); branch conditions re-exported from `forge-core` |
 | `forge-supervisor` | `crates/supervisor` | Supervises the auto-loop: spawn, backoff restart, tick timeout |
 | `forge-agent` | `crates/agent` | Spawns headless agent CLIs (Claude Code, Codex, …) and extracts replies |
 | `forgectl` | `src/lib.rs` | Forge CLI: features, groups, CI, selection, worktrees, tick |
@@ -133,7 +133,7 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
 - `types` — structs: `Feature`, `Group` (recursive: children are `Feature`s or nested `Group`s, done-ness via a `CompletionRule`), `GroupChild`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, `RegisteredFlow`, `FlowVersion`, `FlowExecution`), governance types (`Budget`, `Spend`, `SpinCheckConfig`, `HaltReason`), `HumanFeedback`
 - `db` — `Database` struct, CRUD methods, persistence (bincode), sync bridge methods
 - `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
-- `conditions` — deterministic condition evaluation for flow branching
+- `conditions` — deterministic condition evaluation for flow branching, and the only implementation of it in the workspace (`forge-flow` re-exports this one)
 
 ## Data Model
 
@@ -653,10 +653,38 @@ steps:
 Evaluated on the JSON response of the previous step:
 - `.field == value` — equality (`true`, `false`, `null`, string, number)
 - `.field != value` — inequality
-- `! .field` — negation
+- `!cond` — negation, where `cond` is itself a comparison or a `(group)`
 - `cond1 && cond2` — both true
 - `cond1 || cond2` — either true
+- `(cond)` — grouping
 - `default:` — fallback when no branch matches
+
+**Precedence is the ordinary one**: `||` binds loosest, then `&&`, then a
+leading `!`, and a comparison binds tightest. So `.a == 1 && .b == 2 || .c == 3`
+means `(.a && .b) || .c`, and parentheses are how you say the other thing.
+
+`!` negates the whole comparison to its right — `!.ok == true` is
+`!(.ok == true)`, not C's `(!.ok) == true`, which is not expressible here
+because the left side of `==` is a path into the response rather than a boolean.
+
+A comparison's expected value is bare, unquoted text, so it may contain spaces
+and `=` (`.status == in progress`, `.expr == a=b`) but **not** `&&`, `||` or a
+leading `!` — those are operators wherever they appear outside parentheses.
+
+**There is no truthiness.** A bare path is not a condition: `.ok` does not mean
+"`.ok` is present and truthy", because that would mean this language deciding
+what `0`, `""` and `[]` are worth in somebody else's JSON. Write `.ok == true`.
+This document used to list negation as `! .field`, which was never readable —
+the evaluator answered `true` to it unconditionally, so the branch fired on
+every response. `flow register` now refuses a bare path (and a `!` on one) with
+the reason, along with a condition whose parentheses do not balance and one
+whose grouping puts a parenthesis on the left of a comparison — both of which
+also used to answer `true` unconditionally under a leading `!`. A flow that
+predates the check takes its `default:`, and note that one unreadable operand
+is enough: an unreadable fragment poisons the whole condition rather than
+counting as locally false, so `.a == 1 || .ok` matches nothing even when `.a`
+is `1`. Half-working is how a mistyped branch sits in a flow for months
+looking correct.
 
 ### Skills are flows
 

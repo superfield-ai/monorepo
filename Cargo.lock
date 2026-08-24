@@ -181,6 +181,7 @@ dependencies = [
 name = "forge-flow"
 version = "0.1.0"
 dependencies = [
+ "forge-core",
  "serde",
  "serde-saphyr",
  "serde_json",

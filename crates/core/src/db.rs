@@ -2250,6 +2250,140 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A two-step flow whose first step branches on `condition`, with a
+    /// `default:` to fall through to. Routing, not the predicate, is what a
+    /// flow author actually observes, so the truth table below asserts on the
+    /// step `flow_advance` picks rather than on a bool.
+    fn branching_flow(condition: &str) -> Vec<crate::types::FlowStep> {
+        vec![
+            crate::types::FlowStep {
+                id: "classify".to_string(),
+                prompt: "Classify.".to_string(),
+                expect: crate::types::FlowExpect::Json,
+                branches: vec![crate::types::FlowBranch {
+                    condition: condition.to_string(),
+                    goto: "matched".to_string(),
+                }],
+                default: Some("fell-through".to_string()),
+                output: None,
+            },
+            simple_step("matched"),
+            simple_step("fell-through"),
+        ]
+    }
+
+    /// The same truth table `conditions.rs` checks against the bare predicate,
+    /// replayed through the path a real flow takes: `flow_advance` reading the
+    /// step's branches out of a registered flow and moving the execution.
+    ///
+    /// Testing the predicate alone is what let the precedence bug live — the
+    /// evaluator that `flow_advance` reaches was the one with no tests at all,
+    /// while a second copy in `forge-flow` had some. This is the assertion
+    /// that the fix landed where the routing happens.
+    #[test]
+    fn the_condition_truth_table_routes_the_same_way_through_flow_advance() {
+        for (condition, response, expected) in crate::CONDITION_TRUTH_TABLE {
+            let mut db = Database::new();
+            db.register_flow("t", "T", None, "raw", branching_flow(condition));
+            let exec_id = db.flow_start("t").unwrap();
+            let next = db.flow_advance(&exec_id, response).unwrap_or_else(|e| {
+                panic!("condition {:?} against {}: {}", condition, response, e)
+            });
+            let want = if *expected { "matched" } else { "fell-through" };
+            assert_eq!(
+                next.as_deref(),
+                Some(want),
+                "condition {:?} against {}",
+                condition,
+                response
+            );
+            assert_eq!(db.flow_executions[&exec_id].state.current_step, want);
+        }
+    }
+
+    /// `docs/architecture.md`'s own flow YAML, end to end and across a save:
+    /// a classifier says the request is novel and names no existing feature,
+    /// and the flow has to reach `deep-research`. Before the precedence fix it
+    /// reached `quick-triage` instead — the branch condition was read as one
+    /// equality against the literal string `true && .existing_feature == null`,
+    /// so it never matched and the `default:` always won.
+    #[test]
+    fn the_documented_compound_branch_reaches_the_step_it_names() {
+        let dir = std::env::temp_dir().join(scratch_name("forgectl-test-compound-branch"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("plan");
+
+        let mut db = Database::new();
+        db.register_flow(
+            "feature-intake",
+            "feature-intake",
+            None,
+            "raw",
+            vec![
+                crate::types::FlowStep {
+                    id: "classify".to_string(),
+                    prompt: "Classify.".to_string(),
+                    expect: crate::types::FlowExpect::Json,
+                    branches: vec![crate::types::FlowBranch {
+                        condition: ".novel == true && .existing_feature == null".to_string(),
+                        goto: "deep-research".to_string(),
+                    }],
+                    default: Some("quick-triage".to_string()),
+                    output: Some("classification".to_string()),
+                },
+                simple_step("deep-research"),
+                simple_step("quick-triage"),
+            ],
+        );
+
+        let exec_id = db.flow_start("feature-intake").unwrap();
+        let next = db
+            .flow_advance(&exec_id, r#"{"novel": true, "existing_feature": null}"#)
+            .unwrap();
+        assert_eq!(next, Some("deep-research".to_string()));
+
+        seed_store(&db, &store);
+        let loaded = Database::load(&store).unwrap();
+        assert_eq!(
+            loaded.flow_executions[&exec_id].state.current_step,
+            "deep-research"
+        );
+
+        // The other half of the branch: a classifier that does name an
+        // existing feature must still fall through to the default, which is
+        // the case the broken parse got right for the wrong reason.
+        let exec_id = db.flow_start("feature-intake").unwrap();
+        let next = db
+            .flow_advance(&exec_id, r#"{"novel": true, "existing_feature": "auth"}"#)
+            .unwrap();
+        assert_eq!(next, Some("quick-triage".to_string()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A condition carrying non-ASCII text used to panic rather than answer:
+    /// the splitter walked `chars()` and then sliced the `&str` at the scalar
+    /// index, which is a byte offset. A flow branching on a human-written
+    /// string is the ordinary case for that, and a panic here takes down the
+    /// whole `flow advance`, not just the branch.
+    #[test]
+    fn a_non_ascii_condition_advances_instead_of_panicking() {
+        let mut db = Database::new();
+        db.register_flow(
+            "u",
+            "U",
+            None,
+            "raw",
+            branching_flow(".naïve == café && .emoji == 🚀"),
+        );
+        let exec_id = db.flow_start("u").unwrap();
+        let next = db
+            .flow_advance(&exec_id, r#"{"naïve": "café", "emoji": "🚀"}"#)
+            .unwrap();
+        assert_eq!(next, Some("matched".to_string()));
+    }
+
     /// The whole point of persisting a truncated response instead of the
     /// full one: this repeats without the DB (and every future save of it)
     /// growing per step, since the untruncated value already went where it's
