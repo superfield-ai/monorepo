@@ -306,6 +306,15 @@ pub struct FlowStep {
     pub branches: Vec<FlowBranch>,
     pub default: Option<String>,
     pub output: Option<String>,
+    /// `if:` — a condition over the *previous* step's outcome. False means the
+    /// step is recorded as [`StepConclusion::Skipped`] and never run, which is
+    /// the Actions idiom and the one routing form a static DAG needs.
+    ///
+    /// `None` is "always run", which is what every step written before this
+    /// field existed means; `#[serde(default)]` is what makes those records
+    /// load unchanged.
+    #[serde(default, rename = "if")]
+    pub if_condition: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -328,6 +337,93 @@ pub struct FlowVariable {
     pub value: String,
 }
 
+/// Where a step is in its lifecycle, independent of how it turned out.
+///
+/// Two levels rather than one because "not finished" and "finished badly" are
+/// different questions and a single enum has to answer them with the same
+/// value. This is GitHub's model, deliberately: the contract is well
+/// understood and agents already know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StepStatus {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "in_progress")]
+    InProgress,
+    /// The default so that every step record written before this field existed
+    /// loads as what it is: a step that ran to completion.
+    #[default]
+    #[serde(rename = "completed")]
+    Completed,
+}
+
+/// How a completed step turned out.
+///
+/// `Halted` carries today's [`HaltReason`] rather than flattening it, so
+/// budget exhaustion and judged-stalled stay distinguishable after the move to
+/// a general conclusion.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub enum StepConclusion {
+    /// The default for the same reason [`StepStatus::Completed`] is: a step
+    /// recorded before this field existed is one that produced a reply the
+    /// router then read.
+    #[default]
+    #[serde(rename = "success")]
+    Success,
+    #[serde(rename = "failure")]
+    Failure,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "skipped")]
+    Skipped,
+    #[serde(rename = "timed_out")]
+    TimedOut,
+    #[serde(rename = "halted")]
+    Halted { reason: HaltReason },
+}
+
+impl StepConclusion {
+    pub fn is_success(&self) -> bool {
+        matches!(self, StepConclusion::Success)
+    }
+
+    pub fn is_failure(&self) -> bool {
+        !self.is_success() && !matches!(self, StepConclusion::Skipped)
+    }
+}
+
+/// What a step yields, and what conditions are evaluated against.
+///
+/// Every step kind produces one of these, which is the whole point: routing
+/// used to read a prompt step's parsed JSON reply directly, so no other kind of
+/// step could be routed from at all. A `run` step's `{success, exit_code, …}`
+/// and a nested flow's final outcome land here the same way a reply does.
+///
+/// `value` is the parsed reply for `expect: json`, `{"text": …}` for
+/// `expect: text`. That is what keeps a prompt step's routing identical to what
+/// it was: the same object the conditions used to see is still the object they
+/// see.
+#[derive(Debug, Clone)]
+pub struct StepOutcome {
+    pub value: serde_json::Value,
+    pub conclusion: StepConclusion,
+}
+
+impl StepOutcome {
+    /// The outcome of a step that produced `value` and did not fail — the
+    /// shape every prompt step has had since before conclusions existed.
+    pub fn success(value: serde_json::Value) -> Self {
+        StepOutcome {
+            value,
+            conclusion: StepConclusion::Success,
+        }
+    }
+
+    /// A text reply, as the object conditions see: `{"text": "…"}`.
+    pub fn text(response: &str) -> Self {
+        StepOutcome::success(serde_json::json!({ "text": response }))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowExecutedStep {
     pub step_id: String,
@@ -341,6 +437,25 @@ pub struct FlowExecutedStep {
     /// persisted type, and nothing needs it.
     pub parsed: Option<String>,
     pub variables: Vec<FlowVariable>,
+    /// The two-level result. Both default, so a record written before this
+    /// feature reads back as a completed, successful step — which is what it
+    /// was, since nothing else could be recorded then.
+    #[serde(default)]
+    pub status: StepStatus,
+    #[serde(default)]
+    pub conclusion: StepConclusion,
+    /// Unix seconds. `None` on records written before these were kept, which
+    /// is why they are options rather than zeroes: absent and "at the epoch"
+    /// are different facts and only one of them is true.
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    /// Which host ran it. `None` until a node has an identity to record
+    /// (`node-identity`, E4); the field exists now because the record is what
+    /// distributed CI reads, and adding it later would mean a migration.
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,7 +611,7 @@ pub struct SpinCheckConfig {
     pub every_n_steps: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HaltReason {
     BudgetExhausted,
     JudgedStalled { reason: String },

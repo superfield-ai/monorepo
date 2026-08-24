@@ -1195,6 +1195,7 @@ mod tests {
             }],
             default: None,
             output: Some("verdict".to_string()),
+            if_condition: None,
         }
     }
 
@@ -1280,6 +1281,11 @@ mod tests {
                             name: "verdict".to_string(),
                             value: "novel".to_string(),
                         }],
+                        status: crate::types::StepStatus::Completed,
+                        conclusion: crate::types::StepConclusion::Success,
+                        started_at: None,
+                        finished_at: Some(1_700_000_100),
+                        node: None,
                     }],
                     done: false,
                 },

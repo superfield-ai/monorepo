@@ -916,12 +916,163 @@ pub fn evaluate_condition_on(
     response: &serde_json::Value,
     branches: &[crate::types::FlowBranch],
 ) -> Option<String> {
+    evaluate_branches_on_outcome(
+        &crate::types::StepOutcome::success(response.clone()),
+        branches,
+    )
+}
+
+/// The branch picker, reading a whole outcome rather than a bare reply.
+///
+/// [`evaluate_condition_on`] is this with the conclusion assumed successful,
+/// for the callers that hold only a parsed reply. Routing goes through this one
+/// so that `success()`/`failure()`/`always()` are usable in a `branches:`
+/// condition and not only in an `if:`.
+pub fn evaluate_branches_on_outcome(
+    outcome: &crate::types::StepOutcome,
+    branches: &[crate::types::FlowBranch],
+) -> Option<String> {
     for branch in branches {
-        if crate::conditions::evaluate_condition(&branch.condition, response) {
+        if crate::conditions::evaluate_condition_on_outcome(&branch.condition, outcome) {
             return Some(branch.goto.clone());
         }
     }
     None
+}
+
+/// The required steps at `sha` that did not conclude `success`, by id.
+///
+/// This is `check_merge_ready`'s CI gate written for the general case, and it
+/// is deliberately introduced beside that gate rather than inside it. Today a
+/// feature carries one implicit check — `ci_checks_green` at `ci_head_sha` —
+/// and `check_merge_ready` reads those two fields directly. Once steps are
+/// real (`run-steps-and-ci-exec`) and their results are shared and keyed by
+/// configuration (`ci-results-keyed-by-config`, E6), the same question is asked
+/// of many steps at once, and this is the function that asks it.
+///
+/// A required step counts as not successful when it is **missing**, when its
+/// result is against **another sha**, or when it concluded anything but
+/// success. Missing and stale both landing here is the point: the failure this
+/// gate exists to prevent is a green verdict that belongs to a different
+/// commit, and "no result at all" must never read as "nothing objected".
+///
+/// `steps_at` is every step result known for the feature; `required` names the
+/// ones that must pass, which is project configuration rather than something
+/// inferred from what happened to run.
+pub fn required_steps_not_successful(
+    steps_at: &[(String, Option<String>, crate::types::StepConclusion)],
+    required: &[String],
+    sha: Option<&str>,
+) -> Vec<String> {
+    let mut failing = Vec::new();
+    for want in required {
+        let found = steps_at.iter().find(|(id, at, _)| {
+            id == want && at.as_deref() == sha && sha.is_some()
+        });
+        match found {
+            Some((_, _, conclusion)) if conclusion.is_success() => {}
+            _ => failing.push(want.clone()),
+        }
+    }
+    failing
+}
+
+#[cfg(test)]
+mod required_step_tests {
+    use super::*;
+    use crate::types::StepConclusion;
+
+    fn step(id: &str, sha: &str, c: StepConclusion) -> (String, Option<String>, StepConclusion) {
+        (id.to_string(), Some(sha.to_string()), c)
+    }
+
+    #[test]
+    fn a_required_step_that_concluded_success_at_this_sha_passes() {
+        let steps = vec![step("test", "abc", StepConclusion::Success)];
+        assert!(
+            required_steps_not_successful(&steps, &["test".to_string()], Some("abc")).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_missing_required_step_is_not_silence_but_a_failure() {
+        assert_eq!(
+            required_steps_not_successful(&[], &["test".to_string()], Some("abc")),
+            vec!["test".to_string()],
+            "no result at all must never read as nothing objecting"
+        );
+    }
+
+    #[test]
+    fn a_green_result_against_another_sha_does_not_count() {
+        let steps = vec![step("test", "old", StepConclusion::Success)];
+        assert_eq!(
+            required_steps_not_successful(&steps, &["test".to_string()], Some("new")),
+            vec!["test".to_string()],
+            "this is `ci-stale`, generalised: a verdict belongs to the commit it ran against"
+        );
+    }
+
+    #[test]
+    fn a_skipped_required_step_does_not_satisfy_it() {
+        let steps = vec![step("test", "abc", StepConclusion::Skipped)];
+        assert_eq!(
+            required_steps_not_successful(&steps, &["test".to_string()], Some("abc")),
+            vec!["test".to_string()],
+            "a step that never ran cannot be evidence that it passed"
+        );
+    }
+
+    #[test]
+    fn only_the_required_steps_are_asked_about() {
+        let steps = vec![
+            step("test", "abc", StepConclusion::Success),
+            step("lint", "abc", StepConclusion::Failure),
+        ];
+        assert!(
+            required_steps_not_successful(&steps, &["test".to_string()], Some("abc")).is_empty(),
+            "which steps must pass is configuration, not whatever happened to run"
+        );
+    }
+
+    #[test]
+    fn a_feature_with_no_branch_sha_can_satisfy_nothing() {
+        let steps = vec![step("test", "abc", StepConclusion::Success)];
+        assert_eq!(
+            required_steps_not_successful(&steps, &["test".to_string()], None),
+            vec!["test".to_string()]
+        );
+    }
+
+    /// The claim that this generalises today's gate rather than replacing it:
+    /// fed the single implicit check a feature carries now, it returns the same
+    /// verdict `check_merge_ready` does from `ci_checks_green`/`ci_head_sha`.
+    #[test]
+    fn it_reproduces_todays_one_check_gate() {
+        let required = vec!["ci".to_string()];
+        for (green, ci_sha, branch_sha, blocked_today) in [
+            (true, Some("abc"), Some("abc"), false),
+            (false, Some("abc"), Some("abc"), true),
+            (true, Some("old"), Some("new"), true),
+            (false, None, Some("abc"), true),
+        ] {
+            let steps = vec![(
+                "ci".to_string(),
+                ci_sha.map(|s| s.to_string()),
+                if green {
+                    StepConclusion::Success
+                } else {
+                    StepConclusion::Failure
+                },
+            )];
+            let blocked = !required_steps_not_successful(&steps, &required, branch_sha).is_empty();
+            assert_eq!(
+                blocked, blocked_today,
+                "green={} ci_sha={:?} branch_sha={:?}",
+                green, ci_sha, branch_sha
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -4678,6 +4678,9 @@ fn convert_step(step: forge_flow::FlowStep) -> FlowStep {
             .collect(),
         default: step.default,
         output: step.output,
+        // Carried across rather than dropped: a registered flow that loses its
+        // `if:` would run every step it was written to skip.
+        if_condition: step.if_condition,
     }
 }
 

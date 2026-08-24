@@ -654,17 +654,66 @@ steps:
     prompt: "Quick triage."
     expect: text
     output: summary
+
+  - id: cleanup
+    prompt: "Tidy up."
+    expect: text
+    if: always()
 ```
+
+`if:` on a step is a condition over the previous step's outcome. False means the
+step is **recorded as `skipped` and never run** — recorded rather than omitted,
+so "the guard was false" and "nothing happened" stay distinguishable
+afterwards — and the execution moves to the step's `default:`, or failing that
+the step written after it. It is checked at `flow register` time like a branch
+condition, and for a sharper reason: an unreadable branch condition falls
+through to `default:`, while an unreadable `if:` evaluates false and removes the
+step from the flow.
+
+### Step results
+
+Each entry in an execution's `executed[]` carries the two-level result model,
+which is GitHub's, deliberately — the contract is well understood and agents
+already know it:
+
+- `status` — `queued`, `in_progress`, `completed`
+- `conclusion` — `success`, `failure`, `cancelled`, `skipped`, `timed_out`,
+  `halted`
+
+`halted` carries the existing `HaltReason`, so budget exhaustion and
+judged-stalled stay distinguishable. Each entry also records `started_at`,
+`finished_at` and the `node` that ran it; a step's start is the finish of the
+step before it, and the first step of an execution has none, because nothing
+observed it. `Database::flow_advance_on` is the surface that records the clock
+and the node — `flow_advance` is it with neither, for callers that have neither
+to give.
+
+This record is what generalises `ci_checks_green`: `check-merge-ready` can ask
+whether every *required* step at this SHA concluded `success`, where a missing
+result and a result against another commit both count as not successful. Today a
+feature carries exactly one implicit check and the gate reads it from
+`ci_checks_green`/`ci_head_sha`; the general predicate lives beside it in
+`forge_core::required_steps_not_successful`, with a test that it returns the same
+verdicts on the same inputs.
 
 ### Condition language
 
-Evaluated on the JSON response of the previous step:
+Evaluated on the previous step's **outcome**, not on its raw reply. A prompt
+step's outcome is the parsed JSON reply when `expect: json` — which is why every
+`.field` condition means exactly what it always did — and `{"text": "…"}` when
+`expect: text`, which is what makes a text step routable by anything other than
+`default:`. Every step kind produces an outcome, so the same conditions route a
+`run` step or a nested flow when those arrive.
 - `.field == value` — equality (`true`, `false`, `null`, string, number)
 - `.field != value` — inequality
 - `!cond` — negation, where `cond` is itself a comparison or a `(group)`
 - `cond1 && cond2` — both true
 - `cond1 || cond2` — either true
 - `(cond)` — grouping
+- `success()`, `failure()`, `always()` — the upstream outcome's **conclusion**,
+  rather than any field of its value. `always()` is the cleanup idiom and
+  `failure()` the triage one. They are terms like a comparison, so
+  `failure() && .retryable == true` and `!success()` mean what they look like.
 - `default:` — fallback when no branch matches
 
 **Precedence is the ordinary one**: `||` binds loosest, then `&&`, then a

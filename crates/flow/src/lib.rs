@@ -8,14 +8,24 @@ pub use executor::FlowExecutor;
 pub use parse::parse_flow_yaml;
 pub use types::{
     Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowVariable,
-    RegisteredFlow,
+    RegisteredFlow, StepConclusion, StepOutcome, StepStatus,
 };
 
 use serde_json::Value;
 
 pub fn evaluate_condition_on(response: &Value, branches: &[FlowBranch]) -> Option<String> {
+    evaluate_condition_on_outcome(&StepOutcome::success(response.clone()), branches)
+}
+
+/// The branch picker over a whole outcome, so `success()`, `failure()` and
+/// `always()` work in a `branches:` condition here exactly as they do in
+/// `forge-core`'s router.
+pub fn evaluate_condition_on_outcome(
+    outcome: &StepOutcome,
+    branches: &[FlowBranch],
+) -> Option<String> {
     for branch in branches {
-        if evaluate_condition(&branch.condition, response) {
+        if forge_core::evaluate_condition_on_outcome(&branch.condition, outcome) {
             return Some(branch.goto.clone());
         }
     }
