@@ -105,6 +105,45 @@ const ENOLCK: i32 = 37;
 #[cfg(test)]
 pub(crate) const TEST_WAIT_LIMIT: &str = "FORGECTL_TEST_LOCK_WAIT_MS";
 
+/// Shorten [`WAIT_LIMIT`] for the length of one test, and put the previous
+/// setting back on the way out.
+///
+/// RAII rather than a `set_var`/`remove_var` pair for the reason
+/// `GlobalConfig` is: a panic between the two leaks the variable into every
+/// test that runs after it in this binary, and what leaks here is a *timeout*
+/// — so the symptom would be some unrelated test's save refusing a queue it
+/// should have waited out, in a run where the test that set it had already
+/// been reported as the failure.
+///
+/// It lives beside the variable it overrides rather than beside the tests that
+/// use it because two modules use it — this one's tests and `super`'s — and a
+/// copy each is one copy too many. Every user takes
+/// [`super::test_support::lock_process_env`] as well: the variable is
+/// process-wide and `cargo test` runs a binary's tests on several threads, so
+/// a test reading the wait while another sets it is the same shared-environment
+/// hazard the directory and `GIT_CONFIG_GLOBAL` already have that guard for.
+#[cfg(test)]
+pub(crate) struct LockWait(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl LockWait {
+    pub(crate) fn of(millis: u64) -> Self {
+        let previous = std::env::var_os(TEST_WAIT_LIMIT);
+        std::env::set_var(TEST_WAIT_LIMIT, millis.to_string());
+        LockWait(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LockWait {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => std::env::set_var(TEST_WAIT_LIMIT, previous),
+            None => std::env::remove_var(TEST_WAIT_LIMIT),
+        }
+    }
+}
+
 /// Why a save could not take the store's write lock, and which of the two
 /// dispositions in [`super::SaveOutcome`] that is.
 ///
@@ -303,10 +342,16 @@ fn busy_message(store: &Path, path: &Path, file: &File, limit: Duration) -> Stri
         match holder(file) {
             Some(who) => format!("The lock at {} is held by {who}.", path.display()),
             // Not "nobody holds it": somebody does, or the wait would have
-            // ended. What is missing is a record naming a process that is
-            // still running — an older forgectl that wrote none, a record a
-            // read-only lock file refused, or a hand-off between two holders
-            // caught mid-write.
+            // ended. What is missing is a *record* naming a process that is
+            // still running, and the window that produces one is narrow but
+            // real — `record()` is written after the `flock` succeeds and is
+            // deliberately best effort, so a waiter can read the file in
+            // between and find it empty (the first save this store has ever
+            // had), or find the *previous* holder's record whose start time no
+            // longer matches, or find nothing because the write itself failed
+            // on a full disk. Deliberately not blamed on an older forgectl: an
+            // older build has no lock code at all, so it never holds this and
+            // never leaves a record here to be missing.
             None => format!(
                 "The process holding {} could not be identified from the record beside it.",
                 path.display()
@@ -399,6 +444,8 @@ fn stat_of(pid: u32) -> Option<(String, String)> {
 mod tests {
     use super::*;
 
+    use super::super::test_support::lock_process_env;
+
     fn scratch(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(super::super::test_support::scratch_name(&format!(
             "forgectl-lock-{name}"
@@ -411,6 +458,9 @@ mod tests {
     /// The record a holder writes must name that holder back.
     #[test]
     fn a_live_holders_record_names_it() {
+        // `hold` reads the process environment for the wait override, and the
+        // tests in `super` set it from other threads of this same binary.
+        let _guard = lock_process_env();
         let root = scratch("record");
         let store = root.join("proj.plan");
         let guard = hold(&store).expect("an unheld store must lock");
@@ -486,6 +536,35 @@ mod tests {
         }
     }
 
+    /// The sentence a waiter falls back to when the record names nobody is
+    /// reachable, and this is the state that reaches it.
+    ///
+    /// An empty lock file is not a contrivance: `open` creates it, the holder
+    /// takes the `flock`, and only then writes its record — so a waiter that
+    /// polls in between reads exactly this. Pinned because the alternative to
+    /// having the arm is asserting a pid nothing has confirmed, which is the
+    /// one thing a "who is ahead of you" message must never do.
+    #[test]
+    fn a_waiter_that_cannot_name_the_holder_says_so_rather_than_guessing() {
+        let root = scratch("unnamed-holder");
+        let store = root.join("proj.plan");
+        let path = paths::write_lock_path(&store);
+        std::fs::write(&path, "").unwrap();
+
+        let file = File::open(&path).expect("the lock file must be readable");
+        let said = busy_message(&store, &path, &file, Duration::from_secs(60));
+        assert!(
+            said.contains("could not be identified"),
+            "a waiter with no record to read must say so: {said}"
+        );
+        assert!(
+            said.contains("re-run this command"),
+            "and still owe the caller the remedy: {said}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A thread that already holds a store's lock may take it again.
     ///
     /// Not a hypothetical politeness: `flock` conflicts between two
@@ -495,6 +574,11 @@ mod tests {
     /// the one asking.
     #[test]
     fn a_thread_that_holds_the_lock_can_take_it_again() {
+        let _guard = lock_process_env();
+        // Shortened so that losing the registration is a refusal in a quarter
+        // of a second rather than a test binary that sits out the real minute
+        // and has to be killed.
+        let _wait = LockWait::of(250);
         let root = scratch("reentrant");
         let store = root.join("proj.plan");
         let outer = hold(&store).expect("an unheld store must lock");
@@ -525,6 +609,7 @@ mod tests {
     /// just refused to touch.
     #[test]
     fn taking_the_lock_creates_nothing_the_store_does_not_already_have() {
+        let _guard = lock_process_env();
         let root = scratch("sibling");
         let store = root.join("proj.plan");
         let guard = hold(&store).expect("an unheld store must lock");

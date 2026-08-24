@@ -381,6 +381,39 @@ fn refuse_an_occupied_store_path(store: &Path) -> Result<(), String> {
     ))
 }
 
+/// Ask [`refuse_an_occupied_store_path`] once *before* the write lock is taken,
+/// so that a path forgectl is about to decline gets no lock file beside it.
+///
+/// This is the same question `bootstrap` asks, deliberately asked twice, and
+/// the duplication buys one specific thing. `lock::hold` creates
+/// `<store>.write-lock` before anything has decided whether the store may be
+/// written at all — it has to, because the bootstrap that decides is one of
+/// the things the lock covers — so a `fctl --db ~/photos add-feature x` that
+/// is correctly refused for pointing at somebody else's directory used to
+/// leave `~/photos.write-lock` behind in their home directory. Nothing ever
+/// cleaned that up, and it could not safely be cleaned up afterwards either:
+/// unlinking a lock file while another process is polling the same inode is
+/// how two writers end up holding two different locks and calling it mutual
+/// exclusion.
+///
+/// Asking first costs one `stat` on the ordinary path — a store with a repo
+/// behind it skips the `read_dir` entirely — and weakens nothing, because
+/// neither answer is acted on as if it were still true later. If the directory
+/// fills up after this returns `Ok`, the bootstrap refuses under the lock as
+/// it always did. If it is emptied after this refuses, a save that could have
+/// worked is refused and the re-run the message asks for does it. What is not
+/// possible is the third case: this cannot let a save through that the check
+/// under the lock would stop.
+fn decline_before_locking(store: &Path) -> Result<(), String> {
+    // `HEAD` as a regular file is git's own smallest "there is a repository
+    // here", exactly as in `bootstrap`, and a store that has one is a store
+    // this question is not about: the lock file belongs beside it.
+    if paths::bare_dir(store).join("HEAD").is_file() {
+        return Ok(());
+    }
+    refuse_an_occupied_store_path(store)
+}
+
 // --- Load ---
 
 /// Whether a save happened, and — when it did not — whether running the same
@@ -1370,23 +1403,29 @@ const STORE_FLAG: &str = "--db";
 ///    anything from the write onwards fails, put back exactly what this save
 ///    touched, baseline included.
 pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), String> {
-    let outcome = match lock::hold(store) {
-        // Held across the whole of `attempt` and dropped the moment it
-        // returns, so a save queues behind a save and nothing queues behind a
-        // *load*. See [`lock`] for why the guard is neither wider than this
-        // nor narrower: narrower — inside `write_and_commit` — would miss the
-        // empty-change-set return below, which is the path every sync, claim
-        // and CI record takes and the one that measurably loses writes.
-        Ok(guard) => {
-            let outcome = attempt(store, db, state);
-            drop(guard);
-            outcome
-        }
-        // Waiting out the bound for another writer is a race lost, not a
-        // store broken: the same command run again is the whole fix, and it
-        // gets the exit code that says so.
-        Err(lock::Refusal::Busy(message)) => Err(Failure::refused(message)),
-        Err(lock::Refusal::Broken(message)) => Err(Failure::failed(message)),
+    let outcome = match decline_before_locking(store) {
+        // A path forgectl will not manage gets no lock file beside it. See
+        // [`decline_before_locking`].
+        Err(message) => Err(Failure::failed(message)),
+        Ok(()) => match lock::hold(store) {
+            // Held across the whole of `attempt` and dropped the moment it
+            // returns, so a save queues behind a save and nothing queues
+            // behind a *load*. See [`lock`] for why the guard is neither wider
+            // than this nor narrower: narrower — inside `write_and_commit` —
+            // would miss the empty-change-set return below, which is the path
+            // every sync, claim and CI record takes and the one that
+            // measurably loses writes.
+            Ok(guard) => {
+                let outcome = attempt(store, db, state);
+                drop(guard);
+                outcome
+            }
+            // Waiting out the bound for another writer is a race lost, not a
+            // store broken: the same command run again is the whole fix, and
+            // it gets the exit code that says so.
+            Err(lock::Refusal::Busy(message)) => Err(Failure::refused(message)),
+            Err(lock::Refusal::Broken(message)) => Err(Failure::failed(message)),
+        },
     };
     // Recorded on every path, the successful one included, so that
     // `last_save` is always about the save that just ran. See [`SaveOutcome`].
@@ -1939,12 +1978,15 @@ impl Inspection {
     /// another process has taken over.
     ///
     /// This is the *read-time* half of the concurrency story, and it is
-    /// deliberately not a lock: `plan-write-lock` owns waiting, timeouts and
-    /// stale-lock recovery. What is owed here is the guarantee the old
-    /// `(mtime, length)` stamp gave — a save never silently discards a
-    /// concurrent writer's work — and a per-file comparison against the bytes
-    /// we read at load gives it at finer granularity, with no lock file, no
-    /// new dependency and no git subprocess.
+    /// deliberately not a lock: [`lock`] is where waiting and its timeout
+    /// live, and it excludes only the processes that ask — every build of
+    /// `fctl` and `workctl` carrying it, and nothing a human runs by hand.
+    /// This scan is what those unexcluded writers meet. What is owed here is
+    /// the guarantee the old `(mtime, length)` stamp gave — a save never
+    /// silently discards a concurrent writer's work — and a per-file
+    /// comparison against the bytes we read at load gives it at finer
+    /// granularity, with no lock file, no new dependency and no git
+    /// subprocess.
     ///
     /// On its own it is a check-then-act, and it was one for a while: this
     /// scan runs, and the write it protects happens milliseconds later, after
@@ -2408,9 +2450,12 @@ fn branch_content(store: &Path, revision: &str, relative: &Path) -> Option<Strin
 ///
 /// A private index removes both by construction rather than by care: what we
 /// commit is exactly what we staged because nothing else can be in there, and
-/// there is nothing left to contend for. It is emphatically **not** the flock
-/// that `plan-write-lock` owns — nobody waits on this, and two saves holding
-/// two of them proceed at once, which is the point.
+/// there is nothing left to contend for. It is emphatically **not** the store
+/// write lock in [`lock`] — nobody waits on this, and two saves holding two of
+/// them proceed at once, which is the point. That the store lock now keeps two
+/// forgectl processes out of here anyway does not retire it: the index is
+/// per-save, a human's own `git -C <store>` still contends for the repository's
+/// real one, and a private index is what makes that somebody else's problem.
 ///
 /// It lives in the bare repo rather than in the checkout because the checkout
 /// is a directory a human stands in and a `.index` file appearing in it is
@@ -6341,21 +6386,21 @@ mod tests {
             !paths::bare_dir(&store).exists(),
             "no bare repo should have been created either"
         );
-        // Including the write lock, which every mutating command takes on its
-        // way in and which therefore has to live somewhere that a save is
-        // still free to refuse afterwards. It is a sibling of the store for
-        // exactly this: a lock under `<store>.git/` would have had to create
-        // a bare repository's directory before the refusal above could
-        // happen, on a path forgectl has just declined to manage.
         assert_eq!(
             std::fs::read_dir(&store).unwrap().count(),
             1,
             "the refused save created something inside {}",
             store.display()
         );
+        // Nor beside it. Every mutating command takes the store's write lock
+        // on its way in, before anything has decided whether the store may be
+        // written — so without [`decline_before_locking`] this refusal leaves
+        // a `<store>.write-lock` in a directory whose owner forgectl has just
+        // said is not its to touch. "Writes nothing" has to mean nothing.
         assert!(
-            paths::write_lock_path(&store).is_file(),
-            "the write lock belongs beside the store, not in it"
+            !paths::write_lock_path(&store).exists(),
+            "the refused save left {} behind",
+            paths::write_lock_path(&store).display()
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -9408,38 +9453,6 @@ mod tests {
 
     // --- The store's write lock ---
 
-    /// Shorten the write lock's wait for the length of one test, and put the
-    /// previous setting back on the way out.
-    ///
-    /// RAII rather than a `set_var`/`remove_var` pair for the reason
-    /// [`GlobalConfig`] is: a panic between the two leaks the variable into
-    /// every test that runs after it in this binary, and what leaks here is a
-    /// *timeout* — so the symptom would be some unrelated test's save refusing
-    /// a queue it should have waited out, in a run where the test that set it
-    /// had already been reported as the failure.
-    ///
-    /// Every test that uses this takes [`lock_process_env`] as well: the
-    /// variable is process-wide, and `cargo test` runs this binary's tests on
-    /// several threads.
-    struct LockWait(Option<std::ffi::OsString>);
-
-    impl LockWait {
-        fn of(millis: u64) -> Self {
-            let previous = std::env::var_os(lock::TEST_WAIT_LIMIT);
-            std::env::set_var(lock::TEST_WAIT_LIMIT, millis.to_string());
-            LockWait(previous)
-        }
-    }
-
-    impl Drop for LockWait {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(previous) => std::env::set_var(lock::TEST_WAIT_LIMIT, previous),
-                None => std::env::remove_var(lock::TEST_WAIT_LIMIT),
-            }
-        }
-    }
-
     /// Names the store for a child that takes the store's write lock and is
     /// then held inside it, half way through a mutation of feature `x`.
     ///
@@ -9504,24 +9517,84 @@ mod tests {
         }
     }
 
-    /// A second writer waits for the first and is then told what it found,
-    /// rather than working from what it read before the first one started.
+    /// How long a save in these tests is allowed to queue before it gives up.
     ///
-    /// This is the state the whole feature exists to create, and it is a state
-    /// that could not be built before it: a save that has been *called*, is
-    /// still running, and has not touched a single byte of the store, because
-    /// another process is inside it. Without the lock there is no such moment
-    /// — the second save runs its conflict check against a tree the first one
-    /// is half way through publishing, and the strongest thing available to it
-    /// is to refuse on what it happens to see there.
+    /// Short because every test that sets it arranges a lock that is *not*
+    /// going to be released while the save waits, so all of this is dead
+    /// waiting; not shorter than this because the same machine may be running
+    /// three worktrees' suites at once and a queue that gets starved for half
+    /// a second is not a failure. Nothing is measured against it except as a
+    /// lower bound — see the wait test below — so a slow machine can only make
+    /// these tests pass more emphatically.
+    const SHORTENED_WAIT_MS: u64 = 500;
+
+    /// Hold `store`'s write lock on another thread of this process until the
+    /// returned flag is set, and hand back the thread to join.
     ///
-    /// The child takes the lock and is held at [`PAUSE_BEFORE_COMMITTING`],
-    /// so its write to `features/x.yaml` is on disk and its commit is not.
-    /// This test's database was loaded before any of that, so it is the stale
-    /// writer, and it must not be allowed to publish its stale projection.
+    /// A thread and not a child process, and that is the whole point of it:
+    /// [`lock`]'s re-entrancy registry is per *thread*, so a second thread has
+    /// to queue on the `flock` exactly as a second process would, and a test
+    /// that used a child could not tell a per-thread registry from a
+    /// per-process one. The flag is a flag rather than a [`Rendezvous`]
+    /// because both ends are inside this process.
+    fn hold_on_another_thread(
+        store: &Path,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let holding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let letting_go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = std::sync::Arc::clone(&holding);
+        let let_go = std::sync::Arc::clone(&letting_go);
+        let theirs = store.to_path_buf();
+        let thread = std::thread::spawn(move || {
+            let guard = lock::hold(&theirs).expect("an unheld store must lock");
+            held.store(true, std::sync::atomic::Ordering::SeqCst);
+            wait_until_set(&let_go, "the holding thread must be told to let go");
+            drop(guard);
+        });
+        wait_until_set(
+            &holding,
+            "the other thread must take the store's write lock",
+        );
+        (thread, letting_go)
+    }
+
+    /// A second writer waits for the first rather than writing past it, and is
+    /// told who it waited for.
     ///
-    /// Three things are asserted, and the third is the one that makes the
-    /// refusal acceptable: it waited, it was told, and re-running works.
+    /// **What makes this evidence about the lock**, because the first version
+    /// of it was not. That version spawned the waiter on a thread and asserted
+    /// it had not finished yet, which is a scheduling window: it passes
+    /// whether or not there is a lock, because a save that ran straight
+    /// through would very often not have finished either. Every other
+    /// assertion in it was satisfied by the pre-existing conflict guard, which
+    /// refuses this same mutation with or without mutual exclusion. A green
+    /// light like that is worth nothing.
+    ///
+    /// What replaces it is two facts a lock-less save cannot produce:
+    ///
+    /// 1. the save takes **at least** [`SHORTENED_WAIT_MS`] to come back. That
+    ///    is a lower bound, not a window — the poll loop cannot report a busy
+    ///    store before its deadline passes — so it says the save queued rather
+    ///    than raced, and no scheduling luck can make it true of a save that
+    ///    never waited.
+    /// 2. it comes back **naming the process it queued behind**. Without a
+    ///    lock there is nobody to name and no timeout to report: the save
+    ///    would run its conflict check against the half-published tree and
+    ///    refuse on *that*, which is a different message and an instant one.
+    ///
+    /// The rest of the test is the part that makes the refusal acceptable, and
+    /// it is kept exactly as it was: the holder's work is what the store ends
+    /// up holding, the waiter's stale projection is nowhere, and the mutation
+    /// the waiter was carrying still applies from a fresh load. Those are good
+    /// assertions; they are just not assertions about the lock.
+    ///
+    /// The child takes the lock and is held at [`PAUSE_BEFORE_COMMITTING`], so
+    /// its write to `features/x.yaml` is on disk and its commit is not. This
+    /// test's database was loaded before any of that, so it is the stale
+    /// writer.
     #[test]
     fn a_second_writer_waits_for_the_first_rather_than_writing_past_it() {
         if let Ok(store) = std::env::var(LOCK_HOLDER) {
@@ -9529,6 +9602,7 @@ mod tests {
         }
 
         let _guard = lock_process_env();
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
         let root = save_scratch("lock-waits");
         let store = seeded_store(&root);
         let before = commits(&store);
@@ -9554,32 +9628,50 @@ mod tests {
             ),
         )];
         rendezvous.wait_for(&mut children);
+        let holder = children[0].1.id();
 
-        let calling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&calling);
-        let waiting_store = store.clone();
-        let waiting = std::thread::spawn(move || {
-            called.store(true, std::sync::atomic::Ordering::SeqCst);
-            let report = stale.save(&waiting_store);
-            (report, stale.last_save_outcome())
-        });
-        wait_until_set(&calling, "the waiting writer must reach its save");
+        let started = std::time::Instant::now();
+        let report = stale
+            .save(&store)
+            .expect_err("a store somebody else is inside must not be written past");
+        let queued_for = started.elapsed();
 
-        // It has called `save` and it cannot have finished one: the child is
-        // held, and the child has the lock. A save that had got past the lock
-        // would have written its stale `PARENT` over the child's `CHILD`
-        // before the child ever committed.
         assert!(
-            !waiting.is_finished(),
-            "the second writer did not wait for the lock the held child is holding"
+            queued_for >= std::time::Duration::from_millis(SHORTENED_WAIT_MS),
+            "the second writer came back in {queued_for:?}, so it never waited for anybody"
+        );
+        assert!(
+            report.contains(&format!("pid {holder}")),
+            "the refusal must name the process it queued behind ({holder}): {report}"
+        );
+        assert_eq!(
+            stale.last_save_outcome(),
+            SaveOutcome::Refused,
+            "queueing and losing is retryable, not a broken store"
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "a save that never got the lock must not have committed"
+        );
+        assert!(
+            !std::fs::read_to_string(store.join("features/x.yaml"))
+                .expect("the held child's write must be there")
+                .contains("PARENT"),
+            "the waiter published its stale projection over the holder's"
         );
 
+        // Let the holder finish. Its commit is the one the store gets.
         rendezvous.release();
         let [(_, child)] = children;
         expect_child_to_pass(child, "the lock holder's own save failed");
 
-        let (report, outcome) = waiting.join().expect("the waiting writer must not panic");
-        let report = report.expect_err("a save whose entity moved while it waited must refuse");
+        // With the lock free the same stale writer gets in — and is refused
+        // again, by the guard that was always going to refuse it, for the
+        // reason that was always the real one: what it loaded has moved.
+        let report = stale
+            .save(&store)
+            .expect_err("a save whose entity moved while it waited must refuse");
         assert!(
             report.contains("features/x.yaml"),
             "the refusal must name what moved underneath it: {report}"
@@ -9589,9 +9681,9 @@ mod tests {
             "a refusal owes the caller the remedy: {report}"
         );
         assert_eq!(
-            outcome,
+            stale.last_save_outcome(),
             SaveOutcome::Refused,
-            "queueing and losing is retryable, not a broken store"
+            "losing to a writer that got there first is retryable"
         );
 
         // The holder's work is what the store holds, whole: one commit, and
@@ -9642,10 +9734,22 @@ mod tests {
     /// The holder is killed at [`PAUSE_BEFORE_COMMITTING`] rather than
     /// somewhere idle, so the store is genuinely half published when it dies:
     /// `features/x.yaml` holds `CHILD` in the checkout and the branch has
-    /// never heard of it. The wait is shortened to a quarter of a second so
-    /// that a lock which was *not* released fails this test in that time
-    /// rather than after the real bound, and fails it saying who it thinks is
-    /// holding it.
+    /// never heard of it.
+    ///
+    /// **Why it takes the lock twice.** The first version of this test only
+    /// asserted the save *after* the kill, and success alone cannot tell "the
+    /// lock was released" from "there was never a lock": with the acquire
+    /// stubbed out the whole thing passed verbatim, so its green light was not
+    /// evidence for the criterion it was the only evidence for. So the same
+    /// save is made twice against the same holder. Before the kill it must be
+    /// **refused**, naming the child; after the kill it must **succeed**. No
+    /// stub satisfies both — an acquire that always succeeds fails the first,
+    /// one that always refuses fails the second — and only a real lock that is
+    /// really released on death satisfies them together.
+    ///
+    /// The wait is shortened so that a lock which was *not* released fails
+    /// this test in [`SHORTENED_WAIT_MS`] rather than after the real bound,
+    /// and fails it saying who it thinks is holding it.
     #[test]
     fn a_killed_holder_frees_the_lock_and_leaves_its_work_to_be_found() {
         if let Ok(store) = std::env::var(LOCK_HOLDER) {
@@ -9653,7 +9757,7 @@ mod tests {
         }
 
         let _guard = lock_process_env();
-        let _wait = LockWait::of(250);
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
         let root = save_scratch("lock-killed-holder");
         let store = seeded_store(&root);
         let before = commits(&store);
@@ -9679,6 +9783,30 @@ mod tests {
             "the holder has to be genuinely half way through, or this proves nothing"
         );
 
+        // Half of the pair: while the holder is alive the lock is genuinely
+        // its own, and this save cannot have it. Without this the test below
+        // is satisfied by a store that was never locked at all.
+        let holder = children[0].1.id();
+        let mut blocked = Database::load(&store).expect("the store must load");
+        blocked.get_feature_mut("x").expect("the seed feature").risk = 8;
+        let report = blocked
+            .save(&store)
+            .expect_err("the holder is alive and holding, so this save must not get in");
+        assert!(
+            report.contains(&format!("pid {holder}")),
+            "the refusal must name the live holder ({holder}): {report}"
+        );
+        assert_eq!(
+            blocked.last_save_outcome(),
+            SaveOutcome::Refused,
+            "queueing behind a live writer is retryable, not a broken store"
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "the refused save committed while somebody else held the lock"
+        );
+
         let [(_, mut child)] = children;
         child.kill().expect("the holder must be killable");
         let status = child.wait().expect("a killed child must be reapable");
@@ -9696,6 +9824,10 @@ mod tests {
             "a load reads the checkout, so the half-published write is what it sees"
         );
         next.get_feature_mut("x").expect("the seed feature").risk = 9;
+        // The other half of the pair. The same acquire that was refused a
+        // moment ago must now go through, and within the same shortened wait —
+        // the kernel dropped the `flock` when the killed process's last
+        // descriptor closed, and nothing in [`lock`] had to notice.
         next.save(&store)
             .expect("a lock whose holder died is free, and needs nothing broken to say so");
 
@@ -9740,7 +9872,7 @@ mod tests {
         }
 
         let _guard = lock_process_env();
-        let _wait = LockWait::of(250);
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
         let root = save_scratch("lock-holder-named");
         let store = seeded_store(&root);
         let before = commits(&store);
@@ -9803,12 +9935,13 @@ mod tests {
     /// Nothing nested calls `save` today; this is what keeps that from being a
     /// rule the next person has to know.
     ///
-    /// The wait is shortened so that a regression is a refusal within half a
-    /// second rather than a test binary that has to be killed.
+    /// The wait is shortened to [`SHORTENED_WAIT_MS`] so that a regression is
+    /// a refusal in half a second rather than a test binary that sits out the
+    /// real minute and has to be killed.
     #[test]
     fn a_save_that_re_enters_the_lock_does_not_queue_behind_itself() {
         let _guard = lock_process_env();
-        let _wait = LockWait::of(500);
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
         let root = save_scratch("lock-reentrant-save");
         let store = root.join("proj.plan");
 
@@ -9837,6 +9970,134 @@ mod tests {
             Database::load(&store).unwrap().features["a"].risk,
             3,
             "the nested save reported success without landing"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two *threads* of one process still take turns on a store.
+    ///
+    /// [`lock`]'s re-entrancy registry is per thread and its doc comment says
+    /// that distinction "is the whole correctness of it" — and nothing tested
+    /// it. Widening it to a process-wide set passes every other test in this
+    /// module and in [`lock`]: the second thread finds the store already
+    /// registered, is handed a guard that releases nothing, and runs its save
+    /// alongside the first with no mutual exclusion whatsoever. That is the
+    /// `workctl loop` shape, and it would have been silent.
+    ///
+    /// So the holder here is a thread rather than a child process, which is
+    /// the only arrangement that can tell the two registries apart. The
+    /// refusal names *this very process*, which is exactly right and is also
+    /// the message the per-thread registry exists to keep a re-entrant caller
+    /// from ever seeing about itself.
+    ///
+    /// The wait is shortened so that a registry that has gone missing
+    /// altogether — the other regression — is a refusal in
+    /// [`SHORTENED_WAIT_MS`] rather than a minute.
+    #[test]
+    fn two_threads_of_one_process_still_take_turns_on_a_store() {
+        let _guard = lock_process_env();
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
+        let root = save_scratch("lock-two-threads");
+        let store = seeded_store(&root);
+        let before = commits(&store);
+
+        let (holder, letting_go) = hold_on_another_thread(&store);
+
+        let mut second = Database::load(&store).expect("the second writer must load the store");
+        second.get_feature_mut("x").expect("the seed feature").risk = 9;
+        let report = second
+            .save(&store)
+            .expect_err("another thread of this process is holding the store");
+        assert!(
+            report.contains(&format!("pid {}", std::process::id())),
+            "the holder is this very process and the message must say so: {report}"
+        );
+        assert_eq!(
+            second.last_save_outcome(),
+            SaveOutcome::Refused,
+            "queueing behind another thread is retryable, not a broken store"
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "the refused save committed while the other thread held the lock"
+        );
+
+        letting_go.store(true, std::sync::atomic::Ordering::SeqCst);
+        holder.join().expect("the holding thread must not panic");
+
+        // And the refusal was the lock and nothing else: the same save, on the
+        // same database, lands the moment the other thread lets go.
+        second
+            .save(&store)
+            .expect("a released lock is a free lock, whichever thread released it");
+        assert_eq!(
+            Database::load(&store).unwrap().features["x"].risk,
+            9,
+            "the save that was allowed in reported success without landing"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save with nothing to commit still waits for the lock.
+    ///
+    /// This pins the *position* of the guard rather than its existence, and
+    /// the position is the whole reason [`save`] takes it where it does. A
+    /// save whose change set is empty returns before the conflict scan ever
+    /// runs — it writes both sidecars and stops — and that early return is
+    /// what every sync arm, both claim arms and every CI record actually do.
+    /// The obvious narrower placement, inside `write_and_commit`, leaves
+    /// exactly that path unlocked, which is to say it leaves the busiest path
+    /// in the tool unlocked while looking correct everywhere a test that
+    /// commits something would look.
+    ///
+    /// The empty change set is established rather than assumed: the first save
+    /// here runs uncontended and must add no commit.
+    #[test]
+    fn a_save_with_nothing_to_commit_still_waits_for_the_lock() {
+        let _guard = lock_process_env();
+        let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
+        let root = save_scratch("lock-empty-change");
+        let store = seeded_store(&root);
+        let before = commits(&store);
+
+        let idle = Database::load(&store).expect("the store must load");
+        idle.save(&store)
+            .expect("a save with nothing to commit must still succeed");
+        assert_eq!(
+            commits(&store),
+            before,
+            "this save was supposed to have an empty change set, and it committed"
+        );
+
+        let (holder, letting_go) = hold_on_another_thread(&store);
+
+        let report = idle
+            .save(&store)
+            .expect_err("an empty change set is still a save, and the store is somebody else's");
+        assert!(
+            report.contains(&format!("pid {}", std::process::id())),
+            "the refusal must name the holder it queued behind: {report}"
+        );
+        assert_eq!(
+            idle.last_save_outcome(),
+            SaveOutcome::Refused,
+            "queueing behind a live holder is retryable, not a broken store"
+        );
+
+        letting_go.store(true, std::sync::atomic::Ordering::SeqCst);
+        holder.join().expect("the holding thread must not panic");
+
+        idle.save(&store)
+            .expect("a released lock is a free lock, sidecars and all");
+        assert_eq!(
+            commits(&store),
+            before,
+            "nothing in this test ever had anything to commit"
         );
         assert_eq!(divergence(&store), "", "the checkout must be clean");
 
