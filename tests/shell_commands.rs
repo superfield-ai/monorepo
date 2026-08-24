@@ -9,10 +9,18 @@
 //! own help advertised — panicked with `internal error: entered unreachable
 //! code`, taking down every mutation the session had not saved yet.
 //!
-//! The real binary, for the reason `operation_exit_codes.rs` gives about the
-//! sibling defect it pins: a panic ends the process, and nothing inside the
-//! process can observe that it did. A unit test on `execute_command` would
-//! take the harness with it instead.
+//! The real binary, and not because a unit test could not survive the
+//! failures: libtest catches an unwinding panic per test, nothing in this
+//! workspace sets `panic = "abort"`, and `src/lib.rs` does call
+//! `execute_command` directly in
+//! `a_shell_inside_a_shell_is_refused_rather_than_entered`. It is because
+//! what is under test only exists at session scale — that the line *after* a
+//! failure still runs, and that the exit code the session hands back is the
+//! session's own — and a single call to `execute_command` has neither. The
+//! sweep below also types commands that create branches, worktrees and
+//! merges, and one that deletes CI logs: they need a scratch repository and a
+//! scratch state directory to be typed into, rather than the harness's own
+//! working directory and the developer's own state directory.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -62,8 +70,28 @@ fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
+        .env("FORGECTL_STATE_DIR", state_dir(store))
         .output()
         .expect("the fctl binary must be runnable")
+}
+
+/// Where this test's node state goes: beside the store, inside the scratch
+/// root that gets removed at the end.
+///
+/// Not a tidiness measure. `ci prune` deletes CI log partitions out of the
+/// state directory and is one of the lines the sweep types, and the state
+/// directory defaults to `$XDG_STATE_HOME`/`$HOME` — so with it left alone the
+/// sweep ran a real, non-dry-run prune against
+/// `~/.local/state/forgectl/<store-stem>/logs/ci` on whatever machine ran
+/// `cargo test`, with a throwaway plan standing in as the ledger of what is
+/// still referenced. It deleted nothing only because the retention default is
+/// 0 days, which means "keep everything"; a machine whose global config sets a
+/// retention window would have lost real partitions to a test.
+fn state_dir(store: &Path) -> PathBuf {
+    store
+        .parent()
+        .expect("the store always sits inside the scratch root")
+        .join("state")
 }
 
 /// Feed `script` to an `fctl shell` standing in `dir`, and hand back what the
@@ -79,6 +107,7 @@ fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
+        .env("FORGECTL_STATE_DIR", state_dir(store))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -111,10 +140,14 @@ const SENTINEL: &str =
 /// A git working tree with one commit, and a plan store beside it rather than
 /// inside it.
 ///
-/// The tree matters: `set-ci-command` and `set-default-branch` write
-/// `.forgectl.yaml` at the code repo root and exit 1 when there is no repo to
-/// put it in, which would end the sweep's session for a reason that has
-/// nothing to do with what it is testing. Outside the tree, so that the store
+/// The tree matters: a great many of the commands the sweep types read the
+/// repository — branches, worktrees, the dirty-tree check — and
+/// `set-ci-command` and `set-default-branch` write `.forgectl.yaml` at its
+/// root, so inside a tree is where the sweep exercises their success path.
+/// Their failure path, in a directory with no working tree to write into, is
+/// `a_failed_set_ci_command_ends_the_command_not_the_session`: it used to end
+/// the session outright, and this file's first version built the repository
+/// partly to keep out of its way. The store goes outside the tree, so that it
 /// is not an untracked directory the tree-reading commands then report on.
 fn repo_and_store(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = scratch(name);
@@ -277,6 +310,74 @@ fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A command that fails at the prompt costs its own line and nothing else.
+///
+/// `set-ci-command` writes `.forgectl.yaml` at the code repo root, and in a
+/// directory that is not a git working tree there is nowhere to put it. The
+/// arm reported that by calling `std::process::exit(1)` from inside
+/// `edit_project_config`, so the session ended on the line that typed it:
+/// every later line went unread, whatever the session had changed and not yet
+/// saved went with it, and the session's exit code became the failed setter's
+/// instead of the answer to "is anything still only in memory?".
+///
+/// This session therefore stands outside a repository on purpose — the only
+/// one in this file that does, which is how the defect survived a test file
+/// written about it: the sweep builds a repository, so it types
+/// `set-ci-command` down the path that works.
+#[test]
+fn a_failed_set_ci_command_ends_the_command_not_the_session() {
+    let root = scratch("set-ci-command-no-repo");
+    let store = root.join("work.plan");
+
+    let out = session(
+        &root,
+        &store,
+        None,
+        "add-feature keepme \"unsaved work\" feature/keepme\n\
+         set-ci-command \"cargo test\"\n\
+         add-feature after \"a later problem\" feature/after\n\
+         exit\n",
+    );
+    let said = stdout(&out);
+    let complained = stderr(&out);
+    assert!(
+        complained.contains("no git working tree"),
+        "the failure has to be reported, and say what is missing:\n{}",
+        complained
+    );
+    assert!(
+        !said.contains("CI command updated"),
+        "and it must not also claim to have worked:\n{}",
+        said
+    );
+    assert!(
+        said.contains("Added feature after"),
+        "the line after it must still run:\n{}\nstderr:\n{}",
+        said,
+        complained
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the session saved everything it was asked to, so it owes nothing — \
+         the setter's failure is reported on its own line, not in this \
+         number;\nstderr:\n{}",
+        complained
+    );
+
+    let after = stdout(&fctl(&root, &store, &["list-features"]));
+    for id in ["keepme", "after"] {
+        assert!(
+            after.contains(id),
+            "the work on either side of the failed line must be on disk ({}):\n{}",
+            id,
+            after
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The general case, and the one that keeps the next main-handled command from
 /// reintroducing this: every command the shell lists in its own help, typed
 /// back into the shell, returns to the prompt.
@@ -286,6 +387,17 @@ fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
 /// sweep's input the moment it is declared — nobody has to remember to add it,
 /// which is exactly what nobody did for the eleven commands the hand-written
 /// list had lost.
+///
+/// It types mutating commands, and they mutate: the session leaves behind a
+/// `sweep-placeholder` branch, the worktree `ensure-worktree` puts at
+/// `../wt-sweep-placeholder`, a `.forgectl.yaml`, and a plan store full of
+/// placeholder features — all of it verified by hand after a run. What
+/// makes that safe is not that the commands turn out to be inert — it is that
+/// every path any of them can write to is under the scratch root: the
+/// repository, the store beside it, that sibling worktree, and the state
+/// directory [`state_dir`] pins there. `remove_dir_all` at the end takes the
+/// lot. Pushing is the one thing that would reach outside it, and the
+/// repository has no `origin` to push to.
 #[test]
 fn every_command_the_shell_lists_returns_to_the_prompt() {
     let (root, repo, store) = repo_and_store("sweep");
@@ -331,6 +443,36 @@ fn every_command_the_shell_lists_returns_to_the_prompt() {
             complained
         );
     }
+    // Surviving is not the same as having been dispatched. A line clap
+    // rejects — an argument slot whose parser will not take the placeholder —
+    // prints its complaint and returns to the prompt without ever reaching an
+    // arm, so it satisfied every assertion above while contributing nothing to
+    // the sweep. Six of the listed lines were doing that.
+    //
+    // The tell is clap's own lower-case `error:` at the start of a line. The
+    // commands announce their own failures as `Error:`, and the lower-case
+    // one that does appear in this sweep's output — `retry-stalled` reporting
+    // a feature it could not run CI for — is indented under its heading, so
+    // the line start separates them. The `> ` in front is the prompt, which
+    // the shell printed before it read the line.
+    //
+    // A command that grows a narrow argument slot fails here until
+    // `slot_value` answers it, which is the point: silence is what an
+    // exemption looked like.
+    let clap_error = |text: &str| {
+        text.lines()
+            .find(|line| line.trim_start_matches("> ").starts_with("error:"))
+            .map(str::to_string)
+    };
+    let rejected = clap_error(&said).or_else(|| clap_error(&complained));
+    assert!(
+        rejected.is_none(),
+        "every listed line must reach a dispatch arm, not die in argument \
+         parsing: {}\nstdout:\n{}\nstderr:\n{}",
+        rejected.unwrap_or_default(),
+        said,
+        complained
+    );
     assert!(
         said.contains("Added feature sentinel-reached"),
         "the sweep's last line runs only if all {} before it did;\nstdout:\n{}\nstderr:\n{}",
@@ -363,7 +505,7 @@ fn typed_line(listed: &str) -> String {
         .filter(|word| *word != "[opts]")
         .map(|word| {
             if word.starts_with('<') {
-                PLACEHOLDER
+                slot_value(word)
             } else {
                 word
             }
@@ -374,4 +516,29 @@ fn typed_line(listed: &str) -> String {
         return format!("{} --max 1", line);
     }
     line
+}
+
+/// What to type into one argument slot.
+///
+/// [`PLACEHOLDER`] for anything that takes a name. A slot whose value parser
+/// is narrower than "any string" needs a value that parser accepts, because
+/// clap rejects the whole line before dispatch otherwise — and a rejected line
+/// never reaches the arm the sweep exists to exercise. Six of the eighty-four
+/// listed commands were being skipped exactly that way, silently, because the
+/// sweep only asked whether the session survived.
+///
+/// This list is hand-written and the sweep's `error:` assertion is what keeps
+/// it honest: a command that grows a narrow slot fails the test until the slot
+/// is answered here, rather than quietly opting itself out of the sweep.
+fn slot_value(slot: &str) -> &'static str {
+    match slot {
+        "<STATUS>" => "proposed",
+        "<KIND>" => "feature",
+        "<VERDICT>" => "none",
+        "<RISK>" => "5",
+        // `--safe` and `--parallel` take an explicit true/false rather than
+        // being valueless flags, so the slot is a real argument.
+        "<SAFE>" | "<PARALLEL>" => "false",
+        _ => PLACEHOLDER,
+    }
 }

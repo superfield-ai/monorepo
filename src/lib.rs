@@ -1048,36 +1048,46 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
-/// Apply one edit to the committed `.forgectl.yaml` at the code repo root, or
-/// exit saying why it could not.
+/// Apply one edit to the committed `.forgectl.yaml` at the code repo root, and
+/// say which file it landed in — or why it did not.
 ///
-/// This one still exits from inside the arm, where the rest now hand back a
-/// [`CommandOutcome`]: every failure here happens while the on-disk
-/// `.forgectl.yaml` and the in-memory configuration disagree about what the
-/// project is configured to do, and there is nothing sensible for the caller
-/// to go on doing with a database in that state. Exit 1, the ordinary failure
-/// code, as [`forge_core::exit`] documents it: 4 and 5 belong to the plan
-/// store's save outcomes and mean something specific about a different file.
-fn edit_project_config<F>(db: &mut Database, command: &str, edit: F) -> PathBuf
+/// The three failures here each used to end in `std::process::exit(1)`, on the
+/// grounds that afterwards the on-disk `.forgectl.yaml` and the in-memory
+/// configuration disagree about what the project is configured to do, and
+/// there is nothing sensible left to do with a database in that state. That
+/// argument was wrong about what it was ending. Both callers are dispatch
+/// arms, and inside `fctl shell` an arm that exits ends the *session* on the
+/// line that typed it: `set-ci-command` in a directory that is not a git
+/// working tree skipped every remaining line of the script and dropped
+/// whatever the session had changed and not yet saved — a much larger loss
+/// than one stale configuration key, and the same defect [`print_tree_report`]
+/// and [`BackupReport`] were pulled back from `-> !` to close.
+///
+/// So the failure is handed back. The arm prints it and reports
+/// [`CommandOutcome::failed`], which is exit 1 — the ordinary failure code, as
+/// [`forge_core::exit`] documents it: 4 and 5 belong to the plan store's save
+/// outcomes and mean something specific about a different file — so a
+/// command-line caller sees exactly the number it saw before.
+///
+/// The stale-configuration worry is answered rather than dropped: on the first
+/// two failures nothing was written, and on the third the file *was* written
+/// and only re-reading it failed, so the message names that file. In every
+/// case the caller stops before printing that anything changed and before the
+/// plan-store migration that follows, which leaves the session holding what it
+/// held before the line was typed.
+fn edit_project_config<F>(db: &mut Database, command: &str, edit: F) -> Result<PathBuf, String>
 where
     F: FnOnce(&mut forge_core::config::ProjectConfig),
 {
     let Some(root) = db.config().project_root.clone() else {
-        eprintln!(
-            "Error: {} edits {} at the code repo root, and there is no git working tree \
+        return Err(format!(
+            "{} edits {} at the code repo root, and there is no git working tree \
              here to put it in. Run it from inside the repository.",
             command,
             forge_core::config::PROJECT_CONFIG_NAME
-        );
-        std::process::exit(1);
+        ));
     };
-    let path = match forge_core::config::update_project(&root, edit) {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
+    let path = forge_core::config::update_project(&root, edit).map_err(|e| e.to_string())?;
     // The database is holding a configuration resolved *before* that write, and
     // in `fctl shell` the next command reads it. Re-resolving is how the answer
     // this process gives after a setter matches the answer the next process
@@ -1087,15 +1097,14 @@ where
     match forge_core::config::resolve_from_process(&flags) {
         Ok(config) => db.set_config(config),
         Err(e) => {
-            eprintln!(
-                "Error: {} was written, but re-reading it failed: {}",
+            return Err(format!(
+                "{} was written, but re-reading it failed: {}",
                 path.display(),
                 e
-            );
-            std::process::exit(1);
+            ));
         }
     }
-    path
+    Ok(path)
 }
 
 /// Recover the flag layer from a configuration that has already been resolved.
@@ -1121,9 +1130,12 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
 /// What `fctl backup` did: which branch it pushed, and how that went.
 ///
 /// Split out from the command arm the same way `TreeReport` is, and for the
-/// same reason: the arm ends in `std::process::exit` on failure, which would
-/// take the test harness down with it, so the tests drive this instead and the
-/// arm is left with nothing but printing and the exit code.
+/// same reason: the arm used to end in `std::process::exit` on failure, which
+/// would have taken the test harness down with it, so the tests drive this
+/// instead and the arm is left with nothing but printing and the exit code.
+/// The arm hands the code back now rather than exiting — see
+/// [`edit_project_config`] for what an exiting arm does to an `fctl shell`
+/// session — but the split is what lets a failed push be tested at all.
 struct BackupReport {
     branch: String,
     outcome: forge_git::PushOutcome,
@@ -1198,15 +1210,28 @@ fn backup(db: &Database, branch: Option<String>) -> BackupReport {
 /// through here rather than re-read per arm so every arm in one dispatch
 /// agrees on who's asking and what time it is.
 ///
-/// **Every arm answers.** Three of them used to be `unreachable!()`, on the
-/// grounds that `run()` handles `show-capabilities`, `import` and `shell`
-/// before dispatch — which is true of `run()` and of no other caller, and
-/// `run_shell` dispatches whatever the prompt parses. The rule those three
-/// broke is the one that makes this match safe to reach from anywhere: the
-/// compiler already requires it to cover every [`Commands`] variant, so if
-/// each arm also *does* something, no line a user can type can end the
-/// process. `tests/shell_commands.rs` types every command the shell lists
-/// back into a session to hold that.
+/// **Every arm answers, and no arm exits.** Three of them used to be
+/// `unreachable!()`, on the grounds that `run()` handles `show-capabilities`,
+/// `import` and `shell` before dispatch — which is true of `run()` and of no
+/// other caller, and `run_shell` dispatches whatever the prompt parses. The
+/// rule those three broke is the one that makes this match safe to reach from
+/// anywhere: cover every [`Commands`] variant, and answer with a
+/// [`CommandOutcome`] rather than ending the process — because in `fctl shell`
+/// ending the process ends the *session*, skipping every line after the one
+/// that was typed and dropping whatever it had changed and not yet saved.
+///
+/// The compiler enforces the first half and nothing enforces the second, so
+/// the second is checked rather than assumed.
+/// `tests/shell_commands.rs` types every command the shell's help lists back
+/// into one session and requires a line after all of them to still run. What
+/// that holds is the dispatch itself: each command is typed once, with
+/// arguments that name nothing in the plan, so an arm could still exit on a
+/// path those arguments do not reach — which is exactly the shape the last two
+/// exiting arms had. `set-ci-command` and `set-default-branch` exited only
+/// when there was no repository to write `.forgectl.yaml` into, and the sweep
+/// runs inside one; [`edit_project_config`] hands that failure back now, and
+/// `a_failed_set_ci_command_ends_the_command_not_the_session` types it where
+/// it fails.
 fn execute_command(
     db: &mut Database,
     command: Commands,
@@ -2608,10 +2633,14 @@ fn execute_command(
                         }
                     }
                 }
-                // Failure, not refusal, so that a scripted `fctl import` and
-                // an `import` typed into a session report the same number for
-                // the same refused overwrite: the command line's arm has
-                // always exited 1 for every error this can return.
+                // Failure, not refusal — a code nothing reads today. `run()`
+                // answers `import` before dispatch, so the shell is this
+                // arm's only caller, and `run_shell` looks at `is_dirty()`
+                // and never at the code: a session that typed a refused
+                // `import` exits on what it did or did not manage to save.
+                // The value is picked to match what `run_import` exits with
+                // for the same error (1), so the number is already right for
+                // whatever second caller reaches this arm.
                 Err(e) => {
                     println!("Error: {}", e);
                     CommandOutcome::failed()
@@ -3768,7 +3797,18 @@ fn execute_command(
 
         Commands::SetCiCommand { command } => {
             let path =
-                edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone());
+                match edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone())
+                {
+                    Ok(path) => path,
+                    // Reported and handed back, never exited on: this arm is
+                    // reached from the `fctl shell` prompt as well as from the
+                    // command line, and see [`edit_project_config`] for what
+                    // exiting from here used to do to a session.
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                };
             println!("CI command updated in {}.", path.display());
             // The plan store's copy is now the stale one. Clearing it is the
             // migration, and it is the only reason this arm reports a dirty
@@ -3799,7 +3839,14 @@ fn execute_command(
             CommandOutcome::ok()
         }
         Commands::SetDefaultBranch { branch } => {
-            let path = edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone());
+            let path =
+                match edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone()) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                };
             println!("Default branch set to {} in {}.", branch, path.display());
             let migrated = !db.default_branch.is_empty();
             db.default_branch.clear();
@@ -5475,6 +5522,13 @@ mod tests {
     /// ahead of dispatch, because `run_shell` needs the store path and the
     /// granted set — and false of the session itself, which dispatches every
     /// line it parses.
+    ///
+    /// The thing under test is that the arm *returns*. The code it returns
+    /// with is pinned as the arm's declared answer under the table in
+    /// [`forge_core::exit`] — asked to do something, did not do it — and not
+    /// because a caller branches on it: `run_shell` reads `is_dirty()` and
+    /// nothing else, so today no session's exit status can tell this refusal
+    /// from a `show-plan`.
     #[test]
     fn a_shell_inside_a_shell_is_refused_rather_than_entered() {
         let mut db = Database::new();

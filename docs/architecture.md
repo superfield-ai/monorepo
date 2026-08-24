@@ -398,6 +398,8 @@ Loads the DB on startup, then presents a REPL. Each line is parsed as a command.
 
 Every subcommand works at the prompt, including the three the command line answers before the plan store is loaded — `show-capabilities`, `import` and `shell`. Two of those behave slightly differently there, and say so on the line: `shell` refuses to nest a session inside a session, and `import` with no file refuses because it would otherwise read the export from stdin, which in a session is the command stream. `import <path>` runs, and reloads the session's copy of the plan so the next save cannot write the pre-import plan back over the restored one.
 
+A command that fails at the prompt reports on its own line and the session goes on. That is a property of the dispatch rather than of each command: every arm hands back an outcome instead of exiting, so a failure costs the line and not the session — `set-ci-command` outside a git working tree used to exit 1 from inside the arm, which ended the session and dropped whatever it had not saved yet.
+
 ### Exit codes
 
 Both binaries are driven by other programs far more often than by a human — `workctl` shells out to `fctl` across six subprocess boundaries, the supervisor restarts a loop on what it thinks it sees, and the plugin's command files and hooks branch on what they get back. For all of them the exit status *is* the report; nobody parses prose. The table is defined once, in `forge_core::exit`, so `fctl` and `workctl` cannot come to mean different things by a number.
