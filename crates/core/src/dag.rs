@@ -32,6 +32,13 @@ pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str
 
 /// The group whose `children` directly lists this feature (not via a nested
 /// group) — the generalization of "the phase a feature belongs to".
+///
+/// A feature can be listed by more than one group — nothing enforces single
+/// membership — and then which one this returns is unspecified, because the
+/// iteration order of a `HashMap` is. That nondeterminism is deliberately
+/// left alone here: what multi-membership *ought* to mean is
+/// `docs/technical/grouping-vs-scheduling.md`'s open question, and answering
+/// it replaces membership rather than picking a winner among today's.
 fn direct_parent<'a>(groups: &'a HashMap<String, Group>, feature_id: &str) -> Option<&'a Group> {
     let target = GroupChild::Feature(feature_id.to_string());
     groups.values().find(|g| g.children.contains(&target))
@@ -49,13 +56,14 @@ fn direct_parent<'a>(groups: &'a HashMap<String, Group>, feature_id: &str) -> Op
 ///
 /// An archived group is not one of them, and that is why `features` is a
 /// parameter. This list is the plan's spine — it is the denominator in
-/// `plan-position`'s "#k/N" and the order `select_batch` walks — and a group
-/// that finished is not part of the shape of the work that is left. Its stub
-/// has no children, so it is always a leaf and would otherwise sit in the
-/// list forever, growing the count a human is shown with every month of
-/// history. The test is the same one `Database::group_archived` uses, both
-/// halves of it: a group that has been reopened still carries the date it was
-/// filed under, because clearing that is not what moves its file.
+/// `plan-position`'s "#k/N" and the group ranking `plan_score` reads, which is
+/// the order both selectors now go in — and a group that finished is not part
+/// of the shape of the work that is left. Its stub has no children, so it is
+/// always a leaf and would otherwise sit in the list forever, growing the
+/// count a human is shown with every month of history. The test is the same
+/// one `Database::group_archived` uses, both halves of it: a group that has
+/// been reopened still carries the date it was filed under, because clearing
+/// that is not what moves its file.
 fn sorted_leaf_group_ids<'a>(
     features: &HashMap<String, Feature>,
     groups: &'a HashMap<String, Group>,
@@ -162,6 +170,25 @@ pub fn has_group_containment_cycle(
     false
 }
 
+/// Whether the group holding `feature_id` is itself clear to run — every
+/// group its parent `depends_on` is complete. A feature no group holds is
+/// clear by definition.
+///
+/// Extracted because this rule was the one `bumped_ready` forgot: it checked
+/// feature dependencies and spin and stopped there, so `bump-now` could
+/// schedule a feature in a phase whose predecessor phase had not shipped.
+/// Written once, it cannot be half-remembered again.
+fn group_deps_clear(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    feature_id: &str,
+) -> bool {
+    match direct_parent(groups, feature_id) {
+        Some(g) => group_blocked(features, groups, &g.id).is_empty(),
+        None => true,
+    }
+}
+
 pub fn ready_features(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -174,10 +201,8 @@ pub fn ready_features(
         if !feature_deps_closed(features, id) {
             continue;
         }
-        if let Some(group_id) = direct_parent(groups, id).map(|g| g.id.clone()) {
-            if !group_blocked(features, groups, &group_id).is_empty() {
-                continue;
-            }
+        if !group_deps_clear(features, groups, id) {
+            continue;
         }
         ready.push(id.clone());
     }
@@ -187,6 +212,12 @@ pub fn ready_features(
 /// `ready_features`, filtered to exclude anything currently claimed by someone
 /// else. `ready_features` itself stays claim-blind — it's used elsewhere for
 /// plain existence checks that have no caller identity to filter by.
+///
+/// Not the pick order and not the selectors' eligibility rule: this takes no
+/// `history`, so it cannot and does not apply spin detection, and a spinning
+/// feature stays listed here after `ready_ordered` has dropped it. `show-ready`
+/// reads this and `show-plan`'s READY NOW reads `ready_ordered`; see there for
+/// why the two are allowed to differ.
 pub fn ready_features_for(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -444,6 +475,40 @@ fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
     recent.iter().all(|r| r.branch_sha == *sha)
 }
 
+/// Everything that must be true of a feature before *any* selector may hand
+/// it out — normal, batch or bumped. The one predicate all three consult.
+///
+/// It exists because the rule kept being written out per selector and the
+/// copies kept drifting. `bumped_ready` is where that showed last: it was
+/// lifted (d0fabd1) out of the inline "Immediately" filter `select_batch`
+/// carried, which tested done-ness, feature dependencies and spin and never
+/// asked whether the feature's *group* was blocked — so `bump-now` on a
+/// feature whose phase had not started scheduled it anyway. Extracting the
+/// filter to fix a different divergence copied the omission faithfully and
+/// handed it to `select_next` as well. Anything a selector must not pick
+/// belongs here, not in the selector.
+///
+/// Claims are part of eligibility rather than a filter applied afterwards for
+/// the same reason: a caller that may not take the feature must not see it
+/// offered at any position, primary or speculative.
+fn selectable(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+    feature_id: &str,
+) -> bool {
+    let Some(f) = features.get(feature_id) else {
+        return false;
+    };
+    !f.status.is_done()
+        && feature_deps_closed(features, feature_id)
+        && group_deps_clear(features, groups, feature_id)
+        && !is_spinning(history, feature_id)
+        && !is_claim_blocking(f, caller, now)
+}
+
 /// Features flagged `bumped_now` that are actually eligible to run, sorted for
 /// a stable pick.
 ///
@@ -451,21 +516,20 @@ fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
 /// written twice — honoured in `select_batch`, absent from `select_next` — so
 /// `bump-now` reported "marked for immediate execution" and then changed
 /// nothing about what `select-next` returned.
+///
+/// A bump reorders eligible work; it has never been able to make ineligible
+/// work eligible, which is why the only thing this adds to `selectable` is
+/// the flag itself.
 fn bumped_ready(
     features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
     let mut ids: Vec<String> = features
         .iter()
-        .filter(|(id, f)| {
-            f.bumped_now
-                && !f.status.is_done()
-                && feature_deps_closed(features, id)
-                && !is_spinning(history, id)
-                && !is_claim_blocking(f, caller, now)
-        })
+        .filter(|(id, f)| f.bumped_now && selectable(features, groups, history, caller, now, id))
         .map(|(id, _)| id.clone())
         .collect();
     ids.sort();
@@ -511,7 +575,19 @@ fn plan_score(
 /// for the first.
 ///
 /// A bump overrides plan order, never correctness: bumped entries still require
-/// closed dependencies, still respect spin detection, and still honour claims.
+/// closed dependencies, closed *group* dependencies, and still respect spin
+/// detection and claims. That is `selectable`'s list, and every entry here —
+/// bumped or not — passes it.
+///
+/// That list is strictly longer than `ready_features`'s, and the difference is
+/// spin: this filters through `selectable`, `ready_features_for` does not, so
+/// a feature that has been handed out `SPIN_THRESHOLD` times without its
+/// branch moving is absent here and still listed by `ready_features_for`. The
+/// divergence is deliberate and visible: `show-plan`'s READY NOW reads this
+/// (`Commands::ShowPlan`, `src/lib.rs`) and is the pick order, so it must not
+/// show work no selector would hand out; `show-ready` reads
+/// `ready_features_for` and is the dependency view, where a stuck feature is
+/// exactly what a human needs to see.
 pub fn ready_ordered(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -519,14 +595,21 @@ pub fn ready_ordered(
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
-    let bumped = bumped_ready(features, history, caller, now);
+    let bumped = bumped_ready(features, groups, history, caller, now);
+    let bumped_set: HashSet<&str> = bumped.iter().map(|s| s.as_str()).collect();
     let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
 
-    let mut scored: Vec<(String, u32)> = ready_features_for(features, groups, caller, now)
-        .into_iter()
-        .filter(|id| !bumped.contains(id))
-        .filter_map(|id| plan_score(features, groups, &sorted_leaf_ids, &id).map(|s| (id, s)))
+    let mut scored: Vec<(String, u32)> = features
+        .keys()
+        .filter(|id| !bumped_set.contains(id.as_str()))
+        .filter(|id| selectable(features, groups, history, caller, now, id))
+        .filter_map(|id| {
+            plan_score(features, groups, &sorted_leaf_ids, id).map(|s| (id.clone(), s))
+        })
         .collect();
+    // Id breaks the tie, and it has to: the iteration above is over a
+    // `HashMap`, so two features with equal scores would otherwise come back
+    // in a different order on the next call within the same process.
     scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut out = bumped;
@@ -547,6 +630,31 @@ pub fn select_next(
         .next()
 }
 
+/// The primary pick plus whatever speculative work can run alongside it.
+///
+/// The primary pick is `ready_ordered`'s head — the same value `select_next`
+/// returns, because it is the same call. It used to be a second traversal:
+/// walk `sorted_leaf_group_ids`, take the first eligible entry of each
+/// group's `children` vector. That agreed with `select_next` only by
+/// coincidence, since `plan_score` ranks *within* a group by risk while
+/// `children` is in the order someone typed the `group-add-feature` commands.
+/// Give a group a risk-9 feature listed before a risk-1 one and `select-next`
+/// said one thing while `tick` (which goes through here) started the other —
+/// two live entry points disagreeing about the same plan.
+///
+/// Which of the two orderings is *right* is not settled here: risk-within-group
+/// is what `plan_score` has always meant by plan order, so it wins by being the
+/// definition already in use. Where plan priority should come from at all is
+/// `docs/technical/grouping-vs-scheduling.md`'s open question.
+///
+/// Taking the head of `ready_ordered` widens what may be primary, and that is
+/// intended rather than incidental. The old walk could only ever reach a
+/// `GroupChild::Feature` of a leaf group, so an ungrouped feature — or one in
+/// a group that also holds a sub-group, which `sorted_leaf_group_ids` skips —
+/// was work `tick` refused to start however ready it was, while `select-next`
+/// handed it out. `plan_score` already scores both (ungrouped work sorts last,
+/// at `UNGROUPED_ORDER`), so ranking them is not a new decision; only acting
+/// on the rank in this entry point is.
 pub fn select_batch(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -555,105 +663,51 @@ pub fn select_batch(
     now: u64,
     max_speculative: usize,
 ) -> Vec<String> {
-    let mut result = Vec::new();
-    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
+    let ordered = ready_ordered(features, groups, history, caller, now);
 
-    let is_spin = |fid: &str| -> bool { is_spinning(history, fid) };
+    // Immediately: every feature marked for immediate execution and eligible.
+    // Otherwise the head of the plan. `ready_ordered` puts exactly the bumped
+    // ones first and never lets a bumped feature into the scored remainder, so
+    // that set is this prefix — read off rather than recomputed, which is what
+    // keeps the two from being able to disagree (and saves a second full
+    // features x groups scan per call).
+    let bumped_count = ordered
+        .iter()
+        .take_while(|id| features.get(*id).is_some_and(|f| f.bumped_now))
+        .count();
+    let mut result: Vec<String> = if bumped_count == 0 {
+        ordered.iter().take(1).cloned().collect()
+    } else {
+        ordered[..bumped_count].to_vec()
+    };
 
-    // Immediately: any feature marked for immediate execution and eligible.
-    for fid in bumped_ready(features, history, caller, now) {
-        result.push(fid);
-    }
-
-    // Primary: first feature in plan order with deps closed, group unblocked, not spinning
-    if result.is_empty() {
-        for gid in &sorted_leaf_ids {
-            let group = match groups.get(*gid) {
-                Some(g) => g,
-                None => continue,
-            };
-            if !group_blocked(features, groups, gid).is_empty() {
-                continue;
-            }
-            for child in &group.children {
-                let fid = match child {
-                    GroupChild::Feature(fid) => fid,
-                    GroupChild::Group(_) => continue,
-                };
-                let f = match features.get(fid) {
-                    Some(f) => f,
-                    None => continue,
-                };
-                if f.status.is_done() {
-                    continue;
-                }
-                if !feature_deps_closed(features, fid) {
-                    continue;
-                }
-                if is_spin(fid) {
-                    continue;
-                }
-                if is_claim_blocking(f, caller, now) {
-                    continue;
-                }
-                result.push(fid.clone());
-                break;
-            }
-            if !result.is_empty() {
-                break;
-            }
-        }
-    }
-
-    // Speculative: any feature with deps closed, parallel_safe, not in primary's group, not spinning
     let primary_group = result
         .first()
         .and_then(|fid| direct_parent(groups, fid))
         .map(|g| g.id.clone());
 
-    let mut candidates: Vec<(String, u32)> = features
-        .iter()
-        .filter_map(|(id, f)| {
-            if f.status.is_done() {
-                return None;
-            }
-            if !f.parallel_safe {
-                return None;
-            }
-            if !feature_deps_closed(features, id) {
-                return None;
-            }
-            if result.contains(id) {
-                return None;
-            }
-            if is_spin(id) {
-                return None;
-            }
-            if is_claim_blocking(f, caller, now) {
-                return None;
-            }
-            // Speculative features must be in an unblocked group
-            let group_id = direct_parent(groups, id).map(|g| g.id.clone());
-            if let Some(ref gid) = group_id {
-                if !group_blocked(features, groups, gid).is_empty() {
-                    return None;
-                }
-                // Skip features in the same group as primary (those should have been picked as primary)
-                if primary_group.as_ref() == Some(gid) {
-                    return None;
-                }
-            }
-            Some((
-                id.clone(),
-                plan_score(features, groups, &sorted_leaf_ids, id)?,
-            ))
-        })
-        .collect();
-    candidates.sort_by_key(|(_, score)| *score);
-
-    for (id, _) in candidates {
+    // Speculative: parallel-safe work from a different group, in the same plan
+    // order. Eligibility is not re-tested — `ordered` is already filtered by
+    // `selectable`, which is the point: a speculative slot cannot offer a
+    // feature the primary slot would have refused.
+    for id in ordered {
         if result.len() > max_speculative {
             break;
+        }
+        if result.contains(&id) {
+            continue;
+        }
+        if !features.get(&id).is_some_and(|f| f.parallel_safe) {
+            continue;
+        }
+        // Same group as the primary means it lost the primary slot on plan
+        // order; running it in parallel with the winner is exactly what the
+        // group's ordering said not to do. Ungrouped work has no such claim
+        // on it and is always a candidate.
+        if primary_group.is_some()
+            && direct_parent(groups, &id).map(|g| &g.id) == primary_group.as_ref()
+        {
+            continue;
         }
         result.push(id);
     }
@@ -661,6 +715,26 @@ pub fn select_batch(
     result
 }
 
+/// A human-readable "where does this sit in the plan" line, for
+/// `plan-position`.
+///
+/// `pos k/N` is membership order, not pick order: it is the feature's index in
+/// its group's `children` vector, i.e. the order the `group-add-feature`
+/// commands were run. The selectors rank within a group by risk (`plan_score`),
+/// so for a group whose `children` order and risk order disagree this reports
+/// `pos 1/2` for a feature `select-next` and `select_batch` will hand out
+/// second. Deliberately left as-is: which of the two a human should be shown
+/// is `docs/technical/grouping-vs-scheduling.md`'s question.
+///
+/// The `#k/N` beside it is the scorer's ranking **only when the feature's
+/// direct parent is a leaf group**, and it is worth saying which case is not
+/// covered rather than leaving the number looking authoritative everywhere.
+/// `group_order` is a lookup into [`sorted_leaf_group_ids`], so a parent that
+/// also holds sub-groups is not in that list at all and the `unwrap_or(0)`
+/// below reports it as `#1` — a fallback standing in for "not ranked here",
+/// not a claim that it sorts first. Ranking nested parents is the same open
+/// question as the one above, and inventing an order for them here would
+/// answer it by accident.
 pub fn group_position(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -1019,6 +1093,51 @@ mod tests {
         );
     }
 
+    /// Every bumped feature goes out in the batch, not just the first.
+    ///
+    /// This needs *two* bumped features to say anything, and that is the whole
+    /// point of it. `select_batch` reads its bumped set off the front of
+    /// `ready_ordered` as a prefix, and with only one such feature the prefix
+    /// and the plain "take the head" fallback give the same answer — so a
+    /// broken prefix computation still returns that one feature and every
+    /// single-bump test passes. That was measured, not guessed: replacing the
+    /// `take_while` predicate with `false` left the whole workspace suite
+    /// green before this test existed. With two bumped features the fallback
+    /// returns one and the prefix returns both, which is what `bump-now` on a
+    /// pair is asking for.
+    #[test]
+    fn every_bumped_feature_reaches_the_batch_not_only_the_first() {
+        let mut features = HashMap::new();
+        features.insert("plain".to_string(), make_feature("plain"));
+        for id in ["first", "second"] {
+            features.insert(id.to_string(), {
+                let mut f = make_feature(id);
+                f.bumped_now = true;
+                f
+            });
+        }
+        let mut groups = HashMap::new();
+        groups.insert("g".to_string(), {
+            let mut g = make_group("g");
+            for id in ["plain", "first", "second"] {
+                g.children.push(GroupChild::Feature(id.to_string()));
+            }
+            g
+        });
+
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
+        for id in ["first", "second"] {
+            assert!(
+                batch.contains(&id.to_string()),
+                "`{id}` was bumped and did not reach the batch: {batch:?}"
+            );
+        }
+        assert!(
+            !batch.starts_with(&["plain".to_string()]),
+            "unbumped work led a batch that had bumped work in it: {batch:?}"
+        );
+    }
+
     /// Both selectors must agree on what "bumped and eligible" means; they
     /// disagreed before because the rule was written out twice.
     #[test]
@@ -1045,6 +1164,330 @@ mod tests {
             batch.first(),
             Some(&"b".to_string()),
             "select_batch and select_next must pick the same bumped feature first"
+        );
+    }
+
+    /// The regression this feature exists for: `bumped_ready` checked feature
+    /// dependencies and spin and never asked whether the feature's *group*
+    /// was blocked, so `bump-now` scheduled work whose phase had not started.
+    ///
+    /// Two-phase deliberately. "Not selected" alone cannot tell a working
+    /// group check from a feature that was never eligible for some other
+    /// reason, so the second half unblocks the group and shows the same
+    /// bumped feature going straight to the head of both selectors.
+    #[test]
+    fn a_bumped_feature_in_a_blocked_group_is_not_selected() {
+        let mut features = HashMap::new();
+        features.insert("phase1-work".to_string(), make_feature("phase1-work"));
+        features.insert("bumped".to_string(), {
+            let mut f = make_feature("bumped");
+            f.bumped_now = true;
+            f
+        });
+
+        let mut groups = HashMap::new();
+        groups.insert("g1".to_string(), {
+            let mut g = make_group("g1");
+            g.children = vec![GroupChild::Feature("phase1-work".to_string())];
+            g
+        });
+        groups.insert("g2".to_string(), {
+            let mut g = make_group("g2");
+            g.depends_on = vec!["g1".to_string()];
+            g.children = vec![GroupChild::Feature("bumped".to_string())];
+            g
+        });
+
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("phase1-work".to_string()),
+            "a bump must not jump a feature over its own group's dependencies"
+        );
+        assert!(
+            !select_batch(&features, &groups, &[], None, 0, 2).contains(&"bumped".to_string()),
+            "select_batch must not offer a bumped feature whose group is blocked"
+        );
+        assert!(
+            bumped_ready(&features, &groups, &[], None, 0).is_empty(),
+            "the bumped set itself is where the group check belongs"
+        );
+
+        // g1 ships; g2's dependency closes and the bump takes effect.
+        features.get_mut("phase1-work").unwrap().status = FeatureStatus::Merged;
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("bumped".to_string()),
+            "with the group unblocked the bump is honoured as before"
+        );
+        assert_eq!(
+            select_batch(&features, &groups, &[], None, 0, 2).first(),
+            Some(&"bumped".to_string())
+        );
+    }
+
+    /// One fixture carrying every way a feature can be ineligible — open
+    /// feature dependency, blocked group, spinning, held by another caller —
+    /// asked of all three selection entry points at once.
+    ///
+    /// The point is not any single exclusion (each has its own test above);
+    /// it is that the three answer identically, which they only do because
+    /// they now share `selectable`. Phase two flips every condition at once
+    /// and requires all three to change their minds together.
+    ///
+    /// One kind per feature, and no kind doubled up: only `bumped` sits in a
+    /// group that waits on `g0`, so `dep-open`, `spun` and `held` are each
+    /// excluded by their own conjunct of `selectable` and by nothing else.
+    /// Blocking all four groups on `g0` is the tempting simplification and it
+    /// guts the test: every feature is then ineligible on the group rule, the
+    /// assertions hold with the other three conjuncts deleted, and what is
+    /// left is `a_bumped_feature_in_a_blocked_group_is_not_selected` written
+    /// four times.
+    #[test]
+    fn every_selector_applies_the_same_eligibility_rule() {
+        let mut features = HashMap::new();
+        features.insert("gate".to_string(), make_feature("gate"));
+        features.insert("blocker".to_string(), make_feature("blocker"));
+        for id in ["bumped", "dep-open", "spun", "held"] {
+            let mut f = make_feature(id);
+            f.parallel_safe = true;
+            features.insert(id.to_string(), f);
+        }
+        features.get_mut("bumped").unwrap().bumped_now = true;
+        features.get_mut("dep-open").unwrap().dependencies = vec!["blocker".to_string()];
+        features.get_mut("spun").unwrap().branch_sha = Some("sha1".to_string());
+        let held = features.get_mut("held").unwrap();
+        held.claimed_by = Some("agent-1".to_string());
+        held.claimed_at = Some(1_000);
+
+        let mut groups = HashMap::new();
+        groups.insert("g0".to_string(), {
+            let mut g = make_group("g0");
+            g.children = vec![GroupChild::Feature("gate".to_string())];
+            g
+        });
+        // A group each, so that in phase two the three that are not primary
+        // are still speculative candidates rather than being skipped as
+        // "same group as the primary". Only g1 waits on g0: g2, g3 and g4 are
+        // clear from the start, so their features' sole disqualification is
+        // the one the fixture gave them.
+        for (gid, fid, blocked) in [
+            ("g1", "bumped", true),
+            ("g2", "dep-open", false),
+            ("g3", "spun", false),
+            ("g4", "held", false),
+        ] {
+            groups.insert(gid.to_string(), {
+                let mut g = make_group(gid);
+                if blocked {
+                    g.depends_on = vec!["g0".to_string()];
+                }
+                g.children = vec![GroupChild::Feature(fid.to_string())];
+                g
+            });
+        }
+
+        let history = vec![
+            sel("spun", "sha1"),
+            sel("spun", "sha1"),
+            sel("spun", "sha1"),
+        ];
+        let ineligible = ["bumped", "dep-open", "spun", "held"];
+
+        let ordered = ready_ordered(&features, &groups, &history, Some("agent-2"), 1_000);
+        let batch = select_batch(&features, &groups, &history, Some("agent-2"), 1_000, 10);
+        let next = select_next(&features, &groups, &history, Some("agent-2"), 1_000);
+        for id in ineligible {
+            assert!(
+                !ordered.contains(&id.to_string()),
+                "{} is not eligible, so ready_ordered must not list it",
+                id
+            );
+            assert!(
+                !batch.contains(&id.to_string()),
+                "{} is not eligible, so select_batch must not offer it",
+                id
+            );
+            assert_ne!(next.as_deref(), Some(id), "select_next must refuse {}", id);
+        }
+        assert!(bumped_ready(&features, &groups, &history, Some("agent-2"), 1_000).is_empty());
+
+        // Every condition lifted at once: g0 ships (unblocking g1), the open
+        // dependency closes, `spun` moves to a new sha, and the claim's lease
+        // runs out.
+        features.get_mut("gate").unwrap().status = FeatureStatus::Merged;
+        features.get_mut("blocker").unwrap().status = FeatureStatus::Merged;
+        let later = 1_000 + CLAIM_LEASE_SECS;
+        let mut history = history;
+        history.push(sel("spun", "sha2"));
+
+        let ordered = ready_ordered(&features, &groups, &history, Some("agent-2"), later);
+        let batch = select_batch(&features, &groups, &history, Some("agent-2"), later, 10);
+        for id in ineligible {
+            assert!(
+                ordered.contains(&id.to_string()),
+                "{} is eligible now, so ready_ordered must list it",
+                id
+            );
+            assert!(
+                batch.contains(&id.to_string()),
+                "{} is eligible now, so select_batch must offer it",
+                id
+            );
+        }
+        assert_eq!(
+            select_next(&features, &groups, &history, Some("agent-2"), later),
+            Some("bumped".to_string()),
+            "and the bumped one leads, in every selector"
+        );
+        assert_eq!(batch.first(), Some(&"bumped".to_string()));
+    }
+
+    /// `select_next` and `select_batch` used to order a group by two different
+    /// rules: `plan_score` ranks by risk within a group, while `select_batch`
+    /// walked `children` in the order someone typed the `group-add-feature`
+    /// commands. Both are live — `tick` goes through `select_batch` — so the
+    /// plan handed out one feature and started another.
+    ///
+    /// The fixture is built so the two rules cannot agree by accident:
+    /// `bold` is listed first and is the riskier, `careful` is listed second
+    /// and is the safer, and id order matches `children` order rather than
+    /// risk order so a lexicographic tie-break would side with the old code.
+    #[test]
+    fn select_next_and_select_batch_order_a_group_the_same_way() {
+        let mut features = HashMap::new();
+        features.insert("bold".to_string(), {
+            let mut f = make_feature("bold");
+            f.risk = 9;
+            f
+        });
+        features.insert("careful".to_string(), {
+            let mut f = make_feature("careful");
+            f.risk = 1;
+            f
+        });
+        let mut groups = HashMap::new();
+        groups.insert("g1".to_string(), {
+            let mut g = make_group("g1");
+            g.children = vec![
+                GroupChild::Feature("bold".to_string()),
+                GroupChild::Feature("careful".to_string()),
+            ];
+            g
+        });
+
+        let next = select_next(&features, &groups, &[], None, 0);
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
+        assert_eq!(next, Some("careful".to_string()));
+        assert_eq!(
+            batch.first(),
+            next.as_ref(),
+            "both selectors must rank within a group by the one plan order"
+        );
+    }
+
+    /// `select_next` used to reach the ready set through `ready_features_for`,
+    /// which has no `history` and so cannot see spin; only `select_batch`'s
+    /// primary walk and the bumped path checked it. Routing every selector
+    /// through `selectable` gave `select_next` the check too, and this pins
+    /// that on a feature that is *not* bumped — the bumped path already has
+    /// `bump_now_still_respects_spin_detection`, and it exercises
+    /// `bumped_ready`, not the scored one.
+    ///
+    /// The second half pins the other side of the same change: `show-ready`
+    /// still reads `ready_features_for` and still lists the stuck feature.
+    /// The two commands diverge here on purpose, so the divergence gets a
+    /// test rather than a discovery.
+    #[test]
+    fn select_next_refuses_a_spinning_feature_that_was_not_bumped() {
+        let mut features = HashMap::new();
+        for id in ["spun", "other"] {
+            let mut f = make_feature(id);
+            f.branch_sha = Some("sha1".to_string());
+            // `spun` is the lower id and the lower risk, so plan order puts it
+            // first and only the spin check can move it.
+            f.risk = if id == "spun" { 1 } else { 9 };
+            features.insert(id.to_string(), f);
+        }
+        let groups = HashMap::new();
+        let history = vec![
+            sel("spun", "sha1"),
+            sel("spun", "sha1"),
+            sel("spun", "sha1"),
+        ];
+
+        assert_eq!(
+            select_next(&features, &groups, &history, None, 0),
+            Some("other".to_string()),
+            "select_next must skip a spinning feature even though nothing bumped it"
+        );
+        assert!(
+            !ready_ordered(&features, &groups, &history, None, 0).contains(&"spun".to_string()),
+            "show-plan's READY NOW reads ready_ordered and must not offer it either"
+        );
+        assert!(
+            ready_features_for(&features, &groups, None, 0).contains(&"spun".to_string()),
+            "show-ready reads ready_features_for, spin-blind by design: a stuck \
+             feature is exactly what that view is for"
+        );
+    }
+
+    /// The primary pick is now `ready_ordered`'s head, so it converges with
+    /// `select_next` on work the old walk could not reach at all: that walk
+    /// only ever pushed a `GroupChild::Feature` of a leaf group, so an
+    /// ungrouped feature was something `select-next` handed out and `tick`
+    /// refused to start. The widening is intended; this is where it is
+    /// stated.
+    #[test]
+    fn select_batch_primary_matches_select_next_for_ungrouped_work() {
+        let mut features = HashMap::new();
+        features.insert("loose".to_string(), make_feature("loose"));
+        let groups = HashMap::new();
+
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.first(),
+            Some(&"loose".to_string()),
+            "an ungrouped feature is startable work, and tick must be able to start it"
+        );
+        assert_eq!(
+            batch.first(),
+            select_next(&features, &groups, &[], None, 0).as_ref(),
+            "primary is select_next's answer, not a second traversal's"
+        );
+    }
+
+    /// A feature in a group that also holds a sub-group is the other shape the
+    /// old walk could not reach: `sorted_leaf_group_ids` skips such a group, so
+    /// the walk never looked inside it.
+    #[test]
+    fn select_batch_primary_reaches_a_feature_in_a_non_leaf_group() {
+        let mut features = HashMap::new();
+        features.insert("held-high".to_string(), make_feature("held-high"));
+
+        let mut groups = HashMap::new();
+        groups.insert("g1".to_string(), {
+            let mut g = make_group("g1");
+            g.children = vec![
+                GroupChild::Group("gsub".to_string()),
+                GroupChild::Feature("held-high".to_string()),
+            ];
+            g
+        });
+        groups.insert("gsub".to_string(), make_group("gsub"));
+        assert!(
+            !sorted_leaf_group_ids(&features, &groups).contains(&"g1"),
+            "fixture is only meaningful while g1 is not a leaf group"
+        );
+
+        let batch = select_batch(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.first(),
+            Some(&"held-high".to_string()),
+            "tick must be able to start a feature its group's shape hid from the old walk"
+        );
+        assert_eq!(
+            batch.first(),
+            select_next(&features, &groups, &[], None, 0).as_ref()
         );
     }
 
