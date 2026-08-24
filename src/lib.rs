@@ -124,6 +124,27 @@ fn print_claim_taken(id: &str, caller: &str, displaced: Option<ClaimState>) {
     }
 }
 
+/// What both refusals say about the claim standing in the caller's way: who
+/// holds it, and whether waiting for it is realistic.
+///
+/// One function rather than a copy in each arm, for the reason `claim_line`
+/// was extracted for — two copies of the same sentence are two sentences that
+/// will eventually disagree about the same feature. The lease left is read off
+/// the state rather than defaulted, so there is no arm in which this prints a
+/// duration it has not actually computed: `0s left` and `4h left` call for
+/// opposite decisions from the operator reading them.
+fn print_live_claim(id: &str, state: &ClaimState) {
+    if let (ClaimState::Held { by, secs_held }, Some(left)) = (state, state.secs_remaining()) {
+        println!(
+            "{} is claimed by {} ({} ago) \u{2014} {} of the lease still to run.",
+            id,
+            by,
+            human_duration(*secs_held),
+            human_duration(left)
+        );
+    }
+}
+
 /// A problem statement as it should be stored, or the reason it must not be.
 ///
 /// Every route by which a problem statement reaches a feature goes through
@@ -502,6 +523,50 @@ enum Commands {
         #[arg(long)]
         claim: bool,
     },
+    /// Take the claim on the feature named here, rather than on whatever the
+    /// selectors would have picked.
+    ///
+    /// The selectors take no id: `select-next` and `select-batch` choose by
+    /// plan order and risk, so an operator fanning out across a wave they
+    /// picked themselves — by touchpoint, which is the method the workflow
+    /// skill prescribes and which nothing in forgectl computes — could reach
+    /// their features only by claiming everything ahead of them in the ready
+    /// order first. On 2026-08-24 three features were worked in parallel
+    /// worktrees while the ledger showed all three unclaimed, and the
+    /// workaround was hand-writing `claimed_by`/`claimed_at` into the derived
+    /// sidecar. This is the command that makes that unnecessary.
+    ///
+    /// Deliberately *not* subject to the dirty-trunk refusal that
+    /// `select-next`, `select-batch` and `ensure-worktree` carry. That guard
+    /// exists because starting fresh work on a dirty trunk strands the edits
+    /// already sitting there; claiming hands out no work, creates no branch
+    /// and no worktree — it records who holds a feature, which is a fact worth
+    /// recording precisely when the tree is in a state somebody has to sort
+    /// out.
+    Claim {
+        id: String,
+    },
+    /// Give up a claim, without merging the feature or waiting out its lease.
+    ///
+    /// Until this existed the only two exits from a live claim were
+    /// `merge-feature` and the four-hour lease expiring, so an agent that
+    /// ended a session cleanly without finishing — or decided the feature was
+    /// misspecified — left it locked to itself for four hours, with no
+    /// recourse but waiting or hand-editing the sidecar.
+    ///
+    /// Status is left exactly as found: a feature that reached `coded` is
+    /// still coded once nobody holds it, and rewinding it here would throw
+    /// away the one record of how far the work actually got.
+    ReleaseClaim {
+        id: String,
+        /// Release a claim somebody else still holds. The refusal without
+        /// this flag is the whole safety of the command — two sessions each
+        /// releasing the other's claim is the race a lease exists to prevent —
+        /// but an operator clearing up after a session that died still needs
+        /// a way through, and hand-editing the sidecar was the way before.
+        #[arg(long)]
+        force: bool,
+    },
     /// Show where a feature sits in the execution queue
     PlanPosition {
         id: String,
@@ -866,6 +931,12 @@ fn required_capability(command: &Commands) -> Option<Capability> {
         | Commands::TreeStatus { .. }
         | Commands::SelectNext { .. }
         | Commands::SelectBatch { .. }
+        // Ungated for the same reason `select-next --claim` is: a claim is a
+        // fact about who is working, not a reshaping of the plan, and the
+        // caller told to record one is by definition the one holding no
+        // capability grant worth the name.
+        | Commands::Claim { .. }
+        | Commands::ReleaseClaim { .. }
         | Commands::PlanPosition { .. }
         | Commands::StatusSummary { .. }
         | Commands::MergeFeature { .. }
@@ -2350,12 +2421,31 @@ fn execute_command(
                 }
                 print_group_tree(db, gid, 1, now);
             }
+            // Printed as part of the plan rather than left out of it. These
+            // features are otherwise nameable in this view only through READY
+            // NOW, which filters out anything another caller holds — so a
+            // claimed ungrouped feature appeared in no section at all, and the
+            // one view an agent is told to read first could not tell it that
+            // somebody was already working the feature it was about to start.
+            let loose = ungrouped_features(db);
+            if !loose.is_empty() {
+                println!();
+                println!(
+                    "  UNGROUPED ({}) \u{2014} in no group, so they sort after everything planned",
+                    loose.len()
+                );
+                for fid in &loose {
+                    let f = &db.features[*fid];
+                    println!("    {}", plan_feature_line(db, fid, f, true, now));
+                }
+            }
             println!();
             println!("  \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
 
             println!();
             println!("HOW TO WORK THIS");
             println!("  1. fctl select-next --claim      pick and claim the next feature");
+            println!("     fctl claim <id>               ...or claim one you picked yourself; fctl release-claim <id> gives it back");
             println!("  2. fctl show-feature <id>        read its criteria, test plan and handoff");
             println!("  3. fctl ensure-worktree <id>     get a worktree on its branch");
             println!("  4. ...implement, with tests...");
@@ -2882,8 +2972,13 @@ fn execute_command(
                     "dirty"
                 };
                 println!(
-                    "  {} [{}] branch={} head={} {}",
-                    path, feature_id, branch, head, status
+                    "  {} [{}] branch={} head={} {} {}",
+                    path,
+                    feature_id,
+                    branch,
+                    head,
+                    status,
+                    worktree_claim_note(db, feature_id, now)
                 );
             }
             CommandOutcome::ok()
@@ -3004,6 +3099,96 @@ fn execute_command(
                 }
                 _ => CommandOutcome::ok(),
             }
+        }
+
+        Commands::Claim { id } => {
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let Some(f) = db.features.get(&id) else {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            };
+            // Merged and wontfix work is refused rather than stamped. A claim
+            // on a finished feature is the state `stale-claim-visibility` went
+            // to the trouble of clearing on merge — 22 dead claims read live
+            // because of it — and a command that could put one back would
+            // reopen that hole from the other end.
+            if f.status.is_done() {
+                println!("{} is {} — finished work cannot be claimed.", id, f.status);
+                return CommandOutcome::refused();
+            }
+            let state = claim_state(f, now);
+            if let ClaimState::Held { by, .. } = &state {
+                if by != caller {
+                    print_live_claim(&id, &state);
+                    // Both ways out are named because they are genuinely
+                    // different situations: a session still running should be
+                    // waited for, and one that is gone should say so by
+                    // releasing. Guessing which it is from a bare refusal is
+                    // what sent the operator to the sidecar with an editor.
+                    println!(
+                        "Refusing to claim it for {}. Wait for the lease to lapse, or have {} run `fctl release-claim {}`.",
+                        caller, by, id
+                    );
+                    return CommandOutcome::refused();
+                }
+            }
+            let displaced = claim_feature(db, &id, caller, now);
+            print_claim_taken(&id, caller, displaced);
+            CommandOutcome::changed()
+        }
+
+        Commands::ReleaseClaim { id, force } => {
+            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let Some(f) = db.features.get(&id) else {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            };
+            let state = claim_state(f, now);
+            match &state {
+                // Exit 0, not a refusal, and on purpose: releasing what nobody
+                // holds is the state the caller asked for. A session-end hook
+                // that runs this after the lease has already lapsed must not
+                // fail for having been beaten to it.
+                ClaimState::Unclaimed => {
+                    println!("{} is not claimed \u{2014} nothing to release.", id);
+                    return CommandOutcome::ok();
+                }
+                // Only a *live* claim held by someone else is protected. An
+                // expired one blocks nobody — `select-next` has always handed
+                // those out — so refusing to tidy one away would be guarding
+                // a lock that is not there.
+                ClaimState::Held { by, .. } if by != caller && !force => {
+                    print_live_claim(&id, &state);
+                    println!(
+                        "Refusing: {} is not the holder. Releasing a live claim out from under the session holding it is how two agents end up in one feature; re-run with --force only if you know that session is gone.",
+                        caller
+                    );
+                    return CommandOutcome::refused();
+                }
+                _ => {}
+            }
+            let holder = state
+                .holder()
+                .expect("the unclaimed arm returned a few lines above")
+                .to_string();
+            let forced = matches!(&state, ClaimState::Held { by, .. } if by != caller);
+            db.get_feature_mut(&id)
+                .map(forge_core::release_claim)
+                .expect("the feature was found a few lines above");
+            let status = db.features[&id].status;
+            println!("Released the claim {} held on {}.", holder, id);
+            if forced {
+                println!("  Forced past a lease that had not run out.");
+            }
+            // Said out loud because the two facts are easy to conflate: giving
+            // up the claim is not giving up the work, and a feature that got
+            // as far as `coded` still reads `coded` afterwards. Rewinding it
+            // here would destroy the only record of how far the work got.
+            println!(
+                "  Status is unchanged at {}; it is now selectable by anyone.",
+                status
+            );
+            CommandOutcome::changed()
         }
 
         Commands::PlanPosition { id } => {
@@ -4447,38 +4632,10 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize, now: u64) {
                     );
                     continue;
                 }
-                let deps_closed = db.feature_deps_closed(fid);
-                let marker = if f.status.is_done() {
-                    "\u{2713}"
-                } else if deps_closed && blocked.is_empty() {
-                    "\u{2192}"
-                } else {
-                    "\u{b7}"
-                };
-                let mut suffix = String::new();
-                if !f.dependencies.is_empty() {
-                    let unmet: Vec<&str> = f
-                        .dependencies
-                        .iter()
-                        .filter(|d| !db.features.get(*d).is_some_and(|x| x.status.is_done()))
-                        .map(|d| d.as_str())
-                        .collect();
-                    if !unmet.is_empty() {
-                        suffix = format!("  needs: {}", unmet.join(", "));
-                    }
-                }
-                if let Some(line) = claim_line(&claim_state(f, now)) {
-                    suffix.push_str(&format!("  {}", line));
-                }
                 println!(
-                    "{}  {} {} [{}] risk={} \u{2014} {}{}",
+                    "{}  {}",
                     indent,
-                    marker,
-                    fid,
-                    f.status,
-                    f.risk,
-                    truncate_problem(&f.problem, 72),
-                    suffix
+                    plan_feature_line(db, fid, f, blocked.is_empty(), now)
                 );
             }
             GroupChild::Group(gid) => {
@@ -4496,6 +4653,112 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize, now: u64) {
             }
         }
     }
+}
+
+/// One feature's row in a plan view: readiness marker, status, risk, problem,
+/// what it is still waiting on, and who holds it.
+///
+/// Lifted out of [`print_group_tree`] so that the ungrouped listing below
+/// cannot drift from the grouped tree above it. It drifted once already, and
+/// in exactly the direction that hurt: the claim was rendered only inside the
+/// group walk, so a feature in no group — which is where every newly added
+/// feature starts, and where all three of the features worked in parallel on
+/// 2026-08-24 sat — showed its holder nowhere but `show-feature`.
+///
+/// `group_open` is whether the containing group is itself unblocked; a feature
+/// with every dependency closed is still waiting if the group around it is
+/// not. Ungrouped features pass `true`, having no group to be blocked by.
+fn plan_feature_line(db: &Database, fid: &str, f: &Feature, group_open: bool, now: u64) -> String {
+    let deps_closed = db.feature_deps_closed(fid);
+    let marker = if f.status.is_done() {
+        "\u{2713}"
+    } else if deps_closed && group_open {
+        "\u{2192}"
+    } else {
+        "\u{b7}"
+    };
+    let mut suffix = String::new();
+    if !f.dependencies.is_empty() {
+        let unmet: Vec<&str> = f
+            .dependencies
+            .iter()
+            .filter(|d| !db.features.get(*d).is_some_and(|x| x.status.is_done()))
+            .map(|d| d.as_str())
+            .collect();
+        if !unmet.is_empty() {
+            suffix = format!("  needs: {}", unmet.join(", "));
+        }
+    }
+    if let Some(line) = claim_line(&claim_state(f, now)) {
+        suffix.push_str(&format!("  {}", line));
+    }
+    format!(
+        "{} {} [{}] risk={} \u{2014} {}{}",
+        marker,
+        fid,
+        f.status,
+        f.risk,
+        truncate_problem(&f.problem, 72),
+        suffix
+    )
+}
+
+/// What the ledger says about the feature a worktree is checked out for, as
+/// the tail of its `worktree-status` row.
+///
+/// A worktree is the most expensive evidence there is that somebody means to
+/// work a feature, and until now this listing reported git's opinion of it —
+/// clean, dirty, detached — while saying nothing about the ledger's. The two
+/// disagreeing is the exact failure this feature exists for: on 2026-08-24
+/// three worktrees stood on three feature branches that the plan showed as
+/// unclaimed, so a second session or a `workctl` loop would have handed the
+/// same work out again. `unclaimed` is spelled out rather than left blank
+/// because a blank column reads as "nothing to report" — which is the
+/// opposite of what it means here.
+///
+/// `feature_id` is whatever the caller resolved from the branch name, `"?"`
+/// included: a worktree on a branch no feature names has no claim state to
+/// report, and saying so beats printing a state for a feature that is not
+/// there.
+fn worktree_claim_note(db: &Database, feature_id: &str, now: u64) -> String {
+    let Some(f) = db.features.get(feature_id) else {
+        return "claim=? (no feature has this branch)".to_string();
+    };
+    match claim_line(&claim_state(f, now)) {
+        Some(line) => line,
+        None => format!(
+            "UNCLAIMED \u{2014} nobody holds it; fctl claim {}",
+            feature_id
+        ),
+    }
+}
+
+/// Every live feature no group contains, in id order.
+///
+/// Containment is read off the groups rather than off the feature, because
+/// that is where the plan records it: `parallel_group` is a scheduling hint
+/// and says nothing about the tree. Archived groups count as containers too —
+/// an archived group's features are archived with it, and treating it as no
+/// container would list them here as loose work.
+fn ungrouped_features(db: &Database) -> Vec<&str> {
+    let contained: HashSet<&str> = db
+        .groups
+        .values()
+        .flat_map(|g| {
+            g.children.iter().filter_map(|c| match c {
+                GroupChild::Feature(fid) => Some(fid.as_str()),
+                GroupChild::Group(_) => None,
+            })
+        })
+        .collect();
+    let mut loose: Vec<&str> = db
+        .features
+        .keys()
+        .map(|id| id.as_str())
+        .filter(|id| !contained.contains(id) && !db.feature_archived(id))
+        .collect();
+    loose.sort_unstable();
+    loose
 }
 
 /// Prose flattened onto a single row: every control character becomes a space.
@@ -6530,6 +6793,349 @@ mod tests {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
         assert!(claim_feature(&mut db, "a", "agent-1", 1_000).is_none());
+    }
+
+    // --- claim / release-claim by id ---
+
+    /// Criterion 2. The gap these commands close is that every existing way to
+    /// take a feature picks the feature for you: `select-next` and
+    /// `select-batch` take no id at all. So the thing worth asserting is not
+    /// that *a* claim was recorded but that it landed on the id given, while
+    /// the feature the selectors would have chosen instead stays free.
+    #[test]
+    fn cmd_claim_takes_the_feature_named_rather_than_the_one_next_in_line() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+        db.add_feature(make_feature("b"));
+        assert_eq!(
+            db.select_next(Some("agent-1"), 1_000).as_deref(),
+            Some("a"),
+            "fixture assumption: the selectors would have handed out `a`"
+        );
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::Claim {
+                id: "b".to_string(),
+            },
+            Some("agent-1"),
+            1_000,
+        );
+        assert!(outcome.is_dirty(), "the claim has to reach the store");
+        assert_eq!(db.features["b"].claimed_by.as_deref(), Some("agent-1"));
+        assert_eq!(db.features["b"].claimed_at, Some(1_000));
+        assert_eq!(db.features["b"].status, FeatureStatus::InProgress);
+        assert_eq!(
+            db.features["a"].claimed_by, None,
+            "claiming by id must not disturb the feature the selectors prefer"
+        );
+    }
+
+    /// Criterion 3. A live claim held by somebody else is the one case where
+    /// taking the feature has to fail, and it has to fail as a *refusal* —
+    /// exit 6, nothing written — rather than by quietly overwriting the holder.
+    #[test]
+    fn cmd_claim_refuses_a_feature_another_session_still_holds() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::Claim {
+                id: "a".to_string(),
+            },
+            Some("agent-2"),
+            1_000 + 600,
+        );
+        assert_eq!(outcome.exit_code(), EXIT_REFUSED);
+        assert!(!outcome.is_dirty(), "a refusal must write nothing");
+        assert_eq!(
+            db.features["a"].claimed_by.as_deref(),
+            Some("agent-1"),
+            "the holder was overwritten by the caller that should have been refused"
+        );
+        assert_eq!(db.features["a"].claimed_at, Some(1_000));
+    }
+
+    /// The same caller re-running `claim` is refreshing its own lease, not
+    /// colliding with anyone — a worker that claims at the start of each turn
+    /// must not start refusing itself halfway through a long feature.
+    #[test]
+    fn cmd_claim_refreshes_the_callers_own_lease() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::Claim {
+                id: "a".to_string(),
+            },
+            Some("agent-1"),
+            1_000 + 3_600,
+        );
+        assert!(outcome.succeeded());
+        assert_eq!(db.features["a"].claimed_at, Some(1_000 + 3_600));
+    }
+
+    /// A claim on merged or wontfix work is exactly the state that made 22 of
+    /// this plan's claims read live forever; the command that could put one
+    /// back would reopen it.
+    #[test]
+    fn cmd_claim_refuses_finished_work() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Merged;
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::Claim {
+                id: "a".to_string(),
+            },
+            Some("agent-1"),
+            1_000,
+        );
+        assert_eq!(outcome.exit_code(), EXIT_REFUSED);
+        assert_eq!(db.features["a"].claimed_by, None);
+    }
+
+    /// Criterion 1, and the half of it that is easy to get wrong: releasing is
+    /// giving up the *claim*, not the work. A feature that reached `coded`
+    /// still reads `coded` with nobody holding it — rewinding the status here
+    /// would throw away the only record of how far the work actually got.
+    #[test]
+    fn cmd_release_claim_clears_both_fields_and_leaves_status_untouched() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.status = FeatureStatus::Coded;
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::ReleaseClaim {
+                id: "a".to_string(),
+                force: false,
+            },
+            Some("agent-1"),
+            1_000 + 600,
+        );
+        assert!(outcome.is_dirty(), "the release has to reach the store");
+        assert_eq!(db.features["a"].claimed_by, None);
+        assert_eq!(db.features["a"].claimed_at, None);
+        assert_eq!(
+            db.features["a"].status,
+            FeatureStatus::Coded,
+            "releasing a claim must not rewind the work behind it"
+        );
+        assert!(
+            claim_state(&db.features["a"], 1_000 + 600).is_reclaimable(),
+            "the feature has to be free for the next caller"
+        );
+    }
+
+    /// Test plan, line 2: releasing somebody else's live claim is refused, and
+    /// refused with nothing written. Two sessions each releasing the other's
+    /// claim is precisely the race the lease exists to prevent.
+    #[test]
+    fn cmd_release_claim_refuses_another_sessions_live_claim() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::ReleaseClaim {
+                id: "a".to_string(),
+                force: false,
+            },
+            Some("agent-2"),
+            1_000 + 600,
+        );
+        assert_eq!(outcome.exit_code(), EXIT_REFUSED);
+        assert!(!outcome.is_dirty());
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some("agent-1"));
+    }
+
+    /// `--force` is the operator's way through, and it is the reason the
+    /// refusal above can afford to be strict: clearing up after a session that
+    /// died must not mean hand-editing the sidecar, which is what it meant
+    /// before this command existed.
+    #[test]
+    fn cmd_release_claim_force_takes_a_live_claim_away() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::ReleaseClaim {
+                id: "a".to_string(),
+                force: true,
+            },
+            Some("operator"),
+            1_000 + 600,
+        );
+        assert!(outcome.is_dirty());
+        assert_eq!(db.features["a"].claimed_by, None);
+    }
+
+    /// An expired claim blocks nobody — `select-next` has always handed those
+    /// out — so tidying one away is not a takeover and needs no `--force`.
+    #[test]
+    fn cmd_release_claim_needs_no_force_for_a_dead_claim() {
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::ReleaseClaim {
+                id: "a".to_string(),
+                force: false,
+            },
+            Some("agent-2"),
+            1_000 + 6 * 3_600,
+        );
+        assert!(outcome.succeeded() && outcome.is_dirty());
+        assert_eq!(db.features["a"].claimed_by, None);
+    }
+
+    /// Releasing what nobody holds is the state the caller asked for, so it
+    /// exits 0 and writes nothing. A session-end hook that runs this after the
+    /// lease has already lapsed must not fail for having been beaten to it.
+    #[test]
+    fn cmd_release_claim_on_an_unclaimed_feature_is_not_a_failure() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+
+        let outcome = execute_command(
+            &mut db,
+            Commands::ReleaseClaim {
+                id: "a".to_string(),
+                force: false,
+            },
+            Some("agent-1"),
+            1_000,
+        );
+        assert!(outcome.succeeded());
+        assert!(!outcome.is_dirty(), "there was nothing to write");
+    }
+
+    /// Criterion 4, at the line the plan view prints. An ungrouped feature is
+    /// rendered by the same function the group tree uses, so the claim cannot
+    /// be present in one and missing from the other — which is exactly how it
+    /// went missing in the first place.
+    #[test]
+    fn an_ungrouped_features_plan_line_carries_its_claim() {
+        let mut db = Database::new();
+        let mut f = make_feature("loose");
+        f.claimed_by = Some("agent-1".to_string());
+        f.claimed_at = Some(1_000);
+        db.add_feature(f);
+
+        assert_eq!(
+            ungrouped_features(&db),
+            vec!["loose"],
+            "a feature no group contains is what this section is for"
+        );
+        let line = plan_feature_line(&db, "loose", &db.features["loose"], true, 1_000 + 600);
+        assert!(
+            line.contains("claimed by agent-1"),
+            "an ungrouped feature's holder is invisible in the plan view: {}",
+            line
+        );
+    }
+
+    /// The other half of the same criterion: a feature a group *does* contain
+    /// is not listed loose as well, or the plan view would name it twice and
+    /// the section would stop meaning "nobody planned this".
+    #[test]
+    fn ungrouped_features_excludes_what_a_group_contains() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("inside"));
+        db.add_feature(make_feature("loose"));
+        let mut g = make_group("g1");
+        g.children.push(GroupChild::Feature("inside".to_string()));
+        db.add_group(g);
+
+        assert_eq!(ungrouped_features(&db), vec!["loose"]);
+    }
+
+    /// Criterion 5. A worktree is the most expensive evidence there is that
+    /// somebody means to work a feature; the listing that reports one has to
+    /// say whether the ledger agrees. "Unclaimed" is spelled out rather than
+    /// left blank, because a blank column reads as nothing to report.
+    #[test]
+    fn worktree_status_names_an_unclaimed_features_state_out_loud() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("a"));
+
+        let note = worktree_claim_note(&db, "a", 1_000);
+        assert!(
+            note.to_lowercase().contains("unclaimed"),
+            "a worktree on unclaimed work says so: {}",
+            note
+        );
+
+        db.get_feature_mut("a").unwrap().claimed_by = Some("agent-1".to_string());
+        db.get_feature_mut("a").unwrap().claimed_at = Some(1_000);
+        let note = worktree_claim_note(&db, "a", 1_000 + 600);
+        assert!(
+            note.contains("claimed by agent-1"),
+            "a worktree on claimed work names the holder: {}",
+            note
+        );
+        assert!(
+            !note.to_lowercase().contains("unclaimed"),
+            "the two states must not read alike: {}",
+            note
+        );
+    }
+
+    /// A worktree on a branch no feature names has no claim state to report,
+    /// and must not borrow one. `worktree-status` resolves the id by branch
+    /// name and prints `?` when nothing matches.
+    #[test]
+    fn worktree_status_says_so_when_no_feature_owns_the_branch() {
+        let db = Database::new();
+        let note = worktree_claim_note(&db, "?", 1_000);
+        assert!(note.contains("no feature"), "{}", note);
+        assert!(!note.to_lowercase().contains("unclaimed"), "{}", note);
+    }
+
+    /// The refusal has to answer "how long is left", and the lease length
+    /// lives in forge-core where the answer can be computed once.
+    #[test]
+    fn a_live_claim_reports_the_lease_it_has_left() {
+        let held = ClaimState::Held {
+            by: "agent-1".to_string(),
+            secs_held: 3_600,
+        };
+        assert_eq!(held.secs_remaining(), Some(3 * 3_600));
+        assert_eq!(
+            ClaimState::Expired {
+                by: "agent-1".to_string(),
+                secs_ago: 60,
+            }
+            .secs_remaining(),
+            None,
+            "a claim nobody has to wait for has no time left to report"
+        );
+        assert_eq!(ClaimState::Unclaimed.secs_remaining(), None);
     }
 
     #[test]
