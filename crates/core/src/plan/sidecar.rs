@@ -37,6 +37,14 @@
 //! class of failure that `FlowExecutedStep.parsed` being a `String` instead of
 //! a `serde_json::Value` exists to work around.
 //!
+//! Whole-file JSON rather than appended JSONL lines is also deliberate, and was
+//! measured rather than assumed: the lost-update window that would justify
+//! appending is closed by the merge-and-publish protocol below, at 24
+//! concurrent writers with nothing lost. See
+//! `docs/technical/store-formats.md` (M3), which also names what would reopen
+//! it — a single lost update at any concurrency, or [`MERGE_ATTEMPTS`] running
+//! out.
+//!
 //! **Losing `derived.json` is survivable, and that is what makes caching
 //! safe.** Merged-ness and wontfix-ness are *not* here: they are the archive
 //! directory a plan file sits in plus its `outcome` key. Delete `derived.json`

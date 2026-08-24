@@ -260,6 +260,9 @@ None of these are near. All of them are measurable.
 
 ## See also
 
+- [`store-formats.md`](store-formats.md) — which of these formats holds which
+  kind of state, decided with measurements rather than argument: per-field diff
+  granularity, `merge=union` behaviour, and parse cost at 34 and 1000 records.
 - [`multimaster-forge.md`](multimaster-forge.md) — the design this rationale
   belongs to: the plan repo layout, per-node ref namespaces, sync and merge.
 - [`statemachine-dsl-unification.md`](statemachine-dsl-unification.md) — what
