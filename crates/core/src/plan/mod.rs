@@ -8760,19 +8760,13 @@ mod tests {
     /// Names the store and the feature for one member of the fan-outs below.
     const SIDECAR_FANOUT: &str = "FORGECTL_TEST_SIDECAR_FANOUT";
 
-    /// Start one member of the ten-writer fan-out: a re-entry of this test
-    /// binary in the child mode [`SIDECAR_FANOUT`] names, which records one
-    /// feature's branch sha and saves — a change set that is empty in the plan
-    /// files and lands entirely in `derived.json`.
+    /// Start one member of the fan-out: a re-entry of this test binary in the
+    /// child mode [`SIDECAR_FANOUT`] names, which records one feature's branch
+    /// sha and saves — a change set that is empty in the plan files and lands
+    /// entirely in `derived.json`.
     ///
     /// `pause` is `None` for a member left to collide however it collides, and
-    /// `Some` for the one member a test means to hold *inside* its own save.
-    ///
-    /// [`lock::TEST_WAIT_LIMIT`] is cleared for every child, and that is not
-    /// tidiness: a test that shortens its own lock wait would otherwise shorten
-    /// theirs too, and the members queued behind a held one would be refused
-    /// for running out of patience — a refusal manufactured by the test rather
-    /// than anything the store did.
+    /// `Some` for a member a test means to hold *inside* its own save.
     fn fanout_child(
         exe: &Path,
         store: &Path,
@@ -8788,7 +8782,6 @@ mod tests {
                 "1",
             ])
             .env(SIDECAR_FANOUT, format!("{}|{}", store.display(), id))
-            .env_remove(lock::TEST_WAIT_LIMIT)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -8854,46 +8847,58 @@ mod tests {
     /// code at the same speed and arrive at the check *in phase*, so the
     /// interleaving it catches is the one that does not happen.
     ///
-    /// # Why it went on flaking, and what closed it
+    /// # Why it went on flaking: what was measured, and what that settles
     ///
     /// Even with the read-back this stayed flaky under oversubscription and
-    /// was the last of the concurrency tests that was: six concurrent copies
-    /// of this binary under twenty-four busy-loops on a sixteen-core box
-    /// failed five of thirty-six runs, and none at `--test-threads 8`.
+    /// was the last of the concurrency tests that was. The spec recorded it:
+    /// six concurrent copies of this binary under twenty-four busy-loops on a
+    /// sixteen-core box failed five of thirty-six runs, and none at
+    /// `--test-threads 8`.
     ///
-    /// A run count is not what settled it, and this is worth knowing before
-    /// reaching for one: thirty-six runs in that same shape now pass, and so
-    /// do thirty-six runs of a build with `lock::hold` stubbed out to hand
-    /// back an unheld guard. On this box, at this load, the flake will not
-    /// come back either way, so passing runs cannot tell the two builds apart.
+    /// **That failure was never reproduced on this box, in either
+    /// build**, and everything below has to be read against that.
+    /// Thirty-six runs in the same shape pass now — and so do thirty-six runs
+    /// of a build with `lock::hold` stubbed out to hand back an unheld guard.
+    /// On this box, at this load, passing runs cannot tell the two builds
+    /// apart, so no run count settles anything and reaching for a bigger one
+    /// would not have helped.
     ///
-    /// What tells them apart is watching the children rather than counting
-    /// the runs. Timestamping entry to and exit from `sidecar`'s `publish` in
-    /// every child says the same thing every time. With the lock stubbed out,
-    /// all ten enter within five milliseconds of each other and the last
-    /// leaves a hundred and sixty milliseconds after the first entered;
-    /// twenty-five runs produced upwards of six hundred publishes abandoned
-    /// because the bytes they merged from had already been replaced, and over
-    /// a hundred entries that were published, overwritten by another writer,
-    /// and put back by the read-back repair. With the lock, the same
-    /// twenty-five runs produce not one of either, and in the run whose spans
-    /// were timestamped no two of the ten publishes overlapped at all.
+    /// What *can* be told apart is the contention, by watching the children
+    /// rather than counting the runs. Timestamping entry to and exit from
+    /// `sidecar`'s `publish` in every child separates the two builds every
+    /// time. With the lock stubbed out, all ten enter within five milliseconds
+    /// of each other and the last leaves a hundred and sixty milliseconds
+    /// after the first entered; twenty-five runs produced upwards of six
+    /// hundred publishes abandoned because the bytes they merged from had
+    /// already been replaced, and over a hundred entries that were published,
+    /// overwritten by another writer, and put back by the read-back repair.
+    /// With the lock, the same twenty-five runs produce not one of either, and
+    /// in the run whose spans were timestamped no two of the ten publishes
+    /// overlapped at all.
     ///
-    /// So the question this feature was opened to answer — a genuine
-    /// contention limit in the store, or a fixture that cannot survive its own
-    /// concurrency — has a measured answer, and it is the first. The fixture
-    /// is sound: the ten writers really do collide on one file, entries really
-    /// are written and then overwritten (not never written, and not rolled
-    /// back), and what kept this test green was the repair loop winning every
-    /// one of those races. That loop is exactly where oversubscription bit —
-    /// `settle` waits for an observable quiet before reading back, and a
-    /// process that is not scheduled is what turns a wait for the store to go
-    /// quiet into a wait that expires.
+    /// That is enough to answer half of what the spec asked between — a
+    /// genuine contention limit in the store, or a fixture that cannot survive
+    /// its own concurrency. The fixture is sound, and that is measured, not
+    /// inferred: the ten writers really do collide on one file, and their
+    /// entries are written and then overwritten — not never written, and not
+    /// rolled back — so what kept this test green before the lock was the
+    /// read-back repair winning every one of those races.
     ///
-    /// The store's write lock closed it by removing the collision rather than
-    /// by improving the repair: held across the whole of [`save`], the
-    /// empty-change-set path included, it admits the ten writers one at a
-    /// time and leaves the repair with nothing to repair.
+    /// The other half is inference and is worth labelling as such. The repair
+    /// is the part of this that oversubscription can plausibly reach:
+    /// `sidecar`'s `settle` waits out an observable quiet before reading back,
+    /// and a process that is not being scheduled turns a wait for the store to
+    /// go quiet into a wait that expires. Plausibly — nobody caught it
+    /// happening, because no failing run was reproduced to catch it in.
+    ///
+    /// So: the store's write lock removes the collision rather than improving
+    /// the repair. Held across the whole of [`save`], the empty-change-set
+    /// path included, it admits the ten writers one at a time and leaves the
+    /// repair with nothing to repair — which removes the only mechanism by
+    /// which this test has ever been observed to lose an entry. That is
+    /// consistent with the lock being what closed the five failures the spec
+    /// recorded. It is not proof of it, and this box cannot produce that proof
+    /// in either direction.
     ///
     /// # What it is still worth
     ///
@@ -8903,8 +8908,9 @@ mod tests {
     /// it still says, and what nothing else says, is that the guarantee holds
     /// for ten *real* processes with nothing about their interleaving forced:
     /// that is the end-to-end measurement, and a test that forces an ordering
-    /// cannot make it. The mechanism it now rests on is pinned deterministically
-    /// next door, in [`a_fan_out_of_savers_is_admitted_one_at_a_time`].
+    /// cannot make it. That the lock is what it now rests on is pinned
+    /// deterministically next door, in
+    /// [`a_sidecar_only_save_holds_the_lock_while_it_publishes`].
     #[test]
     fn ten_concurrent_processes_lose_no_derived_state() {
         if let Ok(spec) = std::env::var(SIDECAR_FANOUT) {
@@ -8958,54 +8964,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The ten writers are admitted one at a time — and *that*, not the
-    /// sidecar's read-back repair, is why the fan-out above loses nothing.
+    /// A save whose change set is empty holds the store shut for as long as it
+    /// is *writing* its sidecars, not merely for as long as it takes to
+    /// acquire — and that, not the sidecar's read-back repair, is why the
+    /// fan-out above now loses nothing.
     ///
-    /// The test above cannot say this. It observes ten processes going in and
-    /// an intact store coming out, and both of the store's two mechanisms
-    /// produce exactly that picture: writers that never met, and writers that
-    /// met and then cleaned up after each other. Telling those apart was the
-    /// whole question behind `concurrent-save-fanout-flake`, and it had to be
-    /// answered with instrumentation because the two are indistinguishable
-    /// from the outcome — which is also why that test could not be made to
-    /// fail on demand once the lock was in place. This one is the part of the
-    /// answer that can be kept as an assertion.
+    /// **The defeat only this test catches.** In [`attempt`], the
+    /// empty-change-set return hands off to `sidecar::write` with the guard
+    /// [`save`] took still alive. The comment sitting on that return is where
+    /// the wrong idea about it comes from: it says the concurrency guard for
+    /// this path is the per-entry one inside the write, which is true and is
+    /// not the whole of it. Act on the half — release the store's guard on the
+    /// line before the hand-off — and the *acquire* is untouched, so every
+    /// neighbour still passes. Measured: with that release inserted,
+    /// `cargo test -p forge-core --lib` reported 351 passed and 1 failed, the
+    /// one being this test, and the rest of the workspace passed unchanged.
+    /// Re-run alone against that same build it failed three times of three.
     ///
-    /// It is the *same* fan-out, not a synthetic holder: ten real processes,
-    /// released together, each saving one feature's branch sha and nothing
-    /// else, so what is being locked is the empty-change-set path every sync
-    /// arm, both claim arms and every one of `workctl`'s saves take. One of
-    /// the ten is held inside its own `sidecar::publish` — inside `save`, and
-    /// therefore inside the guard — and while it is there the store is closed
-    /// to this process's own sidecar-only save, which is refused and names the
-    /// child it queued behind. Then the child is let go and all ten land.
+    /// Why the neighbours cannot see it, which is worth stating rather than
+    /// assuming:
     ///
-    /// Blocked before, succeeds after — and it is the first half that carries
-    /// the evidence, because the second passes with or without a lock: with
-    /// [`lock::hold`] handing back an unheld guard the refusal becomes a
-    /// success and the test fails there, immediately, on an idle machine,
-    /// every time. That is what this test is for — the failure it
-    /// stands in for needed a saturated sixteen-core box and even then turned
-    /// up in about one run in seven.
+    /// - [`a_save_with_nothing_to_commit_still_waits_for_the_lock`] pins the
+    ///   *acquire* on this same empty-change-set path, but its holder is
+    ///   [`hold_on_another_thread`] — a bare [`lock::hold`], not a save — so
+    ///   what [`save`] does with its own guard cannot reach it.
+    /// - [`a_second_writer_waits_for_the_first_rather_than_writing_past_it`]
+    ///   and [`a_killed_holder_frees_the_lock_and_leaves_its_work_to_be_found`]
+    ///   do hold from inside a real save, but they hold at
+    ///   [`PAUSE_BEFORE_COMMITTING`], which lives in `write_and_commit` — on
+    ///   the far side of the empty-change-set return. Only a save with
+    ///   something to commit ever arrives there.
     ///
-    /// The parent's wait is shortened and the children's deliberately is not;
-    /// see [`fanout_child`]. Nine of the ten are queued on the `flock` while
-    /// the tenth is held, and they must wait it out rather than run out of
-    /// patience — the queue draining is the second half of what is being
-    /// asserted.
+    /// So the holder here has to be what it is: a real process making a real
+    /// sidecar-only save, stopped inside `sidecar`'s `publish` itself. It is
+    /// one member of the fan-out above, started by the same [`fanout_child`],
+    /// so what is being held is the empty change set that every sync, claim
+    /// and CI record produces. Both halves are asserted —
+    /// this process refused while the child is inside `publish`, and the
+    /// child's own entry landing once it is let go — and the refusal is the
+    /// discriminating half: a store with no exclusion in it at all would
+    /// satisfy the second.
+    ///
+    /// **One child and not ten.** This began as the whole fan-out held on one
+    /// member, on the theory that the other nine queued behind it and that
+    /// their draining was a second thing being asserted. Instrumented — a
+    /// `try_wait` sweep over the other nine at the moment the held one is
+    /// reached, twenty consecutive runs — the number still running was 0,
+    /// 1, 3, 4, 5, 7, 8 or 9 depending on the run, and was zero in four of the
+    /// twenty. There is no reliable queue there, so the nine bought nine
+    /// spawns and no assertion. The held child is the whole of the evidence,
+    /// and it is all that is spawned now.
+    ///
+    /// The establishing save is not decoration: run uncontended, this
+    /// database's change set has to actually be empty, or the guard being
+    /// queued for below would be the one on a path this test is not about.
     #[test]
-    fn a_fan_out_of_savers_is_admitted_one_at_a_time() {
+    fn a_sidecar_only_save_holds_the_lock_while_it_publishes() {
         let _guard = lock_process_env();
         let _wait = lock::LockWait::of(SHORTENED_WAIT_MS);
-        let root = save_scratch("fanout-exclusion");
+        let root = save_scratch("sidecar-only-lock");
         let (store, ids) = fanout_store(&root);
         let before = commits(&store);
+        let written = &ids[..1];
 
         // The writer the store is asked about below, and the establishing half
-        // of the question it is asked: run uncontended, its change set is
-        // empty, so what it makes is the sidecar-only save rather than a
-        // commit. A save that committed would be queueing for a different
-        // guard than the one this test is about.
+        // of the question it is asked.
         let idle = Database::load(&store).expect("the store must load");
         idle.save(&store)
             .expect("a save with nothing to commit must still succeed");
@@ -9017,41 +9040,33 @@ mod tests {
 
         let mut gate = Rendezvous::beside(&store);
         // A second meeting point, because one cannot serve both halves: the
-        // children stop at `gate` *before* their saves and inside `mid_save`
-        // *during* one, and releasing a rendezvous ends it.
+        // child stops at `gate` *before* its save and inside `mid_save`
+        // *during* it, and releasing a rendezvous ends it.
         let mut mid_save = Rendezvous::beside(&root.join("mid-save"));
         let held_at = mid_save.pause(&format!("{PAUSE_INSIDE_SIDECAR}-derived.json"));
 
         let exe = std::env::current_exe().expect("a test binary knows its own path");
-        let mut children: Vec<(String, std::process::Child)> = ids
-            .iter()
-            .enumerate()
-            .map(|(n, id)| {
-                // Exactly one of the ten stops inside its save. The other nine
-                // are the ordinary fan-out, and they are what makes the queue
-                // behind it a real one.
-                let pause = (n == 0).then_some(held_at.as_str());
-                (id.clone(), fanout_child(&exe, &store, id, pause))
-            })
-            .collect();
+        let mut children = vec![(
+            written[0].clone(),
+            fanout_child(&exe, &store, &written[0], Some(&held_at)),
+        )];
 
         gate.wait_for(&mut children);
         let held = children[0].1.id();
         gate.release();
 
-        // Returns when that child is inside `publish`, which it can only reach
-        // through `save`, which takes the store's guard on the way in. Which
-        // of the ten got there first does not matter and is not assumed: this
-        // waits for the one that was told to stop, however far down the queue
-        // it was.
-        mid_save.wait_for(&mut children[..1]);
+        // Returns when the child is inside `publish`, which it reaches through
+        // `sidecar::write`, which it reaches through `save` — which took the
+        // store's guard on the way in and, if this test is passing, has not
+        // let go of it.
+        mid_save.wait_for(&mut children);
 
         let report = idle
             .save(&store)
             .expect_err("a store somebody is inside must not be written past");
         assert!(
             report.contains(&format!("pid {held}")),
-            "the refusal must name the member of the fan-out it queued behind ({held}): {report}"
+            "the refusal must name the sidecar-only writer it queued behind ({held}): {report}"
         );
         assert_eq!(
             idle.last_save_outcome(),
@@ -9062,13 +9077,10 @@ mod tests {
         mid_save.release();
         expect_the_fanout_to_pass(children);
 
-        let lost = lost_by_the_fanout(&store, &ids);
+        let lost = lost_by_the_fanout(&store, written);
         assert!(
             lost.is_empty(),
-            "{} of {} writes were lost while the queue drained: {:?}",
-            lost.len(),
-            ids.len(),
-            lost
+            "the held writer's own entry never landed: {lost:?}"
         );
         assert_eq!(
             commits(&store),
@@ -9078,7 +9090,7 @@ mod tests {
         assert_eq!(
             divergence(&store),
             "",
-            "the checkout must be clean after eleven writers have queued through it"
+            "the checkout must be clean after both writers have queued through it"
         );
 
         let _ = std::fs::remove_dir_all(&root);
