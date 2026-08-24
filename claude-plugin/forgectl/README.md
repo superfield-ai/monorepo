@@ -101,9 +101,11 @@ Every command resolves `fctl` the same way, first hit wins:
 
 **The plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-Entry 2 is a probe, not an assumption. In a repo that isn't Rust the path simply doesn't exist and resolution falls through at no cost — but in the one repo that *is* forgectl it means dogfooding works with nothing exported and nothing installed, which is where this plugin is used hardest.
+Entry 2 is a probe, not an assumption. In a repo that doesn't build a binary the path simply doesn't exist and resolution falls through at no cost.
 
-`target/debug` is excluded at every position, deliberately. The plugin used to prefer it so that working *on* forgectl automatically exercised local changes; that made the tool driving the workflow the same tool being edited, so a broken build took the plugin down with it and left no way to recover. A release build is one someone had to decide was good enough — the same convenience without that failure mode.
+`target/debug` is excluded at every position, deliberately: a build sitting in a tree someone is editing is not a build anyone decided was good enough, and resolution has no way to tell the difference. A release build is one somebody had to promote.
+
+This plugin builds nothing and knows nothing about how the binary it finds was produced. Which build a repo should be running, and when it gets replaced, is that repo's business.
 
 ## Replanning is capability-gated
 

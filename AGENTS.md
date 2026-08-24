@@ -31,10 +31,30 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   export, nothing to install.
 - Every command prints its version and build commit. If the plugin misbehaves,
   the banner tells you which build you are actually talking to.
+- The `target/debug` exclusion is scar tissue, not fastidiousness. The plugin
+  used to prefer that path so working *on* forgectl exercised local changes
+  automatically; the effect was that a half-built binary broke the very
+  commands you would use to fix it.
+
+### This is where dogfooding lives
+
+- Everything above and below — which build gets promoted, when to rebuild it,
+  how to tell it went stale — is a property of *this checkout*, and belongs in
+  this file.
+- It does not belong in `claude-plugin/`. That plugin ships to repos that
+  merely *use* forgectl: they have no `target/release` of their own, no
+  release binary to promote, and no stake in which of two builds this repo is
+  running. The plugin resolves a binary and says outright that it builds none;
+  teaching it this repo's build discipline would be teaching every other repo
+  a rule that cannot apply to it.
+- So when promotion advice needs to change, it changes here. A plugin file is
+  the wrong place to notice the release binary is stale, and editing one costs
+  a version bump on top (see the hazard below).
 
 ### When to rebuild the release binary
 
-- After merging a feature, once all three gates below are clean:
+- After merging a feature, once all three gates below are clean **and the tree
+  is clean**:
   ```sh
   cargo build --release
   ```
@@ -43,6 +63,36 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   binary fails outright on command files using new subcommands (`capture`,
   `check-clean`, `import` all landed in one session).
 - Too eager: you promote a binary you have not exercised.
+- Rebuild *after* the merge commit exists, never mid-merge. `build.rs` stamps
+  the sha it sees and suffixes `-dirty` when anything is uncommitted, so a
+  build taken while the work is still in the working tree is stamped for the
+  commit *before* the one it contains, and announces itself as a build nobody
+  can identify — which is the single thing the banner exists to prevent. This
+  has already happened: `target/release/fctl` held every merged line of Rust
+  yet reported `(37cc02f-dirty)`, a commit trunk had already moved past.
+- `/forgectl:done` will not do this for you. The plugin resolves the binary and
+  says so outright: building it is the operator's job. The merge is the moment
+  it matters, and nothing downstream of the merge will remind you.
+
+### Is the dogfood build the trunk?
+
+Two lines, and no guessing:
+
+```sh
+./target/release/fctl --version    # stdout: forgectl 0.1.0 (<sha>) · ...
+git rev-parse --short HEAD
+```
+
+- Equal, with no suffix: the binary is the trunk. Nothing to do.
+- `-dirty` or `-unknown`: rebuild from a clean tree whatever the sha says. The
+  stamp is taken at compile time and only re-taken when `.git/HEAD` or
+  `.git/refs` moves, so committing or discarding the changes afterwards does
+  not clear it — only a rebuild does.
+- Different sha: the binary may still hold every line of Rust on trunk, since
+  `examples/`, `docs/` and `claude-plugin/` compile into nothing
+  (`git diff --stat <sha>..HEAD -- src crates workctl Cargo.toml Cargo.lock`
+  is the question worth asking). Rebuild anyway: a banner naming a commit you
+  are not on costs more than a build does.
 
 ### FORGECTL_BIN
 
@@ -68,6 +118,10 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   show` away rather than gone.
 - A plan file written by a newer binary than yours loads and upgrades forward
   instead of refusing. `SCHEMA_VERSION` now versions only the export envelope.
+- Changing that on-disk shape is a change to the tool, so it is one of the
+  moments the two builds diverge: change it, rebuild, load. The release binary
+  is still writing the old shape until you promote it, and nothing warns you —
+  the plugin cannot, because it does not know a build is under way.
 - This retired the hazard that had bitten hardest: the single-file store became
   unreadable on every `SCHEMA_VERSION` bump, which destroyed the plan three
   times, each recovery losing detail.
@@ -87,6 +141,18 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 - `cargo test --workspace` fails when you forget, so the gates below catch it
   before a merge; `scripts/check-plugin-version.sh` is the same check on its
   own. Neither is a reminder to bump — they refuse the change until you have.
+- Both of those check the *repo*. Neither can see what your session is being
+  served, because that lives in the version-keyed cache outside the repo. The
+  bump is what lets the cache turn over; it is not proof that it did. After
+  merging a plugin change, confirm the served copy is the merged one:
+  ```sh
+  diff -rq "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/superfield-forgectl/forgectl/$(
+    git show HEAD:claude-plugin/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
+  )" claude-plugin/forgectl
+  ```
+  Silence means the plugin driving your workflow is the plugin on trunk. A
+  missing directory means the new version was never installed — that session
+  is still running the old one.
 
 ## Gates
 
@@ -104,3 +170,8 @@ cargo fmt --all -- --check
   any other project file — so a red suite blocks the merge gate rather than
   merely being untidy.
 - Tests must cover the behaviour, not just compile alongside it.
+- Green gates and a merge still leave the change invisible to the workflow.
+  The last step of finishing a feature is promoting it into the tools that run
+  the next one: rebuild `target/release/fctl`, and — if the feature touched
+  `claude-plugin/` — check that the bumped plugin is the one being served.
+  Both checks are two lines and are written out above.
