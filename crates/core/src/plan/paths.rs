@@ -29,14 +29,20 @@
 //! | linked worktree `/home/l/superfield/wt-foo` | `/home/l/superfield/ctl.plan` |
 //! | bare repo `/srv/git/proj.git` | `/srv/git/proj.plan` |
 //! | **inside the store** `/home/l/superfield/ctl.plan` | itself |
-//! | not a git repo | `./.forgectl.plan` |
+//! | not a git repo | `<cwd>/.forgectl.plan` |
 //! | explicit `--db /tmp/x` | `/tmp/x` |
+//! | explicit `--db ./x` | `<cwd>/x` |
 //!
 //! The `.git` strip in the third row is the subtle one: without it a bare
 //! `proj.git` would anchor a store called `proj.git.plan`, and with a naive
 //! "strip the whole extension" it would collide with a sibling `proj` checkout.
 //! Strip exactly the trailing `.git` and nothing else, and sibling bare repos
 //! `a.git` and `b.git` still get distinct `a.plan` and `b.plan`.
+//!
+//! Every P in that table is **absolute**, and the last two rows are why: the
+//! store is handed to `git -C <store>` by a child process that is also started
+//! *in* `<store>`, so a relative name is resolved twice and names a directory
+//! that is not there. See [`anchored`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -45,27 +51,107 @@ use crate::plan::git;
 
 /// The store's name when there is no git repo to anchor on.
 ///
-/// Relative, like the `.forgectl.db` default it replaces: outside a repo there
-/// is no root to be a sibling *of*, so "here" is the only honest answer.
+/// A bare name, like the `.forgectl.db` default it replaces: outside a repo
+/// there is no root to be a sibling *of*, so "here" is the only honest answer.
+/// [`anchored`] then pins which "here" that was, so the name reaching git is
+/// a directory rather than a wish about the working directory of whatever
+/// process reads it next.
 pub const FALLBACK_STORE_NAME: &str = ".forgectl.plan";
 
 /// Resolve the plan store for this invocation. Shared by `fctl` and `workctl`
 /// so the two can never disagree about which ledger they are editing.
 ///
-/// An explicit `--db` always wins and is used verbatim — every existing caller
-/// that already passes one (six subprocess hand-offs, the shell's argv
-/// re-injection, the supervisor spawn) has to keep working exactly as before.
+/// An explicit `--db` always wins — every existing caller that already passes
+/// one (six subprocess hand-offs, the shell's argv re-injection, the
+/// supervisor spawn) still gets the store it named, and no git resolution
+/// second-guesses it.
+///
+/// **This is where a store path becomes absolute**, and it is the last point
+/// at which anything knows the working directory the path was meant relative
+/// to. Every store path in the process comes through here —
+/// `config::plan_store_path` is a call to it — so no consumer downstream has
+/// to wonder, and `git.rs` keeps its deliberate `-C` *and* `current_dir`
+/// pairing exactly as written. See [`anchored`] for what that pairing does to
+/// a relative name. `plan::bootstrap` calls [`anchored`] again on the way past;
+/// that is a no-op for every path that came through here, and it is kept
+/// because `bootstrap` is `pub` and can be handed a store this function never
+/// saw — which is how the tests reach it.
 pub fn resolve_plan_path(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
-    }
-    match repo_anchor() {
-        // The store is a git repository too, so standing inside it anchors on
-        // *it* rather than on the code repo. `store_at_anchor` catches that;
-        // everything else is a sibling of the code repo.
-        Some(root) => store_at_anchor(&root).unwrap_or_else(|| sibling_plan_path(&root)),
-        None => PathBuf::from(FALLBACK_STORE_NAME),
-    }
+    let named = match explicit {
+        Some(path) => path,
+        None => match repo_anchor() {
+            // The store is a git repository too, so standing inside it anchors
+            // on *it* rather than on the code repo. `store_at_anchor` catches
+            // that; everything else is a sibling of the code repo.
+            Some(root) => store_at_anchor(&root).unwrap_or_else(|| sibling_plan_path(&root)),
+            None => PathBuf::from(FALLBACK_STORE_NAME),
+        },
+    };
+    anchored(named)
+}
+
+/// The store `path` names, said from the filesystem root.
+///
+/// A relative store is not merely untidy, it does not work at all. Every plan
+/// operation runs `git -C <store>` in a child started with `current_dir(store)`
+/// — both, deliberately, and for a reason [`git::run_with_index`] spells out —
+/// so a relative name is resolved twice, once by the operating system and once
+/// by git from inside the directory it just landed in. `fctl --db ./p
+/// add-feature x` printed "Added feature x" and then `fatal: cannot change to
+/// ./p`, with the whole save rolled back. Nothing was corrupted and nothing was
+/// written either, and the store had looked perfectly healthy up to that point
+/// because reads never take that path.
+///
+/// It is not only a user-typed path that lands here: outside a git repo
+/// [`FALLBACK_STORE_NAME`] is relative by design, so *every* write to the
+/// documented default store of a non-git project failed with no user error
+/// involved. The documented `../ctl.plan` idiom survived only by coincidence —
+/// from inside the store, `../ctl.plan` names the store again.
+///
+/// There is a second way a relative store goes wrong, and it is why
+/// `plan::bootstrap` and `plan::TemporaryIndex::beside` call this rather than
+/// keeping the private `absolutize` they used to share: `git worktree add`
+/// resolves a relative target against the repository it is run in, which there
+/// is the *bare* repo and not the caller's directory, so a relative store
+/// checked out somewhere nobody named. Two helpers doing this one job is one
+/// too many — they had drifted to two different answers for an unreadable
+/// working directory — so this is the only one.
+///
+/// Deliberately not `canonicalize`, on two counts. It insists the path already
+/// exists, and the first write to a store is exactly the moment it does not —
+/// bootstrapping is a mutating command's job. And it resolves symlinks, so a
+/// store reached through a symlinked checkout would come back under a name its
+/// owner never typed, which two derivations then read the wrong answer out of:
+/// `plan::code_repo_for` inverts [`sibling_plan_path`] to find the code repo
+/// beside the store, and `forge_ci`'s CI log root is named after the store's
+/// own stem. Joining the working directory is the same anchoring `config.rs`
+/// already does for a project file's relative `plan_path` — against the file
+/// that declared it, because that is the directory *that* layer meant.
+///
+/// The `components()` round-trip drops `.` segments and duplicate separators,
+/// so `--db ./p` names `/here/p` rather than `/here/./p` in every message and
+/// every hand-off. `..` is left standing: resolving it lexically is a lie
+/// across a symlinked directory, and git is perfectly happy to be pointed at
+/// one.
+pub(crate) fn anchored(path: PathBuf) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            // The working directory has been deleted out from under this
+            // process, so there is no anchor to be had and no absolute answer
+            // to give. Hand back what was named and let git say what it thinks
+            // of it: every spawn from such a process is about to fail on its
+            // own inherited directory anyway, and a panic in the layer whose
+            // whole job is to report failures kindly would replace git's
+            // message with a backtrace. This is the sole case in which a
+            // relative path leaves here, and it is one of the two exemptions
+            // `git::run_with_index`'s guard makes for exactly that reason.
+            Err(_) => return path,
+        }
+    };
+    absolute.components().collect()
 }
 
 /// The store an anchor *is*, when the anchor turns out to be a plan repo
@@ -292,9 +378,11 @@ mod tests {
         out
     }
 
-    /// An explicit `--db` must never be second-guessed by git resolution.
+    /// An explicit `--db` must never be second-guessed by git resolution:
+    /// standing in a repo that would derive its own sibling store changes
+    /// nothing about the store that was named.
     #[test]
-    fn an_explicit_store_path_is_used_verbatim() {
+    fn an_explicit_store_path_beats_the_repo_it_was_typed_in() {
         let _guard = lock_process_env();
         let root = scratch("forgectl-plan-paths-explicit");
         sh(&root, "git init -qb main");
@@ -394,16 +482,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Outside any git repo there is no anchor, so resolution falls back to a
-    /// relative name rather than erroring out — same shape as the
-    /// `.forgectl.db` default it replaces.
+    /// Outside any git repo there is no anchor, so resolution falls back to
+    /// the store named `.forgectl.plan` *here* rather than erroring out — same
+    /// shape as the `.forgectl.db` default it replaces.
+    ///
+    /// "Here" is nailed down to a directory, which is the whole difference
+    /// between a default store that works and one that cannot be written: the
+    /// bare name went straight to `git -C .forgectl.plan` in a child already
+    /// started inside `.forgectl.plan`, so the documented default store of
+    /// every non-git project refused every save with no user error involved.
     #[test]
-    fn outside_a_git_repo_the_store_is_the_relative_fallback() {
+    fn outside_a_git_repo_the_store_is_the_fallback_in_this_directory() {
         let _guard = lock_process_env();
         let dir = scratch("forgectl-plan-paths-non-git");
         let resolved = in_dir(&dir, || resolve_plan_path(None));
-        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&dir)
+                .unwrap()
+                .join(FALLBACK_STORE_NAME)
+        );
+        assert!(resolved.is_absolute());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relative `--db` names a store in the directory the command was run
+    /// in, and resolution is the last place that is still known.
+    ///
+    /// The three shapes are the three a human types. Two of them used to reach
+    /// git unchanged and fail there — `git -C <store>` runs in a child started
+    /// *in* `<store>`, so the path was resolved twice and `fctl --db ./p
+    /// add-feature x` reported the feature added and then `fatal: cannot
+    /// change to ./p`. The third, `../x`, is the one family that came out
+    /// right anyway, because `../x` read from inside `../x` names `../x` again
+    /// — which is exactly why the documented `--db ../ctl.plan` idiom hid the
+    /// bug for as long as it did, and why it is pinned here: anchoring must
+    /// not quietly send the shape that worked somewhere else.
+    #[test]
+    fn a_relative_explicit_store_is_anchored_at_the_working_directory() {
+        let _guard = lock_process_env();
+        let root = scratch("forgectl-plan-paths-relative");
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let here = canonical.join("here");
+        std::fs::create_dir_all(&here).unwrap();
+
+        let resolve = |named: &str| {
+            let named = named.to_string();
+            in_dir(&here, || resolve_plan_path(Some(PathBuf::from(named))))
+        };
+
+        assert_eq!(resolve("./nested.plan"), here.join("nested.plan"));
+        assert_eq!(resolve("nested.plan"), here.join("nested.plan"));
+        assert_eq!(
+            resolve("../sibling.plan"),
+            canonical.join("here/../sibling.plan"),
+            "`..` stays a `..`: resolving it lexically is a lie across a symlink"
+        );
+        for named in ["./nested.plan", "nested.plan", "../sibling.plan"] {
+            assert!(
+                resolve(named).is_absolute(),
+                "`--db {named}` must not reach git as a relative path"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An absolute `--db` is still handed on untouched, `.` segments aside:
+    /// every caller that passes one — six subprocess hand-offs, the shell's
+    /// argv re-injection, the supervisor spawn — has to keep naming the store
+    /// it named before.
+    ///
+    /// No working directory is set up for this one, and none is locked: an
+    /// absolute store is the same store from anywhere, which is the property
+    /// under test.
+    #[test]
+    fn an_absolute_store_survives_anchoring_unchanged() {
+        assert_eq!(
+            resolve_plan_path(Some(PathBuf::from("/srv/plans/./proj.plan"))),
+            PathBuf::from("/srv/plans/proj.plan")
+        );
     }
 
     /// The forge-managed oracle. An empty directory is the case that matters:

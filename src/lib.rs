@@ -7373,10 +7373,14 @@ mod tests {
     }
 
     /// Outside any git repo there is no common dir to anchor on, so
-    /// resolution has to fall back to a plain relative path rather than
-    /// erroring out.
+    /// resolution has to fall back to `.forgectl.plan` rather than erroring
+    /// out — and to `.forgectl.plan` in the directory the command was run in,
+    /// named as such. The bare name was handed to `git -C .forgectl.plan` in a
+    /// child process already started inside `.forgectl.plan`, so the
+    /// documented default store of every non-git project refused every save
+    /// with `fatal: cannot change to '.forgectl.plan'`.
     #[test]
-    fn non_git_directory_falls_back_to_the_relative_default() {
+    fn non_git_directory_falls_back_to_the_default_store_in_that_directory() {
         let _guard = lock_cwd();
         let dir = std::env::temp_dir().join(format!(
             "forgectl-lib-non-git-db-test-{}",
@@ -7385,7 +7389,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let resolved = in_dir(&dir, || resolve_db_path(&no_plan_path()));
-        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&dir).unwrap().join(".forgectl.plan")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7509,9 +7516,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).unwrap();
         let resolved = in_dir(&scratch, || resolve_db_path(&no_plan_path()));
-        assert_eq!(resolved, PathBuf::from(".forgectl.plan"));
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&scratch)
+                .unwrap()
+                .join(".forgectl.plan")
+        );
+        // Asked from here rather than from inside `scratch`: a resolved store
+        // path names one directory, so every question about it has one answer
+        // wherever it is asked. While the fallback was the bare name, this
+        // oracle answered about whichever directory the caller happened to
+        // stand in.
         assert!(
-            !in_dir(&scratch, || forge_core::plan::is_managed(&resolved)),
+            !forge_core::plan::is_managed(&resolved),
             "a scratch directory is not forge-managed"
         );
 
