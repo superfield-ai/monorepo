@@ -394,7 +394,9 @@ Loads the DB, executes one command, saves if mutated, exits. Suitable for script
 forgectl [--db <path>] shell
 ```
 
-Loads the DB on startup, then presents a REPL. Each line is parsed as a command. The DB is saved after every mutating command. Type `help` for available commands, `exit` or `quit` to quit.
+Loads the DB on startup, then presents a REPL. Each line is parsed as a command. The DB is saved after every mutating command. Type `help` for available commands, `exit` or `quit` to quit. The `help` listing is derived from the same clap parser the prompt feeds every line to, so it is the command surface rather than a description of it; optional arguments collapse into `[opts]`, and `<command> --help` expands them.
+
+Every subcommand works at the prompt, including the three the command line answers before the plan store is loaded — `show-capabilities`, `import` and `shell`. Two of those behave slightly differently there, and say so on the line: `shell` refuses to nest a session inside a session, and `import` with no file refuses because it would otherwise read the export from stdin, which in a session is the command stream. `import <path>` runs, and reloads the session's copy of the plan so the next save cannot write the pre-import plan back over the restored one.
 
 ### Exit codes
 

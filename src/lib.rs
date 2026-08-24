@@ -1197,6 +1197,16 @@ fn backup(db: &Database, branch: Option<String>) -> BackupReport {
 /// or selection (`SelectNext`, `SelectBatch`, `Tick`, `AutoLoop`) — threaded
 /// through here rather than re-read per arm so every arm in one dispatch
 /// agrees on who's asking and what time it is.
+///
+/// **Every arm answers.** Three of them used to be `unreachable!()`, on the
+/// grounds that `run()` handles `show-capabilities`, `import` and `shell`
+/// before dispatch — which is true of `run()` and of no other caller, and
+/// `run_shell` dispatches whatever the prompt parses. The rule those three
+/// broke is the one that makes this match safe to reach from anywhere: the
+/// compiler already requires it to cover every [`Commands`] variant, so if
+/// each arm also *does* something, no line a user can type can end the
+/// process. `tests/shell_commands.rs` types every command the shell lists
+/// back into a session to hold that.
 fn execute_command(
     db: &mut Database,
     command: Commands,
@@ -2549,11 +2559,76 @@ fn execute_command(
             CommandOutcome::ok()
         }
 
-        Commands::Import { .. } => {
-            unreachable!("import is handled by run() before the database loads")
+        Commands::Import { path, force } => {
+            // Nothing off the command line reaches this: `run()` answers
+            // `import` before the store is loaded, precisely because a store
+            // this binary cannot read is the case `import` exists to recover.
+            // What reaches it is the word typed at an `fctl shell` prompt,
+            // where the arm used to be
+            // `unreachable!("import is handled by run()")` — a panic that
+            // ended the session and everything in it that was not on disk yet.
+            let store = resolve_db_path(db.config());
+            let Some(path) = path else {
+                // With no file named, `import` reads the export from stdin —
+                // and in a session stdin is where the *next command* comes
+                // from, so this would swallow the rest of the script and then
+                // reject it as malformed JSON. The command line is where that
+                // shape works, and it is still there.
+                println!(
+                    "Error: import with no file reads the export from stdin, and here stdin \
+                     is the command stream."
+                );
+                println!(
+                    "Name the file — `import <path>` — or leave the shell and run \
+                     `fctl import < backup.json`."
+                );
+                return CommandOutcome::refused();
+            };
+            match import_from(&store, Some(path.as_path()), force) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    // The session is still holding the plan the import just
+                    // replaced, and the store baseline it was loaded against.
+                    // Leaving it there would let the next mutating command
+                    // save the pre-import plan straight back over the restored
+                    // one — the exact loss `import` is run to undo.
+                    match Database::load_with_config(&store, db.config().clone()) {
+                        Ok(fresh) => {
+                            *db = fresh;
+                            CommandOutcome::ok()
+                        }
+                        Err(e) => {
+                            println!("Imported, but re-reading {} failed: {}", store.display(), e);
+                            println!(
+                                "Leave this session without changing anything: it still holds \
+                                 the plan from before the import, and saving it would overwrite \
+                                 what was just restored."
+                            );
+                            CommandOutcome::failed()
+                        }
+                    }
+                }
+                // Failure, not refusal, so that a scripted `fctl import` and
+                // an `import` typed into a session report the same number for
+                // the same refused overwrite: the command line's arm has
+                // always exited 1 for every error this can return.
+                Err(e) => {
+                    println!("Error: {}", e);
+                    CommandOutcome::failed()
+                }
+            }
         }
 
-        Commands::Shell => unreachable!("shell is handled by main"),
+        Commands::Shell => {
+            // `run()` never reaches this: it starts the session itself, ahead
+            // of dispatch, because `run_shell` needs the store path and the
+            // granted set that only `run()` is holding. What does reach it is
+            // the word `shell` typed at a shell prompt, and a session nested
+            // inside a session would read the outer one's stdin and owe an
+            // exit code the outer one has nowhere to report.
+            println!("Already in a shell session.");
+            CommandOutcome::refused()
+        }
 
         // --- Tier 1: Local sync ---
         Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
@@ -3739,7 +3814,7 @@ fn execute_command(
             );
             CommandOutcome::ok()
         }
-        Commands::ShowCapabilities => unreachable!("show-capabilities is handled by main"),
+        Commands::ShowCapabilities => show_capabilities(agent),
     }
 }
 
@@ -4425,7 +4500,163 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
     println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
 }
 
+/// Answer `show-capabilities`, wherever the word was typed.
+///
+/// The granted set is a fact about the process's environment rather than about
+/// the plan, which is why `run()` answers this one before the store is even
+/// located: "what am I allowed to do?" should still answer in a repository
+/// whose store is missing or unreadable. That short-circuit used to be the
+/// *only* handling, and `execute_command`'s arm was
+/// `unreachable!("show-capabilities is handled by main")` — true of `run()`
+/// and false of `run_shell`, which dispatches whatever the prompt parses. So
+/// typing the word at the prompt, a word the shell's own help advertises,
+/// aborted the process and took every unsaved mutation in the session with it.
+///
+/// Reading `$FORGECTL_CAPS` again here, rather than threading the parsed set
+/// down through ninety dispatch arms that have no use for it, is not a
+/// shortcut: the environment is where the value lives, nothing this process
+/// does can change it, and both callers therefore get one answer from one
+/// implementation.
+fn show_capabilities(agent: Option<&str>) -> CommandOutcome {
+    let raw = std::env::var("FORGECTL_CAPS").ok();
+    match parse_caps(raw.as_deref()) {
+        Ok(granted) => {
+            print_capabilities(&granted, agent, raw.as_deref());
+            CommandOutcome::ok()
+        }
+        // `run()` exits 2 on this same parse long before dispatch, so this is
+        // the shell's case alone. Reporting the reason beats reporting a grant
+        // list computed from a value that did not parse.
+        Err(e) => {
+            println!("{}", e);
+            CommandOutcome::refused()
+        }
+    }
+}
+
 // --- Shell ---
+
+/// The `help` the shell prints, derived from the clap parser it feeds every
+/// line to rather than written out beside it.
+///
+/// [`command_name`] makes the general argument — a second hand-maintained copy
+/// of the command surface drifts out of sync the first time anything is added
+/// or renamed — and this copy had already drifted: eleven commands the shell
+/// parses perfectly well — `show-plan`, `set-criteria`, `set-test-plan`,
+/// `capture`, `check-clean`, `tree-status`, `set-ci-command`,
+/// `show-ci-command`, `set-default-branch`, `show-default-branch` and
+/// `import` — were missing from the hand-maintained list, and `adhoc-start`
+/// was advertised with a `--branch` flag it has never taken. A reader has no
+/// way to tell an unlisted command from an unsupported one, so the omissions
+/// read as "the shell cannot do that".
+///
+/// Only the required arguments are spelled out; everything optional collapses
+/// into `[opts]`. clap renders the full list on demand and the shell hands
+/// `add-feature --help` straight back to it, so a fifteen-option line here
+/// would cost the scannability the list exists for. The indentation is load
+/// bearing: an indented line is a command and nothing else is, which is what
+/// lets `tests/shell_commands.rs` type this list back into a session.
+fn shell_help() -> String {
+    let mut out = String::from("Commands:\n");
+    for line in shell_command_lines() {
+        out.push_str("  ");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str("'exit' or 'quit' ends the session. '<command> --help' lists the options\n");
+    out.push_str("collapsed into [opts] above, and '--db' is supplied for you.\n");
+    out.push_str("Plan-rewiring commands (dependencies, nesting, parallelism, bump)\n");
+    out.push_str("need the 'replan' capability; run show-capabilities to see yours.\n");
+    out
+}
+
+/// One line per command the shell's parser accepts, in the order the
+/// [`Commands`] enum declares them — which is already grouped the way the old
+/// list was grouped, so nothing had to be re-sorted to keep it readable.
+fn shell_command_lines() -> Vec<String> {
+    // `build` is what fills in the value names and propagates the global
+    // `--db`/`--trunk` down; an unbuilt `Command` reports neither, and the
+    // hints would come out as bare `<>` slots.
+    let mut cli = <Cli as clap::CommandFactory>::command();
+    cli.build();
+    let mut lines = Vec::new();
+    collect_shell_commands(&cli, "", &mut lines);
+    lines
+}
+
+/// Walk `parent`'s subcommands into `out`, recursing through the ones that are
+/// themselves groups of subcommands so that `ci` contributes `ci grep` and
+/// `ci prune` rather than a `ci` a reader cannot type on its own.
+fn collect_shell_commands(parent: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+    for sub in parent.get_subcommands() {
+        // clap generates a `help` subcommand under every command that has
+        // any, and it mirrors all of its siblings — walking into it would
+        // list the whole surface a second time as `help <command>`. The shell
+        // answers the bare word `help` itself, and the trailer below says so.
+        if sub.is_hide_set() || sub.get_name() == "help" {
+            continue;
+        }
+        let path = format!("{}{}", prefix, sub.get_name());
+        if sub.get_subcommands().next().is_some() {
+            collect_shell_commands(sub, &format!("{} ", path), out);
+        } else {
+            out.push(format!("{}{}", path, shell_arg_hint(sub)));
+        }
+    }
+}
+
+/// What to write after a command's name: every argument it cannot run without,
+/// then `[opts]` if it takes anything else.
+///
+/// The global flags are skipped rather than shown as options, because the
+/// shell supplies `--db` itself on every line and re-injects the `--trunk` the
+/// session was started with; offering them back would invite a reader to
+/// re-type the one thing the session is holding steady for them.
+fn shell_arg_hint(sub: &clap::Command) -> String {
+    let mut hint = String::new();
+    let mut has_options = false;
+    for arg in sub.get_arguments() {
+        // `--help` and `--version` are clap's, on every command, and saying
+        // so ninety times over would make `[opts]` mean nothing: with them
+        // counted, even `list-features` — which takes nothing at all —
+        // advertised options.
+        if arg.is_hide_set()
+            || arg.is_global_set()
+            || matches!(arg.get_id().as_str(), "help" | "version")
+        {
+            continue;
+        }
+        if !arg.is_required_set() {
+            has_options = true;
+            continue;
+        }
+        hint.push(' ');
+        if let Some(long) = arg.get_long() {
+            hint.push_str("--");
+            hint.push_str(long);
+            hint.push(' ');
+        }
+        hint.push('<');
+        hint.push_str(&arg_value_name(arg));
+        hint.push('>');
+    }
+    if has_options {
+        hint.push_str(" [opts]");
+    }
+    hint
+}
+
+/// The placeholder clap itself prints for `arg`'s value, so the shell's list
+/// and `<command> --help` name the same slot. The fallback is what clap would
+/// have derived anyway, and only fires if this is ever called on an unbuilt
+/// command.
+fn arg_value_name(arg: &clap::Arg) -> String {
+    match arg.get_value_names().and_then(|names| names.first()) {
+        Some(name) => name.to_string(),
+        None => arg.get_id().as_str().to_uppercase(),
+    }
+}
 
 /// Run the interactive shell, and hand back the exit code the process owes.
 ///
@@ -4484,61 +4715,7 @@ fn run_shell(
                     break;
                 }
                 if trimmed == "help" {
-                    println!("Commands:");
-                    println!("  add-feature <id> <problem> <branch> [opts]");
-                    println!("  set-status <id> <status>");
-                    println!("  set-branch <id> --sha <sha>");
-                    println!("  set-ci <id> [--green] [--collected N] [--executed N]");
-                    println!("  set-review <id> <verdict>");
-                    println!("  add-dependency <feature> --depends-on <dep>");
-                    println!("  remove-dependency <feature> --depends-on <dep>");
-                    println!("  set-parallel-safe <id> --safe <true|false>");
-                    println!("  set-parallel-group <id> --group <name|none>");
-                    println!("  set-kind <id> <{}>", FeatureKind::value_list("|"));
-                    println!("  set-risk <id> <1-10>");
-                    println!("  set-handoff <id> <text>");
-                    println!("  set-problem <id> <text>");
-                    println!("  set-spec-quality <id> <quality|none>");
-                    println!("  set-touchpoints <id> <t1,t2,...>");
-                    println!("  set-test-surfaces <id> <s1,s2,...>");
-                    println!("  list-features / show-feature <id>");
-                    println!("  add-group <id> --name <name> --goal <goal> [--completion all|any] [--n-of-m N]");
-                    println!("  group-add-feature <group> <feature>");
-                    println!("  group-remove-feature <group> <feature>");
-                    println!(
-                        "  group-add-child <parent> <child> / group-remove-child <parent> <child>"
-                    );
-                    println!("  set-group-depends <group> --depends-on <dep>");
-                    println!("  remove-group-depends <group> --depends-on <dep>");
-                    println!("  set-group-parallel <group> --parallel <true|false>");
-                    println!("  set-group-serialization-reason <group> <reason|none>");
-                    println!("  set-group-scout-feature <group> <feature|none>");
-                    println!("  add-parallel-group <group> <group-name> <ids,comma-separated>");
-                    println!("  remove-parallel-group <group> <group-name>");
-                    println!("  list-groups / show-group <id>");
-                    println!("  show-ready / show-waterfall");
-                    println!("  check-merge-ready <id>");
-                    println!("  check-group-complete <id>");
-                    println!("  archive-status [--month YYYY-MM] [--json]");
-                    println!("  ci grep <pattern> [--json] / ci prune [--dry-run]");
-                    println!("  reopen <id>   (needs replan)");
-                    println!("  sync-branch <id> / run-ci <id>");
-                    println!("  sync-review <id> / sync-all <id> / sync-all-features");
-                    println!("  ensure-worktree <id> / find-worktree <id> / cleanup-worktrees / worktree-status");
-                    println!("  select-next / select-batch [--max-spec N] / plan-position <id> / status-summary");
-                    println!("  merge-feature <id> / validate-feature <id>");
-                    println!("  backup [branch]");
-                    println!("  bump <id> / bump-now <id> / clear-bump-now <id>");
-                    println!("  adhoc-start <id> --branch <branch> / adhoc-status / adhoc-integrate <id> --group <group>");
-                    println!("  tick / auto-loop [--max N] / retry-stalled");
-                    println!("  remediate <id> / idle-work");
-                    println!("  audit-features / audit-groups / audit-gates");
-                    println!("  export");
-                    println!("  show-capabilities");
-                    println!("  exit / quit");
-                    println!();
-                    println!("Plan-rewiring commands (dependencies, nesting, parallelism, bump)");
-                    println!("need the 'replan' capability; run show-capabilities to see yours.");
+                    print!("{}", shell_help());
                     continue;
                 }
                 let args = match shlex::split(trimmed) {
@@ -4555,10 +4732,6 @@ fn run_shell(
                         .chain(args),
                 ) {
                     Ok(cli) => {
-                        if matches!(cli.command, Commands::Shell) {
-                            println!("Already in shell");
-                            continue;
-                        }
                         // The shell inherits the process's capabilities: entering it
                         // is not an escape hatch around the gate.
                         if let Err(msg) = check_capability(&cli.command, granted, agent) {
@@ -4679,43 +4852,45 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
 }
 
 /// Restore a database previously produced by `export`, from `source` (a file
-/// path) or stdin if `source` is `None`. Exits the process directly: it runs
-/// before a normal `Database` even exists, so there is nothing to hand back.
-fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
+/// path) or stdin if `source` is `None`, and hand back the line to print.
+///
+/// Split out of [`run_import`] so that the same work is reachable from
+/// `execute_command` too. `run_import` exits on failure, which is right for a
+/// one-shot invocation and fatal inside `fctl shell` — every mutation the
+/// session had not saved yet would go with the process.
+fn import_from(db_path: &Path, source: Option<&Path>, force: bool) -> Result<String, String> {
     let raw = match source {
-        Some(p) => match std::fs::read_to_string(p) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Error: failed to read {}: {}", p.display(), e);
-                std::process::exit(1);
-            }
-        },
+        Some(p) => std::fs::read_to_string(p)
+            .map_err(|e| format!("failed to read {}: {}", p.display(), e))?,
         None => {
             let mut buf = String::new();
-            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf) {
-                eprintln!("Error: failed to read stdin: {}", e);
-                std::process::exit(1);
-            }
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                .map_err(|e| format!("failed to read stdin: {}", e))?;
             buf
         }
     };
 
-    match import_database(db_path, &raw, force) {
-        Ok((features, groups, version)) => {
-            if version != SCHEMA_VERSION {
-                eprintln!(
-                    "Note: export was schema v{}, this forgectl is v{} — imported anyway; \
-                     re-check the plan if anything looks off.",
-                    version, SCHEMA_VERSION
-                );
-            }
-            println!(
-                "Imported {} feature(s), {} group(s) into {}.",
-                features,
-                groups,
-                db_path.display()
-            );
-        }
+    let (features, groups, version) = import_database(db_path, &raw, force)?;
+    if version != SCHEMA_VERSION {
+        eprintln!(
+            "Note: export was schema v{}, this forgectl is v{} \u{2014} imported anyway; \
+             re-check the plan if anything looks off.",
+            version, SCHEMA_VERSION
+        );
+    }
+    Ok(format!(
+        "Imported {} feature(s), {} group(s) into {}.",
+        features,
+        groups,
+        db_path.display()
+    ))
+}
+
+/// `import` as the command line runs it. Exits the process directly: it runs
+/// before a normal `Database` even exists, so there is nothing to hand back.
+fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
+    match import_from(db_path, source, force) {
+        Ok(msg) => println!("{}", msg),
         Err(e) => {
             eprintln!("Error: {}", e);
             std::process::exit(1);
@@ -4780,7 +4955,13 @@ pub fn run() {
     // question about the environment, and it should still answer on a repo whose
     // database is missing or unreadable.
     if matches!(cli.command, Commands::ShowCapabilities) {
-        print_capabilities(&granted, agent.as_deref(), raw_caps.as_deref());
+        // Its outcome is honoured the way the dispatch tail below honours
+        // every other one, even though the only non-zero code it can produce
+        // needs a `$FORGECTL_CAPS` that `parse_caps` above already refused.
+        let outcome = show_capabilities(agent.as_deref());
+        if !outcome.succeeded() {
+            std::process::exit(outcome.exit_code());
+        }
         return;
     }
     // Handled before the normal load: importing is exactly how a database that
@@ -5225,6 +5406,81 @@ mod tests {
         let path = import_test_path("bad-json");
         let err = import_database(&path, "not json at all", false).unwrap_err();
         assert!(err.contains("not valid JSON"), "{}", err);
+    }
+
+    /// The shell's help is the second place this project writes down its
+    /// command surface, and the first — the clap parser it feeds every line
+    /// to — is the one that decides what actually works. While the second was
+    /// hand-maintained it drifted, and the drift all ran one way: eleven
+    /// commands that parse perfectly well at the prompt were missing from the
+    /// list, and a reader has no way to tell an unlisted command from an
+    /// unsupported one.
+    #[test]
+    fn the_shell_help_lists_every_command_the_parser_accepts() {
+        let mut cli = <Cli as clap::CommandFactory>::command();
+        cli.build();
+        let help = shell_help();
+        let listed: HashSet<&str> = help
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .filter_map(|entry| entry.split_whitespace().next())
+            .collect();
+        for sub in cli.get_subcommands() {
+            // clap generates this one and it mirrors every sibling; the shell
+            // answers the bare word `help` itself, and says so in the trailer.
+            if sub.get_name() == "help" {
+                continue;
+            }
+            assert!(
+                listed.contains(sub.get_name()),
+                "`{}` parses at the prompt but the help does not name it:\n{}",
+                sub.get_name(),
+                help
+            );
+        }
+    }
+
+    /// The argument hints drift too, and had: the old list advertised
+    /// `adhoc-start <id> --branch <branch>`, a flag that command has never
+    /// taken — its second argument is positional, so the advertised line was
+    /// one the shell's own parser would have rejected.
+    #[test]
+    fn the_shell_help_spells_out_the_arguments_a_command_cannot_run_without() {
+        let lines = shell_command_lines();
+        let listed = |name: &str| -> String {
+            lines
+                .iter()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("{} is not listed at all:\n{:#?}", name, lines))
+                .clone()
+        };
+        assert_eq!(listed("adhoc-start"), "adhoc-start <ID> <BRANCH>");
+        assert_eq!(
+            listed("add-dependency"),
+            "add-dependency <FEATURE> --depends-on <DEPENDS_ON>"
+        );
+        assert_eq!(
+            listed("add-feature"),
+            "add-feature <ID> <PROBLEM> <BRANCH_NAME> [opts]"
+        );
+        // `[opts]` stands for the arguments a command can do without, so a
+        // command that has none must not carry it. clap's `--help` is on every
+        // subcommand, and counting it had even `list-features` — which takes
+        // nothing at all — advertising options.
+        assert_eq!(listed("list-features"), "list-features");
+    }
+
+    /// `shell` typed at a shell prompt. The arm was `unreachable!("shell is
+    /// handled by main")`, which is true of `run()` — it starts the session
+    /// ahead of dispatch, because `run_shell` needs the store path and the
+    /// granted set — and false of the session itself, which dispatches every
+    /// line it parses.
+    #[test]
+    fn a_shell_inside_a_shell_is_refused_rather_than_entered() {
+        let mut db = Database::new();
+        let outcome = execute_command(&mut db, Commands::Shell, None, 0);
+        assert_eq!(outcome.exit_code(), EXIT_REFUSED);
+        assert!(!outcome.is_dirty(), "refusing changes nothing");
     }
 
     /// Criteria gate merges, so there must be a way to set them after the
