@@ -3,7 +3,7 @@ pub mod executor;
 pub mod parse;
 pub mod types;
 
-pub use conditions::evaluate_condition;
+pub use conditions::{check_condition, evaluate_condition};
 pub use executor::FlowExecutor;
 pub use parse::parse_flow_yaml;
 pub use types::{

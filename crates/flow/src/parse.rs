@@ -105,6 +105,23 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
         }
     }
 
+    // Checked here, at the file surface, because the evaluator cannot say no:
+    // routing answers in one bit, so an unreadable condition there can only
+    // mean "did not match" and the step quietly takes its `default:` forever.
+    // The case that forced this is `! .field`, which `architecture.md` once
+    // advertised and which the old evaluator answered `true` to unconditionally
+    // — a branch that fires on every response reads as a working flow.
+    //
+    // Both `workctl flow register` and the agent-driven `--apply-to` rewrite
+    // land here, which is the point: a model rewriting a flow is exactly the
+    // author most likely to reach for the spelling the docs used to show.
+    for step in &parsed.steps {
+        for branch in &step.branches {
+            crate::check_condition(&branch.condition)
+                .map_err(|e| format!("Step '{}' branch condition: {}", step.id, e))?;
+        }
+    }
+
     parsed.try_into()
 }
 
@@ -153,6 +170,26 @@ mod tests {
         let yaml = "name: ok\nsteps:\n  - id: a\n    prompt: x\n    branches:\n      - condition: '.ok == true'\n        goto: b\n  - id: b\n    prompt: y\n";
         let flow = parse_flow_yaml(yaml).unwrap();
         assert_eq!(flow.steps[0].branches[0].goto, "b");
+    }
+
+    /// The refusal that has to happen here because the evaluator cannot make
+    /// it: `! .ok` is not a condition, and answering it at routing time can
+    /// only mean "did not match", which looks exactly like a branch that was
+    /// simply not taken. Registration is the last moment somebody is looking
+    /// at the file.
+    #[test]
+    fn rejects_a_branch_condition_the_evaluator_cannot_read() {
+        let yaml = "name: bare\nsteps:\n  - id: a\n    prompt: x\n    branches:\n      - condition: '! .ok'\n        goto: b\n  - id: b\n    prompt: y\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("Step 'a' branch condition"), "{}", err);
+        assert!(err.contains("`.ok`"), "{}", err);
+    }
+
+    #[test]
+    fn accepts_the_compound_and_negated_conditions_the_grammar_documents() {
+        let yaml = "name: ok\nsteps:\n  - id: a\n    prompt: x\n    branches:\n      - condition: '.novel == true && .existing_feature == null'\n        goto: b\n      - condition: '!(.a == 1 || .b == 2)'\n        goto: b\n  - id: b\n    prompt: y\n";
+        let flow = parse_flow_yaml(yaml).unwrap();
+        assert_eq!(flow.steps[0].branches.len(), 2);
     }
 
     #[test]

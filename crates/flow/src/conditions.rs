@@ -1,140 +1,34 @@
-use serde_json::Value;
+//! Branch conditions, evaluated by `forge-core`.
+//!
+//! This module used to hold a second, near-identical copy of
+//! `forge_core::conditions`, and the duplication is what let a precedence bug
+//! survive in both: `==` was tested before the `&&`/`||` split and before the
+//! leading `!` was stripped, so every compound condition — the documented way
+//! to write a branch — read as one equality against the literal rest of the
+//! line. A fix or a test on either copy said nothing about the other, and the
+//! copy the production path calls is the one in `forge-core`.
+//!
+//! What is left is the re-export, so that `forge_flow::evaluate_condition` and
+//! [`crate::evaluate_condition_on`] keep meaning the same thing they always
+//! did, and the tests below, which replay `forge-core`'s truth table through
+//! this crate's own surfaces. Those two replays go through a `pub use` and a
+//! short `for` loop, so they are one check that the deleted copy is really
+//! gone rather than merely unused — not a second independent reading of the
+//! table. The point is that there is now exactly one answer to "what does this
+//! condition mean", whichever crate you ask.
+//!
+//! [`check_condition`] comes across with it because this crate owns the YAML
+//! surface: [`crate::parse_flow_yaml`] is where a branch the evaluator cannot
+//! read gets refused, while it is still a file somebody is editing.
 
-pub fn evaluate_condition(condition: &str, response: &Value) -> bool {
-    let cond = condition.trim();
-
-    if let Some(idx) = cond.find(" == ") {
-        let path = &cond[..idx].trim();
-        let expected = &cond[idx + 4..].trim();
-        let val = get_path(response, path);
-        return matches_simple(val, expected);
-    }
-
-    if let Some(idx) = cond.find(" = ") {
-        let path = &cond[..idx].trim();
-        let expected = &cond[idx + 2..].trim();
-        let val = get_path(response, path);
-        return matches_simple(val, expected);
-    }
-
-    if let Some(rest) = cond.strip_prefix("!") {
-        return !evaluate_condition(rest.trim(), response);
-    }
-
-    if let Some(parts) = split_condition(cond, " && ") {
-        let mut left = parts.0.clone();
-        left.push(parts.1);
-        return left.iter().all(|p| evaluate_condition(p, response));
-    }
-
-    if let Some(parts) = split_condition(cond, " || ") {
-        let mut left = parts.0.clone();
-        left.push(parts.1);
-        return left.iter().any(|p| evaluate_condition(p, response));
-    }
-
-    if let Some(idx) = cond.find(" != ") {
-        let path = &cond[..idx].trim();
-        let expected = &cond[idx + 3..].trim();
-        let val = get_path(response, path);
-        return !matches_simple(val, expected);
-    }
-
-    false
-}
-
-fn split_condition<'a>(cond: &'a str, sep: &'a str) -> Option<(Vec<&'a str>, &'a str)> {
-    let full = cond.trim();
-    let mut depth = 0i32;
-    let mut result = Vec::new();
-    let mut last_end = 0;
-    let mut found = false;
-
-    let chars: Vec<char> = full.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {
-                if depth == 0 && full[i..].starts_with(sep) {
-                    let part: &str = full[last_end..i].trim();
-                    result.push(part);
-                    last_end = i + sep.len();
-                    found = true;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if found {
-        let last: &str = full[last_end..].trim();
-        Some((result, last))
-    } else {
-        None
-    }
-}
-
-fn get_path<'a>(response: &'a Value, path: &str) -> Option<&'a Value> {
-    if path == "true" || path == "false" {
-        return None;
-    }
-    let path = path.trim_start_matches('.').trim_start_matches('/');
-    let key = path.trim_start_matches('.').trim_start_matches('/');
-
-    let mut current = response;
-    for part in key.split('.') {
-        match current {
-            Value::Object(map) => {
-                current = map.get(part)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(current)
-}
-
-fn matches_simple(val: Option<&Value>, expected: &str) -> bool {
-    match (val, expected) {
-        (Some(Value::Bool(b)), "true") => *b,
-        (Some(Value::Bool(b)), "false") => !*b,
-        (Some(Value::String(s)), other) => s == other,
-        (Some(Value::Number(n)), other) => {
-            n.as_i64()
-                .map(|ni| ni.to_string() == other)
-                .unwrap_or(false)
-                || n.as_u64()
-                    .map(|nu| nu.to_string() == other)
-                    .unwrap_or(false)
-                || n.as_f64()
-                    .map(|nf| nf.to_string() == other)
-                    .unwrap_or(false)
-        }
-        (Some(Value::Null), "null") => true,
-        (None, "null") => true,
-        (Some(v), _) if v.is_null() => expected == "null",
-        _ => false,
-    }
-}
+pub use forge_core::{check_condition, evaluate_condition};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::FlowBranch;
+    use forge_core::CONDITION_TRUTH_TABLE;
     use serde_json::json;
-
-    // These deliberately stop at single comparisons — no `&&`/`||`, and no
-    // leading `!` combined with a comparison. `==`/`=` are matched before
-    // either the `&&`/`||` splitter or the `!`-prefix check ever run, so
-    // `.a == true && .b == null` reads as one equality whose expected value
-    // is the literal string "true && .b == null", and `!.ok == true` reads
-    // the same way — the `!` never gets stripped, because " == " is found
-    // first and consumes the whole condition. A test asserting the correct
-    // behavior for either shape would fail until that's fixed, and one
-    // asserting the current behavior would lock the bug in as "tested".
-    // Tracked separately as `flow-condition-precedence`, which fixes the
-    // precedence (leading-bang-plus-comparison included — found while writing
-    // these tests, not previously known) and adds that coverage.
 
     #[test]
     fn equals_true_matches_a_bool_field() {
@@ -185,5 +79,76 @@ mod tests {
             ".data.status == ready",
             &json!({"data": {"status": "ready"}})
         ));
+    }
+
+    /// The cases the tests above deliberately stopped short of, with a comment
+    /// saying they could not be written until the precedence was fixed: a
+    /// compound condition, and a leading `!` on the same line as a comparison.
+    #[test]
+    fn compound_and_negated_conditions_mean_what_the_docs_say() {
+        let compound = ".novel == true && .existing_feature == null";
+        assert!(evaluate_condition(
+            compound,
+            &json!({"novel": true, "existing_feature": null})
+        ));
+        assert!(!evaluate_condition(
+            compound,
+            &json!({"novel": true, "existing_feature": "auth"})
+        ));
+
+        assert!(evaluate_condition(
+            ".a == 1 || .b == 2",
+            &json!({"a": 9, "b": 2})
+        ));
+        assert!(evaluate_condition("!.ok == true", &json!({"ok": false})));
+        assert!(!evaluate_condition("!.ok == true", &json!({"ok": true})));
+    }
+
+    /// Whatever `forge-core` answers, this crate answers — the assertion that
+    /// the deleted copy is really gone rather than merely unused.
+    #[test]
+    fn the_truth_table_holds_through_this_crates_re_export() {
+        for (cond, response, expected) in CONDITION_TRUTH_TABLE {
+            let value: serde_json::Value = serde_json::from_str(response).unwrap();
+            assert_eq!(
+                evaluate_condition(cond, &value),
+                *expected,
+                "condition {:?} against {}",
+                cond,
+                response
+            );
+        }
+    }
+
+    /// And through the branch picker `FlowExecutor` routes with, since that,
+    /// not the bare predicate, is what a flow's behaviour is made of. A row
+    /// that is true must select its branch over the fallthrough that follows
+    /// it, and a row that is false must fall through.
+    #[test]
+    fn the_truth_table_holds_through_the_branch_picker() {
+        for (cond, response, expected) in CONDITION_TRUTH_TABLE {
+            let value: serde_json::Value = serde_json::from_str(response).unwrap();
+            let branches = vec![
+                FlowBranch {
+                    condition: (*cond).to_string(),
+                    goto: "matched".to_string(),
+                },
+                // Always true — a missing field compares equal to `null` —
+                // so a false row lands here rather than merely returning
+                // `None`, which would pass even if branching were broken.
+                FlowBranch {
+                    condition: ".__fallthrough == null".to_string(),
+                    goto: "fell-through".to_string(),
+                },
+            ];
+            let want = if *expected { "matched" } else { "fell-through" };
+            assert_eq!(
+                crate::evaluate_condition_on(&value, &branches).as_deref(),
+                Some(want),
+                "condition {:?} against {}",
+                cond,
+                response
+            );
+        }
     }
 }
