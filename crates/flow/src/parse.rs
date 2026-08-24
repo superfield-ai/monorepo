@@ -23,6 +23,11 @@ pub struct StepYaml {
     default: Option<String>,
     #[serde(default)]
     output: Option<String>,
+    /// `if:` — the step runs only when this holds against the previous step's
+    /// outcome. Absent means unconditional, which is every step written before
+    /// this existed.
+    #[serde(rename = "if", default)]
+    if_condition: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +63,7 @@ impl TryFrom<FlowYaml> for Flow {
                         .collect(),
                     default: s.default,
                     output: s.output,
+                    if_condition: s.if_condition,
                 })
             })
             .collect();
@@ -119,6 +125,14 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
         for branch in &step.branches {
             crate::check_condition(&branch.condition)
                 .map_err(|e| format!("Step '{}' branch condition: {}", step.id, e))?;
+        }
+        // An `if:` gets the identical treatment, and for a sharper version of
+        // the same reason: an unreadable branch condition falls through to
+        // `default:`, but an unreadable `if:` evaluates false and *skips the
+        // step altogether*. A typo would silently remove a step from the flow.
+        if let Some(cond) = &step.if_condition {
+            crate::check_condition(cond)
+                .map_err(|e| format!("Step '{}' if: condition: {}", step.id, e))?;
         }
     }
 
@@ -226,6 +240,29 @@ mod tests {
             checked > 0,
             "no flow files found under {}",
             flows_dir.display()
+        );
+    }
+
+    /// `if:` reaches the step, and is validated the same way a branch
+    /// condition is — an unreadable one would evaluate false and remove the
+    /// step from the flow silently.
+    #[test]
+    fn an_if_condition_is_parsed_and_checked() {
+        let flow = parse_flow_yaml(
+            "name: t\nsteps:\n  - id: a\n    prompt: go\n  - id: cleanup\n    prompt: tidy\n    if: always()\n",
+        )
+        .unwrap();
+        assert_eq!(flow.steps[0].if_condition, None);
+        assert_eq!(flow.steps[1].if_condition.as_deref(), Some("always()"));
+
+        let err = parse_flow_yaml(
+            "name: t\nsteps:\n  - id: a\n    prompt: go\n    if: \"! .ok\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("if: condition"),
+            "the refusal must name what it refused: {}",
+            err
         );
     }
 }

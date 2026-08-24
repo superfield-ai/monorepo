@@ -86,6 +86,15 @@ impl FlowExecutor {
             response: response.clone(),
             parsed: parsed.clone(),
             variables,
+            status: crate::types::StepStatus::Completed,
+            conclusion: crate::types::StepConclusion::Success,
+            // This executor is driven in-process by a caller that holds the
+            // clock and the node identity; `Database::flow_advance_on` is the
+            // surface that records them, and inventing a time here would put a
+            // second answer in the record.
+            started_at: None,
+            finished_at: None,
+            node: None,
         });
 
         let next_id = if let Some(ref json) = parsed {

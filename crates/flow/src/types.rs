@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+// The two-level result model is `forge-core`'s, re-exported rather than
+// redeclared here. A second copy of an enum is how this crate ended up with a
+// second copy of the condition evaluator, and that cost a precedence bug that
+// survived in both — see `crate::conditions`.
+pub use forge_core::{StepConclusion, StepOutcome, StepStatus};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
     pub name: String,
@@ -18,6 +24,10 @@ pub struct FlowStep {
     pub branches: Vec<FlowBranch>,
     pub default: Option<String>,
     pub output: Option<String>,
+    /// `if:` — a condition over the previous step's outcome; false means the
+    /// step is recorded as skipped and never run.
+    #[serde(default, rename = "if")]
+    pub if_condition: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +68,16 @@ pub struct FlowExecutedStep {
     pub response: String,
     pub parsed: Option<serde_json::Value>,
     pub variables: Vec<FlowVariable>,
+    #[serde(default)]
+    pub status: StepStatus,
+    #[serde(default)]
+    pub conclusion: StepConclusion,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub node: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

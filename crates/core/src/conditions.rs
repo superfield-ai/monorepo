@@ -10,6 +10,8 @@
 
 use serde_json::Value;
 
+use crate::types::StepOutcome;
+
 /// The comparison operators, each carrying whether it negates the match, and
 /// each spelled with the spaces around it. Requiring the spaces is what lets an
 /// expected value contain the same characters — `.status == a=b` compares
@@ -39,6 +41,22 @@ enum Cond<'a> {
         expected: &'a str,
         negated: bool,
     },
+    /// `success()`, `failure()`, `always()` — a test on the upstream step's
+    /// conclusion rather than on any field of its value.
+    Func(OutcomeFunc),
+}
+
+/// The three condition functions, which read the outcome's *conclusion*.
+///
+/// Deliberately a closed set spelled with their parentheses rather than an
+/// open call syntax: the grammar has no arguments, no nesting and no user
+/// functions, and every one of those would be a new way for a branch to mean
+/// something the flow author did not write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutcomeFunc {
+    Success,
+    Failure,
+    Always,
 }
 
 /// Evaluate one branch condition against the JSON a flow step returned.
@@ -82,8 +100,21 @@ enum Cond<'a> {
 /// consumed the condition before the `!` was ever stripped, leaving
 /// `!.ok` as the path.
 pub fn evaluate_condition(condition: &str, response: &Value) -> bool {
+    evaluate_condition_on_outcome(condition, &StepOutcome::success(response.clone()))
+}
+
+/// The same evaluation, against a whole [`StepOutcome`] rather than a bare
+/// reply — which is what `success()`, `failure()` and `always()` need, since a
+/// conclusion is not a field of the value.
+///
+/// [`evaluate_condition`] is this function with the conclusion assumed to be
+/// `Success`, and that assumption is the honest one for its callers: a bare
+/// `Value` reaches this module only from a prompt step whose reply parsed,
+/// which is a step that succeeded. It means `always()` is true and `failure()`
+/// is false there, rather than either of them being unanswerable.
+pub fn evaluate_condition_on_outcome(condition: &str, outcome: &StepOutcome) -> bool {
     match parse(condition) {
-        Ok(parsed) => eval(&parsed, response),
+        Ok(parsed) => eval(&parsed, outcome),
         Err(_) => false,
     }
 }
@@ -138,6 +169,16 @@ fn parse(condition: &str) -> Result<Cond<'_>, String> {
 
     if let Some(rest) = cond.strip_prefix('!') {
         return Ok(Cond::Not(Box::new(parse(rest)?)));
+    }
+
+    // Before the comparison search, because these are whole terms with no
+    // operator in them: a function reaching the comparison arm would be read
+    // as a bare path and refused.
+    match cond {
+        "success()" => return Ok(Cond::Func(OutcomeFunc::Success)),
+        "failure()" => return Ok(Cond::Func(OutcomeFunc::Failure)),
+        "always()" => return Ok(Cond::Func(OutcomeFunc::Always)),
+        _ => {}
     }
 
     // Leftmost operator wins, so an expected value that happens to contain
@@ -243,16 +284,19 @@ fn not_a_condition(cond: &str) -> String {
 
 /// Answer a parsed condition. All the ordering work happened in [`parse`];
 /// this is the boring half on purpose.
-fn eval(cond: &Cond<'_>, response: &Value) -> bool {
+fn eval(cond: &Cond<'_>, outcome: &StepOutcome) -> bool {
     match cond {
-        Cond::Any(parts) => parts.iter().any(|p| eval(p, response)),
-        Cond::All(parts) => parts.iter().all(|p| eval(p, response)),
-        Cond::Not(inner) => !eval(inner, response),
+        Cond::Any(parts) => parts.iter().any(|p| eval(p, outcome)),
+        Cond::All(parts) => parts.iter().all(|p| eval(p, outcome)),
+        Cond::Not(inner) => !eval(inner, outcome),
         Cond::Compare {
             path,
             expected,
             negated,
-        } => matches_simple(get_path(response, path), expected) != *negated,
+        } => matches_simple(get_path(&outcome.value, path), expected) != *negated,
+        Cond::Func(OutcomeFunc::Success) => outcome.conclusion.is_success(),
+        Cond::Func(OutcomeFunc::Failure) => outcome.conclusion.is_failure(),
+        Cond::Func(OutcomeFunc::Always) => true,
     }
 }
 
@@ -751,5 +795,54 @@ mod tests {
             ".a == 1 || .ok == true",
             &json!({"a": 1})
         ));
+    }
+
+    /// The three functions parse as whole terms, so a flow using them is
+    /// accepted at register time rather than silently skipping every guarded
+    /// step for the rest of its life.
+    #[test]
+    fn the_condition_functions_are_conditions() {
+        for f in ["success()", "failure()", "always()"] {
+            assert!(check_condition(f).is_ok(), "{} should parse", f);
+        }
+        // Not an open call syntax: anything else with parentheses is still
+        // refused rather than guessed at.
+        assert!(check_condition("cancelled()").is_err());
+        assert!(check_condition("success(1)").is_err());
+    }
+
+    /// They compose with the rest of the grammar, which is the point of
+    /// parsing them as terms rather than special-casing whole conditions.
+    #[test]
+    fn the_functions_compose_with_comparisons_and_operators() {
+        use crate::types::{StepConclusion, StepOutcome};
+        let failed = StepOutcome {
+            value: serde_json::json!({"retryable": true}),
+            conclusion: StepConclusion::Failure,
+        };
+        assert!(evaluate_condition_on_outcome(
+            "failure() && .retryable == true",
+            &failed
+        ));
+        assert!(!evaluate_condition_on_outcome(
+            "success() && .retryable == true",
+            &failed
+        ));
+        assert!(evaluate_condition_on_outcome("!success()", &failed));
+        assert!(evaluate_condition_on_outcome(
+            "success() || failure()",
+            &failed
+        ));
+    }
+
+    /// A bare `Value` reaches the evaluator from a prompt step whose reply
+    /// parsed — a step that succeeded — so the legacy surface answers the
+    /// functions consistently rather than unanswerably.
+    #[test]
+    fn a_bare_value_evaluates_as_a_successful_outcome() {
+        let v = serde_json::json!({"ok": true});
+        assert!(evaluate_condition("success()", &v));
+        assert!(evaluate_condition("always()", &v));
+        assert!(!evaluate_condition("failure()", &v));
     }
 }

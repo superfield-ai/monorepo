@@ -1384,6 +1384,25 @@ impl Database {
         exec_id: &str,
         response: &str,
     ) -> Result<Option<String>, String> {
+        self.flow_advance_on(exec_id, response, None, 0)
+    }
+
+    /// [`flow_advance`](Self::flow_advance) with the two facts the record keeps
+    /// about *where* and *when* a step ran.
+    ///
+    /// Split rather than added to the original signature because every caller
+    /// that has neither — the tests, and `workctl` until a node has an
+    /// identity (`node-identity`, E4) — should not have to pass two `None`s to
+    /// say so. `node` is the host that produced the reply; `now` is unix
+    /// seconds, and `0` means "not kept", which reads back as `None` rather
+    /// than as the epoch.
+    pub fn flow_advance_on(
+        &mut self,
+        exec_id: &str,
+        response: &str,
+        node: Option<&str>,
+        now: u64,
+    ) -> Result<Option<String>, String> {
         let exec = self
             .flow_executions
             .get_mut(exec_id)
@@ -1435,6 +1454,21 @@ impl Database {
             });
         }
 
+        // The object routing reads. A prompt step's outcome *is* its parsed
+        // reply, which is what keeps today's branches meaning exactly what
+        // they meant before outcomes existed; a text step gets the `{text}`
+        // shape the DSL document specifies, which is the first time a text
+        // step has been routable by anything but `default` at all.
+        let outcome = match parsed {
+            Some(ref json) => crate::types::StepOutcome::success(json.clone()),
+            None => crate::types::StepOutcome::text(response),
+        };
+
+        // A step became current when the step before it finished, so that is
+        // its start — exactly true for a routed flow, and `None` for the first
+        // step of an execution, whose start nothing observed.
+        let started_at = exec.state.executed.last().and_then(|e| e.finished_at);
+
         // Record execution. Truncated for persistence, not for use: the
         // untruncated value was already captured into `exec.state.variables`
         // above, for anything that interpolates it into a later prompt.
@@ -1445,11 +1479,18 @@ impl Database {
                 .as_ref()
                 .map(|v| truncate_chars(&v.to_string(), MAX_PERSISTED_STEP_RESPONSE_CHARS)),
             variables,
+            status: crate::types::StepStatus::Completed,
+            conclusion: outcome.conclusion.clone(),
+            started_at,
+            finished_at: (now > 0).then_some(now),
+            node: node.map(|n| n.to_string()),
         });
 
-        // Route to next step
-        let next_id = if let Some(ref json) = parsed {
-            crate::dag::evaluate_condition_on(json, &step.branches)
+        // Route to next step. `default` is the fallthrough for a routed step
+        // whose branches all declined; a text step has no value to compare and
+        // so takes `default`, then its first branch, as it always has.
+        let next_id = if parsed.is_some() {
+            crate::dag::evaluate_branches_on_outcome(&outcome, &step.branches)
                 .or_else(|| step.default.as_ref().cloned())
         } else {
             step.default
@@ -1458,18 +1499,83 @@ impl Database {
                 .or_else(|| step.branches.first().map(|b| b.goto.clone()))
         };
 
-        if let Some(next) = next_id {
-            if flow.steps.iter().any(|s| s.id == next) {
-                exec.state.current_step = next;
-                Ok(Some(exec.state.current_step.clone()))
-            } else {
-                exec.state.done = true;
-                Ok(None)
+        let flow_steps = flow.steps.clone();
+        Ok(Self::route_skipping(
+            &mut exec.state,
+            &flow_steps,
+            next_id,
+            &outcome,
+            node,
+            now,
+        ))
+    }
+
+    /// Land on the next step that actually runs, recording every `if:`-false
+    /// step it passes as [`StepConclusion::Skipped`].
+    ///
+    /// A skipped step is *recorded and not run*, which is the distinction the
+    /// Actions idiom rests on: `if: failure()` triage that never fires still
+    /// has to be visible in the record, or "nothing ran" and "the guard was
+    /// false" look the same afterwards.
+    ///
+    /// The successor of a skipped step is its `default`, and failing that the
+    /// step written after it — never its branches, which describe routing on
+    /// an outcome it never produced. That is the same rule as "a routed flow
+    /// is the scheduled flow where every step needs the one before it", read
+    /// for the case where the step is not there.
+    ///
+    /// The skipped steps are evaluated against the outcome of the last step
+    /// that *ran*, not against each other: `if:` is a condition over the
+    /// upstream outcome, and a skip produces none.
+    fn route_skipping(
+        state: &mut crate::types::FlowState,
+        steps: &[crate::types::FlowStep],
+        first: Option<String>,
+        upstream: &crate::types::StepOutcome,
+        node: Option<&str>,
+        now: u64,
+    ) -> Option<String> {
+        let mut next_id = first;
+        // Bounded by the step count: every iteration consumes one step by
+        // skipping it, and a `default` that points backwards would otherwise
+        // spin here forever rather than in the engine above.
+        for _ in 0..=steps.len() {
+            let next = match next_id {
+                Some(n) => n,
+                None => break,
+            };
+            let (idx, step) = match steps.iter().enumerate().find(|(_, s)| s.id == next) {
+                Some(found) => found,
+                // A `goto` off the end of the flow ends the execution, which
+                // is what it has always meant.
+                None => break,
+            };
+            let runs = match &step.if_condition {
+                None => true,
+                Some(cond) => crate::conditions::evaluate_condition_on_outcome(cond, upstream),
+            };
+            if runs {
+                state.current_step = step.id.clone();
+                return Some(state.current_step.clone());
             }
-        } else {
-            exec.state.done = true;
-            Ok(None)
+            state.executed.push(crate::types::FlowExecutedStep {
+                step_id: step.id.clone(),
+                response: String::new(),
+                parsed: None,
+                variables: Vec::new(),
+                status: crate::types::StepStatus::Completed,
+                conclusion: crate::types::StepConclusion::Skipped,
+                started_at: None,
+                finished_at: (now > 0).then_some(now),
+                node: node.map(|n| n.to_string()),
+            });
+            next_id = step
+                .default
+                .clone()
+                .or_else(|| steps.get(idx + 1).map(|s| s.id.clone()));
         }
+        state.done = true;
+        None
     }
 
     pub fn flow_list_executions(
@@ -2197,6 +2303,7 @@ mod tests {
                 branches: Vec::new(),
                 default: None,
                 output: None,
+                if_condition: None,
             }],
         );
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
@@ -2231,6 +2338,7 @@ mod tests {
                     }],
                     default: None,
                     output: Some("verdict".to_string()),
+                    if_condition: None,
                 },
                 crate::types::FlowStep {
                     id: "research".to_string(),
@@ -2239,6 +2347,7 @@ mod tests {
                     branches: Vec::new(),
                     default: None,
                     output: None,
+                    if_condition: None,
                 },
             ],
         );
@@ -2275,6 +2384,7 @@ mod tests {
                 }],
                 default: Some("fell-through".to_string()),
                 output: None,
+                if_condition: None,
             },
             simple_step("matched"),
             simple_step("fell-through"),
@@ -2340,6 +2450,7 @@ mod tests {
                     }],
                     default: Some("quick-triage".to_string()),
                     output: Some("classification".to_string()),
+                    if_condition: None,
                 },
                 simple_step("deep-research"),
                 simple_step("quick-triage"),
@@ -2412,6 +2523,7 @@ mod tests {
                 branches: Vec::new(),
                 default: None,
                 output: Some("captured".to_string()),
+                if_condition: None,
             }],
         );
         let exec_id = db.flow_start("long").unwrap();
@@ -2441,6 +2553,252 @@ mod tests {
 
     // --- Flow versioning, feedback, and budget ---
 
+    /// A step written with an `if:`, so the skip tests read as flows rather
+    /// than as struct literals.
+    fn guarded_step(id: &str, cond: &str) -> crate::types::FlowStep {
+        crate::types::FlowStep {
+            if_condition: Some(cond.to_string()),
+            ..simple_step(id)
+        }
+    }
+
+    fn json_step(id: &str, default: &str) -> crate::types::FlowStep {
+        crate::types::FlowStep {
+            expect: crate::types::FlowExpect::Json,
+            default: Some(default.to_string()),
+            ..simple_step(id)
+        }
+    }
+
+    /// The outcome a prompt step yields is the object its branches always saw,
+    /// unchanged: `expect: json` routes on the parsed reply itself. Asserted on
+    /// the record rather than on the routing, because the routing is already
+    /// covered by the truth table above and what is new here is that a
+    /// *conclusion* is written beside it.
+    #[test]
+    fn a_prompt_step_records_a_completed_successful_outcome() {
+        let mut db = Database::new();
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![json_step("classify", "second"), simple_step("second")],
+        );
+        let exec_id = db.flow_start("f").unwrap();
+        let next = db
+            .flow_advance_on(&exec_id, r#"{"novel": true}"#, Some("node-a"), 1_700_000_000)
+            .unwrap();
+        assert_eq!(next, Some("second".to_string()));
+
+        let executed = &db.flow_executions[&exec_id].state.executed;
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].status, crate::types::StepStatus::Completed);
+        assert_eq!(executed[0].conclusion, crate::types::StepConclusion::Success);
+        assert_eq!(executed[0].finished_at, Some(1_700_000_000));
+        assert_eq!(executed[0].node.as_deref(), Some("node-a"));
+        // Nothing observed the first step of an execution starting, and
+        // recording a zero there would be a claim about the epoch.
+        assert_eq!(executed[0].started_at, None);
+    }
+
+    /// The second step's start is the first step's finish, which is what makes
+    /// a duration derivable from the record without a clock in the engine.
+    #[test]
+    fn a_later_step_starts_when_the_one_before_it_finished() {
+        let mut db = Database::new();
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![json_step("first", "second"), simple_step("second")],
+        );
+        let exec_id = db.flow_start("f").unwrap();
+        db.flow_advance_on(&exec_id, r#"{"a": 1}"#, None, 1_700_000_000)
+            .unwrap();
+        db.flow_advance_on(&exec_id, "done", None, 1_700_000_090)
+            .unwrap();
+        let executed = &db.flow_executions[&exec_id].state.executed;
+        assert_eq!(executed[1].started_at, Some(1_700_000_000));
+        assert_eq!(executed[1].finished_at, Some(1_700_000_090));
+    }
+
+    /// `if:` false means recorded-and-not-run, which is the whole distinction:
+    /// the step appears in the record as `skipped`, with no response, and the
+    /// execution lands on the step after it.
+    #[test]
+    fn a_step_whose_if_is_false_is_skipped_and_never_runs() {
+        let mut db = Database::new();
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![
+                // Routes to `triage`, which is guarded on a failure that did
+                // not happen — so the skip is on the path, not off it.
+                json_step("classify", "triage"),
+                guarded_step("triage", "failure()"),
+                simple_step("cleanup"),
+            ],
+        );
+        let exec_id = db.flow_start("f").unwrap();
+        let next = db
+            .flow_advance_on(&exec_id, r#"{"novel": true}"#, None, 1_700_000_000)
+            .unwrap();
+
+        assert_eq!(
+            next,
+            Some("cleanup".to_string()),
+            "a skipped step must not become the current step"
+        );
+        let executed = &db.flow_executions[&exec_id].state.executed;
+        assert_eq!(executed.len(), 2, "the skip is recorded, not omitted");
+        assert_eq!(executed[1].step_id, "triage");
+        assert_eq!(executed[1].conclusion, crate::types::StepConclusion::Skipped);
+        assert!(
+            executed[1].response.is_empty(),
+            "a skipped step produced no response because it never ran"
+        );
+    }
+
+    /// `if: always()` is the cleanup idiom, and it must survive whatever the
+    /// upstream step concluded.
+    #[test]
+    fn a_step_guarded_by_always_still_runs() {
+        let mut db = Database::new();
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![
+                json_step("classify", "cleanup"),
+                guarded_step("cleanup", "always()"),
+            ],
+        );
+        let exec_id = db.flow_start("f").unwrap();
+        let next = db
+            .flow_advance_on(&exec_id, r#"{"novel": true}"#, None, 1_700_000_000)
+            .unwrap();
+        assert_eq!(next, Some("cleanup".to_string()));
+        assert_eq!(db.flow_executions[&exec_id].state.executed.len(), 1);
+    }
+
+    /// Several guarded steps in a row: each is judged against the outcome of
+    /// the last step that *ran*, so a skip does not become the upstream of the
+    /// step after it.
+    #[test]
+    fn consecutive_skips_are_all_judged_against_the_last_step_that_ran() {
+        let mut db = Database::new();
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![
+                json_step("classify", "triage"),
+                guarded_step("triage", "failure()"),
+                guarded_step("notify", ".novel == false"),
+                simple_step("cleanup"),
+            ],
+        );
+        let exec_id = db.flow_start("f").unwrap();
+        let next = db
+            .flow_advance_on(&exec_id, r#"{"novel": true}"#, None, 0)
+            .unwrap();
+        assert_eq!(next, Some("cleanup".to_string()));
+        let skipped: Vec<&str> = db.flow_executions[&exec_id]
+            .state
+            .executed
+            .iter()
+            .filter(|e| e.conclusion == crate::types::StepConclusion::Skipped)
+            .map(|e| e.step_id.as_str())
+            .collect();
+        assert_eq!(skipped, vec!["triage", "notify"]);
+    }
+
+    /// Every step skipping to the end finishes the execution rather than
+    /// leaving it pointing at a step that will never run.
+    #[test]
+    fn skipping_past_the_last_step_ends_the_execution() {
+        let mut db = Database::new();
+        db.register_flow(
+            "f",
+            "f",
+            None,
+            "name: f\nsteps: []",
+            vec![
+                json_step("classify", "triage"),
+                guarded_step("triage", "failure()"),
+            ],
+        );
+        let exec_id = db.flow_start("f").unwrap();
+        let next = db.flow_advance(&exec_id, r#"{"novel": true}"#).unwrap();
+        assert_eq!(next, None);
+        assert!(db.flow_executions[&exec_id].state.done);
+    }
+
+    /// The condition functions read the conclusion, so they route a failing
+    /// outcome differently from a successful one. Asserted through the branch
+    /// picker, which is what a flow's behaviour is made of.
+    #[test]
+    fn always_and_failure_route_on_the_conclusion() {
+        use crate::types::{StepConclusion, StepOutcome};
+        let branches = vec![
+            crate::types::FlowBranch {
+                condition: "failure()".to_string(),
+                goto: "triage".to_string(),
+            },
+            crate::types::FlowBranch {
+                condition: "always()".to_string(),
+                goto: "cleanup".to_string(),
+            },
+        ];
+        let failed = StepOutcome {
+            value: serde_json::json!({"exit_code": 1}),
+            conclusion: StepConclusion::Failure,
+        };
+        assert_eq!(
+            crate::dag::evaluate_branches_on_outcome(&failed, &branches),
+            Some("triage".to_string())
+        );
+        let ok = StepOutcome::success(serde_json::json!({"exit_code": 0}));
+        assert_eq!(
+            crate::dag::evaluate_branches_on_outcome(&ok, &branches),
+            Some("cleanup".to_string()),
+            "success() upstream must fall past the failure() branch to always()"
+        );
+        let halted = StepOutcome {
+            value: serde_json::json!({}),
+            conclusion: StepConclusion::Halted {
+                reason: crate::types::HaltReason::BudgetExhausted,
+            },
+        };
+        assert_eq!(
+            crate::dag::evaluate_branches_on_outcome(&halted, &branches),
+            Some("triage".to_string()),
+            "halted is a failure for routing, and still names its reason in the record"
+        );
+    }
+
+    /// A text step is routable at all now: its outcome is `{text}`, so a
+    /// branch can read `.text`, where before only `default` could move it.
+    #[test]
+    fn a_text_steps_outcome_is_the_text_object() {
+        use crate::types::StepOutcome;
+        let outcome = StepOutcome::text("all clear");
+        assert!(crate::conditions::evaluate_condition_on_outcome(
+            ".text == all clear",
+            &outcome
+        ));
+        assert!(crate::conditions::evaluate_condition_on_outcome(
+            "success()",
+            &outcome
+        ));
+    }
+
     fn simple_step(id: &str) -> crate::types::FlowStep {
         crate::types::FlowStep {
             id: id.to_string(),
@@ -2449,6 +2807,7 @@ mod tests {
             branches: Vec::new(),
             default: None,
             output: None,
+            if_condition: None,
         }
     }
 
