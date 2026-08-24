@@ -305,6 +305,32 @@ pub fn bare_dir(store: &Path) -> PathBuf {
     }
 }
 
+/// The file whose `flock` makes one process at a time the writer of `store`:
+/// always the store's path with `.write-lock` appended.
+///
+/// A sibling, built exactly as [`bare_dir`] builds `<store>.git` and as
+/// `workctl` builds `<store>.supervisor.pid`, and the choice is not
+/// cosmetic. The lock has to be taken before a save knows whether the store
+/// may be written at all — before the bootstrap, which is what refuses a path
+/// that turns out to be somebody else's directory. Anything under
+/// [`sidecar_dir`] would therefore have to create the bare repository's
+/// directory first, leaving a repo on a path forgectl was about to decline to
+/// touch. A sibling needs only the parent a store on this path needs anyway.
+///
+/// Nothing puts it *inside* the store either: that is a git checkout whose
+/// cleanliness a save asserts and a human reads.
+pub fn write_lock_path(store: &Path) -> PathBuf {
+    let parent = store.parent().unwrap_or(Path::new(""));
+    match store.file_name() {
+        Some(name) => {
+            let mut lock = OsString::from(name);
+            lock.push(".write-lock");
+            parent.join(lock)
+        }
+        None => store.join(".write-lock"),
+    }
+}
+
 /// Where node-local sidecars (`derived.json`, `local.json`) live: inside the
 /// bare repo's directory, which is in no tree and no ref.
 ///

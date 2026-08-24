@@ -12,12 +12,27 @@
 //! Several `fctl` and `workctl` processes write one store at the same time as
 //! a matter of course — `workctl loop` drives a handful of `fctl` children,
 //! agents run in parallel worktrees, and a sync fans out — so this is not a
-//! corner case to be waved at. There is **no lock**: `plan-write-lock` is a
-//! specced sibling feature (risk 4, depends on this one) and it owns the flock
-//! held across mutate-and-commit, waiting rather than failing, and stale-lock
-//! recovery.
+//! corner case to be waved at. Two things answer it, and they answer different
+//! halves.
 //!
-//! What is here instead rests on one decision, and every guarantee below is a
+//! [`save`] holds an `flock` on `<store>.write-lock` across the whole of its
+//! work, so **two forgectl processes do not overlap inside one store at all**:
+//! the second waits for the first and then runs against what the first left
+//! behind. See [`lock`] for the shape of that, and for what it deliberately
+//! does not cover: no read path takes it, and nothing holds it from a load
+//! through to the save that follows.
+//!
+//! That lock is **advisory**, and everything below is why the guards it sits
+//! on top of are still here rather than retired by it. `flock` excludes the
+//! processes that ask for it, which is every build of `fctl` and `workctl`
+//! carrying this code — and *nothing else*. The checkout is a directory a
+//! human stands in: an editor writing `features/x.yaml`, a `git -C <store>
+//! commit` typed by hand, and an older forgectl still on the machine are all
+//! unexcluded writers of the same bytes. So [`still_as_inspected`] and the
+//! sidecar read-back are not belt-and-braces on the lock, they are the only
+//! thing standing between those writers and a silent overwrite.
+//!
+//! What is underneath rests on one decision, and every guarantee below is a
 //! consequence of it: **a commit's content comes from the projection this save
 //! rendered, never from the working tree.** Each written file's blob is hashed
 //! out of the temporary this process wrote and nobody else can name (see
@@ -106,8 +121,9 @@
 //! disagrees with its branch — which is the guarantee the whole-store stamp
 //! this replaced used to give, restored at per-entity granularity.
 //!
-//! Two residuals are honestly still here. A save that stops for a reason of
-//! its own — a full disk, an unwritable repository — while another process is
+//! Two residuals are honestly still here, and the write lock keeps both of
+//! them to writers it does not exclude. A save that stops for a reason of its
+//! own — a full disk, an unwritable repository — while another process is
 //! inside that one-syscall window on the same path can put back what it found
 //! over bytes that process is about to commit; [`reconcile`] leaves the file
 //! alone whenever it has evidence of a contender, but a `Failed` save with no
@@ -115,13 +131,21 @@
 //! entry* settle on the last one to write, which is the granularity that file
 //! has always offered and is not a defect.
 //!
-//! **`plan-write-lock` is what closes the rest.** Not a wider retry, not a
-//! longer backoff, and not a lock improvised here: mutual exclusion held
-//! across mutate-and-commit is the only thing that makes "the bytes I checked
-//! are the bytes I replace" true rather than very probable, and that feature
-//! exists, is specced, and names this feature as its dependency.
+//! **What the lock closes, and what stays open.** Between two forgectl
+//! processes, that one-syscall window is gone: the second one's conflict check
+//! and its `rename` are both on the far side of the first one's release, so
+//! "the bytes I checked are the bytes I replace" is true rather than very
+//! probable, and a save that would have been refused for losing a race is
+//! simply delayed until it can win one. What the lock cannot do anything about
+//! is the writer that never asked for it. A human's editor, a hand-typed `git
+//! -C <store> commit`, and an older `fctl` on the same machine still land in
+//! that window, and against them the answer is the one it always was: guard 2
+//! refuses rather than overwrites, guard 3 lets the branch arbitrate, and
+//! guard 4 reads back what it published. The bound is unchanged for them — a
+//! refusal a re-run fixes — and the lock is what makes reaching it rare.
 
 pub mod git;
+mod lock;
 pub mod paths;
 pub mod schema;
 pub mod sidecar;
@@ -129,6 +153,7 @@ pub mod yaml;
 
 pub use paths::{
     bare_dir, is_managed, is_plan_checkout, resolve_plan_path, sibling_plan_path, sidecar_dir,
+    write_lock_path,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -377,11 +402,13 @@ fn refuse_an_occupied_store_path(store: &Path) -> Result<(), String> {
 /// store's own state the reason"**:
 ///
 /// - [`Refused`](Self::Refused) — another writer got to these entities first,
-///   the plan branch moved under a path this save was writing, this save was
-///   still rebuilding its commit when it ran out of attempts, or the checkout
-///   was restored underneath us. Nothing is wrong with the store, nothing was
-///   written over, and the same command run again reads the newer state and
-///   applies cleanly. Every message on this path ends by saying so out loud.
+///   another writer still had the store's write lock when this save's wait ran
+///   out, the plan branch moved under a path this save was writing, this save
+///   was still rebuilding its commit when it ran out of attempts, or the
+///   checkout was restored underneath us. Nothing is wrong with the store,
+///   nothing was written over, and the same command run again reads the newer
+///   state and applies cleanly. Every message on this path ends by saying so
+///   out loud.
 /// - [`Failed`](Self::Failed) — the store is at a format this build must not
 ///   write, its path is occupied by something that is not a plan, `local.json`
 ///   will not parse, the repository will not write an object or a tree, the
@@ -408,9 +435,10 @@ pub enum SaveOutcome {
 }
 
 /// Exit code for a mutation that was **refused**: another writer got to those
-/// entities first, or the plan checkout was restored underneath the command.
-/// Nothing is wrong with the store, nothing was written over, and running the
-/// same command again is the whole fix.
+/// entities first, another writer still held the store's write lock when this
+/// one stopped waiting for it, or the plan checkout was restored underneath
+/// the command. Nothing is wrong with the store, nothing was written over, and
+/// running the same command again is the whole fix.
 ///
 /// **Why 4 and 5, and not 1.** The codes `fctl` already uses mean specific
 /// things and none of them is free. `1` is `tree-status`'s *dirty trunk* —
@@ -432,7 +460,8 @@ pub const EXIT_SAVE_REFUSED: i32 = 4;
 /// Exit code for a mutation that **failed**: the store is at a plan format
 /// this build must not write, its path is occupied by something that is not a
 /// plan, `local.json` will not parse, the plan repository will not write an
-/// object, a tree or its own index, or the disk said no. Re-running the
+/// object, a tree or its own index, the store's write lock cannot be opened or
+/// locked at all, or the disk said no. Re-running the
 /// command changes nothing until a human does something first. See
 /// [`EXIT_SAVE_REFUSED`] for why these two numbers.
 ///
@@ -1297,6 +1326,15 @@ const STORE_FLAG: &str = "--db";
 ///
 /// The order is forced, and each step earns its place:
 ///
+/// 0. **take the store's write lock**, and hold it across every step below.
+///    It is taken here rather than deeper down because the step that has to be
+///    covered is step 5: an empty change set returns before the conflict scan
+///    ever runs, and that is the path every sync, every claim and every CI
+///    record takes. It is taken here rather than higher up — around a command,
+///    or from load to save — because `fctl shell` and `workctl loop` hold a
+///    database open for minutes while spawning `fctl` children against the
+///    same store, so a lock that spanned a load would be a parent waiting on
+///    its own child. See [`lock`].
 /// 1. **bootstrap** when the store is not a live plan checkout. A *mutating*
 ///    command is the first thing that may create a plan repository; reads
 ///    never do. A bootstrap that turns out to have merely re-attached a
@@ -1332,7 +1370,24 @@ const STORE_FLAG: &str = "--db";
 ///    anything from the write onwards fails, put back exactly what this save
 ///    touched, baseline included.
 pub fn save(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), String> {
-    let outcome = attempt(store, db, state);
+    let outcome = match lock::hold(store) {
+        // Held across the whole of `attempt` and dropped the moment it
+        // returns, so a save queues behind a save and nothing queues behind a
+        // *load*. See [`lock`] for why the guard is neither wider than this
+        // nor narrower: narrower — inside `write_and_commit` — would miss the
+        // empty-change-set return below, which is the path every sync, claim
+        // and CI record takes and the one that measurably loses writes.
+        Ok(guard) => {
+            let outcome = attempt(store, db, state);
+            drop(guard);
+            outcome
+        }
+        // Waiting out the bound for another writer is a race lost, not a
+        // store broken: the same command run again is the whole fix, and it
+        // gets the exit code that says so.
+        Err(lock::Refusal::Busy(message)) => Err(Failure::refused(message)),
+        Err(lock::Refusal::Broken(message)) => Err(Failure::failed(message)),
+    };
     // Recorded on every path, the successful one included, so that
     // `last_save` is always about the save that just ran. See [`SaveOutcome`].
     state.last_save = match &outcome {
@@ -6210,6 +6265,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A store named under a directory that does not exist yet is still
+    /// created, lock and all.
+    ///
+    /// The lock is taken before the bootstrap runs — it has to be, since the
+    /// bootstrap is part of what it protects — so the first thing a save into
+    /// a fresh path does is open a file in a directory nothing has made. What
+    /// stops that being a regression is that the directory it needs is the
+    /// store's own parent, which is the one the bootstrap was about to create
+    /// anyway; the store itself and its bare repo are still untouched until
+    /// the bootstrap has decided they may be made.
+    #[test]
+    fn a_store_named_under_a_directory_that_does_not_exist_is_still_created() {
+        let _guard = lock_process_env();
+        let root = save_scratch("missing-parent");
+        let store = root.join("nested/deeper/proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        db.add_feature(feature("auth"));
+        db.save(&store)
+            .expect("a store may be named under a directory that is not there yet");
+
+        assert!(is_managed(&store), "no plan.yaml was written");
+        assert!(
+            paths::write_lock_path(&store).is_file(),
+            "the write lock must have been made beside the store"
+        );
+        assert_eq!(
+            Database::load(&store).unwrap().features.len(),
+            1,
+            "the feature must be readable back out of the store"
+        );
+        assert_eq!(porcelain(&store), "", "the save left the checkout dirty");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The other half: a directory that already holds *something* and has no
     /// plan repo behind it is refused before a single byte is written.
     ///
@@ -6248,6 +6340,22 @@ mod tests {
         assert!(
             !paths::bare_dir(&store).exists(),
             "no bare repo should have been created either"
+        );
+        // Including the write lock, which every mutating command takes on its
+        // way in and which therefore has to live somewhere that a save is
+        // still free to refuse afterwards. It is a sibling of the store for
+        // exactly this: a lock under `<store>.git/` would have had to create
+        // a bare repository's directory before the refusal above could
+        // happen, on a path forgectl has just declined to manage.
+        assert_eq!(
+            std::fs::read_dir(&store).unwrap().count(),
+            1,
+            "the refused save created something inside {}",
+            store.display()
+        );
+        assert!(
+            paths::write_lock_path(&store).is_file(),
+            "the write lock belongs beside the store, not in it"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -7793,6 +7901,39 @@ mod tests {
         commit
     }
 
+    /// Change one entry in a node-local sidecar the way a writer that never
+    /// took the store's write lock would: read the JSON, edit it, and rename a
+    /// fresh file over it.
+    ///
+    /// Not a contrivance, and worth being clear about why, because the obvious
+    /// version of these tests — a second `db.save` — cannot work any more and
+    /// its replacement must not be a weaker test wearing the same name. The
+    /// write lock keeps two forgectl processes from ever being inside
+    /// [`sidecar::publish`]'s read-modify-write window at the same time, so a
+    /// second `save` here would queue behind the held child rather than race
+    /// it. What can still be in that window is precisely what the lock does
+    /// not exclude — an older `fctl` build on the same machine, or anything
+    /// else editing these files — which is the writer the compare-and-swap and
+    /// the read-back are left guarding against, and this is one.
+    ///
+    /// The staged name deliberately does not look like `.{name}.{pid}.{n}.tmp`:
+    /// that shape means "one of ours is publishing right now" to
+    /// [`stages_in_flight`], and an outsider is not one of ours.
+    fn another_process_records(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("{} must be readable: {e}", path.display()));
+        let mut state: serde_json::Value =
+            serde_json::from_str(&text).expect("a sidecar holds JSON");
+        edit(&mut state);
+        let staged = path.with_extension("outsider");
+        std::fs::write(
+            &staged,
+            serde_json::to_string_pretty(&state).expect("the edit must re-render"),
+        )
+        .expect("the sidecar's directory must be writable");
+        std::fs::rename(&staged, path).expect("the sidecar must be replaceable");
+    }
+
     /// A rollback must not revert a file another process has taken over.
     ///
     /// The window is real and small: this save read the path, wrote it, and
@@ -8221,13 +8362,22 @@ mod tests {
     /// for.
     ///
     /// The child here is the losing process, and it is a real one: it loads,
-    /// mutates, and stops between its conflict check and its write while this
-    /// test — a second, genuinely concurrent writer — loads the store fresh,
-    /// makes its own change to the same feature and commits it. The child then
+    /// mutates, and stops between its conflict check and its write while a
+    /// second writer changes the same feature and commits it. The child then
     /// has to notice.
     ///
-    /// What it must NOT do is the thing it used to do: write `CHILD` over the
-    /// committed `PARENT`, commit that on the rebuilt tip, and report success.
+    /// That second writer is deliberately **not** another forgectl process any
+    /// more, because it no longer can be: the store's write lock is held
+    /// across the whole of the child's save, so a `db.save` here would wait
+    /// for the child rather than overlap it. The writers still able to be
+    /// inside this window are the ones an advisory lock does not exclude — a
+    /// human's editor, a hand-typed `git -C <store>`, an older `fctl` — and
+    /// this test is one of them. That is the whole reason this guard survives
+    /// the lock instead of being retired by it.
+    ///
+    /// What the child must NOT do is the thing it used to do: write `CHILD`
+    /// over the committed `PARENT`, commit that on the rebuilt tip, and report
+    /// success.
     #[test]
     fn a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing() {
         if let Ok(store) = std::env::var(LATE_CONTENTION) {
@@ -8282,17 +8432,19 @@ mod tests {
         )];
         rendezvous.wait_for(&mut children);
 
-        // The winner: a separate load, so it is not sharing one in-memory
-        // Database with anybody, and a full save that commits.
-        let mut winner = Database::load(&store).expect("the winner must load the store");
-        winner
-            .features
-            .get_mut("x")
-            .expect("the seed feature must be there")
-            .agent_handoff = "PARENT".to_string();
-        winner
-            .save(&store)
-            .expect("the winner's save is uncontended and must land");
+        // The winner is a writer that never took the store's write lock, and
+        // it has to be one: the lock is what keeps a second *forgectl* process
+        // out of this window altogether, so a `db.save` here would queue
+        // behind the held child instead of racing it. Who is left in the
+        // window is exactly who guard 2 is for — a human's editor, a
+        // hand-typed `git -C <store>`, an older build — and this is one of
+        // them, writing the file and committing what it wrote.
+        let theirs = std::fs::read_to_string(store.join("features/x.yaml"))
+            .expect("the seed feature file must be there")
+            .replace("SEED", "PARENT");
+        std::fs::write(store.join("features/x.yaml"), &theirs)
+            .expect("the checkout must be writable");
+        another_process_commits(&store, "features/x.yaml", Some(&theirs));
         rendezvous.release();
 
         let [(_, child)] = children;
@@ -8354,10 +8506,11 @@ mod tests {
     /// where the sidecar merge is the *only* concurrency guard there is.
     ///
     /// The child stops between reading `derived.json` and publishing its merge
-    /// of it; this test, a real second process's worth of work against the
-    /// same store, records a different feature's sha in that gap. The child's
-    /// merge is then computed from bytes that are no longer on disk, and it
-    /// must notice and redo it rather than rename over them.
+    /// of it, and a writer that did not take the store's write lock records a
+    /// different feature's sha in that gap — see [`another_process_records`]
+    /// for why an unlocked writer is now the only kind that can be there. The
+    /// child's merge is then computed from bytes that are no longer on disk,
+    /// and it must notice and redo it rather than rename over them.
     #[test]
     fn a_derived_entry_written_during_a_merge_survives_it() {
         if let Ok(store) = std::env::var(DERIVED_RACE) {
@@ -8395,15 +8548,12 @@ mod tests {
         )];
         rendezvous.wait_for(&mut children);
 
-        let mut other = Database::load(&store).expect("the second writer must load the store");
-        other
-            .features
-            .get_mut("b")
-            .expect("feature b must be there")
-            .branch_sha = Some("OTHER-SHA".to_string());
-        other
-            .save(&store)
-            .expect("the second writer's sidecar save must land");
+        // A writer that never took the store's write lock — see
+        // [`another_process_records`] for why that is the only kind that can
+        // still be here.
+        another_process_records(&sidecar::derived_path(&store), |state| {
+            state["features"]["b"] = serde_json::json!({ "branch_sha": "OTHER-SHA" });
+        });
         rendezvous.release();
 
         let [(_, child)] = children;
@@ -8436,7 +8586,9 @@ mod tests {
     /// there is no second copy of it anywhere — which is why it gets the
     /// all-or-nothing write and the refusal-rather-than-overwrite treatment
     /// everywhere else in this module. A lost update here is not a stale cache
-    /// entry a sync rebuilds; it is a record that never existed.
+    /// entry a sync rebuilds; it is a record that never existed. And this is
+    /// the file the write lock protects *least*, because it is the one a human
+    /// is most likely to have moved aside and put back by hand.
     #[test]
     fn a_local_entry_written_during_a_merge_survives_it() {
         if let Ok(store) = std::env::var(LOCAL_RACE) {
@@ -8470,11 +8622,10 @@ mod tests {
         )];
         rendezvous.wait_for(&mut children);
 
-        let mut other = Database::load(&store).expect("the second writer must load the store");
-        other.remediation_attempts.insert("other".to_string(), 3);
-        other
-            .save(&store)
-            .expect("the second writer's sidecar save must land");
+        // The same outsider, on the file nothing rebuilds.
+        another_process_records(&sidecar::local_path(&store), |state| {
+            state["remediation_attempts"]["other"] = serde_json::json!(3);
+        });
         rendezvous.release();
 
         let [(_, child)] = children;
@@ -9220,14 +9371,15 @@ mod tests {
         )];
         rendezvous.wait_for(&mut children);
 
-        let mut winner = Database::load(&store).expect("the winner must load the store");
-        winner
-            .get_feature_mut("x")
-            .expect("the seed feature")
-            .agent_handoff = "PARENT".to_string();
-        winner
-            .save(&store)
-            .expect("the winner's save is uncontended and must land");
+        // A writer the lock does not exclude, for the reason spelled out in
+        // [`a_write_overtaken_after_the_conflict_check_refuses_instead_of_replacing`].
+        // Only the *branch* has to move here: the child has already put its own
+        // bytes in the checkout and is being held on the far side of them, so
+        // what it has to notice is a commit rather than a file.
+        let theirs = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
+            .expect("the branch must track the feature")
+            .replace("SEED", "PARENT");
+        another_process_commits(&store, "features/x.yaml", Some(&theirs));
         rendezvous.release();
 
         let [(_, child)] = children;
@@ -9248,6 +9400,443 @@ mod tests {
             Database::load(&store).unwrap().features["x"].agent_handoff,
             "PARENT",
             "a fresh load does not answer with the value that won"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- The store's write lock ---
+
+    /// Shorten the write lock's wait for the length of one test, and put the
+    /// previous setting back on the way out.
+    ///
+    /// RAII rather than a `set_var`/`remove_var` pair for the reason
+    /// [`GlobalConfig`] is: a panic between the two leaks the variable into
+    /// every test that runs after it in this binary, and what leaks here is a
+    /// *timeout* — so the symptom would be some unrelated test's save refusing
+    /// a queue it should have waited out, in a run where the test that set it
+    /// had already been reported as the failure.
+    ///
+    /// Every test that uses this takes [`lock_process_env`] as well: the
+    /// variable is process-wide, and `cargo test` runs this binary's tests on
+    /// several threads.
+    struct LockWait(Option<std::ffi::OsString>);
+
+    impl LockWait {
+        fn of(millis: u64) -> Self {
+            let previous = std::env::var_os(lock::TEST_WAIT_LIMIT);
+            std::env::set_var(lock::TEST_WAIT_LIMIT, millis.to_string());
+            LockWait(previous)
+        }
+    }
+
+    impl Drop for LockWait {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => std::env::set_var(lock::TEST_WAIT_LIMIT, previous),
+                None => std::env::remove_var(lock::TEST_WAIT_LIMIT),
+            }
+        }
+    }
+
+    /// Names the store for a child that takes the store's write lock and is
+    /// then held inside it, half way through a mutation of feature `x`.
+    ///
+    /// Shared by the three tests below the way [`SAME_ENTITY`] is shared:
+    /// each re-entry is filtered to one test, so the variable only says
+    /// "you are the child" and the `--exact` filter says which child.
+    const LOCK_HOLDER: &str = "FORGECTL_TEST_LOCK_HOLDER";
+
+    /// The child half of those three: load, change `x`, save — and stop
+    /// *inside* the save, at [`PAUSE_BEFORE_COMMITTING`], where the lock is
+    /// held, the projection is already on disk and the commit has not started.
+    ///
+    /// That stopping point is chosen and not convenient. A pause placed
+    /// between taking the lock and starting the work would hold a lock with
+    /// nothing under it, and a test that killed the holder there would prove
+    /// only that an idle lock is released. Here the store is genuinely half
+    /// published when the holder dies, which is the state the next writer has
+    /// to deal with.
+    fn hold_the_lock_mid_save(store: &str) -> ! {
+        let store = PathBuf::from(store);
+        let mut db = Database::load(&store).expect("the child must load the store");
+        db.get_feature_mut("x")
+            .expect("the seed feature")
+            .agent_handoff = "CHILD".to_string();
+        match db.save(&store) {
+            Ok(()) => std::process::exit(0),
+            Err(report) => {
+                eprintln!("{report}");
+                std::process::exit(db.last_save_outcome().failure_exit_code());
+            }
+        }
+    }
+
+    /// A store holding one feature `x`, saved and committed, ready for a
+    /// contended second write.
+    fn seeded_store(root: &Path) -> PathBuf {
+        let store = root.join("proj.plan");
+        let mut seed = Database::new();
+        let mut x = feature("x");
+        x.agent_handoff = "SEED".to_string();
+        seed.add_feature(x);
+        seed.default_branch = NO_TRUNK.to_string();
+        seed.save(&store).expect("the first save creates the store");
+        store
+    }
+
+    /// Spin until `ready`, so that a test never asserts about a thread that
+    /// has not started yet.
+    ///
+    /// Not a substitute for the [`Rendezvous`]: it is used only where the
+    /// thing being waited for is a flag inside this process, and the bound is
+    /// there so that a thread that never runs fails the test rather than
+    /// hanging the run.
+    fn wait_until_set(ready: &std::sync::atomic::AtomicBool, what: &str) {
+        let deadline = std::time::Instant::now() + RENDEZVOUS_TIMEOUT;
+        while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} within {RENDEZVOUS_TIMEOUT:?}"
+            );
+            std::thread::sleep(LIVENESS_INTERVAL);
+        }
+    }
+
+    /// A second writer waits for the first and is then told what it found,
+    /// rather than working from what it read before the first one started.
+    ///
+    /// This is the state the whole feature exists to create, and it is a state
+    /// that could not be built before it: a save that has been *called*, is
+    /// still running, and has not touched a single byte of the store, because
+    /// another process is inside it. Without the lock there is no such moment
+    /// — the second save runs its conflict check against a tree the first one
+    /// is half way through publishing, and the strongest thing available to it
+    /// is to refuse on what it happens to see there.
+    ///
+    /// The child takes the lock and is held at [`PAUSE_BEFORE_COMMITTING`],
+    /// so its write to `features/x.yaml` is on disk and its commit is not.
+    /// This test's database was loaded before any of that, so it is the stale
+    /// writer, and it must not be allowed to publish its stale projection.
+    ///
+    /// Three things are asserted, and the third is the one that makes the
+    /// refusal acceptable: it waited, it was told, and re-running works.
+    #[test]
+    fn a_second_writer_waits_for_the_first_rather_than_writing_past_it() {
+        if let Ok(store) = std::env::var(LOCK_HOLDER) {
+            hold_the_lock_mid_save(&store);
+        }
+
+        let _guard = lock_process_env();
+        let root = save_scratch("lock-waits");
+        let store = seeded_store(&root);
+        let before = commits(&store);
+
+        // Loaded before the child exists, so this database's baseline is the
+        // seed: exactly the long-running process the module header describes.
+        let mut stale = Database::load(&store).expect("the waiting writer must load the store");
+        stale
+            .get_feature_mut("x")
+            .expect("the seed feature")
+            .agent_handoff = "PARENT".to_string();
+
+        let mut rendezvous = Rendezvous::beside(&store);
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let mut children = [(
+            "the lock holder",
+            race_child(
+                &exe,
+                "plan::tests::a_second_writer_waits_for_the_first_rather_than_writing_past_it",
+                LOCK_HOLDER,
+                &store,
+                &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
+
+        let calling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called = std::sync::Arc::clone(&calling);
+        let waiting_store = store.clone();
+        let waiting = std::thread::spawn(move || {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+            let report = stale.save(&waiting_store);
+            (report, stale.last_save_outcome())
+        });
+        wait_until_set(&calling, "the waiting writer must reach its save");
+
+        // It has called `save` and it cannot have finished one: the child is
+        // held, and the child has the lock. A save that had got past the lock
+        // would have written its stale `PARENT` over the child's `CHILD`
+        // before the child ever committed.
+        assert!(
+            !waiting.is_finished(),
+            "the second writer did not wait for the lock the held child is holding"
+        );
+
+        rendezvous.release();
+        let [(_, child)] = children;
+        expect_child_to_pass(child, "the lock holder's own save failed");
+
+        let (report, outcome) = waiting.join().expect("the waiting writer must not panic");
+        let report = report.expect_err("a save whose entity moved while it waited must refuse");
+        assert!(
+            report.contains("features/x.yaml"),
+            "the refusal must name what moved underneath it: {report}"
+        );
+        assert!(
+            report.contains("Re-run this command"),
+            "a refusal owes the caller the remedy: {report}"
+        );
+        assert_eq!(
+            outcome,
+            SaveOutcome::Refused,
+            "queueing and losing is retryable, not a broken store"
+        );
+
+        // The holder's work is what the store holds, whole: one commit, and
+        // no trace of the waiter's stale projection anywhere.
+        assert_eq!(
+            commits(&store),
+            before + 1,
+            "exactly one of the two writers may have committed"
+        );
+        let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
+            .expect("the branch must track the feature");
+        assert!(
+            committed.contains("CHILD") && !committed.contains("PARENT"),
+            "the waiter published its stale projection over the holder's:\n{committed}"
+        );
+        assert_eq!(divergence(&store), "", "the checkout must be clean");
+
+        // And the refusal is worth what it says it is: the mutation the waiter
+        // was carrying still applies, from a load that can see the holder's.
+        let mut again = Database::load(&store).expect("the store must load");
+        again
+            .get_feature_mut("x")
+            .expect("the seed feature")
+            .agent_handoff = "PARENT".to_string();
+        again
+            .save(&store)
+            .expect("the re-run the refusal asks for must land");
+        assert_eq!(
+            Database::load(&store).unwrap().features["x"].agent_handoff,
+            "PARENT",
+            "the mutation that was refused could not be re-applied, so it was lost after all"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A holder that is killed mid-publish leaves the lock free, and leaves
+    /// its half-published work where the next writer can see it.
+    ///
+    /// The lock is an `flock`, so the kernel drops it when the last descriptor
+    /// on it closes — which happens on a `SIGKILL` exactly as on an orderly
+    /// exit, and on a panic and an OOM kill too. That is the whole of the
+    /// crash story, and it is why there is no stale-lock detection anywhere in
+    /// [`lock`]: a liveness check that decided somebody else's lock was stale
+    /// and broke it would be two writers in the window, arrived at the long
+    /// way round.
+    ///
+    /// The holder is killed at [`PAUSE_BEFORE_COMMITTING`] rather than
+    /// somewhere idle, so the store is genuinely half published when it dies:
+    /// `features/x.yaml` holds `CHILD` in the checkout and the branch has
+    /// never heard of it. The wait is shortened to a quarter of a second so
+    /// that a lock which was *not* released fails this test in that time
+    /// rather than after the real bound, and fails it saying who it thinks is
+    /// holding it.
+    #[test]
+    fn a_killed_holder_frees_the_lock_and_leaves_its_work_to_be_found() {
+        if let Ok(store) = std::env::var(LOCK_HOLDER) {
+            hold_the_lock_mid_save(&store);
+        }
+
+        let _guard = lock_process_env();
+        let _wait = LockWait::of(250);
+        let root = save_scratch("lock-killed-holder");
+        let store = seeded_store(&root);
+        let before = commits(&store);
+
+        let mut rendezvous = Rendezvous::beside(&store);
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let mut children = [(
+            "the holder that is about to die",
+            race_child(
+                &exe,
+                "plan::tests::a_killed_holder_frees_the_lock_and_leaves_its_work_to_be_found",
+                LOCK_HOLDER,
+                &store,
+                &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
+
+        assert!(
+            std::fs::read_to_string(store.join("features/x.yaml"))
+                .expect("the held child must have written its feature file")
+                .contains("CHILD"),
+            "the holder has to be genuinely half way through, or this proves nothing"
+        );
+
+        let [(_, mut child)] = children;
+        child.kill().expect("the holder must be killable");
+        let status = child.wait().expect("a killed child must be reapable");
+        assert!(
+            !status.success(),
+            "the holder exited on its own rather than being killed mid-publish"
+        );
+
+        // The next writer. It is a fresh load, because that is what the next
+        // command is, and what it loads is the checkout — which now holds the
+        // dead process's write.
+        let mut next = Database::load(&store).expect("the store must load after a crash");
+        assert_eq!(
+            next.features["x"].agent_handoff, "CHILD",
+            "a load reads the checkout, so the half-published write is what it sees"
+        );
+        next.get_feature_mut("x").expect("the seed feature").risk = 9;
+        next.save(&store)
+            .expect("a lock whose holder died is free, and needs nothing broken to say so");
+
+        assert_eq!(
+            commits(&store),
+            before + 1,
+            "the next writer's commit is the only one this store gained"
+        );
+        let committed = branch_content(&store, "HEAD", Path::new("features/x.yaml"))
+            .expect("the branch must track the feature");
+        assert!(
+            committed.contains("CHILD") && committed.contains("risk: 9"),
+            "the crashed writer's work reached the branch only if the next save carried it:\n\
+             {committed}"
+        );
+        assert_eq!(
+            divergence(&store),
+            "",
+            "the crash left the checkout disagreeing with the branch"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A waiter that runs out of patience says which process is ahead of it.
+    ///
+    /// The acceptance criterion asks for the report, and the report is worth
+    /// nothing if it can name the wrong process. A bare pid does exactly that
+    /// twice over: pid numbers are reused, and a record that nothing clears on
+    /// release goes on naming its writer long after that writer has finished.
+    /// So the holder writes its pid *and* the start time the kernel gives that
+    /// pid, and it is named only when both still match — the same pairing
+    /// `workctl`'s `SupervisorPids` uses before it signals anything.
+    ///
+    /// The unit tests in [`lock`] pin the rejecting half of that. This one
+    /// pins the accepting half against a real held lock: the pid in the
+    /// message has to be the child this test spawned.
+    #[test]
+    fn a_waiter_that_gives_up_says_which_process_is_ahead_of_it() {
+        if let Ok(store) = std::env::var(LOCK_HOLDER) {
+            hold_the_lock_mid_save(&store);
+        }
+
+        let _guard = lock_process_env();
+        let _wait = LockWait::of(250);
+        let root = save_scratch("lock-holder-named");
+        let store = seeded_store(&root);
+        let before = commits(&store);
+
+        let mut rendezvous = Rendezvous::beside(&store);
+        let exe = std::env::current_exe().expect("a test binary knows its own path");
+        let mut children = [(
+            "the lock holder",
+            race_child(
+                &exe,
+                "plan::tests::a_waiter_that_gives_up_says_which_process_is_ahead_of_it",
+                LOCK_HOLDER,
+                &store,
+                &rendezvous.pause(PAUSE_BEFORE_COMMITTING),
+            ),
+        )];
+        rendezvous.wait_for(&mut children);
+        let holder = children[0].1.id();
+
+        let mut waiter = Database::load(&store).expect("the waiter must load the store");
+        waiter.get_feature_mut("x").expect("the seed feature").risk = 9;
+        let report = waiter
+            .save(&store)
+            .expect_err("a store somebody else is writing must not be written past");
+
+        assert!(
+            report.contains(&format!("pid {holder}")),
+            "the waiter must name the process it queued behind ({holder}): {report}"
+        );
+        assert!(
+            report.contains("re-run this command"),
+            "a refusal owes the caller the remedy: {report}"
+        );
+        assert_eq!(
+            waiter.last_save_outcome(),
+            SaveOutcome::Refused,
+            "waiting out a busy store is retryable, not a broken store"
+        );
+        assert_eq!(
+            commits(&store),
+            before,
+            "a save that never got the lock must not have written anything"
+        );
+
+        rendezvous.release();
+        let [(_, child)] = children;
+        expect_child_to_pass(child, "the lock holder's own save failed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two saves in one process, and a save nested inside a guard that same
+    /// thread is already holding, must both go through.
+    ///
+    /// `flock` conflicts between two descriptors of one process exactly as it
+    /// does between two processes, so an unconditional acquire in `save`
+    /// would let a caller queue behind itself — and the failure would not be a
+    /// deadlock anybody could read, it would be a save that sat out the whole
+    /// wait and then reported that the process in its way was the one asking.
+    /// Nothing nested calls `save` today; this is what keeps that from being a
+    /// rule the next person has to know.
+    ///
+    /// The wait is shortened so that a regression is a refusal within half a
+    /// second rather than a test binary that has to be killed.
+    #[test]
+    fn a_save_that_re_enters_the_lock_does_not_queue_behind_itself() {
+        let _guard = lock_process_env();
+        let _wait = LockWait::of(500);
+        let root = save_scratch("lock-reentrant-save");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.add_feature(feature("a"));
+        db.default_branch = NO_TRUNK.to_string();
+        db.save(&store).expect("the first save creates the store");
+
+        // The shape `fctl import` has: adopt what is on disk as the baseline
+        // and save again, both in the one process.
+        db.adopt_store_baseline(&store)
+            .expect("the baseline must be adoptable");
+        db.get_feature_mut("a").expect("the seed feature").risk = 7;
+        db.save(&store)
+            .expect("a second save in one process must not queue behind the first");
+
+        // And the case a future caller could reach: a save made while this
+        // thread already holds the store's guard.
+        let held = lock::hold(&store).expect("an unheld store must lock");
+        db.get_feature_mut("a").expect("the seed feature").risk = 3;
+        db.save(&store)
+            .expect("a save nested inside a guard this thread holds must not queue behind it");
+        drop(held);
+
+        assert_eq!(
+            Database::load(&store).unwrap().features["a"].risk,
+            3,
+            "the nested save reported success without landing"
         );
         assert_eq!(divergence(&store), "", "the checkout must be clean");
 
