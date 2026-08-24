@@ -497,9 +497,11 @@ pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
 /// what it would write now, and what is on disk. An entry this process did not
 /// change is left as the disk has it; an entry it did change is written.
 /// Where both changed the same entry the last writer wins, which is all this
-/// shape can honestly offer and is the granularity `plan-write-lock` exists to
-/// improve on — but *losing an entry nobody was contending for* is not a
-/// tradeoff, it is a bug, and it is the one this fixes.
+/// shape can honestly offer — but *losing an entry nobody was contending for*
+/// is not a tradeoff, it is a bug, and it is the one this fixes. The store's
+/// write lock narrows who can still be in this window to the writers it does
+/// not exclude (see [`crate::plan::lock`]); it does not make last-writer-wins
+/// on a contended entry into anything better.
 ///
 /// The cost is one extra read and one extra parse of each file per save, on a
 /// path that already serialises and writes both of them in full. No git
@@ -645,8 +647,7 @@ enum Unparseable {
 ///   ours goes back on. This is the lost update, and it is the whole point.
 /// - the entry now holds something else again → a *later* writer has moved it
 ///   on purpose, and it stays theirs. Last writer wins, which is the
-///   granularity this file has always offered and the granularity
-///   `plan-write-lock` exists to improve on.
+///   granularity this file has always offered and still offers.
 ///
 /// That second arm is what stops the repair from becoming a fight: two
 /// processes claiming the same feature do not take turns reverting each other
@@ -667,11 +668,12 @@ enum Unparseable {
 ///
 /// # What this still does not promise
 ///
-/// It is not mutual exclusion and it is not meant to be: `plan-write-lock` is
-/// a specced sibling feature (risk 4, depending on this one) and it owns the
-/// flock held across mutate-and-commit, waiting rather than failing, and
-/// stale-lock recovery. Two processes writing *the same entry* still settle on
-/// the last one to write, with neither told — that is the granularity this
+/// It is not mutual exclusion and it is not meant to be. Mutual exclusion is
+/// [`crate::plan::lock`]'s job and it is held across the whole of a save — but
+/// it is advisory, so what it excludes is other forgectl processes and not a
+/// human's editor, an older `fctl` on the same machine, or a hand-typed `git
+/// -C <store>`. Against those, two writers touching *the same entry* still
+/// settle on the last one to write, with neither told — that is the granularity this
 /// file has always offered, and it is what six agents claiming the same
 /// feature will still get. What is fixed here is narrower and is the thing
 /// that was a bug rather than a tradeoff: an entry **nobody was contending
@@ -1840,8 +1842,10 @@ mod tests {
     /// the case that matters most: `release-claim` empties a feature's derived
     /// entry, and a merge that resurrected it would hand one feature to two
     /// agents. Last-writer-wins on a contended entry is the documented limit
-    /// of what this shape can offer; `plan-write-lock` is the feature that
-    /// improves on it.
+    /// of what this shape can offer, and the store's write lock does not lift
+    /// it: being advisory, it excludes forgectl processes from this window and
+    /// leaves everything else — a human's editor, an older `fctl` — inside
+    /// it.
     #[test]
     fn a_removal_survives_the_merge_and_a_contended_entry_is_last_writer_wins() {
         let path = store("forgectl-plan-sidecar-merge-edges");

@@ -372,6 +372,15 @@ impl Database {
     /// did change the plan writes what changed and records it as exactly one
     /// commit.
     ///
+    /// One thing a caller does have to know about, because it changes what a
+    /// call to this can *cost*: a save takes the store's write lock and holds
+    /// it until it returns, so a save made while another process is writing
+    /// the same store blocks until that one is done, and refuses — with the
+    /// retryable outcome — if it is still waiting a minute later. Nothing
+    /// above this line locks, and `load` never does, precisely so that a
+    /// process holding a `Database` open for minutes does not exclude the
+    /// children it spawns. See [`crate::plan::save`].
+    ///
     /// `&self` with the store state behind a `RefCell` is what keeps the
     /// signature: the baseline a save adopts afterwards is bookkeeping about
     /// the file, not a change to the database.

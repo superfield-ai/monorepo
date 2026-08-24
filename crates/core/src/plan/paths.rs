@@ -305,6 +305,49 @@ pub fn bare_dir(store: &Path) -> PathBuf {
     }
 }
 
+/// The file whose `flock` makes one process at a time the writer of `store`:
+/// always the store's own path with `.write-lock` appended.
+///
+/// A sibling, built the way `workctl` builds `<store>.supervisor.pid`, and the
+/// choice is not cosmetic. The lock has to be taken before a save knows
+/// whether the store may be written at all — before the bootstrap, which is
+/// what refuses a path that turns out to be somebody else's directory.
+/// Anything under [`sidecar_dir`] would therefore have to create the bare
+/// repository's directory first, leaving a repo on a path forgectl was about
+/// to decline to touch. A sibling needs only the parent a store on this path
+/// needs anyway.
+///
+/// **Why this appends to the whole path rather than taking [`Path::file_name`]
+/// the way [`bare_dir`] does, and why that is not a tidy-up waiting to
+/// happen.** `file_name` answers `None` for `.`, `..` and `/`, so that shape
+/// needs a fallback arm — and the only thing such an arm can name is a path
+/// *inside* the store. The store is a git checkout whose cleanliness a save
+/// asserts and a human reads, so a lock file living in it leaves that checkout
+/// permanently dirty; the arm that was here did exactly that. Appending has no
+/// arm to get wrong. `workctl` builds `<store>.supervisor.pid` by appending to
+/// the whole path too, and has never had a branch to get wrong either.
+///
+/// Trailing separators go first, because a shell completing `--db ../ctl.plan`
+/// leaves one on the end and a bare append would then produce
+/// `../ctl.plan/.write-lock` — the file inside the checkout that this shape
+/// exists to make unreachable.
+pub fn write_lock_path(store: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let spelled = store.as_os_str().as_bytes();
+    let named = match spelled.iter().rposition(|byte| *byte != b'/') {
+        Some(last) => &spelled[..=last],
+        // Separators all the way down, or nothing at all. `/` has no sibling
+        // under any scheme, here or in `workctl`, and a store cannot be there
+        // anyway: `resolve_plan_path` never yields it and `is_managed` would
+        // want `/plan.yaml`.
+        None => spelled,
+    };
+    let mut lock = named.to_vec();
+    lock.extend_from_slice(b".write-lock");
+    PathBuf::from(OsString::from_vec(lock))
+}
+
 /// Where node-local sidecars (`derived.json`, `local.json`) live: inside the
 /// bare repo's directory, which is in no tree and no ref.
 ///
@@ -665,6 +708,56 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The write lock is never a file *in* the store, for any spelling of the
+    /// store's path.
+    ///
+    /// The invariant is the whole reason [`write_lock_path`] appends to the
+    /// path instead of rebuilding it from [`Path::file_name`], and the two
+    /// ways of getting it wrong are both in this table. The
+    /// `file_name`-and-fallback shape this replaced answered
+    /// `<store>/.write-lock` for `.` and `..`, which is a dotfile inside a
+    /// checkout whose cleanliness a save asserts. A bare append with no trim
+    /// answers the same thing for a path a shell completed with a trailing
+    /// separator. Either way the lock file's own name comes out as exactly
+    /// `.write-lock` — a name that can only mean "inside something" — so that
+    /// is what this asserts it never is.
+    #[test]
+    fn the_write_lock_is_a_sibling_however_the_store_is_spelled() {
+        for spelling in [
+            "/srv/plans/proj.plan",
+            "/srv/plans/proj.plan/",
+            "/srv/plans/proj.plan///",
+            "proj.plan",
+            "nested/deeper/proj.plan",
+            ".",
+            "..",
+        ] {
+            let lock = write_lock_path(Path::new(spelling));
+            assert_ne!(
+                lock.file_name().expect("a lock file always has a name"),
+                ".write-lock",
+                "the lock for `{spelling}` is a dotfile inside the store: {}",
+                lock.display()
+            );
+        }
+
+        // And for the spellings that name a directory, "not inside" is the
+        // stronger statement it sounds like: same parent, name extended.
+        for spelling in ["/srv/plans/proj.plan", "/srv/plans/proj.plan/"] {
+            let store = Path::new(spelling);
+            let lock = write_lock_path(store);
+            assert_eq!(
+                lock,
+                Path::new("/srv/plans/proj.plan.write-lock"),
+                "the lock for `{spelling}` is not the store's sibling"
+            );
+            assert!(
+                !lock.starts_with(store),
+                "the lock for `{spelling}` is under the store"
+            );
+        }
     }
 
     /// The name is not proof on its own. A real code repository that happens

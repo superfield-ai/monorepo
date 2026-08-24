@@ -214,7 +214,7 @@ A rationale document that only lists advantages is marketing. The real costs:
 | Cost | Mitigation, and its limit |
 |---|---|
 | No multi-file transaction from the filesystem alone | git commit is the transaction; it costs a `fork`/`exec` per mutation, on the order of milliseconds |
-| No concurrent-writer isolation | an advisory `flock` on the plan checkout, held across mutate-and-commit (its own feature, `plan-write-lock`) — weaker than MVCC, sufficient for one process per repo per host |
+| No concurrent-writer isolation | an advisory `flock` at `<store>.write-lock`, held across the whole of a save — weaker than MVCC, and advisory means it excludes forgectl processes and not a human's editor, which is why the per-entity conflict checks stay |
 | No queries, joins, or indexes | the DAG algorithms are Rust over an in-memory model; at plan sizes this is faster than a query planner, and stops being true at a size we do not have |
 | Directory size is the cost model | completed work moves to `archive/<YYYY>/<MM>/`, so the hot path stays proportional to *active* work rather than total history |
 | No triggers, no `LISTEN/NOTIFY` | a timer plus a `post-receive` hook; the timer is the correctness story and the hook only shortens latency |
