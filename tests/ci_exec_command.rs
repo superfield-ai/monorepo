@@ -124,7 +124,9 @@ impl Node {
             );
         }
         // `git status` stays empty too: a run that committed anything into the
-        // repository would show here.
+        // repository would show here. (The store-consulted check lives on the
+        // caller, in `assert_never_looked_for_a_plan`, because only the process
+        // output can show it.)
         let status = git(&self.repo(), &["status", "--porcelain"]);
         assert!(
             String::from_utf8_lossy(&status.stdout).trim().is_empty(),
@@ -138,6 +140,21 @@ impl Drop for Node {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// The command never went looking for a plan, either.
+///
+/// `run()` prints `No plan found at <path> — starting from an empty one.` on
+/// stderr just before it loads the store, for every command that reaches that
+/// far. `ci-exec` is answered above it, so the line is absent — and its absence
+/// is the only externally visible proof of *where* the arm sits, which no
+/// library test can give.
+fn assert_never_looked_for_a_plan(out: &Output) {
+    assert!(
+        !stderr(out).contains("No plan found"),
+        "ci-exec reached the store load: {}",
+        stderr(out)
+    );
 }
 
 fn stdout(out: &Output) -> String {
@@ -196,6 +213,7 @@ fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
         stdout(&out)
     );
     node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
 
     // A red step is an answer, not an error: exit 0 with the conclusion on
     // stdout, the same reading `run-ci` makes of a failing gate.
@@ -211,6 +229,7 @@ fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
     );
     assert!(stdout(&out).contains("exit=5"), "stdout={}", stdout(&out));
     node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
 }
 
 /// The JSON form, which is what the pull worker in a later phase reads. Same
@@ -237,6 +256,7 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     let text = std::fs::read_to_string(log).expect("the log the report names exists");
     assert!(text.contains("\"kind\":\"run_end\""), "{}", text);
     node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
 }
 
 /// Criterion 2 at the command line: forgectl refuses a prompt step, and says
@@ -258,6 +278,7 @@ fn a_prompt_step_is_refused_with_the_kind_named() {
         "a refused step must cost the node nothing"
     );
     node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
 }
 
 /// Criterion 3, stated as a refusal so it cannot rot: naming a plan store is an
@@ -359,4 +380,5 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
         stdout(&out)
     );
     node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
 }
