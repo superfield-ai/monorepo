@@ -625,6 +625,166 @@ impl Database {
         Ok(())
     }
 
+    /// Delete a feature's record from the plan, or refuse and name what still
+    /// points at it.
+    ///
+    /// The verb the ledger was missing. Records went in — [`add_feature`] for
+    /// `add-feature`, [`adhoc_start`] for `adhoc-start` and `capture`,
+    /// `import_database` for a whole plan at once — and nothing took one out,
+    /// so the only cleanup available for a record that should never have
+    /// existed — a mistyped id, a throwaway from exercising the CLI, a
+    /// duplicate filed by two sessions — was `set-status <id> wontfix`. That
+    /// is a different statement: `wontfix` records a decision taken about real
+    /// work, which is why [`reopen_feature`](Self::reopen_feature) can undo it
+    /// and why `archive-status` counts it. Reach for `wontfix` when the work
+    /// was real and the answer was no; reach for this when the record is junk.
+    ///
+    /// [`add_feature`]: Self::add_feature
+    /// [`adhoc_start`]: Self::adhoc_start
+    ///
+    /// **A reference in any of the four fields [`references_to`] checks
+    /// refuses the removal outright, and there is no `--force`.** The readers
+    /// of a dangling id do not agree about what one is, and the ones that
+    /// disagree silently are the ones the selection loop runs.
+    /// [`dag::feature_deps_closed`] resolves a dependency with
+    /// `features.get(dep_id).is_some_and(|d| d.status.is_done())`, so a
+    /// dependent whose dependency was deleted is never ready again; and
+    /// [`dag::group_complete`] counts a `GroupChild::Feature` through the same
+    /// `is_some_and`, so an all-children-done group listing a deleted id can
+    /// never complete. Neither says why — both stalls present as "still
+    /// waiting". A dangling id *is* reported by name, but only by commands
+    /// somebody has to think to run against the one record that holds it:
+    /// [`validate_feature`](Self::validate_feature) pushes
+    /// `dependency '<id>' not found`, and
+    /// [`adhoc_integrate`](Self::adhoc_integrate) refuses with the same
+    /// wording. So a `--force` would buy one tidy command at the price of a
+    /// stall the selectors report as ordinary waiting. Unwiring first costs
+    /// one command and leaves the plan able to explain itself.
+    ///
+    /// [`references_to`]: Self::references_to
+    ///
+    /// Every archived record is read before anything is deleted, and an
+    /// unreadable one refuses the removal rather than being skipped. A
+    /// finished feature's `dependencies` are as much a reference as an open
+    /// one's, and an archive loads as stubs whose dependency lists and child
+    /// lists are empty — so answering off the stubs would report "nothing
+    /// points at it" by not having looked.
+    pub fn remove_feature(&mut self, id: &str) -> Result<(), String> {
+        // Before any archive is read: an archived feature is already a stub in
+        // the map, so an id nobody ever added is refused without opening a
+        // file, and a typo pays nothing.
+        if !self.features.contains_key(id) {
+            return Err(format!(
+                "feature '{}' is not in the plan, so there is nothing to remove.",
+                id
+            ));
+        }
+        self.read_the_whole_ledger()?;
+        let holders = self.references_to(id);
+        if !holders.is_empty() {
+            return Err(format!(
+                "'{}' cannot be removed: {}. Unwire it first — remove-dependency, \
+                 group-remove-feature, set-group-scout-feature, remove-parallel-group — \
+                 and remove it after. There is no --force: the selectors read a deleted \
+                 id as work that has not finished, so the dependent never becomes ready \
+                 and the group never completes, and neither stall says why.",
+                id,
+                holders.join("; "),
+            ));
+        }
+        // The wake is what makes the delete land for an archived record: it
+        // puts the file's own bytes into the baseline, and the projection then
+        // has nothing to put at that path, so the save writes a deletion. An
+        // active record's file is in the baseline already; the wake is a no-op
+        // for it. See `plan::wake_feature` and `plan::Dormancy`.
+        self.wake_feature(id)?;
+        self.features.remove(id);
+        Ok(())
+    }
+
+    /// Thaw the whole archive strictly, so a question asked of every record in
+    /// the plan is answered by every record in the plan.
+    ///
+    /// [`thaw_all`](Self::thaw_all) is the same walk with a tolerant group
+    /// half: [`thaw_groups`](Self::thaw_groups) prints an unreadable group's
+    /// complaint to stderr and leaves its stub, which is right for
+    /// `plan-position` — one bad file must not refuse an unrelated id — and
+    /// wrong here, because a group whose children could not be read is exactly
+    /// a group that cannot be asked whether it lists the id being deleted.
+    fn read_the_whole_ledger(&mut self) -> Result<(), String> {
+        let group_ids = crate::plan::dormant_group_ids(&self.store.borrow());
+        for group_id in group_ids {
+            self.thaw_group(&group_id)?;
+        }
+        let feature_ids = crate::plan::dormant_feature_ids(&self.store.borrow());
+        for feature_id in feature_ids {
+            self.thaw_feature(&feature_id)?;
+        }
+        Ok(())
+    }
+
+    /// Everything in the plan that names `id`, each phrased as the thing that
+    /// holds it rather than as the fact that something does.
+    ///
+    /// Four fields are checked, and they are named here rather than described
+    /// as "all of them": `Feature::dependencies`, `Group::children` through
+    /// its `GroupChild::Feature` variant, `Group::scout_feature_id`, and
+    /// `ParallelGroup::feature_ids` on each of a group's parallel groups.
+    ///
+    /// The fields that look like they belong here and do not, each for its own
+    /// reason.
+    ///
+    /// - `Feature::parallel_group` is a parallel group's *name*: `set-parallel-group`
+    ///   writes whatever `--group` says straight onto it, and no id is looked up.
+    /// - `Group::depends_on` and `GroupChild::Group` hold **group** ids —
+    ///   `set-group-depends` refuses a value that is not in `db.groups`.
+    /// - `ParallelGroup::depends_on` is the field `schema.rs` pins as "dead in
+    ///   the tree and still written". `add-parallel-group` is the only thing
+    ///   that constructs a `ParallelGroup` outside tests and it sets that field
+    ///   to `Vec::new()`; the only other code touching it is `schema.rs`'s
+    ///   round-trip, which copies it. So no command can put a feature id there.
+    /// - `Database::select_history` and `Database::remediation_attempts` do
+    ///   hold feature ids, and are deliberately not consulted: both are
+    ///   node-local derived state, written to `derived.json` by
+    ///   `plan::sidecar` rather than to the ledger, and a stale entry in
+    ///   either stalls nothing. `select_history` is read by `dag::is_spinning`
+    ///   and by `Database::is_spinning` — the same walk, currently with no
+    ///   callers in the workspace — and both compare ids for equality;
+    ///   `remediation_attempts` is read by `Database::remediation_attempts`,
+    ///   a `get(..).copied().unwrap_or(0)`, so an entry for an id nobody
+    ///   holds reads as zero attempts.
+    ///
+    /// Sorted, because `features` and `groups` are `HashMap`s and a refusal
+    /// whose wording changes between runs is a refusal nobody can test or
+    /// diff.
+    fn references_to(&self, id: &str) -> Vec<String> {
+        let mut holders = Vec::new();
+        for (other_id, feature) in &self.features {
+            if other_id != id && feature.dependencies.iter().any(|dep| dep == id) {
+                holders.push(format!("feature '{}' depends on it", other_id));
+            }
+        }
+        let as_child = GroupChild::Feature(id.to_string());
+        for (group_id, group) in &self.groups {
+            if group.children.contains(&as_child) {
+                holders.push(format!("group '{}' lists it as a child", group_id));
+            }
+            if group.scout_feature_id.as_deref() == Some(id) {
+                holders.push(format!("group '{}' has it as its scout feature", group_id));
+            }
+            for parallel in &group.parallel_groups {
+                if parallel.feature_ids.iter().any(|fid| fid == id) {
+                    holders.push(format!(
+                        "group '{}' lists it in parallel group '{}'",
+                        group_id, parallel.name
+                    ));
+                }
+            }
+        }
+        holders.sort();
+        holders
+    }
+
     /// Whether this feature is in the archive — asked of the *next* save
     /// rather than of the last load.
     ///
@@ -3948,6 +4108,163 @@ mod tests {
         db.add_feature(f);
         let issues = db.audit_gates();
         assert!(issues.iter().any(|i| i.contains("review SHA stale")));
+    }
+
+    /// The two references only a group can hold, neither of which is a
+    /// `GroupChild`: the scout feature, and a named parallel group's member
+    /// list. Both are feature ids stored on a `Group`, so both are places a
+    /// delete can leave a dangling id, and neither is reachable through
+    /// `group-remove-feature`.
+    ///
+    /// Two-phase in both halves: the removal is refused while the reference
+    /// stands and accepted once it is cleared, so a guard that refused
+    /// everything would fail the second half.
+    #[test]
+    fn a_scout_feature_and_a_parallel_group_membership_each_hold_the_id() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("aa"));
+        let mut group = make_group("e1-core");
+        group.scout_feature_id = Some("aa".to_string());
+        db.add_group(group);
+
+        let refused = db
+            .remove_feature("aa")
+            .expect_err("a scout feature is a reference");
+        assert!(
+            refused.contains("'e1-core'") && refused.contains("scout"),
+            "the refusal must say which group holds it and how: {}",
+            refused
+        );
+        assert!(db.features.contains_key("aa"), "and must change nothing");
+
+        db.groups.get_mut("e1-core").unwrap().scout_feature_id = None;
+        db.groups
+            .get_mut("e1-core")
+            .unwrap()
+            .parallel_groups
+            .push(crate::types::ParallelGroup {
+                name: "wave-1".to_string(),
+                feature_ids: vec!["aa".to_string()],
+                depends_on: Vec::new(),
+            });
+
+        let refused = db
+            .remove_feature("aa")
+            .expect_err("a parallel group membership is a reference too");
+        assert!(
+            refused.contains("'e1-core'") && refused.contains("'wave-1'"),
+            "the refusal must name the group and the parallel group: {}",
+            refused
+        );
+        assert!(db.features.contains_key("aa"));
+
+        db.groups
+            .get_mut("e1-core")
+            .unwrap()
+            .parallel_groups
+            .clear();
+        db.remove_feature("aa")
+            .expect("with every reference cleared the same call must go through");
+        assert!(!db.features.contains_key("aa"));
+    }
+
+    /// Every holder is listed, not merely the first one found, and the list
+    /// reads the same whatever order the records went in.
+    ///
+    /// `features` and `groups` are `HashMap`s, so the natural implementation of
+    /// "who points at this" reports holders in whatever order the hasher chose,
+    /// and two `HashMap`s built from the same records do not have to agree. A
+    /// refusal whose wording moves between runs cannot be asserted on, diffed,
+    /// or pasted into a bug report, which is why `references_to` sorts.
+    ///
+    /// Sixteen independently built databases rather than sixteen calls against
+    /// one, and the whole holder list compared rather than a `contains` per
+    /// name: repeating the call on a single `HashMap` re-reads one fixed
+    /// iteration order and would pass with the sort deleted, and a `contains`
+    /// sweep never looks at order at all.
+    #[test]
+    fn the_refusal_lists_every_holder_in_a_stable_order() {
+        let expected = concat!(
+            "feature 'bb' depends on it; ",
+            "feature 'mm' depends on it; ",
+            "feature 'zz' depends on it; ",
+            "group 'e1-core' lists it as a child",
+        );
+
+        for attempt in 0..16 {
+            let mut db = Database::new();
+            db.add_feature(make_feature("aa"));
+            // Rotated, so no attempt inserts the dependents in the order the
+            // refusal is supposed to print them.
+            let mut dependents = ["mm", "zz", "bb"];
+            dependents.rotate_left(attempt % 3);
+            for dependent in dependents {
+                let mut feature = make_feature(dependent);
+                feature.dependencies = vec!["aa".to_string()];
+                db.add_feature(feature);
+            }
+            let mut group = make_group("e1-core");
+            group.children = vec![GroupChild::Feature("aa".to_string())];
+            db.add_group(group);
+
+            let refused = db.remove_feature("aa").expect_err("four things hold it");
+            let listed = refused
+                .split_once(": ")
+                .expect("the refusal names the id, then its holders")
+                .1
+                .split(". Unwire")
+                .next()
+                .expect("a split always yields one piece");
+            assert_eq!(
+                listed, expected,
+                "attempt {} listed its holders differently",
+                attempt
+            );
+            assert!(db.features.contains_key("aa"), "and removed nothing");
+        }
+    }
+
+    /// A feature that depends on *other* work is removable: the guard is about
+    /// what points at the id, not about what the id points at.
+    ///
+    /// The edges pointing out of a deleted record go with it, so they cannot
+    /// dangle. Getting this backwards would make the command refuse exactly
+    /// the throwaway it exists for — a record created by a mis-run
+    /// `add-feature` and immediately wired to something.
+    #[test]
+    fn a_feature_with_dependencies_of_its_own_is_still_removable() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("aa"));
+        let mut junk = make_feature("x");
+        junk.dependencies = vec!["aa".to_string()];
+        db.add_feature(junk);
+
+        db.remove_feature("x")
+            .expect("nothing points at x, so x may go");
+        assert!(!db.features.contains_key("x"));
+        assert!(
+            db.features.contains_key("aa"),
+            "and what it pointed at must stay"
+        );
+    }
+
+    /// An id the plan never held is refused by name, and nothing about the
+    /// database changes.
+    #[test]
+    fn removing_an_unknown_id_is_refused_by_name() {
+        let mut db = Database::new();
+        db.add_feature(make_feature("aa"));
+
+        let refused = db
+            .remove_feature("typoo")
+            .expect_err("an unknown id is not a silent success");
+        assert!(
+            refused.contains("typoo"),
+            "the refusal must name the id: {}",
+            refused
+        );
+        assert_eq!(db.features.len(), 1, "and must remove nothing");
+        assert!(db.features.contains_key("aa"));
     }
 
     /// Makes the crate's own zero-*process*-I/O boundary (see architecture.md's

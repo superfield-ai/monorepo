@@ -223,6 +223,25 @@ enum Commands {
     Reopen {
         id: String,
     },
+    /// Delete a feature's record from the plan. `wontfix` is a verdict, not a
+    /// delete — reach for whichever of the two fits.
+    ///
+    /// `set-status <id> wontfix` says a decision was taken about real work: the
+    /// record moves to the archive, `archive-status` counts it, and `reopen`
+    /// undoes the decision. `remove-feature` says the record should never have
+    /// existed — a mistyped id, a throwaway from exercising the CLI, a
+    /// duplicate filed by two sessions — and leaves nothing behind to count or
+    /// reopen. Using `wontfix` for the second corrupts what both of those
+    /// answers mean.
+    ///
+    /// Refused while another feature depends on the id, or a group lists it as
+    /// a child, names it as its scout feature, or has it in a parallel group —
+    /// the refusal says which of those holds it. Undo one with
+    /// `git -C <store> revert`: the plan is a git repository and the delete is
+    /// one commit.
+    RemoveFeature {
+        id: String,
+    },
     SetBranch {
         id: String,
         sha: String,
@@ -842,7 +861,7 @@ impl Capability {
                 "add features and groups, place them in the tree, and annotate them"
             }
             Capability::Replan => {
-                "re-wire, unplace or revive planned work, and force execution order"
+                "re-wire, unplace, delete or revive planned work, and force execution order"
             }
         }
     }
@@ -985,6 +1004,14 @@ capability_families! {
         // that returns work to the selectable set.
         Reopen,
         AdhocIntegrate,
+        // Deleting a record is filed here and not under `plan` for the reason
+        // the whole family exists: `plan` adds work and `replan` re-decides
+        // what the ledger holds, and taking a feature out of it is the second.
+        // The family already holds the other command that destroys a record
+        // rather than unwiring one: `RemoveParallelGroup`, listed above, drops
+        // a whole `ParallelGroup` and its `feature_ids`. So this sits with its
+        // own kind, on the side of the line that has to be asked for.
+        RemoveFeature,
     ],
 
     // --- Adding work to the plan ---
@@ -1655,8 +1682,10 @@ fn execute_command(
                 println!(
                     "set-status now only accepts wontfix — every other status is derived \
                      automatically by sync-branch/sync-all, or set by merge-feature. To mark \
-                     this out of scope: fctl set-status {} wontfix.",
-                    id
+                     this out of scope: fctl set-status {} wontfix. If the record is junk \
+                     rather than work you decided against, delete it instead: fctl \
+                     remove-feature {} — wontfix is a verdict, not a delete.",
+                    id, id
                 );
                 return CommandOutcome::refused();
             }
@@ -1686,6 +1715,22 @@ fn execute_command(
                     "{} is back in the active set as proposed. Its file leaves the \
                      archive when this command saves, and its group follows it out if \
                      that was the last open thing in it.",
+                    id
+                );
+                CommandOutcome::changed()
+            }
+            Err(why) => {
+                println!("{}", why);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::RemoveFeature { id } => match db.remove_feature(&id) {
+            Ok(()) => {
+                println!(
+                    "Removed feature {}. Its file leaves the plan when this command \
+                     saves, in one commit whose subject is this invocation — so \
+                     `git -C <store> log` says what went and `git revert` puts it back.",
                     id
                 );
                 CommandOutcome::changed()
@@ -8405,6 +8450,7 @@ mod tests {
                 id: "a".into(),
                 group: "g".into(),
             },
+            Commands::RemoveFeature { id: "a".into() },
             // plan
             Commands::AddFeature {
                 id: "a".into(),

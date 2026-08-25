@@ -43,9 +43,12 @@ The commands this command runs (every one is `replan` unless marked):
 | Land exploration | `adhoc-integrate <id> --group <group>` |
 | Scout | `set-group-scout-feature <group> <id>` |
 | Put dropped work back | `reopen <id>` (a `wontfix` decision undone) |
+| Delete a junk record | `remove-feature <id>` — refused while another feature depends on the id, or a group lists it as a child, names it as its scout feature, or has it in a parallel group; the refusal names the holder |
 
 ## Afterwards
 
 Cycles are the failure mode here. `add-dependency` rejects feature cycles inline, but **group cycles are not blocked at mutation time** — they only surface in an audit. So after any group-tree or group-dependency change, run `<bin> audit-groups`, and re-run `<bin> show-waterfall` to confirm the new order is the one you described. Report both.
+
+`remove-feature` deserves one too, in the other direction: it and `remove-parallel-group` are the two commands here that destroy a record rather than unwire one, and `wontfix` is not a substitute for either. `set-status <id> wontfix` is a verdict on real work — the record stays, `archive-status` counts it, `reopen` undoes it. Reach for `remove-feature` only when the record should never have existed: a mistyped id, a throwaway from exercising the CLI, a duplicate filed by two sessions. The plan store is a git repository and the delete is one commit whose subject is the invocation, so `git -C <store> log` says what went and `git revert` puts it back.
 
 `bump-now` deserves a specific caution: it bypasses phase ordering outright. Use it when the user has explicitly asked for something to jump the queue, and say plainly what it is jumping ahead of.
