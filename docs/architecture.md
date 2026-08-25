@@ -270,6 +270,14 @@ move: the same id, the same schema, and the same bytes plus the two keys that
 record *that* it happened (`outcome` and `completed_at`). `reopen <id>` is the
 inverse for `wontfix`, and it gives back the file it started with.
 
+**`wontfix` is a verdict, not a delete.** It says a decision was taken about
+real work: the record stays, `archive-status` counts it, and `reopen` undoes the
+decision. A record that should never have existed — a mistyped id, a throwaway
+from exercising the CLI, a duplicate filed by two sessions — is not a decision,
+and marking it `wontfix` makes both of those answers about work nobody planned.
+`remove-feature <id>` is the verb for that one: it deletes the file in a single
+commit that names it, so the plan repository's own history is the undo.
+
 That split is what keeps a load proportional to open work. `plan::load` reads
 every active file and only the *directory names* under `archive/`, putting a
 stub in the map for each archived id — enough for `feature_deps_closed` and
@@ -472,7 +480,7 @@ Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space
 |---|---|
 | `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
 | `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
-| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate` |
+| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` |
 
 The three lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
 
@@ -499,7 +507,8 @@ Never gated: every read-only query, and everything that records what git, CI, or
 | Command | Mutates | Description |
 |---|---|---|
 | `add-feature <id> <problem> <branch> [opts]` | yes | Create a feature (risk 1-10, validated; the problem statement may not be blank) |
-| `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)) |
+| `set-status <id> wontfix` | yes | Mark a feature out of scope (the only status this still accepts — every other status is derived, see [Status lifecycle](#status-lifecycle)). A verdict on real work, not a delete — for a record that should never have existed, see `remove-feature` |
+| `remove-feature <id>` | yes | Delete a feature's record outright — one commit, whose subject is the invocation, so `git -C <store> log` says what went and `git revert` puts it back. Refused while another feature depends on the id or a group lists it, naming the holder; there is no `--force`, because a reference to a deleted id reads as an unfinished dependency rather than as a reference to nothing. Works on an archived record too. Needs `replan`: taking work out of the ledger is a re-plan, not a spec edit |
 | `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed` (`merged` is refused — merged-ness is read back from git, so it would not stick). Needs `replan`: `set-status` can only ever remove work from the selectable set, and this is its inverse |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
