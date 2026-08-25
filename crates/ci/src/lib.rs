@@ -117,10 +117,19 @@ mod tests {
     /// Criterion 5: a project whose only CI configuration is `ci_command:` is
     /// running a one-step run flow now, and gets the verdict it always got.
     ///
-    /// The assertion is an equality and not a re-statement of the expected
-    /// answer: whatever the desugared step concludes is what `run_ci_script_in`
-    /// reports, for a command that passes and for one that fails. That is the
-    /// compatibility guarantee, and it holds without touching `.forgectl.yaml`.
+    /// Two halves, because either alone is weak evidence.
+    ///
+    /// The equality is the *compatibility* half: whatever the desugared step
+    /// concludes is what `run_ci_script_in` reports, for a command that passes
+    /// and for one that fails, without touching `.forgectl.yaml`.
+    ///
+    /// The [`exec::spawned`] assertion is the *routing* half, and it is the
+    /// only one that fails if `run_ci_script_in` goes back to calling `sh -c`
+    /// itself — which is exactly what a reviewer did to this test to show that
+    /// the equality could not see it. Two independent computations of the same
+    /// verdict agree whichever path either takes; `exec::spawned` records what
+    /// `exec::run_commands` — the run step's one spawn — started on this
+    /// thread, so it observes the path rather than the answer.
     #[test]
     fn ci_command_goes_through_the_one_step_run_flow_and_keeps_its_verdict() {
         for command in ["echo hello", "exit 1", "test -f definitely-not-here"] {
@@ -128,9 +137,17 @@ mod tests {
             assert_eq!(flow.steps.len(), 1, "one step for {:?}", command);
             assert_eq!(flow.steps[0].run, vec![command.to_string()]);
 
+            let _ = exec::spawned::take();
+            let through_run_ci = run_ci_script(command);
+            assert_eq!(
+                exec::spawned::take(),
+                vec![command.to_string()],
+                "run_ci_script({:?}) never reached the run step's run_commands",
+                command
+            );
+
             let step = exec::ci_command_step(command);
             let through_the_step = exec::RunExecutor.run_full(&step, None);
-            let through_run_ci = run_ci_script(command);
             assert_eq!(
                 through_run_ci.green, through_the_step.success,
                 "the desugared step and run_ci_script disagree about {:?}",
@@ -142,6 +159,16 @@ mod tests {
         // vacuously if every command in it were green.
         assert!(run_ci_script("echo hello").green);
         assert!(!run_ci_script("exit 1").green);
+
+        // The unconfigured case is answered above the desugar, so it spawns
+        // nothing at all — which is also the assertion that the guard for it is
+        // reached rather than dead.
+        let _ = exec::spawned::take();
+        assert!(!run_ci_script("").green);
+        assert!(
+            exec::spawned::take().is_empty(),
+            "an unconfigured ci_command must not spawn a shell"
+        );
     }
 
     #[test]

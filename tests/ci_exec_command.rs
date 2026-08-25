@@ -145,16 +145,34 @@ impl Drop for Node {
 /// The command never went looking for a plan, either.
 ///
 /// `run()` prints `No plan found at <path> — starting from an empty one.` on
-/// stderr just before it loads the store, for every command that reaches that
-/// far. `ci-exec` is answered above it, so the line is absent — and its absence
-/// is the only externally visible proof of *where* the arm sits, which no
-/// library test can give.
+/// stderr when it loads the store and finds none there — guarded, not
+/// unconditional: `if !forge_core::plan::is_managed(&db_path)` in `src/lib.rs`.
+/// So the line's absence only means something in a repository that has never
+/// been managed, which every test in this file uses (see [`Node::new`]) and
+/// which is a precondition of this check rather than a convenience. Given that,
+/// a command that reached the load would print it, `ci-exec` is answered above
+/// the load and does not — and that absence is the only externally visible
+/// proof of *where* the arm sits, which no library test can give.
 fn assert_never_looked_for_a_plan(out: &Output) {
     assert!(
         !stderr(out).contains("No plan found"),
         "ci-exec reached the store load: {}",
         stderr(out)
     );
+}
+
+/// The `run_start` event out of the JSONL log a `--json` report names.
+///
+/// Written by `forge_ci::exec::ci_exec` before the step's commands are spawned,
+/// and the only record of what the run was *given* as opposed to what it
+/// printed back.
+fn run_start(report: &serde_json::Value) -> serde_json::Value {
+    let log = report["log"].as_str().expect("the report names its log");
+    let text = std::fs::read_to_string(log).expect("the log the report names exists");
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["kind"] == serde_json::json!("run_start"))
+        .unwrap_or_else(|| panic!("no run_start event in {}: {}", log, text))
 }
 
 fn stdout(out: &Output) -> String {
@@ -408,6 +426,115 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
     assert!(
         stdout(&out).contains("conclusion=success"),
         "the slot must come back when its holder exits: {}",
+        stdout(&out)
+    );
+    node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
+}
+
+/// Criterion 3's third input: the image the caller named reaches the run.
+///
+/// `--image` is the only source: `grep -n image src/lib.rs` shows it entering
+/// as the clap `Option<String>` on the `CiExec` variant, carried on
+/// `CiExecArgs`, and read in exactly two places — the request handed to the
+/// executor and the `--json` report. `forge_ci::exec::ci_exec` writes the
+/// request's copy into the log's `run_start` event, so the log is where an
+/// outside caller can see the flag reached the executor.
+/// The `--json` report's own `image` field is printed straight from the parsed
+/// argv, so it keeps saying the right thing even when nothing passes the image
+/// on: asserting on the log is what closes that gap, and a reviewer proved the
+/// gap was open by setting the request's `image` to `None` with every test in
+/// this file still passing.
+///
+/// Two phases, named and omitted, so the field is shown to track the flag
+/// rather than being a constant that happens to match.
+#[test]
+fn the_image_the_caller_named_reaches_the_run_log() {
+    let node = Node::new("image");
+    let head = node.head();
+    let definition = "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n";
+    let named = "ghcr.io/example/ci:1";
+
+    let out = node.ci_exec(
+        definition,
+        &["--sha", &head, "--step", "-", "--json", "--image", named],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let report: serde_json::Value = serde_json::from_str(stdout(&out).trim())
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({}): {}", e, stdout(&out)));
+    assert_eq!(report["image"], serde_json::json!(named));
+    assert_eq!(
+        run_start(&report)["image"],
+        serde_json::json!(named),
+        "the image the caller named never reached the run"
+    );
+
+    let out = node.ci_exec(definition, &["--sha", &head, "--step", "-", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let report: serde_json::Value = serde_json::from_str(stdout(&out).trim())
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({}): {}", e, stdout(&out)));
+    assert_eq!(report["image"], serde_json::Value::Null);
+    assert_eq!(
+        run_start(&report)["image"],
+        serde_json::Value::Null,
+        "an unnamed image must not be invented"
+    );
+
+    node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
+}
+
+/// Criterion 4's other end: a node told it has zero slots is refused, and told
+/// what to pass instead.
+///
+/// `forge_ci::slots::acquire` refuses zero as well, and its own unit test
+/// covers that one. This is about the early return in `run_ci_exec`, which has
+/// its own message and its own exit path: it lands *before* the step definition
+/// is read, which is why the definition named here is a file that does not
+/// exist and the refusal still has to be about the slots. Without that early
+/// return the run gets as far as `acquire` and says something else entirely.
+///
+/// Second phase: the same node, one slot, a real step — so `refused` above
+/// means "zero was refused" and not "this call never worked".
+#[test]
+fn a_node_told_it_has_zero_slots_is_refused_before_the_step_is_read() {
+    let node = Node::new("zero-slots");
+    let head = node.head();
+    let missing = node.root.join("no-such-step.yaml");
+
+    let out = node.ci_exec(
+        "",
+        &[
+            "--sha",
+            &head,
+            "--step",
+            missing.to_str().unwrap(),
+            "--slots",
+            "0",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(REFUSED), "stdout={}", stdout(&out));
+    let said = stderr(&out);
+    assert!(said.contains("--slots 0"), "{}", said);
+    assert!(
+        said.contains("at least 1"),
+        "the refusal must say what to pass instead: {}",
+        said
+    );
+    assert!(
+        !said.contains(missing.to_str().unwrap()),
+        "the slot count is refused before the definition is read: {}",
+        said
+    );
+
+    let out = node.ci_exec(
+        "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
+        &["--sha", &head, "--step", "-", "--slots", "1"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(
+        stdout(&out).contains("conclusion=success"),
+        "one slot must be enough to run: {}",
         stdout(&out)
     );
     node.assert_no_plan_store();

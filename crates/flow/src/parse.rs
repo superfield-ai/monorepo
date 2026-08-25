@@ -40,7 +40,12 @@ pub struct StepYaml {
 
 /// `run:` accepts a string or a list of strings, and the list is what lets an
 /// Actions job whose every step is a `run:` collapse into one flow step
-/// without loss — sequential, one container, fail-fast.
+/// without loss — sequential and fail-fast, in one place.
+///
+/// "One place" and not "one container": the executor
+/// (`forge_ci::exec::run_commands`) spawns the list on the host today, in one
+/// directory, in order. The container is what `ci-runs-unconfined` adds around
+/// that one spawn; nothing in this file arranges it.
 ///
 /// A *string*, in the YAML sense: a command that YAML would read as some other
 /// scalar has to be quoted, so the one-word command `true` is written
@@ -352,8 +357,10 @@ mod tests {
         assert_eq!(flow.steps[0].expect, FlowExpect::Json);
     }
 
-    /// A list runs sequentially in one container, fail-fast — so the order the
-    /// file was written in is the order the step keeps.
+    /// The parser's half of a list step: the order the file was written in is
+    /// the order the step keeps. Where they then run in that order, sequentially
+    /// and fail-fast, is `forge_ci::exec::run_commands` — on the host today, and
+    /// this test says nothing about that.
     #[test]
     fn a_run_list_keeps_its_commands_in_order() {
         let yaml = "name: ci\nsteps:\n  - id: gates\n    run:\n      - cargo fmt --check\n      - cargo clippy\n      - cargo test\n";
@@ -391,6 +398,37 @@ mod tests {
             "the refusal must name the step: {}",
             err
         );
+    }
+
+    /// A blank command inside a `run:` list is refused, and named by position.
+    ///
+    /// The sibling of the empty-list, both-keys and neither-key refusals above,
+    /// and the same reason: `sh -c ""` exits 0, so a blank entry is a step that
+    /// passes without running anything. Two phases — the same list with the
+    /// blank filled in parses, so the refusal is the blank entry and not the
+    /// shape of a two-command list.
+    #[test]
+    fn a_blank_command_in_a_run_list_is_refused_by_position() {
+        let err = parse_flow_yaml(
+            "name: t\nsteps:\n  - id: gates\n    run:\n      - cargo test\n      - \"   \"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("command 2 is empty"), "{}", err);
+        assert!(
+            err.contains("Step 'gates'"),
+            "the refusal must name the step: {}",
+            err
+        );
+
+        // The one-string form goes through the same check.
+        let err = parse_flow_yaml("name: t\nsteps:\n  - id: gates\n    run: \"\"\n").unwrap_err();
+        assert!(err.contains("command 1 is empty"), "{}", err);
+
+        let ok = parse_flow_yaml(
+            "name: t\nsteps:\n  - id: gates\n    run:\n      - cargo test\n      - echo ok\n",
+        )
+        .unwrap();
+        assert_eq!(ok.steps[0].run.len(), 2);
     }
 
     /// Neither key is refused for the same reason: nothing can execute it.

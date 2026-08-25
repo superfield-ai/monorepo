@@ -118,6 +118,35 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// What [`run_commands`] spawned on this thread. Test builds only.
+///
+/// A route cannot be read off a result. `run_ci_script_in` used to call
+/// `sh -c` itself, and the desugared one-step run flow it goes through now
+/// reaches the same `sh -c` with the same string in the same directory — so a
+/// test comparing the two verdicts passes just as well with the desugar
+/// deleted, which is what a reviewer showed by deleting it. This is the
+/// mechanism such a test can assert on instead: the commands [`run_commands`]
+/// actually started. Thread-local because `cargo test` runs tests in parallel
+/// threads and each must see only its own spawns; `#[cfg(test)]` because
+/// nothing outside this crate's own tests has any business reading it.
+#[cfg(test)]
+pub mod spawned {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(command: &str) {
+        COMMANDS.with(|c| c.borrow_mut().push(command.to_string()));
+    }
+
+    /// Everything spawned on this thread since the last call, and clears it.
+    pub fn take() -> Vec<String> {
+        COMMANDS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
 /// Run `commands` in order in `dir`, stopping at the first failure.
 ///
 /// Fail-fast and sequential is the contract a `run:` list carries: the list
@@ -145,6 +174,8 @@ pub fn run_commands(commands: &[String], dir: Option<&Path>) -> RunOutput {
     for command in commands {
         // The one place this module starts a process, and so the one place a
         // container wrapper belongs.
+        #[cfg(test)]
+        spawned::note(command);
         let result = forge_git::run_in("sh", &["-c", command], dir);
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
