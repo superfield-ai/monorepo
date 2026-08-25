@@ -253,6 +253,25 @@ enum Commands {
     Reopen {
         id: String,
     },
+    /// Delete a feature's record from the plan. `wontfix` is a verdict, not a
+    /// delete — reach for whichever of the two fits.
+    ///
+    /// `set-status <id> wontfix` says a decision was taken about real work: the
+    /// record moves to the archive, `archive-status` counts it, and `reopen`
+    /// undoes the decision. `remove-feature` says the record should never have
+    /// existed — a mistyped id, a throwaway from exercising the CLI, a
+    /// duplicate filed by two sessions — and leaves nothing behind to count or
+    /// reopen. Using `wontfix` for the second corrupts what both of those
+    /// answers mean.
+    ///
+    /// Refused while another feature depends on the id, or a group lists it as
+    /// a child, names it as its scout feature, or has it in a parallel group —
+    /// the refusal says which of those holds it. Undo one with
+    /// `git -C <store> revert`: the plan is a git repository and the delete is
+    /// one commit.
+    RemoveFeature {
+        id: String,
+    },
     SetBranch {
         id: String,
         sha: String,
@@ -902,7 +921,7 @@ impl Capability {
                 "add features and groups, place them in the tree, and annotate them"
             }
             Capability::Replan => {
-                "re-wire, unplace or revive planned work, and force execution order"
+                "re-wire, unplace, delete or revive planned work, and force execution order"
             }
         }
     }
@@ -1045,6 +1064,14 @@ capability_families! {
         // that returns work to the selectable set.
         Reopen,
         AdhocIntegrate,
+        // Deleting a record is filed here and not under `plan` for the reason
+        // the whole family exists: `plan` adds work and `replan` re-decides
+        // what the ledger holds, and taking a feature out of it is the second.
+        // The family already holds the other command that destroys a record
+        // rather than unwiring one: `RemoveParallelGroup`, listed above, drops
+        // a whole `ParallelGroup` and its `feature_ids`. So this sits with its
+        // own kind, on the side of the line that has to be asked for.
+        RemoveFeature,
     ],
 
     // --- Adding work to the plan ---
@@ -1726,8 +1753,10 @@ fn execute_command(
                 println!(
                     "set-status now only accepts wontfix — every other status is derived \
                      automatically by sync-branch/sync-all, or set by merge-feature. To mark \
-                     this out of scope: fctl set-status {} wontfix.",
-                    id
+                     this out of scope: fctl set-status {} wontfix. If the record is junk \
+                     rather than work you decided against, delete it instead: fctl \
+                     remove-feature {} — wontfix is a verdict, not a delete.",
+                    id, id
                 );
                 return CommandOutcome::refused();
             }
@@ -1757,6 +1786,22 @@ fn execute_command(
                     "{} is back in the active set as proposed. Its file leaves the \
                      archive when this command saves, and its group follows it out if \
                      that was the last open thing in it.",
+                    id
+                );
+                CommandOutcome::changed()
+            }
+            Err(why) => {
+                println!("{}", why);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::RemoveFeature { id } => match db.remove_feature(&id) {
+            Ok(()) => {
+                println!(
+                    "Removed feature {}. Its file leaves the plan when this command \
+                     saves, in one commit whose subject is this invocation — so \
+                     `git -C <store> log` says what went and `git revert` puts it back.",
                     id
                 );
                 CommandOutcome::changed()
@@ -3448,7 +3493,8 @@ fn execute_command(
                 return CommandOutcome::refused();
             }
             let caller = caller_of(agent);
-            let batch = db.select_batch(Some(caller), now, max_speculative);
+            let selection = db.select_batch_with_skips(Some(caller), now, max_speculative);
+            let batch = selection.picks;
             if batch.is_empty() {
                 println!("No features ready to develop.");
                 return CommandOutcome::ok();
@@ -3464,6 +3510,11 @@ fn execute_command(
                     one_line(&f.problem),
                     f.risk
                 );
+            }
+            // A wave that came back narrow says why. Silence here is what let
+            // two features that both edit src/lib.rs be proposed together.
+            for skip in &selection.skipped {
+                println!("  SKIP {}", skip);
             }
             // Only the primary is claimed: the speculative picks stay open
             // for whoever actually runs select-next/select-batch on them —
@@ -4156,7 +4207,8 @@ fn execute_command(
             // `select-next --claim` reads here as held by someone else instead
             // of the same caller resuming.
             let caller = caller_of(agent);
-            let batch = db.select_batch(Some(caller), now, 2);
+            let selection = db.select_batch_with_skips(Some(caller), now, 2);
+            let batch = selection.picks;
             if batch.is_empty() {
                 // Phase 6: Idle — suggest what to unblock
                 println!("\nNo features ready to develop.");
@@ -4210,6 +4262,21 @@ fn execute_command(
                         println!("    READY TO MERGE");
                     }
                     db.record_select(id);
+                }
+                // Why the wave is as wide as it is. `select-batch` prints
+                // the same lines from the same `SelectedBatch.skipped`, so the
+                // two surfaces a human reads agree. They are not the only
+                // callers of the selector: `workctl loop --parallel` calls
+                // `Database::select_batch`, which returns `.picks` alone, so
+                // that loop still narrows without saying so — see the comment
+                // on its selection block. One blank line ahead of the block
+                // rather than one per line: the picks above are stanzas, the
+                // skips are a list.
+                if !selection.skipped.is_empty() {
+                    println!();
+                    for skip in &selection.skipped {
+                        println!("  SKIP {}", skip);
+                    }
                 }
                 // Phase 5: Compact — agent handles commit/push
                 println!("\nAgent: commit, push, then run `forgectl sync-all <id>`.");
@@ -4690,22 +4757,12 @@ fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> Comman
 
 /// Features whose declared touchpoints cover `path`.
 ///
-/// "trunk is dirty" is a nag; "these edits are in capture-work's territory" is
-/// something the reader can act on.
+/// The body lives in `forge_core::dag` so that `select_batch`, which has to
+/// ask the same path-vs-touchpoint question about two features rather than
+/// about a dirty file, gets the answer from the same rule this command
+/// renders — see `forge_core::touchpoint_covers`.
 fn features_claiming(db: &Database, path: &str) -> Vec<String> {
-    let mut ids: Vec<String> = db
-        .features
-        .iter()
-        .filter(|(_, f)| {
-            f.expected_touchpoints.iter().any(|t| {
-                let t = t.trim_end_matches('/');
-                path == t || path.starts_with(&format!("{}/", t))
-            })
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    ids.sort();
-    ids
+    forge_core::features_claiming(&db.features, path)
 }
 
 /// Whether `auto-loop` should stop after a tick that came back with `tick`.
@@ -8083,12 +8140,23 @@ mod tests {
     fn cmd_select_batch_claim_claims_only_the_primary() {
         let mut db = Database::new();
         db.add_group_simple("p1", "P1");
-        let a = make_feature("a");
+        // Both declare files, and different ones: `select_batch` refuses a
+        // speculative slot to a candidate with no `expected_touchpoints`, so
+        // without these the assertion below would hold on a `b` that was
+        // never offered.
+        let mut a = make_feature("a");
+        a.expected_touchpoints = vec!["src/a.rs".into()];
         let mut b = make_feature("b");
         b.parallel_safe = true;
+        b.expected_touchpoints = vec!["src/b.rs".into()];
         db.add_feature(a);
         db.add_feature(b);
         db.assign_feature("a", "p1").unwrap();
+        assert!(
+            db.select_batch(Some("agent-1"), 1_000, 2)
+                .contains(&"b".to_string()),
+            "b has to actually be a speculative pick for the claim assertion to mean anything"
+        );
         let dirty = in_clean_trunk("forgectl-lib-select-batch-claim-test", || {
             execute_command(
                 &mut db,
@@ -8762,6 +8830,7 @@ mod tests {
                 id: "a".into(),
                 group: "g".into(),
             },
+            Commands::RemoveFeature { id: "a".into() },
             // plan
             Commands::AddFeature {
                 id: "a".into(),
