@@ -1620,9 +1620,17 @@ impl Database {
         // they meant before outcomes existed; a text step gets the `{text}`
         // shape the DSL document specifies, which is the first time a text
         // step has been routable by anything but `default` at all.
-        let outcome = match parsed {
-            Some(ref json) => crate::types::StepOutcome::success(json.clone()),
-            None => crate::types::StepOutcome::text(response),
+        //
+        // A run step is the one case where the two levels come apart: its
+        // reply is the outcome object the executor produced, so the conclusion
+        // is the exit status recorded inside it and not the fact that a reply
+        // arrived at all. See `StepOutcome::run`.
+        let outcome = match (step.kind(), parsed.as_ref()) {
+            (crate::types::StepKind::Run, Some(json)) => {
+                crate::types::StepOutcome::run(json.clone())
+            }
+            (_, Some(json)) => crate::types::StepOutcome::success(json.clone()),
+            (_, None) => crate::types::StepOutcome::text(response),
         };
 
         // A step became current when the step before it finished, so that is
@@ -2465,6 +2473,7 @@ mod tests {
                 default: None,
                 output: None,
                 if_condition: None,
+                run: Vec::new(),
             }],
         );
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
@@ -2500,6 +2509,7 @@ mod tests {
                     default: None,
                     output: Some("verdict".to_string()),
                     if_condition: None,
+                    run: Vec::new(),
                 },
                 crate::types::FlowStep {
                     id: "research".to_string(),
@@ -2509,6 +2519,7 @@ mod tests {
                     default: None,
                     output: None,
                     if_condition: None,
+                    run: Vec::new(),
                 },
             ],
         );
@@ -2546,6 +2557,7 @@ mod tests {
                 default: Some("fell-through".to_string()),
                 output: None,
                 if_condition: None,
+                run: Vec::new(),
             },
             simple_step("matched"),
             simple_step("fell-through"),
@@ -2612,6 +2624,7 @@ mod tests {
                     default: Some("quick-triage".to_string()),
                     output: Some("classification".to_string()),
                     if_condition: None,
+                    run: Vec::new(),
                 },
                 simple_step("deep-research"),
                 simple_step("quick-triage"),
@@ -2685,6 +2698,7 @@ mod tests {
                 default: None,
                 output: Some("captured".to_string()),
                 if_condition: None,
+                run: Vec::new(),
             }],
         );
         let exec_id = db.flow_start("long").unwrap();
@@ -2748,14 +2762,22 @@ mod tests {
         );
         let exec_id = db.flow_start("f").unwrap();
         let next = db
-            .flow_advance_on(&exec_id, r#"{"novel": true}"#, Some("node-a"), 1_700_000_000)
+            .flow_advance_on(
+                &exec_id,
+                r#"{"novel": true}"#,
+                Some("node-a"),
+                1_700_000_000,
+            )
             .unwrap();
         assert_eq!(next, Some("second".to_string()));
 
         let executed = &db.flow_executions[&exec_id].state.executed;
         assert_eq!(executed.len(), 1);
         assert_eq!(executed[0].status, crate::types::StepStatus::Completed);
-        assert_eq!(executed[0].conclusion, crate::types::StepConclusion::Success);
+        assert_eq!(
+            executed[0].conclusion,
+            crate::types::StepConclusion::Success
+        );
         assert_eq!(executed[0].finished_at, Some(1_700_000_000));
         assert_eq!(executed[0].node.as_deref(), Some("node-a"));
         // Nothing observed the first step of an execution starting, and
@@ -2817,7 +2839,10 @@ mod tests {
         let executed = &db.flow_executions[&exec_id].state.executed;
         assert_eq!(executed.len(), 2, "the skip is recorded, not omitted");
         assert_eq!(executed[1].step_id, "triage");
-        assert_eq!(executed[1].conclusion, crate::types::StepConclusion::Skipped);
+        assert_eq!(
+            executed[1].conclusion,
+            crate::types::StepConclusion::Skipped
+        );
         assert!(
             executed[1].response.is_empty(),
             "a skipped step produced no response because it never ran"
@@ -2960,6 +2985,46 @@ mod tests {
         ));
     }
 
+    /// A run step's conclusion is its exit status, and a prompt step's is not.
+    ///
+    /// Both executions below record the identical reply `{"success": false}`.
+    /// The prompt step concludes `Success` — a reply arrived, which is all a
+    /// prompt step's conclusion has ever meant — and the run step concludes
+    /// `Failure`, because for a deterministic step the object *is* the verdict.
+    /// Recording the same string against both is the point: if the kind were
+    /// not consulted, the two conclusions could not differ.
+    #[test]
+    fn a_run_step_concludes_on_its_exit_status_and_a_prompt_step_does_not() {
+        fn conclusion_of(step: crate::types::FlowStep) -> crate::types::StepConclusion {
+            let mut db = Database::new();
+            db.register_flow("f", "F", None, "name: F\nsteps: []", vec![step]);
+            let exec_id = db.flow_start("f").unwrap();
+            db.flow_advance(&exec_id, r#"{"success": false}"#).unwrap();
+            db.flow_executions[&exec_id].state.executed[0]
+                .conclusion
+                .clone()
+        }
+
+        let mut run = simple_step("gates");
+        run.run = vec!["cargo test".to_string()];
+        run.expect = crate::types::FlowExpect::Json;
+        assert_eq!(run.kind(), crate::types::StepKind::Run);
+        assert_eq!(
+            conclusion_of(run),
+            crate::types::StepConclusion::Failure,
+            "a run step that reported success=false failed"
+        );
+
+        let mut prompt = simple_step("ask");
+        prompt.expect = crate::types::FlowExpect::Json;
+        assert_eq!(prompt.kind(), crate::types::StepKind::Prompt);
+        assert_eq!(
+            conclusion_of(prompt),
+            crate::types::StepConclusion::Success,
+            "a prompt step concludes on having answered, not on what it said"
+        );
+    }
+
     fn simple_step(id: &str) -> crate::types::FlowStep {
         crate::types::FlowStep {
             id: id.to_string(),
@@ -2969,6 +3034,7 @@ mod tests {
             default: None,
             output: None,
             if_condition: None,
+            run: Vec::new(),
         }
     }
 

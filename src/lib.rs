@@ -451,6 +451,65 @@ enum Commands {
         #[command(subcommand)]
         command: CiCommands,
     },
+    /// Run one CI step at one commit on this node, and say what it concluded.
+    ///
+    /// Deliberately stateless: `(sha, step, image)` in, a conclusion out. It
+    /// takes no feature id, reads no plan, and `run()` answers it *before* the
+    /// plan store is loaded — so a machine holding none of this project's
+    /// bookkeeping can be dispatched to over ssh with the step definition on
+    /// stdin — `ssh builder 'cd /srv/ctl && fctl ci-exec --sha <sha> --step -'
+    /// < step.yaml`. A fenced block is deliberately not used: clap renders this
+    /// doc comment as `--help` text, where one would arrive as literal
+    /// backticks on a single joined line.
+    ///
+    /// Passing `--db` alongside it is refused rather than ignored, because a
+    /// caller who thinks this reads the plan has misunderstood what it is for.
+    ///
+    /// Exit status follows the table in `forge_core::exit`: a step that ran is
+    /// an answered question, so both conclusions exit 0 and the conclusion is
+    /// on stdout — the same split `run-ci` already makes. A node with no free
+    /// slot exits 6, having done nothing at all.
+    CiExec {
+        /// The commit to test. Anything `git worktree add` accepts.
+        #[arg(long)]
+        sha: String,
+        /// A step definition in flow YAML (a `steps:` list of exactly one).
+        /// `-` reads it from stdin.
+        #[arg(long)]
+        step: String,
+        /// The container image the step is meant to run in.
+        ///
+        /// Recorded in the run log and nothing else today: the step is spawned
+        /// on the host. `ci-runs-unconfined` is the feature that makes this
+        /// load-bearing, and `forge_ci::exec` names the one call it wraps.
+        #[arg(long)]
+        image: Option<String>,
+        /// Repository to make the throwaway worktree from. Defaults to the
+        /// working directory, which is what an ssh caller lands in.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// How many CI steps this node runs at once.
+        ///
+        /// The flag is the whole of the setting: nothing in the plan or the
+        /// config file names a slot count, because a node's capacity is a
+        /// property of the node and this command cannot read the plan.
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        /// Where the JSONL run log goes. Defaults to this node's CI log root.
+        #[arg(long)]
+        log_root: Option<PathBuf>,
+        /// Where the throwaway worktree is made. Defaults to this node's
+        /// scratch directory.
+        #[arg(long)]
+        work_root: Option<PathBuf>,
+        /// Where the slot files live. Defaults to this node's scratch
+        /// directory. Two callers sharing a node must share this.
+        #[arg(long)]
+        slot_dir: Option<PathBuf>,
+        /// Emit the report as JSON, for consumption rather than reading.
+        #[arg(long)]
+        json: bool,
+    },
     Export,
     /// Import a database previously produced by `export`, restoring it from JSON.
     ///
@@ -1010,6 +1069,11 @@ capability_families! {
         // is exactly the "recording what actually happened to the disk" case
         // the ungated set is for.
         Ci,
+        // Ungated because there is nothing for a capability to protect: it
+        // never opens the plan store. The gate is checked before the store is
+        // loaded and so before this command runs at all, which is the order
+        // that lets it be ungated and stateless at the same time.
+        CiExec,
         Export,
         Import,
         Shell,
@@ -2899,6 +2963,38 @@ fn execute_command(
 
         Commands::Ci { command } => run_ci_command(db, command, now),
 
+        // Reachable only from `fctl shell`, where a store is already open —
+        // `run()` answers this command before the store is loaded, which is
+        // where every other caller lands. It still reads nothing off `db` but
+        // the node config, and the `--db` refusal above cannot fire here
+        // because a shell session's store was named before the prompt existed.
+        Commands::CiExec {
+            sha,
+            step,
+            image,
+            repo,
+            slots,
+            log_root,
+            work_root,
+            slot_dir,
+            json,
+        } => run_ci_exec(
+            db.config(),
+            &CiExecArgs {
+                sha,
+                step,
+                image,
+                repo,
+                slots,
+                log_root,
+                work_root,
+                slot_dir,
+                json,
+            },
+            false,
+            now,
+        ),
+
         Commands::Export => {
             // Everything, history included. An export that quietly dropped
             // what shipped would make `export | import` a way to lose the
@@ -4727,6 +4823,186 @@ fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> 
 
 /// The `fctl ci` group. Returns `false` in both arms: neither touches the
 /// plan, so there is nothing for the caller to save.
+/// Everything `fctl ci-exec` needs, off the command line and the node's own
+/// config — and nothing off the plan.
+///
+/// A struct rather than nine arguments because the whole point of the command
+/// is the shape of its input: `(sha, step, image)` plus the directories this
+/// node keeps scratch in. `forge_ci::exec::CiExec` takes every path
+/// explicitly, so the defaults filled in here are what a *local* caller gets
+/// and not something the executor discovers for itself.
+pub struct CiExecArgs {
+    pub sha: String,
+    pub step: String,
+    pub image: Option<String>,
+    pub repo: Option<PathBuf>,
+    pub slots: usize,
+    pub log_root: Option<PathBuf>,
+    pub work_root: Option<PathBuf>,
+    pub slot_dir: Option<PathBuf>,
+    pub json: bool,
+}
+
+/// Read a step definition from a file, or from stdin when `path` is `-`.
+fn read_step_definition(path: &str) -> Result<String, String> {
+    if path == "-" {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("cannot read the step definition from stdin: {}", e))?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))
+}
+
+/// Run one step at one sha, holding no plan state.
+///
+/// `db_flag` is whether the caller typed `--db`. It is refused rather than
+/// ignored: this command has no plan access by design, so a caller who named a
+/// plan store believes something about it that is not true, and silently doing
+/// the right thing would leave them believing it.
+fn run_ci_exec(
+    config: &forge_core::config::Config,
+    args: &CiExecArgs,
+    db_flag: bool,
+    now: u64,
+) -> CommandOutcome {
+    if db_flag {
+        eprintln!(
+            "ci-exec takes no --db: it is given a sha, a step and an image, and reads no plan. \
+             Drop the flag; if you meant to record the result against a feature, that is \
+             `fctl run-ci <id>`."
+        );
+        return CommandOutcome::refused();
+    }
+    if args.slots == 0 {
+        eprintln!("--slots 0 means this node runs nothing; pass at least 1.");
+        return CommandOutcome::refused();
+    }
+
+    let definition = match read_step_definition(&args.step) {
+        Ok(text) => text,
+        Err(why) => {
+            eprintln!("{}", why);
+            return CommandOutcome::refused();
+        }
+    };
+    let step = match forge_ci::exec::parse_step_yaml(&definition) {
+        Ok(step) => step,
+        Err(why) => {
+            eprintln!("{}", why);
+            return CommandOutcome::refused();
+        }
+    };
+
+    let node_root = forge_ci::log::node_root(config);
+    let repo = args
+        .repo
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let log_root = args
+        .log_root
+        .clone()
+        .unwrap_or_else(|| forge_ci::log::log_root(config));
+    let work_root = args
+        .work_root
+        .clone()
+        .unwrap_or_else(|| node_root.join("ci-exec"));
+    let slot_dir = args
+        .slot_dir
+        .clone()
+        .unwrap_or_else(|| node_root.join("slots"));
+
+    let request = forge_ci::exec::CiExec {
+        repo: &repo,
+        sha: &args.sha,
+        step: &step,
+        image: args.image.as_deref(),
+        log_root: &log_root,
+        work_root: &work_root,
+        slot_dir: &slot_dir,
+        slots: args.slots,
+        now,
+    };
+
+    match forge_ci::exec::ci_exec(&request) {
+        Ok(forge_ci::exec::CiExecResult::Busy { total }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "busy": true, "slots": total, "ran": false })
+                );
+            } else {
+                println!("ci-exec: busy {}/{} — nothing was run", total, total);
+            }
+            // 6 and not 1: the node checked, said no, and did nothing — no
+            // worktree, no log, no slot held. A dispatcher reads this as "ask
+            // another node", which is a normal branch and not an incident.
+            CommandOutcome::refused()
+        }
+        Ok(forge_ci::exec::CiExecResult::Ran(report)) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ran": true,
+                        "conclusion": report.conclusion_label(),
+                        "sha": args.sha,
+                        "step": step.id,
+                        "image": args.image,
+                        "exit_code": report.exit_code,
+                        "slot": report.slot,
+                        "duration_secs": report.duration_secs,
+                        "log": report.log.as_ref().map(|p| p.display().to_string()),
+                        "log_note": report.log_note,
+                        "cleaned_up": report.cleaned_up,
+                        "cleanup_note": report.cleanup_note,
+                        "outcome": report.outcome,
+                    })
+                );
+            } else {
+                println!(
+                    "ci-exec: conclusion={} step={} sha={} slot={} exit={} duration={}s{}{}{}",
+                    report.conclusion_label(),
+                    step.id,
+                    args.sha,
+                    report.slot,
+                    match report.exit_code {
+                        Some(code) => code.to_string(),
+                        None => "none".to_string(),
+                    },
+                    report.duration_secs,
+                    match &report.log {
+                        Some(path) => format!(" log={}", path.display()),
+                        None => String::new(),
+                    },
+                    match &report.log_note {
+                        Some(note) => format!(" ({})", note),
+                        None => String::new(),
+                    },
+                    match &report.cleanup_note {
+                        Some(note) => format!(" cleanup: {}", note),
+                        None => String::new(),
+                    },
+                );
+            }
+            // A step that ran answered the question it was asked, so a red
+            // conclusion is still exit 0 with the verdict on stdout — the same
+            // reading `run-ci` makes of a failing gate. See the table in
+            // `forge_core::exit`.
+            CommandOutcome::ok()
+        }
+        Err(why) => {
+            eprintln!("{}", why);
+            // The refusals this can carry — a prompt step handed to forgectl,
+            // a sha git does not have — are all "checked, and no", and none of
+            // them ran anything.
+            CommandOutcome::refused()
+        }
+    }
+}
+
 fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcome {
     let root = forge_ci::log::log_root(db.config());
     match command {
@@ -5597,6 +5873,42 @@ pub fn run() {
     // recovered, so it must not depend on that load having already succeeded.
     if let Commands::Import { path, force } = &cli.command {
         run_import(&resolve_db_path(&config), path.as_deref(), *force);
+        return;
+    }
+
+    // Answered before the store is located, and that is the whole feature:
+    // `ci-exec` is specified as `(sha, step, image) -> conclusion` with no plan
+    // access, so a node that has never held this project's plan can be
+    // dispatched to over ssh. Putting the arm here rather than in
+    // `execute_command` is what makes "reads no plan" a property of the code
+    // and not a promise in a doc comment.
+    if let Commands::CiExec {
+        sha,
+        step,
+        image,
+        repo,
+        slots,
+        log_root,
+        work_root,
+        slot_dir,
+        json,
+    } = &cli.command
+    {
+        let args = CiExecArgs {
+            sha: sha.clone(),
+            step: step.clone(),
+            image: image.clone(),
+            repo: repo.clone(),
+            slots: *slots,
+            log_root: log_root.clone(),
+            work_root: work_root.clone(),
+            slot_dir: slot_dir.clone(),
+            json: *json,
+        };
+        let outcome = run_ci_exec(&config, &args, cli.db.is_some(), now_secs());
+        if !outcome.succeeded() {
+            std::process::exit(outcome.exit_code());
+        }
         return;
     }
 

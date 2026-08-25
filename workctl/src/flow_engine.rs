@@ -14,8 +14,10 @@
 //! charged against the *root* execution) and an optional model-judged
 //! spin-check, not structural recursion limits.
 
+use forge_ci::exec::RunExecutor;
 use forge_core::exit::EXIT_FAILED;
-use forge_core::{Database, HaltReason, Spend};
+use forge_core::step::{StepExecutor, StepRequest};
+use forge_core::{Database, FlowStep, HaltReason, Spend};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -115,6 +117,60 @@ pub struct RunConfig {
     pub target: Option<TargetContext>,
 }
 
+/// The step `step_id` names, when it is a `run:` step.
+///
+/// `None` for a prompt step, which is what sends the loop down the vendor path.
+/// Read off the *registered* flow rather than the YAML, because that is the
+/// copy the execution is walking, and cloned because the loop needs `db`
+/// mutably a few lines later.
+fn run_step_at(db: &Database, flow_id: &str, step_id: &str) -> Option<FlowStep> {
+    let step = db
+        .flow_get(flow_id)?
+        .steps
+        .iter()
+        .find(|s| s.id == step_id)?;
+    match step.kind() {
+        forge_core::StepKind::Run => Some(step.clone()),
+        forge_core::StepKind::Prompt => None,
+    }
+}
+
+/// Record a run step's outcome and get it onto disk.
+///
+/// Separate from the vendor path's version of the same two calls because the
+/// two have different things to say when they fail: a run step cost no spend,
+/// so there is nothing in memory that has to survive an advance that did not
+/// happen, and nothing to save.
+fn advance_run_step(
+    db: &mut Database,
+    db_path: &Path,
+    exec_id: &str,
+    step_number: u32,
+    reply: &str,
+) -> Result<(), RunError> {
+    if let Err(e) = db.flow_advance(exec_id, reply) {
+        return Err(RunError::CouldNotAdvance(format!(
+            "[{}] could not advance: {}. A `run:` step's reply is its outcome object, so a step \
+             written `expect: text` cannot take one.",
+            exec_id, e
+        )));
+    }
+    if let Err(save) = db.save(db_path) {
+        return Err(RunError::NotSaved {
+            message: format!(
+                "[{}] step {} ran, but its result did not reach {}: {}. Re-running this \
+                 execution would run the step's commands a second time.",
+                exec_id,
+                step_number,
+                db_path.display(),
+                save
+            ),
+            code: db.last_save_outcome().failure_exit_code(),
+        });
+    }
+    Ok(())
+}
+
 /// Drive one execution (root or nested) to completion or halt.
 ///
 /// `root_exec_id` is whichever execution's budget/spend this run's vendor
@@ -188,6 +244,39 @@ fn run_flow_to_completion_at_depth(
             break;
         }
         steps += 1;
+
+        // A `run:` step is deterministic and needs no model, so it is answered
+        // here and the vendor below is never resolved for it. This is workctl's
+        // half of the boundary in `docs/architecture.md`: forgectl executes
+        // this kind and refuses the other, and workctl executes both by
+        // composing that same executor with the vendor call. `StepExecutor::
+        // execute` is what decides, so neither binary carries a second opinion
+        // about which kinds it runs.
+        if let Some(step) = run_step_at(db, &flow_id, &step_name) {
+            println!(
+                "\n=== [{}] step {}: {} (run) ===",
+                exec_id, steps, step_name
+            );
+            let outcome = RunExecutor
+                .execute(&StepRequest::new(&step).in_dir(cfg.cwd.as_deref()))
+                .map_err(RunError::Other)?;
+            let reply = serde_json::to_string(&outcome.value).map_err(|e| {
+                RunError::Other(format!(
+                    "[{}] step {}: its outcome would not serialise: {}",
+                    exec_id, step_name, e
+                ))
+            })?;
+            if cfg.verbose {
+                println!("--- outcome ---\n{}", reply);
+            } else {
+                println!("outcome: {}", crate::first_line(&reply, 100));
+            }
+            advance_run_step(db, db_path, exec_id, steps, &reply)?;
+            // Past the spin check on purpose: it spends a model call to judge
+            // whether an execution is progressing, and a step whose commands
+            // just ran and were recorded is not the case it exists to catch.
+            continue;
+        }
 
         let vendor_id = db
             .flow_get(&flow_id)

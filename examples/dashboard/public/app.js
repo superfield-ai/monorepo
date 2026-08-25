@@ -12,10 +12,60 @@ const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const DONE = (s) => s === "Merged" || s === "Wontfix";
 const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
 
+const CLAIM_LEASE_SECS = 14400; // 4 hours
+
+function getClaimState(f, nowSecs = Date.now() / 1000) {
+  if (!f) return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
+  const holder = f.claimed ?? f.claimed_by ?? null;
+  if (!holder) {
+    return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
+  }
+  const isDone = DONE(f.status) || Boolean(f.archived || f.archivedAt || f.archived_at);
+  if (isDone) {
+    return { kind: "released", holder, held: false, expired: false, reclaimable: true };
+  }
+  const claimedAt = f.claimedAt ?? f.claimed_at ?? 0;
+  const age = Math.max(0, Math.floor(nowSecs - claimedAt));
+  if (age < CLAIM_LEASE_SECS) {
+    return {
+      kind: "held",
+      holder,
+      held: true,
+      expired: false,
+      reclaimable: false,
+      secsHeld: age,
+      secsRemaining: Math.max(0, CLAIM_LEASE_SECS - age),
+    };
+  }
+  return {
+    kind: "expired",
+    holder,
+    held: false,
+    expired: true,
+    reclaimable: true,
+    secsHeld: age,
+    secsAgo: age - CLAIM_LEASE_SECS,
+  };
+}
+
+function formatDuration(secs) {
+  if (secs === undefined || secs === null || isNaN(secs)) return "";
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) {
+    const remS = s % 60;
+    return remS > 0 ? `${m}m ${remS}s` : `${m}m`;
+  }
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+}
+
 /* The state code, and the only thing allowed to pick a colour:
      done  green   — complete
-     prog  blue    — being worked right now
-     wait  filled  — unblocked and fully specced: an agent can start it today
+     prog  blue    — being worked right now (active unexpired claim)
+     wait  filled  — unblocked and fully specced: an agent can start it today (or reclaim expired claim)
      queue no colour — correctly waiting its turn behind the DAG. Nothing is
                        wrong with these and nobody needs to look at them.
      block orange  — an agent cannot start it, and no amount of upstream
@@ -27,11 +77,13 @@ const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress
    test plan — the loop says "read its criteria and test plan, then implement",
    and there is nothing to read. Writing them is a spec act, which the plan
    withholds from agents behind FORGECTL_CAPS=replan. */
-const SPECCED = (f) => f.criteria.length > 0 && f.testPlan.length > 0;
+const SPECCED = (f) => (f.criteria?.length ?? 0) > 0 && (f.testPlan?.length ?? 0) > 0;
 
-function stateOf(f) {
-  if (DONE(f.status)) return "done";
-  if (f.status === "InProgress") return "prog";
+function stateOf(f, nowSecs = Date.now() / 1000) {
+  if (!f) return "queue";
+  if (DONE(f.status) || f.archived || f.archivedAt) return "done";
+  const claim = getClaimState(f, nowSecs);
+  if (claim.held) return "prog";
   if (!SPECCED(f)) return "block";
   return f.ready ? "wait" : "queue";
 }
@@ -39,11 +91,11 @@ function stateOf(f) {
 /* A group shows the most advanced thing happening inside it, except that
    unspecced work outranks "queued": someone must write those specs whether or
    not the group's turn has come. */
-function groupStateOf(d, g) {
+function groupStateOf(d, g, nowSecs = Date.now() / 1000) {
   if (g.n && g.done === g.n) return "done";
   const kids = g.kids.map((k) => d.features[k]).filter(Boolean);
-  if (kids.some((f) => f.status === "InProgress")) return "prog";
-  if (kids.some((f) => !DONE(f.status) && !SPECCED(f))) return "block";
+  if (kids.some((f) => stateOf(f, nowSecs) === "prog")) return "prog";
+  if (kids.some((f) => !DONE(f.status) && !f.archived && !SPECCED(f))) return "block";
   if (kids.some((f) => f.ready)) return "wait";
   return "queue";
 }
@@ -99,9 +151,9 @@ let dagView = "groups";
    what an agent could start right now. Only fall back to everything when the
    plan has neither. A filter the reader picks themselves always wins. */
 function defaultFilter(d) {
-  const all = Object.values(d.features);
-  if (all.some((f) => stateOf(f) === "prog")) return "prog";
-  if (all.some((f) => stateOf(f) === "wait")) return "wait";
+  const active = Object.values(d.features).filter((f) => !f.archived);
+  if (active.some((f) => stateOf(f) === "prog")) return "prog";
+  if (active.some((f) => stateOf(f) === "wait")) return "wait";
   return "all";
 }
 let lastPush = 0;
@@ -127,11 +179,11 @@ function renderBanner(m) {
 
 function renderStats(d) {
   const m = d.meta;
-  const waiting = m.featuresTotal - m.featuresDone - d.readyOrder.length;
-  const all = Object.values(d.features);
-  const n = (st) => all.filter((f) => stateOf(f) === st).length;
+  const active = Object.values(d.features).filter((f) => !f.archived);
+  const n = (st) => active.filter((f) => stateOf(f) === st).length;
+  const archivedNote = m.featuresArchived ? ` · ${m.featuresArchived} archived` : "";
   const cards = [
-    ["done", `${m.featuresDone}<small>/${m.featuresTotal}</small>`, "complete", `${m.merged} merged · ${m.wontfix} won't fix`],
+    ["done", `${m.featuresDone}<small>/${m.featuresTotal}</small>`, "complete", `${m.merged} merged · ${m.wontfix} won't fix${archivedNote}`],
     ["prog", `${n("prog")}`, "in progress", "claimed and being worked"],
     ["wait", `${n("wait")}`, "ready for an agent", "unblocked and fully specced"],
     ["queue", `${n("queue")}`, "queued", "waiting their turn in the DAG"],
@@ -144,13 +196,22 @@ function renderStats(d) {
 
 function renderRail(d) {
   setHTML($("rail"), d.groups
+    .filter((g) => !g.archived)
     .map(
       (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
       <div class="ticks">${g.kids
         .map((k) => {
           const f = d.features[k];
-          return `<button class="tick st-${stateOf(f)}${f.status === "Wontfix" ? " wontfix" : ""}" data-open="${esc(k)}"
-            title="${esc(k)} — ${LABEL[f.status]} — open detail"></button>`;
+          if (!f) return "";
+          const claim = getClaimState(f);
+          const st = stateOf(f);
+          const claimTitle = claim.held
+            ? ` · held by ${claim.holder} (${formatDuration(claim.secsRemaining)} left)`
+            : claim.expired
+              ? ` · claim by ${claim.holder} expired (reclaimable)`
+              : "";
+          return `<button class="tick st-${st}${f.status === "Wontfix" ? " wontfix" : ""}" data-open="${esc(k)}"
+            title="${esc(k)} — ${LABEL[f.status] || f.status}${claimTitle} — open detail"></button>`;
         })
         .join("")}</div>
       <div class="cl">${esc(shortName(g))}</div></div>`,
@@ -177,20 +238,31 @@ function closeDetail() {
 function paintDetail() {
   const f = data?.features[detailId];
   if (!f) return closeDetail();
-  const st = stateOf(f);
+  const claim = getClaimState(f);
+  const st = stateOf(f, claim);
   const g = data.groups.find((x) => x.id === f.group);
   // Calling a task "next up" while somebody is working it is the same
   // confusion the activity panel exists to remove.
   const isNext = data.next?.id === f.id && st !== "prog";
   const ci = f.ci;
 
+  const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
+
+  let claimPill = "";
+  if (claim.held) {
+    claimPill = `<span class="pill st-prog">claimed: ${esc(claim.holder)} (${formatDuration(claim.secsRemaining)} left)</span>`;
+  } else if (claim.expired) {
+    claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)">reclaimable (${esc(claim.holder)} lease expired)</span>`;
+  }
+
   setText($("detail-title"), f.id);
   setHTML($("detail-pills"), [
-    `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>`,
+    `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>`,
+    claimPill,
     isNext ? '<span class="pill st-wait">next pick</span>' : "",
     f.bumped ? '<span class="pill bump">bumped</span>' : "",
     f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : "",
-  ].join(" "));
+  ].filter(Boolean).join(" "));
 
   const cell = (k, v) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`;
   const codes = (xs) => (xs.length ? xs.map((x) => `<code>${esc(x)}</code>`).join("") : "—");
@@ -202,6 +274,15 @@ function paintDetail() {
         ciState(ci) === "done" ? "passed" : ci.stale ? "stale" : "failed"
       }</span> · ${ci.passed} passed${ci.failed ? ` / ${ci.failed} failed` : ""} · ${esc((ci.headSha ?? "").slice(0, 7))}`;
 
+  let claimCell = "unclaimed";
+  if (claim.held) {
+    claimCell = `<span style="color:var(--s-prog);font-weight:600">${esc(claim.holder)}</span> · held ${formatDuration(claim.secsHeld)} · <span style="color:var(--ink-2)">${formatDuration(claim.secsRemaining)} remaining</span>`;
+  } else if (claim.expired) {
+    claimCell = `<span style="color:var(--s-block);font-weight:600">expired (${esc(claim.holder)})</span> · lease expired ${formatDuration(claim.secsAgo)} ago · <span style="color:var(--s-done)">free to reclaim</span>`;
+  } else if (claim.kind === "released") {
+    claimCell = `released (${esc(claim.holder)})`;
+  }
+
   setHTML($("detail-body"), `
     <p class="problem">${esc(f.problem)}</p>
     <div class="dgrid">
@@ -212,7 +293,9 @@ function paintDetail() {
       ${cell("CI", ciCell)}
       ${cell("Review", esc(String(ci.review).toLowerCase()))}
       ${cell("Mergeable", ci.mergeable ? "yes" : "no")}
-      ${f.claimed ? cell("Claimed by", esc(f.claimed)) : ""}
+      ${cell("Claim", claimCell)}
+      ${f.doneAt ? cell("Completed", sinceText(f.doneAt)) : ""}
+      ${f.archivedAt ? cell("Archived", sinceText(f.archivedAt)) : ""}
       ${f.rank !== null && f.rank !== undefined ? cell("Pick order", `#${f.rank + 1}`) : ""}
       ${isNext && data.next.pos ? cell("Position", `${data.next.pos} of ${data.next.posOf} in group`) : ""}
     </div>
@@ -221,6 +304,11 @@ function paintDetail() {
         ? `<div class="dsec"><h4>Needs a human</h4><div class="note-body">No acceptance criteria and no
              test plan, so there is nothing for an agent to build against or verify. Writing them is a spec
              act, which the plan withholds behind <code>FORGECTL_CAPS=replan</code>.</div></div>`
+        : ""
+    }
+    ${
+      claim.expired
+        ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code>${esc(claim.holder)}</code>, but its 4-hour lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
         : ""
     }
     <div class="dsec"><h4>Touchpoints</h4><div class="note-body">${codes(f.touch)}</div></div>
@@ -236,17 +324,20 @@ function paintDetail() {
    single next pick only when there genuinely is none. */
 /* The row shape both the in-progress and recently-done sections use. */
 function taskRow(f, label, right) {
+  const claim = getClaimState(f);
+  const st = stateOf(f, claim);
+  const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
   return `<button class="actrow" data-open="${esc(f.id)}">
       <span class="lbl">${esc(label)}</span>
       <span class="who">${esc(f.id)}</span>
-      <span class="pill st-${stateOf(f)}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>
+      <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
       <span class="why">${esc(right)}</span>
     </button>`;
 }
 
 function renderActivity(d) {
-  const row = (f, label) =>
-    taskRow(f, label, `risk ${f.risk}${f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""} — open detail`);
+  const row = (f, label, right) =>
+    taskRow(f, label, right ?? `risk ${f.risk}${f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""} — open detail`);
 
   const running = Object.values(d.features)
     .filter((f) => stateOf(f) === "prog")
@@ -262,10 +353,35 @@ function renderActivity(d) {
       : next
         ? `next unclaimed pick is ${esc(next.id)}`
         : "");
-    setHTML($("act-list"), running.map((f) => row(f, f.claimed || "unclaimed")).join(""));
+    setHTML($("act-list"), running.map((f) => {
+      const claim = getClaimState(f);
+      const worker = claim.holder || f.claimed || "claimed";
+      const timeInfo = claim.secsRemaining !== undefined
+        ? `${formatDuration(claim.secsHeld)} elapsed · ${formatDuration(claim.secsRemaining)} left`
+        : `${formatDuration(claim.secsHeld)} elapsed`;
+      const right = `${timeInfo} · risk ${f.risk}${f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""} — open detail`;
+      return row(f, worker, right);
+    }).join(""));
     $("activity").style.display = "";
     return;
   }
+
+  if (next) {
+    const nextClaim = getClaimState(next);
+    setText($("act-title"), "Next up");
+    const expiredNote = nextClaim.expired
+      ? `nothing in progress · claim on ${esc(next.id)} expired (${esc(nextClaim.holder)}) — reclaimable`
+      : "nothing is in progress";
+    setText($("act-note"), expiredNote);
+    const right = nextClaim.expired
+      ? `reclaimable (expired ${formatDuration(nextClaim.secsAgo)} ago) · risk ${next.risk} — open detail`
+      : `risk ${next.risk} — open detail`;
+    setHTML($("act-list"), row(next, "next pick", right));
+    $("activity").style.display = "";
+    return;
+  }
+  $("activity").style.display = "none";
+}
 
   if (next) {
     setText($("act-title"), "Next up");
@@ -606,9 +722,21 @@ function renderCi(d) {
 
 function featureRow(d, id) {
   const f = d.features[id];
+  if (!f) return "";
+  const claim = getClaimState(f);
   const done = DONE(f.status) ? 1 : 0;
-  const st = stateOf(f);
+  const st = stateOf(f, claim);
   const changed = prev && prev.features[id] && prev.features[id].status !== f.status;
+
+  let claimPill = "";
+  if (claim.held) {
+    claimPill = `<span class="pill st-prog" title="Held by ${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left of 4h lease">${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left</span>`;
+  } else if (claim.expired) {
+    claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)" title="Claim by ${esc(claim.holder)} expired ${formatDuration(claim.secsAgo)} ago — reclaimable">reclaimable (${esc(claim.holder)})</span>`;
+  }
+
+  const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
+
   return `<div class="frow${changed ? " flash" : ""}" role="button" tabindex="0"
      data-id="${esc(id)}" data-state="${st}" data-done="${done}" data-risk="${f.risk}">
     <div class="gly st-${st}">${GLYPH[st]}</div>
@@ -616,7 +744,8 @@ function featureRow(d, id) {
       <div class="ftop">
         <span class="fname">${esc(id)}</span>
         ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in fctl's pick order">#${f.rank + 1}</span>` : ""}
-        <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${LABEL[f.status]}</span>
+        <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
+        ${claimPill}
         ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
         ${f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : ""}
       </div>
@@ -628,6 +757,7 @@ function featureRow(d, id) {
 
 function renderGroups(d) {
   setHTML($("groups"), d.groups
+    .filter((g) => !g.archived)
     .map((g) => {
       const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
       const gst = groupStateOf(d, g);
@@ -662,10 +792,10 @@ const TESTS = {
 };
 
 function renderFilters(d) {
-  const all = Object.values(d.features);
-  const n = (st) => all.filter((f) => stateOf(f) === st).length;
+  const active = Object.values(d.features).filter((f) => !f.archived);
+  const n = (st) => active.filter((f) => stateOf(f) === st).length;
   const counts = {
-    all: all.length,
+    all: active.length,
     done: n("done"),
     prog: n("prog"),
     wait: n("wait"),
@@ -708,7 +838,8 @@ function render(next) {
   renderFilters(data);
   renderGroups(data);
   applyFilter();
-  setText($("foot-left"), `${data.meta.featuresTotal} features · ${data.meta.groupsTotal} groups`);
+  const archivedFoot = data.meta.featuresArchived ? ` (${data.meta.featuresArchived} archived)` : "";
+  setText($("foot-left"), `${data.meta.featuresTotal} features${archivedFoot} · ${data.meta.groupsTotal} groups`);
   setText($("foot-right"), `live from fctl export · forgectl ${data.meta.version} (${data.meta.commit})`);
 }
 

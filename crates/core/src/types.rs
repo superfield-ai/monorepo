@@ -298,6 +298,36 @@ pub struct SelectRecord {
 
 // --- Flow control types ---
 
+/// What a step *does*, which is what decides who is allowed to execute it.
+///
+/// Never stored as a field of its own: [`FlowStep::kind`] reads it back off the
+/// step, so the kind and the keys can never disagree. The YAML keys are
+/// reconciled once, in `forge_flow::parse::step_action`, which is the only
+/// place a step carrying both of them is refused; after that the kind is
+/// wherever `run` is non-empty. `kind` itself is two lines and exists twice,
+/// once on this struct and once on `forge_flow::FlowStep`, because they are two
+/// structs — the rule is copied, not the decision.
+///
+/// Two kinds and not the three `docs/technical/statemachine-dsl-unification.md`
+/// names: `flow:` (a step that nest-runs another flow) is not implemented
+/// here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepKind {
+    #[serde(rename = "prompt")]
+    Prompt,
+    #[serde(rename = "run")]
+    Run,
+}
+
+impl std::fmt::Display for StepKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StepKind::Prompt => "prompt",
+            StepKind::Run => "run",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowStep {
     pub id: String,
@@ -315,6 +345,30 @@ pub struct FlowStep {
     /// load unchanged.
     #[serde(default, rename = "if")]
     pub if_condition: Option<String>,
+    /// The shell commands of a `run:` step, in order, executed sequentially
+    /// and fail-fast. Empty for a `prompt:` step, and that emptiness is what
+    /// [`FlowStep::kind`] reads.
+    ///
+    /// `#[serde(default)]` for the same reason `if_condition` has it: every
+    /// step record written before run steps existed is a prompt step, and an
+    /// absent list is exactly what one looks like.
+    #[serde(default)]
+    pub run: Vec<String>,
+}
+
+impl FlowStep {
+    /// Which kind of step this is, read off the keys rather than stored.
+    ///
+    /// A step with commands is a run step; anything else is a prompt step.
+    /// The two-keys-at-once case never reaches here — `forge_flow::parse`
+    /// refuses it at the file surface.
+    pub fn kind(&self) -> StepKind {
+        if self.run.is_empty() {
+            StepKind::Prompt
+        } else {
+            StepKind::Run
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -421,6 +475,30 @@ impl StepOutcome {
     /// A text reply, as the object conditions see: `{"text": "…"}`.
     pub fn text(response: &str) -> Self {
         StepOutcome::success(serde_json::json!({ "text": response }))
+    }
+
+    /// The outcome of a `run` step, whose conclusion is the command's exit
+    /// status and not the mere fact that something came back.
+    ///
+    /// This is the one place the two levels come apart for a deterministic
+    /// step: `{"success": false}` is a step that *completed* and *failed*, so
+    /// `failure()` sees it and `if:` can route on it. A value with no
+    /// `success` field is read as a failure rather than as a success, because
+    /// the only way to get one is for the executor not to have finished
+    /// saying what happened.
+    pub fn run(value: serde_json::Value) -> Self {
+        let succeeded = value
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        StepOutcome {
+            value,
+            conclusion: if succeeded {
+                StepConclusion::Success
+            } else {
+                StepConclusion::Failure
+            },
+        }
     }
 }
 

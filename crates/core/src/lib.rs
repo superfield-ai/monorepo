@@ -5,12 +5,14 @@ mod db;
 pub mod exit;
 mod model;
 pub mod plan;
+pub mod step;
 mod types;
 
 pub use conditions::*;
 pub use dag::*;
 pub use db::*;
 pub use model::*;
+pub use step::{StepExecutor, StepRequest};
 pub use types::*;
 
 // --- Build identity ---

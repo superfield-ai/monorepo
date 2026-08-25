@@ -184,12 +184,23 @@ Kept because a boundary nobody wrote down cannot be noticed to be missing —
 which is exactly how "the sandbox confines agents, and nothing confines CI"
 survived in a codebase whose docs describe confinement at length.
 
-- **It does not confine the CI command.** `run_ci` is `sh -c` on the host. The
-  sandbox is workctl's, and it wraps the agent that writes code, not the
-  command that judges it. Adopted to change; see above.
+- **It does not confine the CI command.** Still `sh -c` on the host, and now
+  one indirection further away: `run_ci` desugars its `ci_command` into a
+  one-step `run:` flow, and `forge_ci::exec::run_commands` is the single call
+  that spawns it. `fctl ci-exec` reaches the same call. So there is exactly one
+  place a container has to be wrapped around, which is what
+  `ci-runs-unconfined` is for. The sandbox is workctl's, and it wraps the agent
+  that writes code, not the command that judges it. Adopted to change; see
+  above.
 - **It does not know an LLM exists.** Prompts, vendors, flows and model routing
   are workctl's, one layer up. A change that teaches forgectl about an agent is
-  in the wrong crate.
+  in the wrong crate. Since `run:` steps landed, the thing that *holds* this is
+  code rather than a dependency list: `forgectl` links `forge-flow`
+  transitively (through `forge-ci`, which parses a step definition), so "it
+  does not depend on the flow crate" stopped being the boundary.
+  `forge_ci::exec::RunExecutor::supports` is the boundary — it runs `run` steps
+  and refuses `prompt` steps by name. It still links no `forge-agent` and no
+  vendor code at all (`cargo tree -p forgectl | grep forge-agent` is empty).
 - **It does not read your CI command's output for structure.** Exit code 0 is
   green and that is all. Parsing counts out of arbitrary output would mean
   hardcoding pytest/cargo assumptions, which is what making CI a user command
