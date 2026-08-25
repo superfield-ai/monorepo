@@ -7,7 +7,15 @@
  *   bun test examples/dashboard
  */
 import { expect, test, describe } from "bun:test";
-import { dedupeCiFailures, normalizeCiLine, parseTestTotals, classify } from "./ci.ts";
+import {
+  dedupeCiFailures,
+  normalizeCiLine,
+  parseTestTotals,
+  classify,
+  getClaimState,
+  formatDuration,
+  CLAIM_LEASE_SECS,
+} from "./ci.ts";
 
 const runA = `   Compiling forge-core v0.1.0 (/drive2/home/lucas/superfield/ctl/crates/core)
 warning: unused variable: \`ctx\`
@@ -112,5 +120,146 @@ describe("parseTestTotals", () => {
   });
   test("no test output is all zeroes", () => {
     expect(parseTestTotals("Compiling only")).toEqual({ suites: 0, passed: 0, failed: 0, ignored: 0 });
+  });
+});
+
+describe("getClaimState", () => {
+  const now = 1_700_000_000;
+
+  test("unclaimed feature when claimed_by is absent", () => {
+    const res = getClaimState({ status: "Specced" }, now);
+    expect(res).toEqual({
+      kind: "unclaimed",
+      holder: null,
+      held: false,
+      expired: false,
+      reclaimable: true,
+    });
+  });
+
+  test("unclaimed feature when claimed_by is null or empty", () => {
+    const res = getClaimState({ claimed_by: null, claimed_at: now - 100 }, now);
+    expect(res.kind).toBe("unclaimed");
+    expect(res.held).toBe(false);
+    expect(res.reclaimable).toBe(true);
+  });
+
+  test("active claim within 4h lease (14400s)", () => {
+    const claimedAt = now - 1800; // 30 minutes ago
+    const res = getClaimState({ claimed_by: "agent-1", claimed_at: claimedAt }, now);
+    expect(res).toEqual({
+      kind: "held",
+      holder: "agent-1",
+      held: true,
+      expired: false,
+      reclaimable: false,
+      secsHeld: 1800,
+      secsRemaining: 12600,
+    });
+  });
+
+  test("active claim at boundary just before 4h lease expires", () => {
+    const claimedAt = now - (CLAIM_LEASE_SECS - 1);
+    const res = getClaimState({ claimed: "agent-2", claimedAt }, now);
+    expect(res.kind).toBe("held");
+    expect(res.held).toBe(true);
+    expect(res.expired).toBe(false);
+    expect(res.reclaimable).toBe(false);
+    expect(res.secsHeld).toBe(14399);
+    expect(res.secsRemaining).toBe(1);
+  });
+
+  test("expired claim exactly at 4h lease (14400s)", () => {
+    const claimedAt = now - CLAIM_LEASE_SECS;
+    const res = getClaimState({ claimed_by: "agent-1", claimed_at: claimedAt }, now);
+    expect(res).toEqual({
+      kind: "expired",
+      holder: "agent-1",
+      held: false,
+      expired: true,
+      reclaimable: true,
+      secsHeld: 14400,
+      secsAgo: 0,
+    });
+  });
+
+  test("expired claim well past 4h lease is reclaimable", () => {
+    const claimedAt = now - 18000; // 5 hours ago (1 hour expired)
+    const res = getClaimState({ claimed_by: "worker-3", claimed_at: claimedAt }, now);
+    expect(res).toEqual({
+      kind: "expired",
+      holder: "worker-3",
+      held: false,
+      expired: true,
+      reclaimable: true,
+      secsHeld: 18000,
+      secsAgo: 3600,
+    });
+  });
+
+  test("missing claimed_at defaults to 0 and counts as expired", () => {
+    const res = getClaimState({ claimed_by: "legacy-worker" }, now);
+    expect(res.kind).toBe("expired");
+    expect(res.held).toBe(false);
+    expect(res.expired).toBe(true);
+    expect(res.reclaimable).toBe(true);
+    expect(res.secsHeld).toBe(now);
+  });
+
+  test("completed feature (Merged) treats claim as released", () => {
+    const res = getClaimState(
+      { status: "Merged", claimed_by: "agent-1", claimed_at: now - 500 },
+      now,
+    );
+    expect(res).toEqual({
+      kind: "released",
+      holder: "agent-1",
+      held: false,
+      expired: false,
+      reclaimable: true,
+    });
+  });
+
+  test("completed feature (Wontfix) treats claim as released", () => {
+    const res = getClaimState(
+      { status: "Wontfix", claimed_by: "agent-2", claimed_at: now - 200 },
+      now,
+    );
+    expect(res.kind).toBe("released");
+    expect(res.held).toBe(false);
+    expect(res.reclaimable).toBe(true);
+  });
+
+  test("archived feature treats claim as released", () => {
+    const res = getClaimState(
+      { status: "Proposed", archived_at: now - 1000, claimed_by: "agent-3", claimed_at: now - 200 },
+      now,
+    );
+    expect(res.kind).toBe("released");
+    expect(res.held).toBe(false);
+    expect(res.reclaimable).toBe(true);
+  });
+});
+
+describe("formatDuration", () => {
+  test("formats seconds", () => {
+    expect(formatDuration(45)).toBe("45s");
+    expect(formatDuration(0)).toBe("0s");
+  });
+
+  test("formats minutes and seconds", () => {
+    expect(formatDuration(120)).toBe("2m");
+    expect(formatDuration(150)).toBe("2m 30s");
+  });
+
+  test("formats hours and minutes", () => {
+    expect(formatDuration(3600)).toBe("1h");
+    expect(formatDuration(5400)).toBe("1h 30m");
+    expect(formatDuration(14400)).toBe("4h");
+  });
+
+  test("handles empty or invalid inputs", () => {
+    expect(formatDuration(undefined)).toBe("");
+    expect(formatDuration(null)).toBe("");
   });
 });

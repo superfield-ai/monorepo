@@ -5,6 +5,14 @@ pub struct CmdResult {
     pub exit_ok: bool,
     pub stdout: String,
     pub stderr: String,
+    /// The process's exit status, when it had one.
+    ///
+    /// `None` covers the two cases where no status exists to report: the
+    /// command never started or could not be waited on, and the process was
+    /// killed by a signal (`ExitStatus::code` answers `None` there). A run
+    /// step's outcome carries this through, so "exited 1" and "was killed"
+    /// stay distinguishable instead of both becoming a bare `false`.
+    pub code: Option<i32>,
 }
 
 pub fn run(cmd: &str, args: &[&str]) -> CmdResult {
@@ -63,6 +71,7 @@ pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
                 exit_ok: false,
                 stdout: String::new(),
                 stderr: format!("failed to run {} {}: {}", cmd, args.join(" "), e),
+                code: None,
             };
         }
     };
@@ -85,6 +94,7 @@ pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
                 exit_ok: false,
                 stdout: String::new(),
                 stderr: format!("failed to wait for {} {}: {}", cmd, args.join(" "), e),
+                code: None,
             };
         }
     };
@@ -97,7 +107,33 @@ pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
         stderr: err_thread
             .map(|t| t.join().unwrap_or_default())
             .unwrap_or_default(),
+        code: status.code(),
     }
+}
+
+/// Check out `sha` into a new detached worktree at `path`, from the
+/// repository at `repo`.
+///
+/// Detached and not on a branch because the caller is CI: it is judging one
+/// commit, it must not move anybody's branch, and git refuses to check out a
+/// branch that is already in another worktree — which is exactly the case for
+/// a feature being worked on right now.
+pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdResult {
+    run_in(
+        "git",
+        &["worktree", "add", "--detach", path, sha],
+        Some(repo),
+    )
+}
+
+/// Remove a worktree of the repository at `repo`.
+pub fn git_worktree_remove_in(repo: &str, path: &str) -> bool {
+    run_in("git", &["worktree", "remove", "--force", path], Some(repo)).exit_ok
+}
+
+/// Drop the administrative records of worktrees whose directories are gone.
+pub fn git_worktree_prune_in(repo: &str) {
+    let _ = run_in("git", &["worktree", "prune"], Some(repo));
 }
 
 pub fn git_branch_exists(branch: &str) -> bool {
