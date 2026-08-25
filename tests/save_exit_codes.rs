@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 /// Exit code for a save that was refused: somebody else got there first, or
 /// the checkout was restored underneath the command. Re-running is the fix.
 /// Defined by `forge_core::plan::EXIT_SAVE_REFUSED`, and repeated here as a
@@ -51,6 +53,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -182,6 +185,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
         .arg(&store)
         .args(["add-feature", "a", "a problem", "feature/a"])
         .env("FORGECTL_CAPS", "")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable");
     assert_eq!(
@@ -200,6 +204,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
         .arg(&store)
         .args(["show-capabilities"])
         .env("FORGECTL_CAPS", "not-a-capability")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable");
     assert_eq!(
@@ -252,6 +257,7 @@ fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
                 .args(["set-handoff", "x", value])
                 .env_remove("FORGECTL_CAPS")
                 .env_remove("FORGECTL_AGENT")
+                .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -340,6 +346,7 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
         .arg(&store)
         .arg("shell")
         .env_remove("FORGECTL_CAPS")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

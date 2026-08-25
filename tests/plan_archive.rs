@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("forgectl-plan-archive-{}", name));
     let _ = std::fs::remove_dir_all(&root);
@@ -49,6 +51,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -75,6 +78,7 @@ fn fctl_replan(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("FORGECTL_CAPS", "spec,plan,replan")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -766,6 +770,7 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
         .args(["ensure-worktree", "dropped"])
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable");
     let said = String::from_utf8_lossy(&out.stdout);

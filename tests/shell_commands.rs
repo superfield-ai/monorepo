@@ -71,6 +71,7 @@ fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
         .env("FORGECTL_STATE_DIR", state_dir(store))
+        .env("FORGECTL_NODE_KEY_PATH", node_key_path(store))
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -94,6 +95,20 @@ fn state_dir(store: &Path) -> PathBuf {
         .join("state")
 }
 
+/// Where this test's node key goes, for exactly the reason `state_dir` exists.
+///
+/// `node init` is one of the lines the sweep types, and it generates an
+/// Ed25519 keypair at `node_key_path` — which defaults to the operator's own
+/// `~/.config/forgectl/node.key`. Left alone, running `cargo test` would mint
+/// this machine's node identity as a side effect of a test sweep, and every
+/// plan commit afterwards would be signed by a key nobody chose to make.
+fn node_key_path(store: &Path) -> PathBuf {
+    store
+        .parent()
+        .expect("the store always sits inside the scratch root")
+        .join("node.key")
+}
+
 /// Feed `script` to an `fctl shell` standing in `dir`, and hand back what the
 /// whole session did — including its exit status, which is how a panic shows
 /// up out here at all.
@@ -108,6 +123,7 @@ fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
         .env("FORGECTL_STATE_DIR", state_dir(store))
+        .env("FORGECTL_NODE_KEY_PATH", node_key_path(store))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

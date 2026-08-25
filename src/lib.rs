@@ -72,10 +72,27 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// Stand-in caller identity when `$FORGECTL_AGENT` is unset. Same term the
-/// capability-refusal message already uses for this case, kept consistent
-/// rather than inventing a second name for the same situation.
-const UNIDENTIFIED_CALLER: &str = "unidentified";
+/// The identity a command acts under, given whatever `run` resolved.
+///
+/// `run` resolves one for every real invocation — `caller_identity`, whose
+/// `id` it hands on as `Some(..)` to `execute_command` and `run_shell` alike —
+/// so nothing that reaches a terminal arrives here with `None`. The `None` arm
+/// is for the unit tests below, which call `execute_command` directly; it is
+/// here so that they cannot each answer "no identity" differently from the way
+/// the binary does.
+///
+/// What an absent identity resolves to is this process's own generated name and
+/// never a shared literal, which is §7's point: the old `unidentified` fallback
+/// made every anonymous caller one caller, so a second session was handed the
+/// feature the first had claimed and the lease check was defeated without
+/// anybody having done anything wrong. A per-process name cannot collide with
+/// another process's.
+fn caller_of(agent: Option<&str>) -> &str {
+    match agent {
+        Some(id) => id,
+        None => forge_core::node::process_generated_name(),
+    }
+}
 
 /// Record `caller` as holding `feature_id`, refreshing the lease. Advances
 /// status to `in-progress` only if the feature hasn't started yet —
@@ -133,6 +150,19 @@ fn print_claim_taken(id: &str, caller: &str, displaced: Option<ClaimState>) {
 /// the state rather than defaulted, so there is no arm in which this prints a
 /// duration it has not actually computed: `0s left` and `4h left` call for
 /// opposite decisions from the operator reading them.
+/// True when an agent id's name half is a generated nonce rather than
+/// something a person or config chose — the `anon-` prefix
+/// `node::caller_identity` mints for a caller that named itself nothing.
+/// Checked on the name half only, via `rsplit` on the separator, so it reads
+/// both the keyed form (`<node-id>/anon-…`) and the no-key form (`anon-…`)
+/// the same way; grepped from `node::GENERATED_NAME_PREFIX` rather than
+/// spelled out here a second time.
+fn is_generated_name(id: &str) -> bool {
+    id.rsplit(forge_core::node::AGENT_ID_SEPARATOR)
+        .next()
+        .is_some_and(|name| name.starts_with(forge_core::node::GENERATED_NAME_PREFIX))
+}
+
 fn print_live_claim(id: &str, state: &ClaimState) {
     if let (ClaimState::Held { by, secs_held }, Some(left)) = (state, state.secs_remaining()) {
         println!(
@@ -450,6 +480,16 @@ enum Commands {
     Ci {
         #[command(subcommand)]
         command: CiCommands,
+    },
+    /// This node's identity: the Ed25519 key whose fingerprint is the node id.
+    ///
+    /// A group for the same reason `ci` is one, and because §9 of the
+    /// multimaster design names more of it (`node pair | join | list |
+    /// remove`) than this ships: those are admission and discovery, and they
+    /// land with the roster.
+    Node {
+        #[command(subcommand)]
+        command: NodeCommands,
     },
     /// Run one CI step at one commit on this node, and say what it concluded.
     ///
@@ -804,6 +844,26 @@ enum CiCommands {
     },
 }
 
+/// The `fctl node` group: this node's key, and what is built on it.
+#[derive(Subcommand, Debug)]
+enum NodeCommands {
+    /// Generate this node's Ed25519 key if it does not have one, and print it.
+    ///
+    /// Idempotent: run twice, and the second run reads the first key back
+    /// rather than replacing the identity. Nothing else in forgectl creates a
+    /// key, and nothing requires one — a checkout that never runs this selects,
+    /// merges and saves as it always did, with the bare agent name in place of
+    /// `<node-id>/<agent-name>`. Claims are the one thing that did change, and
+    /// not because of the key: an unnamed caller is now one *process*, so it
+    /// cannot take a claim another unnamed process holds, nor give its own back
+    /// without `--force`. Running this early is what makes a later `node join` a
+    /// config change rather than a re-identify.
+    Init,
+    /// Print this node's id, its fingerprint, its public key, and what signs
+    /// with it.
+    Show,
+}
+
 // --- Capabilities ---
 //
 // Some commands re-wire the plan itself rather than record what happened to it.
@@ -1069,6 +1129,11 @@ capability_families! {
         // is exactly the "recording what actually happened to the disk" case
         // the ungated set is for.
         Ci,
+        // Generating this node's own key and printing it: neither reshapes the
+        // plan, and `node init` is the one command a caller holding no grant
+        // at all has to be able to run — it is what gives that caller an
+        // identity to be refused under.
+        Node,
         // Ungated because there is nothing for a capability to protect: it
         // never opens the plan store. The gate is checked before the store is
         // loaded and so before this command runs at all, which is the order
@@ -1289,9 +1354,15 @@ fn check_capability(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // Named without saying which layer named it. The agent id is
+    // `<node-id>/<agent-name>` (§7) and the name half can come from
+    // `$FORGECTL_AGENT`, from a global `agent_name:`, or from this process's
+    // generated nonce — this function is handed the resolved string and cannot
+    // tell those apart, so it does not claim to. `fctl show-capabilities`
+    // prints the same id, and `fctl node show` is where the layers are named.
     let caller = match agent {
-        Some(name) if !name.is_empty() => format!("agent '{}' (from $FORGECTL_AGENT)", name),
-        _ => "unidentified caller ($FORGECTL_AGENT unset)".to_string(),
+        Some(name) if !name.is_empty() => format!("agent '{}'", name),
+        _ => "a caller that supplied no identity".to_string(),
     };
     let grant_value = {
         let mut all: Vec<&str> = granted.iter().map(|c| c.as_str()).collect();
@@ -2545,8 +2616,11 @@ fn execute_command(
         }
 
         Commands::ShowReady => {
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
-            let ready = db.ready_features_for(Some(caller), now);
+            // Normalized through `caller_of`, as on trunk before this feature:
+            // the arm takes an `Option`, and a caller that supplied none must
+            // read its own claim the same way `tick` and `claim` do rather than
+            // seeing every live claim as somebody else's.
+            let ready = db.ready_features_for(Some(caller_of(agent)), now);
             if ready.is_empty() {
                 println!("No features ready to develop.");
             } else {
@@ -2565,7 +2639,8 @@ fn execute_command(
         }
 
         Commands::ShowPlan { json } => {
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            // Same normalization as `ShowReady` above, and for the same reason.
+            let caller = caller_of(agent);
             let ready = db.ready_ordered(Some(caller), now);
             let next = db.select_next(Some(caller), now);
             let trunk = db.effective_default_branch().to_string();
@@ -2962,6 +3037,8 @@ fn execute_command(
         }
 
         Commands::Ci { command } => run_ci_command(db, command, now),
+
+        Commands::Node { command } => run_node_command(db.config(), command),
 
         // Reachable only from `fctl shell`, where a store is already open —
         // `run()` answers this command before the store is loaded, which is
@@ -3379,7 +3456,7 @@ fn execute_command(
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
                 return CommandOutcome::refused();
             }
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let caller = caller_of(agent);
             let selected = db.select_next(Some(caller), now);
             match &selected {
                 Some(id) => {
@@ -3415,7 +3492,7 @@ fn execute_command(
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
                 return CommandOutcome::refused();
             }
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let caller = caller_of(agent);
             let selection = db.select_batch_with_skips(Some(caller), now, max_speculative);
             let batch = selection.picks;
             if batch.is_empty() {
@@ -3454,7 +3531,7 @@ fn execute_command(
         }
 
         Commands::Claim { id } => {
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let caller = caller_of(agent);
             // Read the record before judging it. An archived feature loads as
             // a stub whose status is hardcoded `merged`
             // (`Feature::archived_stub`), so refusing off the stub told the
@@ -3490,6 +3567,17 @@ fn execute_command(
                         "Refusing to claim it for {}. Wait for the lease to lapse, or have {} run `fctl release-claim {}`.",
                         caller, by, id
                     );
+                    // Both sides generated their own name: this is the shape a
+                    // single unnamed user hits running two commands in a row,
+                    // not necessarily two people. Say so, because `by` cannot
+                    // be told apart from "yourself, a minute ago" without a
+                    // name on at least one side.
+                    if is_generated_name(caller) && is_generated_name(by) {
+                        println!(
+                            "  Both ids are generated names, unique to a process rather than a person: if {} is you a moment ago, set FORGECTL_AGENT (or a global agent_name) so this doesn't recur.",
+                            by
+                        );
+                    }
                     return CommandOutcome::refused();
                 }
             }
@@ -3499,7 +3587,7 @@ fn execute_command(
         }
 
         Commands::ReleaseClaim { id, force } => {
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            let caller = caller_of(agent);
             // Same reason as `claim` above: the closing line names the
             // feature's status, and a stub's status is a placeholder rather
             // than a fact. Doing it here also means a record too damaged to
@@ -3533,6 +3621,19 @@ fn execute_command(
                         "Refusing: {} is not the holder. Releasing a live claim out from under the session holding it is how two agents end up in one feature; re-run with --force only if you know that session is gone.",
                         caller
                     );
+                    // Same shape as the claim refusal above: a lone unnamed
+                    // caller cannot release its own earlier claim, because
+                    // each process minted a distinct `anon-…` name. `by` here
+                    // is that earlier claim's holder, so if `by` was this same
+                    // caller a moment ago, `--force` is not a workaround for a
+                    // stuck peer — it is the ordinary way an unnamed user gets
+                    // their own claim back.
+                    if is_generated_name(caller) && is_generated_name(by) {
+                        println!(
+                            "  Both ids are generated names, unique to a process rather than a person: if {} is you a moment ago, --force is expected here, and setting FORGECTL_AGENT (or a global agent_name) avoids needing it next time.",
+                            by
+                        );
+                    }
                     return CommandOutcome::refused();
                 }
                 _ => {}
@@ -4098,12 +4199,14 @@ fn execute_command(
                 }
             }
 
-            // Phase 3: Select — primary + speculative. Normalized the same way
-            // select-next/select-batch/show-ready are: an unset $FORGECTL_AGENT
-            // must resolve to the same "unidentified" caller everywhere, or a
-            // feature claimed via `select-next --claim` with no agent set reads
-            // here as held by someone else instead of the same caller resuming.
-            let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
+            // Phase 3: Select — primary + speculative. Through `caller_of`,
+            // which is also what the `SelectNext`, `SelectBatch`, `Claim`,
+            // `ReleaseClaim`, `ShowReady` and `ShowPlan` arms above call — grep
+            // `caller_of(` for the list. An absent identity has to resolve to
+            // the same string in all seven, or a feature claimed via
+            // `select-next --claim` reads here as held by someone else instead
+            // of the same caller resuming.
+            let caller = caller_of(agent);
             let selection = db.select_batch_with_skips(Some(caller), now, 2);
             let batch = selection.picks;
             if batch.is_empty() {
@@ -4833,8 +4936,128 @@ fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> 
     })
 }
 
-/// The `fctl ci` group. Returns `false` in both arms: neither touches the
-/// plan, so there is nothing for the caller to save.
+/// Answer `fctl node init` and `fctl node show`.
+///
+/// Takes the resolved configuration rather than the `Database` because none of
+/// this is in the plan: `node_key_path`, `node_label` and `agent_name` are
+/// global-config keys (§4), and the key itself is a file beside them.
+///
+/// So no arm returns a dirty outcome, `init` included. `init` writes a key
+/// file, and a dirty outcome is what makes `run` call `db.save` — which would
+/// commit the plan, and bootstrap a plan store where there was none, on a
+/// command whose whole effect is one file in `~/.config`.
+///
+/// Nothing here contacts a peer. `node pair`/`node join` are §7's other half.
+fn run_node_command(config: &forge_core::config::Config, command: NodeCommands) -> CommandOutcome {
+    use forge_core::node;
+    let key_path = config.node_key_path.value.clone();
+    match command {
+        NodeCommands::Init => match node::create(&key_path, &init_comment(config)) {
+            Ok((identity, node::Created::Generated)) => {
+                println!(
+                    "Generated this node's key at {}",
+                    identity.key_path.display()
+                );
+                print_node_identity(config, &identity);
+                CommandOutcome::ok()
+            }
+            Ok((identity, node::Created::AlreadyThere)) => {
+                // Exit 0 and not a refusal: a second `node init` asked for a
+                // key to exist and one does. An agent that runs it at the top
+                // of every session must not read that as a failure.
+                println!(
+                    "This node already has a key at {} \u{2014} keeping it.",
+                    identity.key_path.display()
+                );
+                print_node_identity(config, &identity);
+                CommandOutcome::ok()
+            }
+            Err(why) => {
+                eprintln!("Error: {}", why);
+                CommandOutcome::failed()
+            }
+        },
+
+        NodeCommands::Show => match node::load(&key_path) {
+            Ok(Some(identity)) => {
+                print_node_identity(config, &identity);
+                CommandOutcome::ok()
+            }
+            // Not a refusal either, and this is criterion 4's shape: having no
+            // node key is the ordinary state of single-player, so the command
+            // that reports it answers rather than complains.
+            Ok(None) => {
+                println!("This node has no key at {}.", key_path.display());
+                println!(
+                    "Nothing needs one: claims, selection and merges work without it, and an \
+                     unnamed caller gets a per-process agent name rather than a shared one."
+                );
+                println!("Run `fctl node init` to make one, before there is a peer to name it to.");
+                print_caller_line(config);
+                CommandOutcome::ok()
+            }
+            Err(why) => {
+                eprintln!("Error: {}", why);
+                CommandOutcome::failed()
+            }
+        },
+    }
+}
+
+/// The comment ssh-keygen stamps into the key, so an operator reading
+/// `authorized_keys` on a peer can tell which node a line is.
+///
+/// The node label when the operator set one, and the hostname otherwise. Both
+/// are labels, not identity: the id is the fingerprint, and this string is
+/// never read back by anything.
+fn init_comment(config: &forge_core::config::Config) -> String {
+    let label = config.node_label.value.trim();
+    if !label.is_empty() {
+        return format!("forgectl node {}", label);
+    }
+    match std::env::var("HOSTNAME") {
+        Ok(host) if !host.trim().is_empty() => format!("forgectl node {}", host.trim()),
+        _ => "forgectl node".to_string(),
+    }
+}
+
+/// Print this node's identity, and say what each line is for.
+fn print_node_identity(
+    config: &forge_core::config::Config,
+    identity: &forge_core::node::NodeIdentity,
+) {
+    println!("Node id:      {}", identity.id);
+    println!("Fingerprint:  {}", identity.openssh_fingerprint);
+    let label = config.node_label.value.trim();
+    if label.is_empty() {
+        println!("Label:        (none) \u{2014} set node.label in the global config; it is an alias, never the id");
+    } else {
+        println!(
+            "Label:        {} (an alias, from {}; the id above is the identity)",
+            label,
+            config.node_label.layer.describe(config)
+        );
+    }
+    println!("Private key:  {}", identity.key_path.display());
+    println!("Public key:   {}", identity.public_key);
+    println!("  That line is what goes in a peer's authorized_keys.");
+    println!(
+        "  Peer traffic presents it as: {}",
+        forge_core::node::ssh_command(&identity.key_path)
+    );
+    println!("  Plan and CI commits from this node are signed with it.");
+    println!("  {}", forge_core::node::SIGNING_IS_ATTRIBUTION);
+    print_caller_line(config);
+}
+
+/// The agent id this process would claim under, and where its two halves came
+/// from.
+fn print_caller_line(config: &forge_core::config::Config) {
+    let caller = forge_core::node::caller_identity(config);
+    println!("Agent id:     {}", caller.id);
+    println!("  name half:  {} \u{2014} {}", caller.name, caller.origin());
+}
+
 /// Everything `fctl ci-exec` needs, off the command line and the node's own
 /// config — and nothing off the plan.
 ///
@@ -5015,6 +5238,8 @@ fn run_ci_exec(
     }
 }
 
+/// The `fctl ci` group. Never returns a dirty outcome from either arm: neither
+/// touches the plan, so there is nothing for the caller to save.
 fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcome {
     let root = forge_ci::log::log_root(db.config());
     match command {
@@ -5392,7 +5617,7 @@ fn truncate_problem(s: &str, max: usize) -> String {
 fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&str>) {
     match agent {
         Some(name) if !name.is_empty() => println!("Caller: agent '{}'", name),
-        _ => println!("Caller: unidentified ($FORGECTL_AGENT unset)"),
+        _ => println!("Caller: no identity supplied"),
     }
     println!("{}", caps_env_line(raw));
     println!();
@@ -5850,15 +6075,21 @@ pub fn run() {
             std::process::exit(2);
         }
     };
-    // `$FORGECTL_AGENT` is now the environment layer of the `agent_name` key
-    // rather than a one-off read, so this is identical when no global config
-    // names an agent — and a global `agent_name:` becomes the default identity
-    // on this node.
-    let agent = if config.agent_name.value.is_empty() {
-        None
-    } else {
-        Some(config.agent_name.value.clone())
-    };
+    // Who this process is, as one string: `<node-id>/<agent-name>` on a node
+    // that has run `node init`, and the bare agent-name where it has not.
+    //
+    // `$FORGECTL_AGENT` is the environment layer of the `agent_name` key
+    // rather than a one-off read, so a global `agent_name:` is this node's
+    // default and the variable still wins. What changed with §7 is the case
+    // where *neither* names anything: the name half is a per-process nonce, so
+    // two anonymous sessions are two callers. It used to be the literal
+    // `unidentified` for both, which meant the second was handed the feature
+    // the first had just claimed — see `node::caller_identity`. Nothing here
+    // creates a key, so a checkout that has never run `node init` still gets an
+    // id, minus the node half; what it does not get back is the old shared
+    // literal, so an unnamed caller cannot reach its own earlier claim either.
+    let caller = forge_core::node::caller_identity(&config);
+    let agent = Some(caller.id.clone());
     // Checked before the database is loaded: a refused command must not create
     // or touch the plan store, so that a capability-less caller leaves no
     // trace — no bootstrap, no commit, no store where there was none.
@@ -7970,15 +8201,16 @@ mod tests {
 
     /// `tick` used to pass the raw, unnormalized `agent` straight to
     /// `select_batch`, while `select-next`/`select-batch`/`show-ready` all
-    /// normalize an unset `$FORGECTL_AGENT` to `UNIDENTIFIED_CALLER` first.
-    /// With `$FORGECTL_AGENT` unset, a feature `select-next --claim`ed by
-    /// that same normalized caller would read inside `tick` as blocked by
-    /// someone else (`None != Some("unidentified")`), even though it is the
-    /// identical caller resuming its own claim. `db.record_select` is the
-    /// observable proxy here: it only fires for features `tick` actually
+    /// normalized an unset `$FORGECTL_AGENT` to a shared literal first. A
+    /// feature `select-next --claim`ed by that normalized caller would read
+    /// inside `tick` as blocked by someone else, even though it is the
+    /// identical caller resuming its own claim. `caller_of` is the one
+    /// normalizer now, and this holds it: `tick` and the selectors have to
+    /// resolve an absent identity to the same string. `db.record_select` is
+    /// the observable proxy — it only fires for features `tick` actually
     /// judged selectable.
     #[test]
-    fn tick_agrees_with_select_next_about_the_unidentified_caller() {
+    fn tick_agrees_with_select_next_about_an_anonymous_caller() {
         // `tick` syncs against whatever git repository the process is standing
         // in, and the tests that chdir into a fixture repo move it out from
         // under this one. When that race was lost, sync found the fixture's
@@ -7988,7 +8220,7 @@ mod tests {
         let _guard = lock_cwd();
         let mut db = Database::new();
         let mut f = make_feature("a");
-        f.claimed_by = Some(UNIDENTIFIED_CALLER.to_string());
+        f.claimed_by = Some(caller_of(None).to_string());
         f.claimed_at = Some(1_000);
         // Ungrouped, non-parallel-safe features are only ever selected via
         // `bumped_now` — irrelevant to what's under test, just what makes
@@ -7998,8 +8230,116 @@ mod tests {
 
         let _ = execute_command(&mut db, Commands::Tick { allow_dirty: true }, None, 1_000);
 
-        assert!(db.select_history.iter().any(|r| r.feature_id == "a"),
-            "tick must treat an unset $FORGECTL_AGENT as the same caller that already holds the claim");
+        assert!(
+            db.select_history.iter().any(|r| r.feature_id == "a"),
+            "tick must resolve an absent identity the same way the selectors do"
+        );
+    }
+
+    /// The third line of the test plan, and criterion 2's teeth: a claim
+    /// records the **full** agent id, and a second caller that named itself
+    /// nothing cannot inherit it while the lease is live.
+    ///
+    /// The two ids are built the way the binary builds them — a node
+    /// fingerprint from `agent_id`, and a name half from
+    /// `fresh_generated_name`, which is what a second *process* would get.
+    /// That is deliberate: hand-writing two obviously different names would
+    /// test `is_claim_blocking`, which was never broken. What was broken is
+    /// that both of these used to be the same string.
+    ///
+    /// Two-phase, so a pass cannot come from nothing having been selectable.
+    /// Phase 1 refuses the second caller — with one shared literal that claim
+    /// looked like the first caller reclaiming its own feature, so `claim`
+    /// reported nothing displaced and two sessions worked one feature. Phase 2
+    /// lets the holder through.
+    #[test]
+    fn two_anonymous_callers_on_one_node_do_not_inherit_each_others_claim() {
+        let node = "b8b7cb0f2f8a4a1e9c5d3f7a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4";
+        let w1 =
+            forge_core::node::agent_id(Some(node), Some(&forge_core::node::fresh_generated_name()));
+        let w2 =
+            forge_core::node::agent_id(Some(node), Some(&forge_core::node::fresh_generated_name()));
+
+        let mut db = Database::new();
+        let mut f = make_feature("a");
+        f.bumped_now = true;
+        db.add_feature(f);
+
+        let cli = Cli::try_parse_from(["fctl", "claim", "a"]).expect("parse");
+        let taken = execute_command(&mut db, cli.command, Some(w1.as_str()), 1_000);
+        assert!(
+            taken.is_dirty(),
+            "the first caller must be able to take a free feature"
+        );
+        assert_eq!(db.features["a"].claimed_by.as_deref(), Some(w1.as_str()));
+        // The recorded holder is the whole agent id, node half included — a
+        // claim that recorded only the name half would namespace nothing.
+        let recorded = db.features["a"].claimed_by.clone().unwrap();
+        let (recorded_node, recorded_name) = recorded
+            .split_once(forge_core::node::AGENT_ID_SEPARATOR)
+            .expect("a claim has to record <node-id>/<agent-name>");
+        assert_eq!(
+            recorded_node, node,
+            "a claim has to record this node's id: {recorded}"
+        );
+        assert!(
+            recorded_name.starts_with(forge_core::node::GENERATED_NAME_PREFIX),
+            "and the name half has to be the one the caller was minted with: {recorded}"
+        );
+
+        // Phase 1: blocked. The lease is live and the holder is a different
+        // agent id, so the selectors must not offer it and `claim` must refuse.
+        assert_eq!(db.select_next(Some(w2.as_str()), 1_100), None);
+        assert!(db.ready_features_for(Some(w2.as_str()), 1_100).is_empty());
+        let refused = execute_command(
+            &mut db,
+            Commands::Claim { id: "a".into() },
+            Some(w2.as_str()),
+            1_100,
+        );
+        assert!(
+            !refused.is_dirty(),
+            "a second agent id must not silently inherit a live claim"
+        );
+        assert_eq!(
+            db.features["a"].claimed_by.as_deref(),
+            Some(w1.as_str()),
+            "the claim must still name the agent that took it"
+        );
+
+        // Phase 2: allowed. The same full agent id resumes its own work, so a
+        // pass above cannot have come from the feature being unselectable.
+        assert_eq!(
+            db.select_next(Some(w1.as_str()), 1_100).as_deref(),
+            Some("a")
+        );
+        let resumed = execute_command(
+            &mut db,
+            Commands::Claim { id: "a".into() },
+            Some(w1.as_str()),
+            1_100,
+        );
+        assert!(
+            resumed.is_dirty(),
+            "the holder must be able to refresh its own lease"
+        );
+    }
+
+    /// Criterion 2 at the CLI's own boundary: two callers on one node that
+    /// name no agent do not become one caller.
+    #[test]
+    fn two_unnamed_callers_are_two_callers() {
+        let one = forge_core::node::fresh_generated_name();
+        let two = forge_core::node::fresh_generated_name();
+        assert_ne!(one, two);
+        // And what `caller_of` hands an anonymous command is one of those, not
+        // a literal every anonymous command shares.
+        let anonymous = caller_of(None);
+        assert!(
+            anonymous.starts_with(forge_core::node::GENERATED_NAME_PREFIX),
+            "{anonymous}"
+        );
+        assert_ne!(anonymous, "unidentified");
     }
 
     #[test]
@@ -8399,12 +8739,29 @@ mod tests {
         assert!(msg.contains("FORGECTL_CAPS=spec,plan,replan"), "{}", msg);
     }
 
+    /// The refusal has to name whoever was refused, and it must not attribute
+    /// the name to a layer it cannot see: an agent id's name half comes from
+    /// `$FORGECTL_AGENT`, from a global `agent_name:`, or from this process's
+    /// nonce, and `check_capability` is handed only the resolved string.
     #[test]
-    fn caps_refusal_message_handles_unidentified_caller() {
+    fn caps_refusal_message_names_the_caller_without_naming_a_layer() {
         let cmd = Commands::BumpNow { id: "a".into() };
         let msg = check_capability(&cmd, &[], None).unwrap_err();
-        assert!(msg.contains("unidentified"), "{}", msg);
+        assert!(msg.contains("supplied no identity"), "{}", msg);
         assert!(msg.contains("granted: none"), "{}", msg);
+
+        let node = "b8b7cb0f2f8a4a1e9c5d3f7a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4";
+        let named = check_capability(&cmd, &[], Some(&format!("{node}/worker-1"))).unwrap_err();
+        assert!(
+            named.contains(&format!("agent '{node}/worker-1'")),
+            "{}",
+            named
+        );
+        assert!(
+            !named.contains("$FORGECTL_AGENT"),
+            "the refusal must not claim a layer it cannot see: {}",
+            named
+        );
     }
 
     /// One exemplar of every command the gate assigns a capability to.

@@ -216,12 +216,17 @@ survived in a codebase whose docs describe confinement at length.
   `select-next --claim`, `select-batch --claim`, and `claim <id>`. `tick` is
   not one of them — it prints its pick as `PRIMARY <id>` and claims nothing —
   and neither is `ensure-worktree`. Three things about doing it:
-  - **Know which identity you are claiming under.** The caller is the
+  - **Know which identity you are claiming under.** The caller is an agent
+    id, `<node-id>/<agent-name>`. The node half is the fingerprint of this
+    node's key when `fctl node init` has been run and is absent when it has
+    not (`fctl node show` prints both halves). The name half is the
     `agent_name` config key, resolved in layers: `$FORGECTL_AGENT` is that
     key's environment layer and wins whenever it is set; failing that, a
     global `agent_name:` in `~/.config/forgectl/config.yaml` is this node's
-    default; failing both, the claim lands as `unidentified`, which every
-    other unidentified caller also resolves to, so it locks nobody out.
+    default; failing both, the name is a nonce generated for that one
+    process — so two unnamed sessions are two callers and a claim by one does
+    exclude the other. That is new: the fallback used to be the literal
+    `unidentified`, shared by every unnamed caller, which locked nobody out.
     `agent_name` is global-only — putting it in the committed `.forgectl.yaml`
     is refused, naming the file to move it to. If you are relying on the
     variable rather than the key, put it on the claiming command itself
@@ -235,7 +240,11 @@ survived in a codebase whose docs describe confinement at length.
     not a worktree that still exists — so a session outliving four hours is
     holding a feature the selectors will hand to the next caller who asks.
   - **Give it back rather than letting it lapse**: `fctl release-claim <id>`,
-    and `merge-feature` releases it on the way through.
+    and `merge-feature` releases it on the way through. `release-claim`
+    compares agent ids, and an unnamed caller's id is minted per process, so
+    releasing a claim you took without naming yourself needs `--force` — one
+    more reason to put `FORGECTL_AGENT=<name>` on the claiming command.
+    `merge-feature` releases whatever it finds and never asks whose it was.
   The Stop hook is the only thing that notices the omission. It refuses to end
   a session while any feature worktree in the repo carries commits of its own
   that no live claim covers, and it looks from wherever the session stands —

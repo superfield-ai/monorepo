@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "forgectl-config-layering-{}-{}",
@@ -73,6 +75,7 @@ fn fctl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_CI_COMMAND")
         .env_remove("FORGECTL_DB")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -295,6 +298,7 @@ fn an_env_var_beats_the_committed_file() {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("FORGECTL_TRUNK", "envish")
         .env_remove("FORGECTL_CAPS")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable");
     assert_eq!(stdout(&out), "envish\n");

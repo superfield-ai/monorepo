@@ -13,6 +13,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 /// A store nothing else will touch.
 ///
 /// The pid is in the path on purpose: several test binaries run at once, this
@@ -39,6 +41,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -176,6 +179,7 @@ fn a_caller_without_the_spec_capability_is_refused() {
         .args(["set-problem", "aa", "the branch is gone"])
         .env("FORGECTL_CAPS", "plan")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable");
     let said = String::from_utf8_lossy(&out.stderr).into_owned() + &stdout(&out);

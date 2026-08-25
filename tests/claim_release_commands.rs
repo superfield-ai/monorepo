@@ -15,6 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 /// A scratch root nothing else will touch.
 ///
 /// Pid-stamped for the reason the sibling test files are: several test
@@ -43,7 +45,8 @@ fn fctl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Outp
         .arg(store)
         .args(args)
         .env_remove("FORGECTL_CAPS")
-        .env_remove("FORGECTL_AGENT");
+        .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key());
     if let Some(agent) = agent {
         cmd.env("FORGECTL_AGENT", agent);
     }
