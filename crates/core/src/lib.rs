@@ -4,6 +4,7 @@ mod dag;
 mod db;
 pub mod exit;
 mod model;
+pub mod node;
 pub mod plan;
 mod types;
 

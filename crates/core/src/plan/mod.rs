@@ -1584,7 +1584,13 @@ fn write_and_commit(
     // A test-only stop between the write and the commit, so that a test can
     // put another process's *commit* of the same entity exactly here.
     pause_for_tests(PAUSE_BEFORE_COMMITTING);
-    commit(store, published, desired, before)
+    commit(
+        store,
+        published,
+        desired,
+        before,
+        &crate::node::Signer::for_config(db.config()),
+    )
 }
 
 /// Exactly what this save put into the checkout, and the git object for each
@@ -2562,10 +2568,19 @@ enum Recorded {
 /// trade this store can make: it is a machine-written ledger, the bootstrap
 /// already turns `commit.gpgsign` off for the same reason, and a human's
 /// `core.hooksPath` firing on it was a defect in its own right.
+///
+/// **The signature.** `commit.gpgsign false` in the bare repo is why `signer`
+/// puts `-S` on the command line rather than leaning on config: a node with a
+/// key signs its plan commits with it (§7), and a node without one signs
+/// nothing and passes no extra argument at all. Signing here is *attribution*
+/// — see [`crate::node::SIGNING_IS_ATTRIBUTION`] — so a git that refuses to
+/// sign costs the attribution and not the mutation: the commit is rebuilt
+/// without `-S`.
 fn record_one_commit(
     store: &Path,
     published: &Published,
     tip: Option<&Tip>,
+    signer: &crate::node::Signer,
 ) -> Result<Recorded, Trouble> {
     let index = TemporaryIndex::beside(store).map_err(Trouble::Build)?;
     let at = Some(index.path());
@@ -2600,13 +2615,39 @@ fn record_one_commit(
 
     let subject = commit_subject();
     let body = commit_body();
-    let mut args = vec!["commit-tree", tree.as_str()];
+    // `-c gpg.format=ssh -c user.signingkey=<node key>` and `-S`, or nothing
+    // at all when this node has no key. §7's third job for the node key: a
+    // plan commit — and a CI result, which reaches the store as one — carries
+    // the fingerprint of the node that wrote it.
+    //
+    // **Attribution, not defense.** Nothing reads the signature back; see
+    // `crate::node`'s module docs and `node::SIGNING_IS_ATTRIBUTION`. So a git
+    // that cannot sign must not cost the mutation: the commit is retried
+    // unsigned, with `Signer::fallback_note` on stderr.
+    let mut args: Vec<&str> = signer.git_options();
+    args.extend(["commit-tree", tree.as_str()]);
+    if let Some(flag) = signer.commit_tree_flag() {
+        args.push(flag);
+    }
     if let Some(tip) = tip {
         args.push("-p");
         args.push(tip.commit.as_str());
     }
     args.extend(["-m", subject.as_str(), "-m", body.as_str()]);
-    let made = git::output(store, &args).map_err(Trouble::Build)?;
+    let made = match git::output(store, &args) {
+        Ok(made) => made,
+        Err(refused) if signer.enabled() => {
+            eprintln!("{}", crate::node::Signer::fallback_note(&refused));
+            let mut plain = vec!["commit-tree", tree.as_str()];
+            if let Some(tip) = tip {
+                plain.push("-p");
+                plain.push(tip.commit.as_str());
+            }
+            plain.extend(["-m", subject.as_str(), "-m", body.as_str()]);
+            git::output(store, &plain).map_err(Trouble::Build)?
+        }
+        Err(failed) => return Err(Trouble::Build(failed)),
+    };
 
     // The compare-and-swap. `HEAD` rather than `refs/heads/plan` so that the
     // checkout's own idea of what it is on is the thing that moves, and an
@@ -2694,6 +2735,7 @@ fn commit(
     published: &Published,
     desired: &BTreeMap<PathBuf, String>,
     before: &Inspection,
+    signer: &crate::node::Signer,
 ) -> Result<(), Failure> {
     let mut tip = before.tip.clone();
     let mut last = String::new();
@@ -2705,7 +2747,7 @@ fn commit(
                 return Err(taken);
             }
         }
-        match record_one_commit(store, published, tip.as_ref()) {
+        match record_one_commit(store, published, tip.as_ref(), signer) {
             Ok(Recorded::Nothing) => return Ok(()),
             Ok(Recorded::Commit) => {
                 materialise(store, published, desired);
@@ -4616,6 +4658,66 @@ mod tests {
     /// match by accident, so tests that archive something and do not care
     /// about the date point the scan at a branch that cannot exist.
     const NO_TRUNK: &str = "no-such-trunk-in-a-test";
+
+    /// Criterion 3, two-phase: a save on a node with no key produces an
+    /// unsigned commit, and the *same* save on the same store with a node key
+    /// configured produces one carrying an ssh signature.
+    ///
+    /// Both halves are asserted because only the pair distinguishes "the
+    /// signing wiring worked" from "these commits were always signed by
+    /// somebody's global git config" — the bare repo sets `commit.gpgsign
+    /// false`, so a signature can only come from the `-S` this feature adds.
+    /// The object header is read directly (`cat-file commit`) rather than
+    /// through `%G?`, because `%G?` reports *verification*, and nothing here
+    /// verifies anything: see `crate::node::SIGNING_IS_ATTRIBUTION`.
+    #[test]
+    fn a_plan_commit_is_signed_by_the_node_key_when_there_is_one() {
+        let _guard = lock_process_env();
+        let root = save_scratch("signed-by-the-node-key");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        let mut config = crate::config::Config::default();
+        // Named explicitly rather than left at the default, which is relative
+        // and would otherwise be resolved against whatever directory the test
+        // binary happens to be standing in.
+        config.node_key_path.value = root.join("absent.key");
+        db.set_config(config.clone());
+
+        db.add_feature(feature("auth"));
+        db.save(&store).expect("the first save creates the store");
+        let unsigned = git::output(&store, &["cat-file", "commit", "HEAD"]).unwrap();
+        assert!(
+            !unsigned.contains("gpgsig"),
+            "a node with no key must sign nothing:\n{unsigned}"
+        );
+
+        let key = root.join("node.key");
+        let (identity, created) = crate::node::create(&key, "forgectl plan test").unwrap();
+        assert_eq!(created, crate::node::Created::Generated);
+        config.node_key_path.value = key;
+        db.set_config(config);
+
+        db.add_feature(feature("storage"));
+        db.save(&store).expect("the second save commits");
+        let signed = git::output(&store, &["cat-file", "commit", "HEAD"]).unwrap();
+        assert!(
+            signed.contains("gpgsig"),
+            "the node key must sign this node's plan commits:\n{signed}"
+        );
+        assert!(
+            signed.contains("BEGIN SSH SIGNATURE"),
+            "git's native ssh signing is what §7 asks for:\n{signed}"
+        );
+        assert!(
+            identity.public_key.starts_with("ssh-ed25519 "),
+            "and the key doing it is the node's own Ed25519 key: {}",
+            identity.public_key
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// **The test this whole feature exists to keep green.**
     ///
