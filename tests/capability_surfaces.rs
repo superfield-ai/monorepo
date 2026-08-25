@@ -15,6 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 /// Exit code for a capability refusal, from `forge_core::exit::EXIT_CAPABILITY`.
 /// Repeated as a literal on purpose: 3 is the part callers depend on.
 const REFUSED: i32 = 3;
@@ -39,6 +41,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -52,6 +55,7 @@ fn fctl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
         .args(args)
         .env("FORGECTL_CAPS", caps)
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }

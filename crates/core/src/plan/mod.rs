@@ -4715,6 +4715,65 @@ mod tests {
             "and the key doing it is the node's own Ed25519 key: {}",
             identity.public_key
         );
+        // Attribution is the criterion, so the signature has to name *this*
+        // node's key. "A signature exists" would pass with any key on the
+        // machine in `user.signingkey`, which is the whole thing §7 is for.
+        assert!(
+            crate::node::signature_carries_key(&signed, &identity.public_key).unwrap(),
+            "the signature has to carry this node's key blob:\n{signed}"
+        );
+        let (stranger, _) =
+            crate::node::create(&root.join("stranger.key"), "another node").unwrap();
+        assert!(
+            !crate::node::signature_carries_key(&signed, &stranger.public_key).unwrap(),
+            "and not another node's, or the assertion above proves nothing:\n{signed}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The other half of the same wiring: a node key git **cannot** sign with
+    /// costs the attribution and not the save.
+    ///
+    /// `record_one_commit` asks for `-S`, git refuses, and the commit is
+    /// rebuilt without it. Two-phase in the direction that matters here: the
+    /// signer is asserted *on* first (the key file exists, which is all
+    /// `Signer::for_config` tests), so a pass cannot come from a save that
+    /// never tried to sign — and then the mutation is asserted to have landed
+    /// anyway, unsigned. Delete that retry arm and this save returns `Err`.
+    #[test]
+    fn a_node_key_git_cannot_sign_with_still_saves_unsigned() {
+        let _guard = lock_process_env();
+        let root = save_scratch("unsignable-node-key");
+        let store = root.join("proj.plan");
+
+        let key = root.join("broken.key");
+        std::fs::write(&key, "not a key\n").unwrap();
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        let mut config = crate::config::Config::default();
+        config.node_key_path.value = key;
+        db.set_config(config);
+        assert!(
+            crate::node::Signer::for_config(db.config()).enabled(),
+            "the signer has to be on, or this test asks git to sign nothing"
+        );
+
+        db.add_feature(feature("auth"));
+        db.save(&store)
+            .expect("a key git cannot sign with must not fail the save");
+
+        let recorded = git::output(&store, &["cat-file", "commit", "HEAD"]).unwrap();
+        assert!(
+            !recorded.contains("gpgsig"),
+            "the retry drops the signature rather than keeping a broken one:\n{recorded}"
+        );
+        let reloaded = Database::load(&store).expect("the store is readable");
+        assert!(
+            reloaded.features.contains_key("auth"),
+            "the mutation has to have landed: signing is attribution, not a gate"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

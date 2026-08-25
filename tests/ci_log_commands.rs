@@ -16,6 +16,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "forgectl-ci-log-cmd-{}-{}",
@@ -42,6 +44,7 @@ fn fctl(root: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .current_dir(root)
         .output()
         .expect("the fctl binary must be runnable")

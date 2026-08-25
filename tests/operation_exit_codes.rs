@@ -20,6 +20,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 /// The operation was correctly refused and nothing was done.
 const REFUSED: i32 = 6;
 
@@ -50,6 +52,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -64,6 +67,7 @@ fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
@@ -255,6 +259,7 @@ fn the_refusal_code_does_not_collide_with_the_codes_already_in_use() {
         .arg(&store)
         .args(["add-feature", "a", "a problem", "feature/a"])
         .env("FORGECTL_CAPS", "")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable");
     assert_eq!(capability.status.code(), Some(3));
@@ -328,6 +333,7 @@ fn a_tree_status_inside_the_shell_does_not_end_the_session() {
         .arg("shell")
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

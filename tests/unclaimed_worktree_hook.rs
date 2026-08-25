@@ -27,6 +27,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+mod support;
+
 /// The script under test, resolved from this file: `cargo test` promises
 /// nothing about the directory it runs us from.
 fn hook() -> PathBuf {
@@ -95,7 +97,8 @@ fn fctl_raw(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Out
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
-        .env("FORGECTL_STATE_DIR", state_dir(store));
+        .env("FORGECTL_STATE_DIR", state_dir(store))
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key());
     if let Some(agent) = agent {
         cmd.env("FORGECTL_AGENT", agent);
     }
@@ -153,6 +156,7 @@ fn run_hook_with(project_dir: &Path, store: &Path, stop_hook_active: bool) -> Ho
         .env("FORGECTL_BIN", env!("CARGO_BIN_EXE_fctl"))
         .env("FORGECTL_DB", store)
         .env("FORGECTL_STATE_DIR", state_dir(store))
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -229,7 +229,11 @@ survived in a codebase whose docs describe confinement at length.
     not a worktree that still exists — so a session outliving four hours is
     holding a feature the selectors will hand to the next caller who asks.
   - **Give it back rather than letting it lapse**: `fctl release-claim <id>`,
-    and `merge-feature` releases it on the way through.
+    and `merge-feature` releases it on the way through. `release-claim`
+    compares agent ids, and an unnamed caller's id is minted per process, so
+    releasing a claim you took without naming yourself needs `--force` — one
+    more reason to put `FORGECTL_AGENT=<name>` on the claiming command.
+    `merge-feature` releases whatever it finds and never asks whose it was.
   The Stop hook is the only thing that notices the omission. It refuses to end
   a session while any feature worktree in the repo carries commits of its own
   that no live claim covers, and it looks from wherever the session stands —

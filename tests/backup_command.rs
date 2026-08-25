@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 /// A throwaway directory: a git repo to stand in, and room for a plan store
 /// beside it. Nothing here ever touches this project's own repo or its plan.
 fn scratch(name: &str) -> PathBuf {
@@ -49,6 +51,7 @@ fn backup_in(repo: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the fctl binary must be runnable")
 }
