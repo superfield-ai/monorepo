@@ -409,6 +409,7 @@ mod tests {
     fn a_run_step_may_branch_on_its_outcome() {
         let yaml = "name: ci\nsteps:\n  - id: test\n    run: cargo test\n    branches:\n      - condition: '.success == false'\n        goto: triage\n  - id: triage\n    prompt: what broke?\n";
         let flow = parse_flow_yaml(yaml).unwrap();
+        assert_eq!(flow.steps[0].kind(), StepKind::Run);
         assert_eq!(flow.steps[0].branches[0].goto, "triage");
         assert_eq!(flow.steps[1].kind(), StepKind::Prompt);
     }
