@@ -438,11 +438,10 @@ enum Commands {
     /// takes no feature id, reads no plan, and `run()` answers it *before* the
     /// plan store is loaded — so a machine holding none of this project's
     /// bookkeeping can be dispatched to over ssh with the step definition on
-    /// stdin:
-    ///
-    /// ```text
-    /// ssh builder 'cd /srv/ctl && fctl ci-exec --sha <sha> --step -' < step.yaml
-    /// ```
+    /// stdin — `ssh builder 'cd /srv/ctl && fctl ci-exec --sha <sha> --step -'
+    /// < step.yaml`. A fenced block is deliberately not used: clap renders this
+    /// doc comment as `--help` text, where one would arrive as literal
+    /// backticks on a single joined line.
     ///
     /// Passing `--db` alongside it is refused rather than ignored, because a
     /// caller who thinks this reads the plan has misunderstood what it is for.

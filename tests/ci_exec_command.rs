@@ -234,12 +234,18 @@ fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
 
 /// The JSON form, which is what the pull worker in a later phase reads. Same
 /// two conclusions, and the fields a scheduler needs to record a result.
+///
+/// The step's command is `pwd`, so the report also settles *where* it ran: the
+/// answer has to be under `--work-root` and not the repository the caller was
+/// standing in. Running in the caller's own directory would pass every other
+/// assertion in this file — `marker.txt` is committed, so it is present in both
+/// places — which is why the check is a path comparison and not a file test.
 #[test]
 fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     let node = Node::new("json");
     let head = node.head();
     let out = node.ci_exec(
-        "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
+        "name: ci\nsteps:\n  - id: gates\n    run: pwd\n",
         &["--sha", &head, "--step", "-", "--json"],
     );
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
@@ -251,6 +257,31 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     assert_eq!(report["step"], serde_json::json!("gates"));
     assert_eq!(report["exit_code"], serde_json::json!(0));
     assert_eq!(report["cleaned_up"], serde_json::json!(true));
+
+    // Where it ran: a throwaway worktree under --work-root, which is neither
+    // the repository nor anywhere the caller was standing.
+    let work_root = node.root.join("work");
+    let ran_in = report["outcome"]["stdout"]
+        .as_str()
+        .expect("the outcome carries what the command printed")
+        .trim()
+        .to_string();
+    assert!(
+        Path::new(&ran_in).starts_with(&work_root),
+        "the step ran in {} rather than under the work root {}",
+        ran_in,
+        work_root.display()
+    );
+    assert_ne!(
+        Path::new(&ran_in).canonicalize().ok(),
+        node.repo().canonicalize().ok(),
+        "the step ran in the caller's repository instead of a worktree of the sha"
+    );
+    assert!(
+        !Path::new(&ran_in).exists(),
+        "the throwaway worktree {} is still on disk",
+        ran_in
+    );
 
     let log = report["log"].as_str().expect("a log path");
     let text = std::fs::read_to_string(log).expect("the log the report names exists");

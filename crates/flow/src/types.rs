@@ -55,8 +55,9 @@ impl FlowStep {
 /// One conversion and not two: `workctl` used to carry a private `convert_step`
 /// that wrote this out by hand on its way to `register_flow`, which is how a
 /// registered flow could quietly lose a field the parser had read. It is gone —
-/// `grep -rn convert_step workctl` finds nothing — and its eight call sites go
-/// through here. The construction below is a struct literal with no
+/// `grep -rn convert_step workctl` finds nothing — and every site that used it
+/// now reads `FlowStep::from`, which `grep -rn 'FlowStep::from' workctl` lists.
+/// The construction below is a struct literal with no
 /// `..Default::default()`, so a new field on [`forge_core::FlowStep`] is a
 /// compile error here rather than a field dropped in silence; a new field on
 /// *this* struct is not, and still has to be added to the list by hand.
