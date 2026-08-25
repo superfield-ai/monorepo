@@ -17,8 +17,11 @@
 //!   deleted: unlinking a locked file would leave the next caller creating a
 //!   fresh inode and taking a lock nobody else can see.
 //!
-//! The pid written into a slot is diagnostic only. Nothing reads it to decide
-//! anything; the lock decides.
+//! The pid written into a slot is diagnostic only: no code in this crate or
+//! either binary reads a slot file's contents, and the lock is what decides.
+//! One test does read it — `tests/ci_exec_command.rs` waits for a pid to appear
+//! so it knows the holding process has actually taken the slot before it asks
+//! for another — and that is the only reader there is.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

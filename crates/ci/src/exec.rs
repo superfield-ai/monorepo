@@ -4,9 +4,10 @@
 //!
 //! - [`RunExecutor`] is the `forgectl` half of the shared step engine. It runs
 //!   `run` steps and refuses `prompt` steps, which is how the boundary in
-//!   `docs/architecture.md` — "forgectl does not know an LLM exists" —
-//!   survives both binaries sharing one engine. `workctl` composes this with a
-//!   prompt executor of its own and so runs both kinds.
+//!   `docs/architecture.md` — "forgectl deliberately doesn't know an LLM
+//!   exists" — survives both binaries sharing one engine. `workctl` calls this
+//!   same executor for a run step and its own vendor for a prompt step, so it
+//!   runs both kinds; the branch is in `workctl/src/flow_engine.rs`.
 //! - [`ci_exec`] is the whole of one remote CI job: take a slot, check the sha
 //!   out into a throwaway worktree, run the step there, write the JSONL log,
 //!   put the worktree back. It reads no plan and takes no `--db`, so a machine
@@ -15,10 +16,14 @@
 //! ## Where confinement goes
 //!
 //! `image` is carried from the caller into the run log and nowhere else today:
-//! the step is spawned on the host by [`RunExecutor::execute_supported`], via
+//! the step's commands are spawned on the host by [`run_commands`], via
 //! `forge_git::run_in("sh", ["-c", command], dir)`. That single call is the
-//! container boundary — wrapping it is what `ci-runs-unconfined` is for, and
-//! it is the only place in this file that starts a process.
+//! container boundary — wrapping it is what `ci-runs-unconfined` is for, and it
+//! is the only place in this file that runs anything a step author wrote. The
+//! other processes this module starts are all `git` (`make_worktree`,
+//! `remove_worktree`), which are the node's own, run outside whatever the step
+//! is confined in and deliberately so: the worktree has to exist before the
+//! container that mounts it.
 
 use std::path::{Path, PathBuf};
 

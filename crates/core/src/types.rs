@@ -300,13 +300,17 @@ pub struct SelectRecord {
 
 /// What a step *does*, which is what decides who is allowed to execute it.
 ///
-/// Never stored as a field of its own: [`FlowStep::kind`] reads it back off
-/// the step, so the kind and the keys can never disagree. Inference from the
-/// key happens once, at the YAML surface in `forge_flow::parse`, which is also
-/// where carrying both keys is refused.
+/// Never stored as a field of its own: [`FlowStep::kind`] reads it back off the
+/// step, so the kind and the keys can never disagree. The YAML keys are
+/// reconciled once, in `forge_flow::parse::step_action`, which is the only
+/// place a step carrying both of them is refused; after that the kind is
+/// wherever `run` is non-empty. `kind` itself is two lines and exists twice,
+/// once on this struct and once on `forge_flow::FlowStep`, because they are two
+/// structs — the rule is copied, not the decision.
 ///
-/// Two kinds and not the three the DSL document names: `flow:` (a step that
-/// nest-runs another flow) is not implemented here.
+/// Two kinds and not the three `docs/technical/statemachine-dsl-unification.md`
+/// names: `flow:` (a step that nest-runs another flow) is not implemented
+/// here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepKind {
     #[serde(rename = "prompt")]

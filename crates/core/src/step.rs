@@ -9,9 +9,12 @@
 //! at all.
 //!
 //! The trait is declared here, in the one crate both binaries already depend
-//! on, and implemented where the I/O is: `forge_ci::RunExecutor` spawns
-//! processes, and `workctl` adds the prompt kind on top of it. `forge-core`
-//! stays zero-I/O — nothing in this file runs anything.
+//! on, and implemented where the I/O is: `forge_ci::exec::RunExecutor` is the
+//! only implementor outside this file's tests, and it spawns processes.
+//! `workctl` does not implement it a second time for the prompt kind — it calls
+//! that same executor for a run step and its vendor for a prompt one, in
+//! `workctl/src/flow_engine.rs`. `forge-core` stays zero-I/O: nothing in this
+//! file runs anything.
 
 use crate::types::{FlowStep, StepKind, StepOutcome};
 use std::path::Path;

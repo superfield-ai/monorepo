@@ -64,10 +64,13 @@ impl RunYaml {
 
 /// What a step does, decided by which of `prompt:` and `run:` it carries.
 ///
-/// This is the whole of the kind inference, and the only place both-keys and
-/// neither-key are refused. It is a refusal and not a warning because a step
-/// whose kind cannot be decided has no executor: guessing one would hand a
-/// shell command to a model, or a prompt to `sh -c`.
+/// The only place both-keys and neither-key are refused, and the only place the
+/// two YAML keys are looked at together; from here on the kind is read off the
+/// commands by `FlowStep::kind`. It is a refusal and not a warning because a
+/// step whose kind cannot be decided has no executor: guessing one would hand a
+/// shell command to a model, or a prompt to `sh -c`. The DSL document
+/// (`docs/technical/statemachine-dsl-unification.md`) specifies the same
+/// refusal.
 fn step_action(
     step_id: &str,
     prompt: Option<String>,

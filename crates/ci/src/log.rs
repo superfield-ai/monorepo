@@ -169,8 +169,9 @@ pub fn log_root(config: &Config) -> PathBuf {
 ///
 /// Split out of [`log_root`] so those three sit under one directory per
 /// repository rather than three unrelated ones, and so the anchoring rule is
-/// written once. `ci-exec` takes both paths as arguments, so this is the
-/// default a local caller gets and not something it discovers.
+/// written once. `forge_ci::exec::CiExec` takes all three of them as fields, so
+/// this is the default a *local* caller fills in and not something the executor
+/// discovers — which is what lets a caller over ssh put them elsewhere.
 pub fn node_root(config: &Config) -> PathBuf {
     let state = &config.state_dir.value;
     let base = if state.is_absolute() {
