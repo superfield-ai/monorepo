@@ -8,7 +8,7 @@ pub use executor::FlowExecutor;
 pub use parse::parse_flow_yaml;
 pub use types::{
     Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowVariable,
-    RegisteredFlow, StepConclusion, StepOutcome, StepStatus,
+    RegisteredFlow, StepConclusion, StepKind, StepOutcome, StepStatus,
 };
 
 use serde_json::Value;

@@ -14,9 +14,17 @@ pub struct FlowYaml {
 #[derive(Debug, Deserialize)]
 pub struct StepYaml {
     pub id: String,
-    pub prompt: String,
-    #[serde(rename = "expect", default = "default_expect")]
-    expect: String,
+    /// `prompt:` — present on an inference step and absent on a `run:` one.
+    /// Optional here rather than required so that which key is present can be
+    /// *read* and reported on; [`step_action`] is what turns that into a kind
+    /// or a refusal.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// `run:` — one shell command or a list of them.
+    #[serde(default)]
+    pub run: Option<RunYaml>,
+    #[serde(rename = "expect", default)]
+    expect: Option<String>,
     #[serde(default)]
     branches: Vec<BranchYaml>,
     #[serde(default)]
@@ -30,14 +38,85 @@ pub struct StepYaml {
     if_condition: Option<String>,
 }
 
+/// `run:` accepts a string or a list of strings, and the list is what lets an
+/// Actions job whose every step is a `run:` collapse into one flow step
+/// without loss — sequential, one container, fail-fast.
+///
+/// A *string*, in the YAML sense: a command that YAML would read as some other
+/// scalar has to be quoted, so the one-word command `true` is written
+/// `run: "true"`. Neither variant here accepts a bool, and the refusal that
+/// follows names the line and column of the offending value.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RunYaml {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl RunYaml {
+    fn commands(self) -> Vec<String> {
+        match self {
+            RunYaml::One(one) => vec![one],
+            RunYaml::Many(many) => many,
+        }
+    }
+}
+
+/// What a step does, decided by which of `prompt:` and `run:` it carries.
+///
+/// This is the whole of the kind inference, and the only place both-keys and
+/// neither-key are refused. It is a refusal and not a warning because a step
+/// whose kind cannot be decided has no executor: guessing one would hand a
+/// shell command to a model, or a prompt to `sh -c`.
+fn step_action(
+    step_id: &str,
+    prompt: Option<String>,
+    run: Option<RunYaml>,
+) -> Result<(String, Vec<String>), String> {
+    match (prompt, run) {
+        (Some(_), Some(_)) => Err(format!(
+            "Step '{}' has both prompt: and run: — a step is one kind, and which key it carries is what says which",
+            step_id
+        )),
+        (None, None) => Err(format!(
+            "Step '{}' has neither prompt: nor run: — one of them is what gives the step a kind",
+            step_id
+        )),
+        (Some(prompt), None) => Ok((prompt, Vec::new())),
+        (None, Some(run)) => {
+            let commands = run.commands();
+            if commands.is_empty() {
+                return Err(format!("Step '{}' has an empty run: list", step_id));
+            }
+            if let Some(blank) = commands.iter().position(|c| c.trim().is_empty()) {
+                return Err(format!(
+                    "Step '{}' run: command {} is empty",
+                    step_id,
+                    blank + 1
+                ));
+            }
+            Ok((String::new(), commands))
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BranchYaml {
     pub condition: String,
     pub goto: String,
 }
 
-fn default_expect() -> String {
-    "text".to_string()
+/// What `expect:` means when the step does not say.
+///
+/// A prompt step keeps the `text` it has always defaulted to. A run step
+/// defaults to `json`, because its reply is the outcome object the executor
+/// produced — `{success, exit_code, …}` — and reading that as opaque text
+/// would make it unroutable by anything but `default:`.
+fn default_expect(kind: forge_core::StepKind) -> &'static str {
+    match kind {
+        forge_core::StepKind::Prompt => "text",
+        forge_core::StepKind::Run => "json",
+    }
 }
 
 impl TryFrom<FlowYaml> for Flow {
@@ -48,10 +127,19 @@ impl TryFrom<FlowYaml> for Flow {
             .steps
             .into_iter()
             .map(|s| {
-                let expect = FlowExpect::from_str(&s.expect)?;
+                let (prompt, run) = step_action(&s.id, s.prompt, s.run)?;
+                let kind = if run.is_empty() {
+                    forge_core::StepKind::Prompt
+                } else {
+                    forge_core::StepKind::Run
+                };
+                let expect = match s.expect {
+                    Some(ref written) => FlowExpect::from_str(written)?,
+                    None => FlowExpect::from_str(default_expect(kind))?,
+                };
                 Ok::<FlowStep, String>(FlowStep {
                     id: s.id,
-                    prompt: s.prompt,
+                    prompt,
                     expect,
                     branches: s
                         .branches
@@ -64,6 +152,7 @@ impl TryFrom<FlowYaml> for Flow {
                     default: s.default,
                     output: s.output,
                     if_condition: s.if_condition,
+                    run,
                 })
             })
             .collect();
@@ -142,6 +231,7 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::StepKind;
 
     #[test]
     fn parses_a_minimal_single_step_flow() {
@@ -243,6 +333,86 @@ mod tests {
         );
     }
 
+    // --- run steps ---
+
+    /// `run:` as a single string: one command, and the kind follows from the
+    /// key with nothing else written down.
+    #[test]
+    fn a_run_string_becomes_a_one_command_run_step() {
+        let flow =
+            parse_flow_yaml("name: ci\nsteps:\n  - id: test\n    run: cargo test\n").unwrap();
+        assert_eq!(flow.steps[0].kind(), StepKind::Run);
+        assert_eq!(flow.steps[0].run, vec!["cargo test".to_string()]);
+        assert!(flow.steps[0].prompt.is_empty());
+        // Its reply is the outcome object, so it is routable without the
+        // author having to say `expect: json`.
+        assert_eq!(flow.steps[0].expect, FlowExpect::Json);
+    }
+
+    /// A list runs sequentially in one container, fail-fast — so the order the
+    /// file was written in is the order the step keeps.
+    #[test]
+    fn a_run_list_keeps_its_commands_in_order() {
+        let yaml = "name: ci\nsteps:\n  - id: gates\n    run:\n      - cargo fmt --check\n      - cargo clippy\n      - cargo test\n";
+        let flow = parse_flow_yaml(yaml).unwrap();
+        assert_eq!(flow.steps[0].kind(), StepKind::Run);
+        assert_eq!(
+            flow.steps[0].run,
+            vec![
+                "cargo fmt --check".to_string(),
+                "cargo clippy".to_string(),
+                "cargo test".to_string()
+            ]
+        );
+    }
+
+    /// The kind is inferred, and a prompt step is still a prompt step with no
+    /// `run:` anywhere near it.
+    #[test]
+    fn a_prompt_step_is_still_inferred_as_a_prompt_step() {
+        let flow = parse_flow_yaml("name: t\nsteps:\n  - id: a\n    prompt: hello\n").unwrap();
+        assert_eq!(flow.steps[0].kind(), StepKind::Prompt);
+        assert!(flow.steps[0].run.is_empty());
+        assert_eq!(flow.steps[0].expect, FlowExpect::Text);
+    }
+
+    /// Both keys is a parse error, not a precedence rule. A step with both has
+    /// no kind, and guessing one would hand a shell command to a model.
+    #[test]
+    fn a_step_carrying_both_prompt_and_run_is_refused() {
+        let yaml = "name: t\nsteps:\n  - id: a\n    prompt: hello\n    run: cargo test\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("both prompt: and run:"), "{}", err);
+        assert!(
+            err.contains("Step 'a'"),
+            "the refusal must name the step: {}",
+            err
+        );
+    }
+
+    /// Neither key is refused for the same reason: nothing can execute it.
+    #[test]
+    fn a_step_carrying_neither_prompt_nor_run_is_refused() {
+        let err = parse_flow_yaml("name: t\nsteps:\n  - id: a\n    expect: text\n").unwrap_err();
+        assert!(err.contains("neither prompt: nor run:"), "{}", err);
+    }
+
+    #[test]
+    fn an_empty_run_list_is_refused() {
+        let err = parse_flow_yaml("name: t\nsteps:\n  - id: a\n    run: []\n").unwrap_err();
+        assert!(err.contains("empty run: list"), "{}", err);
+    }
+
+    /// A run step routes like any other: `.success == false` is a condition
+    /// over the outcome object, and the parser checks it the same way.
+    #[test]
+    fn a_run_step_may_branch_on_its_outcome() {
+        let yaml = "name: ci\nsteps:\n  - id: test\n    run: cargo test\n    branches:\n      - condition: '.success == false'\n        goto: triage\n  - id: triage\n    prompt: what broke?\n";
+        let flow = parse_flow_yaml(yaml).unwrap();
+        assert_eq!(flow.steps[0].branches[0].goto, "triage");
+        assert_eq!(flow.steps[1].kind(), StepKind::Prompt);
+    }
+
     /// `if:` reaches the step, and is validated the same way a branch
     /// condition is — an unreadable one would evaluate false and remove the
     /// step from the flow silently.
@@ -255,10 +425,9 @@ mod tests {
         assert_eq!(flow.steps[0].if_condition, None);
         assert_eq!(flow.steps[1].if_condition.as_deref(), Some("always()"));
 
-        let err = parse_flow_yaml(
-            "name: t\nsteps:\n  - id: a\n    prompt: go\n    if: \"! .ok\"\n",
-        )
-        .unwrap_err();
+        let err =
+            parse_flow_yaml("name: t\nsteps:\n  - id: a\n    prompt: go\n    if: \"! .ok\"\n")
+                .unwrap_err();
         assert!(
             err.contains("if: condition"),
             "the refusal must name what it refused: {}",

@@ -1,6 +1,8 @@
 use forge_core::GateVerdict;
 
+pub mod exec;
 pub mod log;
+pub mod slots;
 
 pub struct CiResult {
     pub green: bool,
@@ -13,6 +15,14 @@ pub fn run_ci_script(command: &str) -> CiResult {
 }
 
 /// Run the CI command, optionally inside a specific directory (a worktree).
+///
+/// The command is not run directly any more: it is desugared into the one-step
+/// run flow it has always meant — see [`exec::ci_command_flow`] — and that
+/// step's single command is what executes. The verdict is unchanged because
+/// the execution is: [`exec::run_commands`] hands the string to
+/// `sh -c` in `dir`, which is the call this function used to make itself.
+/// That is the whole of the compatibility guarantee for a project whose only
+/// CI configuration is a `ci_command:` string.
 pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
     if command.is_empty() {
         return CiResult {
@@ -21,11 +31,12 @@ pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
             stderr: "no ci_command configured".to_string(),
         };
     }
-    let r = forge_git::run_in("sh", &["-c", command], dir);
+    let step = exec::ci_command_step(command);
+    let output = exec::RunExecutor.run_full(&step, dir.map(std::path::Path::new));
     CiResult {
-        green: r.exit_ok,
-        stdout: r.stdout,
-        stderr: r.stderr,
+        green: output.success,
+        stdout: output.stdout,
+        stderr: output.stderr,
     }
 }
 
@@ -101,6 +112,36 @@ mod tests {
         assert!(!r.green, "should not find marker.txt without dir routing");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Criterion 5: a project whose only CI configuration is `ci_command:` is
+    /// running a one-step run flow now, and gets the verdict it always got.
+    ///
+    /// The assertion is an equality and not a re-statement of the expected
+    /// answer: whatever the desugared step concludes is what `run_ci_script_in`
+    /// reports, for a command that passes and for one that fails. That is the
+    /// compatibility guarantee, and it holds without touching `.forgectl.yaml`.
+    #[test]
+    fn ci_command_goes_through_the_one_step_run_flow_and_keeps_its_verdict() {
+        for command in ["echo hello", "exit 1", "test -f definitely-not-here"] {
+            let flow = exec::ci_command_flow(command);
+            assert_eq!(flow.steps.len(), 1, "one step for {:?}", command);
+            assert_eq!(flow.steps[0].run, vec![command.to_string()]);
+
+            let step = exec::ci_command_step(command);
+            let through_the_step = exec::RunExecutor.run_full(&step, None);
+            let through_run_ci = run_ci_script(command);
+            assert_eq!(
+                through_run_ci.green, through_the_step.success,
+                "the desugared step and run_ci_script disagree about {:?}",
+                command
+            );
+        }
+
+        // And the two verdicts are not both constant: the loop above would pass
+        // vacuously if every command in it were green.
+        assert!(run_ci_script("echo hello").green);
+        assert!(!run_ci_script("exit 1").green);
     }
 
     #[test]

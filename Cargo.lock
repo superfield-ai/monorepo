@@ -164,6 +164,7 @@ name = "forge-ci"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-flow",
  "forge-git",
  "serde_json",
 ]
@@ -428,6 +429,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "forge-agent",
+ "forge-ci",
  "forge-core",
  "forge-flow",
  "forge-supervisor",
