@@ -3609,41 +3609,108 @@ mod tests {
         );
     }
 
-    /// Archived records are exempt, like the archived groups `audit_groups`
-    /// skips: the load leaves a stub whose empty vectors say nothing about the
-    /// plan.
+    /// Done records are exempt, and that one exemption is the whole of the
+    /// archived one: `Database::feature_archived` defines archived as
+    /// `archived_at.is_some() && status.is_done()`, so an archived record is
+    /// a done record with a date on it.
+    ///
+    /// Driven through `validate_feature`, which is the only caller that can
+    /// test the exemption at all. `audit_features` `continue`s on
+    /// `is_done()` before the shared body is reached, so an audit-side
+    /// assertion here would stay green with the exemption deleted and would
+    /// be evidence of nothing; `validate_feature` has no done-skip of its
+    /// own, so the shared body's is the one that has to fire.
     #[test]
-    fn audit_features_exempts_an_archived_feature_from_the_touchpoint_check() {
+    fn validate_feature_exempts_done_and_archived_records_from_the_touchpoint_check() {
         let mut db = Database::new();
         let mut f = make_feature("filed");
+        f.status = FeatureStatus::Specced;
+        f.expected_touchpoints = Vec::new();
+        db.add_feature(f);
+        db.add_group({
+            let mut g = make_group("p1");
+            g.children = vec![GroupChild::Feature("filed".to_string())];
+            g
+        });
+        assert!(
+            db.validate_feature("filed")
+                .iter()
+                .any(|e| e == "missing expected_touchpoints"),
+            "the same record must be flagged while it is live: {:?}",
+            db.validate_feature("filed")
+        );
+
+        // Wontfix: dropped work nobody is going to declare touchpoints for.
+        db.features.get_mut("filed").unwrap().status = FeatureStatus::Wontfix;
+        assert!(
+            !db.validate_feature("filed")
+                .iter()
+                .any(|e| e.contains("touchpoints")),
+            "errs were {:?}",
+            db.validate_feature("filed")
+        );
+
+        // Archived, built the way the store means it — done, with the month
+        // it is filed under. This is also the shape `Feature::archived_stub`
+        // hands back for a record the load did not open.
+        {
+            let f = db.features.get_mut("filed").unwrap();
+            f.status = FeatureStatus::Merged;
+            f.archived_at = Some(1);
+        }
+        assert!(
+            !db.validate_feature("filed")
+                .iter()
+                .any(|e| e.contains("touchpoints")),
+            "errs were {:?}",
+            db.validate_feature("filed")
+        );
+
+        // The date alone is not the exemption, and must not become one: a
+        // record whose status says it is live is flagged whatever
+        // `archived_at` holds. That is the half `feature_archived` spells out
+        // — clearing the date is not what brings a record back out.
+        db.features.get_mut("filed").unwrap().status = FeatureStatus::Specced;
+        assert!(
+            db.validate_feature("filed")
+                .iter()
+                .any(|e| e == "missing expected_touchpoints"),
+            "errs were {:?}",
+            db.validate_feature("filed")
+        );
+    }
+
+    /// The audit side of the same rule: a merged record is not reported.
+    ///
+    /// Stated for the record, not as evidence about the shared body —
+    /// `audit_features`' own `is_done()` skip is what covers this half, and
+    /// this assertion holds with the shared body's exemption deleted. What it
+    /// does bite is the check itself: with `touchpoint_findings` gone or
+    /// never called, the first assertion fails.
+    #[test]
+    fn audit_features_does_not_report_touchpoints_for_a_merged_feature() {
+        let mut db = Database::new();
+        let mut f = make_feature("shipped");
         f.status = FeatureStatus::Specced;
         f.expected_touchpoints = Vec::new();
         db.add_feature(f);
         assert!(
             db.audit_features_pure()
                 .iter()
-                .any(|i| i.contains("expected_touchpoints")),
-            "the same record must be flagged while it is active"
-        );
-
-        db.features.get_mut("filed").unwrap().archived_at = Some(1);
-        assert!(
-            !db.audit_features_pure()
-                .iter()
-                .any(|i| i.contains("expected_touchpoints")),
+                .any(|i| i == "shipped: missing expected_touchpoints"),
             "issues were {:?}",
             db.audit_features_pure()
         );
 
-        // And wontfix, the other exemption the existing checks already make.
-        let mut w = make_feature("dropped");
-        w.status = FeatureStatus::Wontfix;
-        w.expected_touchpoints = Vec::new();
-        db.add_feature(w);
+        {
+            let f = db.features.get_mut("shipped").unwrap();
+            f.status = FeatureStatus::Merged;
+            f.archived_at = Some(1);
+        }
         assert!(
             !db.audit_features_pure()
                 .iter()
-                .any(|i| i.starts_with("dropped:")),
+                .any(|i| i.starts_with("shipped:")),
             "issues were {:?}",
             db.audit_features_pure()
         );
@@ -3688,26 +3755,62 @@ mod tests {
         );
     }
 
-    /// A proposed feature has no spec yet, so an empty touchpoint list is not
-    /// news — the missing criteria and test plan already say it.
+    /// A proposed feature is not flagged for touchpoints, because the audit
+    /// is already calling that record incomplete for a reason that subsumes
+    /// it.
+    ///
+    /// The record is built the way a load builds one: `recompute_status`
+    /// derives `Proposed` from empty `acceptance_criteria` and no branch sha,
+    /// and `plan::load` re-derives every status, so a `Proposed` record with
+    /// criteria filled is a shape no store can hand out. The first assertion
+    /// is the one that makes the exemption honest — the audit *does* speak
+    /// about this record, so the suppressed touchpoint line is a duplicate
+    /// rather than a silence.
     #[test]
     fn audit_features_does_not_flag_a_proposed_feature_for_touchpoints() {
         let mut db = Database::new();
         let mut f = make_feature("idea");
         f.status = FeatureStatus::Proposed;
+        f.acceptance_criteria = Vec::new();
+        f.branch_sha = None;
         f.parallel_safe = true;
         f.expected_touchpoints = Vec::new();
+        let mut probe = f.clone();
         db.add_feature(f);
+
+        // The status this test hand-sets is the status the derivation would
+        // reach for this record, so the exemption is being tested against a
+        // record the plan can actually contain.
+        probe.status = FeatureStatus::Specced;
+        assert!(
+            crate::dag::recompute_status(&mut probe, 0) && probe.status == FeatureStatus::Proposed,
+            "recompute_status derived {:?}, so this record is not really proposed",
+            probe.status
+        );
+
         let issues = db.audit_features_pure();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i == "idea: missing acceptance_criteria"),
+            "the exemption's premise: the audit already reports this record \
+             incomplete, so a touchpoint line would repeat it. issues were {:?}",
+            issues
+        );
         assert!(
             !issues.iter().any(|i| i.contains("touchpoints")),
             "issues were {:?}",
             issues
         );
 
-        // Spec it and the same record is flagged, so the exemption is the
-        // status and not some other reason the check never ran.
-        db.features.get_mut("idea").unwrap().status = FeatureStatus::Specced;
+        // Spec it — criteria and all, the way `fctl set-criteria` would — and
+        // the same record is flagged, so the exemption is the status and not
+        // some other reason the check never ran.
+        {
+            let f = db.features.get_mut("idea").unwrap();
+            f.status = FeatureStatus::Specced;
+            f.acceptance_criteria = vec!["crit 1".to_string()];
+        }
         let issues = db.audit_features_pure();
         assert!(
             issues

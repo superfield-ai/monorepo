@@ -843,14 +843,36 @@ pub fn bump_to_soonest(
 /// check, so the two cannot disagree about what an unusable touchpoint list
 /// is. The caller prefixes the id if its output convention wants one.
 ///
-/// Empty touchpoints are a finding only once a spec exists. A `Proposed`
-/// feature has not been specced yet, and both callers already report it
-/// incomplete through its missing criteria and test plan, so a third line
-/// would say the same thing a third time. Done and archived records are
-/// exempt for the reason `audit_groups` skips an archived group: nothing is
-/// going to act on them, and the load leaves a stub in an archived record's
-/// place whose empty vectors are an artefact of the deferred read rather than
-/// a fact about the plan.
+/// Two statuses are exempt, for two different reasons.
+///
+/// `Proposed` is what `recompute_status` derives for a feature with no
+/// acceptance criteria and no branch sha, and `plan::load` re-derives every
+/// status over the whole map at the end of every load, so a record that
+/// reaches either caller as `Proposed` has empty `acceptance_criteria` — and
+/// both callers already say `missing acceptance_criteria` about it. Empty
+/// touchpoints there are the state `add-feature` leaves behind when nobody
+/// passed `--touchpoints` (the arg has no default), not something a speccer
+/// omitted. The invariant is the load's, not this function's: a
+/// hand-built `Proposed` record with criteria filled would escape both lines,
+/// so the tests here build the status the way the derivation does.
+///
+/// Done — `Merged | Wontfix`, per `FeatureStatus::is_done` — is also the whole
+/// of the archived exemption. `Database::feature_archived` defines archived as
+/// `archived_at.is_some() && status.is_done()`, and says why both halves are
+/// needed, so testing `is_done()` alone already covers every record the store
+/// files under `archive/`, including the stubs a load leaves in their place
+/// (`Feature::archived_stub` sets `status: Merged`). Reading `archived_at` on
+/// its own would be the bug that doc warns about — it would suppress the
+/// finding on a live record whose date was never cleared.
+///
+/// The cost of exempting done here, stated because it is real and one call
+/// away: `validate_feature` skips nothing else for a done record, so `fctl
+/// validate-feature` on an archived wontfix feature prints `missing
+/// acceptance_criteria` and no touchpoint line. That is the price of the two
+/// callers answering the same question about the same record, which is the
+/// reason this function exists — `audit_features` `continue`s on `is_done()`
+/// before it ever gets here, and a body that did not agree would make
+/// `audit-features` and `validate-feature` differ on merged records.
 ///
 /// `parallel_safe` earns a second line instead of a longer first one. An
 /// empty list is missing data; an empty list flagged safe to run beside
@@ -858,7 +880,7 @@ pub fn bump_to_soonest(
 /// reader has to be told which of the two they are looking at.
 pub fn touchpoint_findings(f: &Feature) -> Vec<String> {
     let mut findings = Vec::new();
-    if f.status == FeatureStatus::Proposed || f.status.is_done() || f.archived_at.is_some() {
+    if f.status == FeatureStatus::Proposed || f.status.is_done() {
         return findings;
     }
     if !f.expected_touchpoints.is_empty() {
