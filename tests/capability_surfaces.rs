@@ -1,0 +1,196 @@
+//! What the two surfaces that describe the capability boundary say, measured
+//! against what the gate does when you type the command.
+//!
+//! `show-plan`'s footer said reshaping the DAG "(dependencies, groups, bump)"
+//! needed `FORGECTL_CAPS=replan`. `group-add-feature` has always been gated on
+//! `plan`, which is granted by default. Since `AGENTS.md` tells every agent to
+//! run `show-plan` first, the footer was the most-read sentence in the tool and
+//! it was wrong about the one operation that decides whether new work lands in
+//! the plan or behind it — an ungrouped feature sorts after everything planned.
+//!
+//! These run the **real binary** rather than the library: the footer is a thing
+//! the process prints, and a claim about what an agent reads has to be measured
+//! against what comes out of stdout.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Exit code for a capability refusal, from `forge_core::exit::EXIT_CAPABILITY`.
+/// Repeated as a literal on purpose: 3 is the part callers depend on.
+const REFUSED: i32 = 3;
+
+fn scratch(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "forgectl-cap-surfaces-{}-{}",
+        name,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// Run `fctl --db <store> <args…>` in the posture this is all about: no
+/// `FORGECTL_CAPS` at all, which is the default grant.
+fn fctl(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env_remove("FORGECTL_CAPS")
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .expect("the fctl binary must be runnable")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// Read a rendered capability block back the way an agent reads it: which
+/// family heading each command name is printed beneath.
+///
+/// `open_family` recognizes a heading line and yields the capability it opens;
+/// everything else contributes comma-separated names to the open family.
+fn families_from(
+    text: &str,
+    open_family: impl Fn(&str) -> Option<String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut family: Option<String> = None;
+    for line in text.lines() {
+        if let Some(cap) = open_family(line) {
+            family = Some(cap);
+            continue;
+        }
+        let Some(cap) = family.clone() else { continue };
+        if !line.starts_with("    ") && !line.starts_with("      ") {
+            family = None;
+            continue;
+        }
+        for name in line.split(',') {
+            let name = name.trim();
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                out.insert(name.to_string(), cap.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `show-plan`'s footer: `  <cap>   granted by default   <summary>`.
+fn plan_footer_families(text: &str) -> std::collections::BTreeMap<String, String> {
+    families_from(text, |line| {
+        let rest = line.strip_prefix("  ")?;
+        if rest.starts_with(' ') {
+            return None;
+        }
+        let cap = rest.split_whitespace().next()?;
+        matches!(cap, "spec" | "plan" | "replan").then(|| cap.to_string())
+    })
+}
+
+/// `show-capabilities`' table: `  [yes] plan    <summary>`.
+fn show_capabilities_families(text: &str) -> std::collections::BTreeMap<String, String> {
+    families_from(text, |line| {
+        let rest = line.strip_prefix("  [")?;
+        let cap = rest.split(']').nth(1)?.split_whitespace().next()?;
+        matches!(cap, "spec" | "plan" | "replan").then(|| cap.to_string())
+    })
+}
+
+/// The reported contradiction, end to end.
+///
+/// Two-phase on purpose: the same binary, in the same posture, is asked to run
+/// both commands, so "the footer is right" is measured against a refusal that
+/// actually happened and a success that actually happened — not against the
+/// footer agreeing with a second copy of itself.
+#[test]
+fn the_plan_footer_agrees_with_what_the_default_grant_actually_permits() {
+    let root = scratch("footer");
+    let store = root.join("work.plan");
+
+    assert_eq!(
+        fctl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fctl(
+            &store,
+            &[
+                "add-group",
+                "e1-foundations",
+                "--name",
+                "Foundations",
+                "--goal",
+                "lay the base"
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // What the gate does.
+    let grouped = fctl(&store, &["group-add-feature", "e1-foundations", "aa"]);
+    assert_eq!(
+        grouped.status.code(),
+        Some(0),
+        "group-add-feature must succeed with no FORGECTL_CAPS set:\n{}\n{}",
+        stdout(&grouped),
+        String::from_utf8_lossy(&grouped.stderr),
+    );
+    let bumped = fctl(&store, &["bump-now", "aa"]);
+    assert_eq!(
+        bumped.status.code(),
+        Some(REFUSED),
+        "bump-now must be refused in the same posture:\n{}",
+        stdout(&bumped),
+    );
+
+    // What the footer says about those same two commands.
+    let footer = plan_footer_families(&stdout(&fctl(&store, &["show-plan"])));
+    assert_eq!(
+        footer.get("group-add-feature").map(String::as_str),
+        Some("plan"),
+        "show-plan's footer contradicts a group-add-feature that just succeeded: {:?}",
+        footer,
+    );
+    assert_eq!(
+        footer.get("bump-now").map(String::as_str),
+        Some("replan"),
+        "show-plan's footer contradicts a bump-now that was just refused: {:?}",
+        footer,
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The two surfaces describe one boundary, so they name one family for every
+/// command. Compared as whole maps: a command that only one of them prints is
+/// as much a contradiction as one they file differently.
+#[test]
+fn show_plan_and_show_capabilities_file_every_command_the_same_way() {
+    let root = scratch("agree");
+    let store = root.join("work.plan");
+    assert_eq!(
+        fctl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let footer = plan_footer_families(&stdout(&fctl(&store, &["show-plan"])));
+    let table = show_capabilities_families(&stdout(&fctl(&store, &["show-capabilities"])));
+
+    assert!(
+        footer.contains_key("group-add-feature") && footer.contains_key("bump-now"),
+        "the footer parse found nothing to compare: {:?}",
+        footer
+    );
+    assert_eq!(footer, table);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

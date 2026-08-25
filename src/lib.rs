@@ -764,20 +764,28 @@ impl Capability {
         }
     }
 
-    /// What holding this capability lets a caller do, as `show-capabilities`
-    /// prints it. A method rather than a `match` buried in the printer so a
-    /// test can read it without capturing stdout: this line is the only place
-    /// a caller is told what a capability covers, and it silently fell a
-    /// whole spec field behind the table it describes.
-    fn gates(self) -> &'static str {
+    /// The shape of what this capability covers, in one line, above the list
+    /// of commands that make it up.
+    ///
+    /// It describes the family and names no command: naming them here is what
+    /// let the descriptions drift from the gate. [`Capability::commands`] is
+    /// the enumeration, and it is generated from the gate itself.
+    fn summary(self) -> &'static str {
         match self {
-            Capability::Spec => {
-                "edit a feature's spec (problem, criteria, test plan, handoff, \
-                 risk, kind, touchpoints, test surfaces, spec quality)"
-            }
-            Capability::Plan => "add work (add-feature, add-group, place it in the tree)",
-            Capability::Replan => "re-wire the DAG (dependencies, nesting, parallelism, bump)",
+            Capability::Spec => "edit the spec of work already in the plan",
+            Capability::Plan => "add work to the plan and place it in the tree",
+            Capability::Replan => "re-wire or unplace planned work, and force execution order",
         }
+    }
+
+    /// Every command the gate assigns to this capability, spelled the way a
+    /// caller types it.
+    ///
+    /// Generated from the same `capability_families!` declaration
+    /// [`required_capability`] is generated from, so no surface that prints
+    /// this can claim a boundary the gate does not enforce.
+    fn commands(self) -> Vec<String> {
+        commands_requiring(self)
     }
 
     fn parse(token: &str) -> Option<Capability> {
@@ -832,131 +840,243 @@ pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
     Ok(caps)
 }
 
-/// The capability a command requires, or `None` if it is ungated.
+/// Declare which capability each subcommand needs — once, for everything that
+/// depends on the answer.
 ///
-/// Ungated by design: every read-only query, and everything that records what
-/// git/CI/review actually did. Those describe reality; they don't reshape the
-/// plan, and gating them would only push agents into editing the DB by hand.
+/// Expands to [`required_capability`], the exhaustive match the gate consults,
+/// and to `commands_requiring`, the command list `show-capabilities` and
+/// `show-plan`'s footer print. Those descriptions used to be prose written out
+/// beside this match, and they drifted from it: the footer said reshaping the
+/// DAG "(dependencies, groups, bump)" needed `replan`, while
+/// `group-add-feature` has been gated on `plan` — granted by default — since
+/// the commit that introduced capabilities. `AGENTS.md` opens by telling every
+/// agent to run `show-plan` before anything else, so the contradiction was
+/// being read far more often than the gate was being hit. One declaration
+/// removes the room for it.
 ///
-/// Every arm matches `Commands::Foo { .. }` uniformly, whether or not `Foo`
+/// Each arm matches `Commands::Foo { .. }` uniformly, whether or not `Foo`
 /// actually has fields — deliberately, so a variant gaining or losing a field
 /// never turns into a diff here. `unneeded_struct_pattern` disagrees for the
 /// unit variants; overridden rather than fragmenting the style.
-#[allow(clippy::unneeded_struct_pattern)]
-fn required_capability(command: &Commands) -> Option<Capability> {
-    match command {
-        // --- Re-wiring the DAG ---
-        Commands::AddDependency { .. }
-        | Commands::RemoveDependency { .. }
-        | Commands::SetParallelSafe { .. }
-        | Commands::SetParallelGroup { .. }
-        | Commands::GroupRemoveFeature { .. }
-        | Commands::GroupRemoveChild { .. }
-        | Commands::SetGroupDepends { .. }
-        | Commands::RemoveGroupDepends { .. }
-        | Commands::SetGroupParallel { .. }
-        | Commands::SetGroupScoutFeature { .. }
-        | Commands::AddParallelGroup { .. }
-        | Commands::RemoveParallelGroup { .. }
-        | Commands::Bump { .. }
-        | Commands::BumpNow { .. }
-        | Commands::ClearBumpNow { .. }
+macro_rules! capability_families {
+    ($($cap:expr => [$($variant:ident),* $(,)?],)*) => {
+        /// The capability a command requires, or `None` if it is ungated.
+        ///
+        /// Ungated by design: every read-only query, and everything that
+        /// records what git/CI/review actually did. Those describe reality;
+        /// they don't reshape the plan, and gating them would only push agents
+        /// into editing the DB by hand.
+        #[allow(clippy::unneeded_struct_pattern)]
+        fn required_capability(command: &Commands) -> Option<Capability> {
+            match command {
+                $($(Commands::$variant { .. } => $cap,)*)*
+            }
+        }
+
+        /// The commands `required_capability` answers `cap` for, in the order
+        /// the declaration above lists them and spelled the way a caller types
+        /// them.
+        fn commands_requiring(cap: Capability) -> Vec<String> {
+            let mut out = Vec::new();
+            $(
+                if $cap == Some(cap) {
+                    $(out.push(kebab_case(stringify!($variant)));)*
+                }
+            )*
+            out
+        }
+    };
+}
+
+capability_families! {
+    // --- Re-wiring the DAG ---
+    Some(Capability::Replan) => [
+        AddDependency,
+        RemoveDependency,
+        SetParallelSafe,
+        SetParallelGroup,
+        GroupRemoveFeature,
+        GroupRemoveChild,
+        SetGroupDepends,
+        RemoveGroupDepends,
+        SetGroupParallel,
+        SetGroupScoutFeature,
+        AddParallelGroup,
+        RemoveParallelGroup,
+        Bump,
+        BumpNow,
+        ClearBumpNow,
         // `set-status` is safe to leave ungated because it is forward-only and
         // takes only `wontfix`: an agent may drop work from the plan, never put
         // it back. `reopen` is exactly that inverse — a decision a human made
         // not to do something, undone — so it is gated like every other verb
         // that returns work to the selectable set.
-        | Commands::Reopen { .. }
-        | Commands::AdhocIntegrate { .. } => Some(Capability::Replan),
+        Reopen,
+        AdhocIntegrate,
+    ],
 
-        // --- Adding work to the plan ---
-        Commands::AddFeature { .. }
-        | Commands::AddGroup { .. }
-        | Commands::GroupAddFeature { .. }
-        | Commands::GroupAddChild { .. }
-        | Commands::AdhocStart { .. }
-        | Commands::Capture { .. }
-        | Commands::SetGroupSerializationReason { .. } => Some(Capability::Plan),
+    // --- Adding work to the plan ---
+    //
+    // Placing a feature in a group lives here, not above: putting new work
+    // where it belongs is part of recording it, and an agent that cannot do it
+    // leaves the work ungrouped, which sorts behind everything planned.
+    Some(Capability::Plan) => [
+        AddFeature,
+        AddGroup,
+        GroupAddFeature,
+        GroupAddChild,
+        AdhocStart,
+        Capture,
+        SetGroupSerializationReason,
+    ],
 
-        // --- Specifying work already in the plan ---
-        Commands::SetCriteria { .. }
-        | Commands::SetTestPlan { .. }
-        | Commands::SetHandoff { .. }
-        | Commands::SetProblem { .. }
-        | Commands::SetKind { .. }
-        | Commands::SetRisk { .. }
-        | Commands::SetSpecQuality { .. }
-        | Commands::SetTouchpoints { .. }
-        | Commands::SetTestSurfaces { .. } => Some(Capability::Spec),
+    // --- Specifying work already in the plan ---
+    Some(Capability::Spec) => [
+        SetCriteria,
+        SetTestPlan,
+        SetHandoff,
+        SetProblem,
+        SetKind,
+        SetRisk,
+        SetSpecQuality,
+        SetTouchpoints,
+        SetTestSurfaces,
+    ],
 
-        // --- Ungated ---
-        //
-        // Listed one by one rather than caught by a `_` arm on purpose: with a
-        // catch-all, a newly added command silently defaults to ungated, and
-        // the one command most likely to be added here is another way to
-        // reshape the plan. Exhaustiveness turns that into a compile error, so
-        // the decision has to be made rather than defaulted into.
-        Commands::SetStatus { .. }
-        | Commands::SetBranch { .. }
-        | Commands::SetCi { .. }
-        | Commands::SetReview { .. }
-        | Commands::ListFeatures { .. }
-        | Commands::ShowFeature { .. }
-        | Commands::ListGroups { .. }
-        | Commands::ShowGroup { .. }
-        | Commands::ShowReady { .. }
-        | Commands::ShowWaterfall { .. }
-        | Commands::ShowPlan { .. }
-        | Commands::CheckMergeReady { .. }
-        | Commands::CheckGroupComplete { .. }
-        | Commands::ArchiveStatus { .. }
+    // --- Ungated ---
+    //
+    // Listed one by one rather than caught by a `_` arm on purpose: with a
+    // catch-all, a newly added command silently defaults to ungated, and the
+    // one command most likely to be added here is another way to reshape the
+    // plan. Exhaustiveness turns that into a compile error, so the decision has
+    // to be made rather than defaulted into.
+    None => [
+        SetStatus,
+        SetBranch,
+        SetCi,
+        SetReview,
+        ListFeatures,
+        ShowFeature,
+        ListGroups,
+        ShowGroup,
+        ShowReady,
+        ShowWaterfall,
+        ShowPlan,
+        CheckMergeReady,
+        CheckGroupComplete,
+        ArchiveStatus,
         // Reading this node's own CI logs, and enforcing the operator's own
-        // retention policy over them: neither reshapes the plan, and `ci
-        // prune` is exactly the "recording what actually happened to the
-        // disk" case the ungated set is for.
-        | Commands::Ci { .. }
-        | Commands::Export { .. }
-        | Commands::Import { .. }
-        | Commands::Shell { .. }
-        | Commands::SyncBranch { .. }
-        | Commands::RunCi { .. }
-        | Commands::SyncReview { .. }
-        | Commands::SyncAll { .. }
-        | Commands::SyncAllFeatures { .. }
-        | Commands::EnsureWorktree { .. }
-        | Commands::FindWorktree { .. }
-        | Commands::CleanupWorktrees { .. }
-        | Commands::WorktreeStatus { .. }
-        | Commands::CheckClean { .. }
-        | Commands::TreeStatus { .. }
-        | Commands::SelectNext { .. }
-        | Commands::SelectBatch { .. }
+        // retention policy over them: neither reshapes the plan, and `ci prune`
+        // is exactly the "recording what actually happened to the disk" case
+        // the ungated set is for.
+        Ci,
+        Export,
+        Import,
+        Shell,
+        SyncBranch,
+        RunCi,
+        SyncReview,
+        SyncAll,
+        SyncAllFeatures,
+        EnsureWorktree,
+        FindWorktree,
+        CleanupWorktrees,
+        WorktreeStatus,
+        CheckClean,
+        TreeStatus,
+        SelectNext,
+        SelectBatch,
         // Ungated for the same reason `select-next --claim` is: a claim is a
         // fact about who is working, not a reshaping of the plan, and the
         // caller told to record one is by definition the one holding no
         // capability grant worth the name.
-        | Commands::Claim { .. }
-        | Commands::ReleaseClaim { .. }
-        | Commands::PlanPosition { .. }
-        | Commands::StatusSummary { .. }
-        | Commands::MergeFeature { .. }
-        | Commands::Backup { .. }
-        | Commands::ValidateFeature { .. }
-        | Commands::Tick { .. }
-        | Commands::AutoLoop { .. }
-        | Commands::RetryStalled { .. }
-        | Commands::Remediate { .. }
-        | Commands::IdleWork { .. }
-        | Commands::AuditFeatures { .. }
-        | Commands::AuditGroups { .. }
-        | Commands::AuditGates { .. }
-        | Commands::AdhocStatus { .. }
-        | Commands::SetCiCommand { .. }
-        | Commands::ShowCiCommand { .. }
-        | Commands::SetDefaultBranch { .. }
-        | Commands::ShowDefaultBranch { .. }
-        | Commands::ShowCapabilities { .. } => None,
+        Claim,
+        ReleaseClaim,
+        PlanPosition,
+        StatusSummary,
+        MergeFeature,
+        Backup,
+        ValidateFeature,
+        Tick,
+        AutoLoop,
+        RetryStalled,
+        Remediate,
+        IdleWork,
+        AuditFeatures,
+        AuditGroups,
+        AuditGates,
+        AdhocStatus,
+        SetCiCommand,
+        ShowCiCommand,
+        SetDefaultBranch,
+        ShowDefaultBranch,
+        ShowCapabilities,
+    ],
+}
+
+/// Lay a command list out as comma-separated lines no wider than `width`,
+/// each indented by `indent` spaces.
+///
+/// The lists are long enough that a single line would wrap wherever the
+/// reader's terminal happened to end, which is the one thing a list of names
+/// somebody has to type must not do.
+fn wrap_commands(items: &[String], indent: usize, width: usize) -> Vec<String> {
+    let pad = " ".repeat(indent);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let piece = if i + 1 == items.len() {
+            item.clone()
+        } else {
+            format!("{},", item)
+        };
+        if line.is_empty() {
+            line = format!("{}{}", pad, piece);
+        } else if line.chars().count() + 1 + piece.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+            line = format!("{}{}", pad, piece);
+        } else {
+            line.push(' ');
+            line.push_str(&piece);
+        }
     }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// The capability block `show-plan` prints at the end of its output.
+///
+/// Every word of it comes off the `capability_families!` declaration and
+/// `DEFAULT_CAPS` — the same two things `show-capabilities` and the gate itself
+/// read — so a command that changes family changes this block in the same
+/// commit. What it replaced was a hand-written pair of lines that had come to
+/// contradict the gate: they filed grouping under `replan`, which the gate has
+/// never asked for it.
+fn capability_footer_lines() -> Vec<String> {
+    let mut out = vec![
+        "CAPABILITIES (FORGECTL_CAPS; `fctl show-capabilities` prints what you hold)".to_string(),
+    ];
+    for cap in ALL_CAPS {
+        let grant = if DEFAULT_CAPS.contains(cap) {
+            "granted by default"
+        } else {
+            "withheld by default"
+        };
+        out.push(format!(
+            "  {:<7} {:<21}{}",
+            cap.as_str(),
+            grant,
+            cap.summary()
+        ));
+        out.extend(wrap_commands(&cap.commands(), 4, 88));
+    }
+    out.push(
+        "  Write up the commands you are not granted and hand them to the operator".to_string(),
+    );
+    out.push("  rather than self-granting.".to_string());
+    out
 }
 
 /// The subcommand name as the user typed it, for error messages.
@@ -966,7 +1086,12 @@ fn required_capability(command: &Commands) -> Option<Capability> {
 /// out of sync the first time a command is renamed.
 fn command_name(command: &Commands) -> String {
     let debug = format!("{:?}", command);
-    let variant = debug.split([' ', '(', '{']).next().unwrap_or("<unknown>");
+    kebab_case(debug.split([' ', '(', '{']).next().unwrap_or("<unknown>"))
+}
+
+/// Kebab-case a `Commands` variant name the way clap renders it as a
+/// subcommand: `SetCiCommand` becomes `set-ci-command`.
+fn kebab_case(variant: &str) -> String {
     let mut out = String::new();
     for (i, ch) in variant.char_indices() {
         if ch.is_ascii_uppercase() {
@@ -2455,9 +2580,18 @@ fn execute_command(
             println!();
             println!("  A feature is done when its acceptance criteria are met and its test plan passes.");
             println!("  Status is derived from git and CI — never hand-set it; set-status takes only wontfix.");
-            println!("  Reshaping the DAG (dependencies, groups, bump) needs FORGECTL_CAPS=replan, which is");
-            println!("  withheld by default: write up the commands and hand them over rather than self-granting.");
             println!("  There are no pull requests and no GitHub issues here; this plan is the source of truth.");
+            println!();
+            // Printed from the gate rather than written out here. The two
+            // lines this replaced were written out here, and they said
+            // reshaping the DAG "(dependencies, groups, bump)" needed
+            // `replan` — while `group-add-feature` was, and is, gated on
+            // `plan`. AGENTS.md opens by telling every agent to run show-plan
+            // before anything else, which makes this the most-read description
+            // of the boundary in the tool.
+            for line in capability_footer_lines() {
+                println!("{}", line);
+            }
             CommandOutcome::ok()
         }
 
@@ -4864,7 +4998,10 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
     println!();
     for cap in ALL_CAPS {
         let held = if granted.contains(cap) { "yes" } else { "NO " };
-        println!("  [{}] {:<7} {}", held, cap.as_str(), cap.gates());
+        println!("  [{}] {:<7} {}", held, cap.as_str(), cap.summary());
+        for line in wrap_commands(&cap.commands(), 14, 88) {
+            println!("{}", line);
+        }
     }
     println!();
     println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
@@ -4936,8 +5073,13 @@ fn shell_help() -> String {
     out.push('\n');
     out.push_str("'exit' or 'quit' ends the session. '<command> --help' lists the options\n");
     out.push_str("collapsed into [opts] above, and '--db' is supplied for you.\n");
-    out.push_str("Plan-rewiring commands (dependencies, nesting, parallelism, bump)\n");
-    out.push_str("need the 'replan' capability; run show-capabilities to see yours.\n");
+    // The family description comes off `Capability`, not out of a third
+    // hand-written sentence about the same boundary: this one said
+    // "dependencies, nesting, parallelism, bump", and `group-add-child` —
+    // nesting — has never needed `replan`.
+    out.push_str("The 'replan' capability covers commands that\n");
+    out.push_str(Capability::Replan.summary());
+    out.push_str(".\nRun show-capabilities for the full list and the ones you hold.\n");
     out
 }
 
@@ -6382,33 +6524,29 @@ mod tests {
     }
 
     /// `show-capabilities` is the one place a caller is told what a capability
-    /// buys them, and the plugin points agents at it by name. Derived from the
-    /// command names rather than spot-checked, so a spec setter added later
-    /// cannot be left out of the sentence that claims to list them.
+    /// buys them, and the plugin points agents at it by name. The list it
+    /// prints is generated from the gate, so what is worth pinning is the
+    /// generated list itself: the spec family is these nine setters and
+    /// nothing else, so a setter that quietly changes family is a failure here
+    /// rather than a surprise at the gate.
     #[test]
-    fn the_spec_capability_description_names_every_spec_setter() {
-        let description = Capability::Spec.gates();
-        let setters = [
-            "set-problem",
-            "set-criteria",
-            "set-test-plan",
-            "set-handoff",
-            "set-risk",
-            "set-kind",
-            "set-touchpoints",
-            "set-test-surfaces",
-            "set-spec-quality",
-        ];
-        for setter in setters {
-            let field = setter.trim_start_matches("set-").replace('-', " ");
-            assert!(
-                description.contains(&field),
-                "the spec capability description omits {} ({:?}): {}",
-                setter,
-                field,
-                description
-            );
-        }
+    fn the_spec_capability_lists_every_spec_setter_and_only_those() {
+        let listed = Capability::Spec.commands();
+        let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+        assert_eq!(
+            listed,
+            vec![
+                "set-criteria",
+                "set-test-plan",
+                "set-handoff",
+                "set-problem",
+                "set-kind",
+                "set-risk",
+                "set-spec-quality",
+                "set-touchpoints",
+                "set-test-surfaces",
+            ]
+        );
     }
 
     /// The kinds have to reach the operator from the parser itself. clap gets
@@ -7816,6 +7954,282 @@ mod tests {
         let msg = check_capability(&cmd, &[], None).unwrap_err();
         assert!(msg.contains("unidentified"), "{}", msg);
         assert!(msg.contains("granted: none"), "{}", msg);
+    }
+
+    /// One exemplar of every command the gate assigns a capability to.
+    ///
+    /// Built out in full, rather than sampled, so the footer sweep below can
+    /// assert it has accounted for every name the footer prints: a command
+    /// that joins a family and is not added here fails that count instead of
+    /// silently dropping out of the coverage.
+    fn every_gated_command() -> Vec<Commands> {
+        vec![
+            // replan
+            Commands::AddDependency {
+                feature: "a".into(),
+                depends_on: "b".into(),
+            },
+            Commands::RemoveDependency {
+                feature: "a".into(),
+                depends_on: "b".into(),
+            },
+            Commands::SetParallelSafe {
+                id: "a".into(),
+                safe: true,
+            },
+            Commands::SetParallelGroup {
+                id: "a".into(),
+                group: None,
+            },
+            Commands::GroupRemoveFeature {
+                group_id: "g".into(),
+                feature_id: "a".into(),
+            },
+            Commands::GroupRemoveChild {
+                parent_id: "g".into(),
+                child_id: "h".into(),
+            },
+            Commands::SetGroupDepends {
+                group_id: "g".into(),
+                depends_on: "h".into(),
+            },
+            Commands::RemoveGroupDepends {
+                group_id: "g".into(),
+                depends_on: "h".into(),
+            },
+            Commands::SetGroupParallel {
+                group_id: "g".into(),
+                parallel: true,
+            },
+            Commands::SetGroupScoutFeature {
+                group_id: "g".into(),
+                feature_id: None,
+            },
+            Commands::AddParallelGroup {
+                group_id: "g".into(),
+                group_name: "p".into(),
+                feature_ids: vec![],
+            },
+            Commands::RemoveParallelGroup {
+                group_id: "g".into(),
+                group_name: "p".into(),
+            },
+            Commands::Bump { id: "a".into() },
+            Commands::BumpNow { id: "a".into() },
+            Commands::ClearBumpNow { id: "a".into() },
+            Commands::Reopen { id: "a".into() },
+            Commands::AdhocIntegrate {
+                id: "a".into(),
+                group: "g".into(),
+            },
+            // plan
+            Commands::AddFeature {
+                id: "a".into(),
+                problem: "p".into(),
+                branch_name: "feature/a".into(),
+                status: FeatureStatus::Proposed,
+                acceptance_criteria: vec![],
+                test_plan: vec![],
+                agent_handoff: String::new(),
+                kind: FeatureKind::Feature,
+                risk: 5,
+                touchpoints: vec![],
+                test_surfaces: vec![],
+            },
+            Commands::AddGroup {
+                id: "g".into(),
+                name: "G".into(),
+                goal: "goal".into(),
+                completion: "all".into(),
+                n_of_m: None,
+            },
+            Commands::GroupAddFeature {
+                group_id: "g".into(),
+                feature_id: "a".into(),
+            },
+            Commands::GroupAddChild {
+                parent_id: "g".into(),
+                child_id: "h".into(),
+            },
+            Commands::AdhocStart {
+                id: "a".into(),
+                branch: "feature/a".into(),
+            },
+            Commands::Capture {
+                id: "a".into(),
+                message: None,
+                push: false,
+                dry_run: true,
+                pathspecs: vec![],
+            },
+            Commands::SetGroupSerializationReason {
+                group_id: "g".into(),
+                reason: Some("why".into()),
+            },
+            // spec
+            Commands::SetCriteria {
+                id: "a".into(),
+                criteria: vec!["c".into()],
+            },
+            Commands::SetTestPlan {
+                id: "a".into(),
+                steps: vec!["t".into()],
+            },
+            Commands::SetHandoff {
+                id: "a".into(),
+                handoff: "h".into(),
+            },
+            Commands::SetProblem {
+                id: "a".into(),
+                problem: "p".into(),
+            },
+            Commands::SetKind {
+                id: "a".into(),
+                kind: FeatureKind::Feature,
+            },
+            Commands::SetRisk {
+                id: "a".into(),
+                risk: 3,
+            },
+            Commands::SetSpecQuality {
+                id: "a".into(),
+                quality: Some("full".into()),
+            },
+            Commands::SetTouchpoints {
+                id: "a".into(),
+                touchpoints: vec!["src/lib.rs".into()],
+            },
+            Commands::SetTestSurfaces {
+                id: "a".into(),
+                surfaces: vec!["unit".into()],
+            },
+        ]
+    }
+
+    /// Read `show-plan`'s capability block back the way an agent reads it:
+    /// which family each command name is printed under.
+    ///
+    /// A two-space-indented line opens a family, a four-space-indented line
+    /// lists commands in the open one, and the closing prose — two-space
+    /// indented, opening no family — closes it again.
+    fn footer_families() -> std::collections::BTreeMap<String, Capability> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut family: Option<Capability> = None;
+        for line in capability_footer_lines() {
+            match line.strip_prefix("  ") {
+                Some(rest) if !rest.starts_with("  ") => {
+                    family = Capability::parse(rest.split(' ').next().unwrap_or(""));
+                }
+                _ => {
+                    let Some(cap) = family else { continue };
+                    for name in line.split(',') {
+                        let name = name.trim();
+                        if !name.is_empty() {
+                            out.insert(name.to_string(), cap);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The footer files every command under the capability the gate actually
+    /// demands for it.
+    ///
+    /// This is the assertion the old footer could not have passed. It was two
+    /// hand-written lines saying reshaping the DAG "(dependencies, groups,
+    /// bump)" needed `replan`, while `group-add-feature` was gated on `plan` —
+    /// and `show-plan` is the first thing every agent is told to run, so the
+    /// contradiction was being read far more often than the gate was being
+    /// hit. Reading the rendered text back and comparing it against
+    /// `required_capability` is what makes a command changing family without
+    /// the footer changing with it a test failure.
+    #[test]
+    fn the_plan_footer_files_each_command_under_the_family_the_gate_enforces() {
+        let printed = footer_families();
+        for cmd in every_gated_command() {
+            let name = command_name(&cmd);
+            let filed = printed
+                .get(&name)
+                .unwrap_or_else(|| panic!("show-plan's footer never names {}", name));
+            assert_eq!(
+                Some(*filed),
+                required_capability(&cmd),
+                "the footer files {} under {} while the gate requires {:?}",
+                name,
+                filed.as_str(),
+                required_capability(&cmd).map(Capability::as_str),
+            );
+        }
+        assert_eq!(
+            printed.len(),
+            every_gated_command().len(),
+            "the footer prints {} commands and this sweep knows {}: {:?}",
+            printed.len(),
+            every_gated_command().len(),
+            printed.keys().collect::<Vec<_>>(),
+        );
+    }
+
+    /// The reported case, on all three surfaces at once.
+    ///
+    /// `fctl group-add-feature e1-foundations <id>` succeeds with no
+    /// `FORGECTL_CAPS` set and `bump-now` in the same posture is refused. The
+    /// footer used to say the opposite about the first of those, so it is
+    /// asserted here against the same default grant the gate is asked about,
+    /// and against the list `show-capabilities` prints.
+    #[test]
+    fn grouping_is_granted_by_default_and_bump_now_is_not_on_every_surface() {
+        let default = parse_caps(None).unwrap();
+        let group = Commands::GroupAddFeature {
+            group_id: "e1-foundations".into(),
+            feature_id: "capability-footer-contradicts-itself".into(),
+        };
+        let bump = Commands::BumpNow {
+            id: "capability-footer-contradicts-itself".into(),
+        };
+
+        // The gate.
+        assert!(
+            check_capability(&group, &default, None).is_ok(),
+            "group-add-feature is refused under the default grant"
+        );
+        let refused = check_capability(&bump, &default, None)
+            .expect_err("bump-now must be refused under the default grant");
+        assert!(refused.contains("'replan'"), "{}", refused);
+
+        // What `show-capabilities` prints.
+        assert!(Capability::Plan
+            .commands()
+            .iter()
+            .any(|c| c == "group-add-feature"));
+        assert!(Capability::Replan
+            .commands()
+            .iter()
+            .any(|c| c == "bump-now"));
+
+        // What `show-plan`'s footer prints, including which side of the
+        // default grant it puts each family on.
+        let printed = footer_families();
+        assert_eq!(printed.get("group-add-feature"), Some(&Capability::Plan));
+        assert_eq!(printed.get("bump-now"), Some(&Capability::Replan));
+        let heading = |cap: Capability| {
+            capability_footer_lines()
+                .into_iter()
+                .find(|l| l.starts_with(&format!("  {} ", cap.as_str())))
+                .unwrap_or_else(|| panic!("the footer has no {} heading", cap.as_str()))
+        };
+        assert!(
+            heading(Capability::Plan).contains("granted by default"),
+            "{}",
+            heading(Capability::Plan)
+        );
+        assert!(
+            heading(Capability::Replan).contains("withheld by default"),
+            "{}",
+            heading(Capability::Replan)
+        );
     }
 
     /// A spec that documents CLI surface has to be able to name a flag. Every
