@@ -820,10 +820,13 @@ pub fn select_batch(
 /// wave is whatever plan order says it is, declared or blind, because plan
 /// order owns that pick; touchpoints only decide what may run *beside* it.
 /// `bumped_now` work is the one case where that head is more than one feature,
-/// and it is not filtered here either. Nor is this a
-/// promise the wave cannot conflict: the check compares two *declarations*, so
-/// a file neither feature listed in `expected_touchpoints` is a collision
-/// neither this nor any other selector can see.
+/// and it is not filtered here either — `result` is built from
+/// `ordered[..bumped_count]` before the loop below runs, so two `bump-now`
+/// features declaring the same path are both returned and neither appears in
+/// `skipped`. Nor is this a promise the wave cannot conflict: the check
+/// compares two *declarations*, so a file neither feature listed in
+/// `expected_touchpoints` is a collision neither this nor any other selector
+/// can see.
 ///
 /// A candidate has to clear three things, in this order, and only the last two
 /// are recorded as skips:
@@ -835,8 +838,16 @@ pub fn select_batch(
 ///    the absence of the evidence disjointness would be read off. `add-feature`
 ///    leaves that list empty when nobody passes `--touchpoints`, so treating it
 ///    as conflict-free would hand out the widest parallelism for the least
-///    information — and `audit-features` already reports the same emptiness as
-///    a finding (`touchpoint_findings`).
+///    information. `audit-features` is only a partial backstop here: it reports
+///    `missing expected_touchpoints` through [`touchpoint_findings`], but that
+///    function returns early on `FeatureStatus::Proposed`, while [`selectable`]
+///    asks only `!status.is_done()` — so the bare `add-feature` record this
+///    step refuses is precisely the one the audit is silent about. Checked on
+///    the built binary against all three commands that could have named it:
+///    `audit-features` and `validate-feature` print `missing
+///    acceptance_criteria` and no touchpoint line, and `show-feature` omits
+///    its `Touchpoints:` line entirely when the list is empty. The
+///    [`SkipReason::Blind`] line is what names it instead.
 /// 3. Its declaration does not meet any already-accepted pick's, by
 ///    [`shared_touchpoints`] — the same [`touchpoint_covers`] rule `check-clean`
 ///    attributes a dirty path with, so directory-vs-file containment counts.
@@ -2541,6 +2552,53 @@ mod tests {
             select_batch(&features, &groups, &[], None, 0, 3).len(),
             4,
             "and a wider bound reaches the fourth"
+        );
+    }
+
+    /// The documented hole, pinned so the docs cannot drift off it.
+    ///
+    /// `docs/architecture.md` and both plugin files now state that the head of
+    /// the wave is ungated and that a `bump-now` head can be several features
+    /// sharing a file. That is a claim about behaviour, so it gets a test: the
+    /// head is built from `ordered[..bumped_count]` before the loop that
+    /// compares touchpoints, so both bumped features come back and neither is
+    /// recorded as a skip. If someone ever does gate the head, this test fails
+    /// and points at the three prose sites that have to change with it.
+    #[test]
+    fn two_bumped_features_sharing_a_file_are_both_still_handed_out() {
+        let (mut features, groups) = wave(&[("one", &["src/lib.rs"]), ("two", &["src/lib.rs"])]);
+        for id in ["one", "two"] {
+            features.get_mut(id).unwrap().bumped_now = true;
+        }
+
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["one".to_string(), "two".to_string()],
+            "a bumped head is not filtered on touchpoints, shared file and all"
+        );
+        assert!(
+            batch.skipped.is_empty(),
+            "and nothing is reported as skipped, so there is no SKIP line either: {:?}",
+            batch.skipped
+        );
+
+        // Un-bump the second and the same pair is separated, which is what
+        // makes the first half of this test a statement about `bumped_now`
+        // rather than about the two declarations.
+        features.get_mut("two").unwrap().bumped_now = false;
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(batch.picks, vec!["one".to_string()]);
+        assert_eq!(
+            batch.skipped,
+            vec![SpeculativeSkip {
+                feature_id: "two".to_string(),
+                reason: SkipReason::Overlap {
+                    with: "one".to_string(),
+                    paths: vec!["src/lib.rs".to_string()],
+                },
+            }],
+            "as a speculative candidate the very same feature loses the slot"
         );
     }
 

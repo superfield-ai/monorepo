@@ -69,6 +69,33 @@ fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
     out
 }
 
+/// The same invocation without the success assertion, for `tick`.
+///
+/// `tick` folds its `sync-all` phase into its own exit status, and in a fixture
+/// with no `ci_command` and no feature branches every gate fails to run — so a
+/// tick here exits 1 while still printing the selection this file is about.
+/// Asserting success would test the fixture, not the report.
+fn fctl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .current_dir(dir)
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("FORGECTL_TRUNK")
+        .env_remove("FORGECTL_DB")
+        .env("FORGECTL_CAPS", "all")
+        .env(
+            "FORGECTL_STATE_DIR",
+            store
+                .parent()
+                .expect("store sits in the scratch root")
+                .join("state"),
+        )
+        .output()
+        .expect("the fctl binary must be runnable")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -204,6 +231,62 @@ fn select_batch_says_a_candidate_was_dropped_for_declaring_no_files() {
         out.contains("SKIP blind: no expected_touchpoints"),
         "and the drop says it was the empty declaration; got:\n{}",
         out
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `tick` reports the narrowing too, not only `select-batch`.
+///
+/// `tick` is the surface `auto-loop` drives and the one
+/// `claude-plugin/forgectl/skills/forgectl-workflow/SKILL.md` and
+/// `claude-plugin/forgectl/commands/next.md` both promise a `SKIP` line from.
+/// It builds its own report from `select_batch_with_skips` rather than calling
+/// `select-batch`, so a `SKIP` block present in one and absent in the other is
+/// a thing the code can do — and did, until this test.
+///
+/// Two phases again, so a pass cannot mean nothing was schedulable: phase one
+/// requires the overlap named, phase two moves the candidate off the shared
+/// file and requires it back in the wave with no `SKIP` at all.
+#[test]
+fn tick_prints_the_skip_line_for_a_candidate_it_narrowed_out() {
+    let (root, repo, store) = repo_and_store("tick-skip");
+    feature(&repo, &store, "primary", "p1", "src/lib.rs", false);
+    feature(&repo, &store, "collider", "p2", "src/lib.rs", true);
+
+    let before = stdout(&fctl_any_status(&repo, &store, &["tick", "--allow-dirty"]));
+    assert!(
+        before.contains("PRIMARY primary"),
+        "the tick still reports a primary; got:\n{}",
+        before
+    );
+    assert!(
+        !before.contains("SPEC collider"),
+        "collider declares the primary's file, so the tick must not offer it; got:\n{}",
+        before
+    );
+    assert!(
+        before.contains("SKIP collider: touchpoints overlap primary at src/lib.rs"),
+        "a tick that narrows a wave has to say so, in the same words select-batch uses; got:\n{}",
+        before
+    );
+
+    // Phase two: one declaration changed, nothing else.
+    fctl(
+        &repo,
+        &store,
+        &["set-touchpoints", "collider", "src/other.rs"],
+    );
+    let after = stdout(&fctl_any_status(&repo, &store, &["tick", "--allow-dirty"]));
+    assert!(
+        after.contains("SPEC collider"),
+        "with the overlap gone the tick offers collider again; got:\n{}",
+        after
+    );
+    assert!(
+        !after.contains("SKIP"),
+        "and prints no SKIP block when nothing was dropped; got:\n{}",
+        after
     );
 
     let _ = std::fs::remove_dir_all(root);

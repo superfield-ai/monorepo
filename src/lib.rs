@@ -4020,10 +4020,14 @@ fn execute_command(
                     db.record_select(id);
                 }
                 // Why the wave is as wide as it is. `select-batch` prints
-                // the same lines; a tick that dropped them would be the only
-                // caller of the selector that narrows silently. One blank
-                // line ahead of the block rather than one per line: the picks
-                // above are stanzas, the skips are a list.
+                // the same lines from the same `SelectedBatch.skipped`, so the
+                // two surfaces a human reads agree. They are not the only
+                // callers of the selector: `workctl loop --parallel` calls
+                // `Database::select_batch`, which returns `.picks` alone, so
+                // that loop still narrows without saying so — see the comment
+                // on its selection block. One blank line ahead of the block
+                // rather than one per line: the picks above are stanzas, the
+                // skips are a list.
                 if !selection.skipped.is_empty() {
                     println!();
                     for skip in &selection.skipped {
