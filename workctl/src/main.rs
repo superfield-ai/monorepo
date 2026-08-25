@@ -6557,11 +6557,17 @@ steps:
         a.branch_name = "feature/a".into();
         a.dependencies.clear();
         a.parallel_safe = true;
+        // Distinct files. `work_feature` gives every clone the same
+        // `src/auth.rs`, and `select_batch` will not put two features that
+        // declare the same path in one wave — which would leave `b` never
+        // dispatched, so this test would pass on a loop that claims nothing.
+        a.expected_touchpoints = vec!["src/a.rs".into()];
         let mut b = work_feature();
         b.id = "b".into();
         b.branch_name = "feature/b".into();
         b.dependencies.clear();
         b.parallel_safe = true;
+        b.expected_touchpoints = vec!["src/b.rs".into()];
         db.add_feature(a);
         db.add_feature(b);
         register_test_flow(&mut db);

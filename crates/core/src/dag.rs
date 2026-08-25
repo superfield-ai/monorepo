@@ -650,6 +650,131 @@ pub fn select_next(
         .next()
 }
 
+/// Whether the declared touchpoint `touchpoint` covers `path`.
+///
+/// Two functions call it, and they are the reason it is one function.
+/// [`features_claiming`] is what `check-clean` and `tree-status` attribute a
+/// dirty path with — `forgectl::features_claiming` is a one-line forward to
+/// it rather than a second implementation — and [`shared_touchpoints`] is
+/// what [`select_batch_with_skips`] refuses a speculative slot with. Grep
+/// `touchpoint_covers` to check that list; outside the tests below there are
+/// no other call sites.
+///
+/// A touchpoint is a path prefix, not a string: `crates/core` covers
+/// `crates/core/src/dag.rs`. A trailing slash on the declaration is trimmed
+/// so `crates/core/` and `crates/core` mean the same thing, and the `/`
+/// appended before the prefix test is what stops `crates/core` from covering
+/// `crates/core-extra/lib.rs`.
+pub fn touchpoint_covers(touchpoint: &str, path: &str) -> bool {
+    let t = touchpoint.trim_end_matches('/');
+    path == t || path.starts_with(&format!("{}/", t))
+}
+
+/// Features whose declared touchpoints cover `path`.
+///
+/// "trunk is dirty" is a nag; "these edits are in capture-work's territory"
+/// is something the reader can act on. Sorted by id so two runs over the same
+/// `HashMap` print the same line.
+pub fn features_claiming(features: &HashMap<String, Feature>, path: &str) -> Vec<String> {
+    let mut ids: Vec<String> = features
+        .iter()
+        .filter(|(_, f)| {
+            f.expected_touchpoints
+                .iter()
+                .any(|t| touchpoint_covers(t, path))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The declared paths two features would both be editing, by the same
+/// [`touchpoint_covers`] rule `check-clean` attributes a dirty path with.
+///
+/// Containment is checked in both directions, because either side may be the
+/// broader declaration: a feature naming the directory
+/// `claude-plugin/forgectl/commands` collides with one naming the file
+/// `claude-plugin/forgectl/commands/next.md` whichever of the two is `a`. The
+/// path reported is the narrower of the pair — the thing actually shared —
+/// and the result is sorted and deduplicated so the message is stable.
+///
+/// An empty result is not a promise of disjointness when either list is
+/// empty; that case is the caller's to refuse, and `select_batch` does.
+pub fn shared_touchpoints(a: &Feature, b: &Feature) -> Vec<String> {
+    let mut shared: Vec<String> = Vec::new();
+    for ta in &a.expected_touchpoints {
+        for tb in &b.expected_touchpoints {
+            if touchpoint_covers(ta, tb) {
+                shared.push(tb.trim_end_matches('/').to_string());
+            } else if touchpoint_covers(tb, ta) {
+                shared.push(ta.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    shared.sort();
+    shared.dedup();
+    shared
+}
+
+/// Why a candidate that was otherwise eligible did not get a speculative slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The candidate declares no touchpoints, so nothing shows it disjoint
+    /// from the wave. Blind is unschedulable beside other work, not safe.
+    Blind,
+    /// A pick already in the wave declares no touchpoints, so no overlap with
+    /// it can be ruled out either.
+    BlindNeighbour { with: String },
+    /// Both sides declared, and the declarations meet at these paths.
+    Overlap { with: String, paths: Vec<String> },
+}
+
+/// One rejected speculative candidate and the reason, so a wave that comes
+/// back narrow can say what it left out instead of just being short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeSkip {
+    pub feature_id: String,
+    pub reason: SkipReason,
+}
+
+impl SkipReason {
+    /// The reason on its own, without the candidate's id in front of it.
+    pub fn explain(&self) -> String {
+        match self {
+            SkipReason::Blind => {
+                "no expected_touchpoints, so nothing shows it disjoint from the wave".to_string()
+            }
+            SkipReason::BlindNeighbour { with } => format!(
+                "{} has no expected_touchpoints, so no overlap with it can be ruled out",
+                with
+            ),
+            SkipReason::Overlap { with, paths } => {
+                format!("touchpoints overlap {} at {}", with, paths.join(", "))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for SpeculativeSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.feature_id, self.reason.explain())
+    }
+}
+
+/// What [`select_batch_with_skips`] answers: the wave, and the eligible
+/// candidates touchpoints kept out of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedBatch {
+    /// Primary first, then the speculative picks that survived.
+    pub picks: Vec<String>,
+    /// Candidates that passed every other test and lost the slot on
+    /// touchpoints. Not a record of every rejection: a candidate that is not
+    /// `parallel_safe`, or sits in the primary's group, never reaches the
+    /// touchpoint test and is not listed here.
+    pub skipped: Vec<SpeculativeSkip>,
+}
+
 /// The primary pick plus whatever speculative work can run alongside it.
 ///
 /// The primary pick is `ready_ordered`'s head — the same value `select_next`
@@ -675,6 +800,9 @@ pub fn select_next(
 /// handed it out. `plan_score` already scores both (ungrouped work sorts last,
 /// at `UNGROUPED_ORDER`), so ranking them is not a new decision; only acting
 /// on the rank in this entry point is.
+///
+/// The picks alone. [`select_batch_with_skips`] is the same call and also
+/// hands back the candidates touchpoints kept out.
 pub fn select_batch(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -683,6 +811,46 @@ pub fn select_batch(
     now: u64,
     max_speculative: usize,
 ) -> Vec<String> {
+    select_batch_with_skips(features, groups, history, caller, now, max_speculative).picks
+}
+
+/// [`select_batch`], plus why each eligible candidate lost its slot.
+///
+/// **Touchpoints gate the speculative slots and nothing else.** The head of the
+/// wave is whatever plan order says it is, declared or blind, because plan
+/// order owns that pick; touchpoints only decide what may run *beside* it.
+/// `bumped_now` work is the one case where that head is more than one feature,
+/// and it is not filtered here either. Nor is this a
+/// promise the wave cannot conflict: the check compares two *declarations*, so
+/// a file neither feature listed in `expected_touchpoints` is a collision
+/// neither this nor any other selector can see.
+///
+/// A candidate has to clear three things, in this order, and only the last two
+/// are recorded as skips:
+///
+/// 1. `parallel_safe`, and a different group from the primary — unchanged, and
+///    silent, because a same-group candidate lost on plan order rather than on
+///    files.
+/// 2. It declares touchpoints at all. An empty list is not disjointness; it is
+///    the absence of the evidence disjointness would be read off. `add-feature`
+///    leaves that list empty when nobody passes `--touchpoints`, so treating it
+///    as conflict-free would hand out the widest parallelism for the least
+///    information — and `audit-features` already reports the same emptiness as
+///    a finding (`touchpoint_findings`).
+/// 3. Its declaration does not meet any already-accepted pick's, by
+///    [`shared_touchpoints`] — the same [`touchpoint_covers`] rule `check-clean`
+///    attributes a dirty path with, so directory-vs-file containment counts.
+///
+/// Every accepted pick is compared against, not just the primary, so a wave of
+/// three is pairwise disjoint rather than merely disjoint from its head.
+pub fn select_batch_with_skips(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+    max_speculative: usize,
+) -> SelectedBatch {
     let ordered = ready_ordered(features, groups, history, caller, now);
 
     // Immediately: every feature marked for immediate execution and eligible.
@@ -710,6 +878,7 @@ pub fn select_batch(
     // order. Eligibility is not re-tested — `ordered` is already filtered by
     // `selectable`, which is the point: a speculative slot cannot offer a
     // feature the primary slot would have refused.
+    let mut skipped: Vec<SpeculativeSkip> = Vec::new();
     for id in ordered {
         if result.len() > max_speculative {
             break;
@@ -717,7 +886,10 @@ pub fn select_batch(
         if result.contains(&id) {
             continue;
         }
-        if !features.get(&id).is_some_and(|f| f.parallel_safe) {
+        let Some(candidate) = features.get(&id) else {
+            continue;
+        };
+        if !candidate.parallel_safe {
             continue;
         }
         // Same group as the primary means it lost the primary slot on plan
@@ -729,10 +901,48 @@ pub fn select_batch(
         {
             continue;
         }
-        result.push(id);
+        // Files. See this function's doc comment for why an empty declaration
+        // is a refusal rather than a pass.
+        if candidate.expected_touchpoints.is_empty() {
+            skipped.push(SpeculativeSkip {
+                feature_id: id,
+                reason: SkipReason::Blind,
+            });
+            continue;
+        }
+        let mut refused: Option<SkipReason> = None;
+        for taken in &result {
+            let Some(other) = features.get(taken) else {
+                continue;
+            };
+            if other.expected_touchpoints.is_empty() {
+                refused = Some(SkipReason::BlindNeighbour {
+                    with: taken.clone(),
+                });
+                break;
+            }
+            let paths = shared_touchpoints(candidate, other);
+            if !paths.is_empty() {
+                refused = Some(SkipReason::Overlap {
+                    with: taken.clone(),
+                    paths,
+                });
+                break;
+            }
+        }
+        match refused {
+            Some(reason) => skipped.push(SpeculativeSkip {
+                feature_id: id,
+                reason,
+            }),
+            None => result.push(id),
+        }
     }
 
-    result
+    SelectedBatch {
+        picks: result,
+        skipped,
+    }
 }
 
 /// A human-readable "where does this sit in the plan" line, for
@@ -1158,6 +1368,16 @@ mod tests {
     use super::*;
     use crate::model::GateVerdict;
 
+    /// Declare a feature's files. `make_feature` leaves
+    /// `expected_touchpoints` empty on purpose — that is what `add-feature`
+    /// writes — and `select_batch` refuses a blind candidate a speculative
+    /// slot, so any fixture that wants its parallel work offered has to say
+    /// what it edits.
+    fn touching(mut f: Feature, paths: &[&str]) -> Feature {
+        f.expected_touchpoints = paths.iter().map(|p| p.to_string()).collect();
+        f
+    }
+
     fn make_feature(id: &str) -> Feature {
         Feature {
             archived_at: None,
@@ -1477,7 +1697,7 @@ mod tests {
         features.insert("gate".to_string(), make_feature("gate"));
         features.insert("blocker".to_string(), make_feature("blocker"));
         for id in ["bumped", "dep-open", "spun", "held"] {
-            let mut f = make_feature(id);
+            let mut f = touching(make_feature(id), &[&format!("src/{}.rs", id)]);
             f.parallel_safe = true;
             features.insert(id.to_string(), f);
         }
@@ -2081,11 +2301,11 @@ mod tests {
     fn select_batch_returns_primary_and_speculative() {
         let mut features = HashMap::new();
         let mut groups = HashMap::new();
-        let mut a = make_feature("a");
+        let mut a = touching(make_feature("a"), &["src/a.rs"]);
         a.parallel_safe = false;
-        let mut b = make_feature("b");
+        let mut b = touching(make_feature("b"), &["src/b.rs"]);
         b.parallel_safe = true;
-        let mut c = make_feature("c");
+        let mut c = touching(make_feature("c"), &["src/c.rs"]);
         c.parallel_safe = true;
         features.insert("a".to_string(), a);
         features.insert("b".to_string(), b);
@@ -2102,6 +2322,341 @@ mod tests {
         let batch = select_batch(&features, &groups, &[], None, 0, 2);
         assert_eq!(batch.len(), 3);
         assert_eq!(batch[0], "a");
+    }
+
+    /// One feature per group, in the argument's order: `sorted_leaf_group_ids`
+    /// sorts by group id and these are `g0`, `g1`, … so plan order is the
+    /// order written here. The first entry is the primary and is not
+    /// `parallel_safe`; every later one is, so the only rule left that can
+    /// keep a candidate out is the touchpoint comparison under test.
+    fn wave(specs: &[(&str, &[&str])]) -> (HashMap<String, Feature>, HashMap<String, Group>) {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        for (i, (id, paths)) in specs.iter().enumerate() {
+            let mut f = touching(make_feature(id), paths);
+            f.parallel_safe = i > 0;
+            features.insert((*id).to_string(), f);
+            let gid = format!("g{}", i);
+            let mut g = make_group(&gid);
+            g.children = vec![GroupChild::Feature((*id).to_string())];
+            groups.insert(gid, g);
+        }
+        (features, groups)
+    }
+
+    /// The reproduction, from the plan on 2026-08-24: two ready features that
+    /// both edit `src/lib.rs` were offered as one wave, and only a
+    /// hand-written dependency edge kept them apart.
+    ///
+    /// Two phases. Phase one requires the collision refused *and named*;
+    /// phase two moves the same candidate to a file of its own and requires
+    /// it back in the wave — so a pass cannot mean the candidate was never
+    /// schedulable in the first place.
+    #[test]
+    fn select_batch_refuses_a_candidate_that_shares_a_file_with_the_primary() {
+        let (mut features, groups) = wave(&[
+            ("primary", &["src/lib.rs"]),
+            ("collider", &["src/lib.rs"]),
+            ("clear", &["docs/x.md"]),
+        ]);
+
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string(), "clear".to_string()],
+            "the shared file costs collider its slot, and only its slot"
+        );
+        assert_eq!(
+            batch.skipped,
+            vec![SpeculativeSkip {
+                feature_id: "collider".to_string(),
+                reason: SkipReason::Overlap {
+                    with: "primary".to_string(),
+                    paths: vec!["src/lib.rs".to_string()],
+                },
+            }],
+            "and the refusal names the path rather than happening silently"
+        );
+        assert_eq!(
+            batch.skipped[0].to_string(),
+            "collider: touchpoints overlap primary at src/lib.rs"
+        );
+
+        // Phase two: one declaration changed, nothing else.
+        features.get_mut("collider").unwrap().expected_touchpoints = vec!["src/other.rs".into()];
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec![
+                "primary".to_string(),
+                "collider".to_string(),
+                "clear".to_string()
+            ],
+            "with the overlap gone the same candidate fills the same slot"
+        );
+        assert!(batch.skipped.is_empty(), "and nothing is refused");
+    }
+
+    /// A touchpoint is a path prefix, so the directory and a file under it are
+    /// the same territory whichever side declared the broader one. The third
+    /// feature is the guard against a bare `starts_with`: `commands-extra` is
+    /// not inside `commands`.
+    #[test]
+    fn select_batch_treats_a_directory_touchpoint_as_covering_files_under_it() {
+        let (features, groups) = wave(&[
+            ("primary", &["claude-plugin/forgectl/commands"]),
+            ("under", &["claude-plugin/forgectl/commands/next.md"]),
+            ("sibling", &["claude-plugin/forgectl/commands-extra/x.md"]),
+        ]);
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string(), "sibling".to_string()]
+        );
+        assert_eq!(
+            batch.skipped,
+            vec![SpeculativeSkip {
+                feature_id: "under".to_string(),
+                reason: SkipReason::Overlap {
+                    with: "primary".to_string(),
+                    paths: vec!["claude-plugin/forgectl/commands/next.md".to_string()],
+                },
+            }],
+            "the narrower path is the shared one, and it is what gets reported"
+        );
+
+        // The other way round: the candidate holds the directory.
+        let (features, groups) = wave(&[
+            ("primary", &["claude-plugin/forgectl/commands/next.md"]),
+            ("over", &["claude-plugin/forgectl/commands/"]),
+        ]);
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(batch.picks, vec!["primary".to_string()]);
+        assert_eq!(
+            batch.skipped[0].reason,
+            SkipReason::Overlap {
+                with: "primary".to_string(),
+                paths: vec!["claude-plugin/forgectl/commands/next.md".to_string()],
+            },
+            "containment counts in both directions, trailing slash and all"
+        );
+    }
+
+    /// Empty is not disjoint. `add-feature` writes an empty
+    /// `expected_touchpoints` whenever nobody passes `--touchpoints`, so
+    /// reading that as "conflicts with nothing" would hand out the widest
+    /// parallelism on the least evidence.
+    #[test]
+    fn select_batch_never_offers_a_candidate_that_declares_no_files() {
+        let (mut features, groups) =
+            wave(&[("primary", &["src/lib.rs"]), ("blind", &["docs/x.md"])]);
+        features
+            .get_mut("blind")
+            .unwrap()
+            .expected_touchpoints
+            .clear();
+
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string()],
+            "nothing shows blind disjoint from the wave, so it does not join it"
+        );
+        assert_eq!(
+            batch.skipped,
+            vec![SpeculativeSkip {
+                feature_id: "blind".to_string(),
+                reason: SkipReason::Blind,
+            }]
+        );
+        assert!(
+            batch.skipped[0]
+                .to_string()
+                .contains("no expected_touchpoints"),
+            "the exclusion says why: {}",
+            batch.skipped[0]
+        );
+
+        // Declare something disjoint and the same feature is offered.
+        features.get_mut("blind").unwrap().expected_touchpoints = vec!["docs/x.md".into()];
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string(), "blind".to_string()]
+        );
+    }
+
+    /// The same policy applied to the head of the wave. A blind primary is
+    /// still the primary — plan order owns that pick — but nothing can be
+    /// shown disjoint from it, so no speculative slot is filled beside it.
+    #[test]
+    fn a_primary_that_declares_no_files_gets_no_speculative_company() {
+        let (mut features, groups) =
+            wave(&[("primary", &["src/lib.rs"]), ("other", &["docs/x.md"])]);
+        features
+            .get_mut("primary")
+            .unwrap()
+            .expected_touchpoints
+            .clear();
+
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string()],
+            "the primary is untouched by this rule; what runs beside it is not"
+        );
+        assert_eq!(
+            batch.skipped,
+            vec![SpeculativeSkip {
+                feature_id: "other".to_string(),
+                reason: SkipReason::BlindNeighbour {
+                    with: "primary".to_string(),
+                },
+            }]
+        );
+    }
+
+    /// Disjoint work is not penalised: every slot the caller asked for still
+    /// gets filled, and raising the bound reaches the fourth feature.
+    #[test]
+    fn select_batch_fills_every_speculative_slot_when_the_files_are_disjoint() {
+        let (features, groups) = wave(&[
+            ("primary", &["src/a.rs"]),
+            ("one", &["src/b.rs"]),
+            ("two", &["src/c.rs"]),
+            ("three", &["src/d.rs"]),
+        ]);
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string(), "one".to_string(), "two".to_string()],
+            "two speculative slots asked for, two filled"
+        );
+        assert!(
+            batch.skipped.is_empty(),
+            "nothing overlaps, so nothing is refused: {:?}",
+            batch.skipped
+        );
+        assert_eq!(
+            select_batch(&features, &groups, &[], None, 0, 3).len(),
+            4,
+            "and a wider bound reaches the fourth"
+        );
+    }
+
+    /// Pairwise, not star-shaped: a candidate is compared against every pick
+    /// already in the wave, so two speculative picks cannot collide with each
+    /// other while each stays clear of the primary.
+    #[test]
+    fn select_batch_compares_a_candidate_against_the_picks_it_already_accepted() {
+        let (features, groups) = wave(&[
+            ("primary", &["src/p.rs"]),
+            ("first", &["src/shared.rs"]),
+            ("second", &["src/shared.rs"]),
+        ]);
+        let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
+        assert_eq!(
+            batch.picks,
+            vec!["primary".to_string(), "first".to_string()]
+        );
+        assert_eq!(
+            batch.skipped,
+            vec![SpeculativeSkip {
+                feature_id: "second".to_string(),
+                reason: SkipReason::Overlap {
+                    with: "first".to_string(),
+                    paths: vec!["src/shared.rs".to_string()],
+                },
+            }],
+            "the collision is with the accepted speculative pick, and is named as such"
+        );
+    }
+
+    /// `select_batch` and `check-clean` answer off one rule.
+    ///
+    /// `forgectl::features_claiming` — what `check-clean` and `tree-status`
+    /// render a dirty path with — is a one-line forward to
+    /// [`features_claiming`] here, and both it and [`shared_touchpoints`] test
+    /// containment with [`touchpoint_covers`]. This pins the consequence: the
+    /// path attribution that names both features and the scheduler refusal
+    /// that separates them agree about the same directory-vs-file pair. A
+    /// second matcher that dropped prefix awareness would break one half of
+    /// this while leaving the other green.
+    #[test]
+    fn the_wave_check_and_the_dirty_path_attribution_use_the_same_rule() {
+        let (features, groups) = wave(&[
+            ("primary", &["claude-plugin/forgectl/commands"]),
+            ("under", &["claude-plugin/forgectl/commands/next.md"]),
+        ]);
+        assert_eq!(
+            features_claiming(&features, "claude-plugin/forgectl/commands/next.md"),
+            vec!["primary".to_string(), "under".to_string()],
+            "check-clean attributes that file to both features"
+        );
+        assert!(
+            !select_batch(&features, &groups, &[], None, 0, 2).contains(&"under".to_string()),
+            "so the scheduler must not put both in one wave"
+        );
+        assert_eq!(
+            features_claiming(&features, "claude-plugin/forgectl/commands-extra/x.md"),
+            Vec::<String>::new(),
+            "and neither rule treats a sibling directory as covered"
+        );
+    }
+
+    /// The containment rule itself, without a scheduler around it. The last
+    /// two cases are what a plain `starts_with` would get wrong.
+    #[test]
+    fn a_touchpoint_covers_itself_and_what_sits_under_it() {
+        assert!(touchpoint_covers("src/lib.rs", "src/lib.rs"), "exact match");
+        assert!(
+            touchpoint_covers("crates/core", "crates/core/src/dag.rs"),
+            "a directory covers a file under it"
+        );
+        assert!(
+            touchpoint_covers("crates/core/", "crates/core/src/dag.rs"),
+            "a trailing slash on the declaration means the same thing"
+        );
+        assert!(
+            !touchpoint_covers("crates/core/src/dag.rs", "crates/core"),
+            "and not the other way round: a file does not cover its directory"
+        );
+        assert!(
+            !touchpoint_covers("crates/core", "crates/core-extra/lib.rs"),
+            "a sibling whose name merely starts the same is not covered"
+        );
+    }
+
+    /// [`shared_touchpoints`] answers with the paths, so a caller can name
+    /// them; and it answers the same whichever feature is `a`.
+    #[test]
+    fn shared_touchpoints_reports_the_narrower_path_from_either_side() {
+        let broad = touching(make_feature("broad"), &["crates/core", "docs/"]);
+        let narrow = touching(
+            make_feature("narrow"),
+            &["crates/core/src/dag.rs", "src/lib.rs"],
+        );
+        assert_eq!(
+            shared_touchpoints(&broad, &narrow),
+            vec!["crates/core/src/dag.rs".to_string()],
+            "the file under the declared directory is the shared thing"
+        );
+        assert_eq!(
+            shared_touchpoints(&narrow, &broad),
+            shared_touchpoints(&broad, &narrow),
+            "and the order of the arguments does not change the answer"
+        );
+        let elsewhere = touching(make_feature("elsewhere"), &["crates/core-extra/lib.rs"]);
+        assert_eq!(
+            shared_touchpoints(&broad, &elsewhere),
+            Vec::<String>::new(),
+            "a sibling directory is not shared territory"
+        );
+        assert_eq!(
+            shared_touchpoints(&broad, &make_feature("blind")),
+            Vec::<String>::new(),
+            "an undeclared feature shares nothing, which is why an empty answer here is not a pass"
+        );
     }
 
     #[test]
