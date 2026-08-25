@@ -745,13 +745,12 @@ enum CiCommands {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Capability {
-    /// Edit a feature's specification: problem statement, criteria, test plan,
-    /// handoff, risk, kind, touchpoints, test surfaces, spec quality.
+    // Each variant's one-line description lives on `Capability::summary`, not
+    // here, because that one is printed: keeping a second wording beside the
+    // enum is how the printed descriptions drifted from the gate in the first
+    // place. `capability_families!` is the list of what each covers.
     Spec,
-    /// Add work to the plan: new features, new groups, placing them in the tree.
     Plan,
-    /// Re-wire existing work: dependency edges, group nesting and dependencies,
-    /// parallelism, and anything that forces execution order (bump/bump-now).
     Replan,
 }
 
@@ -767,14 +766,25 @@ impl Capability {
     /// The shape of what this capability covers, in one line, above the list
     /// of commands that make it up.
     ///
-    /// It describes the family and names no command: naming them here is what
-    /// let the descriptions drift from the gate. [`Capability::commands`] is
-    /// the enumeration, and it is generated from the gate itself.
+    /// Hand-written prose, and the only hand-written thing either capability
+    /// surface prints about a family. Two rules keep it from drifting the way
+    /// the sentences it replaced did. It names no command — naming them in
+    /// prose is what let the old descriptions fall behind the gate, and
+    /// `no_capability_summary_names_a_command` fails the build if one
+    /// reappears here. And it has to cover every member of its family, since
+    /// [`Capability::commands`] prints that list directly underneath: the
+    /// `plan` line says "annotate" because `set-group-serialization-reason`
+    /// is in that family, and the `replan` line says "revive" because
+    /// `reopen` is in its own.
     fn summary(self) -> &'static str {
         match self {
             Capability::Spec => "edit the spec of work already in the plan",
-            Capability::Plan => "add work to the plan and place it in the tree",
-            Capability::Replan => "re-wire or unplace planned work, and force execution order",
+            Capability::Plan => {
+                "add features and groups, place them in the tree, and annotate them"
+            }
+            Capability::Replan => {
+                "re-wire, unplace or revive planned work, and force execution order"
+            }
         }
     }
 
@@ -782,8 +792,11 @@ impl Capability {
     /// caller types it.
     ///
     /// Generated from the same `capability_families!` declaration
-    /// [`required_capability`] is generated from, so no surface that prints
-    /// this can claim a boundary the gate does not enforce.
+    /// [`required_capability`] is generated from, so a command that changes
+    /// family changes this list in the same commit. That covers the command
+    /// names and which family each falls under, which is the part a reader
+    /// turns into a command line; the sentence above the list is prose (see
+    /// [`Capability::summary`]).
     fn commands(self) -> Vec<String> {
         commands_requiring(self)
     }
@@ -1046,37 +1059,93 @@ fn wrap_commands(items: &[String], indent: usize, width: usize) -> Vec<String> {
     lines
 }
 
-/// The capability block `show-plan` prints at the end of its output.
+/// How `$FORGECTL_CAPS` was read, in the one wording both capability surfaces
+/// use.
 ///
-/// Every word of it comes off the `capability_families!` declaration and
-/// `DEFAULT_CAPS` — the same two things `show-capabilities` and the gate itself
-/// read — so a command that changes family changes this block in the same
-/// commit. What it replaced was a hand-written pair of lines that had come to
-/// contradict the gate: they filed grouping under `replan`, which the gate has
-/// never asked for it.
-fn capability_footer_lines() -> Vec<String> {
-    let mut out = vec![
-        "CAPABILITIES (FORGECTL_CAPS; `fctl show-capabilities` prints what you hold)".to_string(),
-    ];
+/// `show-capabilities` and `show-plan`'s footer are describing the same
+/// environment variable in the same process; one function is what stops them
+/// describing it differently.
+fn caps_env_line(raw: Option<&str>) -> String {
+    match raw {
+        None => "FORGECTL_CAPS: unset (default grant)".to_string(),
+        Some("") => "FORGECTL_CAPS: set but empty (no grants — read-only)".to_string(),
+        Some(v) => format!("FORGECTL_CAPS: {}", v),
+    }
+}
+
+/// `[yes]` or `[NO ]`: whether *this caller* holds `cap`, in the one marker
+/// both capability surfaces use.
+///
+/// It reads the granted set, never `DEFAULT_CAPS`. The footer used to label
+/// families "granted by default" / "withheld by default", which told a caller
+/// running under an explicit `$FORGECTL_CAPS` about a grant it did not have.
+fn held_marker(granted: &[Capability], cap: Capability) -> &'static str {
+    if granted.contains(&cap) {
+        "[yes]"
+    } else {
+        "[NO ]"
+    }
+}
+
+/// The capability block `show-plan` prints at the end of its output, for the
+/// grant `granted` describes.
+///
+/// Generated, not written here: the command names under each family and which
+/// family each one falls under, from `capability_families!` by way of
+/// [`Capability::commands`]; and each family's `[yes]`/`[NO ]` marker, from
+/// `granted`. So the part a reader copies into a shell is the part the gate
+/// itself produces, and a command that changes family changes this block in
+/// the same commit.
+///
+/// Written here, and prose: the heading, the closing advice, and — via
+/// [`Capability::summary`] — the one line above each command list. Those are
+/// only as current as prose is, which is why the summary names no command and
+/// a test enforces it.
+///
+/// What this replaced was a hand-written pair of lines that filed grouping
+/// under `replan`, which the gate has never asked for it.
+fn capability_footer_lines(granted: &[Capability], raw: Option<&str>) -> Vec<String> {
+    let mut out = vec![format!("CAPABILITIES — {}", caps_env_line(raw))];
     for cap in ALL_CAPS {
-        let grant = if DEFAULT_CAPS.contains(cap) {
-            "granted by default"
-        } else {
-            "withheld by default"
-        };
         out.push(format!(
-            "  {:<7} {:<21}{}",
+            "  {:<7} {:<6}{}",
             cap.as_str(),
-            grant,
+            held_marker(granted, *cap),
             cap.summary()
         ));
         out.extend(wrap_commands(&cap.commands(), 4, 88));
     }
-    out.push(
-        "  Write up the commands you are not granted and hand them to the operator".to_string(),
-    );
-    out.push("  rather than self-granting.".to_string());
+    // Only when there is something to write up. Under `FORGECTL_CAPS=all`
+    // there is no family this caller cannot use, and advice about handing
+    // refusals to the operator would be describing a refusal that cannot
+    // happen.
+    if ALL_CAPS.iter().any(|cap| !granted.contains(cap)) {
+        out.push(
+            "  A family marked [NO ] refuses this caller: write those commands up and hand"
+                .to_string(),
+        );
+        out.push("  them to the operator rather than self-granting.".to_string());
+    }
     out
+}
+
+/// The capability footer for the grant this process is actually running under.
+///
+/// The granted set is read from the environment here rather than threaded down
+/// through `execute_command`, for the reason [`show_capabilities`] gives: the
+/// value lives in the environment, nothing this process does can change it,
+/// and every printer of it therefore answers from its own read.
+fn capability_footer() -> Vec<String> {
+    let raw = std::env::var("FORGECTL_CAPS").ok();
+    match parse_caps(raw.as_deref()) {
+        Ok(granted) => capability_footer_lines(&granted, raw.as_deref()),
+        // Neither path that reaches `show-plan` gets here today: `run` runs
+        // this same parse before it looks at the command and exits 2 on an
+        // error, and `run_shell` is handed the set `run` already parsed. Kept
+        // as a printable line rather than a panic, and reporting the reason
+        // beats reporting a grant computed from a value that did not parse.
+        Err(e) => vec![format!("CAPABILITIES — {}", e)],
+    }
 }
 
 /// The subcommand name as the user typed it, for error messages.
@@ -2582,14 +2651,16 @@ fn execute_command(
             println!("  Status is derived from git and CI — never hand-set it; set-status takes only wontfix.");
             println!("  There are no pull requests and no GitHub issues here; this plan is the source of truth.");
             println!();
-            // Printed from the gate rather than written out here. The two
-            // lines this replaced were written out here, and they said
-            // reshaping the DAG "(dependencies, groups, bump)" needed
-            // `replan` — while `group-add-feature` was, and is, gated on
-            // `plan`. AGENTS.md opens by telling every agent to run show-plan
-            // before anything else, which makes this the most-read description
-            // of the boundary in the tool.
-            for line in capability_footer_lines() {
+            // Every command name in this block, and the family it is filed
+            // under, comes off the gate's own declaration; only the sentences
+            // around them are written by hand. The two lines this replaced
+            // were written out here in full, and they said reshaping the DAG
+            // "(dependencies, groups, bump)" needed `replan` — while
+            // `group-add-feature` was, and is, gated on `plan`. AGENTS.md
+            // opens by telling every agent to run show-plan before anything
+            // else, which makes this the most-read description of the
+            // boundary in the tool.
+            for line in capability_footer() {
                 println!("{}", line);
             }
             CommandOutcome::ok()
@@ -4990,15 +5061,15 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
         Some(name) if !name.is_empty() => println!("Caller: agent '{}'", name),
         _ => println!("Caller: unidentified ($FORGECTL_AGENT unset)"),
     }
-    match raw {
-        None => println!("FORGECTL_CAPS: unset (default grant)"),
-        Some("") => println!("FORGECTL_CAPS: set but empty (no grants — read-only)"),
-        Some(v) => println!("FORGECTL_CAPS: {}", v),
-    }
+    println!("{}", caps_env_line(raw));
     println!();
     for cap in ALL_CAPS {
-        let held = if granted.contains(cap) { "yes" } else { "NO " };
-        println!("  [{}] {:<7} {}", held, cap.as_str(), cap.summary());
+        println!(
+            "  {} {:<7} {}",
+            held_marker(granted, *cap),
+            cap.as_str(),
+            cap.summary()
+        );
         for line in wrap_commands(&cap.commands(), 14, 88) {
             println!("{}", line);
         }
@@ -8112,10 +8183,14 @@ mod tests {
     /// A two-space-indented line opens a family, a four-space-indented line
     /// lists commands in the open one, and the closing prose — two-space
     /// indented, opening no family — closes it again.
+    ///
+    /// Rendered under the default grant, because which family a command is
+    /// filed under does not depend on what the caller holds; the tests that
+    /// care about the grant render the block themselves.
     fn footer_families() -> std::collections::BTreeMap<String, Capability> {
         let mut out = std::collections::BTreeMap::new();
         let mut family: Option<Capability> = None;
-        for line in capability_footer_lines() {
+        for line in capability_footer_lines(&parse_caps(None).unwrap(), None) {
             match line.strip_prefix("  ") {
                 Some(rest) if !rest.starts_with("  ") => {
                     family = Capability::parse(rest.split(' ').next().unwrap_or(""));
@@ -8210,26 +8285,154 @@ mod tests {
             .any(|c| c == "bump-now"));
 
         // What `show-plan`'s footer prints, including which side of the
-        // default grant it puts each family on.
+        // grant it puts each family on for a caller holding the default.
         let printed = footer_families();
         assert_eq!(printed.get("group-add-feature"), Some(&Capability::Plan));
         assert_eq!(printed.get("bump-now"), Some(&Capability::Replan));
-        let heading = |cap: Capability| {
-            capability_footer_lines()
-                .into_iter()
-                .find(|l| l.starts_with(&format!("  {} ", cap.as_str())))
-                .unwrap_or_else(|| panic!("the footer has no {} heading", cap.as_str()))
-        };
+        let lines = capability_footer_lines(&default, None);
         assert!(
-            heading(Capability::Plan).contains("granted by default"),
+            footer_heading(&lines, Capability::Plan).contains("[yes]"),
             "{}",
-            heading(Capability::Plan)
+            footer_heading(&lines, Capability::Plan)
         );
         assert!(
-            heading(Capability::Replan).contains("withheld by default"),
+            footer_heading(&lines, Capability::Replan).contains("[NO ]"),
             "{}",
-            heading(Capability::Replan)
+            footer_heading(&lines, Capability::Replan)
         );
+    }
+
+    /// The footer heading line that opens `cap`'s family.
+    fn footer_heading(lines: &[String], cap: Capability) -> String {
+        lines
+            .iter()
+            .find(|l| l.starts_with(&format!("  {} ", cap.as_str())))
+            .unwrap_or_else(|| panic!("the footer has no {} heading", cap.as_str()))
+            .clone()
+    }
+
+    /// The footer marks each family by what *this caller* holds, not by what
+    /// the default grant holds.
+    ///
+    /// This is the assertion the first version of the block failed. It read
+    /// `DEFAULT_CAPS` and printed "granted by default", so a caller running
+    /// `FORGECTL_CAPS=spec` was told `plan` was granted while the gate was
+    /// refusing every `plan` command it typed — and the closing advice told it
+    /// to write up "the commands you are not granted" without the block ever
+    /// marking which those were.
+    #[test]
+    fn the_footer_marks_families_by_the_callers_grant_not_by_the_default() {
+        // `plan` is in the default grant, so a block computed from the default
+        // cannot distinguish itself from one computed from this caller.
+        assert!(DEFAULT_CAPS.contains(&Capability::Plan));
+
+        let spec_only = capability_footer_lines(&[Capability::Spec], Some("spec"));
+        assert!(
+            footer_heading(&spec_only, Capability::Spec).contains("[yes]"),
+            "{}",
+            footer_heading(&spec_only, Capability::Spec)
+        );
+        assert!(
+            footer_heading(&spec_only, Capability::Plan).contains("[NO ]"),
+            "under FORGECTL_CAPS=spec the footer still calls plan granted: {}",
+            footer_heading(&spec_only, Capability::Plan)
+        );
+        assert!(
+            spec_only[0].contains("FORGECTL_CAPS: spec"),
+            "the footer does not say how the grant was read: {}",
+            spec_only[0]
+        );
+        assert!(
+            spec_only.iter().any(|l| l.contains("self-granting")),
+            "a caller missing a family is not told what to do about it"
+        );
+
+        let all = capability_footer_lines(ALL_CAPS, Some("all"));
+        for cap in ALL_CAPS {
+            assert!(
+                footer_heading(&all, *cap).contains("[yes]"),
+                "{}",
+                footer_heading(&all, *cap)
+            );
+        }
+        assert!(
+            !all.iter().any(|l| l.contains("self-granting")),
+            "a caller holding everything is warned about refusals it cannot hit"
+        );
+
+        let empty = capability_footer_lines(&[], Some(""));
+        for cap in ALL_CAPS {
+            assert!(
+                footer_heading(&empty, *cap).contains("[NO ]"),
+                "{}",
+                footer_heading(&empty, *cap)
+            );
+        }
+        assert!(empty[0].contains("set but empty"), "{}", empty[0]);
+
+        let default = capability_footer_lines(DEFAULT_CAPS, None);
+        assert!(
+            default[0].contains("unset (default grant)"),
+            "{}",
+            default[0]
+        );
+    }
+
+    /// Every command name the footer prints is a subcommand clap accepts.
+    ///
+    /// The name is kebab-cased out of the enum variant, and both capability
+    /// surfaces use the same [`kebab_case`], so nothing that compares those
+    /// two to each other can tell whether the result is typable. clap's own
+    /// subcommand table is the independent answer: replacing `kebab_case`
+    /// with `to_ascii_lowercase` makes the footer print `adddependency`,
+    /// which is not a command anybody can run, and this fails on it.
+    #[test]
+    fn every_command_the_footer_prints_is_a_subcommand_clap_accepts() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let accepted: std::collections::BTreeSet<String> = cli
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        let printed = footer_families();
+        assert!(!printed.is_empty(), "the footer named no commands at all");
+        for name in printed.keys() {
+            assert!(
+                accepted.contains(name),
+                "the footer prints `{}`, which clap does not accept as a subcommand",
+                name
+            );
+        }
+    }
+
+    /// No family summary names a command.
+    ///
+    /// The descriptions this feature replaced went wrong in exactly one way:
+    /// they spelled commands out in prose — `plan` was "add work (add-feature,
+    /// add-group, place it in the tree)" — and then stayed put while the gate
+    /// moved. The list under each summary is generated, so the summary above
+    /// it has to stay prose; a command name creeping back into one is a second
+    /// place the boundary is written down, which is the whole defect.
+    #[test]
+    fn no_capability_summary_names_a_command() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let commands: std::collections::BTreeSet<String> = cli
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        for cap in ALL_CAPS {
+            for word in cap.summary().split_whitespace() {
+                let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                assert!(
+                    !commands.contains(word),
+                    "the {} summary names the command `{}`: {:?}",
+                    cap.as_str(),
+                    word,
+                    cap.summary(),
+                );
+            }
+        }
     }
 
     /// A spec that documents CLI surface has to be able to name a flag. Every

@@ -1,5 +1,5 @@
 ---
-description: Inspect or reorganize the feature DAG — dependencies, group nesting, parallelism, ordering (requires the replan capability)
+description: Inspect or reorganize the feature DAG — dependencies, parallelism, ordering, moving work between groups (mostly requires the replan capability)
 argument-hint: [what to change, in plain english]
 ---
 
@@ -8,6 +8,8 @@ Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise 
 ## This command is capability-gated
 
 Reorganizing the plan needs the `replan` capability, and it is **not** granted by default — an agent handed one feature to implement must not be able to quietly reorder the DAG it was handed a slice of.
+
+Two of the commands below are the exception and need only `plan`, which is granted by default: `group-add-feature` and `group-add-child` put work *into* a group, which is recording where new work belongs rather than re-wiring what is already placed. Taking it back out (`group-remove-feature`, `group-remove-child`) is `replan`. `<bin> show-capabilities` prints the whole split, generated from the gate, and is the answer to trust over this file.
 
 Start by running `<bin> show-capabilities`.
 
@@ -28,18 +30,19 @@ Reorganization is the highest-blast-radius thing forgectl can do — it changes 
 
 State the change as a diff in plain english — which edges are added or removed, which features move, and **what it does to what's ready next** — and get agreement before mutating. "Reorganized the plan" with no before/after is not a reviewable action.
 
-The replan-class commands:
+The commands this command runs (every one is `replan` unless marked):
 
 | Intent | Command |
 | --- | --- |
 | Feature ordering | `add-dependency <feature> --depends-on <dep>` / `remove-dependency` |
-| Move a feature between groups | `group-remove-feature <group> <id>` then `group-add-feature <group> <id>` |
-| Group tree | `group-add-child <parent> <child>` / `group-remove-child` |
+| Move a feature between groups | `group-remove-feature <group> <id>` then `group-add-feature <group> <id>` (the add needs only `plan`) |
+| Group tree | `group-add-child <parent> <child>` (needs only `plan`) / `group-remove-child` |
 | Group ordering | `set-group-depends <group> --depends-on <dep>` / `remove-group-depends` |
 | Parallelism | `set-parallel-safe <id> --safe <bool>`, `set-parallel-group <id> --group <name>`, `set-group-parallel <group> --parallel <bool>`, `add-parallel-group` / `remove-parallel-group` |
 | Force ordering | `bump <id>` (earliest group whose deps are closed), `bump-now <id>` (bypass ordering entirely), `clear-bump-now <id>` |
 | Land exploration | `adhoc-integrate <id> --group <group>` |
 | Scout | `set-group-scout-feature <group> <id>` |
+| Put dropped work back | `reopen <id>` (a `wontfix` decision undone) |
 
 ## Afterwards
 

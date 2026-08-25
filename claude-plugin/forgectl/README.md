@@ -109,7 +109,7 @@ This plugin builds nothing and knows nothing about how the binary it finds was p
 
 ## Replanning is capability-gated
 
-`/forgectl:replan` covers the commands that re-wire the DAG — dependency edges, group nesting, parallelism, `bump`/`bump-now`. `fctl` refuses those unless the caller holds the `replan` capability, and it is **not** granted by default: an agent handed one feature to implement shouldn't be able to reorder the plan it was handed a slice of.
+`/forgectl:replan` covers the commands that re-wire the DAG — dependency edges, parallelism, `bump`/`bump-now`, taking work back out of a group, reopening work someone dropped. `fctl` refuses those unless the caller holds the `replan` capability, and it is **not** granted by default: an agent handed one feature to implement shouldn't be able to reorder the plan it was handed a slice of. Putting new work *into* a group is not in that set — `group-add-feature` and `group-add-child` need only `plan`, which is granted by default.
 
 Grant it for a single command, deliberately:
 

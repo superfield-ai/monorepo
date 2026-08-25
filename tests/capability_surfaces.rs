@@ -43,6 +43,19 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .expect("the fctl binary must be runnable")
 }
 
+/// The same, under an explicit `$FORGECTL_CAPS` — the posture in which the
+/// default grant and the caller's grant are different things.
+fn fctl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fctl"))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env("FORGECTL_CAPS", caps)
+        .env_remove("FORGECTL_AGENT")
+        .output()
+        .expect("the fctl binary must be runnable")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
@@ -78,7 +91,7 @@ fn families_from(
     out
 }
 
-/// `show-plan`'s footer: `  <cap>   granted by default   <summary>`.
+/// `show-plan`'s footer: `  <cap>   [yes] <summary>`.
 fn plan_footer_families(text: &str) -> std::collections::BTreeMap<String, String> {
     families_from(text, |line| {
         let rest = line.strip_prefix("  ")?;
@@ -191,6 +204,106 @@ fn show_plan_and_show_capabilities_file_every_command_the_same_way() {
         footer
     );
     assert_eq!(footer, table);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The heading line the footer opens `cap`'s family with.
+fn footer_heading(text: &str, cap: &str) -> String {
+    text.lines()
+        .find(|l| l.starts_with(&format!("  {} ", cap)))
+        .unwrap_or_else(|| panic!("show-plan printed no {} heading:\n{}", cap, text))
+        .to_string()
+}
+
+/// The footer describes the grant this caller is running under, not the
+/// default grant.
+///
+/// Two-phase against the gate, twice over, in the one posture where the two
+/// answers differ. `plan` is in the default grant, so with `FORGECTL_CAPS=spec`
+/// a block computed from `DEFAULT_CAPS` says "granted" about a family the same
+/// binary refuses on the very next line. The first version of this footer did
+/// exactly that.
+#[test]
+fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
+    let root = scratch("grant");
+    let store = root.join("work.plan");
+
+    // Phase one: the default grant. group-add-feature succeeds, and the
+    // footer marks plan as held.
+    assert_eq!(
+        fctl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fctl(
+            &store,
+            &[
+                "add-group",
+                "e1-foundations",
+                "--name",
+                "Foundations",
+                "--goal",
+                "lay the base"
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let permitted = fctl(&store, &["group-add-feature", "e1-foundations", "aa"]);
+    assert_eq!(
+        permitted.status.code(),
+        Some(0),
+        "group-add-feature must succeed under the default grant:\n{}",
+        stdout(&permitted),
+    );
+    let default_plan = footer_heading(&stdout(&fctl(&store, &["show-plan"])), "plan");
+    assert!(
+        default_plan.contains("[yes]"),
+        "the footer withholds plan from a caller that just used it: {}",
+        default_plan,
+    );
+
+    // Phase two: the same store, the same command, an explicit grant that
+    // leaves plan out. The gate refuses it, so the footer must too.
+    let refused = fctl_with_caps(
+        &store,
+        "spec",
+        &["group-add-feature", "e1-foundations", "aa"],
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(REFUSED),
+        "group-add-feature must be refused under FORGECTL_CAPS=spec:\n{}",
+        stdout(&refused),
+    );
+    let restricted = stdout(&fctl_with_caps(&store, "spec", &["show-plan"]));
+    let restricted_plan = footer_heading(&restricted, "plan");
+    assert!(
+        restricted_plan.contains("[NO ]"),
+        "under FORGECTL_CAPS=spec the footer still grants plan, which the gate just refused: {}",
+        restricted_plan,
+    );
+    assert!(
+        footer_heading(&restricted, "spec").contains("[yes]"),
+        "the footer withholds the one family FORGECTL_CAPS=spec grants: {}",
+        footer_heading(&restricted, "spec"),
+    );
+    assert!(
+        restricted.contains("FORGECTL_CAPS: spec"),
+        "the footer never says which grant it is describing:\n{}",
+        restricted,
+    );
+
+    // Families are still filed the same way whatever the caller holds — the
+    // grant changes the marker, never the boundary.
+    assert_eq!(
+        plan_footer_families(&restricted),
+        plan_footer_families(&stdout(&fctl(&store, &["show-plan"]))),
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
