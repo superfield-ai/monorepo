@@ -1,5 +1,5 @@
 {
-  "description": "Refuse to end a session with work stranded in the trunk working tree.",
+  "description": "Refuse to end a session with work the forgectl loop will not pick up: stranded in the trunk working tree, or committed in a feature worktree no live claim covers.",
   "hooks": {
     "Stop": [
       {
