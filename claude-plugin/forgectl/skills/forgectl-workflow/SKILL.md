@@ -112,7 +112,7 @@ For direct control instead of conversational flow, this plugin provides:
 | `/forgectl:next [feature-id]` | Pick the next feature, or show a specific one |
 | `/forgectl:add <id> [problem]` | Create a feature with a full spec |
 | `/forgectl:spec <id>` | Add or update a feature's spec fields |
-| `/forgectl:replan [change]` | Inspect or reorganize the DAG (needs `replan`) |
+| `/forgectl:replan [change]` | Inspect or reorganize the DAG (mostly needs `replan`) |
 | `/forgectl:capture <id>` | Commit stray trunk work onto a branch and into the ledger |
 | `/forgectl:done <feature-id>` | Commit the branch, sync, check merge-readiness, merge |
 | `/forgectl:backup [branch]` | Manual push of the trunk, or of a named branch (the normal path is automatic) |
@@ -135,7 +135,9 @@ Capabilities come from `$FORGECTL_CAPS` (comma- or space-separated; `all` grants
 | --- | --- | --- |
 | `spec` | `set-problem`, `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` | granted |
 | `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` | granted |
-| `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` | **denied** |
+| `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate` | **denied** |
+
+This table is written out by hand and `fctl show-capabilities` generates the same three lists from the gate itself, so where they disagree the command is right. Note where the line actually falls around groups: putting work *into* one is `plan` and granted, taking it back out is `replan` and denied.
 
 Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI/review reality (`sync-*`, `run-ci`, `set-branch`, `set-ci`, `ensure-worktree`, `merge-feature`, …) are never gated: they describe reality rather than reshaping the plan.
 

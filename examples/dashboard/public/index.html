@@ -470,8 +470,11 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
       <p><b>Three gates, all clean, before a merge:</b> <code>cargo test --workspace</code> ·
       <code>cargo clippy --workspace --all-targets -- -D warnings</code> ·
       <code>cargo fmt --all -- --check</code>.</p>
-      <p><b>Reshaping the DAG</b> — dependencies, groups, bump — needs <code>FORGECTL_CAPS=replan</code>,
-      withheld by default: write the commands up and hand them over rather than self-granting.</p>
+      <p><b>Re-wiring the DAG</b> — dependencies, parallelism, bump, taking work back out of a
+      group — needs <code>FORGECTL_CAPS=replan</code>, withheld by default: write the commands up
+      and hand them over rather than self-granting. Putting new work <i>into</i> a group needs only
+      <code>plan</code>, which is granted by default. <code>fctl show-capabilities</code> prints the
+      split command by command, generated from the gate.</p>
       <p><b>The plan is a sibling git repo</b>, <code>../ctl.plan</code>, one YAML file per feature and
       per group. Every mutating command makes exactly one commit, so a bad edit is a
       <code>git show</code> away rather than gone.</p>
