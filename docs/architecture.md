@@ -471,8 +471,10 @@ Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space
 | Capability | Gates |
 |---|---|
 | `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
-| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `set-group-serialization-reason` |
-| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `adhoc-integrate` |
+| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
+| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate` |
+
+The three lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
 
 Three states, deliberately distinct:
 

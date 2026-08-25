@@ -23,4 +23,4 @@ Require a feature id in `$ARGUMENTS` — if it's missing, ask rather than guessi
 Two things this command must not do:
 
 - **Don't set status.** `set-status` isn't a spec field, and forgectl derives readiness from git and CI on purpose. Use `<bin> sync-all <id>` to refresh state from reality.
-- **Don't touch dependencies, groups, or parallelism.** Those reshape the plan, not the spec, and are gated behind `replan` — use `/forgectl:replan`.
+- **Don't touch dependencies, group membership, or parallelism.** Those reshape the plan, not the spec — use `/forgectl:replan`. Not all of them are gated the same way: re-wiring needs `replan`, while putting work *into* a group needs only `plan`, which you already hold. `<bin> show-capabilities` prints which command sits on which side, generated from the gate rather than written out here.

@@ -17,4 +17,4 @@ Use this when work exists in the trunk working tree that no feature tracks — t
 
 Capture refuses — without staging or switching anything — when the tree is clean, HEAD is off the configured trunk, the current directory is a linked worktree, a merge/rebase/revert/cherry-pick is in progress, the feature id or branch already exists, or the pathspecs match nothing. Report the refusal as-is; each one names a different thing to fix.
 
-Afterwards the captured feature is adhoc and minimally specced. Give it a real spec with `/forgectl:spec <id>`, and place it in the plan with `/forgectl:replan` if it belongs to a group.
+Afterwards the captured feature is adhoc and minimally specced. Give it a real spec with `/forgectl:spec <id>`, and if it belongs to a group, put it there with `<bin> group-add-feature <group> <id>` — that needs only the `plan` capability, which is granted by default. `/forgectl:replan` is for the re-wiring around it: dependencies, parallelism, taking it back out again.
