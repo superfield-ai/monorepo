@@ -201,24 +201,35 @@ survived in a codebase whose docs describe confinement at length.
   is the worker's job. That division is deliberate — the operator ruled on it
   on 2026-08-24 — so nothing upstream of you will do it, and three features
   were worked in parallel for the better part of an hour while the ledger read
-  all three unclaimed. Three things about doing it:
-  - **The identity goes on the claiming command itself**:
-    `FORGECTL_AGENT=<name> fctl claim <id>`. The binary reads the variable
-    once from its own environment at startup, and every Bash call an agent
-    makes is a fresh shell, so an `export` in an earlier call is already gone
-    and the claim silently lands as `unidentified`. Read the
-    `Claimed <id> for <caller>` line back: `for unidentified` is the tell. An
-    operator who wants it for a whole session puts it in the `env` block of
-    `.claude/settings.json`.
+  all three unclaimed. Exactly three commands write a claim:
+  `select-next --claim`, `select-batch --claim`, and `claim <id>`. `tick` is
+  not one of them — it prints its pick as `PRIMARY <id>` and claims nothing —
+  and neither is `ensure-worktree`. Three things about doing it:
+  - **Know which identity you are claiming under.** The caller is the
+    `agent_name` config key, resolved in layers: `$FORGECTL_AGENT` is that
+    key's environment layer and wins whenever it is set; failing that, a
+    global `agent_name:` in `~/.config/forgectl/config.yaml` is this node's
+    default; failing both, the claim lands as `unidentified`, which every
+    other unidentified caller also resolves to, so it locks nobody out.
+    `agent_name` is global-only — putting it in the committed `.forgectl.yaml`
+    is refused, naming the file to move it to. If you are relying on the
+    variable rather than the key, put it on the claiming command itself
+    (`FORGECTL_AGENT=<name> fctl claim <id>`): the binary reads its own
+    environment once at startup and every Bash call an agent makes is a fresh
+    shell, so an `export` in an earlier call is already gone. Either way read
+    the `Claimed <id> for <caller>` line back — that is the only thing that
+    tells you which layer answered.
   - **The lease runs 4 hours from `claimed_at` and is refreshed only by
     claiming again.** Nothing else extends it — not committing, not syncing,
     not a worktree that still exists — so a session outliving four hours is
     holding a feature the selectors will hand to the next caller who asks.
   - **Give it back rather than letting it lapse**: `fctl release-claim <id>`,
     and `merge-feature` releases it on the way through.
-  The Stop hook refuses to end a session standing in a feature worktree that
-  carries commits of its own whose feature no live claim covers, which is the
-  only thing that notices — see `claude-plugin/forgectl/scripts/trunk-clean-check.sh`.
+  The Stop hook is the only thing that notices the omission. It refuses to end
+  a session while any feature worktree in the repo carries commits of its own
+  that no live claim covers, and it looks from wherever the session stands —
+  the trunk checkout that committed into `../wt-<id>` as much as the worktree
+  itself. See `claude-plugin/forgectl/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
   The last step of finishing a feature is promoting it into the tools that run
   the next one: rebuild `target/release/fctl`, and — if the feature touched
