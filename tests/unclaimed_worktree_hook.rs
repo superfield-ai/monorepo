@@ -291,7 +291,7 @@ fn a_committed_worktree_with_no_claim_refuses_the_stop() {
         run.said
     );
     assert!(
-        run.said.contains("fctl claim aa"),
+        run.said.contains("forgectl claim aa"),
         "and the command that fixes it: {}",
         run.said
     );
@@ -329,7 +329,7 @@ fn a_session_standing_in_trunk_sees_the_unclaimed_worktree_beside_it() {
         run.said
     );
     assert!(
-        run.said.contains("fctl claim aa"),
+        run.said.contains("forgectl claim aa"),
         "and name the feature and the fix: {}",
         run.said
     );
@@ -448,7 +448,7 @@ fn an_expired_lease_is_refused_the_same_as_no_claim_at_all() {
         expired.said
     );
     assert!(
-        expired.said.contains("fctl claim aa"),
+        expired.said.contains("forgectl claim aa"),
         "and the fix is still to claim it: {}",
         expired.said
     );
@@ -526,7 +526,7 @@ fn a_dirty_trunk_still_blocks_through_the_json_channel() {
         dirty.said
     );
     assert!(
-        dirty.said.contains("fctl capture"),
+        dirty.said.contains("forgectl capture"),
         "and still name capture as the fix: {}",
         dirty.said
     );
@@ -551,7 +551,7 @@ fn a_dirty_trunk_beside_unclaimed_work_is_not_masked_by_it() {
         run.said
     );
     assert!(
-        run.said.contains("fctl claim aa"),
+        run.said.contains("forgectl claim aa"),
         "saying how to fix the claim: {}",
         run.said
     );

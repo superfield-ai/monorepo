@@ -23,25 +23,27 @@ Check for the *file*, not the directory — an empty or half-built `<root>.plan`
 Resolve the binary **once** at the start of the session and reuse that path — don't re-derive it per command. Take the first of these that exists and is executable:
 
 1. `$FORGECTL_BIN` — explicit override, always wins.
-2. `<repo-root>/target/release/fctl` — where `<repo-root>` is `git rev-parse --show-toplevel`.
-3. `fctl` on `PATH`.
+2. `<repo-root>/target/release/forgectl` — where `<repo-root>` is `git rev-parse --show-toplevel`.
+3. `<repo-root>/target/release/fctl` — a repo still holding an older, unrebuilt binary under its retired name.
 4. `forgectl` on `PATH`.
+5. `fctl` on `PATH` — same reason as entry 3.
 
-Never `<repo-root>/target/debug/fctl`, at any position.
+Never `<repo-root>/target/debug/forgectl` (or `.../fctl`), at any position. `forgectl` is tried before `fctl` at every rung: the binary itself only ever answers to `forgectl` — its version banner, its usage output, every capability refusal — so a repo carrying both names should end up talking to the one the tool actually claims to be.
 
 ```bash
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-FCTL="${FORGECTL_BIN:-}"
-[ -x "$FCTL" ] || FCTL="$ROOT/target/release/fctl"
-[ -x "$FCTL" ] || FCTL=$(command -v fctl || command -v forgectl)
-echo "$FCTL"
+FORGECTL="${FORGECTL_BIN:-}"
+[ -x "$FORGECTL" ] || FORGECTL="$ROOT/target/release/forgectl"
+[ -x "$FORGECTL" ] || FORGECTL="$ROOT/target/release/fctl"
+[ -x "$FORGECTL" ] || FORGECTL=$(command -v forgectl || command -v fctl)
+echo "$FORGECTL"
 ```
 
 **This plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-Entry 2 is a probe, not an assumption that the repo builds anything: where that path does not exist, resolution falls through at no cost. `target/debug` is excluded at every position because a build sitting in a tree someone is editing is not a build anyone decided was good enough, and nothing here can tell the difference from outside.
+Entries 2 and 3 are probes, not an assumption that the repo builds anything: where neither path exists, resolution falls through at no cost. `target/debug` is excluded at every position because a build sitting in a tree someone is editing is not a build anyone decided was good enough, and nothing here can tell the difference from outside.
 
-If nothing resolves, say so, name the four positions that were tried, and stop. Don't guess at a path, don't skip the command, and don't build one: obtaining a `forgectl` binary — and deciding which build a repo should be running — is the operator's job, and a repo that builds the tool from source has its own rules about that which this plugin cannot know. `fctl` and `forgectl` are the same binary; commands below are written as `fctl <command>` for brevity.
+If nothing resolves, say so, name the positions that were tried, and stop. Don't guess at a path, don't skip the command, and don't build one: obtaining a `forgectl` binary — and deciding which build a repo should be running — is the operator's job, and a repo that builds the tool from source has its own rules about that which this plugin cannot know. `fctl` was `forgectl`'s retired short name, kept above only as a fallback for a binary nobody has rebuilt yet; commands below are written as `forgectl <command>`.
 
 ## The loop
 

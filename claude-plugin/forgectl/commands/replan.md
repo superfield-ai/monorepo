@@ -3,7 +3,7 @@ description: Inspect or reorganize the feature DAG — dependencies, parallelism
 argument-hint: [what to change, in plain english]
 ---
 
-Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/fctl` (`git rev-parse --show-toplevel`), otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH` — never `target/debug`, which is the build being edited. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/forgectl` (`git rev-parse --show-toplevel`), otherwise `<repo-root>/target/release/fctl`, otherwise `forgectl` on `PATH`, otherwise `fctl` on `PATH` — never `target/debug`, which is the build being edited. `fctl` is `forgectl`'s retired short name, kept here only as a fallback for a binary nobody has rebuilt yet. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
 ## This command is capability-gated
 

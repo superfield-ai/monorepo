@@ -3,7 +3,7 @@ description: Pick the next feature to work on via forgectl, or show details for 
 argument-hint: [feature-id]
 ---
 
-Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/fctl` (`git rev-parse --show-toplevel`), otherwise `fctl` on `PATH`, otherwise `forgectl` on `PATH` — never `target/debug`, which is the build being edited. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/forgectl` (`git rev-parse --show-toplevel`), otherwise `<repo-root>/target/release/fctl`, otherwise `forgectl` on `PATH`, otherwise `fctl` on `PATH` — never `target/debug`, which is the build being edited. `fctl` is `forgectl`'s retired short name, kept here only as a fallback for a binary nobody has rebuilt yet. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
 First run `<bin> check-clean`. If it reports uncommitted paths (exit 1), say so before selecting anything and offer `/forgectl:capture` — `select-next` refuses on a dirty trunk, prints the refusal on **stderr** and exits **6**, and that refusal is the answer to report rather than something to work around with `--allow-dirty`. Exit 128 from `check-clean` means it could not look — you are not in the main checkout — and is a reason to move, not an answer.
 
