@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 // redeclared here. A second copy of an enum is how this crate ended up with a
 // second copy of the condition evaluator, and that cost a precedence bug that
 // survived in both — see `crate::conditions`.
-pub use forge_core::{StepConclusion, StepOutcome, StepStatus};
+pub use forge_core::{StepConclusion, StepKind, StepOutcome, StepStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
@@ -19,6 +19,9 @@ pub struct Flow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowStep {
     pub id: String,
+    /// The text of a `prompt:` step. Empty for a `run:` step — the parser
+    /// refuses a step that carries both keys, so at most one of this and
+    /// [`FlowStep::run`] is ever set.
     pub prompt: String,
     pub expect: FlowExpect,
     pub branches: Vec<FlowBranch>,
@@ -28,6 +31,59 @@ pub struct FlowStep {
     /// step is recorded as skipped and never run.
     #[serde(default, rename = "if")]
     pub if_condition: Option<String>,
+    /// `run:` — the shell commands of a deterministic step, in the order they
+    /// were written. Empty for a prompt step.
+    #[serde(default)]
+    pub run: Vec<String>,
+}
+
+impl FlowStep {
+    /// Which kind of step this is, read off the keys rather than stored. Same
+    /// rule as [`forge_core::FlowStep::kind`], which is the type this one is
+    /// converted into on the way to the ledger.
+    pub fn kind(&self) -> StepKind {
+        if self.run.is_empty() {
+            StepKind::Prompt
+        } else {
+            StepKind::Run
+        }
+    }
+}
+
+/// The parse surface's step becoming the ledger's step.
+///
+/// One conversion and not two: `workctl` used to carry a private `convert_step`
+/// that wrote this out by hand on its way to `register_flow`, which is how a
+/// registered flow could quietly lose a field the parser had read. It is gone —
+/// `grep -rn convert_step workctl` finds nothing — and every site that used it
+/// now reads `FlowStep::from`, which `grep -rn 'FlowStep::from' workctl` lists.
+/// The construction below is a struct literal with no
+/// `..Default::default()`, so a new field on [`forge_core::FlowStep`] is a
+/// compile error here rather than a field dropped in silence; a new field on
+/// *this* struct is not, and still has to be added to the list by hand.
+impl From<FlowStep> for forge_core::FlowStep {
+    fn from(step: FlowStep) -> forge_core::FlowStep {
+        forge_core::FlowStep {
+            id: step.id,
+            prompt: step.prompt,
+            expect: match step.expect {
+                FlowExpect::Json => forge_core::FlowExpect::Json,
+                FlowExpect::Text => forge_core::FlowExpect::Text,
+            },
+            branches: step
+                .branches
+                .into_iter()
+                .map(|b| forge_core::FlowBranch {
+                    condition: b.condition,
+                    goto: b.goto,
+                })
+                .collect(),
+            default: step.default,
+            output: step.output,
+            if_condition: step.if_condition,
+            run: step.run,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

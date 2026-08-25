@@ -1196,6 +1196,7 @@ mod tests {
             default: None,
             output: Some("verdict".to_string()),
             if_condition: None,
+            run: Vec::new(),
         }
     }
 

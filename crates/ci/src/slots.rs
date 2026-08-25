@@ -1,0 +1,209 @@
+//! The node's slot semaphore: how many CI steps this host runs at once.
+//!
+//! One file per slot under a single directory, each held for the lifetime of
+//! the process that took it by an advisory whole-file lock taken with std's
+//! `File::try_lock`. Two properties follow, and they are the two the executor
+//! needs:
+//!
+//! - **It never queues.** `try_lock` either takes the lock or says
+//!   `WouldBlock`, so [`acquire`] answers [`Acquired::Busy`] immediately
+//!   rather than parking the caller. A scheduler that wants to wait can wait;
+//!   `fctl ci-exec` is dispatched to over ssh and must answer at once.
+//! - **A dead holder frees its slot.** The lock lives on the open file, so it
+//!   is released when the file is closed — including the close the operating
+//!   system does for a process that died without dropping anything. There is
+//!   no lease to expire and no stale lock file to clean up —
+//!   which is why the slot files themselves are created once and never
+//!   deleted: unlinking a locked file would leave the next caller creating a
+//!   fresh inode and taking a lock nobody else can see.
+//!
+//! The pid written into a slot is diagnostic only: no code in this crate or
+//! either binary reads a slot file's contents, and the lock is what decides.
+//! One test does read it — `tests/ci_exec_command.rs` waits for a pid to appear
+//! so it knows the holding process has actually taken the slot before it asks
+//! for another — and that is the only reader there is.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// A slot held for as long as this value lives.
+///
+/// Dropping it closes the file, which releases the lock. Nothing has to be
+/// called, and nothing is left behind if the process dies instead.
+#[derive(Debug)]
+pub struct Slot {
+    index: usize,
+    path: PathBuf,
+    file: File,
+}
+
+impl Slot {
+    /// Which slot this is, `0`-based. Reported so a log can say which of the
+    /// node's slots a run occupied.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Explicit rather than left to the close: `unlock` is the operation
+        // being relied on, and naming it here is what stops someone deciding
+        // the field is unused. A failure is nothing to report — the file is
+        // about to be closed, which releases the lock anyway.
+        let _ = self.file.unlock();
+    }
+}
+
+/// What asking for a slot got.
+#[derive(Debug)]
+pub enum Acquired {
+    Slot(Slot),
+    /// Every slot on this node is held right now. Carries the total so the
+    /// caller can say `busy: 4/4` without being told the size twice.
+    Busy {
+        total: usize,
+    },
+}
+
+/// Take a slot in `dir`, or report the node busy.
+///
+/// `total` is the node's capacity. Zero is refused rather than treated as
+/// unbounded: a node configured with no slots can run nothing, and silently
+/// running anyway is the reading that loses a machine's worth of concurrency
+/// control to a typo.
+pub fn acquire(dir: &Path, total: usize) -> Result<Acquired, String> {
+    if total == 0 {
+        return Err("slot count is 0: this node is configured to run nothing".to_string());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    for index in 0..total {
+        let path = dir.join(format!("slot-{}", index));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let mut slot = Slot { index, path, file };
+                // Best effort, and after the lock: the pid is for a human
+                // reading the directory, and a slot that could not be
+                // annotated is still a slot this process holds.
+                let _ = write_holder(&mut slot);
+                return Ok(Acquired::Slot(slot));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {}", slot_name(index), e))
+            }
+        }
+    }
+    Ok(Acquired::Busy { total })
+}
+
+fn slot_name(index: usize) -> String {
+    format!("slot-{}", index)
+}
+
+fn write_holder(slot: &mut Slot) -> std::io::Result<()> {
+    slot.file.set_len(0)?;
+    writeln!(slot.file, "{}", std::process::id())?;
+    slot.file.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-slots-{}-{}-{:?}",
+            name,
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The property the executor depends on: when every slot is held, asking
+    /// for one more answers `Busy` and returns, rather than blocking until
+    /// somebody finishes.
+    ///
+    /// Two-phase on purpose. The first phase proves the slots were actually
+    /// takeable, so that `Busy` in the second phase means "full" and not
+    /// "this never worked".
+    #[test]
+    fn a_full_node_answers_busy_immediately_instead_of_queueing() {
+        let dir = scratch("full");
+
+        let first = match acquire(&dir, 2).unwrap() {
+            Acquired::Slot(slot) => slot,
+            Acquired::Busy { .. } => panic!("an empty node must hand out its first slot"),
+        };
+        let second = match acquire(&dir, 2).unwrap() {
+            Acquired::Slot(slot) => slot,
+            Acquired::Busy { .. } => panic!("an empty node must hand out its second slot"),
+        };
+        assert_ne!(
+            first.index(),
+            second.index(),
+            "two callers must not be handed the same slot"
+        );
+
+        let before = std::time::Instant::now();
+        match acquire(&dir, 2).unwrap() {
+            Acquired::Busy { total } => assert_eq!(total, 2),
+            Acquired::Slot(_) => panic!("a full node handed out a third slot"),
+        }
+        assert!(
+            before.elapsed() < std::time::Duration::from_secs(1),
+            "busy must be immediate, not a wait"
+        );
+
+        // And the slot comes back when its holder lets go.
+        drop(second);
+        match acquire(&dir, 2).unwrap() {
+            Acquired::Slot(slot) => assert_eq!(slot.index(), 1),
+            Acquired::Busy { .. } => panic!("a released slot must be takeable again"),
+        }
+
+        drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A node told it has no slots is a configuration error, not a node that
+    /// quietly runs everything.
+    #[test]
+    fn zero_slots_is_refused_rather_than_read_as_unbounded() {
+        let dir = scratch("zero");
+        let err = acquire(&dir, 0).unwrap_err();
+        assert!(err.contains("0"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The slot file survives its holder, because unlinking a locked file is
+    /// how two callers end up locking two different inodes.
+    #[test]
+    fn a_released_slot_leaves_its_file_in_place() {
+        let dir = scratch("file");
+        let path = match acquire(&dir, 1).expect("an empty node hands out a slot") {
+            Acquired::Slot(slot) => {
+                let path = slot.path().to_path_buf();
+                assert!(path.exists());
+                path
+            }
+            Acquired::Busy { .. } => panic!("empty node"),
+        };
+        assert!(path.exists(), "the slot file outlives the slot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

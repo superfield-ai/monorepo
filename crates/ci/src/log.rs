@@ -161,6 +161,18 @@ fn store_stem(store: &Path) -> Option<String> {
 /// absolute XDG path and this never fires; the pure `config::resolve` does
 /// not, which is exactly where a cwd-dependent delete would have come from.
 pub fn log_root(config: &Config) -> PathBuf {
+    node_root(config).join("logs").join("ci")
+}
+
+/// Everything this node keeps for one repository: the log root above, and the
+/// scratch `fctl ci-exec` needs — its slot files and its throwaway worktrees.
+///
+/// Split out of [`log_root`] so those three sit under one directory per
+/// repository rather than three unrelated ones, and so the anchoring rule is
+/// written once. `forge_ci::exec::CiExec` takes all three of them as fields, so
+/// this is the default a *local* caller fills in and not something the executor
+/// discovers — which is what lets a caller over ssh put them elsewhere.
+pub fn node_root(config: &Config) -> PathBuf {
     let state = &config.state_dir.value;
     let base = if state.is_absolute() {
         state.clone()
@@ -170,7 +182,7 @@ pub fn log_root(config: &Config) -> PathBuf {
             None => state.clone(),
         }
     };
-    base.join(repo_segment(config)).join("logs").join("ci")
+    base.join(repo_segment(config))
 }
 
 /// `<YYYYMMDD>T<HHMMSS>Z`, the sortable stamp a run id opens with.

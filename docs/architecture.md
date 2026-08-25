@@ -57,7 +57,7 @@ If Claude Code (or another agent harness) is already how work gets organized, fo
 
 ### workctl standalone — a flow/vendor harness with no forge involved
 
-workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent` (see [Dependency direction](#workspace)) — never the `forgectl` crate — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
+workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent`, and — since `run:` steps landed — `forge-ci`, for the one type `forge_ci::exec::RunExecutor` and nothing else (see [Dependency direction](#workspace)) — never the `forgectl` crate — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
 
 What this gets you without forgectl:
 
@@ -79,7 +79,7 @@ Adopting this combined mode is a different integration shape than either standal
 
 The earlier table still holds: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into, and standalone workctl treats the flow/vendor layer as usable with no notion of a forge at all. Put together, the coupling between them is intentionally thin and comes in two distinct forms, neither of which is a compiled dependency:
 
-- **Library-level**: both binaries link `forge-core` for the DB format, but `workctl` never links the `forgectl` crate — it's coupled to the shared, inference-agnostic data model, not to the forge binary.
+- **Library-level**: both binaries link `forge-core` for the DB format, and both now link `forge-ci`. The harness links it for exactly one type — `RunExecutor`, which runs a `run:` step's commands (`grep -rn forge_ci workctl/src` is one line) — because the step engine is shared and reimplementing `run:` in the harness would be a second opinion about which kinds exist. Two consequences worth stating plainly: `workctl` reaches `forge-git` transitively through it, since spawning a command *is* `forge_git::run_in("sh", …)`; and it still names no `forge-git`, no `forge-workflow` and no `forgectl` dependency of its own, so it derives no readiness and no verdict. It's coupled to the shared, inference-agnostic data model plus that one deterministic executor — not to the forge binary, and not to anything that decides what is true.
 - **Process-level, and entirely opt-in**: `workctl work`/`loop` shell out to a binary named by `--forge` (default `"forgectl"`) for exactly three things — `ensure-worktree`/`find-worktree`/`cleanup-worktrees` behind `--worktree`, `sync-all` behind `--sync`, and `merge-feature` behind `--merge` — plus `select_next()` reading forge-populated `features`/`groups` when `--feature` is omitted. None of these run unless asked for; swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
 
 ## Workspace
@@ -100,7 +100,12 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with two thin binaries over it: `forgectl` (`src/main.rs`) and its short alias `fctl` (`src/bin/fctl.rs`). Pointing two `[[bin]]` targets at the same `main.rs` would make cargo warn on every build and compile the test suite twice.
 
-**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`. `core ← flow ← workctl`, `core ← agent ← workctl`, `core ← supervisor ← workctl`. No circular dependencies. Notably `forgectl` does **not** depend on `forge-flow` or `forge-supervisor`, and `workctl` does not depend on `forge-git`, `forge-ci`, or `forge-workflow`.
+**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`, `flow ← ci`, `ci ← workctl`. `core ← flow ← workctl`, `core ← agent ← workctl`, `core ← supervisor ← workctl`. No circular dependencies.
+
+Two of those arrows are newer than the rest, and both follow from `run:` being a step kind `forgectl` executes. What this replaced was a flat "`forgectl` does not depend on `forge-flow`, `workctl` does not depend on `forge-ci`" — true until a deterministic step kind existed, and false the moment one did, so what each arrow does and does not buy is written out instead:
+
+- `flow ← ci`: `forge-ci` reads a step definition with `forge_flow::parse_flow_yaml`, because `fctl ci-exec` is handed one step and the way to write a step down is the flow dialect this project already parses. `forgectl` therefore depends on `forge-flow` **transitively** (`cargo tree -p forgectl` shows it under `forge-ci`). It still does not depend on `forge-supervisor` and still links no `forge-agent`, no vendor and no model code, which is what the old sentence was standing in for; the boundary itself is now enforced in code rather than by a dependency list, in `forge_ci::exec::RunExecutor::supports` — `forgectl` runs `run` steps and refuses `prompt` steps.
+- `ci ← workctl`: the harness executes both kinds, so it composes that same `RunExecutor` with its vendor call. `workctl` names no `forge-git` and no `forge-workflow` dependency of its own; `cargo tree -p workctl` does show `forge-git` under `forge-ci`, since spawning a command is `forge_git::run_in`, and that call is the whole of the harness's reach into it. Nothing that judges a feature comes with it: `forge-workflow` stays out, and `workctl` still shells out to `forgectl` for everything that decides whether work is done — see [Coupling, precisely](#coupling-precisely).
 
 ### Data flow between the binaries
 
@@ -848,13 +853,13 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 |---|---|
 | `forge-core` | none |
 | `forge-git` | `forge-core`, `serde_json` |
-| `forge-ci` | `forge-core`, `forge-git`, `serde_json` |
+| `forge-ci` | `forge-core`, `forge-git`, `forge-flow`, `serde_json` |
 | `forge-workflow` | `forge-core`, `forge-git`, `forge-ci` |
 | `forge-flow` | `forge-core`, `serde_yaml` |
 | `forge-supervisor` | `serde`, `serde_yaml` |
 | `forge-agent` | `forge-core`, `serde_json` |
-| `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` |
-| `workctl` | `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent`, `serde_json` |
+| `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` (and `forge-flow` transitively, through `forge-ci`) |
+| `workctl` | `forge-core`, `forge-flow`, `forge-ci`, `forge-supervisor`, `forge-agent`, `serde_json` |
 
 ### External crates
 
@@ -1022,7 +1027,7 @@ The agent could not have guessed the name; it came from the feedback.
 
 `work` never writes feature status from the agent's reply. The forge derives state from **git and CI** — deterministic checks — so a model asserting "done" cannot move a feature. `--sync` asks the forge to re-observe reality instead.
 
-This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than calling `forge-git`/`forge-ci` directly — the harness stays free of those dependencies, and the forge remains the only thing that decides what is true.
+This is the layering that makes the split worth having: the harness supplies context and drives the agent, and the forge independently verifies the result. It is also why `workctl` shells out to `forgectl` here rather than deriving the answer itself. The harness names no `forge-git` dependency and no `forge-workflow` dependency, and the one thing it links `forge-ci` for is `RunExecutor` — which runs a `run:` step's commands and produces an exit code, judging no feature and reading no git state (see [Dependency direction](#workspace)). Verdicts stay the forge's, so the forge remains the only thing that decides what is true.
 
 Because `forgectl sync-all` rewrites the DB file, `work --sync` reloads it afterwards and does **not** save its own in-memory copy, which would otherwise undo what the forge just wrote.
 

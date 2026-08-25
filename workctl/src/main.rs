@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use forge_core::exit::CommandOutcome;
 use forge_core::{
-    Budget, Database, Feature, FeatureStatus, FeedbackOutcome, FlowBranch, FlowExpect, FlowStep,
-    PromptDelivery, SpinCheckConfig, StartOptions, VendorOutput, VersionOrigin, VersionStatus,
+    Budget, Database, Feature, FeatureStatus, FeedbackOutcome, FlowStep, PromptDelivery,
+    SpinCheckConfig, StartOptions, VendorOutput, VersionOrigin, VersionStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -879,7 +879,7 @@ fn apply_rewrite_if_configured(
     };
     match forge_flow::parse_flow_yaml(&raw) {
         Ok(parsed) => {
-            let steps: Vec<FlowStep> = parsed.steps.into_iter().map(convert_step).collect();
+            let steps: Vec<FlowStep> = parsed.steps.into_iter().map(FlowStep::from).collect();
             let status = if draft {
                 VersionStatus::Pending
             } else {
@@ -947,7 +947,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             };
             match forge_flow::parse_flow_yaml(&yaml) {
                 Ok(flow) => {
-                    let steps = flow.steps.into_iter().map(convert_step).collect();
+                    let steps = flow.steps.into_iter().map(FlowStep::from).collect();
                     db.register_flow(&id, &flow.name, flow.vendor, &yaml, steps);
                     println!("Registered flow: {}", id);
                     CommandOutcome::changed()
@@ -4659,31 +4659,6 @@ fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> CommandOut
     }
 }
 
-/// Translate a parsed YAML step into the persisted `forge-core` representation.
-fn convert_step(step: forge_flow::FlowStep) -> FlowStep {
-    FlowStep {
-        id: step.id,
-        prompt: step.prompt,
-        expect: match step.expect {
-            forge_flow::FlowExpect::Json => FlowExpect::Json,
-            forge_flow::FlowExpect::Text => FlowExpect::Text,
-        },
-        branches: step
-            .branches
-            .into_iter()
-            .map(|b| FlowBranch {
-                condition: b.condition,
-                goto: b.goto,
-            })
-            .collect(),
-        default: step.default,
-        output: step.output,
-        // Carried across rather than dropped: a registered flow that loses its
-        // `if:` would run every step it was written to skip.
-        if_condition: step.if_condition,
-    }
-}
-
 fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
@@ -4864,15 +4839,111 @@ steps:
     output: o5
 "#;
 
+    /// Two run steps, sequenced with `default:`. Nothing in it is a prompt, so
+    /// nothing in it needs a vendor.
+    const RUN_STEP_FLOW_YAML: &str = "\
+name: gates
+steps:
+  - id: first
+    run: echo one > one
+    default: second
+  - id: second
+    run:
+      - echo two > two
+      - test -f one
+";
+
+    /// One prompt step, and nothing else. The control for the test below.
+    const PROMPT_STEP_FLOW_YAML: &str = "\
+name: ask
+steps:
+  - id: ask
+    prompt: what broke?
+    expect: text
+";
+
+    fn register_yaml(db: &mut Database, id: &str, yaml: &str) {
+        let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        db.register_flow(id, &flow.name, None, yaml, steps);
+    }
+
+    /// Criterion 2's other half: workctl executes both kinds of step.
+    ///
+    /// The run half is proved by a flow of nothing but `run:` steps running to
+    /// completion against a database with **no vendor registered at all** — the
+    /// engine resolves a vendor only on the prompt path, so a run step that
+    /// went down it would come back "vendor not found" instead of finishing.
+    /// The prompt half is the control in the same test, on the same empty
+    /// vendor table: it *does* come back "vendor not found", which is what
+    /// stops the first half from meaning "this engine never needs a vendor".
+    #[test]
+    fn workctl_executes_run_steps_with_no_vendor_and_still_needs_one_for_prompts() {
+        let store = TempStore::new("run-steps");
+        let db_path = store.path();
+        let work = store.dir().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut db = Database::new();
+        register_yaml(&mut db, "gates", RUN_STEP_FLOW_YAML);
+        register_yaml(&mut db, "ask", PROMPT_STEP_FLOW_YAML);
+        assert!(
+            db.vendors.is_empty(),
+            "the whole test rests on there being no vendor to find"
+        );
+
+        let cfg = RunConfig {
+            max_steps: 10,
+            cwd: Some(work.clone()),
+            ..RunConfig::default()
+        };
+
+        let exec_id = db.flow_start("gates").unwrap();
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &cfg)
+            .expect("a flow of run steps must not need a vendor");
+
+        // The commands ran, in the directory the config pointed them at, and in
+        // order: `test -f one` in the second step only passes if the first step
+        // really wrote the file.
+        assert!(work.join("one").exists(), "the first step's command ran");
+        assert!(work.join("two").exists(), "the second step's command ran");
+
+        let exec = &db.flow_executions[&exec_id];
+        assert!(exec.state.done, "the execution finished");
+        assert_eq!(exec.state.executed.len(), 2, "both steps were recorded");
+        assert_eq!(exec.state.executed[0].step_id, "first");
+        assert_eq!(exec.state.executed[1].step_id, "second");
+        for done in &exec.state.executed {
+            assert_eq!(
+                done.conclusion,
+                forge_core::StepConclusion::Success,
+                "step {} concluded {:?}",
+                done.step_id,
+                done.conclusion
+            );
+        }
+
+        // The control: a prompt step on the same engine and the same empty
+        // vendor table is refused for want of a vendor.
+        let ask_id = db.flow_start("ask").unwrap();
+        let err = flow_engine::run_flow_to_completion(&mut db, &db_path, &ask_id, &ask_id, &cfg)
+            .expect_err("a prompt step has nothing to run it");
+        assert!(
+            err.to_string().contains("vendor not found"),
+            "a prompt step must still go to a vendor: {}",
+            err
+        );
+    }
+
     fn register_five_step_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(FIVE_STEP_FLOW_YAML).unwrap();
-        let steps = flow.steps.into_iter().map(convert_step).collect();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
         db.register_flow("five-step", &flow.name, None, FIVE_STEP_FLOW_YAML, steps);
     }
 
     fn register_test_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(TEST_FLOW_YAML).unwrap();
-        let steps = flow.steps.into_iter().map(convert_step).collect();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
         db.register_flow("test-flow", &flow.name, None, TEST_FLOW_YAML, steps);
     }
 
@@ -5389,7 +5460,7 @@ steps:
             id = id, vendor_line = vendor_line, prompt = prompt, output = output,
         );
         let flow = forge_flow::parse_flow_yaml(&yaml).unwrap();
-        let steps = flow.steps.into_iter().map(convert_step).collect();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
         db.register_flow(id, &flow.name, flow.vendor, &yaml, steps);
     }
 
@@ -5454,7 +5525,7 @@ steps:
         let mut db = Database::new();
         let yaml = "name: loop\nsteps:\n  - id: iterate\n    prompt: \"go\"\n    expect: json\n    branches:\n      - condition: \".again == true\"\n        goto: iterate\n    output: last\n";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(convert_step).collect();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
         db.register_flow("loop", &flow.name, None, yaml, steps);
         // Always routes back to "iterate" and reports 5 tokens spent per call.
         db.vendor_register(
@@ -6185,7 +6256,7 @@ steps:
     output: report
 ";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(convert_step).collect();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
         db.register_flow("workflow", &flow.name, None, yaml, steps);
         // `cat` echoes stdin, so the reply is exactly the resolved prompt.
         db.vendor_register(
@@ -6629,7 +6700,7 @@ steps:
         // A single-step flow, so one round covers every feature.
         let yaml = "name: one\nsteps:\n  - id: only\n    prompt: \"go\"\n    expect: text\n    output: r\n";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(convert_step).collect();
+        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
         db.register_flow("one", &flow.name, None, yaml, steps);
         // Announce this agent, then refuse to finish until the other two have
         // announced themselves. The wait is bounded only so that a broken run
