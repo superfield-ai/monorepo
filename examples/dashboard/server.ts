@@ -11,7 +11,7 @@
 
 import { resolve, join, basename } from "node:path";
 import { existsSync } from "node:fs";
-import { parseTestTotals, dedupeCiFailures } from "./ci.ts";
+import { parseTestTotals, dedupeCiFailures, getClaimState, CLAIM_LEASE_SECS } from "./ci.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const PUBLIC_DIR = join(import.meta.dir, "public");
@@ -83,7 +83,13 @@ async function refreshCompletionTimes(features: Record<string, any>) {
   }
 
   for (const [id, f] of done) {
-    if (completedAt.has(id) || noTimeFor.has(id)) continue;
+    if (completedAt.has(id)) continue;
+    const exportedTime = f.archivedAt ?? f.archived_at ?? f.completed_at;
+    if (exportedTime) {
+      completedAt.set(id, Number(exportedTime));
+      continue;
+    }
+    if (noTimeFor.has(id)) continue;
     const sha = f.mergeCommit;
     const out = sha ? await git(REPO_ROOT, "log", "-1", "--format=%ct", sha) : null;
     const t = out && Number(out.trim());
@@ -179,11 +185,22 @@ async function snapshot() {
   const bumped = new Set(plan.ready.filter((r) => r.bumped).map((r) => r.id));
 
   const groupOf: Record<string, string> = {};
+  const isArchivedFeature = (f: any) => Boolean((f.archived_at ?? f.completed_at) && DONE.has(f.status));
   const groups = Object.entries(db.groups).map(([id, g]: [string, any]) => {
     const kids: string[] = g.children.filter((c: any) => "Feature" in c).map((c: any) => c.Feature);
     kids.forEach((k) => (groupOf[k] = id));
-    const done = kids.filter((k) => DONE.has(db.features[k].status)).length;
-    return { id, name: g.name, goal: g.goal, deps: g.depends_on, kids, done, n: kids.length };
+    const done = kids.filter((k) => DONE.has(db.features[k]?.status)).length;
+    return {
+      id,
+      name: g.name,
+      goal: g.goal,
+      deps: g.depends_on,
+      kids,
+      done,
+      n: kids.length,
+      archived: Boolean(g.archived_at),
+      archivedAt: g.archived_at ?? null,
+    };
   });
 
   const byId = new Map(groups.map((g) => [g.id, g]));
@@ -217,6 +234,13 @@ async function snapshot() {
       executed: f.ci_tests_executed,
       ...totals,
     };
+    const isArchived = isArchivedFeature(f);
+    const claim = getClaimState({
+      claimed_by: f.claimed_by,
+      claimed_at: f.claimed_at,
+      status: f.status,
+      archived_at: f.archived_at ?? f.completed_at,
+    });
     features[id] = {
       ci,
       id,
@@ -227,7 +251,11 @@ async function snapshot() {
       deps: f.dependencies,
       problem: f.problem,
       branch: f.branch_name,
-      claimed: f.claimed_by,
+      claimed: f.claimed_by ?? null,
+      claimedAt: f.claimed_at ?? null,
+      claim,
+      archived: isArchived,
+      archivedAt: f.archived_at ?? f.completed_at ?? null,
       mergeCommit: f.merge_commit,
       criteria: f.acceptance_criteria,
       testPlan: f.test_plan,
@@ -245,12 +273,15 @@ async function snapshot() {
   let unknownDone = 0;
   for (const [id, f] of Object.entries(features) as [string, any][]) {
     if (!DONE.has(f.status)) continue;
-    f.doneAt = completedAt.get(id) ?? null;
+    f.doneAt = completedAt.get(id) ?? f.archivedAt ?? null;
     if (f.doneAt === null) unknownDone++;
   }
 
   const all = Object.values(features);
-  const doneCount = all.filter((f: any) => DONE.has(f.status)).length;
+  const activeFeatures = all.filter((f: any) => !f.archived);
+  const archivedFeatures = all.filter((f: any) => f.archived);
+  const activeDoneCount = activeFeatures.filter((f: any) => DONE.has(f.status)).length;
+  const activeGroups = groups.filter((g: any) => !g.archived);
 
   const ran = all.filter((f: any) => f.ci.ran);
   const ciFailures = dedupeCiFailures(ciRuns);
@@ -279,14 +310,17 @@ async function snapshot() {
       trunkClean: plan.trunkClean,
       ci: db.ci_command,
       pollMs: POLL_MS,
-      featuresTotal: all.length,
-      featuresDone: doneCount,
-      merged: all.filter((f: any) => f.status === "Merged").length,
-      wontfix: all.filter((f: any) => f.status === "Wontfix").length,
-      groupsTotal: groups.length,
-      groupsComplete: groups.filter((g: any) => g.state === "done").length,
-      groupsOpen: groups.filter((g: any) => g.state === "open").length,
-      groupsBlocked: groups.filter((g: any) => g.state === "blocked").length,
+      featuresTotal: activeFeatures.length,
+      featuresDone: activeDoneCount,
+      featuresArchived: archivedFeatures.length,
+      allFeaturesTotal: all.length,
+      merged: activeFeatures.filter((f: any) => f.status === "Merged").length,
+      wontfix: activeFeatures.filter((f: any) => f.status === "Wontfix").length,
+      groupsTotal: activeGroups.length,
+      groupsComplete: activeGroups.filter((g: any) => g.state === "done").length,
+      groupsOpen: activeGroups.filter((g: any) => g.state === "open").length,
+      groupsBlocked: activeGroups.filter((g: any) => g.state === "blocked").length,
+      groupsArchived: groups.filter((g: any) => g.archived).length,
     },
     groups,
     features,
