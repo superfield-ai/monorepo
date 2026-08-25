@@ -3416,7 +3416,8 @@ fn execute_command(
                 return CommandOutcome::refused();
             }
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
-            let batch = db.select_batch(Some(caller), now, max_speculative);
+            let selection = db.select_batch_with_skips(Some(caller), now, max_speculative);
+            let batch = selection.picks;
             if batch.is_empty() {
                 println!("No features ready to develop.");
                 return CommandOutcome::ok();
@@ -3432,6 +3433,11 @@ fn execute_command(
                     one_line(&f.problem),
                     f.risk
                 );
+            }
+            // A wave that came back narrow says why. Silence here is what let
+            // two features that both edit src/lib.rs be proposed together.
+            for skip in &selection.skipped {
+                println!("  SKIP {}", skip);
             }
             // Only the primary is claimed: the speculative picks stay open
             // for whoever actually runs select-next/select-batch on them —
@@ -4098,7 +4104,8 @@ fn execute_command(
             // feature claimed via `select-next --claim` with no agent set reads
             // here as held by someone else instead of the same caller resuming.
             let caller = agent.unwrap_or(UNIDENTIFIED_CALLER);
-            let batch = db.select_batch(Some(caller), now, 2);
+            let selection = db.select_batch_with_skips(Some(caller), now, 2);
+            let batch = selection.picks;
             if batch.is_empty() {
                 // Phase 6: Idle — suggest what to unblock
                 println!("\nNo features ready to develop.");
@@ -4152,6 +4159,21 @@ fn execute_command(
                         println!("    READY TO MERGE");
                     }
                     db.record_select(id);
+                }
+                // Why the wave is as wide as it is. `select-batch` prints
+                // the same lines from the same `SelectedBatch.skipped`, so the
+                // two surfaces a human reads agree. They are not the only
+                // callers of the selector: `workctl loop --parallel` calls
+                // `Database::select_batch`, which returns `.picks` alone, so
+                // that loop still narrows without saying so — see the comment
+                // on its selection block. One blank line ahead of the block
+                // rather than one per line: the picks above are stanzas, the
+                // skips are a list.
+                if !selection.skipped.is_empty() {
+                    println!();
+                    for skip in &selection.skipped {
+                        println!("  SKIP {}", skip);
+                    }
                 }
                 // Phase 5: Compact — agent handles commit/push
                 println!("\nAgent: commit, push, then run `forgectl sync-all <id>`.");
@@ -4632,22 +4654,12 @@ fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> Comman
 
 /// Features whose declared touchpoints cover `path`.
 ///
-/// "trunk is dirty" is a nag; "these edits are in capture-work's territory" is
-/// something the reader can act on.
+/// The body lives in `forge_core::dag` so that `select_batch`, which has to
+/// ask the same path-vs-touchpoint question about two features rather than
+/// about a dirty file, gets the answer from the same rule this command
+/// renders — see `forge_core::touchpoint_covers`.
 fn features_claiming(db: &Database, path: &str) -> Vec<String> {
-    let mut ids: Vec<String> = db
-        .features
-        .iter()
-        .filter(|(_, f)| {
-            f.expected_touchpoints.iter().any(|t| {
-                let t = t.trim_end_matches('/');
-                path == t || path.starts_with(&format!("{}/", t))
-            })
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
-    ids.sort();
-    ids
+    forge_core::features_claiming(&db.features, path)
 }
 
 /// Whether `auto-loop` should stop after a tick that came back with `tick`.
@@ -7897,12 +7909,23 @@ mod tests {
     fn cmd_select_batch_claim_claims_only_the_primary() {
         let mut db = Database::new();
         db.add_group_simple("p1", "P1");
-        let a = make_feature("a");
+        // Both declare files, and different ones: `select_batch` refuses a
+        // speculative slot to a candidate with no `expected_touchpoints`, so
+        // without these the assertion below would hold on a `b` that was
+        // never offered.
+        let mut a = make_feature("a");
+        a.expected_touchpoints = vec!["src/a.rs".into()];
         let mut b = make_feature("b");
         b.parallel_safe = true;
+        b.expected_touchpoints = vec!["src/b.rs".into()];
         db.add_feature(a);
         db.add_feature(b);
         db.assign_feature("a", "p1").unwrap();
+        assert!(
+            db.select_batch(Some("agent-1"), 1_000, 2)
+                .contains(&"b".to_string()),
+            "b has to actually be a speculative pick for the claim assertion to mean anything"
+        );
         let dirty = in_clean_trunk("forgectl-lib-select-batch-claim-test", || {
             execute_command(
                 &mut db,

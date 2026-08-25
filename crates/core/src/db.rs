@@ -974,7 +974,19 @@ impl Database {
         now: u64,
         max_speculative: usize,
     ) -> Vec<String> {
-        dag::select_batch(
+        self.select_batch_with_skips(caller, now, max_speculative)
+            .picks
+    }
+
+    /// [`Database::select_batch`], plus the eligible candidates whose declared
+    /// touchpoints kept them out of the wave.
+    pub fn select_batch_with_skips(
+        &self,
+        caller: Option<&str>,
+        now: u64,
+        max_speculative: usize,
+    ) -> dag::SelectedBatch {
+        dag::select_batch_with_skips(
             &self.features,
             &self.groups,
             &self.select_history,

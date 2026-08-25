@@ -150,7 +150,12 @@ enum Commands {
         /// Give up on a feature after this many iterations with no observable progress
         #[arg(long, default_value = "2")]
         max_stalls: u32,
-        /// Work this many features concurrently, from the forge's speculative batch
+        /// Work this many features concurrently, from the forge's speculative
+        /// batch. An upper bound, not a promise: forgectl fills a speculative
+        /// slot only from a feature whose expected_touchpoints miss the rest of
+        /// the wave, and refuses one that declares nothing, so a round can come
+        /// back narrower than asked. `fctl select-batch` prints the SKIP reason
+        /// for each; this loop does not.
         #[arg(long, default_value = "1")]
         parallel: usize,
         #[arg(long, default_value = "25")]
@@ -3862,6 +3867,12 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
             }
         }
         if args.parallel > 1 {
+            // `select_batch` is `select_batch_with_skips(..).picks`: the
+            // touchpoint refusals it recorded are dropped on the way out, so a
+            // round that comes back short here says nothing about why. That is
+            // a real gap in this loop's reporting, not a claim that the
+            // narrowing does not happen — `fctl select-batch` and `fctl tick`
+            // print a `SKIP <id>: <reason>` line off the same selection.
             for id in db.select_batch(Some(caller), now, args.parallel - 1) {
                 if batch.len() >= args.parallel {
                     break;
@@ -6628,11 +6639,18 @@ steps:
         a.branch_name = "feature/a".into();
         a.dependencies.clear();
         a.parallel_safe = true;
+        // Distinct files. `work_feature` gives every clone the same
+        // `src/auth.rs`, and `select_batch` refuses a *speculative* slot to a
+        // candidate declaring a path a pick already in the wave declared —
+        // which would leave `b` never dispatched, so this test would pass on a
+        // loop that claims nothing.
+        a.expected_touchpoints = vec!["src/a.rs".into()];
         let mut b = work_feature();
         b.id = "b".into();
         b.branch_name = "feature/b".into();
         b.dependencies.clear();
         b.parallel_safe = true;
+        b.expected_touchpoints = vec!["src/b.rs".into()];
         db.add_feature(a);
         db.add_feature(b);
         register_test_flow(&mut db);
