@@ -628,28 +628,40 @@ impl Database {
     /// Delete a feature's record from the plan, or refuse and name what still
     /// points at it.
     ///
-    /// The verb the ledger was missing. Three commands create a feature and a
-    /// `set-*` edits every field of one, so the only cleanup available for a
-    /// record that should never have existed — a mistyped id, a throwaway from
-    /// exercising the CLI, a duplicate filed by two sessions — was
-    /// `set-status <id> wontfix`. That is a different statement: `wontfix`
-    /// records a decision taken about real work, which is why
-    /// [`reopen_feature`](Self::reopen_feature) can undo it and why
-    /// `archive-status` counts it. Reach for `wontfix` when the work was real
-    /// and the answer was no; reach for this when the record is junk.
+    /// The verb the ledger was missing. Records went in — [`add_feature`] for
+    /// `add-feature`, [`adhoc_start`] for `adhoc-start` and `capture`,
+    /// `import_database` for a whole plan at once — and nothing took one out,
+    /// so the only cleanup available for a record that should never have
+    /// existed — a mistyped id, a throwaway from exercising the CLI, a
+    /// duplicate filed by two sessions — was `set-status <id> wontfix`. That
+    /// is a different statement: `wontfix` records a decision taken about real
+    /// work, which is why [`reopen_feature`](Self::reopen_feature) can undo it
+    /// and why `archive-status` counts it. Reach for `wontfix` when the work
+    /// was real and the answer was no; reach for this when the record is junk.
     ///
-    /// **Anything still pointing at the id refuses the removal outright, and
-    /// there is no `--force`.** A dangling id is not untidiness that somebody
-    /// tidies later, because neither reader of one reports it as missing —
-    /// both read it as work that has not finished yet.
+    /// [`add_feature`]: Self::add_feature
+    /// [`adhoc_start`]: Self::adhoc_start
+    ///
+    /// **A reference in any of the four fields [`references_to`] checks
+    /// refuses the removal outright, and there is no `--force`.** The readers
+    /// of a dangling id do not agree about what one is, and the ones that
+    /// disagree silently are the ones the selection loop runs.
     /// [`dag::feature_deps_closed`] resolves a dependency with
     /// `features.get(dep_id).is_some_and(|d| d.status.is_done())`, so a
     /// dependent whose dependency was deleted is never ready again; and
     /// [`dag::group_complete`] counts a `GroupChild::Feature` through the same
     /// `is_some_and`, so an all-children-done group listing a deleted id can
-    /// never complete. Both stalls present as "still waiting", which is the
-    /// one failure a `--force` would buy at somebody else's expense. Unwiring
-    /// first costs one command and leaves the plan able to explain itself.
+    /// never complete. Neither says why — both stalls present as "still
+    /// waiting". A dangling id *is* reported by name, but only by commands
+    /// somebody has to think to run against the one record that holds it:
+    /// [`validate_feature`](Self::validate_feature) pushes
+    /// `dependency '<id>' not found`, and
+    /// [`adhoc_integrate`](Self::adhoc_integrate) refuses with the same
+    /// wording. So a `--force` would buy one tidy command at the price of a
+    /// stall the selectors report as ordinary waiting. Unwiring first costs
+    /// one command and leaves the plan able to explain itself.
+    ///
+    /// [`references_to`]: Self::references_to
     ///
     /// Every archived record is read before anything is deleted, and an
     /// unreadable one refuses the removal rather than being skipped. A
@@ -673,10 +685,9 @@ impl Database {
             return Err(format!(
                 "'{}' cannot be removed: {}. Unwire it first — remove-dependency, \
                  group-remove-feature, set-group-scout-feature, remove-parallel-group — \
-                 and remove it after. There is no --force: a reference to a deleted id \
-                 does not read as a reference to nothing, it reads as a dependency that \
-                 has not finished, so the dependent never becomes ready and the group \
-                 never completes.",
+                 and remove it after. There is no --force: the selectors read a deleted \
+                 id as work that has not finished, so the dependent never becomes ready \
+                 and the group never completes, and neither stall says why.",
                 id,
                 holders.join("; "),
             ));
@@ -732,10 +743,16 @@ impl Database {
     ///   that constructs a `ParallelGroup` outside tests and it sets that field
     ///   to `Vec::new()`; the only other code touching it is `schema.rs`'s
     ///   round-trip, which copies it. So no command can put a feature id there.
-    /// - `Database::select_history` does hold feature ids, and is deliberately
-    ///   not consulted: it is node-local derived state in `derived.json` rather
-    ///   than part of the ledger, its only reader (`dag::is_spinning`) compares
-    ///   ids for equality, and a stale entry there stalls nothing.
+    /// - `Database::select_history` and `Database::remediation_attempts` do
+    ///   hold feature ids, and are deliberately not consulted: both are
+    ///   node-local derived state, written to `derived.json` by
+    ///   `plan::sidecar` rather than to the ledger, and a stale entry in
+    ///   either stalls nothing. `select_history` is read by `dag::is_spinning`
+    ///   and by `Database::is_spinning` — the same walk, currently with no
+    ///   callers in the workspace — and both compare ids for equality;
+    ///   `remediation_attempts` is read by `Database::remediation_attempts`,
+    ///   a `get(..).copied().unwrap_or(0)`, so an entry for an id nobody
+    ///   holds reads as zero attempts.
     ///
     /// Sorted, because `features` and `groups` are `HashMap`s and a refusal
     /// whose wording changes between runs is a refusal nobody can test or

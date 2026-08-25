@@ -234,9 +234,11 @@ enum Commands {
     /// reopen. Using `wontfix` for the second corrupts what both of those
     /// answers mean.
     ///
-    /// Refused while anything still names the id, and the refusal says which
-    /// feature or which group holds it. Undo one with `git -C <store> revert`:
-    /// the plan is a git repository and the delete is one commit.
+    /// Refused while another feature depends on the id, or a group lists it as
+    /// a child, names it as its scout feature, or has it in a parallel group —
+    /// the refusal says which of those holds it. Undo one with
+    /// `git -C <store> revert`: the plan is a git repository and the delete is
+    /// one commit.
     RemoveFeature {
         id: String,
     },
@@ -946,8 +948,10 @@ capability_families! {
         // Deleting a record is filed here and not under `plan` for the reason
         // the whole family exists: `plan` adds work and `replan` re-decides
         // what the ledger holds, and taking a feature out of it is the second.
-        // It is also the only command in the tool that destroys a record, so
-        // the family that has to be asked for is the right side of the line.
+        // The family already holds the other command that destroys a record
+        // rather than unwiring one: `RemoveParallelGroup`, listed above, drops
+        // a whole `ParallelGroup` and its `feature_ids`. So this sits with its
+        // own kind, on the side of the line that has to be asked for.
         RemoveFeature,
     ],
 

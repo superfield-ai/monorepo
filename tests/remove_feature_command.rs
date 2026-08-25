@@ -598,3 +598,253 @@ fn a_dependent_that_is_already_archived_still_blocks_the_removal() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Put `id` in a group of its own, and archive both by dropping the feature.
+///
+/// A group archives when every child is done ([`plan::dormant_group_ids`] over
+/// [`dag::group_complete`]), so a one-child group whose child is `wontfix` is
+/// the shortest route to an archived group that still lists a feature id.
+/// Returns the group's archived path.
+fn archived_group_holding(store: &Path, group: &str, id: &str) -> String {
+    let made = fctl(
+        store,
+        Some("plan"),
+        &[
+            "add-group",
+            group,
+            "--name",
+            "Core",
+            "--goal",
+            "the core of it",
+        ],
+    );
+    assert!(made.status.success(), "add-group: {}", out(&made));
+    let placed = fctl(store, Some("plan"), &["group-add-feature", group, id]);
+    assert!(
+        placed.status.success(),
+        "group-add-feature: {}",
+        out(&placed)
+    );
+    let dropped = fctl(store, None, &["set-status", id, "wontfix"]);
+    assert!(dropped.status.success(), "set-status: {}", out(&dropped));
+
+    let group_file = format!("/groups/{}.yaml", group);
+    let archived: Vec<String> = yaml_paths(store)
+        .into_iter()
+        .filter(|p| p.starts_with("archive/") && p.ends_with(&group_file))
+        .collect();
+    assert_eq!(
+        archived.len(),
+        1,
+        "fixture: {} must be in the archive: {:?}",
+        group,
+        yaml_paths(store)
+    );
+    archived.into_iter().next().unwrap()
+}
+
+/// **Criterion 2 for a reference an *archived group* holds.**
+///
+/// The counterpart of `a_dependent_that_is_already_archived_still_blocks_the_removal`
+/// for the other half of `read_the_whole_ledger`: the loop that thaws archived
+/// groups. An archived group loads as a stub with an empty `children`, so a
+/// removal that asked the stub finds no holder, deletes the feature, and
+/// leaves the archived group file listing a `GroupChild::Feature` id that no
+/// longer exists — the exact dangling reference criterion 2 exists to prevent.
+///
+/// Two-phase: the removal is refused while the archived group lists the id,
+/// and the same removal goes through once `group-remove-feature` has taken it
+/// out. The second half is what a guard that refused everything would fail.
+#[test]
+fn an_archived_group_that_lists_the_feature_blocks_the_removal() {
+    let (root, store) = store_with_three_features("archived-group");
+    let group_file = archived_group_holding(&store, "e1-core", "aa");
+    assert!(
+        std::fs::read_to_string(store.join(&group_file))
+            .expect("the archived group file reads")
+            .contains("aa"),
+        "fixture: {} must still list aa",
+        group_file
+    );
+    let archived_feature = yaml_paths(&store)
+        .into_iter()
+        .find(|p| p.starts_with("archive/") && p.ends_with("/features/aa.yaml"))
+        .expect("fixture: aa must be in the archive too");
+
+    let refused = replan(&store, &["remove-feature", "aa"]);
+    assert_eq!(
+        code(&refused),
+        EXIT_REFUSED,
+        "an archived group holds the id as firmly as an active one: {}",
+        out(&refused)
+    );
+    assert!(
+        out(&refused).contains("'e1-core'") && out(&refused).contains("child"),
+        "and the refusal must name the group and how it holds it: {}",
+        out(&refused)
+    );
+    assert!(
+        store.join(&archived_feature).exists(),
+        "{} was deleted behind a refusal",
+        archived_feature
+    );
+
+    // Phase two: with the child list cleared, the same command goes through.
+    let unwired = replan(&store, &["group-remove-feature", "e1-core", "aa"]);
+    assert!(
+        unwired.status.success(),
+        "group-remove-feature: {}",
+        out(&unwired)
+    );
+    let removed = replan(&store, &["remove-feature", "aa"]);
+    assert_eq!(
+        code(&removed),
+        0,
+        "unwired, the record must be removable: {}",
+        out(&removed)
+    );
+    assert!(
+        !yaml_paths(&store)
+            .iter()
+            .any(|p| p.ends_with("/features/aa.yaml") || p == "features/aa.yaml"),
+        "aa is still on disk: {:?}",
+        yaml_paths(&store)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// **An archived group that will not parse refuses the removal rather than
+/// being skipped over.**
+///
+/// This is the whole reason `read_the_whole_ledger` exists instead of reusing
+/// `thaw_all`: `thaw_groups` prints an unreadable group's complaint and leaves
+/// its stub, which is right for a query about an unrelated id and wrong here,
+/// because a group whose children cannot be read is exactly a group that
+/// cannot be asked whether it lists the id being deleted. A tolerant thaw
+/// would delete `aa` on the strength of a question it never got an answer to.
+///
+/// Two-phase against the *same* removal: refused while the archived group file
+/// is unreadable, and accepted once the original bytes are back. So the
+/// refusal is attributable to the damaged file and not to `aa` being
+/// unremovable — nothing in this store points at `aa` at all.
+#[test]
+fn an_unreadable_archived_group_refuses_the_removal_rather_than_skipping_it() {
+    let (root, store) = store_with_three_features("unreadable-group");
+    // The archived group lists `bb`, never `aa`: the id under test is
+    // unreferenced, so a refusal can only come from the unreadable file.
+    let group_file = archived_group_holding(&store, "e1-core", "bb");
+    let intact = std::fs::read_to_string(store.join(&group_file)).expect("the group file reads");
+
+    std::fs::write(
+        store.join(&group_file),
+        "children: [id: 'bb'\n  bad: yaml\n",
+    )
+    .expect("the archived group file is writable");
+    let refused = replan(&store, &["remove-feature", "aa"]);
+    assert_eq!(
+        code(&refused),
+        EXIT_REFUSED,
+        "a group that cannot be read cannot be asked, so the delete must not \
+         happen: {}",
+        out(&refused)
+    );
+    assert!(
+        out(&refused).contains(&group_file) && out(&refused).contains("will not parse"),
+        "and the refusal must name the file it could not read: {}",
+        out(&refused)
+    );
+    assert!(
+        feature_file(&store, "aa").exists(),
+        "aa was deleted on the strength of a question nobody answered"
+    );
+
+    std::fs::write(store.join(&group_file), &intact).expect("the group file is writable");
+    let removed = replan(&store, &["remove-feature", "aa"]);
+    assert_eq!(
+        code(&removed),
+        0,
+        "with the archive readable again the same removal must go through: {}",
+        out(&removed)
+    );
+    assert!(!feature_file(&store, "aa").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// **Criterion 6.** The two verbs are told apart where an operator meets them:
+/// at the `set-status` refusal, and in the prose an agent is handed.
+///
+/// `set-status` is the command somebody reaches for when they want a record
+/// gone, so its refusal is the one place a wrong choice is caught in the act.
+/// Two-phase: a non-`wontfix` status is refused *and* points at
+/// `remove-feature`, and `wontfix` itself still goes through — a `set-status`
+/// that refused everything would satisfy the first half alone.
+#[test]
+fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
+    let (root, store) = store_with_three_features("set-status-pointer");
+    let before = ledger(&store);
+
+    let refused = fctl(&store, None, &["set-status", "aa", "specced"]);
+    assert_eq!(
+        code(&refused),
+        EXIT_REFUSED,
+        "a derived status is not hand-settable: {}",
+        out(&refused)
+    );
+    assert!(
+        out(&refused).contains("remove-feature aa"),
+        "the refusal must name the delete verb, with the id filled in: {}",
+        out(&refused)
+    );
+    assert!(
+        out(&refused).contains("wontfix is a verdict, not a delete"),
+        "and must say why the two are not interchangeable: {}",
+        out(&refused)
+    );
+    assert_eq!(ledger(&store), before, "a refusal writes nothing");
+
+    let accepted = fctl(&store, None, &["set-status", "aa", "wontfix"]);
+    assert_eq!(
+        code(&accepted),
+        0,
+        "wontfix is still the status this command takes: {}",
+        out(&accepted)
+    );
+
+    // The prose half of the same criterion. Each of these is a surface an
+    // operator or an agent reads *before* running anything, and each is the
+    // place the previous wording said only `wontfix` existed.
+    for (rel, needle) in [
+        (
+            "docs/architecture.md",
+            "`wontfix` is a verdict, not a delete",
+        ),
+        (
+            "claude-plugin/forgectl/skills/forgectl-workflow/SKILL.md",
+            "`wontfix` is a verdict, not a delete",
+        ),
+        (
+            "claude-plugin/forgectl/commands/replan.md",
+            "`wontfix` is not a substitute",
+        ),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} must be readable: {}", path.display(), e));
+        assert!(
+            text.contains(needle),
+            "{} does not tell a reader which of the two verbs to reach for \
+             (looked for {:?})",
+            rel,
+            needle
+        );
+        assert!(
+            text.contains("remove-feature"),
+            "{} never names the delete verb at all",
+            rel
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
