@@ -1,0 +1,562 @@
+//! `forgectl ci-worker`: the pull side of `ci-worker-pull-loop`
+//! (`docs/technical/multimaster-forge.md` §6).
+//!
+//! One invocation is one pass: look at every queued job this node and its
+//! named peers can see, keep the ones this node's labels satisfy, and try to
+//! claim and run the earliest of them that is actually winnable — reusing,
+//! not reimplementing, the two mechanisms the feature's own handoff names:
+//!
+//! - Job discovery is [`forge_core::ci_queue::candidates`], folded over this
+//!   node's own store and every named peer's, the same "read every namespace"
+//!   rule [`forge_core::claim_ack`] already follows for claims.
+//! - Deciding who actually runs a discovered job is
+//!   [`forge_core::claim_ack::attempt_claim`], called with the job's id as
+//!   the *task* — the identical acknowledged-claim protocol
+//!   `forgectl node claim` already exposes for a feature id, not a second
+//!   protocol next to it. This module never writes a claim ref of its own
+//!   shape.
+//! - Actually running a held job is [`crate::exec::ci_exec`] — the same
+//!   stateless executor `forgectl ci-exec` calls for a dev machine dispatched
+//!   to over ssh. This module hands it exactly the fields a `QueuedJob`
+//!   carries and nothing more; it does not know how to run a step any way
+//!   `ci_exec` does not already.
+//! - A queue entry, once written, is a permanent fact ("this was queued") —
+//!   nothing here dequeues it. What stops a node from re-running its own
+//!   already-finished job on its next pass is [`results`]: a job this node
+//!   already recorded a `crate::exec::CiExecReport`'s conclusion for locally
+//!   is filtered out before a claim is ever attempted (see the comment in
+//!   [`run_once`] over the `retain` that does it).
+//!
+//! ## The local-slot peek (documented, not hidden)
+//!
+//! Before spending a claim round trip on a candidate, [`run_once`] peeks this
+//! node's own slot semaphore (`crate::slots::acquire`, immediately released)
+//! so a node with nothing free answers `Busy` the same way `ci-exec` does,
+//! without asking a single peer first. The peek is released before the claim
+//! is attempted and [`crate::exec::ci_exec`] re-acquires its own slot when it
+//! actually runs the job, which opens a window between the two acquisitions.
+//! That window is not closed here: `forgectl ci-worker` is dispatched to as
+//! one process per invocation (the same "short-lived executable" shape
+//! `docs/technical/multimaster-forge.md`'s requirement 1 asks of every
+//! forgectl command), so nothing in this codebase runs two `ci-worker`
+//! invocations concurrently *for one node* — `grep -rn
+//! 'ci-worker".*spawn\|thread::spawn.*ci.worker' tests/` has no hits, and the
+//! throughput harness (`tests/ci_worker_pull_loop.rs`) always gives each node
+//! exactly one worker loop. A future caller that did run two at once on one
+//! node would need to close this window; today it is a documented
+//! precondition, not a mechanism that enforces it.
+use std::collections::HashSet;
+use std::path::Path;
+
+use forge_core::ci_queue::{self, QueuedJob};
+use forge_core::claim_ack::{self, ClaimOutcome, ClaimRequest, Peer};
+use forge_core::plan::results::{self, StepResultFile};
+
+/// Everything one `ci-worker` pass needs.
+pub struct WorkerRequest<'a> {
+    /// This node's own plan store: where queue entries and claims this node
+    /// writes live, and where a result this node records is written.
+    pub plan_store: &'a Path,
+    pub self_node: &'a str,
+    /// The agent id recorded in the claim (`<node-id>/<agent-name>` or a
+    /// process nonce), same as `forgectl node claim`.
+    pub agent: &'a str,
+    /// The code repository this node builds a worktree from — must already
+    /// have every job's sha reachable, which `forge_core::ci_queue::enqueue`
+    /// guarantees for every repo it was given as a peer at enqueue time.
+    pub repo: &'a Path,
+    /// Plan-store peers, named explicitly (`--peer <node-id>=<path>`, the
+    /// same convention `forgectl node claim`/`who-holds`/`sync-plan` use):
+    /// both where this node looks for queued jobs beyond its own namespace,
+    /// and who the claim-ack round trip asks.
+    pub peers: &'a [Peer],
+    /// This node's own `runs-on:` labels (`config.node.labels`).
+    pub labels: &'a [String],
+    pub slots: usize,
+    pub slot_dir: &'a Path,
+    pub work_root: &'a Path,
+    pub log_root: &'a Path,
+    pub now: u64,
+    pub ack_timeout_secs: u64,
+    pub lease_secs: u64,
+}
+
+/// What one `ci-worker` pass did.
+#[derive(Debug)]
+pub enum WorkerOutcome {
+    /// Held a job's claim and ran it to conclusion.
+    Ran {
+        job_id: String,
+        sha: String,
+        step_id: String,
+        report: Box<crate::exec::CiExecReport>,
+    },
+    /// This node has no free slot at all — the same immediate, work-free
+    /// answer `ci-exec` gives, given before any claim is attempted.
+    Busy { total: usize },
+    /// Every candidate this node's labels satisfy is currently held by
+    /// somebody else (or there were none at all). `considered` is how many
+    /// were looked at, so a caller can tell "nothing queued" from "queued,
+    /// but all spoken for" without reading logs.
+    Idle { considered: usize },
+    /// Won a claim but could not make good on it — this node's own slots
+    /// filled between the peek and the real acquire (see the module doc).
+    /// The claim is released before this is returned, so the job is not
+    /// stuck holding a claim nobody is running.
+    ClaimedButCouldNotRun { job_id: String, reason: String },
+}
+
+/// Run one pull-scheduling pass. See the module docs for the three
+/// mechanisms this composes and nothing more.
+pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<QueuedJob> = Vec::new();
+    for job in ci_queue::candidates(req.plan_store) {
+        if seen.insert(job.job_id.clone()) {
+            candidates.push(job);
+        }
+    }
+    for peer in req.peers {
+        if !forge_core::plan::git::repo_reachable(&peer.store) {
+            continue;
+        }
+        for job in ci_queue::candidates(&peer.store) {
+            if seen.insert(job.job_id.clone()) {
+                candidates.push(job);
+            }
+        }
+    }
+
+    candidates.retain(|j| forge_flow::labels_satisfied(&j.step.runs_on, req.labels));
+    // A job this node has already recorded a result for locally is done, as
+    // far as this node is concerned — never re-attempted, and not counted
+    // against `considered` below. This is not only an optimisation: without
+    // it, the node that actually won and ran a job would keep re-winning its
+    // own still-live, never-expiring claim on every later pass and running
+    // the same job again, since nothing else ever removes a queue entry
+    // (queue entries are permanent facts — "this was queued" — not a
+    // work-item list something dequeues). A *different* node that never won
+    // the job has no local result to find here, so it still re-attempts the
+    // claim on every pass; that costs a claim round trip it will keep losing,
+    // never a second execution — see `attempt_claim`'s own guarantee.
+    candidates.retain(|j| {
+        let key = results::ResultKey {
+            sha: j.sha.clone(),
+            workflow: j.workflow.clone(),
+            workflow_hash: j.workflow_hash.clone(),
+            image: j.image.clone().unwrap_or_default(),
+        };
+        results::read_step_result(req.plan_store, &key, &j.step.id).is_none()
+    });
+    candidates.sort_by(|a, b| {
+        a.enqueued_at
+            .cmp(&b.enqueued_at)
+            .then_with(|| a.job_id.cmp(&b.job_id))
+    });
+
+    if candidates.is_empty() {
+        return Ok(WorkerOutcome::Idle { considered: 0 });
+    }
+
+    // The local-capacity peek — see the module doc's dedicated section.
+    match crate::slots::acquire(req.slot_dir, req.slots)? {
+        crate::slots::Acquired::Slot(_) => {}
+        crate::slots::Acquired::Busy { total } => return Ok(WorkerOutcome::Busy { total }),
+    }
+
+    let considered = candidates.len();
+    let self_reachable = |node: &str| -> bool {
+        if node == req.self_node {
+            return true;
+        }
+        req.peers
+            .iter()
+            .find(|p| p.node_id == node)
+            .is_some_and(|p| forge_core::plan::git::repo_reachable(&p.store))
+    };
+    for job in &candidates {
+        // A cheap local pre-check before spending a real claim attempt: if
+        // this node's own store already shows somebody else clearly holding
+        // this job (still in contention — reachable, or too recently
+        // unreachable to have expired), attempting the claim can only end in
+        // a nack, and `claim_ack::attempt_claim` still pays for a real write
+        // (its own competing ref, hashed and updated) before it discovers
+        // that. `claim_ack::winner` is the exact pure function `attempt_claim`
+        // itself uses to decide the same question, so this changes nothing
+        // about *who wins* — it only skips the write for a candidate this
+        // node was always going to lose. Without it, a `ci-worker` pass over
+        // a queue where most jobs already belong to somebody else pays a real
+        // git write for every single one, every single pass — measured in
+        // `tests/ci_worker_pull_loop.rs`'s throughput test, where this was the
+        // difference between a second node helping and a second node adding
+        // pure claim-churn overhead that outweighed the parallel work.
+        let locally_owned_elsewhere = claim_ack::winner(
+            &job.job_id,
+            &claim_ack::candidates_for(req.plan_store, &job.job_id),
+            req.now,
+            req.lease_secs,
+            &self_reachable,
+        )
+        .is_some_and(|w| w.node != req.self_node);
+        if locally_owned_elsewhere {
+            continue;
+        }
+
+        let claim_outcome = claim_ack::attempt_claim(&ClaimRequest {
+            self_store: req.plan_store,
+            self_node: req.self_node,
+            agent: req.agent,
+            task: &job.job_id,
+            peers: req.peers,
+            now: req.now,
+            ack_timeout_secs: req.ack_timeout_secs,
+            lease_secs: req.lease_secs,
+        })?;
+
+        let ClaimOutcome::Held { .. } = claim_outcome else {
+            // Nacked: somebody else already holds this job (or is still
+            // being asked). Move to the next candidate — a `ci-worker` pass
+            // exists to make progress on *a* job, not to camp on the first
+            // one it happened to look at.
+            continue;
+        };
+
+        let exec_request = crate::exec::CiExec {
+            repo: req.repo,
+            sha: &job.sha,
+            step: &job.step,
+            image: job.image.as_deref(),
+            log_root: req.log_root,
+            work_root: req.work_root,
+            slot_dir: req.slot_dir,
+            slots: req.slots,
+            now: req.now,
+        };
+
+        return match crate::exec::ci_exec(&exec_request) {
+            Ok(crate::exec::CiExecResult::Busy { total }) => {
+                // The peek said a slot was free; by the time the claim round
+                // trip finished, it was not (see the module doc's window).
+                // Release the claim rather than leave the job stuck held by
+                // a node that never ran it.
+                forge_core::plan::git::delete_ref(
+                    req.plan_store,
+                    &claim_ack::claim_ref(req.self_node, &job.job_id),
+                );
+                Ok(WorkerOutcome::ClaimedButCouldNotRun {
+                    job_id: job.job_id.clone(),
+                    reason: format!(
+                        "held the claim but every local slot filled before execution started \
+                         (0/{total} free)"
+                    ),
+                })
+            }
+            Ok(crate::exec::CiExecResult::Ran(report)) => {
+                let record = StepResultFile {
+                    format_version: results::RESULT_FORMAT_VERSION,
+                    sha: job.sha.clone(),
+                    workflow: job.workflow.clone(),
+                    workflow_hash: job.workflow_hash.clone(),
+                    image: job.image.clone().unwrap_or_default(),
+                    step: job.step.id.clone(),
+                    conclusion: report.conclusion.clone(),
+                    tests_collected: 0,
+                    tests_executed: 0,
+                    recorded_at: req.now,
+                };
+                results::write_step_result(req.plan_store, &record)?;
+                Ok(WorkerOutcome::Ran {
+                    job_id: job.job_id.clone(),
+                    sha: job.sha.clone(),
+                    step_id: job.step.id.clone(),
+                    report,
+                })
+            }
+            Err(why) => Err(why),
+        };
+    }
+
+    Ok(WorkerOutcome::Idle { considered })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_core::ci_queue::EnqueueRequest;
+    use forge_core::{FlowExpect, FlowStep};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const TEST_IMAGE: &str = "alpine:3";
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-worker-{}-{}-{:?}",
+            name,
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git must be runnable");
+        assert!(
+            out.status.success(),
+            "git {:?} in {}: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn code_repo(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        git(&dir, &["init", "-q", "."]);
+        git(&dir, &["config", "user.email", "t@example.invalid"]);
+        git(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("marker.txt"), "seed\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "seed"]);
+        dir
+    }
+
+    fn head(dir: &Path) -> String {
+        String::from_utf8_lossy(&git(dir, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string()
+    }
+
+    fn plan_store(name: &str) -> PathBuf {
+        let store = scratch(name).join("proj.plan");
+        forge_core::plan::bootstrap(&store).unwrap_or_else(|e| panic!("bootstrap {name}: {e}"));
+        store
+    }
+
+    fn run_step(id: &str, command: &str) -> FlowStep {
+        FlowStep {
+            id: id.to_string(),
+            prompt: String::new(),
+            expect: FlowExpect::Json,
+            branches: Vec::new(),
+            default: None,
+            output: None,
+            if_condition: None,
+            run: vec![command.to_string()],
+            needs: Vec::new(),
+            runs_on: Vec::new(),
+        }
+    }
+
+    fn worker_dirs(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(name);
+        (root.join("slots"), root.join("work"), root.join("logs"))
+    }
+
+    /// A single node, alone: enqueue a job with itself as its only peer (so
+    /// the invariant is satisfied trivially) and confirm one `run_once` claims
+    /// it, runs it, and records a result.
+    #[test]
+    fn a_lone_node_claims_and_runs_its_own_queued_job() {
+        let repo = code_repo("solo-repo");
+        let sha = head(&repo);
+        let store = plan_store("solo-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("solo-dirs");
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .expect("enqueue with no peers must succeed");
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+        })
+        .expect("run_once must not error");
+
+        match outcome {
+            WorkerOutcome::Ran {
+                sha: ran_sha,
+                step_id,
+                report,
+                ..
+            } => {
+                assert_eq!(ran_sha, sha);
+                assert_eq!(step_id, "gates");
+                assert!(report.conclusion.is_success(), "{:?}", report);
+            }
+            other => panic!("expected Ran, got {other:?}"),
+        }
+
+        let key = results::ResultKey {
+            sha: sha.clone(),
+            workflow: "ci".to_string(),
+            workflow_hash: forge_core::config::fnv1a_hex(&serde_json::to_vec(&step).unwrap()),
+            image: TEST_IMAGE.to_string(),
+        };
+        let recorded = results::read_step_result(&store, &key, "gates")
+            .expect("the worker must have recorded a result at the queued job's own key");
+        assert!(recorded.conclusion.is_success());
+
+        // A second pass over the exact same store must not run it again: the
+        // queue entry is still there (nothing dequeues it), but this node
+        // already has its own result on file.
+        let again = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1001,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+        })
+        .unwrap();
+        assert!(
+            matches!(again, WorkerOutcome::Idle { considered: 0 }),
+            "a job this node already recorded a result for must not run twice: {again:?}"
+        );
+    }
+
+    /// A candidate whose `runs-on:` this node's labels do not satisfy is
+    /// never claimed — left for whichever node actually announces the label.
+    #[test]
+    fn a_job_this_nodes_labels_do_not_satisfy_is_left_alone() {
+        let repo = code_repo("labels-repo");
+        let sha = head(&repo);
+        let store = plan_store("labels-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("labels-dirs");
+
+        let mut step = run_step("gpu-only", "true");
+        step.runs_on = vec!["gpu".to_string()];
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .unwrap();
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[], // no gpu label
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+        })
+        .unwrap();
+
+        assert!(
+            matches!(outcome, WorkerOutcome::Idle { considered: 0 }),
+            "a label mismatch must be filtered before anything is claimed: {outcome:?}"
+        );
+    }
+
+    /// A node with zero free slots answers `Busy` before ever attempting a
+    /// claim, even though a claimable job exists.
+    #[test]
+    fn a_node_with_no_free_slot_answers_busy_without_claiming() {
+        let repo = code_repo("busy-repo");
+        let sha = head(&repo);
+        let store = plan_store("busy-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("busy-dirs");
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .unwrap();
+
+        // Occupy the node's only slot ourselves before the worker gets a turn.
+        let held = match crate::slots::acquire(&slot_dir, 1).unwrap() {
+            crate::slots::Acquired::Slot(s) => s,
+            crate::slots::Acquired::Busy { .. } => panic!("an empty slot dir must hand one out"),
+        };
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+        })
+        .unwrap();
+
+        assert!(
+            matches!(outcome, WorkerOutcome::Busy { total: 1 }),
+            "{outcome:?}"
+        );
+        // Nothing was claimed while busy.
+        assert!(
+            claim_ack::candidates_for(&store, &job_id_for(&sha)).is_empty(),
+            "a busy node must not have attempted the claim at all"
+        );
+        drop(held);
+    }
+
+    fn job_id_for(sha: &str) -> String {
+        forge_core::ci_queue::job_id(sha, "ci", "gates")
+    }
+}
