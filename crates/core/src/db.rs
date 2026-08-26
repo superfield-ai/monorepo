@@ -212,6 +212,28 @@ impl Database {
         crate::config::Layer::Default
     }
 
+    /// The image `run_ci` confines the CI command in: `ci.image`, falling
+    /// back to the agent's `sandbox.image`, or empty when neither is set —
+    /// see [`crate::config::Config::effective_ci_image`]. `run_ci` refuses by
+    /// name on empty rather than running the command unconfined
+    /// (`ci-runs-unconfined`).
+    pub fn effective_ci_image(&self) -> &str {
+        self.config.effective_ci_image()
+    }
+
+    /// Environment variable names forwarded into the CI container. Empty by
+    /// default, which is the point: no ambient variable reaches the
+    /// container unless it is named here.
+    pub fn ci_env_names(&self) -> &[String] {
+        &self.config.ci_env.value
+    }
+
+    /// Extra `docker run` flags for the CI container — the cache-mount
+    /// escape hatch (`ci.docker_args`); empty by default.
+    pub fn ci_docker_args(&self) -> &[String] {
+        &self.config.ci_docker_args.value
+    }
+
     pub fn add_feature(&mut self, feature: Feature) {
         self.features.insert(feature.id.clone(), feature);
     }

@@ -17,6 +17,13 @@ use std::process::{Command, Output, Stdio};
 /// Repeated as a literal because 6 is the part a dispatcher depends on.
 const REFUSED: i32 = 6;
 
+/// `ci-exec` confines every step it runs (`ci-runs-unconfined`) and takes no
+/// config, so every test in this file that expects a step to actually run
+/// must name an image on the command line. `alpine:3` is small and already
+/// local wherever this suite has run before — this host is documented to have
+/// Docker, so these are real container runs, not stubs.
+const TEST_IMAGE: &str = "alpine:3";
+
 fn scratch(name: &str) -> PathBuf {
     let root =
         std::env::temp_dir().join(format!("forgectl-ci-exec-{}-{}", name, std::process::id()));
@@ -197,14 +204,7 @@ fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
 
     let out = node.ci_exec(
         "name: ci\nsteps:\n  - id: gates\n    run:\n      - test -f marker.txt\n      - echo ok\n",
-        &[
-            "--sha",
-            &head,
-            "--step",
-            "-",
-            "--image",
-            "ghcr.io/example/ci:1",
-        ],
+        &["--sha", &head, "--step", "-", "--image", TEST_IMAGE],
     );
     assert_eq!(
         out.status.code(),
@@ -237,7 +237,7 @@ fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
     // stdout, the same reading `run-ci` makes of a failing gate.
     let out = node.ci_exec(
         "name: ci\nsteps:\n  - id: gates\n    run: exit 5\n",
-        &["--sha", &head, "--step", "-"],
+        &["--sha", &head, "--step", "-", "--image", TEST_IMAGE],
     );
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     assert!(
@@ -264,7 +264,9 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     let head = node.head();
     let out = node.ci_exec(
         "name: ci\nsteps:\n  - id: gates\n    run: pwd\n",
-        &["--sha", &head, "--step", "-", "--json"],
+        &[
+            "--sha", &head, "--step", "-", "--json", "--image", TEST_IMAGE,
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     let report: serde_json::Value = serde_json::from_str(stdout(&out).trim())
@@ -369,7 +371,9 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
 
     let mut holder = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("ci-exec")
-        .args(["--sha", &head, "--step", "-", "--slots", "1"])
+        .args([
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ])
         .args(node.roots())
         .current_dir(node.repo())
         .env_remove("FORGECTL_AGENT")
@@ -404,7 +408,9 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
 
     let out = node.ci_exec(
         "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
-        &["--sha", &head, "--step", "-", "--slots", "1"],
+        &[
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ],
     );
     assert_eq!(
         out.status.code(),
@@ -420,7 +426,9 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
 
     let out = node.ci_exec(
         "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
-        &["--sha", &head, "--step", "-", "--slots", "1"],
+        &[
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     assert!(
@@ -453,34 +461,44 @@ fn the_image_the_caller_named_reaches_the_run_log() {
     let node = Node::new("image");
     let head = node.head();
     let definition = "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n";
-    let named = "ghcr.io/example/ci:1";
 
     let out = node.ci_exec(
         definition,
-        &["--sha", &head, "--step", "-", "--json", "--image", named],
+        &[
+            "--sha", &head, "--step", "-", "--json", "--image", TEST_IMAGE,
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     let report: serde_json::Value = serde_json::from_str(stdout(&out).trim())
         .unwrap_or_else(|e| panic!("stdout is not JSON ({}): {}", e, stdout(&out)));
-    assert_eq!(report["image"], serde_json::json!(named));
+    assert_eq!(report["image"], serde_json::json!(TEST_IMAGE));
     assert_eq!(
         run_start(&report)["image"],
-        serde_json::json!(named),
+        serde_json::json!(TEST_IMAGE),
         "the image the caller named never reached the run"
     );
-
-    let out = node.ci_exec(definition, &["--sha", &head, "--step", "-", "--json"]);
-    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
-    let report: serde_json::Value = serde_json::from_str(stdout(&out).trim())
-        .unwrap_or_else(|e| panic!("stdout is not JSON ({}): {}", e, stdout(&out)));
-    assert_eq!(report["image"], serde_json::Value::Null);
-    assert_eq!(
-        run_start(&report)["image"],
-        serde_json::Value::Null,
-        "an unnamed image must not be invented"
-    );
-
     node.assert_no_plan_store();
+    assert_never_looked_for_a_plan(&out);
+
+    // `ci-runs-unconfined`: an unnamed image is no longer run with a `null`
+    // recorded and no confinement — it is refused, by name, before a slot, a
+    // worktree or a log exists at all. `--image` is the *only* source (this
+    // command holds no config to fall back to), so omitting it must refuse
+    // rather than invent a default.
+    // A fresh node, so "cost the node nothing" can be checked here too — the
+    // node used above already has a log and a worktree root from the run that
+    // named an image.
+    let fresh = Node::new("image-refused");
+    let head = fresh.head();
+    let out = fresh.ci_exec(definition, &["--sha", &head, "--step", "-", "--json"]);
+    assert_eq!(out.status.code(), Some(REFUSED), "stdout={}", stdout(&out));
+    let said = stderr(&out);
+    assert!(said.contains("--image"), "{}", said);
+    assert!(
+        !fresh.root.join("logs").exists() && !fresh.root.join("work").exists(),
+        "a refusal for no image must cost the node nothing"
+    );
+    fresh.assert_no_plan_store();
     assert_never_looked_for_a_plan(&out);
 }
 
@@ -529,7 +547,9 @@ fn a_node_told_it_has_zero_slots_is_refused_before_the_step_is_read() {
 
     let out = node.ci_exec(
         "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
-        &["--sha", &head, "--step", "-", "--slots", "1"],
+        &[
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     assert!(

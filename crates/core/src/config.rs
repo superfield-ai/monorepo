@@ -326,6 +326,35 @@ pub struct CiSection {
     /// name a declared step.
     #[serde(default)]
     pub required_checks: Vec<String>,
+    /// The image `run-ci`/`ci-exec` confine this project's CI command in — a
+    /// local image, a remote reference, or `dockerfile:<path>` naming a
+    /// Dockerfile for the harness to build (`forge_sandbox::resolve_image`).
+    /// Empty means "use `sandbox.image`" — see
+    /// [`Config::effective_ci_image`] — which is what makes the common case
+    /// (the agent and the gate share one toolchain) need no separate key at
+    /// all. Set this only when CI genuinely needs a different image than the
+    /// agent does.
+    #[serde(default)]
+    pub image: String,
+    /// Environment variable **names** forwarded from the host into the CI
+    /// container — the CI-side twin of [`crate::SandboxConfig`]'s `env`.
+    /// Names only, never values, for the same reason: `docker run -e NAME`
+    /// reads the host's value at run time, so a secret named here is never
+    /// written into this committed file.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Extra `docker run` flags for the CI container, inserted before the
+    /// image — the CI-side twin of [`crate::SandboxConfig`]'s `docker_args`.
+    /// This is the escape hatch a cache mount needs
+    /// (`docs/technical/universal-isolation.md`, "What it costs, stated up
+    /// front": a cache mount is not optional ergonomics, it is what keeps a
+    /// containerised `cargo test`/`npm test` fast enough to stay the path
+    /// people actually use) — e.g. a `-v <host cache dir>:<container path>`
+    /// naming wherever the image's toolchain looks for its cache.
+    /// A flag named here suppresses the default this crate would otherwise
+    /// supply for it, the same rule the agent sandbox's `docker_args` follows.
+    #[serde(default)]
+    pub docker_args: Vec<String>,
 }
 
 /// One named CI step.
@@ -509,7 +538,17 @@ const GLOBAL_KEYS: &[&str] = &[
 /// at. A mapping with no entry here — an element of `peers`, say — is not
 /// checked, because nothing is known about its keys.
 const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
-    ("ci", &["command", "required_checks", "workflow"]),
+    (
+        "ci",
+        &[
+            "command",
+            "docker_args",
+            "env",
+            "image",
+            "required_checks",
+            "workflow",
+        ],
+    ),
     ("ci.workflow[]", &["name", "run"]),
     ("sandbox", &["image"]),
 ];
@@ -1110,6 +1149,16 @@ pub struct Config {
     pub ci_command: Resolved<String>,
     pub ci_workflow: Resolved<Vec<CiStep>>,
     pub required_checks: Resolved<Vec<String>>,
+    /// Image `run-ci`/`ci-exec` confine the CI command in. Empty means "fall
+    /// back to `sandbox_image`" — see [`Config::effective_ci_image`], the one
+    /// place that fallback happens, so a resolved-but-unset value here is not
+    /// itself "no image configured".
+    pub ci_image: Resolved<String>,
+    /// Environment variable names forwarded into the CI container.
+    pub ci_env: Resolved<Vec<String>>,
+    /// Extra `docker run` flags for the CI container — the cache-mount escape
+    /// hatch; see [`CiSection::docker_args`].
+    pub ci_docker_args: Resolved<Vec<String>>,
     pub peers: Resolved<Vec<String>>,
     pub arbiter: Resolved<String>,
     pub forge_protocol_version: Resolved<u32>,
@@ -1158,6 +1207,9 @@ impl Default for Config {
             ci_command: Resolved::default_of(String::new()),
             ci_workflow: Resolved::default_of(Vec::new()),
             required_checks: Resolved::default_of(Vec::new()),
+            ci_image: Resolved::default_of(String::new()),
+            ci_env: Resolved::default_of(Vec::new()),
+            ci_docker_args: Resolved::default_of(Vec::new()),
             peers: Resolved::default_of(Vec::new()),
             arbiter: Resolved::default_of(String::new()),
             forge_protocol_version: Resolved::default_of(1),
@@ -1176,6 +1228,22 @@ impl Default for Config {
             project_file: None,
             global_file: None,
             store_path: None,
+        }
+    }
+}
+
+impl Config {
+    /// The image `run-ci`/`ci-exec` confine the CI command in: `ci.image` if
+    /// any layer set it, else `sandbox.image` — the agent's — else empty,
+    /// which the caller reads as "refuse and name both keys". This is the
+    /// whole of "defaults to the agent sandbox image when none is set for
+    /// CI" (`docs/technical/universal-isolation.md`): one fallback, checked
+    /// in one place, so `run_ci` and `ci-exec` cannot answer it differently.
+    pub fn effective_ci_image(&self) -> &str {
+        if self.ci_image.is_set() {
+            &self.ci_image.value
+        } else {
+            &self.sandbox_image.value
         }
     }
 }
@@ -1387,6 +1455,13 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
     set_list(
         &mut config.required_checks,
         &project.ci.required_checks,
+        Layer::Project,
+    );
+    set_str(&mut config.ci_image, &project.ci.image, Layer::Project);
+    set_list(&mut config.ci_env, &project.ci.env, Layer::Project);
+    set_list(
+        &mut config.ci_docker_args,
+        &project.ci.docker_args,
         Layer::Project,
     );
     set_list(&mut config.peers, &project.peers, Layer::Project);
@@ -1657,6 +1732,9 @@ mod tests {
                     },
                 ],
                 required_checks: vec!["test".to_string()],
+                image: "ci:1".to_string(),
+                env: vec!["CI_TOKEN".to_string()],
+                docker_args: vec!["-v cargo-cache:/cache/cargo".to_string()],
             },
             sandbox: SandboxSection {
                 image: "forge-agent:2".to_string(),
@@ -1748,6 +1826,43 @@ mod tests {
         assert_eq!(nothing.sandbox_image.value, "");
         assert_eq!(nothing.sandbox_image.layer, Layer::Default);
         assert!(!nothing.sandbox_image.is_set());
+    }
+
+    /// Test-plan item 4, at the layer that decides it: with no `ci.image` set,
+    /// `run-ci`/`ci-exec` fall back to the agent's `sandbox.image`
+    /// (`docs/technical/universal-isolation.md`: "defaults to the agent
+    /// sandbox image when none is set for CI"); with neither, there is nothing
+    /// to fall back to and the caller must refuse by name.
+    #[test]
+    fn effective_ci_image_falls_back_to_the_agent_sandbox_image() {
+        let mut config = Config {
+            sandbox_image: Resolved {
+                value: "agent:1".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            config.effective_ci_image(),
+            "agent:1",
+            "no ci.image set: falls back to sandbox.image"
+        );
+
+        config.ci_image = Resolved {
+            value: "ci:1".to_string(),
+            layer: Layer::Project,
+        };
+        assert_eq!(
+            config.effective_ci_image(),
+            "ci:1",
+            "ci.image set: it wins over the agent's image"
+        );
+
+        assert_eq!(
+            Config::default().effective_ci_image(),
+            "",
+            "neither set: empty, which the caller reads as a refusal to issue"
+        );
     }
 
     /// The flag layer's position, pinned on the one key that has a flag.
@@ -2000,7 +2115,10 @@ mod tests {
              ci:\n  \
              command: ''\n  \
              workflow: []\n  \
-             required_checks: []\n\
+             required_checks: []\n  \
+             image: ''\n  \
+             env: []\n  \
+             docker_args: []\n\
              sandbox:\n  \
              image: ''\n"
         );

@@ -7,6 +7,9 @@ edition = "2021"
 forge-core = { path = "../core" }
 forge-git = { path = "../git" }
 forge-ci = { path = "../ci" }
+# For `refuse_without_docker`: `run_ci` checks Docker is present and refuses by
+# name before a worktree exists or a log is opened — see `ci-runs-unconfined`.
+forge-sandbox = { path = "../sandbox" }
 # For the CI log records `run_ci` writes: one JSON object per line, built with
 # `json!` at the three call sites that emit one.
 serde_json = "1"

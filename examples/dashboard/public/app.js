@@ -181,9 +181,15 @@ function renderStats(d) {
   const m = d.meta;
   const active = Object.values(d.features).filter((f) => !f.archived);
   const n = (st) => active.filter((f) => stateOf(f) === st).length;
+  // Prefer total counts (including archived) for the hero, matching `fctl show-plan`
+  // which reports 62/92. Fall back to active-only for older payloads.
+  const totalDone = m.totalDone ?? (m.featuresDone + (m.featuresArchived ?? 0));
+  const totalAll = m.allFeaturesTotal ?? m.featuresTotal;
+  const totalMerged = m.totalMerged ?? m.merged;
+  const totalWontfix = m.totalWontfix ?? m.wontfix;
   const archivedNote = m.featuresArchived ? ` · ${m.featuresArchived} archived` : "";
   const cards = [
-    ["done", `${m.featuresDone}<small>/${m.featuresTotal}</small>`, "complete", `${m.merged} merged · ${m.wontfix} won't fix${archivedNote}`],
+    ["done", `${totalDone}<small>/${totalAll}</small>`, "complete", `${totalMerged} merged · ${totalWontfix} won't fix${archivedNote}`],
     ["prog", `${n("prog")}`, "in progress", "claimed and being worked"],
     ["wait", `${n("wait")}`, "ready for an agent", "unblocked and fully specced"],
     ["queue", `${n("queue")}`, "queued", "waiting their turn in the DAG"],
@@ -239,7 +245,7 @@ function paintDetail() {
   const f = data?.features[detailId];
   if (!f) return closeDetail();
   const claim = getClaimState(f);
-  const st = stateOf(f, claim);
+  const st = stateOf(f);
   const g = data.groups.find((x) => x.id === f.group);
   // Calling a task "next up" while somebody is working it is the same
   // confusion the activity panel exists to remove.
@@ -325,7 +331,7 @@ function paintDetail() {
 /* The row shape both the in-progress and recently-done sections use. */
 function taskRow(f, label, right) {
   const claim = getClaimState(f);
-  const st = stateOf(f, claim);
+  const st = stateOf(f);
   const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
   return `<button class="actrow" data-open="${esc(f.id)}">
       <span class="lbl">${esc(label)}</span>
@@ -377,16 +383,6 @@ function renderActivity(d) {
       ? `reclaimable (expired ${formatDuration(nextClaim.secsAgo)} ago) · risk ${next.risk} — open detail`
       : `risk ${next.risk} — open detail`;
     setHTML($("act-list"), row(next, "next pick", right));
-    $("activity").style.display = "";
-    return;
-  }
-  $("activity").style.display = "none";
-}
-
-  if (next) {
-    setText($("act-title"), "Next up");
-    setText($("act-note"), "nothing is in progress");
-    setHTML($("act-list"), row(next, "next pick"));
     $("activity").style.display = "";
     return;
   }
@@ -725,7 +721,7 @@ function featureRow(d, id) {
   if (!f) return "";
   const claim = getClaimState(f);
   const done = DONE(f.status) ? 1 : 0;
-  const st = stateOf(f, claim);
+  const st = stateOf(f);
   const changed = prev && prev.features[id] && prev.features[id].status !== f.status;
 
   let claimPill = "";

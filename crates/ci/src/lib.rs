@@ -1,4 +1,4 @@
-use forge_core::GateVerdict;
+use forge_core::{GateVerdict, SandboxConfig};
 
 pub mod exec;
 pub mod log;
@@ -10,8 +10,8 @@ pub struct CiResult {
     pub stderr: String,
 }
 
-pub fn run_ci_script(command: &str) -> CiResult {
-    run_ci_script_in(command, None)
+pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
+    run_ci_script_in(command, None, sandbox)
 }
 
 /// Run the CI command, optionally inside a specific directory (a worktree).
@@ -23,7 +23,17 @@ pub fn run_ci_script(command: &str) -> CiResult {
 /// `sh -c` in `dir`, which is the call this function used to make itself.
 /// That is the whole of the compatibility guarantee for a project whose only
 /// CI configuration is a `ci_command:` string.
-pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
+///
+/// `sandbox`, `None`/`Some` on the same terms as [`exec::run_commands`]:
+/// `forge_workflow::run_ci` (`sync-all`/`run-ci`, this crate's one real
+/// caller) always resolves an image and refuses without Docker before
+/// calling this with `Some` — see `ci-runs-unconfined`. `None` stays reachable
+/// here only for a caller that is not running a CI gate at all.
+pub fn run_ci_script_in(
+    command: &str,
+    dir: Option<&str>,
+    sandbox: Option<&SandboxConfig>,
+) -> CiResult {
     if command.is_empty() {
         return CiResult {
             green: false,
@@ -32,7 +42,7 @@ pub fn run_ci_script_in(command: &str, dir: Option<&str>) -> CiResult {
         };
     }
     let step = exec::ci_command_step(command);
-    let output = exec::RunExecutor.run_full(&step, dir.map(std::path::Path::new));
+    let output = exec::RunExecutor.run_full(&step, dir.map(std::path::Path::new), sandbox);
     CiResult {
         green: output.success,
         stdout: output.stdout,
@@ -78,7 +88,7 @@ mod tests {
 
     #[test]
     fn empty_command_is_not_green_and_says_why() {
-        let r = run_ci_script("");
+        let r = run_ci_script("", None);
         assert!(!r.green);
         assert!(r.stdout.is_empty());
         assert!(r.stderr.contains("no ci_command configured"));
@@ -86,14 +96,14 @@ mod tests {
 
     #[test]
     fn exit_zero_command_is_green_and_captures_stdout() {
-        let r = run_ci_script("echo hello");
+        let r = run_ci_script("echo hello", None);
         assert!(r.green);
         assert!(r.stdout.contains("hello"), "{:?}", r.stdout);
     }
 
     #[test]
     fn nonzero_exit_command_is_not_green() {
-        let r = run_ci_script("exit 1");
+        let r = run_ci_script("exit 1", None);
         assert!(!r.green);
     }
 
@@ -105,10 +115,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker.txt"), "x").unwrap();
 
-        let r = run_ci_script_in("test -f marker.txt", Some(dir.to_str().unwrap()));
+        let r = run_ci_script_in("test -f marker.txt", Some(dir.to_str().unwrap()), None);
         assert!(r.green, "should find marker.txt when run inside {:?}", dir);
 
-        let r = run_ci_script("test -f marker.txt");
+        let r = run_ci_script("test -f marker.txt", None);
         assert!(!r.green, "should not find marker.txt without dir routing");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -138,7 +148,7 @@ mod tests {
             assert_eq!(flow.steps[0].run, vec![command.to_string()]);
 
             let _ = exec::spawned::take();
-            let through_run_ci = run_ci_script(command);
+            let through_run_ci = run_ci_script(command, None);
             assert_eq!(
                 exec::spawned::take(),
                 vec![command.to_string()],
@@ -147,7 +157,7 @@ mod tests {
             );
 
             let step = exec::ci_command_step(command);
-            let through_the_step = exec::RunExecutor.run_full(&step, None);
+            let through_the_step = exec::RunExecutor.run_full(&step, None, None);
             assert_eq!(
                 through_run_ci.green, through_the_step.success,
                 "the desugared step and run_ci_script disagree about {:?}",
@@ -157,14 +167,14 @@ mod tests {
 
         // And the two verdicts are not both constant: the loop above would pass
         // vacuously if every command in it were green.
-        assert!(run_ci_script("echo hello").green);
-        assert!(!run_ci_script("exit 1").green);
+        assert!(run_ci_script("echo hello", None).green);
+        assert!(!run_ci_script("exit 1", None).green);
 
         // The unconfigured case is answered above the desugar, so it spawns
         // nothing at all — which is also the assertion that the guard for it is
         // reached rather than dead.
         let _ = exec::spawned::take();
-        assert!(!run_ci_script("").green);
+        assert!(!run_ci_script("", None).green);
         assert!(
             exec::spawned::take().is_empty(),
             "an unconfigured ci_command must not spawn a shell"

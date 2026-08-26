@@ -170,13 +170,22 @@ cargo fmt --all -- --check
   any other project file — so a red suite blocks the merge gate rather than
   merely being untidy.
 - Tests must cover the behaviour, not just compile alongside it.
-- **The gate runs on the host, not in a container, and inherits your shell.**
-  So `FORGECTL_AGENT=me forgectl sync-all <id>` hands that variable to `cargo test`
-  and two workctl tests fail on a commit that passes under
-  `env -u FORGECTL_AGENT`. Until `tests-read-ambient-environment` and
-  `ci-runs-unconfined` land, run every `sync-all` and `run-ci` with
-  `env -u FORGECTL_AGENT`, and read a red gate against a clean tree before
-  believing it. `docs/technical/universal-isolation.md` is where this is going.
+- **The three commands above are always run directly on the host, by you** —
+  that is unaffected by anything below and is why `env -u FORGECTL_AGENT`
+  still matters for them: `FORGECTL_AGENT=me cargo test --workspace` hands
+  that variable to the two workctl tests it can affect regardless of what
+  `forgectl` itself does with a CI command. Keep gating this way.
+- **`forgectl sync-all`/`run-ci` confine the CI command now**
+  (`ci-runs-unconfined`, `docs/technical/universal-isolation.md`): the
+  container gets none of the caller's environment unless a variable is named
+  in `ci.env`, so `FORGECTL_AGENT=me forgectl sync-all <id>` and the same
+  command under `env -u FORGECTL_AGENT` return the same verdict for the same
+  commit. That needs an image — `sandbox.image` or `ci.image` in
+  `.forgectl.yaml` — and this repo has not set either yet, so
+  `sync-all`/`run-ci` currently **refuse outright** here ("no CI image
+  configured...") rather than running the old unconfined path. Until an image
+  is configured, the gate loop is the three commands above run directly, not
+  `sync-all`/`run-ci`.
 
 ## What forgectl does not do
 
@@ -184,14 +193,18 @@ Kept because a boundary nobody wrote down cannot be noticed to be missing —
 which is exactly how "the sandbox confines agents, and nothing confines CI"
 survived in a codebase whose docs describe confinement at length.
 
-- **It does not confine the CI command.** Still `sh -c` on the host, and now
-  one indirection further away: `run_ci` desugars its `ci_command` into a
-  one-step `run:` flow, and `forge_ci::exec::run_commands` is the single call
-  that spawns it. `forgectl ci-exec` reaches the same call. So there is exactly one
-  place a container has to be wrapped around, which is what
-  `ci-runs-unconfined` is for. The sandbox is workctl's, and it wraps the agent
-  that writes code, not the command that judges it. Adopted to change; see
-  above.
+- **It does confine the CI command, as of `ci-runs-unconfined`.** `run_ci`
+  desugars its `ci_command` into a one-step `run:` flow, and
+  `forge_ci::exec::run_commands` is the single call that spawns it — wrapped in
+  `forge_sandbox::confine` whenever the caller resolved an image, which
+  `run_ci` and `forgectl ci-exec` both always do (or refuse, by name, before a
+  worktree exists or a log is opened — never fall back to running it
+  unconfined). `forge_sandbox` is the crate both this confinement and
+  workctl's agent sandbox go through — `crates/agent::apply_sandbox` is now a
+  re-export of it — so this is one mechanism reachable by both binaries, not a
+  second isolation system next to workctl's. forgectl still knows nothing
+  about *why* the command is confined, or that an LLM exists anywhere upstream
+  of it; see the next point.
 - **It does not know an LLM exists.** Prompts, vendors, flows and model routing
   are workctl's, one layer up. A change that teaches forgectl about an agent is
   in the wrong crate. Since `run:` steps landed, the thing that *holds* this is

@@ -183,7 +183,9 @@ const DONE = new Set(["Merged", "Wontfix"]);
 
 async function snapshot() {
   const [exported, shown] = await Promise.all([forgectl("export"), forgectl("show-plan")]);
-  const db = JSON.parse(exported.out).db;
+  const parsed = JSON.parse(exported.out);
+  // Envelope is {schema_version, db}; older exports were just {db:…}.
+  const db = parsed.db ?? parsed;
   // The version banner goes to stderr; the plan body to stdout.
   const plan = parseShowPlan(`${shown.err}\n${shown.out}`);
 
@@ -191,21 +193,37 @@ async function snapshot() {
   const bumped = new Set(plan.ready.filter((r) => r.bumped).map((r) => r.id));
 
   const groupOf: Record<string, string> = {};
-  const isArchivedFeature = (f: any) => Boolean((f.archived_at ?? f.completed_at) && DONE.has(f.status));
+  // Archived means filed under archive/YYYY/MM with an outcome. Export maps
+  // file `completed_at` → `archived_at` on the model, so check both keys and
+  // also `outcome` for forward-compat with a shape that emits it directly.
+  const isArchivedFeature = (f: any) =>
+    Boolean((f.archived_at ?? f.completed_at ?? f.outcome) && DONE.has(f.status));
   const groups = Object.entries(db.groups).map(([id, g]: [string, any]) => {
-    const kids: string[] = g.children.filter((c: any) => "Feature" in c).map((c: any) => c.Feature);
+    // Export today: [{Feature: "id"}]. File shape: [{kind:"feature",id:"…"}].
+    // Accept both so a future export switch doesn't silently empty every group.
+    const kids: string[] = g.children
+      .map((c: any) => {
+        if (c && typeof c === "object") {
+          if ("Feature" in c) return c.Feature;
+          if ("Group" in c) return null; // groups don't belong in feature kids
+          if (c.kind === "feature" && typeof c.id === "string") return c.id;
+          if (typeof c.id === "string" && !c.kind) return c.id;
+        }
+        return null;
+      })
+      .filter((x: any): x is string => Boolean(x));
     kids.forEach((k) => (groupOf[k] = id));
     const done = kids.filter((k) => DONE.has(db.features[k]?.status)).length;
     return {
       id,
       name: g.name,
       goal: g.goal,
-      deps: g.depends_on,
+      deps: g.depends_on ?? g.dependsOn ?? [],
       kids,
       done,
       n: kids.length,
-      archived: Boolean(g.archived_at),
-      archivedAt: g.archived_at ?? null,
+      archived: Boolean(g.archived_at ?? g.completed_at ?? g.outcome),
+      archivedAt: g.archived_at ?? g.completed_at ?? null,
     };
   });
 
@@ -221,31 +239,33 @@ async function snapshot() {
   const ciRuns: Array<{ id: string; output: string }> = [];
   const features: Record<string, any> = {};
   for (const [id, f] of Object.entries(db.features) as [string, any][]) {
-    const out: string = f.ci_output ?? "";
+    const out: string = f.ci_output ?? f.ciOutput ?? "";
     if (out) ciRuns.push({ id, output: out });
     const totals = out ? parseTestTotals(out) : { suites: 0, passed: 0, failed: 0, ignored: 0 };
+    const ciHead = f.ci_head_sha ?? f.ciHeadSha ?? null;
+    const branchSha = f.branch_sha ?? f.branchSha ?? null;
     const ci = {
-      ran: Boolean(f.ci_head_sha),
-      green: f.ci_checks_green,
-      headSha: f.ci_head_sha,
-      branchSha: f.branch_sha,
+      ran: Boolean(ciHead),
+      green: f.ci_checks_green ?? f.ciChecksGreen ?? false,
+      headSha: ciHead,
+      branchSha,
       // A verdict recorded against a commit that is no longer the branch head
       // is not evidence about the branch — see the gate-sha-binding feature.
-      stale: Boolean(f.ci_head_sha && f.branch_sha && f.ci_head_sha !== f.branch_sha),
-      behind: f.branch_behind,
-      review: f.review_verdict,
-      mergeable: f.mergeable,
+      stale: Boolean(ciHead && branchSha && ciHead !== branchSha),
+      behind: f.branch_behind ?? f.branchBehind ?? false,
+      review: f.review_verdict ?? f.reviewVerdict ?? "None",
+      mergeable: f.mergeable ?? false,
       // What forgectl recorded, versus what the stored log actually shows.
-      collected: f.ci_tests_collected,
-      executed: f.ci_tests_executed,
+      collected: f.ci_tests_collected ?? f.ciTestsCollected ?? 0,
+      executed: f.ci_tests_executed ?? f.ciTestsExecuted ?? 0,
       ...totals,
     };
     const isArchived = isArchivedFeature(f);
     const claim = getClaimState({
-      claimed_by: f.claimed_by,
-      claimed_at: f.claimed_at,
+      claimed_by: f.claimed_by ?? f.claimedBy ?? null,
+      claimed_at: f.claimed_at ?? f.claimedAt ?? null,
       status: f.status,
-      archived_at: f.archived_at ?? f.completed_at,
+      archived_at: f.archived_at ?? f.completed_at ?? null,
     });
     features[id] = {
       ci,
@@ -254,24 +274,26 @@ async function snapshot() {
       status: f.status,
       risk: f.risk,
       kind: f.kind,
-      deps: f.dependencies,
+      deps: f.dependencies ?? f.depends_on ?? [],
       problem: f.problem,
-      branch: f.branch_name,
-      claimed: f.claimed_by ?? null,
-      claimedAt: f.claimed_at ?? null,
+      branch: f.branch_name ?? f.branchName ?? id,
+      claimed: f.claimed_by ?? f.claimedBy ?? null,
+      claimedAt: f.claimed_at ?? f.claimedAt ?? null,
       claim,
       archived: isArchived,
       archivedAt: f.archived_at ?? f.completed_at ?? null,
-      mergeCommit: f.merge_commit,
-      criteria: f.acceptance_criteria,
-      testPlan: f.test_plan,
-      handoff: f.agent_handoff || null,
-      spec: f.spec_quality,
-      parallelSafe: f.parallel_safe,
-      touch: f.expected_touchpoints,
+      mergeCommit: f.merge_commit ?? f.mergeCommit ?? null,
+      criteria: f.acceptance_criteria ?? f.criteria ?? [],
+      testPlan: f.test_plan ?? f.testPlan ?? [],
+      handoff: f.agent_handoff ?? f.handoff ?? null,
+      spec: f.spec_quality ?? f.specQuality ?? null,
+      parallelSafe: f.parallel_safe ?? f.parallelSafe ?? false,
+      touch: f.expected_touchpoints ?? f.touchpoints ?? f.touch ?? [],
       ready: readyRank.has(id),
       rank: readyRank.get(id) ?? null,
-      bumped: bumped.has(id),
+      // `bumped` is reported via show-plan's "(bumped)" suffix, but the
+      // feature's own `bumped_now` is the direct source — honour either.
+      bumped: bumped.has(id) || Boolean(f.bumped_now ?? f.bumpedNow),
     };
   }
 
@@ -287,7 +309,11 @@ async function snapshot() {
   const activeFeatures = all.filter((f: any) => !f.archived);
   const archivedFeatures = all.filter((f: any) => f.archived);
   const activeDoneCount = activeFeatures.filter((f: any) => DONE.has(f.status)).length;
+  const totalDone = all.filter((f: any) => DONE.has(f.status)).length;
+  const totalMerged = all.filter((f: any) => f.status === "Merged").length;
+  const totalWontfix = all.filter((f: any) => f.status === "Wontfix").length;
   const activeGroups = groups.filter((g: any) => !g.archived);
+  const totalGroups = groups.length;
 
   const ran = all.filter((f: any) => f.ci.ran);
   const ciFailures = dedupeCiFailures(ciRuns);
@@ -320,13 +346,17 @@ async function snapshot() {
       featuresDone: activeDoneCount,
       featuresArchived: archivedFeatures.length,
       allFeaturesTotal: all.length,
+      totalDone,
+      totalMerged,
+      totalWontfix,
+      totalGroups,
+      groupsArchived: groups.filter((g: any) => g.archived).length,
       merged: activeFeatures.filter((f: any) => f.status === "Merged").length,
       wontfix: activeFeatures.filter((f: any) => f.status === "Wontfix").length,
       groupsTotal: activeGroups.length,
       groupsComplete: activeGroups.filter((g: any) => g.state === "done").length,
       groupsOpen: activeGroups.filter((g: any) => g.state === "open").length,
       groupsBlocked: activeGroups.filter((g: any) => g.state === "blocked").length,
-      groupsArchived: groups.filter((g: any) => g.archived).length,
     },
     groups,
     features,

@@ -422,7 +422,7 @@ Settings are **files, not database writes** — split in two along the line betw
 
 | File | Scope | Committed | Holds |
 |---|---|---|---|
-| `.forgectl.yaml` at the code repo root | project | **yes** | `trunk`, `ci.command` / `ci.workflow` / `ci.required_checks`, `sandbox.image`, `peers`, `arbiter`, `forge_protocol_version`, `plan_path` |
+| `.forgectl.yaml` at the code repo root | project | **yes** | `trunk`, `ci.command` / `ci.workflow` / `ci.required_checks` / `ci.image` / `ci.env` / `ci.docker_args`, `sandbox.image`, `peers`, `arbiter`, `forge_protocol_version`, `plan_path` |
 | `$XDG_CONFIG_HOME/forgectl/config.yaml` (`~/.config/...`) | operator + node | never | `node.key_path` / `node.label`, `agent_name`, `sandbox.image`, `state_dir`, `credentials.env`, `cluster.secret_env`, `logs.*` |
 
 The project file is committed rather than local because the requirement is multi-host: a fresh clone on a new node has to find the same trunk, the same image and the same peers without being told separately. Log retention (`logs.retention_days`, `logs.grep_horizon_days`, `logs.compress_beyond_horizon`) is operator-scoped because it describes this node's disk, not the project.
@@ -903,7 +903,7 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 | serde_yaml (0.9) | `forge-flow`, `forge-supervisor` | YAML parsing for flow definitions |
 | shlex (1) | `forgectl` | Shell-style quoting for interactive input |
 
-No third-party C libraries: every crate above is pure Rust, so the binaries link nothing beyond the platform's own — `ldd target/release/forgectl` prints `libc`, `libgcc_s` and the loader, and that is the whole list. They are not static builds and do not claim to be. What they do depend on at run time is programs on `PATH` — `git` throughout, `sh -c` for the CI command, and `ssh-keygen` for `forgectl node init` (and for `node show` on a key whose `.pub` is missing). Reading a node key needs no subprocess: `crates/core/src/node.rs` computes the fingerprint itself, which is why it carries its own SHA-256 and base64.
+No third-party C libraries: every crate above is pure Rust, so the binaries link nothing beyond the platform's own — `ldd target/release/forgectl` prints `libc`, `libgcc_s` and the loader, and that is the whole list. They are not static builds and do not claim to be. What they do depend on at run time is programs on `PATH` — `git` throughout, `docker` and (inside the container it starts) `sh -c` for the CI command, and `ssh-keygen` for `forgectl node init` (and for `node show` on a key whose `.pub` is missing). A host with no `docker` on `PATH` is refused by name rather than falling back to running the CI command directly (`ci-runs-unconfined`; `forge_sandbox::refuse_without_docker`). Reading a node key needs no subprocess: `crates/core/src/node.rs` computes the fingerprint itself, which is why it carries its own SHA-256 and base64.
 
 ## CI and review
 
@@ -911,13 +911,12 @@ CI is not hardcoded to any language, framework, or tool. The user defines a **sh
 
 ### How it works
 
-1. User sets the CI command: `forgectl set-ci-command "docker run --rm -v $(pwd):/workspace -w /workspace myimage ./ci.sh"`. That writes `ci.command` into the committed `.forgectl.yaml` at the code repo root — not into the plan store — so a second host cloning the repo runs the same CI without being told (see [Configuration](#configuration)). The edit is left uncommitted for review, like any other change to the working tree.
-2. `run-ci <feature>` checks out the feature branch, runs `sh -c "<ci_command>"`, records exit code, switches back to main.
-3. The CI command can be anything: `cargo test`, `docker compose up`, `make ci`, a script that spins up a docker-compose cluster inside a container, etc.
+1. User sets the CI command: `forgectl set-ci-command "cargo test"`. That writes `ci.command` into the committed `.forgectl.yaml` at the code repo root — not into the plan store — so a second host cloning the repo runs the same CI without being told (see [Configuration](#configuration)). The edit is left uncommitted for review, like any other change to the working tree.
+2. User names an image the command runs in — `ci.image` in the same file (a local image, a remote reference, or `dockerfile:<path>` naming a Dockerfile the harness builds), or nothing at all, in which case `sandbox.image` (the agent's) is used (see [Sandboxing](#sandboxing) and "Why Docker only" below). With neither set, `run-ci`/`ci-exec` refuse by name rather than falling back to the host.
+3. `run-ci <feature>` checks out the feature branch, confines `sh -c "<ci_command>"` inside a container built from the resolved image — mounting *only* the worktree, forwarding *no* ambient environment variable that `ci.env` does not name — records the exit code, switches back to main.
+4. The CI command can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. It cannot itself start containers (see "Docker-in-Docker" below) and it cannot reach a binary, a file, or an environment variable the image and the mount do not already provide.
 
-**Today that `sh -c` runs on the host and inherits the caller's entire environment.** Nothing confines it, and this is the single largest gap between what this document describes and what a reader would reasonably assume, given that the section below confines agents so carefully. Two consequences are observed rather than theoretical: a gate verdict can depend on the shell that invoked it (a `sync-all` carrying `FORGECTL_AGENT` fails two workctl tests that the same commit passes under `env -u`), and a CI run can reach and modify host state outside the repository entirely.
-
-[`technical/universal-isolation.md`](technical/universal-isolation.md), adopted 2026-08-24, rules that this must change: a CI job runs in a container the way a GitHub Actions job does, with no ambient environment, no access to other binaries or files, only the source at the branch under evaluation, and the same confinement mechanism agents get. `ci-runs-unconfined` is the feature that closes it. Until it lands, treat every statement in this section as describing an **unconfined** host process.
+**Confinement is real, not an example an operator has to reproduce.** Before `ci-runs-unconfined` that `sh -c` ran on the host and inherited the caller's entire environment — the gap [`technical/universal-isolation.md`](technical/universal-isolation.md), adopted 2026-08-24, rules must close, and which this section now describes as shipped: a gate verdict no longer depends on the shell that invoked it (a `sync-all` carrying `FORGECTL_AGENT` returns the same verdict as one under `env -u`, because the container never receives either), and a CI run cannot reach or modify host state outside the worktree it was given.
 
 ### Review
 
@@ -926,12 +925,17 @@ Review is a derived gate — it computes a verdict from stored CI test counts an
 ### Examples
 
 ```sh
-# Rust project
-forgectl set-ci-command "cargo check && cargo clippy && cargo test"
-
-# Docker-in-Docker (CI script spins up docker-compose)
-forgectl set-ci-command "docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $(pwd):/w -w /w myimage ./ci.sh"
+# Rust project — .forgectl.yaml
+ci:
+  command: 'cargo check && cargo clippy && cargo test'
+  image: 'rust:1'   # omit to fall back to sandbox.image
 ```
+
+Docker-in-Docker — a CI script that itself runs `docker`, `docker compose`, or
+mounts `/var/run/docker.sock` — is **not supported**. Mounting the host's
+docker socket into a confined container hands back everything confinement took
+away, so there is no flag or config key that grants it; a `ci_command` that
+tries reaches a daemon the container cannot see. See "Docker-in-Docker" below.
 
 ## Agent vendors
 
@@ -1158,7 +1162,7 @@ workctl sandbox show [--workdir <dir>]                     # see the docker comm
 workctl sandbox clear
 ```
 
-Only `--image` is required. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
+Only `--image` is required, and — since `forge_sandbox::docker_argv` is the same function the CI container is built by — it takes the same three forms a CI image does: a local image, a remote reference, or `dockerfile:<path>` for a Dockerfile the harness builds. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
 
 ### What is confined, and what is not
 
@@ -1167,19 +1171,24 @@ Sandboxing is documented under workctl because that is where the feature lives, 
 | Spawned | By | Runs where | Confined by | Inherits |
 |---|---|---|---|---|
 | Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; `--no-sandbox` is an explicit opt-out | Only variables named with `--env` |
-| `ci_command` | `forgectl run-ci` / `sync-all` | **Host** | **Nothing** | **The caller's entire environment** |
+| `ci_command` | `forgectl run-ci` / `sync-all` / `ci-exec` | **Container** | Docker, deny-by-default; a host with none is refused by name, never run unconfined | Only variables named in `ci.env` |
 | Plan-store git plumbing | `forgectl` (every mutating command) | Host | Not confined, and deliberately so — these are forgectl's own calls with arguments forgectl chose, not untrusted input | Environment minus the six repository variables `plan/git.rs` clears |
-| Code-repo git calls | `forge_git` | Host | Not confined, same reasoning | The caller's environment, on purpose: these are meant to see the caller's repository |
+| Code-repo git calls, including `ci-exec`'s throwaway worktree add/remove | `forge_git` | Host | Not confined, same reasoning — the worktree has to exist before the container that mounts it | The caller's environment, on purpose: these are meant to see the caller's repository |
+| `docker build`, only when `image` is a `dockerfile:<path>` spec | `forge_sandbox::resolve_image` | Host | Not confined — building an image is inherently a host/daemon operation, and the Dockerfile is project-authored config the operator committed, not per-run input | The caller's environment; a `RUN` line in the Dockerfile is trusted the same way `ci_command` itself is |
 
-Row 2 is the adopted-but-unbuilt one. When `ci-runs-unconfined` lands it should read like row 1, because [`technical/universal-isolation.md`](technical/universal-isolation.md) rules that there is one policy rather than two. **A new kind of spawned process is expected to add a row here**; that is the point of the table, and a row saying "not confined, and here is why that is acceptable" is a perfectly good row. A missing row is not.
+Row 2 used to be the adopted-but-unbuilt one — `ci-runs-unconfined` is what made it read like row 1, both callers reaching `forge_sandbox::confine` (`crates/sandbox`), the one mechanism [`technical/universal-isolation.md`](technical/universal-isolation.md) rules there should be. **A new kind of spawned process is expected to add a row here**; that is the point of the table, and a row saying "not confined, and here is why that is acceptable" is a perfectly good row. A missing row is not.
 
 ### Why Docker only
 
-Docker is the sole mechanism, deliberately: one mechanism that is actually exercised beats several that are not, and there is no bubblewrap or per-host wrapper option to keep working.
+Docker is the sole mechanism, deliberately: one mechanism that is actually exercised — by both callers, agent and CI alike — beats several that are not, and there is no bubblewrap or per-host wrapper option to keep working.
 
-Note what this choice does *not* rest on. The CI **examples** above show an operator writing `docker run` inside their own command string, and that is a convention among users of the tool rather than a property of the tool: `forge_ci::run_ci_script_in` is `sh -c` on the host. Confinement of CI is the adopted design in [`technical/universal-isolation.md`](technical/universal-isolation.md), not something the current code already does.
+Note what this choice used *not* to rest on. Before `ci-runs-unconfined`, the CI **examples** in this document showed an operator writing `docker run` inside their own command string — a convention among users of the tool rather than a property of the tool, since `forge_ci::run_ci_script_in` (via `exec::run_commands`) was `sh -c` on the host underneath it. That is no longer true: `run_commands` confines the command itself, through the same `forge_sandbox::confine` the agent sandbox calls, and an operator's `ci_command` no longer needs to know a container is involved at all.
 
-The cost is real and worth stating: **the image must contain the agent CLI.** A host-installed `claude` or `opencode` will not run inside a stock image — it needs its runtime, its `node_modules`, and its credentials. Building that image is a prerequisite for using a real agent under confinement, not an optional extra.
+The cost is real and worth stating: **the image must contain whatever the command needs.** A CI image needs the project's own toolchain (`cargo`, `pytest`, `make`, …), exactly as an agent image needs the agent CLI's runtime, `node_modules`, and credentials — a host-installed binary will not run inside a stock image. `ci.image`/`sandbox.image` naming a project's own toolchain image, rather than each `ci_command` reaching for whatever the host happened to have installed, is what makes a green gate portable across machines. A cache mount for that toolchain's dependencies (Cargo's registry, `node_modules`, pip's wheel cache) is not optional ergonomics — see "What it costs" in [`technical/universal-isolation.md`](technical/universal-isolation.md) — and `ci.docker_args` in `.forgectl.yaml` is the escape hatch to add one: extra `docker run` flags inserted before the image, the CI-side twin of the agent sandbox's `--arg` below.
+
+### Docker-in-Docker is not supported
+
+A `ci_command` cannot start a container. `docker_argv` never emits a `/var/run/docker.sock` mount by default, and while `ci.docker_args` *can* add arbitrary flags — including that mount — doing so hands the confined process the daemon's own access to the host, which is everything this section's other guarantees rest on; using it to run Docker-in-Docker is a project opting itself out of those guarantees, not a hole the harness leaves open by default. There is no supported path to it and none is planned — see "What it costs, stated up front" in [`technical/universal-isolation.md`](technical/universal-isolation.md) — and a project whose own tests need to start containers needs a different CI runner than this one, not a wider hole in this one.
 
 ### What gets mounted
 

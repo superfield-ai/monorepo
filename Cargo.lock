@@ -156,6 +156,7 @@ name = "forge-agent"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-sandbox",
  "serde_json",
 ]
 
@@ -166,6 +167,7 @@ dependencies = [
  "forge-core",
  "forge-flow",
  "forge-git",
+ "forge-sandbox",
  "serde_json",
 ]
 
@@ -197,6 +199,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-sandbox"
+version = "0.1.0"
+dependencies = [
+ "forge-core",
+]
+
+[[package]]
 name = "forge-supervisor"
 version = "0.1.0"
 dependencies = [
@@ -212,6 +221,7 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-git",
+ "forge-sandbox",
  "serde_json",
 ]
 
@@ -432,6 +442,7 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-flow",
+ "forge-sandbox",
  "forge-supervisor",
  "serde_json",
 ]

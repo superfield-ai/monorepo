@@ -1,11 +1,17 @@
 # Universal isolation: one confinement policy for agents and CI
 
-**Status: adopted 2026-08-24.** Decided by the operator after a review found
-that the sandbox confines the agent that writes code and nothing confines the
-command that judges it. Nothing here is implemented yet — adoption fixes the
-target, and `ci-runs-unconfined` is the feature that closes the distance.
+**Status: adopted 2026-08-24, implemented by `ci-runs-unconfined`.** Decided
+by the operator after a review found that the sandbox confines the agent that
+writes code and nothing confines the command that judges it.
 [`architecture.md`](../architecture.md) continues to describe what ships;
-where the two differ, that document is the true one and this is the plan.
+where the two differ, that document is the true one and this is the plan it
+followed. One thing this document decided but does not itself make true on
+any given repository: a project still has to *name an image*
+(`sandbox.image`/`ci.image`) before `run-ci`/`ci-exec` will run at all — with
+none configured they refuse by name rather than falling back to the host, so
+adopting this document is necessary but not sufficient for a project's own
+gate to run; see AGENTS.md's gate section for what that looks like on this
+repository specifically.
 
 ## The decision
 
