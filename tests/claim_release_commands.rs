@@ -303,7 +303,7 @@ fn show_plan_renders_an_ungrouped_features_claim() {
         after
     );
     assert!(
-        !after.contains("READY NOW (2)"),
+        !after.contains("READY NOW (2 ready"),
         "fixture assumption: a feature agent-1 holds is not offered to agent-2: {}",
         after
     );
