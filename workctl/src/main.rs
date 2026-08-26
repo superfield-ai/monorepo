@@ -1544,9 +1544,9 @@ struct WorkArgs {
 
 // --- Sandboxing ---
 //
-// Docker is the only mechanism, deliberately. This project already runs CI
-// commands in containers, so it is the established convention, and one
-// mechanism that is actually exercised beats several that are not.
+// Docker is the only mechanism, deliberately: one mechanism that is actually
+// exercised — by both callers, agent and CI alike — beats several that are
+// not, and there is no bubblewrap or per-host wrapper option to keep working.
 
 /// Where the repository's real object database appears inside the container.
 ///

@@ -1289,9 +1289,11 @@ mod tests {
     /// worktree. Confinement makes that reach structurally impossible (the
     /// same property test-plan item 2 checks directly), so the run-log write
     /// itself is now sabotaged from the host, racing a background thread
-    /// against `run_ci`: the log file is created (empty) before the confined
-    /// command even starts, and `run_ci` only appends to it after the command
-    /// returns, which leaves a window a tight poll loop reliably wins.
+    /// against `run_ci`: the log file is created (empty), on the host, before
+    /// the confined command is even spawned, so the racer only has to win
+    /// against however long the confined command then runs for — not against
+    /// any part of Docker's own startup. The CI command below is a `sleep`
+    /// long enough that the race is not close in practice.
     #[test]
     fn a_log_that_could_not_be_finished_is_reported_as_incomplete() {
         // Root writes through a mode that forbids it, which would make this
@@ -1309,10 +1311,15 @@ mod tests {
         db.add_feature(feature("x", "feature/x"));
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
-                // Slow enough (docker start + a fraction of a second) that the
-                // racer thread below reliably wins before the command returns
-                // and `run_ci` tries to append.
-                value: "sleep 1".to_string(),
+                // The log file is created on the host before this command is
+                // even spawned (see the doc comment above), so the racer only
+                // has to notice the file and make it read-only before this
+                // `sleep` returns and `run_ci` tries to append. Finding an
+                // already-created file is a tight, no-sleep poll loop below —
+                // typically sub-millisecond — so five whole seconds is a wide
+                // margin even under a busy host, at a small fixed cost to
+                // this test's runtime.
+                value: "sleep 5".to_string(),
                 layer: forge_core::config::Layer::Project,
             },
             sandbox_image: forge_core::config::Resolved {
@@ -1330,7 +1337,13 @@ mod tests {
         let racer = {
             let log_root = log_root.clone();
             std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                // Finding the file (created eagerly, on the host, before the
+                // command is spawned) never needs to wait on Docker at all,
+                // so this deadline is generous for the unrelated case of a
+                // loaded host being slow to schedule this thread at all — not
+                // for the sabotage race itself, which the CI command's
+                // `sleep` duration above is what actually guards.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while std::time::Instant::now() < deadline {
                     if let Some(path) = find_jsonl(&log_root) {
                         let mut mode = std::fs::metadata(&path).unwrap().permissions();
@@ -1338,7 +1351,7 @@ mod tests {
                         let _ = std::fs::set_permissions(&path, mode);
                         return true;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 false
             })
