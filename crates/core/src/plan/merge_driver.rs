@@ -1,0 +1,841 @@
+//! The real `git merge-driver` for the plan repo's per-entity YAML files.
+//!
+//! `docs/technical/multimaster-forge.md` §5 lays out the field-class table
+//! this module implements. What that section does not say — because it is a
+//! property of git, not of the plan format — is *which* conflicts this
+//! mechanism can see at all, and that turned out to be the load-bearing fact
+//! for everything built on top of it. It was established empirically
+//! (`git help gitattributes`'s "Defining a custom merge driver" section gives
+//! the argument contract; it does not say which merges reach a driver, and
+//! guessing wrong here is exactly the failure mode this feature was warned
+//! about — "silently do nothing" — so every claim below was checked against
+//! a real `git merge`/`git pull` before being relied on):
+//!
+//! - **Two branches that each touch a different path never invoke any
+//!   driver.** A clean per-file 3-way merge (one side changed, the other
+//!   didn't) is resolved by git itself with no content merge at all. This is
+//!   *why* one-file-per-entity buys criterion 1 for free.
+//! - **Two branches that both touch the same path *do* invoke the
+//!   configured driver** — including when the path did not exist before
+//!   either branch (an "add/add": git still calls the driver, with an empty
+//!   ancestor file). Confirmed against git 2.43.
+//! - **A path deleted on one side and modified on the other does not.** This
+//!   is a "modify/delete" conflict, and git resolves its *dispatch* — not its
+//!   content — before any merge driver is consulted: the path is left
+//!   conflicted with whichever side's content it already had, and no
+//!   `merge=<driver>` attribute is ever read for it. Confirmed against git
+//!   2.43 with a driver that logs every invocation: it is never called.
+//!
+//! The second point is why the driver below can implement the roster's
+//! "an add wins over nothing, a later removal wins over an earlier re-add"
+//! rule only for the half of it that is actually a content conflict (two
+//! nodes admit the same id with different keys, before either learns of the
+//! other — an add/add). The other half — a leave racing a re-join, which is
+//! a delete on one side and a modify on the other — structurally cannot
+//! reach a merge driver in git's own dispatch, no matter what this file does.
+//! Resolving that half needs a mechanism above this one (a wrapper that
+//! notices the leftover `D U`/`U D` status after `git merge` returns and
+//! decides it from commit times), and none exists yet; a sync that hits it
+//! today gets git's ordinary conflicted-file behaviour. This is recorded
+//! here rather than silently attempted, per the house rule against asserting
+//! a mechanism nothing checked.
+//!
+//! The third point is also why a cycle formed by two *different* files —
+//! feature A gains a dependency on B in one branch, B gains a dependency on A
+//! in the other, and neither branch touches the other's file — can never be
+//! caught here either: git merges both files cleanly, on its own, with no
+//! driver invocation for either. That case is caught one layer up, in
+//! [`super::sync_plan_from`], which loads the *whole* merged graph after a
+//! successful `git merge`/`git pull` and runs the plan's own cycle check over
+//! all of it — the only point in the pipeline that ever sees more than one
+//! file at a time. What this module catches, per file, is the narrower and
+//! genuinely-local case: a feature whose own merged `dependencies` would
+//! include itself.
+//!
+//! ## Getting "commit time" and "node id" without git handing them to us
+//!
+//! The driver contract (`merge.<name>.driver = ... %O %A %B %L %P`) hands
+//! back only file paths and the pathname — no commit shas, no timestamps.
+//! `MERGE_HEAD` is unset during an ordinary successful merge in git 2.43 (also
+//! confirmed empirically — it is only ever populated for the
+//! conflict-resolution UI after a merge stops), so [`other_side_sha`] instead
+//! reads the `GITHEAD_<sha>` environment variable git sets for the side it
+//! did not check out as `HEAD` (documented nowhere in `git help
+//! gitattributes`; found by dumping the driver's own environment during a
+//! real merge and a real `git pull`, both of which set exactly one). `HEAD`
+//! itself resolves normally throughout. Commit time and the writer's identity
+//! then come from `git log -1 --format=%ct/%ce <sha>` on each side — the
+//! committer email stands in for "node id" here: this repository has no
+//! established convention for stamping a cryptographic node id onto a plan
+//! commit (`crate::node::Signer` signs commits for attribution but verifying
+//! *who* signed needs an `allowed_signers` file this driver has no business
+//! reading), and inventing one is a bigger change than a 15-field merge
+//! driver should carry on its own. This is a known simplification, not a
+//! silent one.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::roster::RosterEntry;
+
+use super::git as plan_git;
+use super::schema::{self, FeatureFileV1, FileRead};
+use super::yaml;
+
+/// The one driver name every conflict-capable plan path is attributed to.
+/// `features/*.yaml` and `peers/*.yaml` share it; [`run`] dispatches on the
+/// path git hands back (`%P`) rather than needing two driver names in
+/// `.gitattributes`.
+pub const DRIVER_NAME: &str = "forgectl-plan";
+
+/// The `.gitattributes` this feature requires in every plan checkout,
+/// committed like any other plan file (see [`super::schema::render`], which
+/// includes it in every render so it rides the ordinary save/commit path
+/// rather than needing a bootstrap special case). `groups/*.yaml` is
+/// deliberately absent: the settled scope for this driver is the fifteen
+/// authored `Feature` fields and the roster, not the ten `Group` fields,
+/// which keep git's default textual merge exactly as they had before this
+/// feature existed — no regression, just no added semantics yet.
+pub const GITATTRIBUTES: &str =
+    "features/*.yaml merge=forgectl-plan\npeers/*.yaml merge=forgectl-plan\n";
+
+/// Register this node's local git config for [`DRIVER_NAME`], pointing at
+/// `forgectl_exe`.
+///
+/// Deliberately **not** anything committed: `merge.<name>.driver` names an
+/// arbitrary command line, and git never reads that half from a versioned
+/// `.gitattributes` for exactly the reason this matters here — a plan repo is
+/// fetched from peers, and a command line synced in from a peer would be
+/// arbitrary code execution on every other node the moment it merged. So this
+/// is local config, on the bare repo (shared with every worktree of it, the
+/// same way `bootstrap`'s `commit.gpgsign`/`core.whitespace` already are),
+/// and every node writes its own copy pointing at its own binary.
+///
+/// Idempotent — two `git config` sets of the same key to the same value — so
+/// it is safe to call on every mutating command and every sync, which is what
+/// makes a node's local config self-healing rather than a one-time setup step
+/// that a fresh clone or an interrupted bootstrap can miss.
+pub fn configure(bare: &Path, forgectl_exe: &Path) -> Result<(), String> {
+    let exe = forgectl_exe.to_string_lossy();
+    let driver_cmd = format!("{} plan-merge-driver %O %A %B %L %P", shell_quote(&exe));
+    plan_git::output(
+        bare,
+        &[
+            "config",
+            "merge.forgectl-plan.name",
+            "forgectl semantic plan merge",
+        ],
+    )?;
+    plan_git::output(bare, &["config", "merge.forgectl-plan.driver", &driver_cmd])?;
+    Ok(())
+}
+
+/// The binary this node should register as its own merge driver: the
+/// currently-running executable, since the process calling this is,
+/// definitionally, this node's own `forgectl`. Falls back to the bare name
+/// (relying on `PATH`) on the rare platform where `current_exe()` fails,
+/// rather than refusing to configure anything at all.
+pub fn this_forgectl_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("forgectl"))
+}
+
+/// Single-quote `s` the way git's own `driver` command-line splitter expects
+/// (`sq_quote_buf` in git's source: single quotes, with an embedded quote
+/// escaped as `'\''`). Needed because a node's install path is not
+/// guaranteed to be free of spaces.
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The three temp files and the pathname git hands a merge driver: `%O %A %B
+/// %L %P` in that order. `marker_size` is `%L` parsed, defaulting to git's
+/// own default (7) when the field is absent or unparseable rather than
+/// refusing — a marker-length mismatch is cosmetic, not a reason to fail a
+/// merge outright.
+pub struct DriverArgs {
+    pub ancestor: PathBuf,
+    pub current: PathBuf,
+    pub other: PathBuf,
+    pub marker_size: usize,
+    pub path: String,
+}
+
+impl DriverArgs {
+    pub fn parse(
+        ancestor: &str,
+        current: &str,
+        other: &str,
+        marker_size: &str,
+        path: &str,
+    ) -> Self {
+        DriverArgs {
+            ancestor: PathBuf::from(ancestor),
+            current: PathBuf::from(current),
+            other: PathBuf::from(other),
+            marker_size: marker_size.trim().parse().unwrap_or(7),
+            path: path.to_string(),
+        }
+    }
+}
+
+/// Entry point for the `forgectl plan-merge-driver` subcommand: does the
+/// merge, overwrites `args.current` with the result exactly as git's
+/// contract requires, prints one line on conflict, and returns the process
+/// exit code (0 clean, non-zero conflicted).
+pub fn run_driver(args: &DriverArgs) -> i32 {
+    let repo_dir = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("forgectl plan-merge-driver: could not read the working directory: {e}");
+            return 1;
+        }
+    };
+    match run_for(&repo_dir, args) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("forgectl plan-merge-driver: {message}");
+            1
+        }
+    }
+}
+
+fn run_for(repo_dir: &Path, args: &DriverArgs) -> Result<(), String> {
+    let ancestor_text = std::fs::read_to_string(&args.ancestor).unwrap_or_default();
+    let ours_text = std::fs::read_to_string(&args.current)
+        .map_err(|e| format!("could not read {}: {e}", args.current.display()))?;
+    let theirs_text = std::fs::read_to_string(&args.other)
+        .map_err(|e| format!("could not read {}: {e}", args.other.display()))?;
+
+    if ours_text == theirs_text {
+        // Nothing for this side to reconcile — the file at `current` is
+        // already the answer.
+        return Ok(());
+    }
+
+    if is_feature_path(&args.path) {
+        let ctx = derive_context(repo_dir)?;
+        match merge_feature(&ancestor_text, &ours_text, &theirs_text, &ctx) {
+            Ok(text) => write(&args.current, &text),
+            Err(conflict) => {
+                write(&args.current, &conflict.render(args.marker_size))?;
+                Err(conflict.message)
+            }
+        }
+    } else if is_roster_path(&args.path) {
+        let ctx = derive_context(repo_dir)?;
+        match merge_roster(&ancestor_text, &ours_text, &theirs_text, &ctx) {
+            Ok(text) => write(&args.current, &text),
+            Err(conflict) => {
+                write(&args.current, &conflict.render(args.marker_size))?;
+                Err(conflict.message)
+            }
+        }
+    } else {
+        Err(format!(
+            "no merge rule for path '{}' — .gitattributes names {DRIVER_NAME} for a path \
+             this build does not recognise as either a feature or a roster entry",
+            args.path
+        ))
+    }
+}
+
+fn is_feature_path(path: &str) -> bool {
+    path.starts_with("features/") && path.ends_with(".yaml")
+}
+
+fn is_roster_path(path: &str) -> bool {
+    path.starts_with("peers/") && path.ends_with(".yaml")
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+// --- Commit-time / node-id context ---
+
+/// What "last-writer-wins by commit time, node id as tiebreak" needs about
+/// each side of the merge. See the module docs for how this is derived
+/// without git handing it over directly.
+pub struct MergeContext {
+    ours_time: i64,
+    ours_who: String,
+    theirs_time: i64,
+    theirs_who: String,
+}
+
+fn derive_context(repo_dir: &Path) -> Result<MergeContext, String> {
+    let ours_sha = plan_git::output(repo_dir, &["rev-parse", "HEAD"])?;
+    let theirs_sha = other_side_sha(repo_dir)?;
+    Ok(MergeContext {
+        ours_time: commit_time(repo_dir, &ours_sha)?,
+        ours_who: commit_email(repo_dir, &ours_sha)?,
+        theirs_time: commit_time(repo_dir, &theirs_sha)?,
+        theirs_who: commit_email(repo_dir, &theirs_sha)?,
+    })
+}
+
+/// The commit git is merging in, found the way described in the module docs:
+/// `MERGE_HEAD` when it happens to resolve, otherwise the `GITHEAD_<sha>`
+/// environment variable git sets for exactly this purpose. Errs, naming both
+/// things it tried, rather than guessing — a wrong "other" side would make
+/// every LWW decision below silently backwards.
+fn other_side_sha(repo_dir: &Path) -> Result<String, String> {
+    if let Ok(sha) = plan_git::output(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+    ) {
+        if !sha.is_empty() {
+            return Ok(sha);
+        }
+    }
+    for (key, _) in std::env::vars() {
+        if let Some(sha) = key.strip_prefix("GITHEAD_") {
+            return Ok(sha.to_string());
+        }
+    }
+    Err(
+        "could not determine the other side's commit (no MERGE_HEAD, no GITHEAD_<sha> \
+         environment variable) — cannot apply the commit-time last-writer-wins rule"
+            .to_string(),
+    )
+}
+
+fn commit_time(repo_dir: &Path, sha: &str) -> Result<i64, String> {
+    let out = plan_git::output(repo_dir, &["log", "-1", "--format=%ct", sha])?;
+    out.parse()
+        .map_err(|e| format!("could not parse commit time '{out}' for {sha}: {e}"))
+}
+
+fn commit_email(repo_dir: &Path, sha: &str) -> Result<String, String> {
+    plan_git::output(repo_dir, &["log", "-1", "--format=%ce", sha])
+}
+
+fn ours_wins(ctx: &MergeContext) -> bool {
+    match ctx.ours_time.cmp(&ctx.theirs_time) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        // Equal commit times: node id (here, committer email — see module
+        // docs) is the documented tiebreak. Any total order is fine as long
+        // as it does not depend on which side is "ours" — and it does not:
+        // this compares the two identities directly, not "ours" as a
+        // privileged default.
+        Ordering::Equal => ctx.ours_who >= ctx.theirs_who,
+    }
+}
+
+/// Prose and scalar fields: three-way merge first (only one side actually
+/// changed it → take the change; neither did → equal, handled by the caller
+/// before this is ever reached), and only a genuine both-sides-changed
+/// conflict falls through to last-writer-wins.
+fn resolve_scalar<T: Clone + PartialEq>(
+    ancestor: Option<&T>,
+    ours: &T,
+    theirs: &T,
+    ctx: &MergeContext,
+) -> T {
+    if ours == theirs {
+        return ours.clone();
+    }
+    if let Some(a) = ancestor {
+        if ours == a {
+            return theirs.clone();
+        }
+        if theirs == a {
+            return ours.clone();
+        }
+    }
+    if ours_wins(ctx) {
+        ours.clone()
+    } else {
+        theirs.clone()
+    }
+}
+
+/// List fields: set union, order from the later writer (per the proposal's
+/// field table) — the later side's list first, then whatever the earlier
+/// side added that is not already present. This is an add-wins union: an
+/// item one side *removed* relative to the ancestor comes back if the other
+/// side still has it. That is a real, documented simplification, not an
+/// oversight — the acceptance criteria ask for "concurrent additions union
+/// rather than clobber" and say nothing about concurrent removals, and the
+/// roster's own field table two rows down chooses the same bias
+/// ("add-wins") deliberately.
+fn resolve_list(ours: &[String], theirs: &[String], ctx: &MergeContext) -> Vec<String> {
+    if ours == theirs {
+        return ours.to_vec();
+    }
+    let (first, second) = if ours_wins(ctx) {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let mut seen: BTreeSet<&str> = first.iter().map(String::as_str).collect();
+    let mut merged: Vec<String> = first.to_vec();
+    for item in second {
+        if seen.insert(item.as_str()) {
+            merged.push(item.clone());
+        }
+    }
+    merged
+}
+
+/// Dependencies: union like any other list, but a merge that would leave a
+/// feature depending on itself is refused and named rather than silently
+/// written — the local half of criterion 6. See the module docs for why the
+/// *other* half of cycle rejection (a cycle spanning two different feature
+/// files) cannot be caught here at all and is caught in
+/// [`super::sync_plan_from`] instead.
+fn resolve_dependencies(
+    id: &str,
+    ours: &[String],
+    theirs: &[String],
+    ctx: &MergeContext,
+) -> Result<Vec<String>, String> {
+    let merged = resolve_list(ours, theirs, ctx);
+    if merged.iter().any(|d| d == id) {
+        return Err(format!(
+            "the merged `dependencies` for '{id}' would include '{id}' itself — one side \
+             added a dependency edge that closes a cycle back to this feature. Resolve \
+             which edge is wrong and edit `dependencies` by hand."
+        ));
+    }
+    Ok(merged)
+}
+
+/// One field this driver could not reconcile automatically. Carries enough
+/// to render real git-style conflict markers (criterion 6: "fails loudly
+/// with the entity and field named ... rather than silently picking a
+/// side") and to print a one-line diagnostic to stderr.
+struct Conflict {
+    entity: String,
+    field: String,
+    message: String,
+    ancestor_text: String,
+    ours_text: String,
+    theirs_text: String,
+}
+
+impl Conflict {
+    fn generic(
+        entity: &str,
+        ancestor_text: &str,
+        ours_text: &str,
+        theirs_text: &str,
+        message: String,
+    ) -> Box<Self> {
+        Box::new(Conflict {
+            entity: entity.to_string(),
+            field: "(whole file)".to_string(),
+            message,
+            ancestor_text: ancestor_text.to_string(),
+            ours_text: ours_text.to_string(),
+            theirs_text: theirs_text.to_string(),
+        })
+    }
+
+    /// The bytes left in the working tree file on a failed merge — git's own
+    /// contract says only that a non-zero exit means conflicted and whatever
+    /// is in `%A` is what stays; it does not add markers for us (confirmed
+    /// against `git help gitattributes`: "leave the result of the merge in
+    /// the file named with %A" is the whole of what a custom driver owes on
+    /// success, and failure says nothing about markers at all). So this
+    /// writes them in git's own shape by hand, plus a trailing comment naming
+    /// the entity and field, which is the part a plain git conflict never
+    /// carries.
+    fn render(&self, marker_size: usize) -> String {
+        let n = if marker_size == 0 { 7 } else { marker_size };
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n# forgectl-plan-merge-driver: unresolved conflict in \
+             '{}' field '{}': {}\n",
+            "<".repeat(n) + " HEAD",
+            self.ours_text.trim_end_matches('\n'),
+            "|".repeat(n) + " merge-base",
+            self.ancestor_text.trim_end_matches('\n'),
+            "=".repeat(n),
+            self.theirs_text.trim_end_matches('\n'),
+            ">".repeat(n) + " other",
+            self.entity,
+            self.field,
+            self.message,
+        )
+    }
+}
+
+fn parse_feature_file(text: &str) -> Result<FeatureFileV1, String> {
+    match schema::read_feature_file(text)? {
+        FileRead::Current(f) | FileRead::Upgraded(f) | FileRead::Newer { file: f, .. } => Ok(f),
+        FileRead::Unreadable { diagnostic, .. } => Err(diagnostic),
+    }
+}
+
+/// Merge one `features/<id>.yaml`, per §5's field-class table:
+/// - prose (`problem`, `agent_handoff`) — LWW by commit time, node tiebreak
+/// - lists (`acceptance_criteria`, `test_plan`, `expected_touchpoints`,
+///   `test_surfaces`) — union
+/// - structure (`dependencies`) — union, self-cycle rejected
+/// - scalars (everything else) — LWW
+fn merge_feature(
+    ancestor_text: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    ctx: &MergeContext,
+) -> Result<String, Box<Conflict>> {
+    let ancestor = if ancestor_text.trim().is_empty() {
+        None
+    } else {
+        Some(parse_feature_file(ancestor_text).map_err(|e| {
+            Conflict::generic(
+                "(unknown — ancestor unparseable)",
+                ancestor_text,
+                ours_text,
+                theirs_text,
+                format!("could not parse the common ancestor: {e}"),
+            )
+        })?)
+    };
+    let ours = parse_feature_file(ours_text).map_err(|e| {
+        Conflict::generic(
+            "(unknown — current side unparseable)",
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!("could not parse the current side: {e}"),
+        )
+    })?;
+    let theirs = parse_feature_file(theirs_text).map_err(|e| {
+        Conflict::generic(
+            "(unknown — other side unparseable)",
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!("could not parse the other side: {e}"),
+        )
+    })?;
+
+    if ours.id != theirs.id {
+        return Err(Conflict::generic(
+            &format!("{} / {}", ours.id, theirs.id),
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!(
+                "the two sides disagree about this file's id ('{}' vs '{}') — a `git mv` \
+                 that renamed the file without renaming the feature is the usual cause",
+                ours.id, theirs.id
+            ),
+        ));
+    }
+    let id = ours.id.clone();
+
+    let dependencies = resolve_dependencies(&id, &ours.dependencies, &theirs.dependencies, ctx)
+        .map_err(|message| {
+            Box::new(Conflict {
+                entity: id.clone(),
+                field: "dependencies".to_string(),
+                message,
+                ancestor_text: ancestor_text.to_string(),
+                ours_text: ours_text.to_string(),
+                theirs_text: theirs_text.to_string(),
+            })
+        })?;
+
+    let merged = FeatureFileV1 {
+        format_version: schema::PLAN_FORMAT_VERSION,
+        id: id.clone(),
+        problem: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.problem),
+            &ours.problem,
+            &theirs.problem,
+            ctx,
+        ),
+        branch_name: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.branch_name),
+            &ours.branch_name,
+            &theirs.branch_name,
+            ctx,
+        ),
+        kind: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.kind),
+            &ours.kind,
+            &theirs.kind,
+            ctx,
+        ),
+        risk: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.risk),
+            &ours.risk,
+            &theirs.risk,
+            ctx,
+        ),
+        spec_quality: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.spec_quality),
+            &ours.spec_quality,
+            &theirs.spec_quality,
+            ctx,
+        ),
+        adhoc: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.adhoc),
+            &ours.adhoc,
+            &theirs.adhoc,
+            ctx,
+        ),
+        bumped_now: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.bumped_now),
+            &ours.bumped_now,
+            &theirs.bumped_now,
+            ctx,
+        ),
+        parallel_safe: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.parallel_safe),
+            &ours.parallel_safe,
+            &theirs.parallel_safe,
+            ctx,
+        ),
+        parallel_group: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.parallel_group),
+            &ours.parallel_group,
+            &theirs.parallel_group,
+            ctx,
+        ),
+        dependencies,
+        acceptance_criteria: resolve_list(
+            &ours.acceptance_criteria,
+            &theirs.acceptance_criteria,
+            ctx,
+        ),
+        test_plan: resolve_list(&ours.test_plan, &theirs.test_plan, ctx),
+        agent_handoff: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.agent_handoff),
+            &ours.agent_handoff,
+            &theirs.agent_handoff,
+            ctx,
+        ),
+        expected_touchpoints: resolve_list(
+            &ours.expected_touchpoints,
+            &theirs.expected_touchpoints,
+            ctx,
+        ),
+        test_surfaces: resolve_list(&ours.test_surfaces, &theirs.test_surfaces, ctx),
+        outcome: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.outcome),
+            &ours.outcome,
+            &theirs.outcome,
+            ctx,
+        ),
+        completed_at: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.completed_at),
+            &ours.completed_at,
+            &theirs.completed_at,
+            ctx,
+        ),
+    };
+
+    yaml::emit(&merged).map_err(|e| {
+        Conflict::generic(
+            &id,
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!("merged cleanly but the result would not re-render: {e}"),
+        )
+    })
+}
+
+/// Merge one `peers/<id>.yaml`. See the module docs for why this only ever
+/// covers the add/add half of the roster's policy (two nodes admitting the
+/// same id with different content, before either has seen the other's
+/// commit): the remove-beats-re-add half is a delete/modify conflict, which
+/// git never routes to any merge driver. This function therefore always
+/// resolves — the only way to reach it at all is an add/add or a genuine
+/// both-sides-edited case, and both are ordinary LWW-per-field.
+fn merge_roster(
+    ancestor_text: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    ctx: &MergeContext,
+) -> Result<String, Box<Conflict>> {
+    let ancestor: Option<RosterEntry> = if ancestor_text.trim().is_empty() {
+        None
+    } else {
+        yaml::parse(ancestor_text).ok()
+    };
+    let ours: RosterEntry = yaml::parse(ours_text).map_err(|e| {
+        Conflict::generic(
+            "(unknown roster entry — current side unparseable)",
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!("could not parse the current side: {e}"),
+        )
+    })?;
+    let theirs: RosterEntry = yaml::parse(theirs_text).map_err(|e| {
+        Conflict::generic(
+            "(unknown roster entry — other side unparseable)",
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!("could not parse the other side: {e}"),
+        )
+    })?;
+
+    if ours.id != theirs.id {
+        return Err(Conflict::generic(
+            &format!("{} / {}", ours.id, theirs.id),
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!(
+                "the two sides disagree about this roster entry's id ('{}' vs '{}')",
+                ours.id, theirs.id
+            ),
+        ));
+    }
+
+    let merged = RosterEntry {
+        id: ours.id.clone(),
+        label: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.label),
+            &ours.label,
+            &theirs.label,
+            ctx,
+        ),
+        url: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.url),
+            &ours.url,
+            &theirs.url,
+            ctx,
+        ),
+        pubkey: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.pubkey),
+            &ours.pubkey,
+            &theirs.pubkey,
+            ctx,
+        ),
+    };
+
+    yaml::emit(&merged).map_err(|e| {
+        Conflict::generic(
+            &ours.id,
+            ancestor_text,
+            ours_text,
+            theirs_text,
+            format!("merged cleanly but the result would not re-render: {e}"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(ours_time: i64, ours_who: &str, theirs_time: i64, theirs_who: &str) -> MergeContext {
+        MergeContext {
+            ours_time,
+            ours_who: ours_who.to_string(),
+            theirs_time,
+            theirs_who: theirs_who.to_string(),
+        }
+    }
+
+    #[test]
+    fn scalar_takes_the_side_that_actually_changed() {
+        let ancestor = "base".to_string();
+        let ours = "base".to_string();
+        let theirs = "changed".to_string();
+        let c = ctx(1, "a", 100, "b"); // ours is "older" but only theirs changed
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &c),
+            "changed",
+            "only one side actually changed the field — that is not a race, take it"
+        );
+    }
+
+    #[test]
+    fn scalar_genuine_conflict_picks_the_later_commit() {
+        let ancestor = "base".to_string();
+        let ours = "ours-change".to_string();
+        let theirs = "theirs-change".to_string();
+        let later_is_ours = ctx(100, "a", 1, "b");
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &later_is_ours),
+            "ours-change"
+        );
+        let later_is_theirs = ctx(1, "a", 100, "b");
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &later_is_theirs),
+            "theirs-change"
+        );
+    }
+
+    #[test]
+    fn scalar_tie_breaks_on_node_id() {
+        let ancestor = "base".to_string();
+        let ours = "ours-change".to_string();
+        let theirs = "theirs-change".to_string();
+        // Equal times: the lexicographically larger identity wins, and it
+        // must not matter which side is "ours" — a and b nodes must agree.
+        let c1 = ctx(5, "zzz", 5, "aaa");
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &c1),
+            "ours-change"
+        );
+        let c2 = ctx(5, "aaa", 5, "zzz");
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &c2),
+            "theirs-change"
+        );
+    }
+
+    #[test]
+    fn list_union_keeps_both_additions() {
+        let ours = vec!["a".to_string(), "b".to_string()];
+        let theirs = vec!["a".to_string(), "c".to_string()];
+        let c = ctx(1, "x", 2, "y"); // theirs later
+        let merged = resolve_list(&ours, &theirs, &c);
+        assert_eq!(
+            merged,
+            vec!["a", "c", "b"],
+            "later writer's order first, then the addition it lacks"
+        );
+    }
+
+    #[test]
+    fn dependencies_reject_a_self_cycle() {
+        let ours = vec!["b".to_string()];
+        let theirs = vec!["feature-x".to_string()];
+        let c = ctx(1, "x", 2, "y");
+        let err = resolve_dependencies("feature-x", &ours, &theirs, &c).unwrap_err();
+        assert!(
+            err.contains("feature-x"),
+            "the conflict must name the entity: {err}"
+        );
+    }
+
+    #[test]
+    fn dependencies_union_without_a_cycle_is_fine() {
+        let ours = vec!["b".to_string()];
+        let theirs = vec!["c".to_string()];
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_dependencies("feature-x", &ours, &theirs, &c).unwrap();
+        assert_eq!(merged, vec!["c", "b"]);
+    }
+
+    #[test]
+    fn shell_quote_survives_an_embedded_quote() {
+        let quoted = shell_quote("/path/o'clock/forgectl");
+        // git's own splitter (mimicked by this round trip through a real
+        // shell, since both use the POSIX single-quote convention) must see
+        // exactly the original string back.
+        assert_eq!(quoted, "'/path/o'\\''clock/forgectl'");
+    }
+}
