@@ -148,6 +148,7 @@ pub mod git;
 pub(crate) mod lock;
 pub mod merge_driver;
 pub mod paths;
+pub mod results;
 pub mod schema;
 pub mod sidecar;
 pub mod yaml;
