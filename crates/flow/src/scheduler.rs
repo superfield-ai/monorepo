@@ -15,27 +15,14 @@
 //! feature's handoff points at (the condition evaluator, §8 of the same
 //! document): two copies of one graph algorithm, both carrying the same bug.
 //!
-//! **Not yet the engine `workctl` runs on.** [`crate::FlowExecutor`] is this
-//! crate's own routed executor, exercised by this module's tests and not by
-//! any binary — the design doc's own table calls it "dead code" (§"What
-//! exists today"). Production's routed dispatch is a fourth, separate
-//! implementation, `forge_core::Database::flow_advance`/`route_skipping`
-//! (`crates/core/src/db.rs`), which predates this module and never calls
-//! [`Scheduler`] (`grep -n Scheduler crates/core/src/db.rs` finds nothing).
-//! It reads a step's own `needs:` field exactly once, in the
-//! `flow_start`/`RegisteredFlow::is_scheduled` refusal below, only to
-//! *detect* scheduled mode and decline it; no other line there reads
-//! `.needs` as a field (a field-access grep, not the word appearing in a
-//! comment or a test's struct literal, confirms it). `flow_start` refuses a
-//! scheduled flow for exactly that reason
-//! (`RegisteredFlow::is_scheduled`'s doc comment in
-//! `crates/core/src/types.rs`) rather than mis-running it: wiring
-//! `Database::flow_advance` onto this scheduler is `docs/technical/
-//! statemachine-dsl-unification.md`'s phase 5 ("workctl on the shared
-//! engine"), not this phase. What this module delivers now is the DAG engine
-//! itself, runnable directly via [`run_scheduled`] — real, working, and
-//! shared between both scheduling modes within this crate — not yet the
-//! thing every `workctl flow` command dispatches through.
+//! **Now wired into workctl** via `forge_core::ready_among`. Production's
+//! `Database::flow_advance` (`crates/core/src/db.rs`) calls `ready_among`
+//! directly for scheduled flows after each step completes, finding the next
+//! ready step in the DAG using the same shared algorithm this module wraps.
+//! This module's [`Scheduler`] and [`run_scheduled`] remain available for
+//! standalone use (tests, direct engine calls), while workctl's dispatched
+//! path uses `ready_among` directly — both go through the same core
+//! algorithm (`forge_core::dag::ready_among`).
 
 use std::collections::{HashMap, HashSet};
 

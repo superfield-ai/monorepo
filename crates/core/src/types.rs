@@ -622,20 +622,10 @@ impl RegisteredFlow {
     /// database at all.
     ///
     /// [`Database::flow_start_with_options`](crate::Database::flow_start_with_options)
-    /// reads this to refuse starting a scheduled flow through the routed,
-    /// single-`current_step` run path: that path (`flow_start`/
-    /// `flow_advance`/`route_skipping`) walks one step at a time via
-    /// `branches:`/`default:`, and has no notion of "wait for every `needs:`
-    /// entry" or "run several ready steps in one wave" — feeding it a
-    /// scheduled flow does not error, it just walks the steps in file order,
-    /// oblivious to `needs:`, and reports the execution done as soon as a
-    /// step with no `default`/`branches` match is reached (`route_skipping`
-    /// falls through to `state.done = true` there), typically after only the
-    /// first step. Refusing here trades a silent, wrong "done" for a stated
-    /// gap: scheduled-mode execution is wired into `forge_flow::run_scheduled`
-    /// today (real DAG dispatch, `crates/flow/src/scheduler.rs`), and
-    /// `workctl` runs on it only once phase 5 of the design doc above lands
-    /// ("`flow_engine.rs` becomes a thin driver over `forge-flow`").
+    /// reads this to dispatch a scheduled flow through the DAG scheduler:
+    /// `current_step` is set to the first ready step (using
+    /// [`crate::dag::ready_among`]), and each `flow_advance` walks to the
+    /// next ready step in the DAG after recording the current one's result.
     pub fn is_scheduled(&self) -> bool {
         self.steps.iter().any(|s| s.is_scheduled())
     }
