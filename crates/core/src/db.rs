@@ -1018,6 +1018,24 @@ impl Database {
         )
     }
 
+    /// [`Database::select_batch_with_skips`], plus the full reason for every
+    /// ready candidate the wave left out. See [`dag::select_batch_explain`].
+    pub fn select_batch_explain(
+        &self,
+        caller: Option<&str>,
+        now: u64,
+        max_speculative: usize,
+    ) -> dag::BatchExplanation {
+        dag::select_batch_explain(
+            &self.features,
+            &self.groups,
+            &self.select_history,
+            caller,
+            now,
+            max_speculative,
+        )
+    }
+
     pub fn record_select(&mut self, feature_id: &str) {
         let sha = self
             .features
