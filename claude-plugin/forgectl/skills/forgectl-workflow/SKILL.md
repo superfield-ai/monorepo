@@ -139,7 +139,7 @@ Capabilities come from `$FORGECTL_CAPS` (comma- or space-separated; `all` grants
 | `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` | **denied** |
 | `gate` | `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import` | **denied** |
 
-This table is written out by hand and `forgectl show-capabilities` generates the same three lists from the gate itself, so where they disagree the command is right. Note where the line actually falls around groups: putting work *into* one is `plan` and granted, taking it back out is `replan` and denied.
+This table is written out by hand and `forgectl show-capabilities` generates the same four lists from the gate itself, so where they disagree the command is right. Note where the line actually falls around groups: putting work *into* one is `plan` and granted, taking it back out is `replan` and denied.
 
 Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI reality without declaring a verdict on it (`sync-*`, `run-ci`, `set-branch`, `ensure-worktree`, …) are never gated: they describe reality rather than reshaping the plan. Declaring a verdict and acting on it — `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import --force` — needs `gate`, not granted by default either.
 

@@ -1105,6 +1105,8 @@ With `--merge`, a feature the forge certifies as ready is merged and its worktre
 
 The harness never decides readiness. It asks `check_merge_ready`, and shells out to `forgectl merge-feature`, which re-checks readiness itself — so a harness bug cannot talk the forge into merging something unready, and an agent claiming success has no influence at all.
 
+`merge-feature` needs the `gate` capability (see [Capabilities](#capabilities)), which is not part of `FORGECTL_CAPS`'s default grant. Since this shell-out is the one unattended, automated caller of `merge-feature` in the whole system — the case the capability model calls "an agent running with nobody watching" — `workctl` sets `FORGECTL_CAPS=gate` on this one subprocess itself rather than expecting the operator's ambient environment to carry it. Nothing else `--merge`/`--worktree`/`--sync` shell out to needs any capability: `ensure-worktree`, `find-worktree`, `cleanup-worktrees` and `sync-all` are all ungated.
+
 ### Stall detection
 
 The loop compares a feature's forge-observable state before and after an iteration:
