@@ -237,6 +237,117 @@ pub fn arg(path: &Path) -> Result<&str, String> {
     })
 }
 
+// --- Ephemeral refs (`docs/technical/multimaster-forge.md` §2) ---
+//
+// Claims and CI-in-progress churn too often for a commit each, so they live
+// as bare refs pointing straight at a blob — no tree, no parent, no history.
+// The four functions below are the whole surface `forge_core::claim_ack`
+// needs on top of the plumbing above, and every one of them takes the
+// directory as a plain argument rather than assuming "the plan store this
+// process was started against": the peer-ack protocol reads and writes a
+// *peer's* checkout as directly as it reads and writes its own, which is
+// what standing in for a not-yet-built ssh channel (see `claim_ack`'s module
+// docs) requires.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Disambiguates two blobs written by this process in the same process-clock
+/// tick, so two ref writes in a tight loop (a test claiming several tasks in
+/// a row, say) never race each other for the same temp file name.
+static NEXT_BLOB_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Write `content` as a git blob in `dir`'s object store and point `ref_name`
+/// at it, `--force` (a blob has no ancestry a fast-forward check could use,
+/// so git refuses a plain update to an existing ref of this shape — confirmed
+/// by writing the same ref twice with different content and watching a
+/// force-less `update-ref` succeed for the *first* write and a subsequent
+/// plain `push` of the second refuse with "cannot update ... non-commit
+/// object" until `--force` is added).
+///
+/// Goes through a temp file rather than piping the content over `stdin`:
+/// every call in this module leaves `stdin` as `/dev/null` on purpose (see
+/// the module docs on why a headless caller must never let git wait on a
+/// prompt), and adding a second stdin-bearing code path for one caller was
+/// more to get wrong than writing a few bytes to disk first and deleting them
+/// after.
+pub fn write_ref_blob(dir: &Path, ref_name: &str, content: &str) -> Result<(), String> {
+    let id = NEXT_BLOB_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "forgectl-ref-blob-{}-{nanos}-{id}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, content)
+        .map_err(|e| format!("could not write temp blob file {}: {e}", tmp.display()))?;
+    let tmp_arg = arg(&tmp);
+    let hashed = tmp_arg.and_then(|t| output(dir, &["hash-object", "-w", "--", t]));
+    let _ = std::fs::remove_file(&tmp);
+    let sha = hashed?;
+    output(dir, &["update-ref", "--", ref_name, &sha]).map(|_| ())
+}
+
+/// Read the blob `ref_name` points at in `dir`, or `None` when the ref does
+/// not resolve there — the ordinary state of a namespace this repository has
+/// never fetched, not a failure to report.
+pub fn read_ref_blob(dir: &Path, ref_name: &str) -> Option<String> {
+    let result = run(dir, &["cat-file", "-p", ref_name]);
+    if result.ok {
+        Some(result.stdout)
+    } else {
+        None
+    }
+}
+
+/// Every ref name in `dir` matching the glob `pattern` — the fold every node
+/// runs over `refs/forge/*/claim/<task>` to see every namespace at once
+/// (§2's "every node reads all namespaces"). Empty, not an error, when
+/// `pattern` matches nothing or `dir` cannot be asked at all.
+pub fn list_refs(dir: &Path, pattern: &str) -> Vec<String> {
+    let result = run(dir, &["for-each-ref", "--format=%(refname)", pattern]);
+    if !result.ok {
+        return Vec::new();
+    }
+    result
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Delete `ref_name` in `dir`. `git update-ref -d` on a ref that is already
+/// gone exits 0 (confirmed against the git on this machine — deleting a ref
+/// that was never there is not an error), so this is `true` both when this
+/// call removed it and when it was already absent, and `false` only when
+/// `dir` itself could not be asked.
+pub fn delete_ref(dir: &Path, ref_name: &str) -> bool {
+    output(dir, &["update-ref", "-d", ref_name]).is_ok()
+}
+
+/// Push the one refspec `spec` (e.g. `<ref>:<ref>` or `:<ref>` to delete a
+/// remote ref) from `dir` to `url`, `--force`d for the same non-commit-object
+/// reason [`write_ref_blob`] documents. Used only to reach *another* node's
+/// repository — `dir` never pushes to itself.
+pub fn push_refspec(dir: &Path, url: &str, spec: &str) -> Result<(), String> {
+    output(dir, &["push", "--quiet", "--force", url, spec]).map(|_| ())
+}
+
+/// Whether `dir` is currently a git repository this process can talk to —
+/// the harness's stand-in for the liveness probe §5 answers over
+/// `peer-status`: [`crate::claim_ack`]'s module docs explain why a direct
+/// probe of the repository, rather than of a running peer process, is what
+/// this feature has to use in place of a channel that has not been built
+/// yet. A repo `Node::go_away` has renamed aside answers `false` here exactly
+/// as fast as `rev-parse` on any other missing path — no timeout to
+/// configure, nothing to poll.
+pub fn repo_reachable(dir: &Path) -> bool {
+    run(dir, &["rev-parse", "--git-dir"]).ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

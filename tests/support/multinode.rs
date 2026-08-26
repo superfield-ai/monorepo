@@ -46,6 +46,13 @@ use std::process::{Command, Output};
 /// is the fingerprint of a key nothing else holds.
 pub struct Node {
     pub name: String,
+    /// Not every consumer of this fixture reads this field back — `dead_code`
+    /// is evaluated per test binary, since each `#[path = "support/multinode.rs"]
+    /// mod multinode;` is its own separate compiland, so a consumer that never
+    /// needs this node's scratch root on its own (it already has `code_dir`
+    /// and `plan_store`) would otherwise fail clippy over a field genuinely
+    /// used elsewhere, just not here.
+    #[allow(dead_code)]
     pub root: PathBuf,
     pub code_dir: PathBuf,
     pub plan_store: PathBuf,
@@ -118,6 +125,12 @@ impl Node {
     /// (see [`Node::go_away`]): the `file://` URL simply does not resolve, so
     /// this fails exactly as fast as any other `git pull` against a path that
     /// is not there, with no timeout to configure and nothing to sleep for.
+    ///
+    /// `#[allow(dead_code)]`: a consumer that drives its own two-way protocol
+    /// directly against a peer's plan store (rather than through the
+    /// harness's own stand-in for sync) never calls this — see the struct's
+    /// `root` field for why that is not a `dead_code` bug.
+    #[allow(dead_code)]
     pub fn sync_from(&self, peer: &Node) -> Result<(), String> {
         let url = format!("file://{}", peer.plan_bare().display());
         let pull = Command::new("git")

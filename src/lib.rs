@@ -870,6 +870,61 @@ enum NodeCommands {
     /// Print this node's id, its fingerprint, its public key, and what signs
     /// with it.
     Show,
+    /// Attempt to hold `task` under the peer-acknowledged claim protocol
+    /// (`docs/technical/multimaster-forge.md` §2 and §5): write this node's
+    /// own `refs/forge/<node-id>/claim/<task>`, ask every named peer, and
+    /// hold only once every peer that answered has acked.
+    ///
+    /// A separate mechanism from `claim`/`release-claim`: those record a
+    /// single-store lease on a *feature*; this is the multi-node, git-ref
+    /// protocol for a *task* (a feature id or a CI step, per §2's ref
+    /// layout) that several isomorphic nodes may race for. Peers are named
+    /// explicitly with `--peer` because §7's roster and pairing have not
+    /// landed — there is no discovery yet, only the direct channel this
+    /// flag stands in for.
+    ///
+    /// Exits [`forge_core::exit::EXIT_REFUSED`] and prints the winner on a
+    /// nack: the loser must not start the work it asked to hold.
+    Claim {
+        /// The task id: a feature id, or any other name the caller and its
+        /// peers agree on.
+        task: String,
+        /// One peer this node can reach, as `<node-id>=<path-to-its-plan-store>`.
+        /// Repeatable. `<path>` is read and written directly (see the
+        /// module docs on `forge_core::claim_ack` for why a filesystem path
+        /// stands in for an ssh peer here).
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// Seconds to wait for a peer to answer before treating it as
+        /// unreachable and skipping it (§5's `T`).
+        #[arg(long, default_value_t = 30)]
+        ack_timeout_secs: u64,
+        /// Seconds an owner may go unreachable before its claim on this task
+        /// expires and becomes claimable (§5's `X`). Liveness-based: a
+        /// reachable owner's claim never expires however old it is.
+        #[arg(long, default_value_t = 600)]
+        lease_secs: u64,
+    },
+    /// Delete every claim this node's own namespace holds whose recorded
+    /// agent is `agent` — "a node releases the claims of any local agent
+    /// that dies" (§5). This node's own refs only: a node has no way to
+    /// release a claim it does not own.
+    ///
+    /// Nothing calls this automatically today; it is the primitive whatever
+    /// detects a local agent's death is meant to call. See
+    /// `forge_core::claim_ack::release_claims_of_dead_agent`.
+    ReleaseAgentClaims { agent: String },
+    /// Fold every namespace this node can currently see for `task` and print
+    /// who holds it — read-only: writes nothing, asks no peer. `--peer`
+    /// controls only which other nodes' reachability this counts toward the
+    /// liveness lease, the same as `claim`.
+    WhoHolds {
+        task: String,
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        #[arg(long, default_value_t = 600)]
+        lease_secs: u64,
+    },
 }
 
 // --- Capabilities ---
@@ -3116,7 +3171,7 @@ fn execute_command(
 
         Commands::Ci { command } => run_ci_command(db, command, now),
 
-        Commands::Node { command } => run_node_command(db.config(), command),
+        Commands::Node { command } => run_node_command(db.config(), command, now),
 
         // Reachable only from `forgectl shell`, where a store is already open —
         // `run()` answers this command before the store is loaded, which is
@@ -5054,19 +5109,29 @@ fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> 
     })
 }
 
-/// Answer `forgectl node init` and `forgectl node show`.
+/// Answer every `forgectl node` subcommand.
 ///
 /// Takes the resolved configuration rather than the `Database` because none of
-/// this is in the plan: `node_key_path`, `node_label` and `agent_name` are
-/// global-config keys (§4), and the key itself is a file beside them.
+/// `init`/`show`'s state is in the plan: `node_key_path`, `node_label` and
+/// `agent_name` are global-config keys (§4), and the key itself is a file
+/// beside them. `claim`/`release-agent-claims`/`who-holds` do touch the plan
+/// store — `config.store_path`, resolved the same way every other command's
+/// `--db` is — but only its ephemeral `refs/forge/...` namespace (§2), never
+/// its committed files, so every arm here stays outside the commit path.
 ///
-/// So no arm returns a dirty outcome, `init` included. `init` writes a key
-/// file, and a dirty outcome is what makes `run` call `db.save` — which would
-/// commit the plan, and bootstrap a plan store where there was none, on a
-/// command whose whole effect is one file in `~/.config`.
+/// So no arm returns a dirty outcome. `init` writes a key file and the claim
+/// commands write bare refs; a dirty outcome is what makes `run` call
+/// `db.save`, which would commit the plan (and bootstrap a store where there
+/// was none) on commands whose whole effect lies elsewhere.
 ///
-/// Nothing here contacts a peer. `node pair`/`node join` are §7's other half.
-fn run_node_command(config: &forge_core::config::Config, command: NodeCommands) -> CommandOutcome {
+/// `init`/`show` contact no peer — `node pair`/`node join` are §7's other
+/// half. `claim`/`who-holds` do, but only the peers named on the command
+/// line: see `forge_core::claim_ack`'s module docs for why.
+fn run_node_command(
+    config: &forge_core::config::Config,
+    command: NodeCommands,
+    now: u64,
+) -> CommandOutcome {
     use forge_core::node;
     let key_path = config.node_key_path.value.clone();
     match command {
@@ -5121,7 +5186,173 @@ fn run_node_command(config: &forge_core::config::Config, command: NodeCommands) 
                 }
             }
         }
+
+        NodeCommands::Claim {
+            task,
+            peers,
+            ack_timeout_secs,
+            lease_secs,
+        } => {
+            let Some(self_node) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let caller = forge_core::node::caller_identity(config);
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to claim in.");
+                return CommandOutcome::refused();
+            };
+            let peers = match parse_peers(&peers) {
+                Ok(p) => p,
+                Err(why) => {
+                    println!("{why}");
+                    return CommandOutcome::refused();
+                }
+            };
+            match forge_core::claim_ack::attempt_claim(&forge_core::claim_ack::ClaimRequest {
+                self_store: &store,
+                self_node: &self_node,
+                agent: &caller.id,
+                task: &task,
+                peers: &peers,
+                now,
+                ack_timeout_secs,
+                lease_secs,
+            }) {
+                Ok(forge_core::claim_ack::ClaimOutcome::Held {
+                    agent,
+                    since,
+                    acked_by,
+                    unreachable,
+                }) => {
+                    println!("Held {task} for {agent} (since {since})");
+                    if !acked_by.is_empty() {
+                        println!("  acked by: {}", acked_by.join(", "));
+                    }
+                    if !unreachable.is_empty() {
+                        println!(
+                            "  unreachable, skipped (suspect): {}",
+                            unreachable.join(", ")
+                        );
+                    }
+                    CommandOutcome::ok()
+                }
+                Ok(forge_core::claim_ack::ClaimOutcome::Nacked { winner }) => {
+                    println!("Nacked {task}: {winner} holds it. Not started.");
+                    CommandOutcome::refused()
+                }
+                Err(why) => {
+                    eprintln!("Error: {}", why);
+                    CommandOutcome::failed()
+                }
+            }
+        }
+
+        NodeCommands::ReleaseAgentClaims { agent } => {
+            let Some(self_node) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to release.");
+                return CommandOutcome::refused();
+            };
+            let released =
+                forge_core::claim_ack::release_claims_of_dead_agent(&store, &self_node, &agent);
+            if released.is_empty() {
+                println!("{agent} held no claims in this node's namespace.");
+            } else {
+                println!("Released {}: {}", agent, released.join(", "));
+            }
+            CommandOutcome::ok()
+        }
+
+        NodeCommands::WhoHolds {
+            task,
+            peers,
+            lease_secs,
+        } => {
+            let Some(self_node) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to fold.");
+                return CommandOutcome::refused();
+            };
+            let peers = match parse_peers(&peers) {
+                Ok(p) => p,
+                Err(why) => {
+                    println!("{why}");
+                    return CommandOutcome::refused();
+                }
+            };
+            let known: std::collections::HashMap<&str, &std::path::Path> = peers
+                .iter()
+                .map(|p| (p.node_id.as_str(), p.store.as_path()))
+                .collect();
+            let reachable = |node: &str| -> bool {
+                if node == self_node {
+                    return true;
+                }
+                known
+                    .get(node)
+                    .is_some_and(|s| forge_core::plan::git::repo_reachable(s))
+            };
+            let candidates = forge_core::claim_ack::candidates_for(&store, &task);
+            match forge_core::claim_ack::winner(&task, &candidates, now, lease_secs, &reachable) {
+                Some(c) => println!(
+                    "{task}: held by {} (agent {}, since {})",
+                    c.node, c.record.agent, c.record.since
+                ),
+                None => println!("{task}: unclaimed (or every claimant has expired)"),
+            }
+            CommandOutcome::ok()
+        }
     }
+}
+
+/// This node's id, or `None` after printing why the peer-ack commands cannot
+/// run without one. Every `refs/forge/<node-id>/...` write needs a namespace
+/// to write into (§2), so a caller with no key cannot participate — unlike
+/// `claim`/`select-next`, which fall back to a bare agent name, there is no
+/// meaningful fallback for a *namespace*.
+fn node_id_or_refuse(key_path: &std::path::Path) -> Option<String> {
+    match forge_core::node::load(key_path) {
+        Ok(Some(identity)) => Some(identity.id),
+        Ok(None) => {
+            println!(
+                "This node has no key at {}. The peer-ack claim protocol needs a node id to \
+                 name its own ref namespace — run `forgectl node init` first.",
+                key_path.display()
+            );
+            None
+        }
+        Err(why) => {
+            println!(
+                "Could not read this node's key at {}: {why}",
+                key_path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Parse repeated `--peer <node-id>=<path>` flags into [`forge_core::claim_ack::Peer`]s.
+fn parse_peers(raw: &[String]) -> Result<Vec<forge_core::claim_ack::Peer>, String> {
+    raw.iter()
+        .map(|spec| {
+            let (node_id, path) = spec.split_once('=').ok_or_else(|| {
+                format!("--peer {spec:?} is not `<node-id>=<path>` (missing `=`)")
+            })?;
+            if node_id.is_empty() || path.is_empty() {
+                return Err(format!(
+                    "--peer {spec:?} is not `<node-id>=<path>` (empty node id or path)"
+                ));
+            }
+            Ok(forge_core::claim_ack::Peer {
+                node_id: node_id.to_string(),
+                store: std::path::PathBuf::from(path),
+            })
+        })
+        .collect()
 }
 
 /// The comment ssh-keygen stamps into the key, so an operator reading

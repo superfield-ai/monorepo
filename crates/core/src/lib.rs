@@ -1,3 +1,4 @@
+pub mod claim_ack;
 mod conditions;
 pub mod config;
 mod dag;
