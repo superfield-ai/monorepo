@@ -1,4 +1,75 @@
 use crate::*;
+use std::collections::HashSet;
+
+fn export_envelope(
+    db: &Database,
+    now: u64,
+    active_feature_ids: &HashSet<String>,
+    active_group_ids: &HashSet<String>,
+) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(db).map_err(|e| e.to_string())?;
+    let db_object = value
+        .as_object_mut()
+        .ok_or_else(|| "the database did not serialize as an object".to_string())?;
+    let features = db_object
+        .get_mut("features")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| "the exported database has no feature map".to_string())?;
+
+    for (id, feature) in &db.features {
+        let exported = features
+            .get_mut(id)
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| format!("feature '{id}' did not serialize as an object"))?;
+        let state = claim_state(feature, now);
+        exported.insert(
+            "claim_state".to_string(),
+            serde_json::json!(claim_state_label(&state)),
+        );
+        exported.insert(
+            "claim_reclaimable".to_string(),
+            serde_json::json!(state.is_reclaimable()),
+        );
+        exported.insert(
+            "lease_remaining".to_string(),
+            serde_json::json!(state.secs_remaining()),
+        );
+        exported.insert(
+            "lease_elapsed".to_string(),
+            serde_json::json!(state.secs_held()),
+        );
+        exported.insert(
+            "lease_expired_ago".to_string(),
+            serde_json::json!(state.secs_since_expiry()),
+        );
+        exported.insert(
+            "active".to_string(),
+            serde_json::json!(active_feature_ids.contains(id)),
+        );
+    }
+
+    let groups = db_object
+        .get_mut("groups")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| "the exported database has no group map".to_string())?;
+    for id in db.groups.keys() {
+        let exported = groups
+            .get_mut(id)
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| format!("group '{id}' did not serialize as an object"))?;
+        exported.insert(
+            "active".to_string(),
+            serde_json::json!(active_group_ids.contains(id)),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "taken_at": now,
+        "lease_length": ClaimState::lease_secs(),
+        "db": value,
+    }))
+}
 
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
@@ -115,11 +186,29 @@ pub(super) fn execute(
             // is the completion dates it carries that let a restore into a
             // fresh store file each record under the month it really shipped
             // in instead of collapsing all of them onto one fallback.
+            let active_feature_ids = db
+                .features
+                .keys()
+                .filter(|id| !db.feature_archived(id))
+                .cloned()
+                .collect();
+            let active_group_ids = db
+                .groups
+                .keys()
+                .filter(|id| !db.group_archived(id))
+                .cloned()
+                .collect();
             if let Err(why) = db.thaw_all() {
                 eprintln!("Failed to export: {}", why);
                 return CommandOutcome::failed();
             }
-            let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &*db });
+            let envelope = match export_envelope(db, now, &active_feature_ids, &active_group_ids) {
+                Ok(envelope) => envelope,
+                Err(why) => {
+                    eprintln!("Failed to export: {}", why);
+                    return CommandOutcome::failed();
+                }
+            };
             match serde_json::to_string_pretty(&envelope) {
                 Ok(json) => println!("{}", json),
                 Err(e) => {
@@ -208,5 +297,122 @@ pub(super) fn execute(
             CommandOutcome::refused()
         }
         _ => unreachable!("system command dispatcher called for another domain"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feature(id: &str) -> Feature {
+        Feature {
+            id: id.to_string(),
+            problem: format!("problem {id}"),
+            branch_name: format!("feature/{id}"),
+            status: FeatureStatus::Specced,
+            archived_at: None,
+            acceptance_criteria: vec!["criterion".to_string()],
+            test_plan: vec!["test".to_string()],
+            agent_handoff: String::new(),
+            dependencies: Vec::new(),
+            parallel_safe: false,
+            parallel_group: None,
+            kind: FeatureKind::Feature,
+            risk: 5,
+            expected_touchpoints: Vec::new(),
+            test_surfaces: Vec::new(),
+            branch_sha: None,
+            merge_commit: None,
+            draft: true,
+            mergeable: false,
+            branch_behind: false,
+            adhoc: false,
+            bumped_now: false,
+            claimed_by: None,
+            claimed_at: None,
+            ci_checks_green: false,
+            ci_tests_collected: 0,
+            ci_tests_executed: 0,
+            ci_head_sha: None,
+            ci_run_id: None,
+            review_verdict: GateVerdict::None,
+            review_head_sha: None,
+            spec_quality: None,
+            ci_output: None,
+        }
+    }
+
+    #[test]
+    fn export_carries_forgectls_claim_verdict_and_clock() {
+        let now = 1_000_000;
+        let lease = ClaimState::lease_secs();
+        let mut held = feature("held");
+        held.claimed_by = Some("agent-held".to_string());
+        held.claimed_at = Some(now - 100);
+        let mut expired = feature("expired");
+        expired.claimed_by = Some("agent-expired".to_string());
+        expired.claimed_at = Some(now - lease - 60);
+        let mut released = feature("released");
+        released.status = FeatureStatus::Merged;
+        released.claimed_by = Some("agent-done".to_string());
+        released.claimed_at = Some(now - 10);
+
+        let mut db = Database::new();
+        db.add_feature(held);
+        db.add_feature(expired);
+        db.add_feature(released);
+        db.add_feature(feature("unclaimed"));
+        let active = HashSet::from([
+            "held".to_string(),
+            "expired".to_string(),
+            "unclaimed".to_string(),
+        ]);
+        let envelope = export_envelope(&db, now, &active, &HashSet::new()).unwrap();
+        let features = envelope["db"]["features"].as_object().unwrap();
+
+        assert_eq!(envelope["schema_version"], 13);
+        assert_eq!(envelope["taken_at"], now);
+        assert_eq!(envelope["lease_length"], lease);
+        assert_eq!(features["held"]["claim_state"], "held");
+        assert_eq!(features["held"]["claim_reclaimable"], false);
+        assert_eq!(features["held"]["lease_elapsed"], 100);
+        assert_eq!(features["held"]["lease_remaining"], lease - 100);
+        assert_eq!(features["expired"]["claim_state"], "expired");
+        assert_eq!(features["expired"]["lease_expired_ago"], 60);
+        assert_eq!(features["released"]["claim_state"], "released");
+        assert_eq!(features["unclaimed"]["claim_state"], "unclaimed");
+        assert_eq!(features["released"]["active"], false);
+        assert_eq!(features["held"]["active"], true);
+    }
+
+    #[test]
+    fn enriched_export_imports_without_losing_the_raw_claim() {
+        let now = 1_000_000;
+        let mut claimed = feature("claimed");
+        claimed.claimed_by = Some("agent-1".to_string());
+        claimed.claimed_at = Some(now - 300);
+        let mut db = Database::new();
+        db.add_feature(claimed);
+        let active = HashSet::from(["claimed".to_string()]);
+        let envelope = export_envelope(&db, now, &active, &HashSet::new()).unwrap();
+        let raw = serde_json::to_string(&envelope).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "forgectl-export-claim-round-trip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("plan");
+
+        let (features, groups, version) = import_database(&store, &raw, false).unwrap();
+        assert_eq!((features, groups, version), (1, 0, SCHEMA_VERSION));
+        let loaded = Database::load(&store).unwrap();
+        assert_eq!(
+            loaded.features["claimed"].claimed_by.as_deref(),
+            Some("agent-1")
+        );
+        assert_eq!(loaded.features["claimed"].claimed_at, Some(now - 300));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

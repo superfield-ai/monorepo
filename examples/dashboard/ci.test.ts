@@ -12,9 +12,8 @@ import {
   normalizeCiLine,
   parseTestTotals,
   classify,
-  getClaimState,
+  claimFromExport,
   formatDuration,
-  CLAIM_LEASE_SECS,
 } from "./ci.ts";
 
 const runA = `   Compiling forge-core v0.1.0 (/drive2/home/lucas/superfield/ctl/crates/core)
@@ -123,30 +122,32 @@ describe("parseTestTotals", () => {
   });
 });
 
-describe("getClaimState", () => {
-  const now = 1_700_000_000;
-
-  test("unclaimed feature when claimed_by is absent", () => {
-    const res = getClaimState({ status: "Specced" }, now);
+describe("claimFromExport", () => {
+  test("reads an unclaimed verdict without deriving it", () => {
+    const res = claimFromExport({
+      claim_state: "unclaimed",
+      claim_reclaimable: true,
+    });
     expect(res).toEqual({
       kind: "unclaimed",
       holder: null,
       held: false,
       expired: false,
       reclaimable: true,
+      secsHeld: undefined,
+      secsRemaining: undefined,
+      secsAgo: undefined,
     });
   });
 
-  test("unclaimed feature when claimed_by is null or empty", () => {
-    const res = getClaimState({ claimed_by: null, claimed_at: now - 100 }, now);
-    expect(res.kind).toBe("unclaimed");
-    expect(res.held).toBe(false);
-    expect(res.reclaimable).toBe(true);
-  });
-
-  test("active claim within 4h lease (14400s)", () => {
-    const claimedAt = now - 1800; // 30 minutes ago
-    const res = getClaimState({ claimed_by: "agent-1", claimed_at: claimedAt }, now);
+  test("reads a held claim and forgectl's own timings", () => {
+    const res = claimFromExport({
+      claim_state: "held",
+      claim_reclaimable: false,
+      claimed_by: "agent-1",
+      lease_elapsed: 1800,
+      lease_remaining: 12600,
+    });
     expect(res).toEqual({
       kind: "held",
       holder: "agent-1",
@@ -155,89 +156,33 @@ describe("getClaimState", () => {
       reclaimable: false,
       secsHeld: 1800,
       secsRemaining: 12600,
+      secsAgo: undefined,
     });
   });
 
-  test("active claim at boundary just before 4h lease expires", () => {
-    const claimedAt = now - (CLAIM_LEASE_SECS - 1);
-    const res = getClaimState({ claimed: "agent-2", claimedAt }, now);
-    expect(res.kind).toBe("held");
-    expect(res.held).toBe(true);
-    expect(res.expired).toBe(false);
-    expect(res.reclaimable).toBe(false);
-    expect(res.secsHeld).toBe(14399);
-    expect(res.secsRemaining).toBe(1);
-  });
-
-  test("expired claim exactly at 4h lease (14400s)", () => {
-    const claimedAt = now - CLAIM_LEASE_SECS;
-    const res = getClaimState({ claimed_by: "agent-1", claimed_at: claimedAt }, now);
-    expect(res).toEqual({
-      kind: "expired",
-      holder: "agent-1",
-      held: false,
-      expired: true,
-      reclaimable: true,
-      secsHeld: 14400,
-      secsAgo: 0,
+  test("reads an expired claim and forgectl's elapsed verdict", () => {
+    const res = claimFromExport({
+      claim_state: "expired",
+      claim_reclaimable: true,
+      claimed_by: "worker-3",
+      lease_expired_ago: 3600,
     });
-  });
-
-  test("expired claim well past 4h lease is reclaimable", () => {
-    const claimedAt = now - 18000; // 5 hours ago (1 hour expired)
-    const res = getClaimState({ claimed_by: "worker-3", claimed_at: claimedAt }, now);
     expect(res).toEqual({
       kind: "expired",
       holder: "worker-3",
       held: false,
       expired: true,
       reclaimable: true,
-      secsHeld: 18000,
+      secsHeld: undefined,
+      secsRemaining: undefined,
       secsAgo: 3600,
     });
   });
 
-  test("missing claimed_at defaults to 0 and counts as expired", () => {
-    const res = getClaimState({ claimed_by: "legacy-worker" }, now);
-    expect(res.kind).toBe("expired");
-    expect(res.held).toBe(false);
-    expect(res.expired).toBe(true);
-    expect(res.reclaimable).toBe(true);
-    expect(res.secsHeld).toBe(now);
-  });
-
-  test("completed feature (Merged) treats claim as released", () => {
-    const res = getClaimState(
-      { status: "Merged", claimed_by: "agent-1", claimed_at: now - 500 },
-      now,
+  test("refuses an older export instead of silently recreating lease rules", () => {
+    expect(() => claimFromExport({ claimed_by: "legacy-worker" })).toThrow(
+      "missing a valid claim_state",
     );
-    expect(res).toEqual({
-      kind: "released",
-      holder: "agent-1",
-      held: false,
-      expired: false,
-      reclaimable: true,
-    });
-  });
-
-  test("completed feature (Wontfix) treats claim as released", () => {
-    const res = getClaimState(
-      { status: "Wontfix", claimed_by: "agent-2", claimed_at: now - 200 },
-      now,
-    );
-    expect(res.kind).toBe("released");
-    expect(res.held).toBe(false);
-    expect(res.reclaimable).toBe(true);
-  });
-
-  test("archived feature treats claim as released", () => {
-    const res = getClaimState(
-      { status: "Proposed", archived_at: now - 1000, claimed_by: "agent-3", claimed_at: now - 200 },
-      now,
-    );
-    expect(res.kind).toBe("released");
-    expect(res.held).toBe(false);
-    expect(res.reclaimable).toBe(true);
   });
 });
 

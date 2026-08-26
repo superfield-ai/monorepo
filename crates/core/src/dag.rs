@@ -541,6 +541,33 @@ impl ClaimState {
             _ => None,
         }
     }
+
+    /// How long the current holder has held a live claim.
+    pub fn secs_held(&self) -> Option<u64> {
+        match self {
+            ClaimState::Held { secs_held, .. } => Some(*secs_held),
+            _ => None,
+        }
+    }
+
+    /// How long an expired claim has been reclaimable, or `None` for every
+    /// other state. Kept beside [`secs_remaining`](Self::secs_remaining) so a
+    /// client never needs its own copy of the lease arithmetic.
+    pub fn secs_since_expiry(&self) -> Option<u64> {
+        match self {
+            ClaimState::Expired { secs_ago, .. } => Some(*secs_ago),
+            _ => None,
+        }
+    }
+
+    /// The lease length in seconds, the same fact `CLAIM_LEASE_SECS` guards.
+    ///
+    /// Handed to callers rather than exposing the constant, because
+    /// `dag.rs:448` is explicit that a second copy of the lease length outside
+    /// this module is how the lease and the prose about it drift apart.
+    pub fn lease_secs() -> u64 {
+        CLAIM_LEASE_SECS
+    }
 }
 
 /// Whether `f` is currently held by anyone, lease still unexpired — claim

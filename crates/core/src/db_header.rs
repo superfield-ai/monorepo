@@ -26,9 +26,9 @@ use crate::types::{
 /// exists for.
 ///
 /// So this integer no longer gates anything on the load path, and bumping it
-/// no longer protects anyone from anything — leave it at 12 unless the
+/// no longer protects anyone from anything — leave it at 13 unless the
 /// envelope's own shape changes.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
 /// in characters. Every step of every flow execution appends one of these
@@ -140,4 +140,3 @@ pub struct StartOptions {
     pub apply_var: Option<String>,
     pub apply_draft: bool,
 }
-
