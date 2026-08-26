@@ -4,8 +4,8 @@
 //! `set-default-branch` edited the plan store, so the answer lived beside one
 //! node's ledger and a fresh clone on another machine had no way to find it.
 //! It is now a committed `.forgectl.yaml` at the code repo root, and that
-//! claim is only testable from outside the process — one `fctl` writes the
-//! file, `git clone` carries it, and a *different* `fctl` in a *different*
+//! claim is only testable from outside the process — one `forgectl` writes the
+//! file, `git clone` carries it, and a *different* `forgectl` in a *different*
 //! working tree has to answer the same thing.
 //!
 //! So these run the **real binary**, and they run it with `HOME` and
@@ -56,14 +56,14 @@ fn repo(root: &Path, name: &str) -> PathBuf {
     repo
 }
 
-/// Run `fctl` inside `dir`, with an empty operator configuration.
+/// Run `forgectl` inside `dir`, with an empty operator configuration.
 ///
 /// The store is named explicitly on every call so that no test ever derives a
 /// sibling store next to a scratch repository and leaves it behind — and, in
 /// the tests that assert nothing was created, so that the *only* place a store
 /// could appear is one this function named.
-fn fctl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -77,7 +77,7 @@ fn fctl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_DB")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn stdout(out: &Output) -> String {
@@ -98,7 +98,7 @@ fn a_second_clone_reads_the_same_trunk_from_the_committed_file() {
     std::fs::create_dir_all(&home).unwrap();
     let origin = repo(&root, "origin");
 
-    let out = fctl(
+    let out = forgectl(
         &origin,
         &home,
         &root.join("origin.plan"),
@@ -115,7 +115,7 @@ fn a_second_clone_reads_the_same_trunk_from_the_committed_file() {
     let clone = root.join("clone");
     // A store that does not exist, in a directory the clone has never heard
     // of: nothing but the committed file can be answering here.
-    let out = fctl(
+    let out = forgectl(
         &clone,
         &home,
         &root.join("clone.plan"),
@@ -140,7 +140,7 @@ fn a_second_clone_reads_the_same_ci_command_from_the_committed_file() {
     std::fs::create_dir_all(&home).unwrap();
     let origin = repo(&root, "origin");
 
-    let out = fctl(
+    let out = forgectl(
         &origin,
         &home,
         &root.join("origin.plan"),
@@ -150,7 +150,7 @@ fn a_second_clone_reads_the_same_ci_command_from_the_committed_file() {
     sh(&origin, "git add -A && git commit -qm 'configure forgectl'");
     sh(&root, "git clone -q origin clone");
 
-    let out = fctl(
+    let out = forgectl(
         &root.join("clone"),
         &home,
         &root.join("clone.plan"),
@@ -171,7 +171,7 @@ fn a_repo_with_no_config_files_still_answers_main() {
     std::fs::create_dir_all(&home).unwrap();
     let repo = repo(&root, "solo");
 
-    let out = fctl(
+    let out = forgectl(
         &repo,
         &home,
         &root.join("solo.plan"),
@@ -204,7 +204,7 @@ fn a_misplaced_key_refuses_the_command_and_names_the_layer() {
     std::fs::write(repo.join(".forgectl.yaml"), "node:\n  label: 'vm-b'\n").unwrap();
 
     let store = root.join("proj.plan");
-    let out = fctl(&repo, &home, &store, &["show-default-branch"]);
+    let out = forgectl(&repo, &home, &store, &["show-default-branch"]);
     assert_eq!(
         out.status.code(),
         Some(2),
@@ -247,17 +247,17 @@ fn the_store_is_never_where_the_project_file_lives() {
          && git commit -q --allow-empty -m init",
     );
 
-    let out = fctl(&repo, &home, &store, &["set-default-branch", "trunkish"]);
+    let out = forgectl(&repo, &home, &store, &["set-default-branch", "trunkish"]);
     assert!(out.status.success(), "stderr:\n{}", stderr(&out));
 
-    let out = fctl(&store, &home, &store, &["show-default-branch"]);
+    let out = forgectl(&store, &home, &store, &["show-default-branch"]);
     assert_eq!(
         stdout(&out),
         "trunkish\n",
         "standing in the store must still read the code repo's project file"
     );
 
-    let out = fctl(&store, &home, &store, &["set-default-branch", "second"]);
+    let out = forgectl(&store, &home, &store, &["set-default-branch", "second"]);
     assert!(out.status.success(), "stderr:\n{}", stderr(&out));
     assert!(
         !store.join(".forgectl.yaml").exists(),
@@ -285,11 +285,11 @@ fn an_env_var_beats_the_committed_file() {
 
     let store = root.join("proj.plan");
     assert_eq!(
-        stdout(&fctl(&repo, &home, &store, &["show-default-branch"])),
+        stdout(&forgectl(&repo, &home, &store, &["show-default-branch"])),
         "filed\n"
     );
 
-    let out = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .arg("show-default-branch")
@@ -300,7 +300,7 @@ fn an_env_var_beats_the_committed_file() {
         .env_remove("FORGECTL_CAPS")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert_eq!(stdout(&out), "envish\n");
     assert!(
         stderr(&out).contains("$FORGECTL_TRUNK"),
@@ -332,7 +332,7 @@ fn the_operator_file_supplies_the_default_agent_identity() {
     // `show-capabilities` names the caller, and the caller's identity is the
     // `agent_name` key — which is how a global-only key becomes observable
     // without inventing a command to print it.
-    let out = fctl(
+    let out = forgectl(
         &repo,
         &home,
         &root.join("proj.plan"),

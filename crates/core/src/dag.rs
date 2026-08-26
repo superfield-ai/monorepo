@@ -1087,7 +1087,7 @@ pub fn bump_to_soonest(
 /// finding on a live record whose date was never cleared.
 ///
 /// The cost of exempting done here, stated because it is real and one call
-/// away: `validate_feature` skips nothing else for a done record, so `fctl
+/// away: `validate_feature` skips nothing else for a done record, so `forgectl
 /// validate-feature` on an archived wontfix feature prints `missing
 /// acceptance_criteria` and no touchpoint line. That is the price of the two
 /// callers answering the same question about the same record, which is the

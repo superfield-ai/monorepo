@@ -99,7 +99,7 @@ capability we didn't anticipate is a feature request.
 
 `ctl` is meant to be usable by dropping one binary somewhere. A store that needs
 a server contradicts that at four separate points: something must be installed,
-something must be running before `fctl status` works, something must be backed up
+something must be running before `forgectl status` works, something must be backed up
 on its own schedule, and something must be at a compatible version on every host.
 Requirement 4 of the design ("one binary, many repos per host, each with its own
 isolated plan") holds by *construction* when a plan is a directory; behind a
@@ -113,7 +113,7 @@ are symmetric peers, each holding a complete replica, which is what
 
 ### 5. Latency, honestly measured
 
-`fctl status`, `show-ready`, and `check-merge-ready` are short-lived processes an
+`forgectl status`, `show-ready`, and `check-merge-ready` are short-lived processes an
 agent calls in a loop. The live plan measured 62KB at 28 features when the design
 was written, and holds 62 features today; a thousand-feature plan is low
 single-digit megabytes. Reading a few dozen small files from page cache is faster
@@ -160,7 +160,7 @@ over the target — atomic on POSIX, so a reader sees the old file or the new on
 and never a torn one. `Database::save` does this today, and it stays.
 
 What files do not give you is *multi-file* atomicity, and that is exactly the gap
-git closes: **one commit per `fctl` invocation, however many files it touches.**
+git closes: **one commit per `forgectl` invocation, however many files it touches.**
 The commit is the transaction, the history is the journal, and crash recovery is
 `git status` rather than a recovery mode. This is the piece that makes the
 filesystem approach viable for state that a plain `/etc`-style store could not
@@ -233,7 +233,7 @@ database could keep, and plain-text is the property it cannot.**
 
 Concrete triggers, so the decision is falsifiable rather than a belief:
 
-- `fctl show-plan` on a realistic plan stops being perceptibly instant, and
+- `forgectl show-plan` on a realistic plan stops being perceptibly instant, and
   profiling blames file reads rather than process startup. (Then: a derived
   index, not a server.)
 - Genuine write contention appears — many processes per repo on one host, not the

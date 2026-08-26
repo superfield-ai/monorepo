@@ -3,7 +3,7 @@ description: Commit uncommitted trunk work onto a feature branch and register it
 argument-hint: <feature-id> [-- <paths>]
 ---
 
-Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/forgectl` (`git rev-parse --show-toplevel`), otherwise `<repo-root>/target/release/fctl`, otherwise `forgectl` on `PATH`, otherwise `fctl` on `PATH` — never `target/debug`, which is the build being edited. `fctl` is `forgectl`'s retired short name, kept here only as a fallback for a binary nobody has rebuilt yet. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
+Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/forgectl` (`git rev-parse --show-toplevel`), otherwise `forgectl` on `PATH` — never `target/debug`, which is the build being edited. `forgectl` used to also answer to a short name, `fctl`, now retired; an operator with an old `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall or rebuild so a `forgectl` binary exists at one of these positions instead. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
 Capture creates a feature, so it needs the `plan` capability, which is granted by default.
 

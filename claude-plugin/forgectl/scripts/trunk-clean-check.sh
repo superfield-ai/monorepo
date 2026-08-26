@@ -78,16 +78,17 @@ esac
 cd "${CLAUDE_PROJECT_DIR:-$PWD}" 2>/dev/null || exit 0
 
 # Resolution matches the forgectl-workflow skill exactly: $FORGECTL_BIN, then
-# <repo-root>/target/release/forgectl, then PATH. `forgectl` is tried before
-# `fctl` at every rung so a repo carrying both names ends up talking to the
-# name the binary actually answers to (its version banner, its usage output,
-# every capability refusal — all say "forgectl"). `fctl` stays as a fallback
-# only for a repo still holding an older, unrebuilt binary; a rebuilt tree
-# never reaches it. The release path is a probe, not an assumption that the
-# host repo is cargo-built — if it is absent, resolution just falls through.
-# target/debug is excluded at every position: preferring a repo-local build
-# under active edit is what made a half-built binary able to break the very
-# workflow used to fix it.
+# <repo-root>/target/release/forgectl, then forgectl on PATH. The release path
+# is a probe, not an assumption that the host repo is cargo-built — if it is
+# absent, resolution just falls through. target/debug is excluded at every
+# position: preferring a repo-local build under active edit is what made a
+# half-built binary able to break the very workflow used to fix it.
+#
+# `forgectl` used to also answer to a short name, `fctl`, and this ladder used
+# to check for it at every rung. That name is retired: an operator with an old
+# `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall
+# or rebuild so a binary named `forgectl` exists at one of the positions below
+# — this hook no longer looks for the old name anywhere.
 resolve_forgectl() {
   if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
     printf '%s' "$FORGECTL_BIN"; return 0
@@ -96,12 +97,7 @@ resolve_forgectl() {
   if [ -x "${root:-.}/target/release/forgectl" ]; then
     printf '%s' "${root:-.}/target/release/forgectl"; return 0
   fi
-  if [ -x "${root:-.}/target/release/fctl" ]; then
-    printf '%s' "${root:-.}/target/release/fctl"; return 0
-  fi
-  for name in forgectl fctl; do
-    command -v "$name" >/dev/null 2>&1 && { command -v "$name"; return 0; }
-  done
+  command -v forgectl 2>/dev/null && return 0
   return 1
 }
 

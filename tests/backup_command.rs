@@ -1,4 +1,4 @@
-//! `fctl backup`: the manual push, seen from outside the process.
+//! `forgectl backup`: the manual push, seen from outside the process.
 //!
 //! Two things here cannot be observed from a unit test. The first is the exit
 //! status — a script's only reliable signal that the backup did not happen —
@@ -37,12 +37,12 @@ fn sh(dir: &Path, script: &str) {
     );
 }
 
-/// Run `fctl --db <store> backup …` standing in `repo`.
+/// Run `forgectl --db <store> backup …` standing in `repo`.
 ///
 /// `current_dir` rather than a `chdir`: git reads the process's directory, and
 /// these tests must not move the harness's own.
 fn backup_in(repo: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .arg("backup")
@@ -53,11 +53,13 @@ fn backup_in(repo: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_TRUNK")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("fctl must not die from a signal")
+    out.status
+        .code()
+        .expect("forgectl must not die from a signal")
 }
 
 fn repo_with_commit(root: &Path) -> PathBuf {

@@ -12,8 +12,8 @@ use crate::types::{
     VersionStatus,
 };
 
-/// Version of the **export envelope** — the JSON `fctl export` writes and
-/// `fctl import` reads. Nothing on disk carries it any more.
+/// Version of the **export envelope** — the JSON `forgectl export` writes and
+/// `forgectl import` reads. Nothing on disk carries it any more.
 ///
 /// It used to be the on-disk schema version, stamped into a positional binary
 /// blob that could not fail cleanly on its own. The plan store replaced that:
@@ -154,7 +154,7 @@ impl Database {
     /// Attach a resolved configuration.
     ///
     /// [`load`](Self::load) resolves one itself, so the only callers are
-    /// `fctl`, which has already resolved one to find the store it is about to
+    /// `forgectl`, which has already resolved one to find the store it is about to
     /// load, and tests that want a layer without a filesystem.
     pub fn set_config(&mut self, config: crate::config::Config) {
         self.config = config;
@@ -337,7 +337,7 @@ impl Database {
     /// which stays a pure store reader: every one of this function's callers
     /// gets a correct trunk and CI command with no edit, and `Database::new()`
     /// in the plan tests still touches neither git nor the environment. The
-    /// cost is one `git rev-parse` per load; `fctl` pays it once by going
+    /// cost is one `git rev-parse` per load; `forgectl` pays it once by going
     /// through [`load_with_config`](Self::load_with_config) with the
     /// configuration it already had to resolve to find this path.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -346,7 +346,7 @@ impl Database {
     }
 
     /// [`load`](Self::load) for a caller that has already resolved the
-    /// configuration — which `fctl` has, because `--db` and the project file's
+    /// configuration — which `forgectl` has, because `--db` and the project file's
     /// `plan_path` are what told it which store to load.
     pub fn load_with_config(path: &Path, config: crate::config::Config) -> Result<Self, String> {
         let (mut db, state) = crate::plan::load(path)?;
@@ -395,7 +395,7 @@ impl Database {
     /// `save` returns `Result<(), String>` and is pinned to that shape, so a
     /// caller who wants to *act* on a failure rather than print it has nothing
     /// to branch on but prose. This is the branch. It matters because every
-    /// `fctl` mutation used to print its save failure and exit 0: a refused
+    /// `forgectl` mutation used to print its save failure and exit 0: a refused
     /// mutation, a store at a format this build must not write, and a clean
     /// success were one event to the plugin's commands, to `workctl`'s
     /// subprocess hand-offs and to the supervisor, while the mutation itself
@@ -4041,7 +4041,7 @@ mod tests {
             issues
         );
 
-        // Spec it — criteria and all, the way `fctl set-criteria` would — and
+        // Spec it — criteria and all, the way `forgectl set-criteria` would — and
         // the same record is flagged, so the exemption is the status and not
         // some other reason the check never ran.
         {

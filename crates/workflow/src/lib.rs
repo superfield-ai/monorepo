@@ -364,7 +364,7 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
 /// What running every gate for one feature said, and whether they all ran.
 ///
 /// The messages were the whole return value until callers started needing the
-/// second half. `fctl sync-all` printed them and exited 0 whatever they said,
+/// second half. `forgectl sync-all` printed them and exited 0 whatever they said,
 /// which made `workctl`'s "do not merge on a state that would not refresh"
 /// guard unreachable: the harness decides staleness from this command's exit
 /// status, and the status could not go non-zero.
@@ -399,7 +399,7 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> SyncReport {
     ];
     // Review is asked for only once there is something to review. It reports
     // "no SHA (run sync-branch first)" as an error, which is the right answer
-    // to `fctl sync-review` run out of order but not to a proposed feature
+    // to `forgectl sync-review` run out of order but not to a proposed feature
     // whose branch does not exist yet — and counting that as a failed gate
     // would make `sync-all-features` red on every plan that has one.
     if db
@@ -884,7 +884,7 @@ mod tests {
             },
             // A prune refuses to run against a database with no plan behind
             // it, because such a database sees no gate verdicts and would find
-            // every partition unreferenced. A real `fctl` always has one.
+            // every partition unreferenced. A real `forgectl` always has one.
             store_path: Some(store.clone()),
             ..Default::default()
         });

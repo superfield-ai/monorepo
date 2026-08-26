@@ -1042,7 +1042,7 @@ fn working_tree_root() -> Option<PathBuf> {
 }
 
 /// The code repo a store belongs to, for the two callers that have a store but
-/// no usable working tree: one standing outside every tree (`fctl --db
+/// no usable working tree: one standing outside every tree (`forgectl --db
 /// /srv/x.plan` run from `/tmp`), and one standing *inside the store*, whose
 /// own working tree is the ledger's rather than the project's.
 ///
@@ -1135,7 +1135,7 @@ pub struct Config {
     ///
     /// It is here because it is the only *stable* name this configuration has
     /// for the repository. `project_root` is the checkout a command was run
-    /// from, and `fctl ensure-worktree` means one repository has several of
+    /// from, and `forgectl ensure-worktree` means one repository has several of
     /// those; the store is shared by all of them, which is exactly why
     /// `plan::resolve_plan_path` goes through git's common directory to find
     /// it. Anything anchored on "this repository" — the CI log root, and so
@@ -1227,7 +1227,7 @@ pub fn resolve(
 /// sits beside the config file, and the state directory follows XDG — so that
 /// [`resolve`] itself stays a pure function of its arguments.
 ///
-/// Outside any working tree — the supervisor spawn, a cron run, `fctl --db
+/// Outside any working tree — the supervisor spawn, a cron run, `forgectl --db
 /// /srv/x.plan` from `/tmp` — there is no cwd to ask, so the store steps in:
 /// a `--db` or `$FORGECTL_DB` that names `<x>.plan` names `<x>` as the repo it
 /// belongs to, and [`project_root_near`] accepts that repo only if it actually
@@ -1293,7 +1293,7 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
 ///
 /// The one function **both** binaries call, for the reason
 /// `plan::resolve_plan_path` was the one function both binaries used to call:
-/// `fctl` and `workctl` hand each other a store path across six subprocess
+/// `forgectl` and `workctl` hand each other a store path across six subprocess
 /// boundaries and share a working directory, so a second opinion about which
 /// ledger is being edited is a second, silent plan. `plan_path` is a
 /// configuration key now — `--db`, `$FORGECTL_DB` and the project file are its
@@ -1512,7 +1512,7 @@ fn apply_flags(config: &mut Config, flags: &Overrides) {
     if let Some(path) = &flags.plan_path {
         // Verbatim, relative or not, because this slot records *what the flag
         // said*, and two readers want that rather than a resolved store.
-        // `fctl`'s `flags_from` rebuilds an `Overrides` out of an
+        // `forgectl`'s `flags_from` rebuilds an `Overrides` out of an
         // already-resolved `Config` by picking up whatever is stamped
         // `Layer::Flag`, so that a setter which rewrites `.forgectl.yaml` can
         // re-resolve and still have `--db` out-vote the file it just wrote —
@@ -2321,7 +2321,7 @@ mod tests {
 
     /// Outside any working tree the store is the only thing that can name the
     /// repository, and a caller that passed `--db` has named one. Without this
-    /// the supervisor spawn, a cron run and every `fctl --db … ` from `/tmp`
+    /// the supervisor spawn, a cron run and every `forgectl --db … ` from `/tmp`
     /// silently drop to the built-in `main`.
     #[test]
     fn a_named_store_finds_the_project_file_outside_any_working_tree() {

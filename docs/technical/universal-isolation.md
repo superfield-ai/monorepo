@@ -39,7 +39,7 @@ Concretely, and every clause here is load-bearing:
 
 Containerised CI is load-bearing in an adopted design one layer out.
 [`multimaster-forge.md`](multimaster-forge.md) § Execution, adopted 2026-08-22,
-specifies `fctl ci-exec` as "makes a worktree at the SHA, **runs the step in the
+specifies `forgectl ci-exec` as "makes a worktree at the SHA, **runs the step in the
 sandbox container**, writes JSONL, cleans up", keyed on `(sha, step, image)` —
 with the image in the key because a CI result is only comparable across nodes
 if the thing that produced it is named. A distributed plan that merges CI

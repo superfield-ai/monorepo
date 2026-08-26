@@ -21,7 +21,7 @@ use std::path::Path;
 
 /// One step, and the context an executor needs to run it.
 ///
-/// `image` is carried rather than used: `fctl ci-exec` is specified as
+/// `image` is carried rather than used: `forgectl ci-exec` is specified as
 /// `(sha, step, image) -> conclusion`, and the image is the handle the
 /// confinement feature (`ci-runs-unconfined`) will wrap the spawn in. Today it
 /// is recorded in the run log and nothing else reads it.

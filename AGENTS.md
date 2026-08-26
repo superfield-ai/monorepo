@@ -6,9 +6,9 @@ repeated here.
 
 ## Start here
 
-- Run `fctl show-plan` before anything else. It prints the DAG, the next
+- Run `forgectl show-plan` before anything else. It prints the DAG, the next
   feature, what is ready now, and the command loop.
-- `fctl` is the source of truth for what to work on and what is done.
+- `forgectl` is the source of truth for what to work on and what is done.
 - There are no GitHub Issues, no pull requests, no code-review gate. Do not
   propose a PR-based workflow.
 - Do not pick priority from the git log, from `TODO`s, or from what looks
@@ -17,17 +17,17 @@ repeated here.
 ## Two binaries, two jobs
 
 This repo dogfoods its own binary: the tool driving your workflow is the tool
-you are modifying. A broken `target/debug/fctl` takes the workflow down with
+you are modifying. A broken `target/debug/forgectl` takes the workflow down with
 it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 
-- `target/debug/fctl` — the build **under test**. Changes go here. Rebuilt by
+- `target/debug/forgectl` — the build **under test**. Changes go here. Rebuilt by
   every `cargo build`.
-- `target/release/fctl` — the build **you dogfood with**. Drives the plan.
+- `target/release/forgectl` — the build **you dogfood with**. Drives the plan.
   Rebuilt only when you decide the tree is good enough.
 - Binary resolution order: `$FORGECTL_BIN`, then
-  `<repo-root>/target/release/fctl`, then `fctl` on `PATH`, then `forgectl` on
-  `PATH`. Never `target/debug`.
-- So keeping `target/release/fctl` current is the whole setup — nothing to
+  `<repo-root>/target/release/forgectl`, then `forgectl` on `PATH`. Never
+  `target/debug`.
+- So keeping `target/release/forgectl` current is the whole setup — nothing to
   export, nothing to install.
 - Every command prints its version and build commit. If the plugin misbehaves,
   the banner tells you which build you are actually talking to.
@@ -68,7 +68,7 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   build taken while the work is still in the working tree is stamped for the
   commit *before* the one it contains, and announces itself as a build nobody
   can identify — which is the single thing the banner exists to prevent. This
-  has already happened: `target/release/fctl` held every merged line of Rust
+  has already happened: `target/release/forgectl` held every merged line of Rust
   yet reported `(37cc02f-dirty)`, a commit trunk had already moved past.
 - `/forgectl:done` will not do this for you. The plugin resolves the binary and
   says so outright: building it is the operator's job. The merge is the moment
@@ -79,7 +79,7 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 Two lines, and no guessing:
 
 ```sh
-./target/release/fctl --version    # stdout: forgectl 0.1.0 (<sha>) · ...
+./target/release/forgectl --version    # stdout: forgectl 0.1.0 (<sha>) · ...
 git rev-parse --short HEAD
 ```
 
@@ -98,7 +98,7 @@ git rev-parse --short HEAD
 
 - Override only to point somewhere else deliberately:
   ```sh
-  export FORGECTL_BIN=/some/other/fctl
+  export FORGECTL_BIN=/some/other/forgectl
   ```
 - Never point it at a debug binary you are mid-way through changing. That
   reintroduces exactly the failure the `target/debug` exclusion prevents.
@@ -108,12 +108,12 @@ git rev-parse --short HEAD
 - The plan is a sibling git repository, not a file in this one. `--db` names a
   plan store: `../ctl.plan`, a working checkout of branch `plan`, whose bare
   repo is `../ctl.plan.git`.
-- One readable YAML file per feature and per group. Every mutating `fctl`
+- One readable YAML file per feature and per group. Every mutating `forgectl`
   command writes those files and makes exactly one commit.
 - Syncs and agent loops touch only node-local caches in
   `../ctl.plan.git/forgectl/`, and commit nothing.
-- Cloning this repo does not bring the plan with it. `fctl export > backup.json`
-  and `fctl import backup.json` are how a plan moves between machines.
+- Cloning this repo does not bring the plan with it. `forgectl export > backup.json`
+  and `forgectl import backup.json` are how a plan moves between machines.
 - The plan's own history is the backup: a bad edit is a `git -C ../ctl.plan
   show` away rather than gone.
 - A plan file written by a newer binary than yours loads and upgrades forward
@@ -171,7 +171,7 @@ cargo fmt --all -- --check
   merely being untidy.
 - Tests must cover the behaviour, not just compile alongside it.
 - **The gate runs on the host, not in a container, and inherits your shell.**
-  So `FORGECTL_AGENT=me fctl sync-all <id>` hands that variable to `cargo test`
+  So `FORGECTL_AGENT=me forgectl sync-all <id>` hands that variable to `cargo test`
   and two workctl tests fail on a commit that passes under
   `env -u FORGECTL_AGENT`. Until `tests-read-ambient-environment` and
   `ci-runs-unconfined` land, run every `sync-all` and `run-ci` with
@@ -187,7 +187,7 @@ survived in a codebase whose docs describe confinement at length.
 - **It does not confine the CI command.** Still `sh -c` on the host, and now
   one indirection further away: `run_ci` desugars its `ci_command` into a
   one-step `run:` flow, and `forge_ci::exec::run_commands` is the single call
-  that spawns it. `fctl ci-exec` reaches the same call. So there is exactly one
+  that spawns it. `forgectl ci-exec` reaches the same call. So there is exactly one
   place a container has to be wrapped around, which is what
   `ci-runs-unconfined` is for. The sandbox is workctl's, and it wraps the agent
   that writes code, not the command that judges it. Adopted to change; see
@@ -208,7 +208,7 @@ survived in a codebase whose docs describe confinement at length.
 - **It does not review code.** There are no PRs and no human review gate. The
   `review` verdict is derived from recorded CI facts, not from reading a diff.
 - **It does not claim work for you.** `ensure-worktree` is a git operation and
-  writes nothing to the ledger; taking a feature is `fctl claim <id>`, and it
+  writes nothing to the ledger; taking a feature is `forgectl claim <id>`, and it
   is the worker's job. That division is deliberate — the operator ruled on it
   on 2026-08-24 — so nothing upstream of you will do it, and three features
   were worked in parallel for the better part of an hour while the ledger read
@@ -218,8 +218,8 @@ survived in a codebase whose docs describe confinement at length.
   and neither is `ensure-worktree`. Three things about doing it:
   - **Know which identity you are claiming under.** The caller is an agent
     id, `<node-id>/<agent-name>`. The node half is the fingerprint of this
-    node's key when `fctl node init` has been run and is absent when it has
-    not (`fctl node show` prints both halves). The name half is the
+    node's key when `forgectl node init` has been run and is absent when it has
+    not (`forgectl node show` prints both halves). The name half is the
     `agent_name` config key, resolved in layers: `$FORGECTL_AGENT` is that
     key's environment layer and wins whenever it is set; failing that, a
     global `agent_name:` in `~/.config/forgectl/config.yaml` is this node's
@@ -230,7 +230,7 @@ survived in a codebase whose docs describe confinement at length.
     `agent_name` is global-only — putting it in the committed `.forgectl.yaml`
     is refused, naming the file to move it to. If you are relying on the
     variable rather than the key, put it on the claiming command itself
-    (`FORGECTL_AGENT=<name> fctl claim <id>`): the binary reads its own
+    (`FORGECTL_AGENT=<name> forgectl claim <id>`): the binary reads its own
     environment once at startup and every Bash call an agent makes is a fresh
     shell, so an `export` in an earlier call is already gone. Either way read
     the `Claimed <id> for <caller>` line back — that is the only thing that
@@ -239,7 +239,7 @@ survived in a codebase whose docs describe confinement at length.
     claiming again.** Nothing else extends it — not committing, not syncing,
     not a worktree that still exists — so a session outliving four hours is
     holding a feature the selectors will hand to the next caller who asks.
-  - **Give it back rather than letting it lapse**: `fctl release-claim <id>`,
+  - **Give it back rather than letting it lapse**: `forgectl release-claim <id>`,
     and `merge-feature` releases it on the way through. `release-claim`
     compares agent ids, and an unnamed caller's id is minted per process, so
     releasing a claim you took without naming yourself needs `--force` — one
@@ -252,6 +252,6 @@ survived in a codebase whose docs describe confinement at length.
   itself. See `claude-plugin/forgectl/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
   The last step of finishing a feature is promoting it into the tools that run
-  the next one: rebuild `target/release/fctl`, and — if the feature touched
+  the next one: rebuild `target/release/forgectl`, and — if the feature touched
   `claude-plugin/` — check that the bumped plugin is the one being served.
   Both checks are two lines and are written out above.

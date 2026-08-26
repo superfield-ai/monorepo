@@ -1,10 +1,10 @@
-//! `fctl remove-feature`, seen from outside the process.
+//! `forgectl remove-feature`, seen from outside the process.
 //!
 //! Four of this command's six criteria are about things a unit test through
 //! `execute_command` cannot see. "Deletes the feature's file in one commit,
 //! and the commit message names what was removed" is a statement about a git
 //! repository: the subject comes from the process's own argv
-//! (`plan::commit_subject`), so it only exists when a real `fctl` process
+//! (`plan::commit_subject`), so it only exists when a real `forgectl` process
 //! writes it. "Leaves every other record untouched" is a statement about bytes
 //! on disk. "Works for a feature that is already archived" needs a store that
 //! has actually archived one, which takes a save. And the capability arm fires
@@ -17,8 +17,8 @@
 //! is not there.
 //!
 //! These run the **real binary**, the way `plan_archive.rs` and
-//! `save_exit_codes.rs` do. `cargo test` builds `fctl` and hands over its path
-//! in `CARGO_BIN_EXE_fctl`.
+//! `save_exit_codes.rs` do. `cargo test` builds `forgectl` and hands over its path
+//! in `CARGO_BIN_EXE_forgectl`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -43,7 +43,7 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` holding exactly `caps`.
+/// Run `forgectl --db <store> <args…>` holding exactly `caps`.
 ///
 /// `FORGECTL_CAPS` is set rather than inherited because it is the thing under
 /// test in one of these, and `FORGECTL_AGENT` is removed for the reason
@@ -51,8 +51,8 @@ fn scratch(name: &str) -> PathBuf {
 /// shell. The working directory is the scratch root, never this checkout — a
 /// child process inherits the test binary's directory, and commands that read
 /// the surrounding git tree would otherwise answer about *this* repo.
-fn fctl(store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fctl"));
+fn forgectl(store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(store.parent().expect("a store has a scratch root"))
         .arg("--db")
         .arg(store)
@@ -62,13 +62,13 @@ fn fctl(store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
     if let Some(caps) = caps {
         cmd.env("FORGECTL_CAPS", caps);
     }
-    cmd.output().expect("the fctl binary must be runnable")
+    cmd.output().expect("the forgectl binary must be runnable")
 }
 
-/// `fctl` holding `replan`, which is what this command needs. Nothing wider:
+/// `forgectl` holding `replan`, which is what this command needs. Nothing wider:
 /// `all` would hide a command that had quietly been filed under `plan`.
 fn replan(store: &Path, args: &[&str]) -> Output {
-    fctl(store, Some("replan"), args)
+    forgectl(store, Some("replan"), args)
 }
 
 fn out(o: &Output) -> String {
@@ -80,7 +80,7 @@ fn out(o: &Output) -> String {
 }
 
 fn code(o: &Output) -> i32 {
-    o.status.code().expect("fctl must not die on a signal")
+    o.status.code().expect("forgectl must not die on a signal")
 }
 
 /// A store holding `aa`, `bb` and `cc`, none of them in any group and none of
@@ -89,7 +89,7 @@ fn store_with_three_features(name: &str) -> (PathBuf, PathBuf) {
     let root = scratch(name);
     let store = root.join("proj.plan");
     for id in ["aa", "bb", "cc"] {
-        let added = fctl(
+        let added = forgectl(
             &store,
             Some("plan"),
             &[
@@ -232,7 +232,7 @@ fn removing_a_feature_deletes_its_file_in_one_commit_that_names_it() {
 
     // And the plan no longer knows the id at all — the record is gone, not
     // merely unlinked from its file.
-    let shown = fctl(&store, None, &["show-feature", "aa"]);
+    let shown = forgectl(&store, None, &["show-feature", "aa"]);
     assert_eq!(
         code(&shown),
         EXIT_REFUSED,
@@ -291,13 +291,13 @@ fn a_dependent_feature_blocks_the_removal_and_the_refusal_names_it() {
 #[test]
 fn a_group_that_lists_the_feature_blocks_the_removal_and_is_named() {
     let (root, store) = store_with_three_features("grouped");
-    let made = fctl(
+    let made = forgectl(
         &store,
         Some("plan"),
         &["add-group", "e1-core", "--name", "Core", "--goal", "core"],
     );
     assert!(made.status.success(), "add-group: {}", out(&made));
-    let placed = fctl(
+    let placed = forgectl(
         &store,
         Some("plan"),
         &["group-add-feature", "e1-core", "aa"],
@@ -374,7 +374,7 @@ fn remove_feature_is_gated_by_replan_and_not_by_plan_or_spec() {
     let (root, store) = store_with_three_features("gated");
 
     for caps in [None, Some("plan"), Some("spec"), Some("spec,plan")] {
-        let refused = fctl(&store, caps, &["remove-feature", "aa"]);
+        let refused = forgectl(&store, caps, &["remove-feature", "aa"]);
         assert_eq!(
             code(&refused),
             EXIT_CAPABILITY,
@@ -463,8 +463,8 @@ fn families_by_command(text: &str) -> std::collections::BTreeMap<String, String>
 fn both_capability_surfaces_file_remove_feature_under_replan() {
     let (root, store) = store_with_three_features("surfaces");
 
-    let capabilities = out(&fctl(&store, None, &["show-capabilities"]));
-    let plan = out(&fctl(&store, None, &["show-plan"]));
+    let capabilities = out(&forgectl(&store, None, &["show-capabilities"]));
+    let plan = out(&forgectl(&store, None, &["show-plan"]));
     for (surface, text) in [("show-capabilities", &capabilities), ("show-plan", &plan)] {
         let filed = families_by_command(text);
         // The parse itself has to be working, or "not under plan" would be
@@ -509,7 +509,7 @@ fn both_capability_surfaces_file_remove_feature_under_replan() {
 fn an_archived_feature_can_be_removed() {
     let (root, store) = store_with_three_features("archived");
 
-    let dropped = fctl(&store, None, &["set-status", "aa", "wontfix"]);
+    let dropped = forgectl(&store, None, &["set-status", "aa", "wontfix"]);
     assert!(dropped.status.success(), "set-status: {}", out(&dropped));
 
     let archived: Vec<String> = yaml_paths(&store)
@@ -572,7 +572,7 @@ fn a_dependent_that_is_already_archived_still_blocks_the_removal() {
     let (root, store) = store_with_three_features("archived-dependent");
     let wired = replan(&store, &["add-dependency", "bb", "--depends-on", "aa"]);
     assert!(wired.status.success(), "add-dependency: {}", out(&wired));
-    let dropped = fctl(&store, None, &["set-status", "bb", "wontfix"]);
+    let dropped = forgectl(&store, None, &["set-status", "bb", "wontfix"]);
     assert!(dropped.status.success(), "set-status: {}", out(&dropped));
     assert!(
         yaml_paths(&store)
@@ -606,7 +606,7 @@ fn a_dependent_that_is_already_archived_still_blocks_the_removal() {
 /// the shortest route to an archived group that still lists a feature id.
 /// Returns the group's archived path.
 fn archived_group_holding(store: &Path, group: &str, id: &str) -> String {
-    let made = fctl(
+    let made = forgectl(
         store,
         Some("plan"),
         &[
@@ -619,13 +619,13 @@ fn archived_group_holding(store: &Path, group: &str, id: &str) -> String {
         ],
     );
     assert!(made.status.success(), "add-group: {}", out(&made));
-    let placed = fctl(store, Some("plan"), &["group-add-feature", group, id]);
+    let placed = forgectl(store, Some("plan"), &["group-add-feature", group, id]);
     assert!(
         placed.status.success(),
         "group-add-feature: {}",
         out(&placed)
     );
-    let dropped = fctl(store, None, &["set-status", id, "wontfix"]);
+    let dropped = forgectl(store, None, &["set-status", id, "wontfix"]);
     assert!(dropped.status.success(), "set-status: {}", out(&dropped));
 
     let group_file = format!("/groups/{}.yaml", group);
@@ -785,7 +785,7 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
     let (root, store) = store_with_three_features("set-status-pointer");
     let before = ledger(&store);
 
-    let refused = fctl(&store, None, &["set-status", "aa", "specced"]);
+    let refused = forgectl(&store, None, &["set-status", "aa", "specced"]);
     assert_eq!(
         code(&refused),
         EXIT_REFUSED,
@@ -804,7 +804,7 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
     );
     assert_eq!(ledger(&store), before, "a refusal writes nothing");
 
-    let accepted = fctl(&store, None, &["set-status", "aa", "wontfix"]);
+    let accepted = forgectl(&store, None, &["set-status", "aa", "wontfix"]);
     assert_eq!(
         code(&accepted),
         0,

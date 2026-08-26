@@ -8,7 +8,7 @@
 //! - **It never queues.** `try_lock` either takes the lock or says
 //!   `WouldBlock`, so [`acquire`] answers [`Acquired::Busy`] immediately
 //!   rather than parking the caller. A scheduler that wants to wait can wait;
-//!   `fctl ci-exec` is dispatched to over ssh and must answer at once.
+//!   `forgectl ci-exec` is dispatched to over ssh and must answer at once.
 //! - **A dead holder frees its slot.** The lock lives on the open file, so it
 //!   is released when the file is closed — including the close the operating
 //!   system does for a process that died without dropping anything. There is

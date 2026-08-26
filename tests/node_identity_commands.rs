@@ -1,4 +1,4 @@
-//! `fctl node init` / `fctl node show`, and the identity every other command
+//! `forgectl node init` / `forgectl node show`, and the identity every other command
 //! acts under, seen from outside the process.
 //!
 //! Two things here cannot be seen by a unit test through `execute_command`.
@@ -30,15 +30,15 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` as `agent`, standing in `root`.
+/// Run `forgectl --db <store> <args…>` as `agent`, standing in `root`.
 ///
 /// `FORGECTL_NODE_KEY_PATH` is pinned into the scratch root for the same reason
 /// `--db` is never omitted: the default is the operator's own
 /// `~/.config/forgectl/node.key`, and this file is the one that runs
 /// `node init`, which would otherwise mint this machine's real node identity as
 /// a side effect of `cargo test`.
-fn fctl(root: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fctl"));
+fn forgectl(root: &Path, agent: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(root)
         .arg("--db")
         .arg(store_of(root))
@@ -51,7 +51,7 @@ fn fctl(root: &Path, agent: Option<&str>, args: &[&str]) -> Output {
     if let Some(agent) = agent {
         cmd.env("FORGECTL_AGENT", agent);
     }
-    cmd.output().expect("the fctl binary must be runnable")
+    cmd.output().expect("the forgectl binary must be runnable")
 }
 
 fn store_of(root: &Path) -> PathBuf {
@@ -89,7 +89,7 @@ fn node_init_makes_the_key_node_show_reports() {
     let root = scratch("init-and-show");
 
     // Phase 1: nothing there, and that is an answer rather than an error.
-    let before = fctl(&root, None, &["node", "show"]);
+    let before = forgectl(&root, None, &["node", "show"]);
     assert!(
         before.status.success(),
         "having no node key is the ordinary state of single-player: {}",
@@ -104,7 +104,7 @@ fn node_init_makes_the_key_node_show_reports() {
     assert!(!key_of(&root).exists(), "`node show` created a key");
 
     // Phase 2: `node init` makes one, and says what it made.
-    let init = fctl(&root, None, &["node", "init"]);
+    let init = forgectl(&root, None, &["node", "init"]);
     assert!(
         init.status.success(),
         "node init failed: {}",
@@ -154,7 +154,7 @@ fn node_init_makes_the_key_node_show_reports() {
 
     // Phase 3: `node show` now reports that same identity, read fresh by a new
     // process — nothing cached in the first one is what makes the id stable.
-    let after = fctl(&root, None, &["node", "show"]);
+    let after = forgectl(&root, None, &["node", "show"]);
     assert!(after.status.success());
     let shown = stdout(&after);
     assert_eq!(node_id(&shown), id, "node show reported a different id");
@@ -164,7 +164,7 @@ fn node_init_makes_the_key_node_show_reports() {
     );
 
     // And it is idempotent: a second init keeps the identity it found.
-    let again = fctl(&root, None, &["node", "init"]);
+    let again = forgectl(&root, None, &["node", "init"]);
     assert!(again.status.success());
     let kept = stdout(&again);
     assert!(kept.contains("already has a key"), "{kept}");
@@ -185,11 +185,11 @@ fn node_init_makes_the_key_node_show_reports() {
 #[test]
 fn a_claim_records_this_nodes_id_and_the_callers_name() {
     let root = scratch("claim-records-agent-id");
-    let init = fctl(&root, None, &["node", "init"]);
+    let init = forgectl(&root, None, &["node", "init"]);
     assert!(init.status.success());
     let id = node_id(&stdout(&init));
 
-    let added = fctl(
+    let added = forgectl(
         &root,
         None,
         &["add-feature", "auth", "a problem", "feature/auth"],
@@ -200,7 +200,7 @@ fn a_claim_records_this_nodes_id_and_the_callers_name() {
         String::from_utf8_lossy(&added.stderr)
     );
 
-    let claimed = fctl(&root, Some("worker-1"), &["claim", "auth"]);
+    let claimed = forgectl(&root, Some("worker-1"), &["claim", "auth"]);
     assert!(
         claimed.status.success(),
         "claim failed: {}",
@@ -214,7 +214,11 @@ fn a_claim_records_this_nodes_id_and_the_callers_name() {
 
     // Read back through a second process, so the assertion is on the store and
     // not on the sentence the claiming process happened to print.
-    let shown = stdout(&fctl(&root, Some("worker-1"), &["show-feature", "auth"]));
+    let shown = stdout(&forgectl(
+        &root,
+        Some("worker-1"),
+        &["show-feature", "auth"],
+    ));
     assert!(
         shown.contains(&format!("{id}/worker-1")),
         "the store has to hold the full agent id:\n{shown}"
@@ -228,24 +232,24 @@ fn a_claim_records_this_nodes_id_and_the_callers_name() {
 ///
 /// Two-phase. Phase 1 is the same process's own claim being refreshable, so a
 /// pass cannot come from the feature being unclaimable. Phase 2 is a second
-/// process — a genuinely separate `fctl`, which is what makes the nonce
+/// process — a genuinely separate `forgectl`, which is what makes the nonce
 /// different — being refused. Under the old `unidentified` fallback phase 2
 /// succeeded, and two sessions worked one feature.
 #[test]
 fn two_unnamed_processes_do_not_share_a_claim() {
     let root = scratch("unnamed-processes");
-    let init = fctl(&root, None, &["node", "init"]);
+    let init = forgectl(&root, None, &["node", "init"]);
     assert!(init.status.success());
     let id = node_id(&stdout(&init));
 
-    let added = fctl(
+    let added = forgectl(
         &root,
         None,
         &["add-feature", "auth", "a problem", "feature/auth"],
     );
     assert!(added.status.success());
 
-    let first = fctl(&root, None, &["claim", "auth"]);
+    let first = forgectl(&root, None, &["claim", "auth"]);
     assert!(
         first.status.success(),
         "an unnamed caller must still be able to claim: {}",
@@ -257,7 +261,7 @@ fn two_unnamed_processes_do_not_share_a_claim() {
         "an unnamed caller claims under a generated name on this node:\n{took}"
     );
 
-    let second = fctl(&root, None, &["claim", "auth"]);
+    let second = forgectl(&root, None, &["claim", "auth"]);
     assert_eq!(
         second.status.code(),
         Some(6),
@@ -294,20 +298,20 @@ fn two_unnamed_processes_do_not_share_a_claim() {
 #[test]
 fn a_second_unnamed_claim_names_the_generated_name_shape() {
     let root = scratch("unnamed-claim-hint");
-    let init = fctl(&root, None, &["node", "init"]);
+    let init = forgectl(&root, None, &["node", "init"]);
     assert!(init.status.success());
 
-    let added = fctl(
+    let added = forgectl(
         &root,
         None,
         &["add-feature", "auth", "a problem", "feature/auth"],
     );
     assert!(added.status.success());
 
-    let first = fctl(&root, None, &["claim", "auth"]);
+    let first = forgectl(&root, None, &["claim", "auth"]);
     assert!(first.status.success());
 
-    let second = fctl(&root, None, &["claim", "auth"]);
+    let second = forgectl(&root, None, &["claim", "auth"]);
     assert_eq!(second.status.code(), Some(6));
     let refusal = format!(
         "{}{}",
@@ -339,23 +343,23 @@ fn a_second_unnamed_claim_names_the_generated_name_shape() {
 #[test]
 fn an_unnamed_caller_needs_force_to_release_its_own_claim() {
     let root = scratch("unnamed-release-needs-force");
-    let init = fctl(&root, None, &["node", "init"]);
+    let init = forgectl(&root, None, &["node", "init"]);
     assert!(init.status.success());
 
-    let added = fctl(
+    let added = forgectl(
         &root,
         None,
         &["add-feature", "auth", "a problem", "feature/auth"],
     );
     assert!(added.status.success());
 
-    let claimed = fctl(&root, None, &["claim", "auth"]);
+    let claimed = forgectl(&root, None, &["claim", "auth"]);
     assert!(claimed.status.success());
 
     // Phase 1: refused, and told why — the process this runs in is not the
     // process that claimed a moment ago, and nothing about being unnamed
     // excuses that.
-    let bare = fctl(&root, None, &["release-claim", "auth"]);
+    let bare = forgectl(&root, None, &["release-claim", "auth"]);
     assert_eq!(
         bare.status.code(),
         Some(6),
@@ -371,13 +375,13 @@ fn an_unnamed_caller_needs_force_to_release_its_own_claim() {
 
     // Phase 2: --force actually works, because nothing here is protecting a
     // second, distinct caller from this one.
-    let forced = fctl(&root, None, &["release-claim", "auth", "--force"]);
+    let forced = forgectl(&root, None, &["release-claim", "auth", "--force"]);
     assert!(
         forced.status.success(),
         "--force must be able to release an unnamed caller's own claim: {}",
         String::from_utf8_lossy(&forced.stderr)
     );
-    let released = stdout(&fctl(&root, None, &["show-feature", "auth"]));
+    let released = stdout(&forgectl(&root, None, &["show-feature", "auth"]));
     assert!(
         released.contains("Claim: none"),
         "the claim should be gone after --force:\n{released}"

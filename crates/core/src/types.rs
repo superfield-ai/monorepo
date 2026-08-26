@@ -72,7 +72,7 @@ pub struct Feature {
     /// means unclaimed; see `CLAIM_LEASE_SECS` for how long a claim holds.
     ///
     /// `#[serde(default)]` on these three (and nowhere else on this struct
-    /// gratuitously) is deliberate: it is what lets `fctl import` accept a
+    /// gratuitously) is deliberate: it is what lets `forgectl import` accept a
     /// JSON export taken before these fields existed — the values default to
     /// unclaimed/unset rather than failing to parse. Bincode's own on-disk
     /// format is unaffected (it is positional, not key-based), so this is

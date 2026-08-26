@@ -6,7 +6,7 @@
 //! is never missed because the calling process's own directory has been
 //! deleted underneath it. A relative store name is therefore resolved twice,
 //! and the second resolution happens from inside the directory the first one
-//! landed in. `fctl --db ./p add-feature x` printed "Added feature x" and then
+//! landed in. `forgectl --db ./p add-feature x` printed "Added feature x" and then
 //! `Failed to save: … fatal: cannot change to ./p`, rolled the whole save back
 //! and exited non-zero. Nothing was corrupted; nothing was written either, and
 //! the store read as perfectly healthy right up to the first write, because
@@ -21,7 +21,7 @@
 //! choosing, because the whole subject is what a relative path means to the
 //! process that resolves it — which is not observable from inside a library
 //! call in a test harness that lives somewhere else. `cargo test` builds
-//! `fctl` and hands over its path in `CARGO_BIN_EXE_fctl`.
+//! `forgectl` and hands over its path in `CARGO_BIN_EXE_forgectl`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -39,7 +39,7 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl <args…>` from `cwd`, with nothing ambient allowed to decide which
+/// Run `forgectl <args…>` from `cwd`, with nothing ambient allowed to decide which
 /// store is meant.
 ///
 /// `FORGECTL_DB` is unset because it is the environment layer of the very key
@@ -47,8 +47,8 @@ fn scratch(name: &str) -> PathBuf {
 /// against their own plan. `FORGECTL_CAPS` is unset because a capability
 /// refusal exits 3, which is not the failure being measured, and
 /// `FORGECTL_AGENT` because a claim is not either.
-fn fctl(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .args(args)
         .current_dir(cwd)
         .env_remove("FORGECTL_DB")
@@ -56,7 +56,7 @@ fn fctl(cwd: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn stderr(out: &Output) -> String {
@@ -75,7 +75,7 @@ fn stdout(out: &Output) -> String {
 /// failure this file is about, and the one thing that distinguishes it from a
 /// real write is another process finding the bytes.
 fn round_trips(cwd: &Path, named: &str, store: &Path) {
-    let added = fctl(
+    let added = forgectl(
         cwd,
         &[
             "--db",
@@ -105,7 +105,7 @@ fn round_trips(cwd: &Path, named: &str, store: &Path) {
         store.display()
     );
 
-    let shown = fctl(cwd, &["--db", named, "show-feature", "wired"]);
+    let shown = forgectl(cwd, &["--db", named, "show-feature", "wired"]);
     assert_eq!(
         shown.status.code(),
         Some(0),
@@ -166,7 +166,7 @@ fn the_default_store_works_in_a_non_git_directory() {
         "the fixture must not be inside a repository of its own"
     );
 
-    let added = fctl(
+    let added = forgectl(
         &root,
         &[
             "add-feature",
@@ -190,7 +190,7 @@ fn the_default_store_works_in_a_non_git_directory() {
         stderr(&added)
     );
 
-    let shown = fctl(&root, &["show-feature", "unflagged"]);
+    let shown = forgectl(&root, &["show-feature", "unflagged"]);
     assert_eq!(
         shown.status.code(),
         Some(0),

@@ -32,9 +32,9 @@ use std::process::{Command, Stdio};
 /// forgectl command gets run: a `pre-commit`/`post-commit` hook, `git rebase
 /// -x`, `git bisect run`, `git filter-branch`, an agent driven from a
 /// `commit-msg` hook. Inheriting them turned `git -C <store> add` into an
-/// operation on the **code** repository: the reviewer ran one `fctl set-risk`
+/// operation on the **code** repository: the reviewer ran one `forgectl set-risk`
 /// with `GIT_DIR`/`GIT_INDEX_FILE` pointing at a code repo — exactly what a
-/// hook provides — and the code repo gained a commit named after an fctl
+/// hook provides — and the code repo gained a commit named after an forgectl
 /// command and was left holding a plan path it believed it tracked and could
 /// not find, while the plan store kept the write and never got the commit.
 /// Exit code 0, no diagnostic, and nothing in the plan store's own state
@@ -59,7 +59,7 @@ thread_local! {
     /// Two things about this are deliberate.
     ///
     /// It is compiled **unconditionally**, not behind `#[cfg(test)]`, because
-    /// the assertion it exists for lives in another crate: "`fctl status` makes
+    /// the assertion it exists for lives in another crate: "`forgectl status` makes
     /// zero git subprocess calls against the plan repo" is a claim about the
     /// `forgectl` binary, and forge-core is built *without* `cfg(test)` for
     /// that crate's test binary, so a test-only counter here would simply not
@@ -116,7 +116,7 @@ pub fn run_with_index(dir: &Path, index: Option<&Path>, args: &[&str]) -> GitOut
     // The pairing below resolves `dir` twice, so a relative one names two
     // different directories: the child lands in `./p` and git then tries to
     // change into `./p` from there. Every mutating command against a relative
-    // store died that way — `fctl --db ./p add-feature x` said "Added feature
+    // store died that way — `forgectl --db ./p add-feature x` said "Added feature
     // x" and then `fatal: cannot change to ./p` — and the store had looked
     // healthy until then because reads never spawn git. Absolutizing here
     // would paper over the one layer that still knows what the path was
@@ -280,7 +280,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The counter is the whole basis of "`fctl status` spawns nothing against
+    /// The counter is the whole basis of "`forgectl status` spawns nothing against
     /// the plan repo", and a counter that quietly stopped counting would make
     /// that assertion pass by saying nothing. So: it moves, once per call.
     #[test]
@@ -325,7 +325,7 @@ mod tests {
     /// `GIT_DIR` and friends override `-C`, so a forgectl mutation run from a
     /// `post-commit` hook, a `git rebase -x` or a `git bisect run` used to
     /// stage and commit the *plan store's* files into the **code**
-    /// repository — leaving that repo with a commit named after an fctl
+    /// repository — leaving that repo with a commit named after an forgectl
     /// command and a plan path it believed it tracked and could not find, and
     /// leaving the plan store's own change written but never committed. Exit
     /// code 0, no diagnostic.

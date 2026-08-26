@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "forgectl"
 path = "src/main.rs"
 
-[[bin]]
-name = "fctl"
-path = "src/bin/fctl.rs"
-
 [dependencies]
 forge-core = { path = "crates/core" }
 forge-git = { path = "crates/git" }

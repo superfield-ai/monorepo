@@ -1,7 +1,7 @@
 //! What a command did, and the exit code it owes its caller.
 //!
 //! Both binaries are driven by other programs far more often than by a human:
-//! `workctl` shells out to `fctl` across six subprocess boundaries, the
+//! `workctl` shells out to `forgectl` across six subprocess boundaries, the
 //! supervisor restarts a vendor loop on what it thinks it sees, and the
 //! Claude Code plugin's command files and hooks branch on what they get back.
 //! For all of those the exit status is the whole of the report — nobody parses
@@ -64,7 +64,7 @@
 //!   push reported on stdout: the merge, or the commit, already happened
 //!   locally and has to stay happened whatever the network did. `backup`
 //!   exits 1 for the same event, because pushing is the whole of its job and
-//!   `fctl backup` is itself the retry.
+//!   `forgectl backup` is itself the retry.
 //! - **`check-clean` and `tree-status` predate this table** and keep the codes
 //!   their callers already match on: 1 for a dirty trunk, 128 for "not
 //!   forge-managed". A dirty trunk is a refusal in spirit, but
@@ -107,11 +107,11 @@ pub const EXIT_NOT_APPLICABLE: i32 = 128;
 /// and a merge whose push failed returned `true`, so the two values did not
 /// even correlate with whether the command had worked.
 ///
-/// Modelled on [`crate::plan::SaveOutcome`] and on `fctl`'s own
+/// Modelled on [`crate::plan::SaveOutcome`] and on `forgectl`'s own
 /// `BackupReport`: an outcome value that carries its own exit code, computed
 /// where the facts are and rendered by whoever is holding it. Carrying the
 /// code rather than calling `std::process::exit` from inside a command arm is
-/// what lets `fctl shell` survive a refusal — an arm that exits takes the
+/// what lets `forgectl shell` survive a refusal — an arm that exits takes the
 /// interactive session down with it, and any mutation it had not yet saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "an outcome that is dropped is a save that never happens or a failure nobody hears about"]

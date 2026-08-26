@@ -1,6 +1,6 @@
-//! What `fctl ci` actually prints, and what it exits with.
+//! What `forgectl ci` actually prints, and what it exits with.
 //!
-//! Criterion 5 names a *command* — `fctl ci grep <pattern>` searches every
+//! Criterion 5 names a *command* — `forgectl ci grep <pattern>` searches every
 //! partition and reports run id, date and matching line — so the thing under
 //! test here is the command surface rather than the library beneath it. These
 //! run the **real binary**, the same reason `save_exit_codes.rs` does: an exit
@@ -29,13 +29,13 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> ci …` against a state directory this test owns.
+/// Run `forgectl --db <store> ci …` against a state directory this test owns.
 ///
 /// `XDG_CONFIG_HOME` is redirected too, so the operator's own `logs.*` keys —
 /// a retention window, a compression flag — cannot reach a command that
 /// deletes files.
-fn fctl(root: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(root: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -47,7 +47,7 @@ fn fctl(root: &Path, store: &Path, args: &[&str]) -> Output {
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .current_dir(root)
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn stdout(out: &Output) -> String {
@@ -55,7 +55,9 @@ fn stdout(out: &Output) -> String {
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("fctl must not die from a signal")
+    out.status
+        .code()
+        .expect("forgectl must not die from a signal")
 }
 
 /// One run's log, as the fixture needs to refer to it afterwards.
@@ -65,7 +67,7 @@ struct Seeded {
     line: String,
 }
 
-/// The log root `fctl` will resolve for `store`, and two days of runs in it:
+/// The log root `forgectl` will resolve for `store`, and two days of runs in it:
 /// one five days back, one today.
 ///
 /// Dated from the real clock rather than from a constant, because `ci prune`
@@ -117,9 +119,9 @@ fn partition_of(log_root: &Path, seeded: &Seeded) -> PathBuf {
         .join(format!("{:02}", day))
 }
 
-/// A store `fctl` will load: `add-feature` bootstraps it.
+/// A store `forgectl` will load: `add-feature` bootstraps it.
 fn seed_store(root: &Path, store: &Path) {
-    let out = fctl(
+    let out = forgectl(
         root,
         store,
         &["add-feature", "a", "a problem", "feature/a", "--risk", "3"],
@@ -134,7 +136,7 @@ fn ci_grep_reports_the_date_the_run_and_the_line() {
     seed_store(&root, &store);
     let (log_root, older, _newer) = seed_logs(&root, &store);
 
-    let out = fctl(&root, &store, &["ci", "grep", "panicked at plan"]);
+    let out = forgectl(&root, &store, &["ci", "grep", "panicked at plan"]);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
     let text = stdout(&out);
     assert!(
@@ -153,7 +155,7 @@ fn ci_grep_reports_the_date_the_run_and_the_line() {
 
     // Nothing found is a sentence, not an empty answer, and still exit 0 —
     // "this flake has not happened here" is a successful search.
-    let none = fctl(&root, &store, &["ci", "grep", "no such thing"]);
+    let none = forgectl(&root, &store, &["ci", "grep", "no such thing"]);
     assert_eq!(code(&none), 0);
     assert!(
         stdout(&none).contains(&format!(
@@ -184,7 +186,7 @@ fn ci_grep_still_answers_when_one_archive_cannot_be_read() {
     std::fs::remove_file(&plain).unwrap();
     std::fs::write(&archive, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
 
-    let out = fctl(&root, &store, &["ci", "grep", "good here"]);
+    let out = forgectl(&root, &store, &["ci", "grep", "good here"]);
     let text = stdout(&out);
     assert!(
         text.contains("all good here"),
@@ -225,7 +227,7 @@ fn ci_prune_previews_before_it_removes() {
     let today = partition_of(&log_root, &newer);
     assert!(old.is_dir() && today.is_dir());
 
-    let preview = fctl(&root, &store, &["ci", "prune", "--dry-run"]);
+    let preview = forgectl(&root, &store, &["ci", "prune", "--dry-run"]);
     assert_eq!(code(&preview), 0, "{}", stdout(&preview));
     assert!(
         stdout(&preview).contains(&format!("would remove {}", older.date)),
@@ -234,7 +236,7 @@ fn ci_prune_previews_before_it_removes() {
     );
     assert!(old.is_dir(), "a dry run deleted a partition");
 
-    let done = fctl(&root, &store, &["ci", "prune"]);
+    let done = forgectl(&root, &store, &["ci", "prune"]);
     assert_eq!(code(&done), 0, "{}", stdout(&done));
     assert!(
         stdout(&done).contains(&format!("removed {}", older.date)),
@@ -265,7 +267,7 @@ fn ci_prune_refuses_a_database_that_is_not_the_one_these_logs_belong_to() {
     )
     .unwrap();
 
-    let out = fctl(&root, &root.join("junk.plan"), &["ci", "prune"]);
+    let out = forgectl(&root, &root.join("junk.plan"), &["ci", "prune"]);
     let text = stdout(&out);
     assert!(
         text.contains("state/forgectl/junk/logs/ci"),

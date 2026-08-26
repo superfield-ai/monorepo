@@ -38,9 +38,9 @@ struct Cli {
 /// explicit `--db` always wins.
 ///
 /// The resolution itself lives in `forge_core::plan::resolve_plan_path` so
-/// that `fctl` and `workctl` cannot disagree about which ledger they are
+/// that `forgectl` and `workctl` cannot disagree about which ledger they are
 /// editing. It performs the same git-common-dir walk that used to live here,
-/// bare-repo anchor branch and all: `fctl ensure-worktree` checks features out
+/// bare-repo anchor branch and all: `forgectl ensure-worktree` checks features out
 /// into linked git worktrees whose cwd holds no store of its own, and
 /// resolving a bare relative default there used to load as an empty database
 /// and let the next mutating command silently fork a second, disconnected
@@ -476,7 +476,7 @@ enum Commands {
     ///
     /// A group rather than two flat commands because both halves address the
     /// same log root, and because §2 of the multimaster design names more of
-    /// them (`fctl ci log <run-id>`) than this ships.
+    /// them (`forgectl ci log <run-id>`) than this ships.
     Ci {
         #[command(subcommand)]
         command: CiCommands,
@@ -497,7 +497,7 @@ enum Commands {
     /// takes no feature id, reads no plan, and `run()` answers it *before* the
     /// plan store is loaded — so a machine holding none of this project's
     /// bookkeeping can be dispatched to over ssh with the step definition on
-    /// stdin — `ssh builder 'cd /srv/ctl && fctl ci-exec --sha <sha> --step -'
+    /// stdin — `ssh builder 'cd /srv/ctl && forgectl ci-exec --sha <sha> --step -'
     /// < step.yaml`. A fenced block is deliberately not used: clap renders this
     /// doc comment as `--help` text, where one would arrive as literal
     /// backticks on a single joined line.
@@ -809,7 +809,7 @@ enum Commands {
     ShowCapabilities,
 }
 
-/// The `fctl ci` group: what this node's CI logs hold, and what may leave.
+/// The `forgectl ci` group: what this node's CI logs hold, and what may leave.
 ///
 /// The first nested subcommand in the binary. `command_name` derives the
 /// printed name from the derived `Debug`, so a refusal would call either of
@@ -844,7 +844,7 @@ enum CiCommands {
     },
 }
 
-/// The `fctl node` group: this node's key, and what is built on it.
+/// The `forgectl node` group: this node's key, and what is built on it.
 #[derive(Subcommand, Debug)]
 enum NodeCommands {
     /// Generate this node's Ed25519 key if it does not have one, and print it.
@@ -1358,8 +1358,8 @@ fn check_capability(
     // `<node-id>/<agent-name>` (§7) and the name half can come from
     // `$FORGECTL_AGENT`, from a global `agent_name:`, or from this process's
     // generated nonce — this function is handed the resolved string and cannot
-    // tell those apart, so it does not claim to. `fctl show-capabilities`
-    // prints the same id, and `fctl node show` is where the layers are named.
+    // tell those apart, so it does not claim to. `forgectl show-capabilities`
+    // prints the same id, and `forgectl node show` is where the layers are named.
     let caller = match agent {
         Some(name) if !name.is_empty() => format!("agent '{}'", name),
         _ => "a caller that supplied no identity".to_string(),
@@ -1448,7 +1448,7 @@ fn provenance(
         // reader ends up pasting one apostrophe too many.
         Layer::PlanStore => format!(
             "{} '{}' came from plan.yaml in the plan store, which is deprecated. \
-             Move it into {} with: fctl {} {}",
+             Move it into {} with: forgectl {} {}",
             key.name,
             value,
             forge_core::config::PROJECT_CONFIG_NAME,
@@ -1483,7 +1483,7 @@ fn shell_quote(value: &str) -> String {
 /// configuration disagree about what the project is configured to do, and
 /// there is nothing sensible left to do with a database in that state. That
 /// argument was wrong about what it was ending. Both callers are dispatch
-/// arms, and inside `fctl shell` an arm that exits ends the *session* on the
+/// arms, and inside `forgectl shell` an arm that exits ends the *session* on the
 /// line that typed it: `set-ci-command` in a directory that is not a git
 /// working tree skipped every remaining line of the script and dropped
 /// whatever the session had changed and not yet saved — a much larger loss
@@ -1516,7 +1516,7 @@ where
     };
     let path = forge_core::config::update_project(&root, edit).map_err(|e| e.to_string())?;
     // The database is holding a configuration resolved *before* that write, and
-    // in `fctl shell` the next command reads it. Re-resolving is how the answer
+    // in `forgectl shell` the next command reads it. Re-resolving is how the answer
     // this process gives after a setter matches the answer the next process
     // would give — including the case where a `--trunk` on the command line
     // goes on out-voting the file that was just edited.
@@ -1554,14 +1554,14 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
     }
 }
 
-/// What `fctl backup` did: which branch it pushed, and how that went.
+/// What `forgectl backup` did: which branch it pushed, and how that went.
 ///
 /// Split out from the command arm the same way `TreeReport` is, and for the
 /// same reason: the arm used to end in `std::process::exit` on failure, which
 /// would have taken the test harness down with it, so the tests drive this
 /// instead and the arm is left with nothing but printing and the exit code.
 /// The arm hands the code back now rather than exiting — see
-/// [`edit_project_config`] for what an exiting arm does to an `fctl shell`
+/// [`edit_project_config`] for what an exiting arm does to an `forgectl shell`
 /// session — but the split is what lets a failed push be tested at all.
 struct BackupReport {
     branch: String,
@@ -1643,7 +1643,7 @@ fn backup(db: &Database, branch: Option<String>) -> BackupReport {
 /// other caller, and `run_shell` dispatches whatever the prompt parses. The
 /// rule those three broke is the one that makes this match safe to reach from
 /// anywhere: cover every [`Commands`] variant, and answer with a
-/// [`CommandOutcome`] rather than ending the process — because in `fctl shell`
+/// [`CommandOutcome`] rather than ending the process — because in `forgectl shell`
 /// ending the process ends the *session*, skipping every line after the one
 /// that was typed and dropping whatever it had changed and not yet saved.
 ///
@@ -1753,8 +1753,8 @@ fn execute_command(
                 println!(
                     "set-status now only accepts wontfix — every other status is derived \
                      automatically by sync-branch/sync-all, or set by merge-feature. To mark \
-                     this out of scope: fctl set-status {} wontfix. If the record is junk \
-                     rather than work you decided against, delete it instead: fctl \
+                     this out of scope: forgectl set-status {} wontfix. If the record is junk \
+                     rather than work you decided against, delete it instead: forgectl \
                      remove-feature {} — wontfix is a verdict, not a delete.",
                     id, id
                 );
@@ -2122,7 +2122,7 @@ fn execute_command(
                 );
             }
             if archived > 0 {
-                println!("({} archived — fctl archive-status)", archived);
+                println!("({} archived — forgectl archive-status)", archived);
             }
             CommandOutcome::ok()
         }
@@ -2509,7 +2509,7 @@ fn execute_command(
                 );
             }
             if archived > 0 {
-                println!("({} archived — fctl archive-status)", archived);
+                println!("({} archived — forgectl archive-status)", archived);
             }
             CommandOutcome::ok()
         }
@@ -2745,7 +2745,7 @@ fn execute_command(
             if archived > 0 {
                 println!(
                     "  {} of those are archived and are not read by this view \
-                     — fctl archive-status",
+                     — forgectl archive-status",
                     archived
                 );
             }
@@ -2772,7 +2772,7 @@ fn execute_command(
                 }
                 None => {
                     println!("NEXT");
-                    println!("  Nothing is ready. Run `fctl idle-work` to see what would unblock the plan.");
+                    println!("  Nothing is ready. Run `forgectl idle-work` to see what would unblock the plan.");
                 }
             }
 
@@ -2822,14 +2822,16 @@ fn execute_command(
 
             println!();
             println!("HOW TO WORK THIS");
-            println!("  1. fctl select-next --claim      pick and claim the next feature");
-            println!("     fctl claim <id>               ...or claim one you picked yourself; fctl release-claim <id> gives it back");
-            println!("  2. fctl show-feature <id>        read its criteria, test plan and handoff");
-            println!("  3. fctl ensure-worktree <id>     get a worktree on its branch");
+            println!("  1. forgectl select-next --claim      pick and claim the next feature");
+            println!("     forgectl claim <id>               ...or claim one you picked yourself; forgectl release-claim <id> gives it back");
+            println!(
+                "  2. forgectl show-feature <id>        read its criteria, test plan and handoff"
+            );
+            println!("  3. forgectl ensure-worktree <id>     get a worktree on its branch");
             println!("  4. ...implement, with tests...");
-            println!("  5. fctl sync-all <id>            record what git and CI actually say");
-            println!("  6. fctl check-merge-ready <id>   list anything still blocking");
-            println!("  7. fctl merge-feature <id>       merge (it pushes trunk itself)");
+            println!("  5. forgectl sync-all <id>            record what git and CI actually say");
+            println!("  6. forgectl check-merge-ready <id>   list anything still blocking");
+            println!("  7. forgectl merge-feature <id>       merge (it pushes trunk itself)");
             println!();
             println!("  A feature is done when its acceptance criteria are met and its test plan passes.");
             println!("  Status is derived from git and CI — never hand-set it; set-status takes only wontfix.");
@@ -3025,7 +3027,7 @@ fn execute_command(
                     groups,
                     index.len()
                 );
-                println!("  fctl archive-status --month <YYYY-MM> lists one month by id.");
+                println!("  forgectl archive-status --month <YYYY-MM> lists one month by id.");
             }
             println!();
             println!(
@@ -3040,7 +3042,7 @@ fn execute_command(
 
         Commands::Node { command } => run_node_command(db.config(), command),
 
-        // Reachable only from `fctl shell`, where a store is already open —
+        // Reachable only from `forgectl shell`, where a store is already open —
         // `run()` answers this command before the store is loaded, which is
         // where every other caller lands. It still reads nothing off `db` but
         // the node config, and the `--db` refusal above cannot fire here
@@ -3087,7 +3089,7 @@ fn execute_command(
             match serde_json::to_string_pretty(&envelope) {
                 Ok(json) => println!("{}", json),
                 Err(e) => {
-                    // `fctl export > backup.json` has already created the file
+                    // `forgectl export > backup.json` has already created the file
                     // by the time this runs, so the only thing separating a
                     // truncated export from a good one is this status.
                     eprintln!("Failed to export: {}", e);
@@ -3101,7 +3103,7 @@ fn execute_command(
             // Nothing off the command line reaches this: `run()` answers
             // `import` before the store is loaded, precisely because a store
             // this binary cannot read is the case `import` exists to recover.
-            // What reaches it is the word typed at an `fctl shell` prompt,
+            // What reaches it is the word typed at an `forgectl shell` prompt,
             // where the arm used to be
             // `unreachable!("import is handled by run()")` — a panic that
             // ended the session and everything in it that was not on disk yet.
@@ -3118,7 +3120,7 @@ fn execute_command(
                 );
                 println!(
                     "Name the file — `import <path>` — or leave the shell and run \
-                     `fctl import < backup.json`."
+                     `forgectl import < backup.json`."
                 );
                 return CommandOutcome::refused();
             };
@@ -3440,7 +3442,7 @@ fn execute_command(
                     ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
                 }
             }
-            println!("Capture them with: fctl capture <id> [-- <paths>]");
+            println!("Capture them with: forgectl capture <id> [-- <paths>]");
             // Still exit 1, and still exactly 1: this predates the outcome
             // table and `claude-plugin/forgectl/scripts/trunk-clean-check.sh`
             // matches the number. Renumbering a dirty trunk to the refusal
@@ -3564,7 +3566,7 @@ fn execute_command(
                     // releasing. Guessing which it is from a bare refusal is
                     // what sent the operator to the sidecar with an editor.
                     println!(
-                        "Refusing to claim it for {}. Wait for the lease to lapse, or have {} run `fctl release-claim {}`.",
+                        "Refusing to claim it for {}. Wait for the lease to lapse, or have {} run `forgectl release-claim {}`.",
                         caller, by, id
                     );
                     // Both sides generated their own name: this is the shape a
@@ -3732,7 +3734,7 @@ fn execute_command(
             if let Some(dirt) = trunk_dirt(db) {
                 if !dirt.is_empty() {
                     println!(
-                        "Trunk: {} uncommitted path(s) — fctl check-clean",
+                        "Trunk: {} uncommitted path(s) — forgectl check-clean",
                         dirt.len()
                     );
                 }
@@ -3827,7 +3829,7 @@ fn execute_command(
                         println!("no 'origin' remote — merge stayed local")
                     }
                     forge_git::PushOutcome::Failed(err) => println!(
-                        "push failed — local merge is intact; retry with fctl backup: {}",
+                        "push failed — local merge is intact; retry with forgectl backup: {}",
                         err
                     ),
                     // Unreachable through a config file, which validates
@@ -3852,7 +3854,7 @@ fn execute_command(
                 // it: the only reason to run this command is to learn whether
                 // the push landed, and a caller that has to parse stdout to
                 // find out is a caller that will miss it. It is handed back
-                // rather than exited on, so the same refusal inside `fctl
+                // rather than exited on, so the same refusal inside `forgectl
                 // shell` ends the command instead of the session.
                 eprintln!("{}", report.message());
                 CommandOutcome::with_code(report.exit_code())
@@ -4100,7 +4102,7 @@ fn execute_command(
                 // `merge-feature` gives: the commit already exists on the
                 // branch, and that has to stay true whatever the network did.
                 // `capture` is asked to get the work off the trunk and onto a
-                // branch; pushing it is the part `fctl backup` is the retry
+                // branch; pushing it is the part `forgectl backup` is the retry
                 // for, and backup is the command that exits 1 when a push is
                 // the whole of the job.
                 if forge_git::git_push(&branch) {
@@ -4498,7 +4500,7 @@ fn execute_command(
                 {
                     Ok(path) => path,
                     // Reported and handed back, never exited on: this arm is
-                    // reached from the `fctl shell` prompt as well as from the
+                    // reached from the `forgectl shell` prompt as well as from the
                     // command line, and see [`edit_project_config`] for what
                     // exiting from here used to do to a session.
                     Err(e) => {
@@ -4688,7 +4690,7 @@ fn tree_report(db: &Database) -> TreeReport {
 /// Render a report in whichever form was asked for, and hand back the answer.
 ///
 /// This used to be `-> !` and end in `std::process::exit`, which is the one
-/// thing a command arm must not do: inside `fctl shell` it took the session
+/// thing a command arm must not do: inside `forgectl shell` it took the session
 /// down with it, so a `tree-status` typed mid-session ended the shell, skipped
 /// every line after it, and reported its own verdict as the session's — over
 /// the top of an earlier save that had failed and was the only thing the
@@ -4750,7 +4752,7 @@ fn print_tree_report(report: &TreeReport, porcelain: bool, json: bool) -> Comman
                 ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
             }
         }
-        println!("Capture them with: fctl capture <id> [-- <paths>]");
+        println!("Capture them with: forgectl capture <id> [-- <paths>]");
     }
     CommandOutcome::with_code(report.exit_code())
 }
@@ -4810,8 +4812,8 @@ fn refuse_on_dirty_trunk(db: &Database, allow_dirty: bool, what: &str) -> bool {
     eprintln!(
         "  Starting work on a dirty base strands those edits where no branch will carry them."
     );
-    eprintln!("  Capture them first:  fctl capture <id>");
-    eprintln!("  Or override:         fctl {} --allow-dirty", what);
+    eprintln!("  Capture them first:  forgectl capture <id>");
+    eprintln!("  Or override:         forgectl {} --allow-dirty", what);
     true
 }
 
@@ -4874,7 +4876,7 @@ fn month_label(at: u64) -> String {
     schema::month_label(schema::utc_year_month(at))
 }
 
-/// What `fctl ci grep` prints, a line at a time.
+/// What `forgectl ci grep` prints, a line at a time.
 ///
 /// Pure, and separate from the arm that prints it, so the format criterion 5
 /// names — run id, date, matching line — is covered by a test rather than by
@@ -4936,7 +4938,7 @@ fn grep_json(root: &Path, pattern: &str, report: &forge_ci::log::GrepReport) -> 
     })
 }
 
-/// Answer `fctl node init` and `fctl node show`.
+/// Answer `forgectl node init` and `forgectl node show`.
 ///
 /// Takes the resolved configuration rather than the `Database` because none of
 /// this is in the plan: `node_key_path`, `node_label` and `agent_name` are
@@ -4978,29 +4980,31 @@ fn run_node_command(config: &forge_core::config::Config, command: NodeCommands) 
             }
         },
 
-        NodeCommands::Show => match node::load(&key_path) {
-            Ok(Some(identity)) => {
-                print_node_identity(config, &identity);
-                CommandOutcome::ok()
-            }
-            // Not a refusal either, and this is criterion 4's shape: having no
-            // node key is the ordinary state of single-player, so the command
-            // that reports it answers rather than complains.
-            Ok(None) => {
-                println!("This node has no key at {}.", key_path.display());
-                println!(
-                    "Nothing needs one: claims, selection and merges work without it, and an \
+        NodeCommands::Show => {
+            match node::load(&key_path) {
+                Ok(Some(identity)) => {
+                    print_node_identity(config, &identity);
+                    CommandOutcome::ok()
+                }
+                // Not a refusal either, and this is criterion 4's shape: having no
+                // node key is the ordinary state of single-player, so the command
+                // that reports it answers rather than complains.
+                Ok(None) => {
+                    println!("This node has no key at {}.", key_path.display());
+                    println!(
+                        "Nothing needs one: claims, selection and merges work without it, and an \
                      unnamed caller gets a per-process agent name rather than a shared one."
-                );
-                println!("Run `fctl node init` to make one, before there is a peer to name it to.");
-                print_caller_line(config);
-                CommandOutcome::ok()
+                    );
+                    println!("Run `forgectl node init` to make one, before there is a peer to name it to.");
+                    print_caller_line(config);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    eprintln!("Error: {}", why);
+                    CommandOutcome::failed()
+                }
             }
-            Err(why) => {
-                eprintln!("Error: {}", why);
-                CommandOutcome::failed()
-            }
-        },
+        }
     }
 }
 
@@ -5058,7 +5062,7 @@ fn print_caller_line(config: &forge_core::config::Config) {
     println!("  name half:  {} \u{2014} {}", caller.name, caller.origin());
 }
 
-/// Everything `fctl ci-exec` needs, off the command line and the node's own
+/// Everything `forgectl ci-exec` needs, off the command line and the node's own
 /// config — and nothing off the plan.
 ///
 /// A struct rather than nine arguments because the whole point of the command
@@ -5107,7 +5111,7 @@ fn run_ci_exec(
         eprintln!(
             "ci-exec takes no --db: it is given a sha, a step and an image, and reads no plan. \
              Drop the flag; if you meant to record the result against a feature, that is \
-             `fctl run-ci <id>`."
+             `forgectl run-ci <id>`."
         );
         return CommandOutcome::refused();
     }
@@ -5238,7 +5242,7 @@ fn run_ci_exec(
     }
 }
 
-/// The `fctl ci` group. Never returns a dirty outcome from either arm: neither
+/// The `forgectl ci` group. Never returns a dirty outcome from either arm: neither
 /// touches the plan, so there is nothing for the caller to save.
 fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcome {
     let root = forge_ci::log::log_root(db.config());
@@ -5540,14 +5544,14 @@ fn worktree_claim_note(db: &Database, feature_id: &str, now: u64) -> String {
     };
     if f.status.is_done() {
         return format!(
-            "{} \u{2014} finished; leftover worktree, fctl cleanup-worktrees",
+            "{} \u{2014} finished; leftover worktree, forgectl cleanup-worktrees",
             f.status
         );
     }
     match claim_line(&claim_state(f, now)) {
         Some(line) => line,
         None => format!(
-            "UNCLAIMED \u{2014} nobody holds it; fctl claim {}",
+            "UNCLAIMED \u{2014} nobody holds it; forgectl claim {}",
             feature_id
         ),
     }
@@ -5802,9 +5806,9 @@ fn arg_value_name(arg: &clap::Arg) -> String {
 /// Run the interactive shell, and hand back the exit code the process owes.
 ///
 /// **Why a shell has an exit code at all.** It reads commands from stdin, and
-/// stdin is not always a human: `fctl shell < script` is a caller that checks
+/// stdin is not always a human: `forgectl shell < script` is a caller that checks
 /// status like any other, and it is the one shape in which a *series* of
-/// mutations can be lost. A single mutating `fctl` invocation now exits
+/// mutations can be lost. A single mutating `forgectl` invocation now exits
 /// non-zero the moment its save fails, but the shell must not — the session
 /// keeps a `Database` in memory, and killing it on a refusal would throw away
 /// every earlier mutation that did land alongside the one that did not. So the
@@ -5824,7 +5828,7 @@ fn run_shell(
     agent: Option<&str>,
 ) -> i32 {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
-    // Every line is re-parsed as a fresh argv, so a `--trunk` given to `fctl
+    // Every line is re-parsed as a fresh argv, so a `--trunk` given to `forgectl
     // --trunk x shell` has to be handed back in or the REPL silently drops it
     // after the first command. Only the flag layer is re-injected: the file and
     // environment layers are resolved again by nobody here, because the loop
@@ -5949,7 +5953,8 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
         .get("schema_version")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| {
-            "no `schema_version` field — this doesn't look like `fctl export` output.".to_string()
+            "no `schema_version` field — this doesn't look like `forgectl export` output."
+                .to_string()
         })? as u32;
 
     // A version mismatch is not refused outright: an export taken on the
@@ -5961,7 +5966,7 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
     // deserialization below; the caller is told the version differed either
     // way, since that is worth knowing even on success.
     let db_value = envelope.get("db").cloned().ok_or_else(|| {
-        "no `db` field — this doesn't look like `fctl export` output.".to_string()
+        "no `db` field — this doesn't look like `forgectl export` output.".to_string()
     })?;
     let db: Database = serde_json::from_value(db_value).map_err(|e| {
         if version != SCHEMA_VERSION {
@@ -5997,7 +6002,7 @@ fn import_database(db_path: &Path, raw: &str, force: bool) -> Result<(usize, usi
 ///
 /// Split out of [`run_import`] so that the same work is reachable from
 /// `execute_command` too. `run_import` exits on failure, which is right for a
-/// one-shot invocation and fatal inside `fctl shell` — every mutation the
+/// one-shot invocation and fatal inside `forgectl shell` — every mutation the
 /// session had not saved yet would go with the process.
 fn import_from(db_path: &Path, source: Option<&Path>, force: bool) -> Result<String, String> {
     let raw = match source {
@@ -6041,8 +6046,8 @@ fn run_import(db_path: &Path, source: Option<&Path>, force: bool) {
 
 /// Parse argv and run one command (or the interactive shell).
 ///
-/// Both the `forgectl` binary and its `fctl` alias are thin wrappers around
-/// this, so the CLI has a single implementation and its tests build once.
+/// `src/main.rs` is a thin wrapper around this, so the CLI has a single
+/// implementation and its tests build once.
 pub fn run() {
     // Before anything else, and on stderr: several consumers parse this
     // binary's stdout (the plugin's Stop hook, `export` redirected to a file,
@@ -7256,7 +7261,9 @@ mod tests {
         }
 
         for kind in FeatureKind::ALL {
-            match Cli::try_parse_from(["fctl", "set-kind", "a", kind.as_str()]).map(|c| c.command) {
+            match Cli::try_parse_from(["forgectl", "set-kind", "a", kind.as_str()])
+                .map(|c| c.command)
+            {
                 Ok(Commands::SetKind { kind: parsed, .. }) => assert_eq!(parsed, kind),
                 other => panic!(
                     "set-kind rejected {}: {:?}",
@@ -7462,7 +7469,7 @@ mod tests {
         assert_eq!(
             provenance(&TRUNK_KEY, "master", Layer::PlanStore, &config),
             "trunk 'master' came from plan.yaml in the plan store, which is deprecated. \
-             Move it into .forgectl.yaml with: fctl set-default-branch master"
+             Move it into .forgectl.yaml with: forgectl set-default-branch master"
         );
         assert!(provenance(
             &CI_COMMAND_KEY,
@@ -7470,7 +7477,7 @@ mod tests {
             Layer::PlanStore,
             &config
         )
-        .ends_with("with: fctl set-ci-command 'cargo test --workspace'"));
+        .ends_with("with: forgectl set-ci-command 'cargo test --workspace'"));
     }
 
     #[test]
@@ -7981,7 +7988,7 @@ mod tests {
 
     /// The same string, withheld from finished work. `claim` refuses a merged
     /// or wontfix feature with exit 6, so a row reading
-    /// `UNCLAIMED — nobody holds it; fctl claim <id>` would be advice this
+    /// `UNCLAIMED — nobody holds it; forgectl claim <id>` would be advice this
     /// binary rejects — and a worktree left behind by a merge is the ordinary
     /// case, not a corner, which is why `cleanup-worktrees` exists.
     #[test]
@@ -8000,7 +8007,7 @@ mod tests {
                 note
             );
             assert!(
-                !note.contains("fctl claim"),
+                !note.contains("forgectl claim"),
                 "the row advises a command that refuses {}: {}",
                 status,
                 note
@@ -8184,7 +8191,7 @@ mod tests {
     fn select_next_claim_flag_end_to_end() {
         let mut db = Database::new();
         db.add_feature(make_feature("a"));
-        let cli = Cli::try_parse_from(["fctl", "select-next", "--claim"]).expect("parse");
+        let cli = Cli::try_parse_from(["forgectl", "select-next", "--claim"]).expect("parse");
         match &cli.command {
             Commands::SelectNext { claim, .. } => assert!(*claim),
             other => panic!("wrong command: {}", command_name(other)),
@@ -8265,7 +8272,7 @@ mod tests {
         f.bumped_now = true;
         db.add_feature(f);
 
-        let cli = Cli::try_parse_from(["fctl", "claim", "a"]).expect("parse");
+        let cli = Cli::try_parse_from(["forgectl", "claim", "a"]).expect("parse");
         let taken = execute_command(&mut db, cli.command, Some(w1.as_str()), 1_000);
         assert!(
             taken.is_dirty(),
@@ -8580,7 +8587,7 @@ mod tests {
         }
     }
 
-    /// A log root a test built, with two runs in it, so the `fctl ci` arms are
+    /// A log root a test built, with two runs in it, so the `forgectl ci` arms are
     /// exercised against something real rather than against an empty
     /// directory.
     fn ci_log_fixture(name: &str) -> (PathBuf, PathBuf) {
@@ -8987,7 +8994,7 @@ mod tests {
 
     /// The reported case, on all three surfaces at once.
     ///
-    /// `fctl group-add-feature e1-foundations <id>` succeeds with no
+    /// `forgectl group-add-feature e1-foundations <id>` succeeds with no
     /// `FORGECTL_CAPS` set and `bump-now` in the same posture is refused. The
     /// footer used to say the opposite about the first of those, so it is
     /// asserted here against the same default grant the gate is asked about,
@@ -9182,7 +9189,7 @@ mod tests {
         let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|c| c.command);
 
         match parse(&[
-            "fctl",
+            "forgectl",
             "set-criteria",
             "f",
             "--criterion",
@@ -9198,7 +9205,7 @@ mod tests {
         }
 
         match parse(&[
-            "fctl",
+            "forgectl",
             "set-test-plan",
             "f",
             "--step",
@@ -9214,7 +9221,7 @@ mod tests {
         }
 
         match parse(&[
-            "fctl",
+            "forgectl",
             "set-handoff",
             "f",
             "--dry-run prints and mutates nothing",
@@ -9228,7 +9235,7 @@ mod tests {
             ),
         }
 
-        match parse(&["fctl", "set-problem", "f", "--force is never used here"]) {
+        match parse(&["forgectl", "set-problem", "f", "--force is never used here"]) {
             Ok(Commands::SetProblem { problem, .. }) => {
                 assert_eq!(problem, "--force is never used here")
             }
@@ -9239,7 +9246,7 @@ mod tests {
         }
 
         match parse(&[
-            "fctl",
+            "forgectl",
             "add-feature",
             "f",
             "--push is unsupported today",
@@ -9255,7 +9262,7 @@ mod tests {
         }
 
         match parse(&[
-            "fctl",
+            "forgectl",
             "add-group",
             "g",
             "--name",
@@ -9280,7 +9287,7 @@ mod tests {
     #[test]
     fn hyphen_values_do_not_swallow_following_options() {
         let cli = Cli::try_parse_from([
-            "fctl",
+            "forgectl",
             "--db",
             "/tmp/x.db",
             "set-criteria",
@@ -9466,7 +9473,7 @@ mod tests {
     #[test]
     fn porcelain_and_json_conflict() {
         use clap::Parser;
-        let err = Cli::try_parse_from(["fctl", "tree-status", "--porcelain", "--json"]);
+        let err = Cli::try_parse_from(["forgectl", "tree-status", "--porcelain", "--json"]);
         assert!(err.is_err(), "clap accepted both flags");
     }
 
@@ -9475,9 +9482,9 @@ mod tests {
     fn tree_status_flags_parse_individually() {
         use clap::Parser;
         for args in [
-            vec!["fctl", "tree-status"],
-            vec!["fctl", "tree-status", "--porcelain"],
-            vec!["fctl", "tree-status", "--json"],
+            vec!["forgectl", "tree-status"],
+            vec!["forgectl", "tree-status", "--porcelain"],
+            vec!["forgectl", "tree-status", "--json"],
         ] {
             assert!(Cli::try_parse_from(&args).is_ok(), "{:?} rejected", args);
         }
@@ -9771,7 +9778,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// The failure this fix targets: `fctl ensure-worktree` checks a feature
+    /// The failure this fix targets: `forgectl ensure-worktree` checks a feature
     /// out into a linked worktree that has no store of its own, so resolving
     /// the default there must still land on the main checkout's store rather
     /// than forking a new, empty one.
@@ -10142,7 +10149,7 @@ mod tests {
         assert!(db.groups.is_empty());
     }
 
-    /// `fctl status` reads. It must not run a single git process against the
+    /// `forgectl status` reads. It must not run a single git process against the
     /// plan repo — no fetch, no log, no rev-parse — because it is on the hot
     /// path of every prompt and every hook, and because a read that shells out
     /// to the plan repo is a read that can fail for reasons that have nothing

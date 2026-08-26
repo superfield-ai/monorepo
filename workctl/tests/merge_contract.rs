@@ -13,23 +13,23 @@
 //!
 //! Unlike `e2e_opencode.rs` this needs no Docker, no agent image and no
 //! network, so it is **not** `#[ignore]`d and runs in `cargo test
-//! --workspace` — which is also what builds the `fctl` binary it drives.
+//! --workspace` — which is also what builds the `forgectl` binary it drives.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// `fctl` belongs to another package, so `CARGO_BIN_EXE` does not cover it.
+/// `forgectl` belongs to another package, so `CARGO_BIN_EXE` does not cover it.
 /// It sits beside this test binary in the target directory.
-fn fctl() -> PathBuf {
+fn forgectl() -> PathBuf {
     let mut dir = std::env::current_exe().expect("test exe path");
     dir.pop();
     if dir.ends_with("deps") {
         dir.pop();
     }
-    let path = dir.join("fctl");
+    let path = dir.join("forgectl");
     assert!(
         path.exists(),
-        "fctl not found at {} — build the workspace first",
+        "forgectl not found at {} — build the workspace first",
         path.display()
     );
     path
@@ -49,13 +49,13 @@ fn scratch(name: &str) -> PathBuf {
 /// Exactly the argv `workctl::merge_feature` builds, so what this measures is
 /// what the harness will actually see.
 fn merge_feature(store: &Path, feature_id: &str) -> Output {
-    Command::new(fctl())
+    Command::new(forgectl())
         .args(["merge-feature", feature_id, "--db"])
         .arg(store)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 /// The harness's own test for "did it merge?", copied here so the two cannot
@@ -66,10 +66,10 @@ fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
         .any(|line| line.starts_with("Merged ") && line.contains(feature_id))
 }
 
-/// Run `fctl --db <store> <args…>` from `dir`, so the git-facing commands see
+/// Run `forgectl --db <store> <args…>` from `dir`, so the git-facing commands see
 /// the repository this test built rather than the one it is running inside.
-fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(fctl())
+fn forgectl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(forgectl())
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -77,7 +77,7 @@ fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -132,7 +132,7 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
         vec!["set-ci", "auth", "--green", "true", "--executed", "1"],
         vec!["set-review", "auth", "pass"],
     ] {
-        let out = fctl_in(&repo, &store, &args);
+        let out = forgectl_in(&repo, &store, &args);
         assert!(
             out.status.success(),
             "{:?} failed:\n{}",
@@ -141,7 +141,7 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
         );
     }
 
-    let ready = fctl_in(&repo, &store, &["check-merge-ready", "auth"]);
+    let ready = forgectl_in(&repo, &store, &["check-merge-ready", "auth"]);
     assert!(
         String::from_utf8_lossy(&ready.stdout).contains("READY"),
         "the fixture has to actually be mergeable:\n{}",
@@ -149,7 +149,7 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
     );
 
     // Exactly the argv `workctl::merge_feature` builds.
-    let out = fctl_in(&repo, &store, &["merge-feature", "auth"]);
+    let out = forgectl_in(&repo, &store, &["merge-feature", "auth"]);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
         out.status.success(),
@@ -172,14 +172,14 @@ fn the_forge_refuses_a_feature_that_is_not_ready_in_a_way_the_harness_can_see() 
     let root = scratch("not-ready");
     let store = root.join("proj.plan");
 
-    let added = Command::new(fctl())
+    let added = Command::new(forgectl())
         .arg("--db")
         .arg(&store)
         .args(["add-feature", "auth", "users cannot log in", "feature/auth"])
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert!(
         added.status.success(),
         "stderr:\n{}",
@@ -211,14 +211,14 @@ fn the_forge_refuses_a_feature_that_is_not_ready_in_a_way_the_harness_can_see() 
     );
 
     // The feature is still there, unmerged, and the plan says so.
-    let asked = Command::new(fctl())
+    let asked = Command::new(forgectl())
         .arg("--db")
         .arg(&store)
         .args(["check-merge-ready", "auth"])
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert!(
         String::from_utf8_lossy(&asked.stdout).contains("NOT ready"),
         "the refusal must not have changed anything"

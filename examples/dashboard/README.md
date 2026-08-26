@@ -20,8 +20,8 @@ negotiate a schema version, or pin a client library that has to be upgraded in
 lockstep with the tool. It runs two commands and reads what comes back:
 
 ```
-fctl export      → JSON on stdout: every feature and group, fully specced
-fctl show-plan   → text on stdout: readiness, pick order, what is blocked
+forgectl export      → JSON on stdout: every feature and group, fully specced
+forgectl show-plan   → text on stdout: readiness, pick order, what is blocked
 ```
 
 That is the whole integration surface. It works because forgectl keeps its
@@ -55,12 +55,12 @@ Roughly what produced this directory, if you want to reproduce or fork it:
 
 > Build a live web dashboard for my forgectl plan, as a Bun script in
 > `examples/dashboard` with no npm dependencies. Every five seconds run
-> `fctl export` (structured JSON of every feature and group) and
-> `fctl show-plan` (the readiness verdict and pick order — note its version
+> `forgectl export` (structured JSON of every feature and group) and
+> `forgectl show-plan` (the readiness verdict and pick order — note its version
 > banner goes to stderr, and the trunk line has both a `(clean)` and an
 > `— <what is dirty>` form), merge them into one snapshot, and push it to the
 > browser over SSE only when the plan actually changed, so an idle dashboard is
-> free. Resolve the binary as `$FORGECTL_BIN`, then `target/release/fctl`, then
+> free. Resolve the binary as `$FORGECTL_BIN`, then `target/release/forgectl`, then
 > `PATH` — never `target/debug`. The page must render everything from that
 > payload with nothing baked into the markup: headline counts, one tick per
 > feature clustered by group, the next feature to pick up with its acceptance
@@ -133,7 +133,7 @@ Labels refresh every second, so "3 min ago" stays true between patches.
 field on a feature, so the time has to be recovered from git:
 
 - the **plan repo**, where every mutating command is exactly one commit, so
-  `fctl merge-feature <id>` carries the moment the tool recorded the merge;
+  `forgectl merge-feature <id>` carries the moment the tool recorded the merge;
 - the **code repo**, where a feature's `merge_commit` has a commit date.
 
 The plan repo is authoritative but only reaches back to the file-store
@@ -144,7 +144,7 @@ ago" is worse than an honest gap, and the gap closes on its own as new work
 lands under the file store.
 
 The plan repo is located by the convention in `AGENTS.md` (`<repo>.plan`
-alongside the code repo) since nothing in `fctl` prints it; `PLAN_REPO`
+alongside the code repo) since nothing in `forgectl` prints it; `PLAN_REPO`
 overrides, and a missing plan repo degrades to `merge_commit` alone.
 
 ## The state code
@@ -181,7 +181,7 @@ rather than 7. The nine are all `Proposed` with zero criteria.
 One of them is worth calling out because it contradicts the tool: `capture-work`
 appears in `show-plan`'s **ready** list, but has no criteria and no test plan.
 It is also the head of a chain — `trunk-guard` and `plugin-trunk-hygiene` depend
-on it, and the whole `fctl-defects` group sits behind its group. So the single
+on it, and the whole `forgectl-defects` group sits behind its group. So the single
 highest-leverage human action on this plan is to spec it, and a dashboard that
 called it "ready" because the tool did would have hidden that.
 
@@ -193,9 +193,9 @@ The features listing opens filtered to whatever is **in progress**; with nothing
 progress it opens on what an agent could **start right now**, and only shows
 everything when the plan has neither. Picking a filter by hand overrides that
 for the session. There is no separate "ready" table — the one thing it carried that the listing
-did not was `fctl`'s pick order, which is now a `#n` badge on the row.
+did not was `forgectl`'s pick order, which is now a `#n` badge on the row.
 
-**What is in flight, not what is "next".** `fctl show-plan` names a single NEXT,
+**What is in flight, not what is "next".** `forgectl show-plan` names a single NEXT,
 which reads as "one thing is up next" on a plan where five workers are already
 running — and on this plan its pick is itself already claimed. So the panel above the dependency graph lists everything actually in progress —
 one full-width row each, labelled with its claimant — and falls back to a single
@@ -279,9 +279,8 @@ human (failed, or stale), no colour for a branch never run.
 | `FORGECTL_BIN` | — | override the binary |
 
 Binary resolution follows the order in `AGENTS.md`: `$FORGECTL_BIN`, then
-`target/release/fctl`, then `fctl` on `PATH`, then `forgectl`. Never
-`target/debug` — a half-built debug binary would take the dashboard down with
-the workflow.
+`target/release/forgectl`, then `forgectl` on `PATH`. Never `target/debug` — a
+half-built debug binary would take the dashboard down with the workflow.
 
 ## Notes
 

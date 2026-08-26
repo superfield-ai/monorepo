@@ -9,8 +9,8 @@
 //!
 //! # Concurrency: what a save guarantees, and exactly what it does not
 //!
-//! Several `fctl` and `workctl` processes write one store at the same time as
-//! a matter of course — `workctl loop` drives a handful of `fctl` children,
+//! Several `forgectl` and `workctl` processes write one store at the same time as
+//! a matter of course — `workctl loop` drives a handful of `forgectl` children,
 //! agents run in parallel worktrees, and a sync fans out — so this is not a
 //! corner case to be waved at. Two things answer it, and they answer different
 //! halves.
@@ -24,7 +24,7 @@
 //!
 //! That lock is **advisory**, and everything below is why the guards it sits
 //! on top of are still here rather than retired by it. `flock` excludes the
-//! processes that ask for it, which is every build of `fctl` and `workctl`
+//! processes that ask for it, which is every build of `forgectl` and `workctl`
 //! carrying this code — and *nothing else*. The checkout is a directory a
 //! human stands in: an editor writing `features/x.yaml`, a `git -C <store>
 //! commit` typed by hand, and an older forgectl still on the machine are all
@@ -55,7 +55,7 @@
 //!    stamp, and it is also what keeps a save from writing over a human's
 //!    uncommitted edit in the checkout.
 //! 2. **Plan files, at write time.** The check above is a check-then-act on
-//!    its own: three concurrent `fctl set-handoff x` processes measured out as
+//!    its own: three concurrent `forgectl set-handoff x` processes measured out as
 //!    two clean successes, two commits, two different values for one field and
 //!    not a word to anybody. So [`still_as_inspected`] re-asks the same
 //!    question immediately before each `rename`, with the temporary already
@@ -138,7 +138,7 @@
 //! probable, and a save that would have been refused for losing a race is
 //! simply delayed until it can win one. What the lock cannot do anything about
 //! is the writer that never asked for it. A human's editor, a hand-typed `git
-//! -C <store> commit`, and an older `fctl` on the same machine still land in
+//! -C <store> commit`, and an older `forgectl` on the same machine still land in
 //! that window, and against them the answer is the one it always was: guard 2
 //! refuses rather than overwrites, guard 3 lets the branch arbitrate, and
 //! guard 4 reads back what it published. The bound is unchanged for them — a
@@ -186,7 +186,7 @@ const BOOTSTRAP_SUBJECT: &str = "plan store created by forgectl";
 ///
 /// The distinction is not cosmetic. `load` on a store whose checkout is not
 /// there returns an *empty* `Database` — that is the long-standing contract
-/// that keeps `fctl tree-status` from creating a store in an unrelated repo.
+/// that keeps `forgectl tree-status` from creating a store in an unrelated repo.
 /// So when a bootstrap discovers that the plan branch was there all along and
 /// only the checkout had gone missing, the database the caller is holding was
 /// read from nothing while the real ledger sat on the branch. Saying which of
@@ -208,7 +208,7 @@ pub enum Bootstrapped {
 ///
 /// Called by the first **mutating** save against a path that is not already a
 /// live plan checkout. A read-only invocation never lands here: `load` on a
-/// missing store returns an empty `Database` and creates nothing, so `fctl
+/// missing store returns an empty `Database` and creates nothing, so `forgectl
 /// show-plan` in an unrelated repo cannot leave a plan store behind.
 ///
 /// **This function is idempotent and it never writes over a ref that already
@@ -354,7 +354,7 @@ fn is_live_checkout(store: &Path) -> bool {
 /// something.
 ///
 /// Raised before the first byte is written, which is the entire point. The
-/// case that made it necessary: `mkdir foo.plan && fctl --db foo.plan import
+/// case that made it necessary: `mkdir foo.plan && forgectl --db foo.plan import
 /// ledger.json` used to pass every guard, render and write `plan.yaml` plus
 /// every feature, group and archived file, and only then die at `git add -A`
 /// with "not a git repository" — leaving a directory full of plan files that
@@ -388,7 +388,7 @@ fn refuse_an_occupied_store_path(store: &Path) -> Result<(), String> {
 /// the duplication buys one specific thing. `lock::hold` creates
 /// `<store>.write-lock` before anything has decided whether the store may be
 /// written at all — it has to, because the bootstrap that decides is one of
-/// the things the lock covers — so a `fctl --db ~/photos add-feature x` that
+/// the things the lock covers — so a `forgectl --db ~/photos add-feature x` that
 /// is correctly refused for pointing at somebody else's directory used to
 /// leave `~/photos.write-lock` behind in their home directory. Nothing ever
 /// cleaned that up, and it could not safely be cleaned up afterwards either:
@@ -421,7 +421,7 @@ fn decline_before_locking(store: &Path) -> Result<(), String> {
 ///
 /// This exists so a *caller* can tell the difference, which before it existed
 /// nobody could: every failure `save` has ever had went out as one
-/// `Err(String)` that `fctl` printed to stderr before exiting 0. A refused
+/// `Err(String)` that `forgectl` printed to stderr before exiting 0. A refused
 /// mutation and an applied one were the same event to the plugin's
 /// `/forgectl:*` commands, to `workctl`'s six subprocess hand-offs and to the
 /// supervisor's restart logic, and the mutation itself existed only in the
@@ -473,7 +473,7 @@ pub enum SaveOutcome {
 /// the command. Nothing is wrong with the store, nothing was written over, and
 /// running the same command again is the whole fix.
 ///
-/// **Why 4 and 5, and not 1.** The codes `fctl` already uses mean specific
+/// **Why 4 and 5, and not 1.** The codes `forgectl` already uses mean specific
 /// things and none of them is free. `1` is `tree-status`'s *dirty trunk* —
 /// `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches it exactly
 /// and blocks the session on it — as well as the import and load failures.
@@ -484,7 +484,7 @@ pub enum SaveOutcome {
 /// work", which is the kind of collision that turns an exit code back into no
 /// information at all.
 ///
-/// They live in `forge-core` rather than in either binary because `fctl` and
+/// They live in `forge-core` rather than in either binary because `forgectl` and
 /// `workctl` both have to mean the same thing by them: the two hand each other
 /// `--db` across six subprocess boundaries, and a caller that learned to retry
 /// on 4 from one of them must not get "capability refused" from the other.
@@ -608,7 +608,7 @@ pub struct StoreState {
     /// belongs in the archive", which is equally true of one imported from a
     /// JSON envelope with a full body, while this says "this file is not this
     /// save's to write". Only the second may be withheld from the projection,
-    /// and conflating them would have `fctl import` write empty files over
+    /// and conflating them would have `forgectl import` write empty files over
     /// history.
     pub dormant: Dormancy,
     /// The dates the last successful [`save`] filed things under.
@@ -697,7 +697,7 @@ impl StoreState {
 /// `Database::load` is a delegation to this, and the contract it has always
 /// had is the first line of it: a store that does not exist is an empty
 /// `Database` and nothing is created. A read-only invocation in an unrelated
-/// repository must not leave a plan store behind, and `fctl tree-status`
+/// repository must not leave a plan store behind, and `forgectl tree-status`
 /// running from the Stop hook is exactly that invocation.
 ///
 /// The order of the rest is forced by what depends on what:
@@ -731,7 +731,7 @@ impl StoreState {
 /// the second half as well would mean threading a done-set through every
 /// mutually recursive function in `dag.rs`, and a map entry is not worth that.
 ///
-/// Not one git subprocess anywhere in it. The Stop hook runs `fctl
+/// Not one git subprocess anywhere in it. The Stop hook runs `forgectl
 /// tree-status` under a 15-second timeout and exits 0 on every path, so
 /// anything slow or blocking here degrades to trunk protection quietly
 /// switching itself off.
@@ -849,7 +849,7 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
 /// of "replace", and it is why a database which never loaded — whose baseline
 /// is therefore empty — cannot express one: it computes zero deletes, so every
 /// entity already on disk survives whatever it is asked to write over it.
-/// `fctl import --force` is exactly that database, built by `serde_json` from
+/// `forgectl import --force` is exactly that database, built by `serde_json` from
 /// an export envelope, and it is the one command that exists for disaster
 /// recovery: restoring a backup taken after a feature was deleted used to
 /// silently resurrect that feature, while the command's own refusal message
@@ -903,7 +903,7 @@ struct Slot {
 ///
 /// [`load`] no longer uses this: it wants the two trees separately, because it
 /// reads one and only lists the other. What is left is [`adopt_baseline`],
-/// which must keep enumerating the whole of both — `fctl import --force`
+/// which must keep enumerating the whole of both — `forgectl import --force`
 /// deletes the files its baseline holds and its projection does not, so an
 /// archive missing from that baseline is an archive a restore cannot replace.
 fn index(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
@@ -1076,7 +1076,7 @@ fn read_into_baseline(
 /// emitter produces. For a file written by an older `format_version`, touched
 /// by a human, or moved by the `git mv` criterion 2 promises works, that is a
 /// read silently rewriting history — and one whose `completed_at` disagreed
-/// with its directory would be *relocated* by an `fctl export`.
+/// with its directory would be *relocated* by an `forgectl export`.
 ///
 /// [`wake_feature`] is the other half, and mutation is what calls it.
 pub fn thaw_feature(state: &mut StoreState, id: &str) -> Result<Option<Feature>, String> {
@@ -1364,8 +1364,8 @@ const STORE_FLAG: &str = "--db";
 ///    covered is step 5: an empty change set returns before the conflict scan
 ///    ever runs, and that is the path every sync, every claim and every CI
 ///    record takes. It is taken here rather than higher up — around a command,
-///    or from load to save — because `fctl shell` and `workctl loop` hold a
-///    database open for minutes while spawning `fctl` children against the
+///    or from load to save — because `forgectl shell` and `workctl loop` hold a
+///    database open for minutes while spawning `forgectl` children against the
 ///    same store, so a lock that spanned a load would be a parent waiting on
 ///    its own child. See [`lock`].
 /// 1. **bootstrap** when the store is not a live plan checkout. A *mutating*
@@ -1986,7 +1986,7 @@ impl Inspection {
     /// This is the *read-time* half of the concurrency story, and it is
     /// deliberately not a lock: [`lock`] is where waiting and its timeout
     /// live, and it excludes only the processes that ask — every build of
-    /// `fctl` and `workctl` carrying it, and nothing a human runs by hand.
+    /// `forgectl` and `workctl` carrying it, and nothing a human runs by hand.
     /// This scan is what those unexcluded writers meet. What is owed here is
     /// the guarantee the old `(mtime, length)` stamp gave — a save never
     /// silently discards a concurrent writer's work — and a per-file
@@ -1997,7 +1997,7 @@ impl Inspection {
     /// On its own it is a check-then-act, and it was one for a while: this
     /// scan runs, and the write it protects happens milliseconds later, after
     /// a render, a diff and an `ls-tree`. A process writing in that gap was
-    /// invisible, and three concurrent `fctl set-handoff x` processes produced
+    /// invisible, and three concurrent `forgectl set-handoff x` processes produced
     /// two clean successes, two commits and two different values for one
     /// field, with neither process told. [`still_as_inspected`] is the other
     /// half: the same question, re-asked with the temporary already on disk
@@ -2015,7 +2015,7 @@ impl Inspection {
     /// It is skipped entirely for a database with an **empty** baseline, and
     /// that exception is load-bearing rather than convenient: an empty
     /// baseline means this database read nothing, so it has nothing to
-    /// conflict with. `fctl import` is the live case — it builds a plan from a
+    /// conflict with. `forgectl import` is the live case — it builds a plan from a
     /// JSON export and writes it over whatever is at the target path, on
     /// purpose — and `a_fresh_database_saves_without_a_conflict_check` is the
     /// contract that has always said so.
@@ -2177,7 +2177,7 @@ fn publish_staged(staged: &Path, path: &Path) -> Result<(), String> {
 /// the read-time half on its own is a check-then-act. The scan runs, the
 /// projection is rendered, the sidecars go down, git is invoked — and the
 /// write happens milliseconds later against bytes nobody has looked at since.
-/// Three concurrent `fctl set-handoff x` processes measured out exactly as
+/// Three concurrent `forgectl set-handoff x` processes measured out exactly as
 /// that shape predicts: two of them exited 0 with no refusal and no error,
 /// having written and committed different values for the same field, and only
 /// one of those values can exist. Neither process was told, and the ledger has
@@ -2187,7 +2187,7 @@ fn publish_staged(staged: &Path, path: &Path) -> Result<(), String> {
 /// [`Inspection::of`]'s question and it has a different shape, keyed on the
 /// baseline. This one is narrower and it is about *stability*: whatever was
 /// there when we looked must still be there when we publish. A database with
-/// an empty baseline (`fctl import`, which deliberately writes over whatever
+/// an empty baseline (`forgectl import`, which deliberately writes over whatever
 /// it finds) is therefore unaffected by this in the ordinary case and still
 /// protected in the racing one — it refuses only if somebody writes *during*
 /// its save, which is the one case where importing over them would destroy
@@ -2320,7 +2320,7 @@ fn stages_in_flight(path: &Path) -> Vec<PathBuf> {
 /// having *succeeded*, so a run of them is a run of other people's work
 /// landing, not a spin. A saver that arrives last among N can lose N-1 races,
 /// so the bound is set against a measurement rather than a feeling: twelve
-/// concurrent `fctl add-feature` processes against one store all landed, and
+/// concurrent `forgectl add-feature` processes against one store all landed, and
 /// the unluckiest of them needed six attempts. Sixteen is comfortably past the
 /// contention this store sees — `workctl loop` drives a handful of forgectl
 /// children at once, not a dozen — and it terminates on its own even if a
@@ -2440,7 +2440,7 @@ fn branch_content(store: &Path, revision: &str, relative: &Path) -> Option<Strin
 /// - **It committed other people's work.** Staging by pathspec and then
 ///   running `git commit` with no pathspec commits the whole index. A human
 ///   half way through `git add NOTES.md` and `git rm --cached
-///   features/x.yaml` had both of those swept into the next `fctl set-risk`
+///   features/x.yaml` had both of those swept into the next `forgectl set-risk`
 ///   commit — the second of which *deletes a live feature from the branch*,
 ///   and the documented recovery (delete the checkout, re-attach it from the
 ///   bare repo) then makes that loss permanent. The same mechanism swallowed
@@ -3064,7 +3064,7 @@ pub(crate) fn block_until_released(rendezvous: &Path) {
 ///
 /// Compiled only into the test binary: the release build has no such variable,
 /// no `getenv`, and no branch. That is also why the child processes in those
-/// tests are re-entries of the test binary rather than of `fctl` — `fctl`
+/// tests are re-entries of the test binary rather than of `forgectl` — `forgectl`
 /// links a `forge-core` that does not contain this function.
 #[cfg(test)]
 pub(crate) fn pause_for_tests(tag: &str) {
@@ -3350,7 +3350,7 @@ fn reconcile(
 /// The commit's subject, built from this process's own argv.
 ///
 /// Free, because a save runs inside the process that was asked to do the
-/// mutating: `fctl merge-feature plan-file-format`, `workctl loop --max 5`.
+/// mutating: `forgectl merge-feature plan-file-format`, `workctl loop --max 5`.
 /// The result is a plan history a human can read without cross-referencing
 /// anything, and it costs no plumbing anywhere else — no caller passes a
 /// message down, so no caller changes.
@@ -3369,16 +3369,16 @@ fn commit_body() -> String {
 ///
 /// Two things are dropped, and only two:
 ///
-/// - **argv[0]'s directory.** `/home/l/superfield/ctl/target/debug/fctl` is
-///   the same tool as `fctl` and forty characters more of it.
+/// - **argv[0]'s directory.** `/home/l/superfield/ctl/target/debug/forgectl` is
+///   the same tool as `forgectl` and forty characters more of it.
 /// - **`--db <store>` and `--db=<store>`.** This is the one that made the
 ///   subject useless. Every hand-off between forgectl processes passes the
 ///   store explicitly — all six of workctl's subprocess boundaries, the
-///   supervisor spawn, and `fctl shell`, which re-injects `--db <path>` in
+///   supervisor spawn, and `forgectl shell`, which re-injects `--db <path>` in
 ///   front of every line a human types — so an absolute store path sat between
 ///   the binary's name and the subcommand, and 72 characters ran out inside it.
 ///   `git log --oneline` on a store driven that way was a wall of identical
-///   lines reading `fctl --db /tmp/claude-1003/-drive2-home-lucas-superfie`,
+///   lines reading `forgectl --db /tmp/claude-1003/-drive2-home-lucas-superfie`,
 ///   with the actual command never visible. The store is not worth naming in a
 ///   commit *to that store* in any case; it stays in the body, where the width
 ///   is not the scarce thing.
@@ -3441,10 +3441,10 @@ fn meaningful_argv(argv: impl IntoIterator<Item = String>) -> Vec<String> {
 /// the bound is not tidiness. A single `exec` argument over Linux's
 /// `MAX_ARG_STRLEN` (128 KiB) fails with `E2BIG`, and the body is one
 /// argument: `-m <the whole argv>`. Three `--criterion` values of 60,000
-/// characters each are individually far under the limit, so `fctl` itself
+/// characters each are individually far under the limit, so `forgectl` itself
 /// starts happily, and their concatenation is over it — so `git commit` failed,
 /// the save rolled back, and a change every layer above had accepted was lost
-/// at the last step. `fctl add-feature` takes a whole problem statement as an
+/// at the last step. `forgectl add-feature` takes a whole problem statement as an
 /// argv value, so this is reachable by typing, not only by fuzzing.
 ///
 /// Truncation is at a character boundary and is announced, because a body that
@@ -3804,7 +3804,7 @@ impl<'a> Dates<'a> {
 ///
 /// The current directory is the fallback rather than the rule, and it is kept
 /// because it is the only thing that can answer for a store which is *not* a
-/// sibling of anything — `fctl --db /tmp/scratch.plan import ledger.json` run
+/// sibling of anything — `forgectl --db /tmp/scratch.plan import ledger.json` run
 /// from inside the code repo, which is exactly how a migration is rehearsed.
 /// Its answer is a guess about which repository the caller meant, so it comes
 /// second; the sibling is a derivation.
@@ -4098,7 +4098,7 @@ mod tests {
     /// The heir of `persistence_load_missing_file`, and its meaning is
     /// unchanged: a store that is not there is an empty plan, not an error.
     ///
-    /// The second half is new and matters more than the first. `fctl
+    /// The second half is new and matters more than the first. `forgectl
     /// tree-status` runs from the Stop hook in every repository on the
     /// machine, forge-managed or not; if reading a plan created one, every one
     /// of those repositories would grow a plan store just by being worked in.
@@ -4289,7 +4289,7 @@ mod tests {
     /// version probe used to run with those same options, so a newer file
     /// using one never got as far as being recognised as newer: the probe
     /// failed, a failed probe reads as corruption at our own version, and the
-    /// load refused the whole store. `fctl list-features` printed a caret
+    /// load refused the whole store. `forgectl list-features` printed a caret
     /// diagram and "Refusing to continue", the untouched feature beside it was
     /// unreachable, and the only way back was to hand-edit the store.
     #[test]
@@ -5087,7 +5087,7 @@ mod tests {
     /// First half, unchanged in meaning: a process that loaded, worked, and
     /// then saved must not silently discard what another process wrote in
     /// between. `workctl loop` holds a database open for minutes while its own
-    /// child `fctl merge-feature` processes commit to the same store, so this
+    /// child `forgectl merge-feature` processes commit to the same store, so this
     /// is an ordinary event rather than a hypothetical.
     ///
     /// Second half, which the stamp could not do: the refusal is per entity.
@@ -5188,7 +5188,7 @@ mod tests {
     /// The heir of the same-named test against the blob, and the meaning is
     /// the one it always had: the conflict check compares against what *this*
     /// database read, so a database that read nothing compares against
-    /// nothing. `fctl import` is the live case — it builds a plan from a JSON
+    /// nothing. `forgectl import` is the live case — it builds a plan from a JSON
     /// export and saves it at a path that may not exist yet, and it must
     /// bootstrap rather than refuse.
     #[test]
@@ -5536,7 +5536,7 @@ mod tests {
     /// Two claims in one, and the second is the interesting one. Thawing is
     /// safe to do gratuitously — `export` does exactly this — which is only
     /// true if a record that comes back out of a file renders to the same
-    /// bytes it came from. If it did not, `fctl export` would rewrite and
+    /// bytes it came from. If it did not, `forgectl export` would rewrite and
     /// re-commit the entire archive as a side effect of printing it.
     ///
     /// It is also the round trip that criterion 2 rests on, exercised through
@@ -5619,7 +5619,7 @@ mod tests {
     ///
     /// Both halves matter. If a read admitted the record to the projection,
     /// the first would be silently rewritten and the second would *relocate a
-    /// record in history* — `fctl export` moving a file from one month to
+    /// record in history* — `forgectl export` moving a file from one month to
     /// another as a side effect of printing it.
     #[test]
     fn reading_a_hand_written_archived_file_does_not_rewrite_or_move_it() {
@@ -5665,7 +5665,7 @@ mod tests {
         let before = commits(&store);
 
         // The whole archive read, and then a save that has a real change of
-        // its own to make — the shape `fctl export` inside a shell session
+        // its own to make — the shape `forgectl export` inside a shell session
         // takes, which is where this went wrong.
         let mut db = Database::load(&store).expect("the store must load");
         db.default_branch = NO_TRUNK.to_string();
@@ -6433,7 +6433,7 @@ mod tests {
     /// A store path that exists but is not a plan repo still has to be
     /// bootstrapped, because "exists" was never the question.
     ///
-    /// The empty directory is the case `fctl import` lives on: a human runs
+    /// The empty directory is the case `forgectl import` lives on: a human runs
     /// `mkdir ledger.plan` and then imports into it. Under the old
     /// `!store.exists()` gate that skipped the bootstrap entirely, so the
     /// import rendered and wrote `plan.yaml` and every entity into a directory
@@ -6569,7 +6569,7 @@ mod tests {
 
     /// An id that is not a plain file name must never reach the filesystem.
     ///
-    /// The reproduction, verbatim: `fctl add-feature '../../pwned' …` rendered
+    /// The reproduction, verbatim: `forgectl add-feature '../../pwned' …` rendered
     /// to `features/../../pwned.yaml`, which the atomic write resolved to a
     /// file one level *above* the store — outside the checkout, where `git add
     /// -A` could not see it. The save then reported success and the feature
@@ -6904,7 +6904,7 @@ mod tests {
     /// The per-entity check compares against the bytes we read at load, so a
     /// file the baseline never held had nothing to compare against and was
     /// skipped — which covered deletes and overwrites but left creations
-    /// completely unguarded. `fctl add-feature dup` in one process and the
+    /// completely unguarded. `forgectl add-feature dup` in one process and the
     /// same id in another meant the second overwrote the first, printed
     /// "Added feature dup" and exited 0. The old whole-store stamp refused
     /// this, so leaving it out was a regression from the thing it replaced.
@@ -6954,7 +6954,7 @@ mod tests {
     /// the checkout no `.gitignore` to filter anything out — so a live vim
     /// swap file, a page of working notes and the leftover temporary of a
     /// crashed save were all swept into a commit whose subject named an
-    /// unrelated `fctl set-risk`.
+    /// unrelated `forgectl set-risk`.
     #[test]
     fn a_save_commits_what_it_wrote_and_nothing_else() {
         let _guard = lock_process_env();
@@ -7174,7 +7174,7 @@ mod tests {
 
     /// Two processes, two different features, one sidecar file.
     ///
-    /// `workctl loop` holds a `Database` for minutes while its own `fctl`
+    /// `workctl loop` holds a `Database` for minutes while its own `forgectl`
     /// children run against the same store, and every one of those children's
     /// syncs lands in `derived.json` — a file that is rewritten in full on
     /// every save. So the lost update here is the ordinary shape of a
@@ -7196,7 +7196,7 @@ mod tests {
 
         // A is the long-lived process. It loads and then holds.
         let mut a = Database::load(&store).expect("A loads the store");
-        // B is a child of it: `fctl run-ci x`, which touches nothing but
+        // B is a child of it: `forgectl run-ci x`, which touches nothing but
         // derived state and therefore commits nothing.
         let mut b = Database::load(&store).expect("B loads the store");
 
@@ -7245,7 +7245,7 @@ mod tests {
     /// named a path instead.
     ///
     /// Every boundary between forgectl processes passes the store explicitly,
-    /// and `fctl shell` re-injects `--db <path>` in front of every line a human
+    /// and `forgectl shell` re-injects `--db <path>` in front of every line a human
     /// types, so an absolute path sat between the binary's name and the
     /// subcommand and 72 characters ran out inside it. `git log --oneline` on
     /// such a store was a wall of identical lines with the actual command never
@@ -7253,7 +7253,7 @@ mod tests {
     #[test]
     fn the_commit_subject_names_the_command_not_the_store() {
         let argv = |extra: &[&str]| -> Vec<String> {
-            let mut v = vec!["/home/l/superfield/ctl/target/debug/fctl".to_string()];
+            let mut v = vec!["/home/l/superfield/ctl/target/debug/forgectl".to_string()];
             v.extend(extra.iter().map(|s| s.to_string()));
             v
         };
@@ -7261,7 +7261,7 @@ mod tests {
 
         assert_eq!(
             subject_of(argv(&["--db", store, "set-risk", "plan-write-lock", "9"])),
-            "fctl set-risk plan-write-lock 9",
+            "forgectl set-risk plan-write-lock 9",
             "the subcommand must survive the store path"
         );
         assert_eq!(
@@ -7270,18 +7270,18 @@ mod tests {
                 "merge-feature",
                 "plan-file-format"
             ])),
-            "fctl merge-feature plan-file-format",
+            "forgectl merge-feature plan-file-format",
             "the `--db=<path>` spelling must be dropped too"
         );
         // `--db` is global, so clap accepts it after the subcommand as well.
         assert_eq!(
             subject_of(argv(&["import", "ledger-v12.json", "--db", store])),
-            "fctl import ledger-v12.json"
+            "forgectl import ledger-v12.json"
         );
         // And a command that never mentions a store is unchanged.
         assert_eq!(
             subject_of(argv(&["bump", "plan-file-format"])),
-            "fctl bump plan-file-format"
+            "forgectl bump plan-file-format"
         );
 
         // The body is where the store still gets named: the subject dropped it
@@ -7298,9 +7298,9 @@ mod tests {
     /// The body is the value of a single `-m` argument, and one argument over
     /// Linux's `MAX_ARG_STRLEN` (128 KiB) fails the whole `git commit` with
     /// `E2BIG` — so three `--criterion` values of 60,000 characters each, every
-    /// one of them individually acceptable to `fctl` and to `exec`, together
+    /// one of them individually acceptable to `forgectl` and to `exec`, together
     /// killed the commit, rolled the save back and lost a change every layer
-    /// above had already accepted. `fctl add-feature` takes a whole problem
+    /// above had already accepted. `forgectl add-feature` takes a whole problem
     /// statement as an argv value, so this is reachable by typing.
     ///
     /// The second half of the test is the one that would have caught it: it
@@ -7314,7 +7314,7 @@ mod tests {
 
         let criterion = "c".repeat(60_000);
         let argv: Vec<String> = vec![
-            "/usr/local/bin/fctl".to_string(),
+            "/usr/local/bin/forgectl".to_string(),
             "--db".to_string(),
             store.display().to_string(),
             "set-criteria".to_string(),
@@ -7344,7 +7344,7 @@ mod tests {
             &body[body.len().saturating_sub(80)..]
         );
         assert!(
-            body.starts_with("/usr/local/bin/fctl --db"),
+            body.starts_with("/usr/local/bin/forgectl --db"),
             "what is kept must be the beginning of the command, not its tail"
         );
 
@@ -7709,7 +7709,7 @@ mod tests {
     /// This is the defect the per-save index exists for, and it is written
     /// with real processes rather than threads because that is the shape it
     /// actually has in the field: `workctl loop` holds one `Database` open
-    /// across fifteen save points while spawning `fctl` children against the
+    /// across fifteen save points while spawning `forgectl` children against the
     /// same store, so two independent processes committing at the same
     /// millisecond is the ordinary case, not the exotic one.
     ///
@@ -7823,7 +7823,7 @@ mod tests {
     /// pathspec fixed only the untracked half of that: `git commit` with
     /// nothing after it commits the *whole index*, so a `git add` a human had
     /// not finished, and a `git rm --cached` they were part way through,
-    /// arrived in the next `fctl set-risk` commit under its message. The
+    /// arrived in the next `forgectl set-risk` commit under its message. The
     /// `git rm --cached` case is the destructive one: it removes a live
     /// feature from the branch, and the documented recovery — delete the
     /// checkout, re-attach it from the bare repo — then makes the loss
@@ -7883,9 +7883,9 @@ mod tests {
     ///
     /// `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` *override* `-C <dir>`,
     /// and every `git` a hook, a `git rebase -x` or a `git bisect run` spawns
-    /// inherits them. So `fctl set-risk` from a `post-commit` hook staged and
+    /// inherits them. So `forgectl set-risk` from a `post-commit` hook staged and
     /// committed the plan store's files into the **code** repository: the code
-    /// repo gained a commit named after an fctl command and was left holding a
+    /// repo gained a commit named after an forgectl command and was left holding a
     /// path it believed it tracked and could not find, while the plan store
     /// kept the write and never got the commit — with exit code 0 and no
     /// diagnostic anywhere.
@@ -7966,7 +7966,7 @@ mod tests {
         db.save(&store).expect("the first save creates the store");
         let before = commits(&store);
 
-        // Exactly what a competing `fctl merge-feature` held while it
+        // Exactly what a competing `forgectl merge-feature` held while it
         // committed, and exactly what a killed one leaves behind.
         let lock = worktree_git_dir(&store).join("index.lock");
         std::fs::write(&lock, "").unwrap();
@@ -8118,7 +8118,7 @@ mod tests {
     /// [`sidecar::publish`]'s read-modify-write window at the same time, so a
     /// second `save` here would queue behind the held child rather than race
     /// it. What can still be in that window is precisely what the lock does
-    /// not exclude — an older `fctl` build on the same machine, or anything
+    /// not exclude — an older `forgectl` build on the same machine, or anything
     /// else editing these files — which is the writer the compare-and-swap and
     /// the read-back are left guarding against, and this is one.
     ///
@@ -8312,7 +8312,7 @@ mod tests {
     /// ours left to unstage — but it still had somebody else's. A human part
     /// way through a rename has run `git rm --cached features/a.yaml`, which
     /// stages a deletion and leaves the working file exactly as we loaded it,
-    /// so nothing marks that path contested and an unrelated `fctl set-risk`
+    /// so nothing marks that path contested and an unrelated `forgectl set-risk`
     /// happily writes it. When that save then failed, the reset put the index
     /// entry back and their half-finished work was gone, with no message about
     /// it at all — the same promise `TemporaryIndex` exists to keep, broken
@@ -8371,7 +8371,7 @@ mod tests {
     /// committed — in a real process, against a real branch.
     ///
     /// This is the shape the reviewer reproduced ten times out of ten: four
-    /// concurrent `fctl add-feature dup`, every round ending with
+    /// concurrent `forgectl add-feature dup`, every round ending with
     /// `features/dup.yaml` absent from both the working tree and the ledger
     /// while an average of 1.7 of the four processes printed "Added feature
     /// dup" and exited 0. The mechanism is `prior[features/dup.yaml] = None` —
@@ -8559,7 +8559,7 @@ mod tests {
     ///
     /// The defect: `Inspection::of` scanned, and `Changes::apply` wrote
     /// milliseconds later, with nothing in between re-asking the question. Any
-    /// process writing in that gap was invisible. Three concurrent `fctl
+    /// process writing in that gap was invisible. Three concurrent `forgectl
     /// set-handoff x` processes against one feature measured out exactly as
     /// that predicts — two of them exiting 0 with no refusal and no error, two
     /// commits touching `features/x.yaml` with different values for the same
@@ -8577,7 +8577,7 @@ mod tests {
     /// across the whole of the child's save, so a `db.save` here would wait
     /// for the child rather than overlap it. The writers still able to be
     /// inside this window are the ones an advisory lock does not exclude — a
-    /// human's editor, a hand-typed `git -C <store>`, an older `fctl` — and
+    /// human's editor, a hand-typed `git -C <store>`, an older `forgectl` — and
     /// this test is one of them. That is the whole reason this guard survives
     /// the lock instead of being retired by it.
     ///
@@ -8700,8 +8700,8 @@ mod tests {
     /// and read-merge-render-rename is a read-modify-write with a window in
     /// the middle. That protected the long-lived process it was written for
     /// and did nothing at all for the shape this store actually runs — several
-    /// short-lived `fctl` children at once, which is the whole `workctl`/sync
-    /// fan-out. Ten concurrent `fctl set-branch` processes lost nine of the
+    /// short-lived `forgectl` children at once, which is the whole `workctl`/sync
+    /// fan-out. Ten concurrent `forgectl set-branch` processes lost nine of the
     /// ten branch shas in every round, each exiting 0, with no message and no
     /// git subprocess anywhere near it. The same code path carries the claim
     /// lease, so the same window is six agents each told they hold `f1` and
@@ -8858,7 +8858,7 @@ mod tests {
     /// its signature is pinned, so the difference between "somebody beat you
     /// to it, run that again" and "this store cannot be written until a human
     /// does something" is carried out of band on `StoreState`. This pins the
-    /// classification itself, because it is the thing `fctl` and `workctl`
+    /// classification itself, because it is the thing `forgectl` and `workctl`
     /// turn into an exit code and the thing a caller decides whether to retry
     /// on: getting it backwards would either send a script into a loop
     /// re-running an impossible command, or make it give up on a race it would
@@ -8997,7 +8997,7 @@ mod tests {
     /// narrower. Nothing here is forced: no pause, no rendezvous inside the
     /// save, no injected failure. Ten real processes are released together and
     /// left to collide however they collide, which is precisely the shape
-    /// `workctl`'s fan-out and every `fctl` sync produce all day.
+    /// `workctl`'s fan-out and every `forgectl` sync produce all day.
     ///
     /// Before the read-back, this lost nine of the ten branch shas in every
     /// round — with every process exiting 0, no message anywhere, and no git
@@ -9269,7 +9269,7 @@ mod tests {
     /// The exit code is the whole point of the shape: these tests are about
     /// what a *caller* is told, and a caller is told an integer. `save`
     /// returning an error and `last_save_outcome` saying `Refused` is what
-    /// `fctl` turns into 4, so the children do the same translation and the
+    /// `forgectl` turns into 4, so the children do the same translation and the
     /// parent reads exit codes rather than strings.
     fn race_to_save(spec: &str, mutate: impl FnOnce(&mut Database, &str)) -> ! {
         let (store, value) = spec
@@ -9375,7 +9375,7 @@ mod tests {
     /// a change that had already been committed. Worse, the loser was refused
     /// one syscall before its own `rename`, so it had never written that path
     /// at all: the undo was of a write that never happened, over a commit that
-    /// had. `fctl show-feature` then answered with the pre-race value for
+    /// had. `forgectl show-feature` then answered with the pre-race value for
     /// ever, because every read loads from the checkout.
     ///
     /// The assertions are the four places the answer has to be the same, and
@@ -10340,7 +10340,7 @@ mod tests {
         db.default_branch = NO_TRUNK.to_string();
         db.save(&store).expect("the first save creates the store");
 
-        // The shape `fctl import` has: adopt what is on disk as the baseline
+        // The shape `forgectl import` has: adopt what is on disk as the baseline
         // and save again, both in the one process.
         db.adopt_store_baseline(&store)
             .expect("the baseline must be adoptable");

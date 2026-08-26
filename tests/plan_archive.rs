@@ -9,10 +9,10 @@
 //! library calls underneath.
 //!
 //! These run the **real binary**, for the same reason `save_exit_codes.rs`
-//! does: what is under test here includes what `fctl` prints and what it
+//! does: what is under test here includes what `forgectl` prints and what it
 //! leaves on disk, and half of that is not observable from inside the process
-//! producing it. `cargo test` builds `fctl` and hands over its path in
-//! `CARGO_BIN_EXE_fctl`.
+//! producing it. `cargo test` builds `forgectl` and hands over its path in
+//! `CARGO_BIN_EXE_forgectl`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -26,7 +26,7 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` with a clean environment, standing beside
+/// Run `forgectl --db <store> <args…>` with a clean environment, standing beside
 /// the store rather than wherever `cargo test` was launched.
 ///
 /// `FORGECTL_CAPS` and `FORGECTL_AGENT` are unset rather than inherited: a
@@ -43,8 +43,8 @@ fn scratch(name: &str) -> PathBuf {
 /// in a scratch store. `store.parent()` is the scratch root [`scratch`] made
 /// under the system temp directory — no checkout this suite can dirty — so the
 /// question no longer has an answer that varies.
-fn fctl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -53,7 +53,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 /// The scratch directory a store lives in — every store in this file is a
@@ -64,14 +64,14 @@ fn beside(store: &Path) -> &Path {
         .expect("every store here sits inside a scratch directory")
 }
 
-/// [`fctl`] with the `replan` capability granted, which `reopen` requires.
+/// [`forgectl`] with the `replan` capability granted, which `reopen` requires.
 ///
-/// Granted here rather than in `fctl` itself so that every other command in
+/// Granted here rather than in `forgectl` itself so that every other command in
 /// this file keeps running under the default grant, and so that the one
 /// command that puts work back into the selectable set is visibly the one
 /// that needs the capability.
-fn fctl_replan(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -80,15 +80,15 @@ fn fctl_replan(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 /// [`ok`] for a command that needs `replan`.
 fn ok_replan(store: &Path, args: &[&str]) -> String {
-    let out = fctl_replan(store, args);
+    let out = forgectl_replan(store, args);
     assert!(
         out.status.success(),
-        "`fctl {}` exited {:?}\nstdout:\n{}\nstderr:\n{}",
+        "`forgectl {}` exited {:?}\nstdout:\n{}\nstderr:\n{}",
         args.join(" "),
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
@@ -101,10 +101,10 @@ fn ok_replan(store: &Path, args: &[&str]) -> String {
 /// output of a command that exited 3 would be asserting about an error
 /// message.
 fn ok(store: &Path, args: &[&str]) -> String {
-    let out = fctl(store, args);
+    let out = forgectl(store, args);
     assert!(
         out.status.success(),
-        "`fctl {}` exited {:?}\nstdout:\n{}\nstderr:\n{}",
+        "`forgectl {}` exited {:?}\nstdout:\n{}\nstderr:\n{}",
         args.join(" "),
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
@@ -321,7 +321,7 @@ fn select_next_and_show_plan_answer_from_the_active_set() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// **Criterion 5's first half: `fctl archive-status` reports what is archived
+/// **Criterion 5's first half: `forgectl archive-status` reports what is archived
 /// per month.**
 ///
 /// The query the `<YYYY>/<MM>` layout exists to answer is "what shipped in
@@ -375,7 +375,7 @@ fn archive_status_reports_what_is_archived_per_month() {
 /// both trees to the archived copy — the right tie-break, since only the
 /// archive can record an outcome — so a reopen whose delete went missing would
 /// read back as *still archived* with nothing anywhere saying so. Every
-/// assertion here is therefore made by a later `fctl` invocation against the
+/// assertion here is therefore made by a later `forgectl` invocation against the
 /// files on disk, not by the one that did the reopening.
 #[test]
 fn reopening_a_wontfix_feature_puts_it_back_in_the_active_set() {
@@ -422,7 +422,7 @@ fn reopening_a_wontfix_feature_puts_it_back_in_the_active_set() {
     // doing nothing, because "reopen" on an open feature is a mistake about
     // which feature was meant — and the refusal is in the exit code as well as
     // in the sentence, so a script that reopens by id learns about its typo.
-    let again = fctl_replan(&store, &["reopen", "dropped"]);
+    let again = forgectl_replan(&store, &["reopen", "dropped"]);
     assert_eq!(
         again.status.code(),
         Some(6),
@@ -460,7 +460,7 @@ fn a_restore_into_a_fresh_store_files_history_under_the_same_months() {
     std::fs::write(&dump, ok(&store, &["export"])).unwrap();
 
     let restored = root.join("elsewhere.plan");
-    let out = fctl(&restored, &["import", dump.to_str().unwrap()]);
+    let out = forgectl(&restored, &["import", dump.to_str().unwrap()]);
     assert!(
         out.status.success(),
         "import failed: {}",
@@ -657,7 +657,7 @@ fn reopening_a_feature_requires_the_replan_capability() {
     let (root, store) = store_with_an_archive("reopen-caps");
     let archived = archived_feature(&store);
 
-    let refused = fctl(&store, &["reopen", "dropped"]);
+    let refused = forgectl(&store, &["reopen", "dropped"]);
     assert_eq!(refused.status.code(), Some(3), "a capability refusal is 3");
     let said = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -763,7 +763,7 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
     ok(&store, &["set-status", "dropped", "wontfix"]);
     assert!(archived_feature(&store).is_file());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(&code)
         .arg("--db")
         .arg(&store)
@@ -772,7 +772,7 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         said.contains("worktree created"),

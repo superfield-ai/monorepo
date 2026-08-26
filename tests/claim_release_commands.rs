@@ -1,4 +1,4 @@
-//! `fctl claim` and `fctl release-claim`, seen from outside the process.
+//! `forgectl claim` and `forgectl release-claim`, seen from outside the process.
 //!
 //! Two of this feature's five criteria are about things a unit test through
 //! `execute_command` cannot see. The refusal has to *name* the holder and say
@@ -33,13 +33,13 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` as `agent`, standing in `cwd`.
+/// Run `forgectl --db <store> <args…>` as `agent`, standing in `cwd`.
 ///
 /// `--db` is never omitted and `$FORGECTL_AGENT` is never inherited: the
 /// default store is this project's own live plan, and the ambient agent name
 /// is what these tests are varying.
-fn fctl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fctl"));
+fn forgectl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(cwd)
         .arg("--db")
         .arg(store)
@@ -50,7 +50,7 @@ fn fctl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Outp
     if let Some(agent) = agent {
         cmd.env("FORGECTL_AGENT", agent);
     }
-    cmd.output().expect("the fctl binary must be runnable")
+    cmd.output().expect("the forgectl binary must be runnable")
 }
 
 fn stdout(out: &Output) -> String {
@@ -64,7 +64,7 @@ fn store_with_two_loose_features(name: &str) -> (PathBuf, PathBuf) {
     let root = scratch(name);
     let store = root.join("proj.plan");
     for (id, problem) in [("aa", "the first thing"), ("bb", "the second thing")] {
-        let out = fctl_as(
+        let out = forgectl_as(
             &root,
             &store,
             None,
@@ -104,14 +104,19 @@ fn derived_json(store: &Path) -> String {
 fn claim_records_the_feature_named_by_id_in_the_store() {
     let (root, store) = store_with_two_loose_features("claim-by-id");
 
-    let next = stdout(&fctl_as(&root, &store, Some("agent-1"), &["select-next"]));
+    let next = stdout(&forgectl_as(
+        &root,
+        &store,
+        Some("agent-1"),
+        &["select-next"],
+    ));
     assert!(
         next.contains("Next: aa"),
         "fixture assumption: the selectors prefer aa: {}",
         next
     );
 
-    let out = fctl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
+    let out = forgectl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("Claimed bb for agent-1"),
@@ -119,7 +124,7 @@ fn claim_records_the_feature_named_by_id_in_the_store() {
         stdout(&out)
     );
 
-    let shown = stdout(&fctl_as(
+    let shown = stdout(&forgectl_as(
         &root,
         &store,
         Some("agent-1"),
@@ -137,7 +142,7 @@ fn claim_records_the_feature_named_by_id_in_the_store() {
         sidecar
     );
 
-    let untouched = stdout(&fctl_as(
+    let untouched = stdout(&forgectl_as(
         &root,
         &store,
         Some("agent-1"),
@@ -158,8 +163,8 @@ fn claim_records_the_feature_named_by_id_in_the_store() {
 fn release_claim_gives_a_live_claim_back() {
     let (root, store) = store_with_two_loose_features("release");
 
-    fctl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
-    let held = stdout(&fctl_as(
+    forgectl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
+    let held = stdout(&forgectl_as(
         &root,
         &store,
         Some("agent-2"),
@@ -171,7 +176,7 @@ fn release_claim_gives_a_live_claim_back() {
         held
     );
 
-    let out = fctl_as(&root, &store, Some("agent-1"), &["release-claim", "bb"]);
+    let out = forgectl_as(&root, &store, Some("agent-1"), &["release-claim", "bb"]);
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("Released the claim agent-1 held on bb"),
@@ -179,7 +184,7 @@ fn release_claim_gives_a_live_claim_back() {
         stdout(&out)
     );
 
-    let freed = stdout(&fctl_as(
+    let freed = stdout(&forgectl_as(
         &root,
         &store,
         Some("agent-2"),
@@ -191,7 +196,7 @@ fn release_claim_gives_a_live_claim_back() {
         freed
     );
     // The other half of "released": the next caller can actually take it.
-    let taken = fctl_as(&root, &store, Some("agent-2"), &["claim", "bb"]);
+    let taken = forgectl_as(&root, &store, Some("agent-2"), &["claim", "bb"]);
     assert!(
         taken.status.success(),
         "a released feature still refused the next caller: {}",
@@ -208,9 +213,9 @@ fn release_claim_gives_a_live_claim_back() {
 fn claiming_what_another_session_holds_names_the_holder_and_the_time_left() {
     let (root, store) = store_with_two_loose_features("contended");
 
-    fctl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
+    forgectl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
 
-    let out = fctl_as(&root, &store, Some("agent-2"), &["claim", "bb"]);
+    let out = forgectl_as(&root, &store, Some("agent-2"), &["claim", "bb"]);
     let said = stdout(&out);
     assert_eq!(out.status.code(), Some(6), "{}", said);
     assert!(
@@ -239,7 +244,7 @@ fn claiming_what_another_session_holds_names_the_holder_and_the_time_left() {
         said
     );
 
-    let still = stdout(&fctl_as(
+    let still = stdout(&forgectl_as(
         &root,
         &store,
         Some("agent-1"),
@@ -253,7 +258,7 @@ fn claiming_what_another_session_holds_names_the_holder_and_the_time_left() {
 
     // The same protection over releasing: agent-2 must not be able to hand
     // agent-1's live feature to itself the long way round.
-    let out = fctl_as(&root, &store, Some("agent-2"), &["release-claim", "bb"]);
+    let out = forgectl_as(&root, &store, Some("agent-2"), &["release-claim", "bb"]);
     assert_eq!(out.status.code(), Some(6), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("--force"),
@@ -273,16 +278,16 @@ fn claiming_what_another_session_holds_names_the_holder_and_the_time_left() {
 fn show_plan_renders_an_ungrouped_features_claim() {
     let (root, store) = store_with_two_loose_features("show-plan");
 
-    let before = stdout(&fctl_as(&root, &store, Some("agent-2"), &["show-plan"]));
+    let before = stdout(&forgectl_as(&root, &store, Some("agent-2"), &["show-plan"]));
     assert!(
         !before.contains("claimed by"),
         "nothing should be held yet: {}",
         before
     );
 
-    fctl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
+    forgectl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
 
-    let after = stdout(&fctl_as(&root, &store, Some("agent-2"), &["show-plan"]));
+    let after = stdout(&forgectl_as(&root, &store, Some("agent-2"), &["show-plan"]));
     assert!(
         after.contains("claimed by agent-1"),
         "show-plan hides who holds an ungrouped feature: {}",
@@ -335,7 +340,7 @@ fn worktree_status_names_the_claim_state_of_each_worktrees_feature() {
     );
 
     let store = root.join("proj.plan");
-    let added = fctl_as(
+    let added = forgectl_as(
         &repo,
         &store,
         None,
@@ -350,10 +355,10 @@ fn worktree_status_names_the_claim_state_of_each_worktrees_feature() {
     );
     assert!(added.status.success(), "{}", stdout(&added));
 
-    let made = fctl_as(&repo, &store, Some("agent-1"), &["ensure-worktree", "aa"]);
+    let made = forgectl_as(&repo, &store, Some("agent-1"), &["ensure-worktree", "aa"]);
     assert!(made.status.success(), "{}", stdout(&made));
 
-    let before = stdout(&fctl_as(
+    let before = stdout(&forgectl_as(
         &repo,
         &store,
         Some("agent-1"),
@@ -370,9 +375,9 @@ fn worktree_status_names_the_claim_state_of_each_worktrees_feature() {
         row
     );
 
-    fctl_as(&repo, &store, Some("agent-1"), &["claim", "aa"]);
+    forgectl_as(&repo, &store, Some("agent-1"), &["claim", "aa"]);
 
-    let after = stdout(&fctl_as(
+    let after = stdout(&forgectl_as(
         &repo,
         &store,
         Some("agent-1"),
@@ -399,7 +404,7 @@ fn worktree_status_names_the_claim_state_of_each_worktrees_feature() {
 
 /// A finished feature's worktree is not unclaimed work, and saying so is not a
 /// wording preference: `claim` refuses merged and wontfix features outright
-/// with exit 6, so the `UNCLAIMED — … fctl claim <id>` line was telling the
+/// with exit 6, so the `UNCLAIMED — … forgectl claim <id>` line was telling the
 /// operator to run a command this same binary rejects. It is also the
 /// commonest row there is — a worktree outlives the merge that finished its
 /// feature, which is what `cleanup-worktrees` exists to clear up — so the
@@ -424,7 +429,7 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
     );
 
     let store = root.join("proj.plan");
-    let added = fctl_as(
+    let added = forgectl_as(
         &repo,
         &store,
         None,
@@ -438,9 +443,9 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
         ],
     );
     assert!(added.status.success(), "{}", stdout(&added));
-    let made = fctl_as(&repo, &store, Some("agent-1"), &["ensure-worktree", "aa"]);
+    let made = forgectl_as(&repo, &store, Some("agent-1"), &["ensure-worktree", "aa"]);
     assert!(made.status.success(), "{}", stdout(&made));
-    let done = fctl_as(
+    let done = forgectl_as(
         &repo,
         &store,
         Some("agent-1"),
@@ -448,7 +453,7 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
     );
     assert!(done.status.success(), "{}", stdout(&done));
 
-    let listed = stdout(&fctl_as(
+    let listed = stdout(&forgectl_as(
         &repo,
         &store,
         Some("agent-2"),
@@ -473,7 +478,7 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
     // The whole point: the command the row hands the operator has to be one
     // the binary will actually run. The old row named `claim`, and this is
     // what `claim` says to it.
-    let refused = fctl_as(&repo, &store, Some("agent-2"), &["claim", "aa"]);
+    let refused = forgectl_as(&repo, &store, Some("agent-2"), &["claim", "aa"]);
     assert_eq!(
         refused.status.code(),
         Some(6),
@@ -481,7 +486,7 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
         stdout(&refused)
     );
     assert!(
-        !row.contains("fctl claim"),
+        !row.contains("forgectl claim"),
         "the row advises a command that exits 6: {}",
         row
     );
@@ -498,14 +503,14 @@ fn worktree_status_calls_a_finished_features_leftover_worktree_finished() {
 fn claim_names_the_status_it_read_not_the_archive_stubs_placeholder() {
     let (root, store) = store_with_two_loose_features("claim-archived-status");
 
-    let done = fctl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
+    let done = forgectl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
     assert!(done.status.success(), "{}", stdout(&done));
     assert!(
-        stdout(&fctl_as(&root, &store, None, &["show-feature", "aa"])).contains("Archived:"),
+        stdout(&forgectl_as(&root, &store, None, &["show-feature", "aa"])).contains("Archived:"),
         "fixture assumption: finished work is filed into the archive"
     );
 
-    let out = fctl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
+    let out = forgectl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
     assert_eq!(out.status.code(), Some(6), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("aa is wontfix"),
@@ -524,12 +529,12 @@ fn claim_names_the_status_it_read_not_the_archive_stubs_placeholder() {
 fn release_claim_does_not_promise_finished_work_is_selectable() {
     let (root, store) = store_with_two_loose_features("release-finished");
 
-    let claimed = fctl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
+    let claimed = forgectl_as(&root, &store, Some("agent-1"), &["claim", "bb"]);
     assert!(claimed.status.success(), "{}", stdout(&claimed));
-    let done = fctl_as(&root, &store, None, &["set-status", "bb", "wontfix"]);
+    let done = forgectl_as(&root, &store, None, &["set-status", "bb", "wontfix"]);
     assert!(done.status.success(), "{}", stdout(&done));
 
-    let out = fctl_as(&root, &store, Some("agent-1"), &["release-claim", "bb"]);
+    let out = forgectl_as(&root, &store, Some("agent-1"), &["release-claim", "bb"]);
     assert!(out.status.success(), "{}", stdout(&out));
     let said = stdout(&out);
     assert!(
@@ -562,9 +567,9 @@ fn release_claim_does_not_promise_finished_work_is_selectable() {
 fn release_claim_refuses_a_damaged_archived_record_instead_of_panicking() {
     let (root, store) = store_with_two_loose_features("release-damaged");
 
-    let claimed = fctl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
+    let claimed = forgectl_as(&root, &store, Some("agent-1"), &["claim", "aa"]);
     assert!(claimed.status.success(), "{}", stdout(&claimed));
-    let done = fctl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
+    let done = forgectl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
     assert!(done.status.success(), "{}", stdout(&done));
 
     // The claim survives archiving in the sidecar, which is what puts this
@@ -578,7 +583,7 @@ fn release_claim_refuses_a_damaged_archived_record_instead_of_panicking() {
         .expect("fixture assumption: the archived record is a file on disk");
     std::fs::write(&archived, "not: [valid: yaml\n").unwrap();
 
-    let out = fctl_as(&root, &store, Some("agent-1"), &["release-claim", "aa"]);
+    let out = forgectl_as(&root, &store, Some("agent-1"), &["release-claim", "aa"]);
     assert_ne!(
         out.status.code(),
         Some(101),

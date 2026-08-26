@@ -1,4 +1,4 @@
-//! Running a deterministic step, and the stateless executor `fctl ci-exec` is.
+//! Running a deterministic step, and the stateless executor `forgectl ci-exec` is.
 //!
 //! Two layers, deliberately separate:
 //!

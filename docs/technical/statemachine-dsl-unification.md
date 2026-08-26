@@ -94,7 +94,7 @@ steps:
 | Kind | Executor | Lives in | Deterministic |
 |---|---|---|---|
 | `prompt` | `forge-agent` (vendor subprocess) | `workctl` | no |
-| `run` | `forge-ci` / `fctl ci-exec` (sandbox container) | `forgectl` | yes |
+| `run` | `forge-ci` / `forgectl ci-exec` (sandbox container) | `forgectl` | yes |
 | `flow` | the engine itself (nested execution) | both | as its steps |
 
 `kind:` is inferred from which key is present (`prompt:` / `run:` / `flow:`);
@@ -203,8 +203,8 @@ full compatibility brutal are handled by *not* attempting them:
   sandbox does today. `${{ secrets.X }}` maps to "env `X` from the allowlist";
   not in the allowlist ⇒ parse-time failure. Nothing is stored.
 
-`fctl ci lint` reports every construct a file uses that the engine will not
-run, with the shim or rewrite for each. `fctl ci import .github/workflows/x.yml`
+`forgectl ci lint` reports every construct a file uses that the engine will not
+run, with the shim or rewrite for each. `forgectl ci import .github/workflows/x.yml`
 emits the equivalent flow, or the list of reasons it can't. Partial support is
 only a trap when it is silent.
 
@@ -254,7 +254,7 @@ One engine means deleting two of the three implementations:
   `forge-flow` the other way round, is a question for the phase that moves the
   step function — not one this phase had to answer.
 - Executors are traits implemented where the I/O lives: `RunExecutor` in
-  `forge-ci` (used by `fctl ci-exec`), `PromptExecutor` in `forge-agent`
+  `forge-ci` (used by `forgectl ci-exec`), `PromptExecutor` in `forge-agent`
   (used by `workctl`). The engine asks "can you run this step kind?" and
   `forgectl` answers no for `prompt` — which is how the inference-agnostic
   boundary in `architecture.md` survives a shared engine.
@@ -272,15 +272,15 @@ Each phase is independently useful and leaves the tree green.
    Closed `flow-condition-precedence` and the duplicate-evaluator half of
    `remove-duplicate-stale-core-methods`. The rest of the phase — removing the
    dead `FlowExecutor` — is still open. No schema change.
-2. **Outcome model + `run` steps.** `RunExecutor` in `forge-ci`; `fctl ci-exec`
+2. **Outcome model + `run` steps.** `RunExecutor` in `forge-ci`; `forgectl ci-exec`
    runs a single `run` step; `ci_command` desugars to a one-step flow. `if:`,
    `success()/failure()/always()`, per-step status/conclusion on the record.
 3. **Scheduled mode.** `needs:` + DAG scheduler in the engine; the lint that
    forbids mixing with `goto`; `runs-on` labels. `check-merge-ready` reads
    per-step conclusions at the SHA; required checks in project config.
 4. **Actions-shaped surface.** `env`/`working-directory`/`shell`/
-   `timeout-minutes`/`container`/`strategy.matrix`; shim table; `fctl ci lint`
-   and `fctl ci import`; this repo's `ci.yml` converted as the first fixture.
+   `timeout-minutes`/`container`/`strategy.matrix`; shim table; `forgectl ci lint`
+   and `forgectl ci import`; this repo's `ci.yml` converted as the first fixture.
 5. **workctl on the shared engine.** `flow_engine.rs` becomes a thin driver
    over `forge-flow` with the `PromptExecutor` plugged in; governance and
    rewriting unchanged from the user's side.
@@ -317,7 +317,7 @@ Adopted 2026-08-22.
 5. **Required checks granularity. — An explicit list by `flow/step`.** The
    safest of the three and the only one that survives a flow being split.
 
-6. **Which binary grows `flow` commands? — Split by audience.** `fctl ci
+6. **Which binary grows `flow` commands? — Split by audience.** `forgectl ci
    run`/`lint`/`import` are forgectl's; the agent-facing `flow
    start`/`advance`/`auto` stay in workctl. The registry commands resolve
    themselves once definitions are files, at which point `list`/`show`/`versions`
@@ -326,7 +326,7 @@ Adopted 2026-08-22.
 ## Non-goals
 
 - GitHub Actions compatibility as a promise. The grammar is borrowed; the
-  contract is "what `fctl ci lint` accepts."
+  contract is "what `forgectl ci lint` accepts."
 - Replacing `workctl`'s vendor layer, sandboxing, or supervision. Those are
   executors and drivers, unchanged by a shared state machine.
 - A visual workflow editor, or a second DSL for "simple" cases. `ci_command`
