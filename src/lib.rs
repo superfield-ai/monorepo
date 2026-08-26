@@ -491,6 +491,21 @@ enum Commands {
         #[command(subcommand)]
         command: NodeCommands,
     },
+    /// This node's own protocol-version report (§8, §9): announce this
+    /// node's resolved `forge_protocol_version` into its own plan store, as
+    /// `refs/forge/<node-id>/protocol-version`, and print it alongside the
+    /// range of versions this build will still sync with.
+    ///
+    /// Named to match `docs/technical/multimaster-forge.md`'s own command
+    /// (`ssh <peer> forgectl peer-status`), though nothing here dials ssh
+    /// yet — see `forge_core::protocol`'s module docs for why a ref stands
+    /// in for that channel today. `node sync-plan` is the command that reads
+    /// this ref back out of a peer's plan store.
+    ///
+    /// Needs this node's key the same way `node claim` does: the ref it
+    /// writes lives in this node's own namespace, and there is no namespace
+    /// without an id.
+    PeerStatus,
     /// Run one CI step at one commit on this node, and say what it concluded.
     ///
     /// Deliberately stateless: `(sha, step, image)` in, a conclusion out. It
@@ -1047,6 +1062,28 @@ enum NodeCommands {
         #[arg(long, default_value_t = 600)]
         lease_secs: u64,
     },
+    /// Pull the plan branch from one peer's plan store into this node's own
+    /// — the production twin of `tests/support/multinode.rs`'s
+    /// `Node::sync_from`, gated by protocol-version compatibility (§8,
+    /// criterion 2 of `protocol-version-negotiation`): refused outright,
+    /// before any git operation touches this node's plan store, when the
+    /// peer's declared protocol is outside the range `forge_core::protocol`
+    /// accepts, or when the peer has never announced one at all (`forgectl
+    /// peer-status` must have run there first — an unannounced peer is
+    /// refused the same as an incompatible one, since compatibility cannot
+    /// be confirmed either way and half-merging on a guess is exactly what
+    /// this feature exists to rule out).
+    ///
+    /// The peer's version is read the same way `claim`'s ack round-trip
+    /// reads a peer's claims today: directly out of its plan-store git
+    /// repository (see `forge_core::protocol`'s module docs), because there
+    /// is no live channel yet for the real `peer-status` probe to run over.
+    SyncPlan {
+        /// The one peer to pull from, as `<node-id>=<path-to-its-plan-store>`
+        /// — the same `--peer` shape `claim`/`who-holds` already use.
+        #[arg(long = "peer")]
+        peer: String,
+    },
 }
 
 // --- Capabilities ---
@@ -1352,6 +1389,10 @@ capability_families! {
         // at all has to be able to run — it is what gives that caller an
         // identity to be refused under.
         Node,
+        // This node reporting its own protocol version to whoever asks: a
+        // fact about this node, not a reshaping of the plan, same family as
+        // `node init`/`node show` right above.
+        PeerStatus,
         // Ungated because there is nothing for a capability to protect: it
         // never opens the plan store. The gate is checked before the store is
         // loaded and so before this command runs at all, which is the order
@@ -3300,6 +3341,8 @@ fn execute_command(
         Commands::Ci { command } => run_ci_command(db, command, now),
 
         Commands::Node { command } => run_node_command(db.config(), command, now),
+
+        Commands::PeerStatus => run_peer_status(db.config()),
 
         // Reachable only from `forgectl shell`, where a store is already open —
         // `run()` answers this command before the store is loaded, which is
@@ -5810,7 +5853,102 @@ fn run_node_command(
             }
             CommandOutcome::ok()
         }
+
+        NodeCommands::SyncPlan { peer } => {
+            let Some(self_node) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to sync into.");
+                return CommandOutcome::refused();
+            };
+            let peer = match parse_peers(std::slice::from_ref(&peer)) {
+                Ok(p) => p.into_iter().next().expect("parse_peers of one entry"),
+                Err(why) => {
+                    println!("{why}");
+                    return CommandOutcome::refused();
+                }
+            };
+            if !forge_core::plan::git::repo_reachable(&peer.store) {
+                println!(
+                    "{} is unreachable at {}; nothing to sync.",
+                    peer.node_id,
+                    peer.store.display()
+                );
+                return CommandOutcome::refused();
+            }
+            let mine = config.forge_protocol_version.value;
+            match forge_core::protocol::read_announced(&peer.store, &peer.node_id) {
+                None => {
+                    println!(
+                        "{} has not announced a protocol version (run `forgectl peer-status` \
+                         there first); refusing to sync rather than guess whether it is \
+                         compatible.",
+                        peer.node_id
+                    );
+                    CommandOutcome::refused()
+                }
+                Some(theirs) if !forge_core::protocol::compatible(theirs) => {
+                    println!(
+                        "{}",
+                        forge_core::protocol::incompatibility_message(&peer.node_id, mine, theirs)
+                    );
+                    CommandOutcome::refused()
+                }
+                Some(theirs) => {
+                    let url = match forge_core::plan::git::arg(&peer.store) {
+                        Ok(p) => format!("file://{p}"),
+                        Err(why) => {
+                            eprintln!("Error: {why}");
+                            return CommandOutcome::failed();
+                        }
+                    };
+                    match forge_core::plan::git::pull(&store, &url, forge_core::plan::PLAN_BRANCH) {
+                        Ok(()) => {
+                            println!(
+                                "{self_node}: synced plan branch from {} (protocol {theirs}, \
+                                 compatible with this node's {mine}).",
+                                peer.node_id
+                            );
+                            CommandOutcome::ok()
+                        }
+                        Err(why) => {
+                            eprintln!("Error: {why}");
+                            CommandOutcome::failed()
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+/// This node's own protocol-version report: announce this node's resolved
+/// `forge_protocol_version` into its own plan store, and print it alongside
+/// the compatible range this build accepts from a peer. See
+/// `Commands::PeerStatus`'s doc comment and `forge_core::protocol`'s module
+/// docs for why this is a ref write rather than a network service.
+fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
+    let key_path = config.node_key_path.value.clone();
+    let Some(self_node) = node_id_or_refuse(&key_path) else {
+        return CommandOutcome::refused();
+    };
+    let Some(store) = config.store_path.clone() else {
+        println!("No plan store resolved for this invocation; nothing to announce into.");
+        return CommandOutcome::refused();
+    };
+    let version = config.forge_protocol_version.value;
+    if let Err(why) = forge_core::protocol::announce(&store, &self_node, version) {
+        eprintln!("Error: {why}");
+        return CommandOutcome::failed();
+    }
+    println!("Node id: {self_node}");
+    println!(
+        "Protocol version: {version} (this build accepts {}-{})",
+        forge_core::protocol::MIN_COMPATIBLE_PROTOCOL_VERSION,
+        forge_core::protocol::PROTOCOL_VERSION
+    );
+    CommandOutcome::ok()
 }
 
 /// This node's id, or `None` after printing why the peer-ack commands cannot

@@ -72,11 +72,14 @@ impl Node {
 
     /// Where `go_away` parks the bare plan repo while this node is "away".
     ///
-    /// `#[allow(dead_code)]`, same as `go_away`/`come_back`/`root`/`name`
-    /// just above: a consumer that never models a node going offline (this
-    /// feature's own harness tests, for one — pairing and roster sync do
-    /// not touch liveness) never reaches this, in a compiland where it is
-    /// the only caller.
+    /// `#[allow(dead_code)]`, same reasoning as the `root` field above: a
+    /// consumer whose scenarios never take a node offline never calls
+    /// `go_away`/`come_back`, so never calls this either —
+    /// `protocol_version_negotiation.rs` only varies what a peer
+    /// *announces*, never whether it answers at all, and pairing/roster sync
+    /// does not touch liveness either. Each is its own compiland via
+    /// `#[path = "support/multinode.rs"]`, so "the only caller" is
+    /// per-consumer, not global.
     #[allow(dead_code)]
     fn unreachable_marker(&self) -> PathBuf {
         let mut name = self.plan_bare().into_os_string();
@@ -201,6 +204,9 @@ impl Node {
     /// peer's [`Node::sync_from`] naming this node fails exactly as it would
     /// against a host that stopped answering — no daemon to kill, no port to
     /// block, and the rename itself is a single syscall rather than a sleep.
+    ///
+    /// `#[allow(dead_code)]`: see [`Node::unreachable_marker`] for which
+    /// consumers skip this.
     #[allow(dead_code)]
     pub fn go_away(&self) {
         let bare = self.plan_bare();

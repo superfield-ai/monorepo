@@ -1,0 +1,258 @@
+//! Multi-node protocol-version compatibility
+//! (`docs/technical/multimaster-forge.md` §8): the wire-protocol analogue of
+//! `SCHEMA_VERSION` (`crates/core/src/db.rs`) and of a plan file's
+//! `format_version` (`crates/core/src/plan/schema.rs`). Both of those version
+//! *data on disk*; this versions the *conversation* between two nodes — ref
+//! layout, claim-ack semantics, outcome shape, merge rules — which two nodes
+//! on different `forgectl` builds can silently disagree about even when
+//! every file either one writes parses fine on its own. That is the
+//! "survives migrations is true on one node and false across two" gap the
+//! feature's own problem statement names.
+//!
+//! [`crate::config::ProjectConfig::forge_protocol_version`] is the number a
+//! project declares in its committed `.forgectl.yaml`; that field's doc
+//! comment used to say "nothing compares it yet" — this module is the
+//! comparison, and [`PROTOCOL_VERSION`] is now the one place that `1` is
+//! spelled, threaded into `crate::config`'s defaults the same way
+//! `CONFIG_FORMAT_VERSION` already threads through this crate rather than
+//! being repeated as a bare literal in every place that means "the current
+//! one".
+//!
+//! ## What "compatible" means here (criterion 4)
+//!
+//! Not exact equality. [`PROTOCOL_VERSION`] is the newest protocol this build
+//! speaks; [`MIN_COMPATIBLE_PROTOCOL_VERSION`] is the oldest one it will
+//! still sync with. A peer whose declared version falls anywhere in that
+//! closed range is accepted, so a release that only *widens* the window —
+//! the ordinary shape of a patch-level bump — never needs a whole fleet
+//! upgraded in lockstep before any two of its nodes can talk again. A peer
+//! outside the range, in either direction, is refused: older than the floor,
+//! because this build has already dropped whatever made that version
+//! readable; newer than the ceiling, because this build has never heard of
+//! whatever changed.
+//!
+//! [`version_in_range`] is the pure check, parameterized on the range rather
+//! than hardcoded to the two constants above, so a test can prove "a bump
+//! that stays inside an existing window does not refuse, one that leaves it
+//! does" with synthetic ranges, without waiting for this project's own
+//! protocol to actually have that much history — today it has had only one
+//! value, ever: `grep -rn "forge_protocol_version:" crates/core/src/config.rs`
+//! shows every literal there naming an actual protocol is `1`, aside from
+//! the deliberately-different `4` a layering test uses to prove the project
+//! layer overrides the default (`ProjectConfig::validate` separately refuses
+//! `0` outright — ordinary invalidity, not a protocol this crate has ever
+//! spoken).
+//!
+//! ## How a peer's version is learned
+//!
+//! There is no live `peer-status` channel yet — `crate::claim_ack`'s module
+//! docs cover the same gap for the claim-ack round trip and why this
+//! codebase reads a peer's plan-store git repository directly in its place.
+//! [`announce`] stamps a node's own declared version into its own plan store
+//! as an ephemeral ref, `refs/forge/<node-id>/protocol-version`, the same
+//! per-node-namespace shape `claim_ack` already uses for claims; the CLI's
+//! `peer-status` command calls it, mirroring what
+//! `ssh <peer> forgectl peer-status` will run remotely once that channel
+//! lands (`docs/technical/multimaster-forge.md` §2). `node sync-plan` then
+//! reads that ref straight out of the peer's plan store with
+//! [`read_announced`], exactly the way `claim_ack::ask_peer` already reads a
+//! peer's claim refs rather than asking a process anything.
+
+use std::path::Path;
+
+use crate::claim_ack::FORGE_REF_ROOT;
+use crate::plan::git as plan_git;
+
+/// The newest protocol version this build speaks, and the top of the
+/// compatible range it accepts from a peer. Also the single source of truth
+/// for "the current protocol version" everywhere else in this crate that
+/// needs that number — see `crate::config::ProjectConfig`'s
+/// `forge_protocol_version` default.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The oldest protocol version this build still agrees to sync with. Equal to
+/// [`PROTOCOL_VERSION`] today because `forge_protocol_version` has never held
+/// any value but `1` in this project's history; a future bump that wants to
+/// stay compatible with the version it replaces widens this instead of
+/// leaving the window implicit.
+pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u32 = 1;
+
+/// Whether `version` falls in the closed range `[min, max]` — the range
+/// check criterion 4 asks for, kept free of the two constants above so a
+/// test can exercise it against a hypothetical window this project's real
+/// protocol has not reached yet.
+pub fn version_in_range(min: u32, max: u32, version: u32) -> bool {
+    (min..=max).contains(&version)
+}
+
+/// Whether a peer declaring `theirs` is compatible with this build's own
+/// `[MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION]` window.
+pub fn compatible(theirs: u32) -> bool {
+    version_in_range(MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, theirs)
+}
+
+/// The refusal a caller prints when [`compatible`] says no: names both
+/// versions, the range this build accepts, and which side has the upgrading
+/// to do, so an operator can act on it without reading source (criterion 3).
+pub fn incompatibility_message(peer_node: &str, mine: u32, theirs: u32) -> String {
+    let (min, max) = (MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    let upgrade = if theirs > max {
+        "Upgrade this node's forgectl build.".to_string()
+    } else {
+        format!("Upgrade {peer_node}'s forgectl build.")
+    };
+    format!(
+        "Refusing to sync with {peer_node}: it speaks protocol {theirs}; this node speaks \
+         {mine} and accepts {min}-{max}. {upgrade}"
+    )
+}
+
+/// `refs/forge/<node_id>/protocol-version` — the ref [`announce`] writes and
+/// [`read_announced`] reads, in the same per-node namespace `claim_ack` uses
+/// for claims.
+pub fn announce_ref(node_id: &str) -> String {
+    format!("{FORGE_REF_ROOT}/{node_id}/protocol-version")
+}
+
+/// Stamp `version` (this node's own resolved `forge_protocol_version`) into
+/// `store` under `node_id`'s own namespace, so a peer that later reads this
+/// store (directly today; over ssh once §7's channel lands) can learn it
+/// without guessing.
+pub fn announce(store: &Path, node_id: &str, version: u32) -> Result<(), String> {
+    plan_git::write_ref_blob(store, &announce_ref(node_id), &version.to_string())
+}
+
+/// Read back whatever `node_id` last announced in `store` — `None` when the
+/// ref is absent, which is the ordinary state of a peer that has never run
+/// `peer-status`, not a failure to report; a blob that does not parse as a
+/// plain `u32` is treated the same as absent, for the reason
+/// `claim_ack::candidates_for`'s doc comment gives for the same leniency:
+/// this feature has no format-version story of its own to fall back to.
+pub fn read_announced(store: &Path, node_id: &str) -> Option<u32> {
+    plan_git::read_ref_blob(store, &announce_ref(node_id))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- The range check (criterion 4), on synthetic windows ---
+
+    #[test]
+    fn a_version_inside_the_window_is_in_range() {
+        assert!(version_in_range(3, 5, 3));
+        assert!(version_in_range(3, 5, 4));
+        assert!(version_in_range(3, 5, 5));
+    }
+
+    #[test]
+    fn a_version_outside_the_window_is_not_in_range() {
+        assert!(!version_in_range(3, 5, 2));
+        assert!(!version_in_range(3, 5, 6));
+    }
+
+    /// The concrete claim criterion 4 makes: a patch-level bump that stays
+    /// inside an already-declared compatible window does not refuse, while a
+    /// bump that leaves the window does. Modeled here as a build whose
+    /// window is `[3, 5]` (it currently speaks 5, and still accepts back to
+    /// 3): a peer one patch behind at 4 is fine; a peer on the next
+    /// incompatible generation at 6 is not.
+    #[test]
+    fn a_patch_level_bump_within_the_window_does_not_refuse_but_a_generation_change_does() {
+        let (min, max) = (3, 5);
+        assert!(
+            version_in_range(min, max, 4),
+            "a peer one patch behind the top of an existing compatible window must not be refused"
+        );
+        assert!(
+            !version_in_range(min, max, 6),
+            "a peer past the top of the compatible window must be refused"
+        );
+    }
+
+    // --- `compatible`, against this build's real constants ---
+
+    #[test]
+    fn this_builds_own_version_is_compatible_with_itself() {
+        assert!(compatible(PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn a_version_above_this_builds_ceiling_is_incompatible() {
+        assert!(!compatible(PROTOCOL_VERSION + 1));
+    }
+
+    #[test]
+    fn a_version_below_this_builds_floor_is_incompatible() {
+        // `MIN_COMPATIBLE_PROTOCOL_VERSION` is at least 1 (`forge_protocol_version`
+        // itself refuses 0 — see `ProjectConfig::validate`), so this never
+        // wraps below zero.
+        assert!(!compatible(
+            MIN_COMPATIBLE_PROTOCOL_VERSION.saturating_sub(1)
+        ));
+    }
+
+    // --- The refusal message names both versions and who upgrades (criterion 3) ---
+
+    #[test]
+    fn the_refusal_names_both_versions_and_the_peer_when_the_peer_is_newer() {
+        let msg = incompatibility_message("bob", 1, 9);
+        assert!(msg.contains("bob"), "peer name missing: {msg}");
+        assert!(msg.contains('1'), "this node's version missing: {msg}");
+        assert!(msg.contains('9'), "peer's version missing: {msg}");
+        assert!(
+            msg.contains("Upgrade this node"),
+            "a newer peer means this node is the one behind: {msg}"
+        );
+    }
+
+    #[test]
+    fn the_refusal_names_the_peer_to_upgrade_when_the_peer_is_older() {
+        let msg = incompatibility_message("bob", 9, 1);
+        assert!(
+            msg.contains("Upgrade bob"),
+            "an older peer means bob is the one behind: {msg}"
+        );
+    }
+
+    // --- The announce ref round-trips through a real plan store ---
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-protocol-version-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_store_that_never_announced_reads_back_as_none() {
+        let store = scratch("no-announce");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        assert_eq!(read_announced(&store, "some-node"), None);
+    }
+
+    #[test]
+    fn announcing_and_reading_back_round_trips_the_version() {
+        let store = scratch("round-trip");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        announce(&store, "alice", 7).expect("announce must succeed");
+        assert_eq!(read_announced(&store, "alice"), Some(7));
+        // A different node's namespace is untouched.
+        assert_eq!(read_announced(&store, "bob"), None);
+    }
+
+    #[test]
+    fn a_garbled_announcement_reads_back_as_none_rather_than_erroring() {
+        let store = scratch("garbled");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        plan_git::write_ref_blob(&store, &announce_ref("alice"), "not-a-number")
+            .expect("writing the ref directly must succeed");
+        assert_eq!(read_announced(&store, "alice"), None);
+    }
+}

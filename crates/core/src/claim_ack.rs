@@ -23,16 +23,16 @@
 //! only. §7's roster, pairing and forced command have not landed — a peer is
 //! named explicitly, as a plan-store path, by whoever drives this protocol,
 //! not discovered. Neither has §5's "same direct ssh channel as
-//! `peer-status`": there is no `peer-status` command or function anywhere in
-//! this workspace (`grep -rn "fn peer_status\|\"peer-status\"" crates/ src/`
-//! has no hits) — the two mentions a plain `peer-status` text search finds
-//! are this paragraph and [`crate::plan::git::repo_reachable`]'s doc comment,
-//! both prose about the gap, not an implementation of it. So [`ask_peer`]
-//! reaches a peer by reading and writing
-//! its plan-store git repository directly — a real filesystem/git operation
-//! in the harness, where every node lives on one machine, standing in for
-//! the ssh round-trip §5 describes. The decision each side computes
-//! ([`winner`]) does not change when the wire does; only how a peer is
+//! `peer-status`": `forgectl peer-status` exists now (`protocol-version-negotiation`),
+//! but only as the local half — it announces this node's own protocol
+//! version into its own plan store and prints it, with nothing dialing ssh
+//! (`grep -n "fn run_peer_status" src/lib.rs`), so it gives this module no
+//! live channel for capacity or liveness. So [`ask_peer`] still reaches a
+//! peer by reading and writing its plan-store git repository directly — a
+//! real filesystem/git operation in the harness, where every node lives on
+//! one machine, standing in for the ssh round-trip §5 describes. The
+//! decision each side computes ([`winner`]) does not change when the wire
+//! does; only how a peer is
 //! reached does.
 //!
 //! ## The partition case (criterion 6, a documented limit, not a bug)

@@ -336,6 +336,35 @@ pub fn push_refspec(dir: &Path, url: &str, spec: &str) -> Result<(), String> {
     output(dir, &["push", "--quiet", "--force", url, spec]).map(|_| ())
 }
 
+/// Fetch and merge `branch` from `url` into `dir`'s checkout — the real,
+/// production twin of what `tests/support/multinode.rs`'s `Node::sync_from`
+/// does by hand for the harness. `--allow-unrelated-histories` and
+/// `--no-rebase` carry the same reasoning `Node::sync_from`'s doc comment
+/// gives: two independently-bootstrapped plan stores usually share no
+/// ancestor, and a bare `git pull` asks the caller's `pull.rebase`/`pull.ff`
+/// config how to reconcile divergent branches rather than assuming, which
+/// fails outright on a machine that has never set one.
+///
+/// Callers that need a compatibility gate in front of this (`node sync-plan`)
+/// are expected to have already checked `crate::protocol::compatible` before
+/// calling it — this function performs the merge unconditionally, so nothing
+/// about a version mismatch is enforced here.
+pub fn pull(dir: &Path, url: &str, branch: &str) -> Result<(), String> {
+    output(
+        dir,
+        &[
+            "pull",
+            "--quiet",
+            "--no-edit",
+            "--no-rebase",
+            "--allow-unrelated-histories",
+            url,
+            branch,
+        ],
+    )
+    .map(|_| ())
+}
+
 /// Whether `dir` is currently a git repository this process can talk to —
 /// the harness's stand-in for the liveness probe §5 answers over
 /// `peer-status`: [`crate::claim_ack`]'s module docs explain why a direct
