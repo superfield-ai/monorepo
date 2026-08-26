@@ -151,9 +151,20 @@ pub fn labels_announce_ref(node_id: &str) -> String {
 /// `node_id`'s own namespace, the same call [`announce`] makes for the
 /// protocol version, just against [`labels_announce_ref`] and comma-joined
 /// rather than a bare integer. Empty `labels` still writes an empty blob
-/// rather than skipping the write, so a node that has announced zero labels
-/// is distinguishable from one that has never run `peer-status` at all (see
-/// [`read_announced_labels`]).
+/// rather than skipping the write, so a real ref exists afterward either
+/// way: the git-level fact "this node announced" (a blob is present) is
+/// distinguishable from "this node never ran `peer-status`" (no ref at all)
+/// for a caller willing to read the raw ref directly
+/// (`plan_git::read_ref_blob`). [`read_announced_labels`] is not such a
+/// caller — its own doc comment says plainly that it collapses both cases to
+/// the same empty `Vec`, on purpose, because both mean "satisfies no
+/// `runs-on:` requirement". No production code calls
+/// [`read_announced_labels`] yet at all — `grep -rn read_announced_labels
+/// --include=*.rs .` outside `crates/core/src/protocol.rs`'s own tests and
+/// `tests/scheduled_mode_dag_labels.rs` turns up only doc-comment mentions —
+/// so this distinction is real at the git-ref level and unobservable through
+/// every function anything actually calls today. Read this doc comment
+/// together with that one; neither is complete alone.
 pub fn announce_labels(store: &Path, node_id: &str, labels: &[String]) -> Result<(), String> {
     plan_git::write_ref_blob(store, &labels_announce_ref(node_id), &labels.join(","))
 }
