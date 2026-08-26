@@ -4146,8 +4146,8 @@ fn execute_command(
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
                 return CommandOutcome::refused();
             }
-            let branch = match db.features.get(&id) {
-                Some(f) => f.branch_name.clone(),
+            let (branch, gated_sha) = match db.features.get(&id) {
+                Some(f) => (f.branch_name.clone(), f.branch_sha.clone()),
                 None => {
                     eprintln!("Feature {} not found", id);
                     return CommandOutcome::refused();
@@ -4161,6 +4161,35 @@ fn execute_command(
                     eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
                     return CommandOutcome::failed();
                 }
+            }
+            // The re-verify half of `gate-sha-binding`: `check_merge_ready`
+            // above judged `gated_sha`, but that judgement was made against
+            // whatever `db` last synced, which can be older than this exact
+            // moment by however long an agent loop, a claim, or a second
+            // process take to reach here. Re-resolving the branch's actual
+            // tip right before the merge — rather than trusting `gated_sha`
+            // all the way to `git merge` — closes the window where a commit
+            // pushed onto `branch` after the gate ran, and never itself
+            // gated, would otherwise be merged as if it had been. This is
+            // deliberately the *last* git-reading step before the merge
+            // itself, not the first thing in this arm, so it covers as much
+            // of the window as this command can.
+            let actual_tip = forge_git::git_head_sha(&branch);
+            if actual_tip != gated_sha {
+                eprintln!(
+                    "{}: branch '{}' moved since the gates were evaluated (gated {}, now {}) — \
+                     refusing to merge a commit nothing has gated. Run `forgectl sync-all {}` \
+                     and re-check.",
+                    id,
+                    branch,
+                    gated_sha.as_deref().unwrap_or("none"),
+                    actual_tip.as_deref().unwrap_or("none"),
+                    id
+                );
+                if current != trunk {
+                    let _ = forge_git::run("git", &["checkout", &current]);
+                }
+                return CommandOutcome::refused();
             }
             let r = forge_git::run(
                 "git",
@@ -11452,13 +11481,27 @@ mod tests {
     /// A repo on trunk `main` with a ready `feature/<id>` branch one commit
     /// ahead, plus a `Database` whose "id" feature is merge-ready. Mirrors
     /// what `merge-feature` expects to find in both git and the plan.
+    ///
+    /// `branch_sha`/`ci_head_sha`/`review_head_sha` are stamped from the real
+    /// commit the branch was just given, read back with `git rev-parse`
+    /// rather than left at `make_mergeable_feature`'s placeholder: once
+    /// `merge-feature` re-resolves the branch's actual tip immediately before
+    /// merging (`ci-results-keyed-by-config` AC3), a fixture whose recorded
+    /// sha never matched the real one would refuse every merge in this block,
+    /// not just the one test that means to provoke that refusal.
     fn repo_with_ready_feature(name: &str, id: &str) -> (PathBuf, Database) {
         let repo = init_repo(name);
         sh(&repo, &format!(
             "git checkout -qb feature/{id} && echo work > work.txt && git add -A && git commit -qm work && git checkout -q main"
         ));
+        let real_sha = in_dir(&repo, || forge_git::git_head_sha(&format!("feature/{id}")))
+            .expect("feature branch must have a resolvable tip");
+        let mut f = make_mergeable_feature(id);
+        f.branch_sha = Some(real_sha.clone());
+        f.ci_head_sha = Some(real_sha.clone());
+        f.review_head_sha = Some(real_sha);
         let mut db = Database::new();
-        db.add_feature(make_mergeable_feature(id));
+        db.add_feature(f);
         (repo, db)
     }
 
@@ -11644,6 +11687,72 @@ mod tests {
         assert!(
             branch_gone,
             "feature branch should still be deleted despite the push failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// `ci-results-keyed-by-config` AC3, the re-verify-at-merge fix: this
+    /// actually races a branch update against a `merge-feature` call rather
+    /// than unit-testing a bare comparison. `db` is gated against the branch
+    /// tip `repo_with_ready_feature` recorded; before `merge-feature` runs, a
+    /// *second* actor pushes a new, ungated commit onto `feature/a` — the
+    /// same shape as another node's sync landing a commit, or a human
+    /// force-pushing, between when the gates were evaluated and when this
+    /// call reaches its `git merge`. Without the fix `git merge feature/a`
+    /// merges whatever the branch happens to point at *now*, gated or not;
+    /// with it, `merge-feature` must refuse by name rather than launder an
+    /// ungated commit onto trunk.
+    #[test]
+    fn merge_feature_refuses_when_the_branch_moved_since_the_gate_ran() {
+        let _guard = lock_cwd();
+        let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-race-test", "a");
+        let gated_sha = db.features["a"].branch_sha.clone();
+
+        // The race: a commit lands on `feature/a` that `db` never gated.
+        sh(
+            &repo,
+            "git checkout -q feature/a && echo race > race.txt && git add -A && \
+             git commit -qm race && git checkout -q main",
+        );
+        let raced_sha = in_dir(&repo, || forge_git::git_head_sha("feature/a")).unwrap();
+        assert_ne!(
+            gated_sha,
+            Some(raced_sha),
+            "the race must actually move the branch tip"
+        );
+
+        let dirty = in_dir(&repo, || {
+            execute_command(
+                &mut db,
+                Commands::MergeFeature {
+                    id: "a".to_string(),
+                    no_push: true,
+                },
+                None,
+                0,
+            )
+            .is_dirty()
+        });
+
+        assert!(!dirty, "a refused merge must not be reported as a change");
+        assert_ne!(
+            db.features["a"].status,
+            FeatureStatus::Merged,
+            "the ungated commit must not have been merged"
+        );
+        let main_log = in_dir(&repo, || {
+            forge_git::run("git", &["log", "--oneline", "-1", "main"]).stdout
+        });
+        assert!(
+            !main_log.contains("merge: a"),
+            "trunk must not have advanced: {}",
+            main_log
+        );
+        let branch_still_there = in_dir(&repo, || forge_git::git_branch_exists("feature/a"));
+        assert!(
+            branch_still_there,
+            "a refused merge must not delete the feature branch"
         );
 
         let _ = std::fs::remove_dir_all(&repo);
