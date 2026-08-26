@@ -270,8 +270,10 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 pub struct MergeContext {
     ours_time: i64,
     ours_who: String,
+    ours_sha: String,
     theirs_time: i64,
     theirs_who: String,
+    theirs_sha: String,
 }
 
 fn derive_context(repo_dir: &Path) -> Result<MergeContext, String> {
@@ -282,6 +284,8 @@ fn derive_context(repo_dir: &Path) -> Result<MergeContext, String> {
         ours_who: commit_email(repo_dir, &ours_sha)?,
         theirs_time: commit_time(repo_dir, &theirs_sha)?,
         theirs_who: commit_email(repo_dir, &theirs_sha)?,
+        ours_sha,
+        theirs_sha,
     })
 }
 
@@ -326,11 +330,27 @@ fn ours_wins(ctx: &MergeContext) -> bool {
         Ordering::Greater => true,
         Ordering::Less => false,
         // Equal commit times: node id (here, committer email — see module
-        // docs) is the documented tiebreak. Any total order is fine as long
-        // as it does not depend on which side is "ours" — and it does not:
-        // this compares the two identities directly, not "ours" as a
-        // privileged default.
-        Ordering::Equal => ctx.ours_who >= ctx.theirs_who,
+        // docs) is the documented tiebreak. This must be a real comparison
+        // of the two identities, never a bare `>=` — an `Ordering::Equal`
+        // arm that resolves to "ours" unconditionally would make the whole
+        // decision direction-dependent again (whichever side happens to be
+        // "ours" this time would always win), exactly the bug a real-git
+        // test with two commits sharing both a committer time and a
+        // committer email (the realistic default: node id here is just
+        // git's committer email, and two nodes on one machine's global git
+        // config share it) caught: merging B into A picked A's text, and
+        // merging A into B picked B's text — the two directions diverged.
+        Ordering::Equal => match ctx.ours_who.cmp(&ctx.theirs_who) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            // Identity ties too — realistic, since node id is just the
+            // committer email and nothing here gives distinct simulated
+            // nodes distinct git identities. Fall back to the commit sha:
+            // still direction-independent, because the two shas are two
+            // fixed values regardless of which one this invocation happens
+            // to label "ours".
+            Ordering::Equal => ctx.ours_sha > ctx.theirs_sha,
+        },
     }
 }
 
@@ -739,11 +759,32 @@ mod tests {
     use super::*;
 
     fn ctx(ours_time: i64, ours_who: &str, theirs_time: i64, theirs_who: &str) -> MergeContext {
+        ctx_with_sha(
+            ours_time,
+            ours_who,
+            "sha-ours",
+            theirs_time,
+            theirs_who,
+            "sha-theirs",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ctx_with_sha(
+        ours_time: i64,
+        ours_who: &str,
+        ours_sha: &str,
+        theirs_time: i64,
+        theirs_who: &str,
+        theirs_sha: &str,
+    ) -> MergeContext {
         MergeContext {
             ours_time,
             ours_who: ours_who.to_string(),
+            ours_sha: ours_sha.to_string(),
             theirs_time,
             theirs_who: theirs_who.to_string(),
+            theirs_sha: theirs_sha.to_string(),
         }
     }
 
@@ -793,6 +834,35 @@ mod tests {
         assert_eq!(
             resolve_scalar(Some(&ancestor), &ours, &theirs, &c2),
             "theirs-change"
+        );
+    }
+
+    /// The degenerate case the tie-break above does not exercise: equal
+    /// commit time AND equal committer identity, which is the realistic
+    /// default (two simulated nodes on one machine share a global git
+    /// identity unless something goes out of its way to give them distinct
+    /// ones, which nothing here does). Falling through to a bare `>=` on
+    /// identity here would make "ours" win unconditionally regardless of
+    /// which side is labeled "ours" — direction-dependent, exactly the bug
+    /// a real-git test caught. The commit sha is the final tiebreak, and it
+    /// must not depend on which side is "ours" either: swapping which sha is
+    /// "ours" must swap the winner, not always pick "ours".
+    #[test]
+    fn scalar_tie_breaks_on_commit_sha_when_node_id_also_ties() {
+        let ancestor = "base".to_string();
+        let ours = "ours-change".to_string();
+        let theirs = "theirs-change".to_string();
+        let c1 = ctx_with_sha(5, "same@node", "zzzz", 5, "same@node", "aaaa");
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &c1),
+            "ours-change",
+            "ours has the lexicographically larger sha and must win"
+        );
+        let c2 = ctx_with_sha(5, "same@node", "aaaa", 5, "same@node", "zzzz");
+        assert_eq!(
+            resolve_scalar(Some(&ancestor), &ours, &theirs, &c2),
+            "theirs-change",
+            "swapping which side holds the larger sha must swap the winner"
         );
     }
 

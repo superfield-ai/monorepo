@@ -276,6 +276,87 @@ fn concurrent_prose_edits_resolve_the_same_way_regardless_of_direction() {
     );
 }
 
+/// The degenerate case the previous test does not reach: two commits that
+/// tie on *both* commit time and committer identity, the realistic default
+/// here since node id in `plan-merge-driver` is just the committer email and
+/// nothing gives two simulated nodes on one machine distinct git identities.
+/// The tie-break must still converge: merging either commit into the other
+/// must land on the *same* winning text regardless of which side is "ours".
+///
+/// Defeat run (recorded in the session's structured report): with
+/// `Ordering::Equal => ctx.ours_who >= ctx.theirs_who` restored (a bare
+/// `>=` instead of a real three-way comparison against a sha fallback),
+/// this test fails — merging b's commit into a fresh clone of a picks A's
+/// text ("ours" wins the `>=` tie), and merging a's commit into a fresh
+/// clone of b picks B's text (again "ours" wins), so the two directions
+/// disagree and the assertion below that they match fails with two
+/// different `problem:` values in `text1`/`text2`.
+#[test]
+fn concurrent_prose_edits_tied_on_time_and_identity_still_resolve_the_same_way() {
+    let root = scratch("prose-tied-identity");
+    let nodes = multinode::build(&root, &["a", "b"]);
+    let (a, b) = (&nodes[0], &nodes[1]);
+
+    assert_ok(
+        &a.forgectl(&[
+            "add-feature",
+            "shared",
+            "original problem",
+            "feature/shared",
+        ]),
+        "add-feature shared on a",
+    );
+    b.sync_from(a).expect("b must learn of the shared feature");
+
+    // Same commit time, same committer identity, on two nodes that never
+    // saw each other's edit — the shape the module docs call "the realistic
+    // default" for two nodes sharing one machine's global git identity.
+    let tied_env: &[(&str, &str)] = &[
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+        ("GIT_AUTHOR_EMAIL", "same@node.example"),
+        ("GIT_COMMITTER_EMAIL", "same@node.example"),
+    ];
+    assert_ok(
+        &a.forgectl_with_env(&["set-problem", "shared", "problem text from A"], tied_env),
+        "set-problem on a",
+    );
+    assert_ok(
+        &b.forgectl_with_env(&["set-problem", "shared", "problem text from B"], tied_env),
+        "set-problem on b",
+    );
+
+    let a_bare = forge_core::plan::bare_dir(&a.plan_store);
+    let b_bare = forge_core::plan::bare_dir(&b.plan_store);
+
+    // Confirm the fixture actually built the tie it claims to, rather than
+    // trusting `GIT_*_DATE`/`GIT_*_EMAIL` silently did nothing: both commits
+    // must report the same time and the same committer email, and — since
+    // this is real content on two independent nodes — different shas.
+    let a_head = git_ok(&a_bare, &["rev-parse", "plan"]).trim().to_string();
+    let b_head = git_ok(&b_bare, &["rev-parse", "plan"]).trim().to_string();
+    assert_ne!(a_head, b_head, "the two nodes must have diverged");
+    let a_meta = git_ok(&a_bare, &["log", "-1", "--format=%ct %ce", &a_head]);
+    let b_meta = git_ok(&b_bare, &["log", "-1", "--format=%ct %ce", &b_head]);
+    assert_eq!(
+        a_meta, b_meta,
+        "the fixture must produce a genuine tie on time and committer identity"
+    );
+
+    let dir1 = merge_into_fresh_clone(&root, "a-pulls-b", &a_bare, &b_bare);
+    let dir2 = merge_into_fresh_clone(&root, "b-pulls-a", &b_bare, &a_bare);
+
+    let text1 = feature_file(&dir1, "shared");
+    let text2 = feature_file(&dir2, "shared");
+
+    assert_eq!(
+        text1, text2,
+        "two commits tied on both commit time and committer identity must still resolve \
+         identically regardless of which side runs the merge — got:\n--- dir1 ---\n{text1}\n\
+         --- dir2 ---\n{text2}"
+    );
+}
+
 /// Criterion 2's list rule (union) and the test plan's "concurrent criteria
 /// additions union rather than clobber": two nodes each add a *different*
 /// criterion to the same feature, starting from a shared base criterion, and
@@ -422,6 +503,100 @@ fn a_dependency_cycle_across_two_files_fails_the_sync_and_leaves_the_plan_unchan
     // undone merge must NOT have left behind is `f-b`'s half: B's
     // `add-dependency f-b -d f-a`, which is only a cycle once both halves
     // exist together.
+    assert!(
+        !feature_file(&a.plan_store, "f-b").contains("f-a"),
+        "the undone merge must not have left the other half of the cycle behind"
+    );
+}
+
+/// `--peer <node-id>=<path>`, the same flag shape `claim`/`who-holds` and
+/// `protocol_version_negotiation.rs` already use.
+fn peer_flag(peer: &multinode::Node) -> String {
+    format!("{}={}", peer.id, peer.plan_store.display())
+}
+
+/// The previous test proves `sync_plan_from`'s whole-graph cycle check is
+/// correct as a function. It does not prove anything reaches that function
+/// in production: the only shipped command that pulls a peer's plan branch
+/// is `forgectl node sync-plan` (`NodeCommands::SyncPlan` in `src/lib.rs`),
+/// and calling the library function directly, as the previous test does, is
+/// silent about whether that command actually calls it too. This test
+/// exercises the same cross-file-cycle setup through that real subcommand,
+/// as a separate process, exactly the way `protocol_version_negotiation.rs`
+/// drives `node sync-plan` for its own criteria.
+///
+/// Defeat run (recorded in the session's structured report): with
+/// `NodeCommands::SyncPlan`'s pull reverted to a bare
+/// `forge_core::plan::git::pull` (no `sync_plan_from` wrapper), this test's
+/// `sync-plan` invocation exits 0 ("synced plan branch ... compatible") and
+/// leaves both `f-a -> f-b` and `f-b -> f-a` live in the merged plan — the
+/// same cycle the previous test's direct call correctly refuses, now
+/// silently committed by the actual CLI.
+#[test]
+fn a_dependency_cycle_across_two_files_fails_the_real_sync_plan_command() {
+    let root = scratch("dependency-cycle-cli");
+    let nodes = multinode::build(&root, &["a", "b"]);
+    let (a, b) = (&nodes[0], &nodes[1]);
+
+    assert_ok(
+        &a.forgectl(&["add-feature", "f-a", "problem a", "feature/a"]),
+        "add f-a",
+    );
+    assert_ok(
+        &a.forgectl(&["add-feature", "f-b", "problem b", "feature/b"]),
+        "add f-b",
+    );
+    b.sync_from(a)
+        .expect("b must learn of both features before either gains a dependency");
+
+    // Each edge is valid in isolation — neither node can see the other's
+    // edit, and `add-dependency` would refuse either half on its own if it
+    // could see both.
+    assert_ok(
+        &forgectl_with_replan(a, &["add-dependency", "f-a", "-d", "f-b"]),
+        "a depends on b, on node a",
+    );
+    assert_ok(
+        &forgectl_with_replan(b, &["add-dependency", "f-b", "-d", "f-a"]),
+        "b depends on a, on node b",
+    );
+
+    // `node sync-plan` refuses outright when the peer has not announced a
+    // protocol version — `peer-status` must run on b first, same as
+    // `protocol_version_negotiation.rs`'s compatible-sync test.
+    assert_ok(&b.forgectl(&["peer-status"]), "peer-status on b");
+
+    let before_head = git_ok(
+        &forge_core::plan::bare_dir(&a.plan_store),
+        &["rev-parse", "plan"],
+    );
+
+    let synced = a.forgectl(&["node", "sync-plan", "--peer", &peer_flag(b)]);
+    assert!(
+        !synced.status.success(),
+        "a merge that closes a cross-file dependency cycle must be refused by the real \
+         sync-plan command, not silently committed: {}{}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+    let message = format!("{}{}", stdout(&synced), stderr(&synced));
+    assert!(
+        message.contains("cycle"),
+        "the refusal must name the problem as a cycle: {message}"
+    );
+    assert!(
+        message.contains("f-a") || message.contains("f-b"),
+        "the refusal must name at least one of the two features in the cycle: {message}"
+    );
+
+    let after_head = git_ok(
+        &forge_core::plan::bare_dir(&a.plan_store),
+        &["rev-parse", "plan"],
+    );
+    assert_eq!(
+        before_head, after_head,
+        "a refused sync-plan must leave the plan's branch exactly where it was"
+    );
     assert!(
         !feature_file(&a.plan_store, "f-b").contains("f-a"),
         "the undone merge must not have left the other half of the cycle behind"

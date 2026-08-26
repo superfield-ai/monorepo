@@ -1096,6 +1096,16 @@ enum NodeCommands {
     /// reads a peer's claims today: directly out of its plan-store git
     /// repository (see `forge_core::protocol`'s module docs), because there
     /// is no live channel yet for the real `peer-status` probe to run over.
+    ///
+    /// Once the version check clears, the actual pull runs through
+    /// [`forge_core::plan::sync_plan_from`], not a bare `git pull` — that is
+    /// what gives this command `plan-merge-driver`'s whole-graph dependency
+    /// cycle check for free: a cycle spanning two different feature files,
+    /// which no per-file merge driver ever sees (see `merge_driver`'s module
+    /// docs), is caught here and the merge is undone with `git reset --hard`
+    /// rather than left in the plan. This is the one production path that
+    /// exercises that check — `tests/plan_merge_driver.rs` proves it against
+    /// this real subcommand, not just against the library function.
     SyncPlan {
         /// The one peer to pull from, as `<node-id>=<path-to-its-plan-store>`
         /// — the same `--peer` shape `claim`/`who-holds` already use.
@@ -5969,7 +5979,11 @@ fn run_node_command(
                             return CommandOutcome::failed();
                         }
                     };
-                    match forge_core::plan::git::pull(&store, &url, forge_core::plan::PLAN_BRANCH) {
+                    match forge_core::plan::sync_plan_from(
+                        &store,
+                        &url,
+                        forge_core::plan::PLAN_BRANCH,
+                    ) {
                         Ok(()) => {
                             println!(
                                 "{self_node}: synced plan branch from {} (protocol {theirs}, \
