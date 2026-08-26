@@ -23,10 +23,18 @@
 //! consumer and compiles into none of the other ten.
 //!
 //! Deliberately outside `forge_core`, too: this is fixture code for test
-//! binaries that already run the real compiled binary
-//! (`CARGO_BIN_EXE_forgectl`) rather than calling into the library in
-//! process — the pattern every file under `tests/` already uses, and the only
-//! one that can see what `forgectl` prints and what it leaves on disk.
+//! binaries that run the real compiled binary (`CARGO_BIN_EXE_forgectl`)
+//! rather than calling into the library in process. That is how most of
+//! `tests/` works, not all of it: of the 19 top-level files in `tests/*.rs`,
+//! 16 spawn `CARGO_BIN_EXE_forgectl` directly (`grep -l
+//! CARGO_BIN_EXE_forgectl tests/*.rs`), and this module's own consumer,
+//! `multinode_harness.rs`, reaches it indirectly through here, making 17.
+//! Two files do neither: `plugin_version_check.rs` runs
+//! `scripts/check-plugin-version.sh`, a shell script, never the `forgectl`
+//! binary; `single_binary_name.rs` does static analysis of tracked files and
+//! spawns no process at all. So this is the majority pattern in `tests/`,
+//! not a universal one — chosen here because it is the only pattern that can
+//! see what `forgectl` prints and what it leaves on disk.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -82,10 +90,29 @@ impl Node {
     /// test plan asks only that two nodes exercise *a* sync primitive, not
     /// that this feature build one.
     ///
-    /// `--allow-unrelated-histories` is required on a first sync between any
-    /// two nodes: each one's plan store was bootstrapped independently
-    /// (`forge_core::plan::bootstrap`), so their root commits share no
-    /// ancestor and git refuses the merge without it.
+    /// `--allow-unrelated-histories` is required on most first syncs between
+    /// two nodes: each one's plan store is bootstrapped independently
+    /// (`forge_core::plan::bootstrap`), from a commit with no parent, so two
+    /// nodes' root commits usually share no ancestor and git refuses the
+    /// merge without it. "Usually", not "never": bootstrap's commit is
+    /// built from an empty tree with a fixed message and no explicit
+    /// timestamp, so two nodes bootstrapped in the same wall-clock second
+    /// produce byte-identical root commits, which need no such flag —
+    /// harmless to pass regardless, since a fast-forward ignores it.
+    ///
+    /// `--no-rebase` is required unconditionally, not just for the
+    /// unrelated-histories case above: whenever the two branches actually
+    /// diverge (each has a commit the other lacks — normal once `peer` has
+    /// added anything past its own bootstrap commit), a bare `git pull`
+    /// asks the caller's `pull.rebase`/`pull.ff` config how to reconcile
+    /// them, and fails outright ("Need to specify how to reconcile
+    /// divergent branches") on any machine that has not set one — confirmed
+    /// by running the pull this harness builds with that flag removed,
+    /// against a plain `git config --global --get pull.rebase` returning
+    /// empty on this machine: it fails every time the two nodes' bootstrap
+    /// commits land in different seconds, and never when they land in the
+    /// same one, so this is a real, machine- and timing-dependent bug this
+    /// flag closes rather than a flake.
     ///
     /// Errs — rather than hanging or silently no-op-ing — when `peer` is away
     /// (see [`Node::go_away`]): the `file://` URL simply does not resolve, so
@@ -100,6 +127,7 @@ impl Node {
                 "pull",
                 "--quiet",
                 "--no-edit",
+                "--no-rebase",
                 "--allow-unrelated-histories",
                 &url,
                 forge_core::plan::PLAN_BRANCH,
