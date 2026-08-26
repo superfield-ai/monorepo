@@ -57,6 +57,21 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
         .expect("the forgectl binary must be runnable")
 }
 
+/// [`forgectl`] with the `gate` capability granted, which `merge-feature`
+/// requires since `gate-sha-binding`. Kept separate so every other call in
+/// this file still exercises the default (ungated) grant.
+fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env("FORGECTL_CAPS", "gate")
+        .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
+        .output()
+        .expect("the forgectl binary must be runnable")
+}
+
 /// The same, run from `dir` — for the commands whose answer is about the
 /// working tree the process is standing in.
 fn forgectl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
@@ -108,7 +123,7 @@ fn store_with_a_feature(name: &str) -> (PathBuf, PathBuf) {
 fn a_blocked_merge_exits_with_the_refusal_code() {
     let (root, store) = store_with_a_feature("blocked-merge");
 
-    let out = forgectl(&store, &["merge-feature", "auth"]);
+    let out = forgectl_gate(&store, &["merge-feature", "auth"]);
     assert_eq!(
         code(&out),
         REFUSED,
@@ -136,7 +151,7 @@ fn a_blocked_merge_exits_with_the_refusal_code() {
 fn a_merge_of_an_unknown_id_is_refused() {
     let (root, store) = store_with_a_feature("unknown-merge");
 
-    let out = forgectl(&store, &["merge-feature", "no-such-feature"]);
+    let out = forgectl_gate(&store, &["merge-feature", "no-such-feature"]);
     assert_eq!(code(&out), REFUSED, "stdout:\n{}", stdout(&out));
     assert!(
         stderr(&out).contains("no-such-feature"),

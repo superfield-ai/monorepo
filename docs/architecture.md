@@ -506,12 +506,13 @@ Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space
 | `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
 | `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
 | `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` |
+| `gate` | `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import` |
 
-The three lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
+The four lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
 
 Three states, deliberately distinct:
 
-- **Unset** — the default grant, `spec` + `plan`. Ordinary work needs no setup; only reorganization is withheld.
+- **Unset** — the default grant, `spec` + `plan`. Ordinary work needs no setup; reorganization and gate declarations are withheld.
 - **Set and non-empty** — exactly what it lists, replacing the default rather than adding to it.
 - **Set and empty** (`FORGECTL_CAPS=`) — nothing granted. The read-only posture, and the reason empty isn't folded into unset.
 
@@ -519,7 +520,9 @@ An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAP
 
 The gate runs in `run()` **before the database is loaded**, so a refused command cannot create or touch `.forgectl.db`. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
 
-Never gated: every read-only query, and everything that records what git, CI, or a review gate actually did (`sync-*`, `set-branch`, `set-ci`, `set-review`, `merge-feature`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
+Never gated: every read-only query, and everything that records what git or CI actually did without also declaring a verdict on it (`sync-*`, `set-branch`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
+
+`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` moved out of that ungated set in `gate-sha-binding`: a gate verdict is mutable, hand-settable state, and stamping one — or merging on the strength of one, or moving what a verdict is even about, or replacing the whole store `import --force` can — is a stronger claim than recording what git/CI did. They now need the `gate` capability, not granted by default, listed in the table above.
 
 `FORGECTL_AGENT`, if set, names the caller in refusal messages. It grants nothing — it is a label for the log, not an identity check.
 
@@ -536,8 +539,8 @@ Never gated: every read-only query, and everything that records what git, CI, or
 | `remove-feature <id>` | yes | Delete a feature's record outright — one commit, whose subject is the invocation, so `git -C <store> log` says what went and `git revert` puts it back. Refused while another feature depends on the id, or a group lists it as a child, names it as its scout feature, or has it in a parallel group — the refusal names the holder. There is no `--force`, because the selectors (`feature_deps_closed`, `group_complete`) read a deleted id as work that has not finished: the dependent never becomes ready, the group never completes, and neither stall says why. `validate-feature` *does* name a dangling dependency, but only for the one record you ask it about. Works on an archived record too. Needs `replan`: taking work out of the ledger is a re-plan, not a spec edit |
 | `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed` (`merged` is refused — merged-ness is read back from git, so it would not stick). Needs `replan`: `set-status` can only ever remove work from the selectable set, and this is its inverse |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
-| `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current) |
-| `set-review <id> <verdict>` | yes | Record review gate result |
+| `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current). Needs `gate`: a green stamp is a claim, not a record of git/CI reality on its own |
+| `set-review <id> <verdict>` | yes | Record review gate result. Needs `gate`, for the same reason `set-ci` does |
 | `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
 | `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
 | `set-parallel-safe <id> --safe <true\|false>` | yes | Set parallel_safe flag (default: false) |
@@ -599,7 +602,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
 | `archive-status [--month YYYY-MM] [--json]` | no | Report what is archived per completion month, and how much is still active; `--month` lists one month by id |
 | `export` | no | Dump full DB as `{"schema_version", "db"}` JSON to stdout |
-| `import [file] [--force]` | yes | Restore a database from `export`'s JSON (stdin if no file given); refuses to overwrite an existing file without `--force` |
+| `import [file] [--force]` | yes | Restore a database from `export`'s JSON (stdin if no file given); refuses to overwrite an existing file without `--force`. Needs `gate`: `--force` replaces every feature and group the store holds, the strongest rewrite forgectl offers |
 | `show-capabilities` | no | Report the caller's `FORGECTL_CAPS` grants and what each unlocks |
 | `node init` | writes a file, not the plan | Generate this node's Ed25519 key if it has none, and print the identity; idempotent |
 | `node show` | no | Print this node's id, fingerprint, label, public key, and this process's agent id |

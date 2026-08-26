@@ -83,6 +83,37 @@ fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
         .expect("the forgectl binary must be runnable")
 }
 
+/// [`forgectl`] with the `gate` capability granted, which `set-ci` and
+/// `import` require since `gate-sha-binding`. Kept separate for the same
+/// reason [`forgectl_replan`] is: every other command in this file keeps
+/// running under the default grant.
+fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .current_dir(beside(store))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .env("FORGECTL_CAPS", "gate")
+        .env_remove("FORGECTL_AGENT")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
+        .output()
+        .expect("the forgectl binary must be runnable")
+}
+
+/// [`ok`] for a command that needs `gate`.
+fn ok_gate(store: &Path, args: &[&str]) -> String {
+    let out = forgectl_gate(store, args);
+    assert!(
+        out.status.success(),
+        "`forgectl {}` exited {:?}\nstdout:\n{}\nstderr:\n{}",
+        args.join(" "),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// [`ok`] for a command that needs `replan`.
 fn ok_replan(store: &Path, args: &[&str]) -> String {
     let out = forgectl_replan(store, args);
@@ -460,7 +491,7 @@ fn a_restore_into_a_fresh_store_files_history_under_the_same_months() {
     std::fs::write(&dump, ok(&store, &["export"])).unwrap();
 
     let restored = root.join("elsewhere.plan");
-    let out = forgectl(&restored, &["import", dump.to_str().unwrap()]);
+    let out = forgectl_gate(&restored, &["import", dump.to_str().unwrap()]);
     assert!(
         out.status.success(),
         "import failed: {}",
@@ -829,7 +860,7 @@ fn an_archived_id_reports_its_derived_state_like_an_active_one() {
     );
     let sha = "1111111111111111111111111111111111111111";
     ok(&store, &["set-branch", "dropped", sha]);
-    ok(&store, &["set-ci", "dropped", "--green", "true"]);
+    ok_gate(&store, &["set-ci", "dropped", "--green", "true"]);
 
     let active = ok(&store, &["show-feature", "dropped"]);
     ok(&store, &["set-status", "dropped", "wontfix"]);

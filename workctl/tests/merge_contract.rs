@@ -48,11 +48,17 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Exactly the argv `workctl::merge_feature` builds, so what this measures is
 /// what the harness will actually see.
+///
+/// `FORGECTL_CAPS=gate` is granted rather than left unset: since
+/// `gate-sha-binding`, `merge-feature` needs the `gate` capability, and this
+/// file tests the merge *contract* — the exit-code and stdout shape a real
+/// merge or a real refusal produces — not the capability gate itself, which
+/// `caps_*` tests in `src/lib.rs` already cover.
 fn merge_feature(store: &Path, feature_id: &str) -> Output {
     Command::new(forgectl())
         .args(["merge-feature", feature_id, "--db"])
         .arg(store)
-        .env_remove("FORGECTL_CAPS")
+        .env("FORGECTL_CAPS", "gate")
         .env_remove("FORGECTL_AGENT")
         .output()
         .expect("the forgectl binary must be runnable")
@@ -68,13 +74,18 @@ fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
 
 /// Run `forgectl --db <store> <args…>` from `dir`, so the git-facing commands see
 /// the repository this test built rather than the one it is running inside.
+///
+/// `spec,plan,gate` rather than the unset default: this fixture also runs
+/// `set-criteria` (needs `spec`) and `set-ci`/`set-review` (need `gate` since
+/// `gate-sha-binding`) down the same helper, and the default grant alone
+/// covers neither the `spec` half (fine) nor the `gate` half (not fine).
 fn forgectl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
     Command::new(forgectl())
         .current_dir(dir)
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
+        .env("FORGECTL_CAPS", "spec,plan,gate")
         .env_remove("FORGECTL_AGENT")
         .output()
         .expect("the forgectl binary must be runnable")
