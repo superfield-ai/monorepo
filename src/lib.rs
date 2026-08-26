@@ -2,8 +2,8 @@ use clap::{Parser, Subcommand};
 use forge_core::exit::{CommandOutcome, EXIT_NOT_APPLICABLE, EXIT_REFUSED};
 use forge_core::plan::schema;
 use forge_core::{
-    claim_state, ClaimState, CompletionRule, Database, Feature, FeatureKind, FeatureStatus,
-    GateVerdict, Group, GroupChild, ParallelGroup, SCHEMA_VERSION,
+    claim_state, dominant_skip_cause, ClaimState, CompletionRule, Database, ExplainedSkip, Feature,
+    FeatureKind, FeatureStatus, GateVerdict, Group, GroupChild, ParallelGroup, SCHEMA_VERSION,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -640,6 +640,14 @@ enum Commands {
         /// them next).
         #[arg(long)]
         claim: bool,
+        /// List every ready feature the wave left out and the full reason —
+        /// not parallel-safe, same group as the primary, a touchpoint
+        /// conflict (naming the paths), or claimed by someone else. Answers
+        /// "why is my wave narrow" in full; the plain output only names the
+        /// touchpoint conflicts and, when the wave is down to one, the
+        /// single most common cause.
+        #[arg(long)]
+        explain: bool,
     },
     /// Take the claim on the feature named here, rather than on whatever the
     /// selectors would have picked.
@@ -2643,6 +2651,14 @@ fn execute_command(
             let caller = caller_of(agent);
             let ready = db.ready_ordered(Some(caller), now);
             let next = db.select_next(Some(caller), now);
+            // Same call `select-batch` and `tick` make (max_speculative=2),
+            // so the number printed here is what `select-batch` would
+            // actually return right now, not an estimate of it — see
+            // `wave-width-invisible`: READY NOW used to be read as if it were
+            // dispatch width, and the two can differ by an order of
+            // magnitude once `parallel_safe`/group/touchpoints are accounted
+            // for.
+            let wave = db.select_batch(Some(caller), now, 2);
             let trunk = db.effective_default_branch().to_string();
             let dirty = trunk_dirt(db).unwrap_or_default();
 
@@ -2712,6 +2728,7 @@ fn execute_command(
                         "features_done": done,
                         "features_archived": archived,
                         "features_ready": ready.len(),
+                        "wave_width": wave.len(),
                         "groups_total": groups_total,
                         "groups_complete": groups_done,
                         "trunk": trunk,
@@ -2778,7 +2795,36 @@ fn execute_command(
 
             if !ready.is_empty() {
                 println!();
-                println!("READY NOW ({}), in pick order", ready.len());
+                // "wave of M" is `select-batch`'s actual return length right
+                // now (`Database::select_batch`, same max_speculative=2), not
+                // an estimate — ready-count and dispatch-width are different
+                // facts, and reporting only the first is what let an operator
+                // read "10 ready now" as ten-wide parallelism when
+                // `select-batch` could return exactly one.
+                println!(
+                    "READY NOW ({} ready, wave of {}), in pick order",
+                    ready.len(),
+                    wave.len()
+                );
+                // When the wave narrows to one despite more being ready, name
+                // the dominant cause here too — this is the view an operator
+                // reads first, and it should not need a second command
+                // (`select-batch --explain`) just to learn why.
+                if wave.len() == 1 && ready.len() > 1 {
+                    let explanation = db.select_batch_explain(Some(caller), now, 2);
+                    let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
+                    let relevant: Vec<ExplainedSkip> = explanation
+                        .skipped
+                        .into_iter()
+                        .filter(|s| ready_set.contains(s.feature_id.as_str()))
+                        .collect();
+                    if let Some((cause, count)) = dominant_skip_cause(&relevant) {
+                        println!(
+                            "  most ({}) are {} — see `forgectl select-batch --explain`",
+                            count, cause
+                        );
+                    }
+                }
                 // The forge's own ordering, not a re-derivation of it. Walking
                 // the group tree looked equivalent and was not: it knew nothing
                 // about bumps, so the instant anything was bumped this list
@@ -3490,6 +3536,7 @@ fn execute_command(
             max_speculative,
             allow_dirty,
             claim,
+            explain,
         } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
                 return CommandOutcome::refused();
@@ -3517,6 +3564,45 @@ fn execute_command(
             // two features that both edit src/lib.rs be proposed together.
             for skip in &selection.skipped {
                 println!("  SKIP {}", skip);
+            }
+            if explain {
+                // The full accounting: every ready candidate the wave left
+                // out, not only the touchpoint-tested ones printed above.
+                // `select_batch_explain` reuses `select_batch_with_skips` and
+                // the selectors' own predicates rather than re-deriving any
+                // of this — see its doc comment in `dag.rs`.
+                let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
+                if explanation.skipped.is_empty() {
+                    println!("EXPLAIN: nothing else was ready.");
+                } else {
+                    println!("EXPLAIN");
+                    for skip in &explanation.skipped {
+                        println!("  {}", skip);
+                    }
+                }
+            } else {
+                // When the wave narrowed all the way to one and more than one
+                // feature was actually ready, name the single most common
+                // cause in one line. `--explain` gives the full breakdown;
+                // this gives the one thing worth knowing without it.
+                let ready = db.ready_ordered(Some(caller), now);
+                if batch.len() == 1 && ready.len() > 1 {
+                    let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
+                    let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
+                    let relevant: Vec<ExplainedSkip> = explanation
+                        .skipped
+                        .into_iter()
+                        .filter(|s| ready_set.contains(s.feature_id.as_str()))
+                        .collect();
+                    if let Some((cause, count)) = dominant_skip_cause(&relevant) {
+                        println!(
+                            "  Wave is 1 of {} ready: most ({}) are {} — see --explain.",
+                            ready.len(),
+                            count,
+                            cause
+                        );
+                    }
+                }
             }
             // Only the primary is claimed: the speculative picks stay open
             // for whoever actually runs select-next/select-batch on them —
@@ -8171,6 +8257,7 @@ mod tests {
                     max_speculative: 2,
                     allow_dirty: false,
                     claim: true,
+                    explain: false,
                 },
                 Some("agent-1"),
                 1_000,
