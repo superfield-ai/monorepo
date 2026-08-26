@@ -320,12 +320,14 @@ pub struct CiSection {
     /// The one-step special case, and the only form anything runs today.
     #[serde(default)]
     pub command: String,
-    /// Named steps, for when one command is not enough. Nothing executes these
-    /// yet.
+    /// Named steps, for when one command is not enough. Nothing executes these yet.
     #[serde(default)]
     pub workflow: Vec<CiStep>,
     /// Which step names must be green before a merge. Every name here must
-    /// name a declared step.
+    /// either name a declared `ci.workflow` step, or be the literal `"ci"`
+    /// while `ci.command` is set — `"ci"` (`forge_core::plan::results::WORKFLOW_NAME`)
+    /// is the one step name a plain `ci.command` run ever writes a result
+    /// for, so it is the one name satisfiable without a workflow at all.
     #[serde(default)]
     pub required_checks: Vec<String>,
     /// The image `run-ci`/`ci-exec` confine this project's CI command in — a
@@ -691,19 +693,38 @@ impl ProjectConfig {
             ));
         }
         for check in &self.ci.required_checks {
-            if !self.ci.workflow.iter().any(|step| &step.name == check) {
+            let declared_in_workflow = self.ci.workflow.iter().any(|step| &step.name == check);
+            // `"ci"` is satisfiable without any `ci.workflow` step: it is the
+            // literal name `run_ci` (`crates/workflow/src/lib.rs`) writes a
+            // result under for a plain `ci.command` run — see
+            // `forge_core::plan::results::WORKFLOW_NAME` and that function's
+            // `record.step = "ci"`. Without this, `ci.command` set plus
+            // `required_checks: ['ci']` — the one shape a real `run_ci`
+            // execution can ever satisfy — failed validation outright.
+            let satisfiable_by_plain_command =
+                check == crate::plan::results::WORKFLOW_NAME && !self.ci.command.is_empty();
+            if !declared_in_workflow && !satisfiable_by_plain_command {
                 return Err(format!(
-                    "{} requires the check '{}', but no step in 'ci.workflow' declares \
-                     that name. {} A required check that names nothing can never go \
-                     green.",
+                    "{} requires the check '{}', but {} A required check that names \
+                     nothing can never go green.",
                     file,
                     check,
-                    if self.ci.workflow.is_empty() {
-                        "'ci.workflow' declares no steps at all.".to_string()
+                    if self.ci.workflow.is_empty() && self.ci.command.is_empty() {
+                        "no step in 'ci.workflow' declares that name, 'ci.workflow' declares \
+                         no steps at all, and 'ci.command' is not set either."
+                            .to_string()
+                    } else if !self.ci.workflow.is_empty() {
+                        format!(
+                            "no step in 'ci.workflow' declares that name. The declared steps \
+                             are {}.",
+                            quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
+                        )
                     } else {
                         format!(
-                            "The declared steps are {}.",
-                            quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
+                            "'ci.command' is set, and the only check name a plain \
+                             'ci.command' run can ever satisfy is '{}', not '{}'.",
+                            crate::plan::results::WORKFLOW_NAME,
+                            check
                         )
                     }
                 ));
@@ -2373,6 +2394,44 @@ mod tests {
         assert!(
             err.contains("'test'"),
             "the declared steps must be listed: {}",
+            err
+        );
+    }
+
+    /// `ci-results-keyed-by-config` review finding (blocker): a plain
+    /// `ci.command` plus `required_checks: ['ci']` is the ONLY shape a real
+    /// `run_ci` execution can ever satisfy — `run_ci` desugars `ci.command`
+    /// into a single step it always writes a result for under the literal
+    /// name `"ci"` (`crates/workflow/src/lib.rs`, `record.step = "ci"`) and
+    /// never executes a single `ci.workflow` step. Before this fix, `validate`
+    /// rejected exactly this shape because `"ci"` named no declared
+    /// `ci.workflow` step, making criterion 5 ("required checks... actually
+    /// gates a merge") undeliverable through any config that passes
+    /// validation. This must parse.
+    #[test]
+    fn a_plain_ci_command_can_require_its_own_implicit_check() {
+        let config = ProjectConfig::parse(
+            "forge_protocol_version: 1\n\
+             ci:\n  command: 'cargo test'\n  required_checks:\n    - 'ci'\n",
+        )
+        .unwrap();
+        assert_eq!(config.ci.command, "cargo test");
+        assert_eq!(config.ci.required_checks, vec!["ci".to_string()]);
+    }
+
+    /// The flip side: a plain `ci.command` still cannot satisfy a required
+    /// check under any OTHER name, because `run_ci` only ever writes a result
+    /// named `"ci"`. Naming anything else must still be refused.
+    #[test]
+    fn a_plain_ci_command_cannot_require_any_other_check_name() {
+        let err = ProjectConfig::parse(
+            "ci:\n  command: 'cargo test'\n  required_checks:\n    - 'lint'\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("'lint'"), "{}", err);
+        assert!(
+            err.contains("'ci.command' is set"),
+            "the message should explain the plain-command case: {}",
             err
         );
     }

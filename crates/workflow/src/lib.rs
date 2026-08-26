@@ -297,7 +297,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // — the one step this function can produce evidence for; a project
     // whose `required_checks` name anything else is not satisfiable by this
     // path today, since `ci.workflow`'s named steps are declared but nothing
-    // executes them yet (`CiSection::workflow`'s own doc comment).
+    // executes them yet (`CiSection::workflow`'s own doc comment). `ci.command`
+    // plus `required_checks: ['ci']` — the one shape this function CAN
+    // satisfy — is the shape `ProjectConfig::validate` accepts as the plain-
+    // command special case (`crates/core/src/config.rs`, the `check ==
+    // forge_core::plan::results::WORKFLOW_NAME` branch); naming anything else
+    // in `required_checks` alongside a plain `ci.command` is refused at parse
+    // time, before this function ever runs.
     //
     // Best-effort and silent on failure: the legacy `ci_checks_green` field
     // set just below is still the verdict of record for every project that
@@ -1740,6 +1746,82 @@ mod tests {
             db.check_merge_ready("x")
                 .contains(&"required-check-missing"),
             "a changed ci_command must not inherit the old run's green result"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Review finding (blocker): the test above builds `Config` directly in
+    /// Rust, which never exercises `ProjectConfig::parse`/`validate` and so
+    /// could not have caught that a real `.forgectl.yaml` with `ci.command`
+    /// set and `required_checks: ['ci']` — the only shape `run_ci` can ever
+    /// satisfy — used to fail validation outright (`ci.required_checks` names
+    /// a step no `ci.workflow` declares, and `command`/`workflow` are
+    /// mutually exclusive). This test starts from the literal YAML text a
+    /// project commits, parses and resolves it exactly as `forgectl` does,
+    /// and only then runs `run_ci` and checks the gate — so a regression that
+    /// reintroduces the validation rejection fails *this* test even though
+    /// `run_ci_writes_a_keyed_result_that_a_config_change_invalidates` above
+    /// would keep passing.
+    #[test]
+    fn a_real_forgectl_yaml_with_required_checks_ci_validates_and_gates() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-real-yaml-required-check-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let store = repo.parent().unwrap().join("proj.plan");
+        Database::new()
+            .save(&store)
+            .expect("bootstrap the plan store");
+
+        sh(
+            &repo.join("../wt-x"),
+            "echo work > work.txt && git add -A && git commit -qm work",
+        );
+
+        // The literal text a project would commit at `.forgectl.yaml`. No
+        // `ci.workflow` step named `ci` exists here — `command` and
+        // `workflow` are mutually exclusive — so this parses only because
+        // `"ci"` is the one check name a plain `ci.command` can satisfy.
+        let yaml = format!(
+            "forge_protocol_version: 1\n\
+             ci:\n  \
+             command: 'true'\n  \
+             required_checks:\n    - 'ci'\n\
+             sandbox:\n  image: '{TEST_CI_IMAGE}'\n"
+        );
+        let project = forge_core::config::ProjectConfig::parse(&yaml)
+            .expect("a plain ci.command plus required_checks: ['ci'] must validate");
+        let mut config = forge_core::config::resolve(
+            &forge_core::config::Overrides::default(),
+            &forge_core::config::Env::default(),
+            Some(&project),
+            None,
+            None,
+        )
+        .expect("resolving a validated project config must not fail");
+        config.store_path = Some(store.clone());
+
+        let mut db = Database::new();
+        db.add_feature(merge_ready_feature("x", "feature/x"));
+        db.set_config(config);
+
+        sync_branch(&mut db, "x").unwrap();
+        let branch_sha = db.features["x"].branch_sha.clone();
+        db.get_feature_mut("x").unwrap().review_head_sha = branch_sha;
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            db.features["x"].ci_checks_green,
+            "the run itself must be green"
+        );
+        assert_eq!(
+            db.check_merge_ready("x"),
+            Vec::<&str>::new(),
+            "a real run_ci execution, under a real validated .forgectl.yaml, must satisfy \
+             the required check it names"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
