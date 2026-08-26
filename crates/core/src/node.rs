@@ -283,7 +283,7 @@ fn public_key_of(key_path: &Path) -> Result<String, String> {
 /// This is the definition, not an approximation of it, and
 /// `the_node_id_is_the_keys_own_fingerprint` checks it against what
 /// `ssh-keygen -l` prints for a key this process generated.
-fn fingerprint_bytes(public_key_line: &str) -> Result<[u8; 32], String> {
+pub(crate) fn fingerprint_bytes(public_key_line: &str) -> Result<[u8; 32], String> {
     let blob = public_key_line
         .split_whitespace()
         .nth(1)
@@ -318,7 +318,7 @@ pub fn fingerprint_to_id(fingerprint: &str) -> Result<String, String> {
 }
 
 /// Bytes as lowercase hex.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(out, "{byte:02x}");
@@ -331,7 +331,7 @@ const BASE64_ALPHABET: &[u8; 64] =
 
 /// Standard-alphabet base64 with the padding left off, which is how OpenSSH
 /// prints a fingerprint.
-fn base64_encode_unpadded(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode_unpadded(bytes: &[u8]) -> String {
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let b = [
@@ -354,7 +354,7 @@ fn base64_encode_unpadded(bytes: &[u8]) -> String {
 /// Written out rather than taken from a crate because this whole module's
 /// budget is "no new dependency", and the two things it decodes — a
 /// fingerprint and an ssh key blob — are both a few dozen bytes.
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut accumulator: u32 = 0;
     let mut bits: u32 = 0;
@@ -398,7 +398,7 @@ const SHA256_K: [u32; 64] = [
 /// Sixty lines of the published algorithm rather than a dependency, held to
 /// the published test vectors in `sha256_matches_the_published_vectors` and,
 /// end to end, against `ssh-keygen -l` itself.
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -467,7 +467,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 /// and a tool that decides to prompt must see EOF and fail rather than hang.
 /// ssh-keygen's own message comes back verbatim, because when key generation
 /// fails that message is the entire explanation.
-fn ssh_keygen(args: &[&str]) -> Result<String, String> {
+pub(crate) fn ssh_keygen(args: &[&str]) -> Result<String, String> {
     let out = Command::new("ssh-keygen")
         .args(args)
         .stdin(Stdio::null())
@@ -485,7 +485,7 @@ fn ssh_keygen(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn utf8(path: &Path) -> Result<&str, String> {
+pub(crate) fn utf8(path: &Path) -> Result<&str, String> {
     path.to_str().ok_or_else(|| {
         format!(
             "node key path is not valid UTF-8 and cannot be passed to ssh-keygen: {}",
@@ -523,6 +523,72 @@ fn urandom_eight() -> Option<[u8; 8]> {
     let mut bytes = [0u8; 8];
     file.read_exact(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// `n` bytes of randomness, for `pairing`'s one-time code — 128 bits of
+/// entropy per §7, which [`urandom_eight`] cannot supply on its own (it is
+/// fixed at eight).
+///
+/// Reads `/dev/urandom` in one `read_exact` the same way `urandom_eight`
+/// does, and falls back to the same pid/clock/stack mix, repeated with a
+/// different rotation per chunk so `n > 8` does not just tile one call's
+/// output. The fallback is weaker than the device and is not pretended
+/// otherwise: it exists so a pairing code still comes out *some* value on a
+/// host with no `/dev/urandom`, not so that value is fit to admit a peer on.
+pub(crate) fn urandom_bytes(n: usize) -> Vec<u8> {
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let mut bytes = vec![0u8; n];
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut counter: u64 = 0;
+    while out.len() < n {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()) | (d.as_secs() << 32))
+            .unwrap_or(0);
+        let here = 0u8;
+        let mixed = nanos
+            ^ (u64::from(std::process::id()) << 17)
+            ^ (&here as *const u8 as u64).rotate_left(29)
+            ^ counter.rotate_left(11);
+        counter = counter.wrapping_add(1);
+        out.extend_from_slice(&mixed.to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// HMAC-SHA256 (RFC 2104), built on [`sha256`] for the same reason `sha256`
+/// itself is hand-rolled: no hash crate lives here, and pairing (§7) needs a
+/// keyed MAC to prove knowledge of a one-time code or the unattended cluster
+/// secret without ever sending either one over the wire.
+///
+/// Checked against the published RFC 4231 test vectors in
+/// `hmac_sha256_matches_the_published_vectors`, the same standard the plain
+/// `sha256` implementation is held to.
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut block_key = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block_key[..32].copy_from_slice(&sha256(key));
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
+    }
+    let mut inner = ipad.to_vec();
+    inner.extend_from_slice(message);
+    let inner_hash = sha256(&inner);
+    let mut outer = opad.to_vec();
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
 }
 
 /// The generated name this process uses, made once and reused.
@@ -896,6 +962,30 @@ mod tests {
         assert_eq!(base64_encode_unpadded(b"abc"), "YWJj");
         assert_eq!(base64_decode("YWJj").unwrap(), b"abc");
         assert_eq!(base64_decode("YWI=").unwrap(), b"ab");
+    }
+
+    #[test]
+    fn hmac_sha256_matches_the_published_vectors() {
+        // RFC 4231 test case 1: a 20-byte key, shorter than the block size.
+        let key = [0x0bu8; 20];
+        assert_eq!(
+            hex(&hmac_sha256(&key, b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 test case 2: "key" and "what do ya want for nothing?".
+        assert_eq!(
+            hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // A key longer than the 64-byte block size must be hashed down first.
+        let long_key = [0xaau8; 131];
+        assert_eq!(
+            hex(&hmac_sha256(
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 
     #[test]

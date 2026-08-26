@@ -550,6 +550,33 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// The forced ssh command an admitted peer's `authorized_keys` entry
+    /// names (`docs/technical/multimaster-forge.md` §7) — "the honest sense
+    /// in which forgectl is a git server" (this feature's handoff note).
+    ///
+    /// Reads `SSH_ORIGINAL_COMMAND` the way sshd sets it for a forced
+    /// command, refuses anything but `git-upload-pack`/`git-receive-pack` on
+    /// exactly `--repo`, and execs the real `git` subprocess with stdio
+    /// inherited so the client on the other end of the pipe is talking to
+    /// git itself. `--node` names whose namespace a `receive-pack` may write
+    /// to (`refs/forge/<node>/*`); it is not authenticated here — the ssh
+    /// key that reached this forced command already *is* the authentication,
+    /// the same as any `authorized_keys` forced command anywhere.
+    ///
+    /// Never run by a human directly: `forgectl node join`/`node pair` write
+    /// the `command="…"` line that invokes this, and an operator only ever
+    /// sees it in `cat authorized_keys`.
+    GitServe {
+        /// The node id this key was admitted under — whose `refs/forge/*`
+        /// namespace a `receive-pack` through this invocation may write to.
+        #[arg(long)]
+        node: String,
+        /// The one bare repository this key may reach. A request naming any
+        /// other path is refused, even if it is also a forge repo this host
+        /// serves.
+        #[arg(long)]
+        repo: PathBuf,
+    },
     Export,
     /// Import a database previously produced by `export`, restoring it from JSON.
     ///
@@ -870,6 +897,101 @@ enum NodeCommands {
     /// Print this node's id, its fingerprint, its public key, and what signs
     /// with it.
     Show,
+    /// Open a one-time pairing listener (§7): a joiner that presents the
+    /// printed code within the TTL is admitted to the whole fleet.
+    ///
+    /// Defaults are the security, not conveniences, per §7: loopback bind,
+    /// a ten-minute TTL, one claim then closed. `--listen` is the explicit
+    /// opt-in to bind beyond loopback — never the default in any code path.
+    /// `--port 0` (the default) asks the OS for an ephemeral port; a fixed
+    /// port is only ever what the operator names.
+    Pair {
+        /// Bind beyond loopback, at this address — an explicit opt-in.
+        /// Absent means `127.0.0.1`.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Port to bind. `0` (the default) asks the OS for an ephemeral one;
+        /// the bound address is printed either way.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Minutes the listener stays open for an unclaimed code.
+        #[arg(long, default_value_t = 10)]
+        ttl_mins: u64,
+        /// Also accept the unattended door (`--unattended` on `node join`):
+        /// `HMAC(secret, pubkey ‖ timestamp)`, where `secret` comes from the
+        /// env var `cluster.secret_env` names in the global config — never
+        /// written to a file, and used for admission only. Refused up front
+        /// when that key names no env var, or the env var is unset, so this
+        /// flag is never a silent no-op.
+        #[arg(long)]
+        allow_unattended: bool,
+        /// Seconds of clock skew an unattended proof's timestamp may carry.
+        #[arg(long, default_value_t = 300)]
+        max_skew_secs: u64,
+        /// Where this node's own `authorized_keys` lives. Required, with no
+        /// default — see `resolve_authorized_keys_path` for why a default
+        /// pointing at a real credentials file is refused on purpose.
+        #[arg(long)]
+        authorized_keys: Option<PathBuf>,
+    },
+    /// Present a pairing code (or the unattended secret) to `addr` — the
+    /// `host:port` [`NodeCommands::Pair`] printed — and be admitted.
+    ///
+    /// On success, both sides learn the other: the pairing node commits
+    /// `peers/<this-node-id>.yaml` to its own plan store and reconciles its
+    /// `authorized_keys`; this node commits `peers/<pairing-node-id>.yaml` to
+    /// *its* plan store and reconciles its own `authorized_keys` too — the
+    /// fleet's trust is uniform, so admission runs both directions from one
+    /// exchange.
+    Join {
+        /// `host:port` of the peer's open `node pair` listener.
+        addr: String,
+        /// The code `node pair` printed. Required unless `--unattended`.
+        #[arg(long)]
+        code: Option<String>,
+        /// Use the unattended door instead of a code: the env var
+        /// `cluster.secret_env` names, read fresh at the moment of the
+        /// attempt and never written anywhere.
+        #[arg(long)]
+        unattended: bool,
+        /// This node's label in the roster entry the pairing node writes.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Where this node's own `authorized_keys` lives. Required, with no
+        /// default.
+        #[arg(long)]
+        authorized_keys: Option<PathBuf>,
+    },
+    /// List the fleet roster committed in the plan store, and classify this
+    /// project's bootstrap seeds (`.forgectl.yaml`'s `peers:`) against it —
+    /// §7's "a URL whose key is not in the roster is refused, like an
+    /// unknown `known_hosts` entry".
+    List,
+    /// Revoke `id`: remove its roster entry and commit the removal.
+    ///
+    /// "Revocation is removing the roster entry" (§7) — every node drops the
+    /// key on its next [`NodeCommands::ReconcileKeys`], which this also runs
+    /// for this node's own `authorized_keys` immediately.
+    Remove {
+        id: String,
+        /// Where this node's own `authorized_keys` lives. Required, with no
+        /// default.
+        #[arg(long)]
+        authorized_keys: Option<PathBuf>,
+    },
+    /// Rewrite this node's managed block of `authorized_keys` so it holds
+    /// exactly one forced-command line per current roster entry.
+    ///
+    /// The primitive "every node drops the key on its next sync" (§7) is
+    /// built on: there is no sync daemon in this workspace yet (see
+    /// `tests/support/multinode.rs`), so "next sync" is the next time a node
+    /// pulls the roster and runs this.
+    ReconcileKeys {
+        /// Where this node's own `authorized_keys` lives. Required, with no
+        /// default.
+        #[arg(long)]
+        authorized_keys: Option<PathBuf>,
+    },
     /// Attempt to hold `task` under the peer-acknowledged claim protocol
     /// (`docs/technical/multimaster-forge.md` §2 and §5): write this node's
     /// own `refs/forge/<node-id>/claim/<task>`, ask every named peer, and
@@ -1235,6 +1357,12 @@ capability_families! {
         // loaded and so before this command runs at all, which is the order
         // that lets it be ungated and stateless at the same time.
         CiExec,
+        // The forced-command entry point (`docs/technical/multimaster-forge.md`
+        // §7): an admitted peer's forced ssh command *is* the gate, and it
+        // reads no plan (the store it may touch is named by `--repo`, not
+        // resolved from config) — the same reasoning `CiExec` is ungated for,
+        // just above.
+        GitServe,
         Export,
         Shell,
         SyncBranch,
@@ -4732,6 +4860,44 @@ fn execute_command(
             CommandOutcome::ok()
         }
         Commands::ShowCapabilities => show_capabilities(agent),
+        // `run()` exits on this arm directly for an ordinary invocation —
+        // the same optimization `CiExec` gets, and for the same reason
+        // (`run_git_serve` reads no plan config to answer). `forgectl shell`
+        // reaches here instead, the same way it reaches `CiExec`'s arm just
+        // above: a session must survive this the way it survives any other
+        // command's exit code, per `CommandOutcome`'s own doc comment on why
+        // nothing in this dispatcher calls `std::process::exit`.
+        Commands::GitServe { node, repo } => CommandOutcome::with_code(run_git_serve(&node, &repo)),
+    }
+}
+
+/// Decide and run the forced command: `forge_core::access::decide` answers
+/// what to do, and a `Run` decision is executed with `forge_git`'s
+/// stdio-inherited spawn — the only function in this codebase built for
+/// relaying a live git wire-protocol pipe rather than capturing output. See
+/// `forge_core::access`'s module docs for why the decision and the exec are
+/// split across two crates.
+fn run_git_serve(node: &str, repo: &Path) -> i32 {
+    let original = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+    match forge_core::access::decide(node, repo, original.as_deref()) {
+        forge_core::access::ServeDecision::Refuse(why) => {
+            eprintln!("forgectl: {why}");
+            1
+        }
+        forge_core::access::ServeDecision::Run { verb, repo, env } => {
+            match forge_git::run_inherited_env(
+                "git",
+                &[verb, repo.to_str().unwrap_or_default()],
+                None,
+                &env,
+            ) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("forgectl: {e}");
+                    1
+                }
+            }
+        }
     }
 }
 
@@ -5187,6 +5353,344 @@ fn run_node_command(
             }
         }
 
+        NodeCommands::Pair {
+            listen,
+            port,
+            ttl_mins,
+            allow_unattended,
+            max_skew_secs,
+            authorized_keys,
+        } => {
+            let Some(identity) = node_identity_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to pair into.");
+                return CommandOutcome::refused();
+            };
+            let bind_ip: std::net::IpAddr = match &listen {
+                None => std::net::IpAddr::from([127, 0, 0, 1]),
+                Some(addr) => match addr.parse() {
+                    Ok(ip) => ip,
+                    Err(e) => {
+                        println!("--listen {addr:?} is not an IP address: {e}");
+                        return CommandOutcome::refused();
+                    }
+                },
+            };
+            let env_name = config.cluster_secret_env.value.trim().to_string();
+            let unattended_secret: Option<(String, Vec<u8>)> = if allow_unattended {
+                if env_name.is_empty() {
+                    println!(
+                        "--allow-unattended needs `cluster.secret_env` set in the global \
+                         config; it names nothing."
+                    );
+                    return CommandOutcome::refused();
+                }
+                match std::env::var(&env_name) {
+                    Ok(v) if !v.is_empty() => Some((env_name.clone(), v.into_bytes())),
+                    _ => {
+                        println!(
+                            "--allow-unattended needs ${env_name} set in this process's \
+                             environment; it is unset."
+                        );
+                        return CommandOutcome::refused();
+                    }
+                }
+            } else {
+                None
+            };
+            let ak_path = match resolve_authorized_keys_path(authorized_keys) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            let ttl = std::time::Duration::from_secs(ttl_mins.saturating_mul(60));
+            let session =
+                match forge_core::pairing::PairSession::bind(&identity.id, bind_ip, port, ttl) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!("{e}");
+                        return CommandOutcome::refused();
+                    }
+                };
+            let addr = match session.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            println!(
+                "Pairing open for {ttl_mins}m on {addr} — on the joining node run:\n  \
+                 forgectl node join {addr} --code {}",
+                session.code_string()
+            );
+            if unattended_secret.is_some() {
+                println!("  (also accepting unattended joins via ${env_name})");
+            }
+            let repo_bare = forge_core::plan::paths::bare_dir(&store);
+            let signer = node::Signer::for_config(config);
+            let self_id = identity.id.clone();
+            let door = unattended_secret.as_ref().map(|(name, secret)| {
+                forge_core::pairing::UnattendedDoor {
+                    env_name: name.as_str(),
+                    secret: secret.as_slice(),
+                    max_skew_secs,
+                }
+            });
+            let run_outcome = session.run(&identity, door, |admission| {
+                let entry = forge_core::roster::RosterEntry {
+                    id: admission.node_id.clone(),
+                    label: admission.label.clone(),
+                    url: admission.url.clone(),
+                    pubkey: admission.pubkey_line.clone(),
+                };
+                forge_core::roster::write_entry(
+                    &store,
+                    &entry,
+                    &signer,
+                    &format!("admit {}", admission.node_id),
+                )?;
+                forge_core::access::reconcile(&store, &ak_path, &repo_bare, &self_id).map(|_| ())
+            });
+            match run_outcome {
+                Ok(summary) => {
+                    let close = match summary.close {
+                        forge_core::pairing::PairClose::SingleClaim => "code claimed",
+                        forge_core::pairing::PairClose::TimedOut => "timed out",
+                    };
+                    println!(
+                        "Pairing session closed ({close}); admitted {} peer(s).",
+                        summary.admitted.len()
+                    );
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    CommandOutcome::failed()
+                }
+            }
+        }
+
+        NodeCommands::Join {
+            addr,
+            code,
+            unattended,
+            label,
+            authorized_keys,
+        } => {
+            let Some(identity) = node_identity_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to join into.");
+                return CommandOutcome::refused();
+            };
+            let ak_path = match resolve_authorized_keys_path(authorized_keys) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            let joined = if unattended {
+                let env_name = config.cluster_secret_env.value.trim();
+                if env_name.is_empty() {
+                    println!(
+                        "--unattended needs `cluster.secret_env` set in the global config; it \
+                         names nothing."
+                    );
+                    return CommandOutcome::refused();
+                }
+                let secret = match std::env::var(env_name) {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => {
+                        println!(
+                            "--unattended needs ${env_name} set in this process's environment; \
+                             it is unset."
+                        );
+                        return CommandOutcome::refused();
+                    }
+                };
+                forge_core::pairing::join_via_unattended(
+                    &identity,
+                    &label,
+                    "",
+                    &addr,
+                    secret.as_bytes(),
+                )
+            } else {
+                let Some(code_text) = code.as_deref() else {
+                    println!("`node join` needs --code (or --unattended).");
+                    return CommandOutcome::refused();
+                };
+                let parsed = match forge_core::pairing::PairingCode::parse(code_text) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        println!("{e}");
+                        return CommandOutcome::refused();
+                    }
+                };
+                forge_core::pairing::join_via_code(&identity, &label, "", &addr, &parsed)
+            };
+            match joined {
+                Ok(outcome) => {
+                    println!("Paired with {}.", outcome.node_id);
+                    let entry = forge_core::roster::RosterEntry {
+                        id: outcome.node_id.clone(),
+                        label: String::new(),
+                        url: addr.clone(),
+                        pubkey: outcome.pubkey.clone(),
+                    };
+                    let signer = node::Signer::for_config(config);
+                    if let Err(e) = forge_core::roster::write_entry(
+                        &store,
+                        &entry,
+                        &signer,
+                        &format!("learn {}", outcome.node_id),
+                    ) {
+                        eprintln!("Error recording {}: {e}", outcome.node_id);
+                        return CommandOutcome::failed();
+                    }
+                    let repo_bare = forge_core::plan::paths::bare_dir(&store);
+                    if let Err(e) =
+                        forge_core::access::reconcile(&store, &ak_path, &repo_bare, &identity.id)
+                    {
+                        eprintln!("Error reconciling {}: {e}", ak_path.display());
+                        return CommandOutcome::failed();
+                    }
+                    println!("Roster updated; syncing.");
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    println!("Join refused: {e}");
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        NodeCommands::List => {
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to list.");
+                return CommandOutcome::refused();
+            };
+            let entries = forge_core::roster::list(&store);
+            if entries.is_empty() {
+                println!("The roster is empty.");
+            } else {
+                println!("Roster ({} peer(s)):", entries.len());
+                for e in &entries {
+                    let label = if e.label.is_empty() {
+                        "(no label)"
+                    } else {
+                        e.label.as_str()
+                    };
+                    println!("  {}  {label}  {}", e.id, e.url);
+                }
+            }
+            if config.peers.value.is_empty() {
+                println!("No bootstrap seeds configured (`peers:` in .forgectl.yaml).");
+            } else {
+                println!("Bootstrap seeds:");
+                for seed in &config.peers.value {
+                    match forge_core::roster::classify_seed(&store, seed) {
+                        Ok((id, location)) => println!("  known: {id} = {location}"),
+                        Err(why) => println!("  {why}"),
+                    }
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        NodeCommands::Remove {
+            id,
+            authorized_keys,
+        } => {
+            let Some(self_id) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to remove.");
+                return CommandOutcome::refused();
+            };
+            let signer = node::Signer::for_config(config);
+            match forge_core::roster::remove_entry(&store, &id, &signer, &format!("revoke {id}")) {
+                Ok(true) => {
+                    println!(
+                        "Revoked {id} in the roster. This node's authorized_keys will drop it \
+                         now; every other node keeps ssh access for {id} until it runs \
+                         `forgectl node reconcile-keys` itself — there is no sync daemon yet to \
+                         do that for it."
+                    );
+                    match resolve_authorized_keys_path(authorized_keys) {
+                        Ok(ak_path) => {
+                            let repo_bare = forge_core::plan::paths::bare_dir(&store);
+                            match forge_core::access::reconcile(&store, &ak_path, &repo_bare, &self_id)
+                            {
+                                Ok(r) => println!(
+                                    "This node's authorized_keys reconciled: {} admitted, {} revoked.",
+                                    r.admitted, r.revoked
+                                ),
+                                Err(e) => eprintln!(
+                                    "Warning: revoked in the roster, but could not reconcile \
+                                     authorized_keys: {e}"
+                                ),
+                            }
+                        }
+                        Err(e) => eprintln!(
+                            "Warning: revoked in the roster, but could not reconcile \
+                             authorized_keys: {e}"
+                        ),
+                    }
+                    CommandOutcome::ok()
+                }
+                Ok(false) => {
+                    println!("{id} is not in the roster; nothing to revoke.");
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    CommandOutcome::failed()
+                }
+            }
+        }
+
+        NodeCommands::ReconcileKeys { authorized_keys } => {
+            let Some(self_id) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation; nothing to reconcile.");
+                return CommandOutcome::refused();
+            };
+            let ak_path = match resolve_authorized_keys_path(authorized_keys) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            let repo_bare = forge_core::plan::paths::bare_dir(&store);
+            match forge_core::access::reconcile(&store, &ak_path, &repo_bare, &self_id) {
+                Ok(r) => {
+                    println!(
+                        "Reconciled {}: {} admitted, {} revoked.",
+                        ak_path.display(),
+                        r.admitted,
+                        r.revoked
+                    );
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    CommandOutcome::failed()
+                }
+            }
+        }
+
         NodeCommands::Claim {
             task,
             peers,
@@ -5333,6 +5837,48 @@ fn node_id_or_refuse(key_path: &std::path::Path) -> Option<String> {
             None
         }
     }
+}
+
+/// This node's full identity, or `None` after printing why `pair`/`join`
+/// cannot run without one — both need a key of their own to admit or be
+/// admitted with, not just an id to write a namespace under.
+fn node_identity_or_refuse(key_path: &std::path::Path) -> Option<forge_core::node::NodeIdentity> {
+    match forge_core::node::load(key_path) {
+        Ok(Some(identity)) => Some(identity),
+        Ok(None) => {
+            println!(
+                "This node has no key at {}. Run `forgectl node init` first — pairing needs a \
+                 key of this node's own.",
+                key_path.display()
+            );
+            None
+        }
+        Err(why) => {
+            println!(
+                "Could not read this node's key at {}: {why}",
+                key_path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Where this node's own `authorized_keys` lives: always `--authorized-keys`,
+/// with **no default**.
+///
+/// Deliberately not `~/.ssh/authorized_keys` when the flag is absent: a
+/// default there means one missing `--authorized-keys` silently rewrites the
+/// real file sshd reads on this host, for every human and every other tool
+/// with a line in it, and the failure mode is not a loud error — it is a
+/// managed block quietly appended to somebody's actual credentials file.
+/// Forcing the flag every time is the whole of "the operator says where this
+/// goes", the same reason a bootstrap seed cannot be treated as the roster.
+fn resolve_authorized_keys_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    explicit.ok_or_else(|| {
+        "--authorized-keys is required: this writes a forced-command block into a real \
+         authorized_keys file, so nothing here guesses which one."
+            .to_string()
+    })
 }
 
 /// Parse repeated `--peer <node-id>=<path>` flags into [`forge_core::claim_ack::Peer`]s.
@@ -6402,6 +6948,15 @@ pub fn run() {
     // land there.
     forge_core::print_version_banner("forgectl", env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
+    // Ahead of capability parsing and config resolution both — neither is
+    // meaningful for a forced ssh command reached from wherever sshd happens
+    // to start it (rarely a git repo, and never necessarily this project's
+    // own checkout): `--node`/`--repo` are the whole of its input, the same
+    // reasoning that puts `CiExec` ahead of a `Database` load, just earlier
+    // still, since this command reads no plan config either.
+    if let Commands::GitServe { node, repo } = &cli.command {
+        std::process::exit(run_git_serve(node, repo));
+    }
     let raw_caps = std::env::var("FORGECTL_CAPS").ok();
     let granted = match parse_caps(raw_caps.as_deref()) {
         Ok(caps) => caps,

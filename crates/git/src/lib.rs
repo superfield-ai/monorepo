@@ -132,6 +132,47 @@ pub fn run_in_env(
     }
 }
 
+/// Run `cmd` with `dir` as its working directory and `env` set on the
+/// child, with **stdin, stdout and stderr all inherited** from this process
+/// rather than captured — the one thing none of the other functions in this
+/// module offer, and the reason this exists as its own function rather than
+/// a flag on [`run_in_env`].
+///
+/// This is for exactly one shape of caller: a forced ssh command
+/// (`forgectl git-serve`, `docs/technical/multimaster-forge.md` §7) that is
+/// itself the far end of a pipe a git client is already speaking the smart
+/// HTTP/ssh wire protocol over. `git upload-pack`/`git receive-pack` must
+/// see that pipe directly — buffering it through [`CmdResult`]'s `String`
+/// fields the way [`run_in_env`] does would mean holding an entire pack file
+/// in memory before relaying a byte of it, and `String` cannot even hold one
+/// that is not valid UTF-8, which every nonempty pack is. Returns the exit
+/// code alone, because nothing in a forced command reads this process's
+/// stdout or stderr as data — the client on the other end of the inherited
+/// pipes has already seen whatever `git` wrote there.
+pub fn run_inherited_env(
+    cmd: &str,
+    args: &[&str],
+    dir: Option<&str>,
+    env: &[(String, String)],
+) -> Result<i32, String> {
+    let mut command = Command::new(cmd);
+    command.args(args);
+    if let Some(d) = dir {
+        command.current_dir(d);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = command
+        .status()
+        .map_err(|e| format!("failed to run {} {}: {}", cmd, args.join(" "), e))?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// Check out `sha` into a new detached worktree at `path`, from the
 /// repository at `repo`.
 ///
@@ -872,6 +913,52 @@ mod tests {
         );
         assert!(plain.exit_ok);
         assert_eq!(plain.stdout, "");
+    }
+
+    /// `run_inherited_env`'s exit code is the whole of its contract with a
+    /// caller that never reads its stdout/stderr as data (`forgectl
+    /// git-serve` — see the function's doc comment).
+    #[test]
+    fn run_inherited_env_relays_the_exit_code() {
+        let code = run_inherited_env("sh", &["-c", "exit 7"], None, &[]).unwrap();
+        assert_eq!(code, 7);
+    }
+
+    /// The one thing `run_inherited_env` shares with `run_in_env`: the named
+    /// variable reaches the child even though this test process never had
+    /// it. Checked through a file rather than stdout, since stdout here is
+    /// inherited, not captured.
+    #[test]
+    fn run_inherited_env_sets_a_variable_the_process_never_had() {
+        let name = "FORGECTL_INHERITED_ENV_TEST_VAR";
+        assert!(
+            std::env::var(name).is_err(),
+            "test variable must not already be set in this process"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "forge-git-run-inherited-env-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("out.txt");
+        let code = run_inherited_env(
+            "sh",
+            &[
+                "-c",
+                "echo -n \"$FORGECTL_INHERITED_ENV_TEST_VAR\" > \"$1\"",
+                "_",
+                out_file.to_str().unwrap(),
+            ],
+            None,
+            &[(name.to_string(), "reached-the-child".to_string())],
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            std::fs::read_to_string(&out_file).unwrap(),
+            "reached-the-child"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The main checkout and a linked worktree must be distinguishable: capture

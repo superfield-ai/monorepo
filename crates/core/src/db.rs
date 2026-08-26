@@ -4342,27 +4342,46 @@ mod tests {
         assert!(db.features.contains_key("aa"));
     }
 
-    /// Makes the crate's own zero-*process*-I/O boundary (see architecture.md's
-    /// Overview table) an executable check rather than a claim nobody
-    /// verifies. This is exactly the class of drift that let a second, dead,
-    /// hardcoded-"main" copy of sync_branch/run_ci/sync_review sit undetected
-    /// in this file — spawning `git`/`cargo`/CI commands belongs in
-    /// forge-git/forge-ci/forge-workflow, never in forge-core.
+    /// Makes the crate's own near-zero-*process*-I/O boundary (see
+    /// architecture.md's Overview table) an executable check rather than a
+    /// claim nobody verifies. This is exactly the class of drift that let a
+    /// second, dead, hardcoded-"main" copy of sync_branch/run_ci/sync_review
+    /// sit undetected in this file — spawning `git`/`cargo`/CI commands
+    /// belongs in forge-git/forge-ci/forge-workflow, never in forge-core.
     ///
-    /// Deliberately crude (source-text grep, not an AST walk): a false
-    /// positive here just means writing `std::process::Command` in a comment
-    /// or string literal, which is rare and easy to reword; a false negative
-    /// (missing a real violation) is the actual risk, and grepping the raw
-    /// text of every source file catches everything short of deliberate
-    /// obfuscation.
+    /// Not zero, though: `node::ssh_keygen` and `pairing::sign_over` both
+    /// legitimately shell out to `ssh-keygen` for key generation and
+    /// signature verification — there is no pure-Rust story for either in
+    /// this codebase, and neither is `git`/`cargo`/CI, the thing this check
+    /// actually guards against (see `access.rs`'s module doc, which cites
+    /// this test). So this is an allowlist, not a blanket ban: exactly the
+    /// two call sites below may spawn, anything else spawning is the
+    /// violation.
+    ///
+    /// Deliberately crude (source-text substring count, not an AST walk): a
+    /// false positive here just means writing `Command::new(` in a comment
+    /// or string literal, which is rare and easy to reword. Matching on
+    /// `Command::new(` rather than the fully-qualified `std::process::Command`
+    /// is deliberate too — an earlier version of this check matched only the
+    /// qualified spelling, which let `pairing::sign_over`'s spawn (added via
+    /// `use std::process::{Command, Stdio}`, the same unqualified import
+    /// `node.rs` already used) go uncounted; matching the shorter form
+    /// catches both import styles, which is the actual risk, since a false
+    /// negative (an uncounted violation) is worse than a false positive here.
     #[test]
-    fn forge_core_never_spawns_a_process_outside_its_own_tests() {
+    fn forge_core_never_spawns_a_process_outside_its_own_tests_and_the_ssh_keygen_allowlist() {
+        const ALLOWED_SPAWNS: &[(&str, &str)] = &[
+            ("node.rs", "Command::new(\"ssh-keygen\")"),
+            ("pairing.rs", "Command::new(\"ssh-keygen\")"),
+        ];
+
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for entry in std::fs::read_dir(&src_dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
+            let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
             let contents = std::fs::read_to_string(&path).unwrap();
             // Everything from `#[cfg(test)]` onward is exempt: test helpers
             // spawning `sh`/`git` to build a fixture repo are fine, and every
@@ -4371,12 +4390,35 @@ mod tests {
                 .split_once("#[cfg(test)]")
                 .map(|(before, _)| before)
                 .unwrap_or(&contents);
-            assert!(
-                !production_code.contains("std::process::Command"),
-                "{} spawns a process outside its own tests — that belongs in \
-                 forge-git, forge-ci, or forge-workflow, not forge-core",
-                path.display()
+
+            let spawn_count = production_code.matches("Command::new(").count();
+            let allowed: Vec<&(&str, &str)> = ALLOWED_SPAWNS
+                .iter()
+                .filter(|(f, _)| *f == file_name)
+                .collect();
+            assert_eq!(
+                spawn_count,
+                allowed.len(),
+                "{} has {} process spawn(s) in production code but only {} \
+                 are allowlisted in this test — spawning belongs in \
+                 forge-git, forge-ci, or forge-workflow, not forge-core, \
+                 unless it is `ssh-keygen` key management added to \
+                 ALLOWED_SPAWNS above with the same justification as the \
+                 existing two",
+                path.display(),
+                spawn_count,
+                allowed.len()
             );
+            for (_, snippet) in allowed {
+                assert!(
+                    production_code.contains(snippet),
+                    "{} was expected to contain the allowlisted spawn `{}` \
+                     but does not — the call site moved or changed; update \
+                     this test's allowlist to match",
+                    path.display(),
+                    snippet
+                );
+            }
         }
     }
 }
