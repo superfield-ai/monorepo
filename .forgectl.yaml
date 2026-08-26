@@ -6,7 +6,7 @@ arbiter: ''
 peers: []
 ci:
   command: 'cargo test --workspace'
-  image: 'rust:1'
+  image: 'dockerfile:ci/Dockerfile:.'
   workflow: []
   required_checks: []
 sandbox:
