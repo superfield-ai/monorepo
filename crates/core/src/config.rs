@@ -326,7 +326,9 @@ pub struct CiSection {
     /// name a declared step.
     #[serde(default)]
     pub required_checks: Vec<String>,
-    /// The image `run-ci`/`ci-exec` confine this project's CI command in.
+    /// The image `run-ci`/`ci-exec` confine this project's CI command in — a
+    /// local image, a remote reference, or `dockerfile:<path>` naming a
+    /// Dockerfile for the harness to build (`forge_sandbox::resolve_image`).
     /// Empty means "use `sandbox.image`" — see
     /// [`Config::effective_ci_image`] — which is what makes the common case
     /// (the agent and the gate share one toolchain) need no separate key at

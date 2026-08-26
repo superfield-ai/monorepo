@@ -28,7 +28,12 @@
 //! [`CMD_PLACEHOLDER`] moved here from `forge-agent`, unchanged: splicing a
 //! command into a wrapper template at a `{cmd}` token never knew about
 //! prompts or vendors, so it belongs at the level both callers share, not in
-//! the crate that only one of them needs.
+//! the crate that only one of them needs. [`resolve_image`] is new: a local
+//! image and a remote reference were already interchangeable as far as
+//! `docker run` is concerned (it pulls only what it does not already have),
+//! so the operator's third choice —
+//! "a Dockerfile the harness builds" (`docs/technical/universal-isolation.md`)
+//! — is the one [`docker_argv`] could not already satisfy without it.
 //!
 //! ## Docker-in-Docker is not supported
 //!
@@ -243,6 +248,74 @@ pub fn refuse_without_docker() -> Result<(), String> {
     )
 }
 
+// --- Resolving an image, which may name a Dockerfile to build ---
+
+/// Prefix marking [`SandboxConfig::image`] as a Dockerfile to build rather
+/// than an image reference `docker run` can pull or already has — the third
+/// of the operator's choices `docs/technical/universal-isolation.md` names
+/// ("a local image, a remote reference, or a Dockerfile the harness builds").
+/// An explicit sigil rather than guessing from the string's shape, because
+/// `docker run` cannot tell a path from a reference and neither can this
+/// crate without one.
+pub const DOCKERFILE_PREFIX: &str = "dockerfile:";
+
+/// [`SandboxConfig::image`], resolved to a concrete reference `docker run`
+/// can use.
+///
+/// Unchanged for anything that is not a `dockerfile:` spec — a local image
+/// and a remote reference are the same string as far as `docker run` is
+/// concerned, so there is nothing to resolve for either. For
+/// `dockerfile:<path>` (optionally `dockerfile:<path>:<context>`, the build
+/// context defaulting to the Dockerfile's own directory), this builds it and
+/// returns the tag it built: `forge-sandbox/<hash of the Dockerfile's
+/// bytes>`. Content-addressed rather than fixed, so an unedited Dockerfile
+/// resolves to the same tag every run — a `docker build` against an image
+/// that already exists under that tag, which is cheap — and an edited one
+/// gets a new tag instead of a stale image continuing to answer under the
+/// old name. `docker build`'s own layer cache still applies underneath.
+fn resolve_image(image: &str) -> Result<String, String> {
+    let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
+        return Ok(image.to_string());
+    };
+    let (path, context) = match spec.split_once(':') {
+        Some((path, context)) => (path.to_string(), context.to_string()),
+        None => {
+            let parent = Path::new(spec)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            (spec.to_string(), parent)
+        }
+    };
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("cannot read Dockerfile {}: {}", path, e))?;
+    let tag = format!("forge-sandbox/{:016x}", fnv1a(&bytes));
+    let status = Command::new("docker")
+        .args(["build", "-f", &path, "-t", &tag, &context])
+        .status()
+        .map_err(|e| format!("cannot run docker build: {}", e))?;
+    if !status.success() {
+        return Err(format!(
+            "docker build -f {} -t {} {} failed",
+            path, tag, context
+        ));
+    }
+    Ok(tag)
+}
+
+/// FNV-1a, 64-bit. Not cryptographic and not meant to be — [`resolve_image`]
+/// only needs a tag that changes when the Dockerfile's content does, not one
+/// nobody can forge.
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 // --- Building the `docker run` argv ---
 
 /// Build the `docker run` argv for `config`, mounting exactly `volumes` and
@@ -257,7 +330,9 @@ pub fn refuse_without_docker() -> Result<(), String> {
 /// its own throwaway worktree, one bind mount, read-write, and nothing else —
 /// which is what makes criterion 4 ("the container sees the source at the
 /// branch under evaluation and nothing else") true for CI without needing the
-/// agent's shadow-git machinery at all.
+/// agent's shadow-git machinery at all. `config.image` goes through
+/// [`resolve_image`] first, so a `dockerfile:` spec is built once here rather
+/// than by every caller separately.
 pub fn docker_argv(
     config: &SandboxConfig,
     workdir: &Path,
@@ -266,6 +341,7 @@ pub fn docker_argv(
     if config.image.is_empty() {
         return Err("no sandbox image configured".to_string());
     }
+    let image = resolve_image(&config.image)?;
     let workdir_str = workdir.display().to_string();
 
     let mut argv: Vec<String> = vec![
@@ -384,7 +460,7 @@ pub fn docker_argv(
         argv.push(name.clone());
     }
     argv.extend(config.docker_args.iter().cloned());
-    argv.push(config.image.clone());
+    argv.push(image);
     argv.push(CMD_PLACEHOLDER.to_string());
     Ok(argv)
 }
@@ -527,6 +603,88 @@ mod tests {
         assert_eq!(argv.last().unwrap(), "true");
         assert_eq!(argv[argv.len() - 2], "-c");
         assert_eq!(argv[argv.len() - 3], "sh");
+    }
+
+    /// Criterion 2's third option: "the image is the operator's choice — a
+    /// local image, a remote reference, or a Dockerfile the harness builds."
+    /// Real evidence, not a stub: a Dockerfile that layers a marker file onto
+    /// `alpine:3`, built and run for real, and a command that can only see
+    /// the marker if the build actually happened.
+    #[test]
+    fn a_dockerfile_spec_is_built_and_the_built_image_is_what_runs() {
+        assert!(
+            docker_available(),
+            "this test host is documented to have Docker"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "forge-sandbox-dockerfile-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dockerfile = dir.join("Dockerfile");
+        std::fs::write(
+            &dockerfile,
+            "FROM alpine:3\nRUN echo built > /built-by-forge-sandbox.txt\n",
+        )
+        .unwrap();
+
+        let cfg = config(&format!("dockerfile:{}", dockerfile.display()));
+        let argv = docker_argv(&cfg, &dir, &[]).unwrap();
+        // The argv names the *built* tag, never the literal spec — a caller
+        // reading it back (the run log, `sandbox show`) must see an image
+        // `docker run` can actually use.
+        assert!(
+            argv.iter().any(|a| a.starts_with("forge-sandbox/")),
+            "{:?}",
+            argv
+        );
+        assert!(
+            !argv.iter().any(|a| a.starts_with("dockerfile:")),
+            "the raw spec leaked into the argv: {:?}",
+            argv
+        );
+
+        let (program, args) = confine(
+            &cfg,
+            &dir,
+            &[],
+            "sh",
+            &[
+                "-c".to_string(),
+                "cat /built-by-forge-sandbox.txt".to_string(),
+            ],
+        )
+        .unwrap();
+        let out = Command::new(&program)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {} {:?}: {}", program, args, e));
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("built"),
+            "the container did not run the image the Dockerfile built: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `dockerfile:` spec naming a file that is not there is a build
+    /// failure named plainly, not a `docker run` failure blaming an image
+    /// that was never resolved.
+    #[test]
+    fn a_missing_dockerfile_is_refused_by_name() {
+        let cfg = config("dockerfile:/definitely/not/a/real/Dockerfile-forge-sandbox-test");
+        let err = docker_argv(&cfg, Path::new("/tmp"), &[]).unwrap_err();
+        assert!(err.contains("cannot read Dockerfile"), "{}", err);
     }
 
     #[test]

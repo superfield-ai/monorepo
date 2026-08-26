@@ -912,7 +912,7 @@ CI is not hardcoded to any language, framework, or tool. The user defines a **sh
 ### How it works
 
 1. User sets the CI command: `forgectl set-ci-command "cargo test"`. That writes `ci.command` into the committed `.forgectl.yaml` at the code repo root — not into the plan store — so a second host cloning the repo runs the same CI without being told (see [Configuration](#configuration)). The edit is left uncommitted for review, like any other change to the working tree.
-2. User names an image the command runs in — `ci.image` in the same file, or nothing at all, in which case `sandbox.image` (the agent's) is used (see [Sandboxing](#sandboxing) and "Why Docker only" below). With neither set, `run-ci`/`ci-exec` refuse by name rather than falling back to the host.
+2. User names an image the command runs in — `ci.image` in the same file (a local image, a remote reference, or `dockerfile:<path>` naming a Dockerfile the harness builds), or nothing at all, in which case `sandbox.image` (the agent's) is used (see [Sandboxing](#sandboxing) and "Why Docker only" below). With neither set, `run-ci`/`ci-exec` refuse by name rather than falling back to the host.
 3. `run-ci <feature>` checks out the feature branch, confines `sh -c "<ci_command>"` inside a container built from the resolved image — mounting *only* the worktree, forwarding *no* ambient environment variable that `ci.env` does not name — records the exit code, switches back to main.
 4. The CI command can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. It cannot itself start containers (see "Docker-in-Docker" below) and it cannot reach a binary, a file, or an environment variable the image and the mount do not already provide.
 
@@ -1162,7 +1162,7 @@ workctl sandbox show [--workdir <dir>]                     # see the docker comm
 workctl sandbox clear
 ```
 
-Only `--image` is required. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
+Only `--image` is required, and — since `forge_sandbox::docker_argv` is the same function the CI container is built by — it takes the same three forms a CI image does: a local image, a remote reference, or `dockerfile:<path>` for a Dockerfile the harness builds. Everything else defaults to the confining value: **no network, 2 CPUs, 4 GB of memory, 512 processes**. `--arg=<flag>` is still there as an escape hatch for anything docker can do that these fields do not cover, and a flag named there suppresses the default the harness would otherwise supply for it — an operator who writes `--arg=--network=host` gets exactly that. A setting of `unlimited` emits no flag at all, which is what lets an empty value safely mean "use the default": a `local.json` written before these fields existed comes back **deny-by-default** rather than keeping the open, unlimited container it used to have.
 
 ### What is confined, and what is not
 

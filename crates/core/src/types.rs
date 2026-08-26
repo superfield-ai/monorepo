@@ -738,9 +738,13 @@ pub struct FlowExecution {
 /// `docs/technical/universal-isolation.md`, "one policy, one implementation."
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxConfig {
-    /// Image the agent runs in. It must contain the agent CLI — a
-    /// host-installed binary will not run inside a stock image. Empty means no
-    /// sandbox is configured.
+    /// Image the confined process runs in. It must contain whatever the
+    /// command needs — an agent image needs the agent CLI, a CI image needs
+    /// the project's toolchain — since a host-installed binary will not run
+    /// inside a stock image. Empty means no sandbox is configured. A value
+    /// prefixed `dockerfile:<path>` names a Dockerfile for
+    /// `forge_sandbox::docker_argv` to build rather than an image reference
+    /// to pull; see `forge_sandbox::resolve_image`.
     pub image: String,
     /// Extra flags for `docker run`, inserted before the image. An escape
     /// hatch for anything the fields below do not cover; a flag named here
