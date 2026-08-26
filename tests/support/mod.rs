@@ -5,6 +5,8 @@
 //! not build as a test binary, so each file that needs it declares
 //! `mod support;`.
 
+pub mod lib_helpers;
+
 use std::path::PathBuf;
 
 /// Where a node key would live for this test binary — a path nothing here ever
@@ -21,6 +23,7 @@ use std::path::PathBuf;
 ///
 /// Pid-stamped like the scratch roots beside it, so two test binaries running
 /// at once cannot describe the same path.
+#[allow(dead_code)]
 pub fn absent_node_key() -> PathBuf {
     std::env::temp_dir().join(format!(
         "forgectl-tests-no-such-node-key-{}",
