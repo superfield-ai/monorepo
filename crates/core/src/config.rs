@@ -41,14 +41,15 @@
 //! ## What is here and what is not
 //!
 //! Every key both files can hold is parsed, validated and exposed on
-//! [`Config`], including the ones nothing reads yet — peers, arbiter, protocol
-//! version, required checks, the CI workflow, the log-retention numbers. That
-//! silence is deliberate, not an oversight: the features that consume them
-//! (peer discovery, the arbiter, the protocol-version handshake, the CI log
-//! store) land separately, and a key invented later by whoever needs it is a
-//! key spelled differently in every file that already exists. What this module
-//! refuses to do is *drop* them — an unknown key is an error, so a typo cannot
-//! quietly do nothing.
+//! [`Config`], including some nothing reads yet — peers, arbiter, required
+//! checks, the CI workflow, the log-retention numbers. That silence is
+//! deliberate, not an oversight: the features that consume them (peer
+//! discovery, the arbiter, the CI log store) land separately, and a key
+//! invented later by whoever needs it is a key spelled differently in every
+//! file that already exists. What this module refuses to do is *drop* them —
+//! an unknown key is an error, so a typo cannot quietly do nothing.
+//! `forge_protocol_version` no longer belongs on that silent list:
+//! `crate::protocol` is the node that compares it now.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -262,9 +263,10 @@ pub struct ProjectConfig {
     /// from, and a hand-written file should not have to declare one.
     #[serde(default = "current_config_version")]
     pub format_version: u32,
-    /// The protocol a node must speak to sync with this repo (§8). Nothing
-    /// compares it yet; it is parsed, validated and exposed so that the node
-    /// which does compare it does not have to invent the key.
+    /// The protocol a node must speak to sync with this repo (§8), compared
+    /// against a peer's own declaration by `crate::protocol` — see that
+    /// module for what "compatible" means (a range, not exact equality) and
+    /// how a peer's value is learned.
     #[serde(default = "one")]
     pub forge_protocol_version: u32,
     /// Trunk branch. Empty means unset, and the built-in default is `main`.
@@ -301,7 +303,7 @@ impl Default for ProjectConfig {
     fn default() -> Self {
         ProjectConfig {
             format_version: CONFIG_FORMAT_VERSION,
-            forge_protocol_version: 1,
+            forge_protocol_version: crate::protocol::PROTOCOL_VERSION,
             trunk: String::new(),
             plan_path: String::new(),
             arbiter: String::new(),
@@ -504,8 +506,11 @@ fn current_config_version() -> u32 {
     CONFIG_FORMAT_VERSION
 }
 
+/// The serde default for `forge_protocol_version`: the current protocol,
+/// spelled once in `crate::protocol::PROTOCOL_VERSION` rather than repeated
+/// here as a bare `1`.
 fn one() -> u32 {
-    1
+    crate::protocol::PROTOCOL_VERSION
 }
 
 fn default_grep_horizon_days() -> u32 {
@@ -1231,7 +1236,7 @@ impl Default for Config {
             ci_require_test_evidence: Resolved::default_of(false),
             peers: Resolved::default_of(Vec::new()),
             arbiter: Resolved::default_of(String::new()),
-            forge_protocol_version: Resolved::default_of(1),
+            forge_protocol_version: Resolved::default_of(crate::protocol::PROTOCOL_VERSION),
             plan_path: Resolved::default_of(None),
             sandbox_image: Resolved::default_of(String::new()),
             node_key_path: Resolved::default_of(PathBuf::from(".forgectl.node.key")),
@@ -1499,10 +1504,10 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
         &project.sandbox.image,
         Layer::Project,
     );
-    // Same reasoning as the log numbers: the serde default already put a 1
-    // here, so a file that declares 1 has stated the default rather than
-    // overridden it.
-    if project.forge_protocol_version != 1 {
+    // Same reasoning as the log numbers: the serde default already put
+    // `crate::protocol::PROTOCOL_VERSION` here, so a file that declares that
+    // same value has stated the default rather than overridden it.
+    if project.forge_protocol_version != crate::protocol::PROTOCOL_VERSION {
         config.forge_protocol_version = Resolved {
             value: project.forge_protocol_version,
             layer: Layer::Project,

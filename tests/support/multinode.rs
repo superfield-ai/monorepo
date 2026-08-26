@@ -66,6 +66,12 @@ impl Node {
     }
 
     /// Where `go_away` parks the bare plan repo while this node is "away".
+    ///
+    /// `#[allow(dead_code)]`, same reasoning as the `root` field above: a
+    /// consumer whose scenarios never take a node offline (`protocol_version_negotiation.rs`,
+    /// which only varies what a peer *announces*, never whether it answers
+    /// at all) never calls `go_away`/`come_back`, so never calls this either.
+    #[allow(dead_code)]
     fn unreachable_marker(&self) -> PathBuf {
         let mut name = self.plan_bare().into_os_string();
         name.push(".unreachable");
@@ -158,6 +164,10 @@ impl Node {
     /// peer's [`Node::sync_from`] naming this node fails exactly as it would
     /// against a host that stopped answering — no daemon to kill, no port to
     /// block, and the rename itself is a single syscall rather than a sleep.
+    ///
+    /// `#[allow(dead_code)]`: see [`Node::unreachable_marker`] for which
+    /// consumer skips this.
+    #[allow(dead_code)]
     pub fn go_away(&self) {
         let bare = self.plan_bare();
         assert!(
@@ -171,6 +181,7 @@ impl Node {
     }
 
     /// The reverse of [`Node::go_away`].
+    #[allow(dead_code)]
     pub fn come_back(&self) {
         let marker = self.unreachable_marker();
         assert!(

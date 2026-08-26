@@ -7,6 +7,7 @@ pub mod exit;
 mod model;
 pub mod node;
 pub mod plan;
+pub mod protocol;
 pub mod step;
 mod types;
 
