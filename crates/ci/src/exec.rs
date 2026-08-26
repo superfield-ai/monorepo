@@ -404,6 +404,8 @@ pub fn ci_command_flow(command: &str) -> forge_flow::Flow {
             output: None,
             if_condition: None,
             run: vec![command.to_string()],
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }],
         vendor: None,
     }
@@ -744,6 +746,8 @@ mod tests {
             output: None,
             if_condition: None,
             run: commands.iter().map(|c| c.to_string()).collect(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }
     }
 
@@ -757,6 +761,8 @@ mod tests {
             output: None,
             if_condition: None,
             run: Vec::new(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }
     }
 

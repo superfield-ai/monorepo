@@ -1,14 +1,24 @@
+use crate::scheduler::Scheduler;
 use crate::types::{Flow, FlowExecutedStep, FlowState};
 use std::collections::HashMap;
 
+/// The routed half of "one engine" (`docs/technical/statemachine-dsl-unification.md`
+/// §3). `scheduler` is not decoration: [`FlowExecutor::advance`] decides
+/// every transition by calling [`Scheduler::ready`] on it, the identical
+/// method [`crate::scheduler::run_scheduled`] calls for a scheduled flow —
+/// see `crate::scheduler`'s module doc comment for why that is the literal
+/// form of "a routed flow is the scheduled flow where every step needs the
+/// one before it", not merely an equivalent output.
 pub struct FlowExecutor {
     flow: Flow,
     state: FlowState,
+    scheduler: Scheduler,
 }
 
 impl FlowExecutor {
     pub fn new(flow: Flow) -> Self {
         let start_id = flow.steps.first().map(|s| s.id.clone()).unwrap_or_default();
+        let scheduler = Scheduler::for_routed_flow(&start_id);
         FlowExecutor {
             flow,
             state: FlowState {
@@ -17,15 +27,39 @@ impl FlowExecutor {
                 executed: Vec::new(),
                 done: false,
             },
+            scheduler,
         }
     }
 
+    /// Resumes at `state.current_step`, treated as a fresh frontier: this
+    /// executor does not replay `state.executed` into the scheduler's
+    /// discovered graph, so the resumed run's [`Scheduler::needs_graph`]
+    /// only ever reflects steps taken *after* the resume, not before it.
+    /// That is unchanged from before this type held a scheduler at all —
+    /// resuming here has never looked at history beyond `current_step` — and
+    /// nothing yet depends on the graph surviving a resume; `advance`'s
+    /// dependency on `scheduler.ready()` (see the struct doc comment) is
+    /// what would need this replayed if a caller ever did.
     pub fn from_state(flow: Flow, state: FlowState) -> Self {
-        FlowExecutor { flow, state }
+        let scheduler = Scheduler::for_routed_flow(&state.current_step);
+        FlowExecutor {
+            flow,
+            state,
+            scheduler,
+        }
     }
 
     pub fn state(&self) -> &FlowState {
         &self.state
+    }
+
+    /// The dependency graph this routed run has discovered so far — see
+    /// [`Scheduler::needs_graph`]. Exposed for
+    /// `a_routed_flow_and_its_needs_chained_equivalent_share_the_scheduler`
+    /// (criterion 4), which checks it against a hand-written scheduled
+    /// flow's own `needs:`.
+    pub fn discovered_needs(&self) -> &HashMap<String, Vec<String>> {
+        self.scheduler.needs_graph()
     }
 
     pub fn current_step(&self) -> Option<&crate::types::FlowStep> {
@@ -107,8 +141,41 @@ impl FlowExecutor {
                 .or_else(|| step.branches.first().map(|b| b.goto.clone()))
         };
 
+        // `step_id`'s turn is over regardless of where routing sends it next
+        // — mark it done in the scheduler before deciding `next`, the same
+        // order a scheduled wave marks a step done before recomputing
+        // readiness.
+        self.scheduler.mark_done(&step_id);
+
         if let Some(next) = next_id {
             if self.flow.steps.iter().any(|s| s.id == next) {
+                // The one write to the scheduler's graph a routed run ever
+                // makes: `next` needs exactly the step that just ran. This
+                // is the literal edge "a routed flow is the scheduled flow
+                // where every step needs the one before it" describes —
+                // criterion 4's discovered-graph test reads it back via
+                // `discovered_needs`.
+                self.scheduler.learn_edge(&next, vec![step_id.clone()]);
+
+                // `next` must actually be ready per the shared scheduler —
+                // trivially true the first time a step id is reached (its
+                // only dependency, `step_id`, was just marked done above),
+                // but false if `next` is a step this run has already
+                // completed: `Scheduler::ready` filters out anything already
+                // done, the same rule a scheduled wave lives under. A
+                // `branches:`/`default:` loop back onto a finished step is
+                // therefore refused here rather than run twice silently —
+                // a real behavioral consequence of going through the same
+                // dispatcher a scheduled flow does, not a decorative check.
+                let ready = self.scheduler.ready();
+                if !ready.contains(&next) {
+                    return Err(format!(
+                        "step '{}' already ran; a routed flow may not revisit a completed step \
+                         under the shared scheduler (ready: {:?})",
+                        next, ready
+                    ));
+                }
+
                 self.state.current_step = next;
                 Ok(Some(self.state.current_step.clone()))
             } else {

@@ -354,9 +354,41 @@ pub struct FlowStep {
     /// absent list is exactly what one looks like.
     #[serde(default)]
     pub run: Vec<String>,
+    /// `needs:` — the step ids this one waits on in **scheduled** mode
+    /// (`docs/technical/statemachine-dsl-unification.md` §3). Empty is
+    /// "routed": this step's turn comes from `branches:`/`default:` on
+    /// whichever step preceded it, exactly as before this field existed.
+    ///
+    /// A flow either has `needs:` on some steps and no `branches:`/`default:`
+    /// anywhere (scheduled), or the reverse (routed) — `forge_flow::parse`
+    /// refuses the mix at the file surface, the same seam that refuses a step
+    /// carrying both `prompt:` and `run:`.
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// `runs-on:` — labels this step requires of whatever node executes it,
+    /// matched against what a node reports via `peer-status`
+    /// (`forge_core::protocol::announce_labels`/`read_announced_labels`).
+    /// Empty means any node.
+    #[serde(default, rename = "runs-on")]
+    pub runs_on: Vec<String>,
 }
 
 impl FlowStep {
+    /// Whether this step is scheduled — i.e. it declares `needs:`. A step
+    /// with no `needs:` in an otherwise-scheduled flow still counts as
+    /// scheduled by [`Flow::is_scheduled`]; this is the per-step half of that
+    /// question, used to decide which steps a DAG wave has to wait on.
+    pub fn is_scheduled(&self) -> bool {
+        !self.needs.is_empty()
+    }
+
+    /// Whether this step routes — i.e. it declares `branches:` or `default:`.
+    /// The other half of the v1 lint: a flow may not mix a step answering yes
+    /// here with a step answering yes to [`FlowStep::is_scheduled`].
+    pub fn is_routed(&self) -> bool {
+        !self.branches.is_empty() || self.default.is_some()
+    }
+
     /// Which kind of step this is, read off the keys rather than stored.
     ///
     /// A step with commands is a run step; anything else is a prompt step.
@@ -578,6 +610,35 @@ pub struct RegisteredFlow {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+impl RegisteredFlow {
+    /// Whether the live version is a **scheduled** flow — any step declares
+    /// `needs:` (`docs/technical/statemachine-dsl-unification.md` §3). Same
+    /// rule as [`forge_flow::Flow::is_scheduled`]/[`FlowStep::is_scheduled`];
+    /// `forge_flow::parse_flow_yaml` has already refused a flow where this is
+    /// true and some step also routes, so this and "has a `branches:`/
+    /// `default:` step" are mutually exclusive by the time a flow reaches the
+    /// database at all.
+    ///
+    /// [`Database::flow_start_with_options`](crate::Database::flow_start_with_options)
+    /// reads this to refuse starting a scheduled flow through the routed,
+    /// single-`current_step` run path: that path (`flow_start`/
+    /// `flow_advance`/`route_skipping`) walks one step at a time via
+    /// `branches:`/`default:`, and has no notion of "wait for every `needs:`
+    /// entry" or "run several ready steps in one wave" — feeding it a
+    /// scheduled flow does not error, it just walks the steps in file order,
+    /// oblivious to `needs:`, and reports the execution done as soon as a
+    /// step with no `default`/`branches` match is reached (`route_skipping`
+    /// falls through to `state.done = true` there), typically after only the
+    /// first step. Refusing here trades a silent, wrong "done" for a stated
+    /// gap: scheduled-mode execution is wired into `forge_flow::run_scheduled`
+    /// today (real DAG dispatch, `crates/flow/src/scheduler.rs`), and
+    /// `workctl` runs on it only once phase 5 of the design doc above lands
+    /// ("`flow_engine.rs` becomes a thin driver over `forge-flow`").
+    pub fn is_scheduled(&self) -> bool {
+        self.steps.iter().any(|s| s.is_scheduled())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

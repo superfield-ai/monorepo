@@ -35,6 +35,14 @@ pub struct FlowStep {
     /// were written. Empty for a prompt step.
     #[serde(default)]
     pub run: Vec<String>,
+    /// `needs:` — this step's dependencies in scheduled mode. Same field,
+    /// same meaning, as [`forge_core::FlowStep::needs`].
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// `runs-on:` — labels this step requires of its executing node. Same
+    /// field, same meaning, as [`forge_core::FlowStep::runs_on`].
+    #[serde(default, rename = "runs-on")]
+    pub runs_on: Vec<String>,
 }
 
 impl FlowStep {
@@ -47,6 +55,30 @@ impl FlowStep {
         } else {
             StepKind::Run
         }
+    }
+
+    /// Whether this step declares `needs:` — the per-step half of
+    /// [`Flow::is_scheduled`], same rule as [`forge_core::FlowStep::is_scheduled`].
+    pub fn is_scheduled(&self) -> bool {
+        !self.needs.is_empty()
+    }
+
+    /// Whether this step declares `branches:` or `default:` — same rule as
+    /// [`forge_core::FlowStep::is_routed`].
+    pub fn is_routed(&self) -> bool {
+        !self.branches.is_empty() || self.default.is_some()
+    }
+}
+
+impl Flow {
+    /// Whether this flow runs in **scheduled** mode: at least one step
+    /// declares `needs:`. `forge_flow::parse` has already refused any flow
+    /// where this is true and some step also routes
+    /// ([`FlowStep::is_routed`]), so once a flow has parsed, this and "is
+    /// routed" are mutually exclusive — never both, and (for a one-step flow)
+    /// possibly neither.
+    pub fn is_scheduled(&self) -> bool {
+        self.steps.iter().any(|s| s.is_scheduled())
     }
 }
 
@@ -82,6 +114,8 @@ impl From<FlowStep> for forge_core::FlowStep {
             output: step.output,
             if_condition: step.if_condition,
             run: step.run,
+            needs: step.needs,
+            runs_on: step.runs_on,
         }
     }
 }

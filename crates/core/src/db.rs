@@ -1501,6 +1501,23 @@ impl Database {
             .flows
             .get(flow_id)
             .ok_or_else(|| format!("flow {} not found", flow_id))?;
+        // See `RegisteredFlow::is_scheduled`'s doc comment for why this is a
+        // refusal and not a best-effort run: `flow_advance`/`route_skipping`
+        // below walk one `current_step` at a time via `branches:`/`default:`
+        // and have no `needs:` concept at all, so without this check a
+        // scheduled flow does not error — it silently finishes as soon as the
+        // first step with no routing match is reached, reporting `done` after
+        // running a fraction of the DAG. Run it today via
+        // `forge_flow::run_scheduled` instead.
+        if flow.is_scheduled() {
+            return Err(format!(
+                "flow {} is a scheduled flow (some step declares needs:); \
+                 flow_start/flow_advance only run routed flows today — a scheduled \
+                 flow's DAG runs via forge_flow::run_scheduled, not yet wired into \
+                 workctl (docs/technical/statemachine-dsl-unification.md, phase 5)",
+                flow_id
+            ));
+        }
         let start_step = flow
             .steps
             .first()
@@ -2600,6 +2617,8 @@ mod tests {
                 output: None,
                 if_condition: None,
                 run: Vec::new(),
+                needs: Vec::new(),
+                runs_on: Vec::new(),
             }],
         );
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
@@ -2608,6 +2627,60 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "ids collided: {:?}", ids);
         assert_eq!(db.flow_executions.len(), 25, "every execution must be kept");
+    }
+
+    /// `scheduled-mode-dag`'s production-honesty fix: `flow_start` must
+    /// refuse a scheduled flow (a step declaring `needs:`) rather than
+    /// silently walking it one `current_step` at a time and reporting it
+    /// `done` after running only the steps `route_skipping` happens to reach
+    /// via `default`/next-in-file-order. This is the exact scenario an
+    /// adversarial review reproduced against this function before the guard
+    /// existed: a two-step flow `a` (no needs) then `b` (needs: [a]) started
+    /// and advanced through the real `flow_start`/`flow_advance` reported
+    /// `done = true` and `executed = ["a"]` — step `b` never ran and nothing
+    /// errored.
+    #[test]
+    fn flow_start_refuses_a_scheduled_flow_rather_than_silently_running_it_short() {
+        let mut db = Database::new();
+        db.register_flow(
+            "needs-flow",
+            "needs-flow",
+            None,
+            "name: needs-flow\nsteps: []",
+            vec![
+                crate::types::FlowStep {
+                    id: "a".to_string(),
+                    prompt: String::new(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                    if_condition: None,
+                    run: vec!["true".to_string()],
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
+                },
+                crate::types::FlowStep {
+                    id: "b".to_string(),
+                    prompt: String::new(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                    if_condition: None,
+                    run: vec!["true".to_string()],
+                    needs: vec!["a".to_string()],
+                    runs_on: Vec::new(),
+                },
+            ],
+        );
+        let err = db.flow_start("needs-flow").unwrap_err();
+        assert!(err.contains("scheduled"), "{err}");
+        assert!(err.contains("needs-flow"), "{err}");
+        assert!(
+            db.flow_executions.is_empty(),
+            "a refused start must not create an execution record"
+        );
     }
 
     #[test]
@@ -2636,6 +2709,8 @@ mod tests {
                     output: Some("verdict".to_string()),
                     if_condition: None,
                     run: Vec::new(),
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
                 },
                 crate::types::FlowStep {
                     id: "research".to_string(),
@@ -2646,6 +2721,8 @@ mod tests {
                     output: None,
                     if_condition: None,
                     run: Vec::new(),
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
                 },
             ],
         );
@@ -2684,6 +2761,8 @@ mod tests {
                 output: None,
                 if_condition: None,
                 run: Vec::new(),
+                needs: Vec::new(),
+                runs_on: Vec::new(),
             },
             simple_step("matched"),
             simple_step("fell-through"),
@@ -2751,6 +2830,8 @@ mod tests {
                     output: Some("classification".to_string()),
                     if_condition: None,
                     run: Vec::new(),
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
                 },
                 simple_step("deep-research"),
                 simple_step("quick-triage"),
@@ -2825,6 +2906,8 @@ mod tests {
                 output: Some("captured".to_string()),
                 if_condition: None,
                 run: Vec::new(),
+                needs: Vec::new(),
+                runs_on: Vec::new(),
             }],
         );
         let exec_id = db.flow_start("long").unwrap();
@@ -3161,6 +3244,8 @@ mod tests {
             output: None,
             if_condition: None,
             run: Vec::new(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }
     }
 

@@ -1,11 +1,13 @@
 pub mod conditions;
 pub mod executor;
 pub mod parse;
+pub mod scheduler;
 pub mod types;
 
 pub use conditions::{check_condition, evaluate_condition};
 pub use executor::FlowExecutor;
 pub use parse::parse_flow_yaml;
+pub use scheduler::{labels_satisfied, run_scheduled, unsatisfiable_steps, Scheduler};
 pub use types::{
     Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowVariable,
     RegisteredFlow, StepConclusion, StepKind, StepOutcome, StepStatus,

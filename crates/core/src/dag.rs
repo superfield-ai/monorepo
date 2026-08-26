@@ -3,23 +3,69 @@ use std::collections::{HashMap, HashSet};
 use crate::model::FeatureStatus;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
-pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &str) -> bool {
-    let mut stack = vec![dep.to_string()];
+/// The general shape of [`has_cycle`]: would adding an edge `feature_id ->
+/// dep` close a cycle, walking whatever `deps_of` says a node's existing
+/// out-edges are?
+///
+/// Parameterized on `deps_of` rather than a `HashMap` so a caller whose graph
+/// is not `HashMap<String, Feature>` — [`forge_flow`]'s `needs:` graph among
+/// them — reuses this walk instead of writing a second one. That second walk
+/// is a named prior mistake in this codebase already, for the condition
+/// evaluator (`docs/technical/statemachine-dsl-unification.md`'s
+/// "Consolidation" section): two copies of one graph algorithm drifted and
+/// both carried the same bug. [`has_cycle`] itself is kept as a thin
+/// `HashMap`-shaped wrapper below so its many existing callers and tests are
+/// untouched; this is the version everyone new should call.
+pub fn has_cycle_via<K, D>(node_id: &K, dep: &K, deps_of: D) -> bool
+where
+    K: Eq + std::hash::Hash + Clone,
+    D: Fn(&K) -> Vec<K>,
+{
+    let mut stack = vec![dep.clone()];
     let mut visited = HashSet::new();
     while let Some(current) = stack.pop() {
-        if current == feature_id {
+        if current == *node_id {
             return true;
         }
         if !visited.insert(current.clone()) {
             continue;
         }
-        if let Some(f) = features.get(&current) {
-            for d in &f.dependencies {
-                stack.push(d.clone());
-            }
+        for d in deps_of(&current) {
+            stack.push(d);
         }
     }
     false
+}
+
+pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &str) -> bool {
+    has_cycle_via(&feature_id.to_string(), &dep.to_string(), |id| {
+        features
+            .get(id)
+            .map(|f| f.dependencies.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// The general shape of [`ready_features`]'s dependency test: which of the
+/// keys in `edges` (a node id -> its dependency ids) have every dependency
+/// present in `done`, and are not themselves already in `done`.
+///
+/// Same reuse reasoning as [`has_cycle_via`]: [`forge_flow`]'s DAG scheduler
+/// computes a `needs:` wave with this rather than a second "which nodes are
+/// ready" walk. `ready_features` is not rewritten in terms of this, for the
+/// same "many existing callers" reason `has_cycle` is kept as a wrapper
+/// rather than replaced — it also weighs `status`/group-dependency rules this
+/// function knows nothing about.
+pub fn ready_among<K: Eq + std::hash::Hash + Clone>(
+    edges: &HashMap<K, Vec<K>>,
+    done: &HashSet<K>,
+) -> Vec<K> {
+    edges
+        .iter()
+        .filter(|(id, _)| !done.contains(*id))
+        .filter(|(_, deps)| deps.iter().all(|d| done.contains(d)))
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str) -> bool {
