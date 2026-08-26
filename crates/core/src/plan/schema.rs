@@ -1006,6 +1006,16 @@ pub fn render(
         PathBuf::from("plan.yaml"),
         yaml::emit(&PlanFile::from_database(db))?,
     );
+    // Committed like any other plan file, not written once at bootstrap: the
+    // store's first content lands with the save that follows an empty
+    // bootstrap (see `Bootstrapped::Created`'s doc comment), and this rides
+    // that same commit. It also means an older store that predates the
+    // merge driver gets `.gitattributes` added on its very next save, with
+    // no migration step to remember.
+    out.insert(
+        PathBuf::from(".gitattributes"),
+        crate::plan::merge_driver::GITATTRIBUTES.to_string(),
+    );
     let features: BTreeMap<&String, &Feature> = db.features.iter().collect();
     for (id, feature) in features {
         if dormant.features.contains_key(id) {
@@ -1367,8 +1377,13 @@ mod tests {
             first, second,
             "the same database must render the same bytes"
         );
-        assert_eq!(first.len(), 24 + 8 + 1, "plan.yaml, 24 features, 8 groups");
+        assert_eq!(
+            first.len(),
+            24 + 8 + 2,
+            "plan.yaml, .gitattributes, 24 features, 8 groups"
+        );
         assert!(first.contains_key(&PathBuf::from("plan.yaml")));
+        assert!(first.contains_key(&PathBuf::from(".gitattributes")));
         assert!(first.contains_key(&PathBuf::from("features/feature-07.yaml")));
         assert!(first.contains_key(&PathBuf::from("groups/group-03.yaml")));
     }

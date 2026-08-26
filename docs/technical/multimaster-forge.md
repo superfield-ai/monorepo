@@ -311,6 +311,57 @@ which forgectl owns because it owns the format. With derivations excluded
 
 This is exactly the `Evaluate` trait in the COB pattern (open question 1).
 
+**The exact conflict-capable field list (`plan-merge-driver`, implemented).**
+The table above described categories; this is the field-by-field reading of
+it against the `Feature` struct as it actually exists, resolved once so the
+driver's scope is settled rather than re-derived per reader. A plan file
+(`crates/core/src/plan/schema.rs`'s `FeatureFileV1`) carries exactly the
+**fifteen authored `Feature` fields** — everything else on the in-memory
+`Feature` (`branch_sha`, `merge_commit`, `draft`, `mergeable`,
+`branch_behind`, the claim pair, all five `ci_*`, both `review_*`) is derived
+and never reaches a plan file at all, so it never conflicts by construction:
+
+| Rule | Fields |
+|---|---|
+| Prose, last-writer-wins by commit time, node id tiebreak | `problem`, `agent_handoff` |
+| Lists, set union, order from the later writer | `acceptance_criteria`, `test_plan`, `expected_touchpoints`, `test_surfaces` |
+| Structure, union of edges, self-cycle rejected | `dependencies` |
+| Scalars, last-writer-wins | `branch_name`, `kind`, `risk`, `spec_quality`, `adhoc`, `bumped_now`, `parallel_safe`, `parallel_group` |
+
+Two things learned by actually building this, that the table above does not
+say and that the implementation depends on:
+
+- **Not every cycle can be caught in the same place.** A dependency cycle
+  formed by *two different feature files* (A gains a dependency on B in one
+  branch, B gains a dependency on A in the other, neither branch touching the
+  other's file) is never even offered to a merge driver — confirmed against
+  real git: a per-file 3-way merge where only one side touched the path
+  resolves with no content merge and no driver call at all, for either file.
+  So `plan-merge-driver`'s own per-file check can only catch a feature
+  depending on itself; a cycle spanning more than one file is caught by a
+  second, whole-graph check (`forge_core::plan::sync_plan_from`) run once
+  after `git pull` succeeds, over the fully merged plan — the only point in
+  the pipeline that ever sees more than one file at a time. A cycle found
+  there means git's own opinion of the merge (clean, exit 0) disagrees with
+  the plan's, so the merge commit is undone with `git reset --hard` back to
+  the pre-pull tip (`git merge --abort` does not work by that point — the
+  merge is already committed, not mid-flight).
+- **The roster's "removal beats a concurrent re-add" half cannot be
+  implemented as a merge driver at all.** That race is a delete on one side
+  and a modify on the other, and git resolves *dispatch* for a modify/delete
+  conflict before any `merge=<driver>` attribute is ever consulted — the path
+  is left conflicted with whatever content it already had, no driver called.
+  Confirmed empirically with a driver that logs every invocation: it never
+  fires for this shape. `plan-merge-driver` therefore only implements the
+  half of the roster's policy that *is* a content conflict — two nodes
+  admitting the same id with different keys before either has seen the
+  other's commit (an add/add, which git *does* route to the driver, with an
+  empty ancestor) — resolved the same way a scalar field is. The
+  remove-vs-re-add race is left as git's ordinary conflicted-file behaviour
+  until a mechanism above the merge driver (one that inspects the leftover
+  `git status` after a merge and decides from commit times) is built; none
+  exists yet, and this is recorded rather than silently assumed away.
+
 **Claims: acknowledged before work starts; lease by liveness.** A claim is
 provisional until the fleet acknowledges it, so the loser of a race never
 starts working. The protocol, over the same direct ssh channel as

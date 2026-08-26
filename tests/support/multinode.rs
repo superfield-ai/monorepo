@@ -129,6 +129,39 @@ impl Node {
             .expect("the forgectl binary must be runnable")
     }
 
+    /// [`Node::forgectl`], with extra environment variables layered on top
+    /// of the usual ones. The one thing `Node::forgectl` alone cannot vary
+    /// is the git commit `forgectl` makes underneath a mutating command —
+    /// its time and author/committer identity come from whatever the
+    /// process's own environment and git config already say. This exists so
+    /// a test can force that: `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` and
+    /// `GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL` are all real git environment
+    /// variables that override config, set here for one call, needed to
+    /// reproduce the case a synthetic `MergeContext` cannot:
+    /// two independent nodes whose commits happen to share both a commit
+    /// time and a committer identity (the realistic default, since node id
+    /// in `plan-merge-driver` is just the committer email, and nothing gives
+    /// two simulated nodes distinct git identities on its own).
+    ///
+    /// `#[allow(dead_code)]`: only `plan_merge_driver.rs` needs this today.
+    #[allow(dead_code)]
+    pub fn forgectl_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+        cmd.current_dir(&self.code_dir)
+            .arg("--db")
+            .arg(&self.plan_store)
+            .args(args)
+            .env_remove("FORGECTL_CAPS")
+            .env_remove("FORGECTL_AGENT")
+            .env_remove("FORGECTL_TRUNK")
+            .env_remove("FORGECTL_DB")
+            .env("FORGECTL_NODE_KEY_PATH", &self.key_path);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("the forgectl binary must be runnable")
+    }
+
     /// A throwaway `authorized_keys` path under this node's own scratch
     /// root — never `~/.ssh/authorized_keys` (see `--authorized-keys`'s own
     /// doc comment in `src/lib.rs` for why that file has no default).

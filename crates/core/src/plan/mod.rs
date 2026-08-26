@@ -146,6 +146,7 @@
 
 pub mod git;
 pub(crate) mod lock;
+pub mod merge_driver;
 pub mod paths;
 pub mod schema;
 pub mod sidecar;
@@ -785,6 +786,18 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         }
     }
 
+    // `.gitattributes`: not part of the `Database` model at all (nothing here
+    // ever calls `.apply()` on it) — this exists only so `state.baseline`
+    // agrees with disk the moment this store is loaded, the same reason
+    // `plan.yaml` is read this way just above. Without it, every *fresh*
+    // `load()` of an already-configured store would see this path as absent
+    // from its own baseline while `render()` still wants to write it, and
+    // `Inspection::of` would read the file already sitting there (written by
+    // whichever save put it there first) as somebody else's concurrent
+    // creation — a false conflict on every second load of a healthy store,
+    // not a race at all.
+    let _ = read_into_baseline(store, &PathBuf::from(".gitattributes"), &mut state)?;
+
     for slot in index_active(store, "features")? {
         if let Some(winner) = state.dormant.features.get(&slot.id) {
             warn_duplicate("feature", &slot.id, &winner.relative);
@@ -865,11 +878,98 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
 /// files this writer owns; anything else in the checkout is somebody else's
 /// and is left alone.
 ///
+/// Fetch and merge `branch` from `url` into `store`'s checkout — [`git::pull`]
+/// — and then refuse the result if it would leave the plan with a dependency
+/// cycle.
+///
+/// This exists because of a real hole in git's own merge-driver dispatch,
+/// established empirically and recorded in [`merge_driver`]'s module docs: a
+/// cycle formed by two *different* feature files (A gains a dependency on B
+/// in one branch, B gains a dependency on A in the other, neither branch
+/// touching the other's file) never produces a content conflict on either
+/// path, so no per-file merge driver is ever invoked for it — git merges both
+/// files cleanly on its own. [`merge_driver`] can therefore only catch a
+/// feature depending on itself; every cycle spanning more than one file has
+/// to be caught here, after the fact, over the whole merged graph, which is
+/// the only point in the pipeline that ever loads more than one file at once.
+///
+/// A cycle caught here means git's own opinion of the merge (success, clean,
+/// exit 0) disagrees with the plan's — so this is the one case where the
+/// merge is unwound after git already accepted it, with `git reset --hard`
+/// back to the branch's pre-pull tip (verified end to end: `git merge
+/// --abort` looks like the obvious tool but does not work here — by the time
+/// this runs, `git pull` has already made a real merge *commit*, `MERGE_HEAD`
+/// is already gone, and `merge --abort` fails with "There is no merge to
+/// abort"; `reset --hard` is the operation that actually undoes a committed
+/// merge). Contrast a driver-level conflict ([`merge_driver::run_driver`]
+/// exiting non-zero), which is left exactly as git leaves any failed merge —
+/// conflicted, with markers in the working tree — because that is criterion
+/// 6's own contract, not a bug to unwind.
+pub fn sync_plan_from(store: &Path, url: &str, branch: &str) -> Result<(), String> {
+    let bare = paths::bare_dir(store);
+    if bare.is_dir() {
+        // Best-effort, same reasoning as the call in `attempt`: a sync should
+        // not depend on some earlier mutating command having already
+        // configured this node's driver.
+        let _ = merge_driver::configure(&bare, &merge_driver::this_forgectl_exe());
+    }
+    // Recorded *before* the pull, not read back from a ref the pull might
+    // clear: `git merge --abort` only works while a merge is mid-flight
+    // (conflicted, uncommitted) — once `git pull` has made a real merge
+    // commit, which is exactly what happens on the success path this
+    // function is guarding, `MERGE_HEAD` is already gone and `merge --abort`
+    // fails outright ("There is no merge to abort"). Confirmed by running
+    // this end to end before trusting the claim: the first version of this
+    // function used `merge --abort` here and it did not work. `reset --hard`
+    // back to the sha this branch pointed at a moment ago is the operation
+    // that actually undoes a *committed* merge, on both the ref and the
+    // working tree the caller reads next.
+    let before = git::output(store, &["rev-parse", "HEAD"])?;
+    git::pull(store, url, branch)?;
+
+    let (db, _state) = load(store)?;
+    if let Some(cycle) = first_dependency_cycle(&db) {
+        git::output(store, &["reset", "--hard", &before])?;
+        return Err(format!(
+            "sync from {url} ({branch}) would create a dependency cycle and was \
+             refused: {cycle}. The merge has been undone; the plan is unchanged."
+        ));
+    }
+    Ok(())
+}
+
+/// The first dependency edge, in feature-id order, whose target can already
+/// reach its source — i.e. the edge that closes a cycle — or `None` if the
+/// graph is acyclic. Built on [`dag::has_cycle`], which already answers "does
+/// `dep` reach `feature_id`" by walking the very edges this checks, so a
+/// cycle spanning any number of features and any number of files is found
+/// the same way a single self-loop would be.
+fn first_dependency_cycle(db: &Database) -> Option<String> {
+    let mut ids: Vec<&String> = db.features.keys().collect();
+    ids.sort();
+    for id in ids {
+        let feature = &db.features[id];
+        let mut deps = feature.dependencies.clone();
+        deps.sort();
+        for dep in deps {
+            if dag::has_cycle(&db.features, id, &dep) {
+                return Some(format!("{id} -> {dep}"));
+            }
+        }
+    }
+    None
+}
+
 /// The sidecars are adopted too, for the same reason and with the same effect:
 /// see [`sidecar::baseline_of`].
 pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String> {
     state.baseline.clear();
     read_into_baseline(store, Path::new("plan.yaml"), state)?;
+    // Same reasoning as `load`'s own read of this path: it is not part of
+    // the `Database` model, but it is part of what `render()` always wants
+    // to write, so a baseline that omits it reads the file this very save
+    // put there as somebody else's concurrent creation.
+    read_into_baseline(store, Path::new(".gitattributes"), state)?;
     for kind in ["features", "groups"] {
         for slot in index(store, kind)? {
             read_into_baseline(store, &slot.relative, state)?;
@@ -1468,6 +1568,15 @@ fn attempt(store: &Path, db: &Database, state: &mut StoreState) -> Result<(), Fa
             paths::bare_dir(store).display()
         )));
     }
+
+    // Best-effort and silent on failure: a node whose local git config could
+    // not be written for some reason still gets the rest of this save, and
+    // the next mutating command tries again. Run unconditionally, on the
+    // already-a-checkout path as much as the just-bootstrapped one, so a
+    // store created by a build that predates this feature — or a config a
+    // human wiped by hand — self-heals on the next write rather than staying
+    // silently unconfigured until somebody notices a sync did nothing.
+    let _ = merge_driver::configure(&paths::bare_dir(store), &merge_driver::this_forgectl_exe());
 
     // The message already names the file and both versions, and says what to
     // do about it; a save has nothing to add to it. Failed rather than

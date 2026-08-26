@@ -592,6 +592,24 @@ enum Commands {
         #[arg(long)]
         repo: PathBuf,
     },
+    /// The `git merge-driver` for the plan repo's per-entity YAML files —
+    /// registered via `merge.forgectl-plan.driver` (see
+    /// `forge_core::plan::merge_driver::configure`) and dispatched by
+    /// `.gitattributes`, never typed by a human. Positional order matches
+    /// git's own contract for `merge.<name>.driver`: `%O %A %B %L %P`
+    /// (ancestor, current, other, conflict-marker size, pathname).
+    ///
+    /// Handled at the very top of `run()`, ahead of config resolution and any
+    /// database load — like `GitServe`, this reads no plan config, and it is
+    /// invoked by git from an arbitrary working directory during a merge, not
+    /// from wherever a `--db` would resolve against.
+    PlanMergeDriver {
+        ancestor: PathBuf,
+        current: PathBuf,
+        other: PathBuf,
+        marker_size: String,
+        path: String,
+    },
     Export,
     /// Import a database previously produced by `export`, restoring it from JSON.
     ///
@@ -1078,6 +1096,16 @@ enum NodeCommands {
     /// reads a peer's claims today: directly out of its plan-store git
     /// repository (see `forge_core::protocol`'s module docs), because there
     /// is no live channel yet for the real `peer-status` probe to run over.
+    ///
+    /// Once the version check clears, the actual pull runs through
+    /// [`forge_core::plan::sync_plan_from`], not a bare `git pull` — that is
+    /// what gives this command `plan-merge-driver`'s whole-graph dependency
+    /// cycle check for free: a cycle spanning two different feature files,
+    /// which no per-file merge driver ever sees (see `merge_driver`'s module
+    /// docs), is caught here and the merge is undone with `git reset --hard`
+    /// rather than left in the plan. This is the one production path that
+    /// exercises that check — `tests/plan_merge_driver.rs` proves it against
+    /// this real subcommand, not just against the library function.
     SyncPlan {
         /// The one peer to pull from, as `<node-id>=<path-to-its-plan-store>`
         /// — the same `--peer` shape `claim`/`who-holds` already use.
@@ -1404,6 +1432,13 @@ capability_families! {
         // resolved from config) — the same reasoning `CiExec` is ungated for,
         // just above.
         GitServe,
+        // Invoked by git itself during a merge, with git's own `%O %A %B %L
+        // %P` argument contract, not a plan-shaping command a caller could
+        // even name a capability for — same family as `GitServe`, and same
+        // reason: intercepted before capability parsing runs at all (see
+        // `run()`), so this arm is never actually reached, only required for
+        // exhaustiveness.
+        PlanMergeDriver,
         Export,
         Shell,
         SyncBranch,
@@ -4911,6 +4946,25 @@ fn execute_command(
         // command's exit code, per `CommandOutcome`'s own doc comment on why
         // nothing in this dispatcher calls `std::process::exit`.
         Commands::GitServe { node, repo } => CommandOutcome::with_code(run_git_serve(&node, &repo)),
+        // Unreachable in practice — `run()` intercepts this variant and exits
+        // before `execute_command` is ever called, the same as `GitServe`
+        // just above. Handled the same way for the same reason: `Commands`
+        // must match exhaustively, and calling the real handler here rather
+        // than `unreachable!()` means a refactor that ever did reach this arm
+        // would still behave correctly instead of panicking.
+        Commands::PlanMergeDriver {
+            ancestor,
+            current,
+            other,
+            marker_size,
+            path,
+        } => CommandOutcome::with_code(run_plan_merge_driver(
+            &ancestor,
+            &current,
+            &other,
+            &marker_size,
+            &path,
+        )),
     }
 }
 
@@ -4920,6 +4974,28 @@ fn execute_command(
 /// relaying a live git wire-protocol pipe rather than capturing output. See
 /// `forge_core::access`'s module docs for why the decision and the exec are
 /// split across two crates.
+/// The `forgectl plan-merge-driver` handler: pure argument-shuffling into
+/// `forge_core::plan::merge_driver`, which does the actual merge and prints
+/// its own diagnostic. Kept this thin on purpose — the argument contract
+/// (`%O %A %B %L %P`, in that order) is git's, not ours, and the one thing
+/// this layer owns is turning it into `merge_driver::DriverArgs`.
+fn run_plan_merge_driver(
+    ancestor: &Path,
+    current: &Path,
+    other: &Path,
+    marker_size: &str,
+    path: &str,
+) -> i32 {
+    let args = forge_core::plan::merge_driver::DriverArgs::parse(
+        &ancestor.to_string_lossy(),
+        &current.to_string_lossy(),
+        &other.to_string_lossy(),
+        marker_size,
+        path,
+    );
+    forge_core::plan::merge_driver::run_driver(&args)
+}
+
 fn run_git_serve(node: &str, repo: &Path) -> i32 {
     let original = std::env::var("SSH_ORIGINAL_COMMAND").ok();
     match forge_core::access::decide(node, repo, original.as_deref()) {
@@ -5903,7 +5979,11 @@ fn run_node_command(
                             return CommandOutcome::failed();
                         }
                     };
-                    match forge_core::plan::git::pull(&store, &url, forge_core::plan::PLAN_BRANCH) {
+                    match forge_core::plan::sync_plan_from(
+                        &store,
+                        &url,
+                        forge_core::plan::PLAN_BRANCH,
+                    ) {
                         Ok(()) => {
                             println!(
                                 "{self_node}: synced plan branch from {} (protocol {theirs}, \
@@ -7094,6 +7174,26 @@ pub fn run() {
     // still, since this command reads no plan config either.
     if let Commands::GitServe { node, repo } = &cli.command {
         std::process::exit(run_git_serve(node, repo));
+    }
+    // Same reasoning, same place: git invokes this from wherever the merge
+    // happens to be running, reads no `--db`/config of ours, and its whole
+    // argument list is git's own `%O %A %B %L %P` — nothing here is a plan
+    // config concept the resolution below would even know how to apply.
+    if let Commands::PlanMergeDriver {
+        ancestor,
+        current,
+        other,
+        marker_size,
+        path,
+    } = &cli.command
+    {
+        std::process::exit(run_plan_merge_driver(
+            ancestor,
+            current,
+            other,
+            marker_size,
+            path,
+        ));
     }
     let raw_caps = std::env::var("FORGECTL_CAPS").ok();
     let granted = match parse_caps(raw_caps.as_deref()) {
