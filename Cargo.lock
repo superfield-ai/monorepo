@@ -168,6 +168,7 @@ dependencies = [
  "forge-flow",
  "forge-git",
  "forge-sandbox",
+ "serde",
  "serde_json",
 ]
 

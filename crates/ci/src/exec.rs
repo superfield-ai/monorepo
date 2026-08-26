@@ -180,6 +180,22 @@ pub fn run_commands(
     dir: Option<&Path>,
     sandbox: Option<&SandboxConfig>,
 ) -> RunOutput {
+    run_commands_env(commands, dir, sandbox, &[])
+}
+
+/// [`run_commands`], plus extra environment variables set on every command it
+/// runs — the one caller that needs this is `forge_ci::run_ci_script_in`,
+/// telling the `ci_command` where to write `FORGECTL_CI_REPORT`. Kept as a
+/// separate function rather than a new required parameter on
+/// [`run_commands`] so [`RunExecutor::run_full`] and every plain `run:` flow
+/// step it serves — none of which know anything about a CI report — stay at
+/// the call shape they had before this existed.
+pub fn run_commands_env(
+    commands: &[String],
+    dir: Option<&Path>,
+    sandbox: Option<&SandboxConfig>,
+    extra_env: &[(String, String)],
+) -> RunOutput {
     let started = now_secs();
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -201,8 +217,13 @@ pub fn run_commands(
         #[cfg(test)]
         spawned::note(command);
         let result = match sandbox {
-            Some(cfg) => run_confined(cfg, dir, command),
-            None => forge_git::run_in("sh", &["-c", command], dir.and_then(|d| d.to_str())),
+            Some(cfg) => run_confined(cfg, dir, command, extra_env),
+            None => forge_git::run_in_env(
+                "sh",
+                &["-c", command],
+                dir.and_then(|d| d.to_str()),
+                extra_env,
+            ),
         };
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
@@ -233,7 +254,19 @@ pub fn run_commands(
 /// at the same absolute path — the one bind mount criterion 4 asks for: no
 /// plan store, no host state dir, no sibling worktree, because none of them
 /// is in `volumes`.
-fn run_confined(cfg: &SandboxConfig, dir: Option<&Path>, command: &str) -> forge_git::CmdResult {
+///
+/// `extra_env` is forwarded as literal `-e NAME=value` flags, not names added
+/// to `cfg.env` — `cfg.env` forwards the *host's* value for a name at
+/// `docker run` time (the secret-handling contract `docker_argv` documents),
+/// which is the wrong mechanism for a value this function already knows and
+/// which is not a secret (a report path). Appended to a cloned `docker_args`
+/// so it goes in before the image, same as every other CI-container flag.
+fn run_confined(
+    cfg: &SandboxConfig,
+    dir: Option<&Path>,
+    command: &str,
+    extra_env: &[(String, String)],
+) -> forge_git::CmdResult {
     let workdir = match dir
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
@@ -251,7 +284,17 @@ fn run_confined(cfg: &SandboxConfig, dir: Option<&Path>, command: &str) -> forge
     let workdir_str = workdir.display().to_string();
     let volumes = vec![format!("{}:{}", workdir_str, workdir_str)];
     let args = vec!["-c".to_string(), command.to_string()];
-    match forge_sandbox::confine(cfg, &workdir, &volumes, "sh", &args) {
+    let cfg = if extra_env.is_empty() {
+        std::borrow::Cow::Borrowed(cfg)
+    } else {
+        let mut with_env = cfg.clone();
+        for (key, value) in extra_env {
+            with_env.docker_args.push("-e".to_string());
+            with_env.docker_args.push(format!("{}={}", key, value));
+        }
+        std::borrow::Cow::Owned(with_env)
+    };
+    match forge_sandbox::confine(&cfg, &workdir, &volumes, "sh", &args) {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             forge_git::run_in(&program, &argv_refs, None)
@@ -324,6 +367,18 @@ impl RunExecutor {
         sandbox: Option<&SandboxConfig>,
     ) -> RunOutput {
         run_commands(&step.run, dir, sandbox)
+    }
+
+    /// [`run_full`](Self::run_full), plus extra environment variables set on
+    /// the command — see [`run_commands_env`].
+    pub fn run_full_env(
+        &self,
+        step: &FlowStep,
+        dir: Option<&Path>,
+        sandbox: Option<&SandboxConfig>,
+        extra_env: &[(String, String)],
+    ) -> RunOutput {
+        run_commands_env(&step.run, dir, sandbox, extra_env)
     }
 }
 
@@ -831,6 +886,65 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("order")).unwrap(),
             "first\nsecond\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `run_commands_env`'s whole reason to exist, at the unconfined
+    /// (`sandbox: None`) path: a variable named here reaches the command,
+    /// and `run_commands` (its zero-extra-env wrapper) does not leak it in
+    /// when nobody asked for it.
+    #[test]
+    fn run_commands_env_forwards_a_variable_to_the_command() {
+        let with = run_commands_env(
+            &["echo -n \"$FORGECTL_CI_REPORT\"".to_string()],
+            None,
+            None,
+            &[(
+                "FORGECTL_CI_REPORT".to_string(),
+                "/tmp/report.json".to_string(),
+            )],
+        );
+        assert!(with.success);
+        assert_eq!(with.stdout, "/tmp/report.json");
+
+        let without = run_commands(&["echo -n \"$FORGECTL_CI_REPORT\"".to_string()], None, None);
+        assert!(without.success);
+        assert_eq!(without.stdout, "");
+    }
+
+    /// The confined half of the same guarantee, against real Docker: a
+    /// container gets none of the caller's environment except what is
+    /// explicitly named (`ci-runs-unconfined`), so `extra_env` has to be
+    /// spliced into `docker_args` as a literal `-e NAME=value` rather than
+    /// relying on `cfg.env`'s "forward the host's value" mechanism — see
+    /// `run_confined`'s doc comment. This is the test that would fail if that
+    /// splice were dropped and `extra_env` silently only worked unconfined.
+    #[test]
+    fn run_commands_env_forwards_a_variable_into_a_confined_command() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let dir = scratch("ci-confined-env");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        };
+        let output = run_commands_env(
+            &["echo -n \"$FORGECTL_CI_REPORT\" > report-seen.txt".to_string()],
+            Some(&dir),
+            Some(&sandbox),
+            &[(
+                "FORGECTL_CI_REPORT".to_string(),
+                "/work/report.json".to_string(),
+            )],
+        );
+        assert!(output.success, "{:?}", output.stderr);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("report-seen.txt")).unwrap(),
+            "/work/report.json",
+            "the container never saw the variable this call named"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

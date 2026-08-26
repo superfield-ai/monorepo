@@ -235,9 +235,17 @@ pub fn ready_features_for(
 }
 
 /// Why a feature is not ready to merge; empty means ready.
+///
+/// `require_test_evidence` is `ci.require_test_evidence` from `.forgectl.yaml`
+/// (`Config::ci_require_test_evidence`, default `false`). It gates only
+/// *unknown* evidence — `ci_tests_collected == 0`, which is what every
+/// feature reports until its `ci_command` writes a `FORGECTL_CI_REPORT` file
+/// (`forge_ci::run_ci_script_in`) — never the `tests-did-not-execute` case
+/// below, which is a real failure regardless of this flag.
 pub fn check_merge_ready(
     features: &HashMap<String, Feature>,
     feature_id: &str,
+    require_test_evidence: bool,
 ) -> Vec<&'static str> {
     let f = match features.get(feature_id) {
         Some(f) => f,
@@ -263,6 +271,13 @@ pub fn check_merge_ready(
     // the CI command reports no count, which is unknown rather than bad.
     if f.ci_tests_collected > 0 && f.ci_tests_executed == 0 {
         reasons.push("tests-did-not-execute");
+    }
+    // Opt-in only (see the doc comment above): absence of a CI report stays
+    // non-blocking unless the project has explicitly asked to close that
+    // hole. `ci_command='true'` is exactly the case this closes when asked —
+    // green, and zero collected because nothing wrote a report.
+    if require_test_evidence && f.ci_tests_collected == 0 {
+        reasons.push("ci-report-missing");
     }
     // Only meaningful once CI has actually run against some commit: a feature
     // that has never had CI run yet already gets "checks-not-green", and
@@ -2412,7 +2427,7 @@ mod tests {
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        assert!(check_merge_ready(&features, "a").is_empty());
+        assert!(check_merge_ready(&features, "a", false).is_empty());
     }
 
     #[test]
@@ -2429,7 +2444,7 @@ mod tests {
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"acceptance-criteria-empty"));
     }
 
@@ -2439,7 +2454,7 @@ mod tests {
         let mut f = make_merge_ready_feature("a");
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"branch-behind"));
     }
 
@@ -2450,7 +2465,7 @@ mod tests {
         // Rebase landed a new commit; CI's verdict is still against the old one.
         f.branch_sha = Some("def".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"ci-stale"));
     }
 
@@ -2459,7 +2474,7 @@ mod tests {
         let mut features = HashMap::new();
         let f = make_merge_ready_feature("a");
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(!reasons.contains(&"ci-stale"));
     }
 
@@ -2472,7 +2487,7 @@ mod tests {
         f.ci_checks_green = false;
         f.ci_head_sha = None;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"checks-not-green"));
         assert!(!reasons.contains(&"ci-stale"));
     }
@@ -2484,9 +2499,53 @@ mod tests {
         f.branch_sha = Some("def".to_string());
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a");
+        let reasons = check_merge_ready(&features, "a", false);
         assert!(reasons.contains(&"ci-stale"));
         assert!(reasons.contains(&"branch-behind"));
+    }
+
+    /// Criterion 3 (the regression guard): unknown evidence — 0 collected,
+    /// which is what every one of the plan's 70 features report today —
+    /// blocks nothing while `require_test_evidence` is `false`, with no
+    /// change to that feature's own configuration.
+    #[test]
+    fn check_merge_ready_zero_collected_does_not_block_by_default() {
+        let mut features = HashMap::new();
+        let f = make_merge_ready_feature("a");
+        assert_eq!(f.ci_tests_collected, 0, "the case every real feature is in");
+        features.insert("a".to_string(), f);
+        assert!(check_merge_ready(&features, "a", false).is_empty());
+    }
+
+    /// Criterion 4, and the hazard the feature is named for:
+    /// `ci_command='true'` reports green with no evidence
+    /// (`ci_tests_collected == 0`), and `require_test_evidence: true` is what
+    /// closes that — a reason naming the missing report, not the feature.
+    #[test]
+    fn check_merge_ready_blocks_unknown_evidence_when_required() {
+        let mut features = HashMap::new();
+        let f = make_merge_ready_feature("a");
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", true);
+        assert!(reasons.contains(&"ci-report-missing"), "got: {:?}", reasons);
+    }
+
+    /// A real, reported count — the CI command actually wrote
+    /// `FORGECTL_CI_REPORT` — satisfies `require_test_evidence`: the reason is
+    /// about *unknown* evidence, not about a bare number being small.
+    #[test]
+    fn check_merge_ready_reported_evidence_satisfies_the_requirement() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        f.ci_tests_collected = 12;
+        f.ci_tests_executed = 12;
+        features.insert("a".to_string(), f);
+        let reasons = check_merge_ready(&features, "a", true);
+        assert!(
+            !reasons.contains(&"ci-report-missing"),
+            "got: {:?}",
+            reasons
+        );
     }
 
     #[test]

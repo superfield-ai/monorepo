@@ -291,6 +291,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
+    // Whatever the `ci_command` reported via `FORGECTL_CI_REPORT`
+    // (`forge_ci::run_ci_script_in`, `ci-zero-tests-blocks-merge`) — `0` when
+    // it wrote nothing, which is every `ci_command` today and stays read as
+    // *unknown* rather than *failed* by `run_review`/`check_merge_ready`.
+    f.ci_tests_collected = ci.tests_collected;
+    f.ci_tests_executed = ci.tests_executed;
     // Stamp which commit CI actually ran against, so a later rebase can be
     // told apart from the commit this verdict is about — see "ci-stale" in
     // check_merge_ready.
@@ -552,6 +558,26 @@ mod tests {
             spec_quality: None,
             ci_output: None,
         }
+    }
+
+    /// `feature`, plus every field `check_merge_ready` checks that `run_ci`
+    /// does not touch — so a test exercising the CI-derived reasons
+    /// (`ci-report-missing`, `tests-did-not-execute`) does not also trip over
+    /// `draft`, `acceptance-criteria-empty`, `review-fail` or a `branch_sha`/
+    /// `review_head_sha` mismatch. `branch_sha` is a fictitious value rather
+    /// than one read out of git: `run_ci` only ever copies it into
+    /// `ci_head_sha`, never validates it, and the point here is a feature
+    /// that would be merge-ready but for whatever the test's `ci_command`
+    /// reports.
+    fn merge_ready_feature(id: &str, branch: &str) -> Feature {
+        let mut f = feature(id, branch);
+        f.acceptance_criteria = vec!["it works".to_string()];
+        f.branch_sha = Some("deadbeef".to_string());
+        f.draft = false;
+        f.mergeable = true;
+        f.review_verdict = GateVerdict::Pass;
+        f.review_head_sha = Some("deadbeef".to_string());
+        f
     }
 
     /// Configure the CI command the way a committed `.forgectl.yaml` does.
@@ -1517,6 +1543,146 @@ mod tests {
         assert_eq!(
             db.features["x"].ci_head_sha, branch_sha,
             "ci_head_sha should record the commit CI actually ran against"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 1 and the test plan's first item, end to end through the
+    /// real `run_ci`: a `ci_command` that writes a `FORGECTL_CI_REPORT` gets
+    /// its counts onto the feature, and `check_merge_ready` sees them.
+    #[test]
+    fn run_ci_reads_a_written_report_onto_the_feature() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-report-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        set_ci_command(
+            &mut db,
+            &format!(
+                "echo '{{\"collected\": 9, \"executed\": 9}}' > \"${}\"",
+                forge_ci::CI_REPORT_ENV
+            ),
+        );
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(db.features["x"].ci_checks_green, "{}", msg);
+        assert_eq!(db.features["x"].ci_tests_collected, 9);
+        assert_eq!(db.features["x"].ci_tests_executed, 9);
+        assert!(
+            !db.check_merge_ready("x").contains(&"tests-did-not-execute"),
+            "9 of 9 executed must not read as a failure"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 3, the regression guard, driven through the real `run_ci`
+    /// rather than asserted against hand-set fields: `ci_command = 'true'`
+    /// writes no report, and with `ci.require_test_evidence` at its default
+    /// (unset, i.e. `false`) that still merges — every one of the plan's
+    /// existing features, unconfigured, must keep merging exactly like this.
+    #[test]
+    fn run_ci_true_with_no_report_still_merges_by_default() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-true-default-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(merge_ready_feature("x", "feature/x"));
+        set_ci_command(&mut db, "true");
+
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(db.features["x"].ci_checks_green);
+        assert_eq!(db.features["x"].ci_tests_collected, 0);
+        assert_eq!(
+            db.check_merge_ready("x"),
+            Vec::<&str>::new(),
+            "unknown evidence must not block a merge by default"
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 4, and the hazard this feature is named for:
+    /// `ci_command = 'true'` reads as merge-ready today because it satisfies
+    /// every gate — with `ci.require_test_evidence: true`, the same run is
+    /// blocked, and the reason names the missing report rather than the
+    /// feature.
+    #[test]
+    fn run_ci_true_is_blocked_when_evidence_is_required() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-true-required-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(merge_ready_feature("x", "feature/x"));
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: "true".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ci_require_test_evidence: forge_core::config::Resolved {
+                value: true,
+                layer: forge_core::config::Layer::Project,
+            },
+            ..Default::default()
+        });
+
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            db.features["x"].ci_checks_green,
+            "ci_command='true' is green"
+        );
+        let reasons = db.check_merge_ready("x");
+        assert!(reasons.contains(&"ci-report-missing"), "got: {:?}", reasons);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Criterion 5: `dag.rs:233`'s `collected > 0 && executed == 0` guard,
+    /// reached by a real run rather than remaining dead code — a report that
+    /// claims tests were collected but none executed.
+    #[test]
+    fn run_ci_report_of_collected_but_none_executed_blocks_the_merge() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-none-executed-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(merge_ready_feature("x", "feature/x"));
+        set_ci_command(
+            &mut db,
+            &format!(
+                "echo '{{\"collected\": 10, \"executed\": 0}}' > \"${}\"",
+                forge_ci::CI_REPORT_ENV
+            ),
+        );
+
+        run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert_eq!(db.features["x"].ci_tests_collected, 10);
+        assert_eq!(db.features["x"].ci_tests_executed, 0);
+        assert!(
+            db.check_merge_ready("x").contains(&"tests-did-not-execute"),
+            "collected > 0 && executed == 0 must block, driven through a real run"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());

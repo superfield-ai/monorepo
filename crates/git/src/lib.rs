@@ -57,10 +57,31 @@ fn read_bounded(mut reader: impl Read, cap: usize) -> String {
 /// git refuses to check it out again in the main repo — so gates have to run
 /// *in* that worktree rather than switching branches underneath it.
 pub fn run_in(cmd: &str, args: &[&str], dir: Option<&str>) -> CmdResult {
+    run_in_env(cmd, args, dir, &[])
+}
+
+/// [`run_in`], plus extra environment variables set on the child alone.
+///
+/// Explicit `Command::env` calls, not a mutation of this process's own
+/// environment: `std::env::set_var` is process-wide, and `cargo test` runs
+/// tests in parallel threads, so two calls racing on the same name would each
+/// risk spawning with the other's value. `forge_ci::exec::run_commands` is
+/// the caller that needs this — it is how a CI command is told where to
+/// write its `FORGECTL_CI_REPORT` — and it needs a value good for exactly one
+/// spawn, not a process-global one.
+pub fn run_in_env(
+    cmd: &str,
+    args: &[&str],
+    dir: Option<&str>,
+    env: &[(String, String)],
+) -> CmdResult {
     let mut command = Command::new(cmd);
     command.args(args);
     if let Some(d) = dir {
         command.current_dir(d);
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -821,6 +842,36 @@ mod tests {
             "captured output must respect the cap, got {}",
             r.stdout.len()
         );
+    }
+
+    /// `run_in_env`'s whole reason to exist: the named variable reaches the
+    /// child even though nothing set it in this test process's own
+    /// environment. Per-spawn, not global — see the function's doc comment on
+    /// why `std::env::set_var` was rejected for this.
+    #[test]
+    fn run_in_env_sets_a_variable_the_process_never_had() {
+        let name = "FORGECTL_CI_REPORT_TEST_VAR";
+        assert!(
+            std::env::var(name).is_err(),
+            "test variable must not already be set in this process"
+        );
+        let r = run_in_env(
+            "sh",
+            &["-c", "echo -n \"$FORGECTL_CI_REPORT_TEST_VAR\""],
+            None,
+            &[(name.to_string(), "hello-from-env".to_string())],
+        );
+        assert!(r.exit_ok);
+        assert_eq!(r.stdout, "hello-from-env");
+
+        // And run_in itself — the zero-extra-env case — must not leak it in.
+        let plain = run_in(
+            "sh",
+            &["-c", "echo -n \"$FORGECTL_CI_REPORT_TEST_VAR\""],
+            None,
+        );
+        assert!(plain.exit_ok);
+        assert_eq!(plain.stdout, "");
     }
 
     /// The main checkout and a linked worktree must be distinguishable: capture
