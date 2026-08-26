@@ -59,8 +59,8 @@ impl Node {
 
     /// Run `forgectl <args>` as this node: this node's plan store, this
     /// node's key, standing in this node's code repo. Criterion 2 — "run an
-    /// arbitrary fctl invocation as a chosen node" — is this method; nothing
-    /// about it is specific to any one subcommand.
+    /// arbitrary forgectl invocation as a chosen node" — is this method;
+    /// nothing about it is specific to any one subcommand.
     pub fn forgectl(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_forgectl"))
             .current_dir(&self.code_dir)
