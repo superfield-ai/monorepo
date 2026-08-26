@@ -94,7 +94,7 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 
 | Crate | Path | Purpose |
 |---|---|---|
-| `forge-core` | `crates/core` | Pure data model, persistence, DAG algorithms, condition evaluation — zero *process* I/O (file persistence of its own database is in scope; spawning git, CI, or any other external command is not) |
+| `forge-core` | `crates/core` | Pure data model, persistence, DAG algorithms, condition evaluation — near-zero *process* I/O (file persistence of its own database is in scope; spawning git, CI, or any other external command is not, with one allowlisted exception: `ssh-keygen`, for key generation and signature verification in `node.rs`/`pairing.rs` — see `db::tests::forge_core_never_spawns_a_process_outside_its_own_tests_and_the_ssh_keygen_allowlist`) |
 | `forge-git` | `crates/git` | Git operations via `std::process::Command` — branch, worktree, fetch, rebase |
 | `forge-ci` | `crates/ci` | CI suite, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |

@@ -2,13 +2,17 @@
 //!
 //! `docs/technical/multimaster-forge.md` §7: "The joiner is committed to
 //! `peers/<node-id>.yaml` in the plan repo; the roster syncs like any file,
-//! so every node learns the newcomer and authorizes it without a second
-//! human step." That sentence is the whole design of this module — a roster
-//! entry is an ordinary tracked file, committed the ordinary way, so
-//! "gossip" needs no protocol of its own: it is whatever git sync already
-//! does with any other file in the store. Nothing here opens a connection to
-//! a peer; [`crate::pairing`] is the module that admits one, and calls back
-//! into [`write_entry`] once it has.
+//! so every node learns the newcomer." This module is only the *roster*
+//! half of that sentence — a roster entry is an ordinary tracked file,
+//! committed the ordinary way, so "gossip" needs no protocol of its own: it
+//! is whatever git sync already does with any other file in the store.
+//! Turning a learned entry into an actual `authorized_keys` line ("...and
+//! authorizes it without a second human step") is `crate::access::reconcile`'s
+//! job, not this module's, and — see that module's docs — it still costs
+//! one real `node reconcile-keys` step on every node besides the one that
+//! ran `pair`/`join`/`remove`. Nothing here opens a connection to a peer;
+//! [`crate::pairing`] is the module that admits one, and calls back into
+//! [`write_entry`] once it has.
 //!
 //! **Bootstrap seeds are not the roster.** `.forgectl.yaml`'s `peers:` list
 //! (see `crate::config::ProjectConfig::peers`) is "enough to find the fleet

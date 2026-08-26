@@ -3,9 +3,13 @@
 //! names explicitly:
 //!
 //! - after pairing, a third node learns the newcomer from the roster
-//!   without being told (§7's "the roster syncs like any file");
-//! - removing a roster entry causes every node to drop the key ("revocation
-//!   is removing the roster entry").
+//!   without being told (§7's "the roster syncs like any file") — that is
+//!   the roster fact spreading, distinct from that node's own
+//!   `authorized_keys` picking it up, which still needs that node to run
+//!   `node reconcile-keys` itself (see `crate::access`'s module docs);
+//! - removing a roster entry causes every node to drop the key on its own
+//!   next `reconcile-keys` ("revocation is removing the roster entry"), not
+//!   before.
 //!
 //! Built on `tests/support/multinode.rs` per this feature's handoff: three
 //! independent nodes, each with its own key and plan store, `node pair`
@@ -196,10 +200,12 @@ fn a_third_node_learns_the_newcomer_from_the_roster_without_being_told_and_drops
         "carol must have learned alice from the roster via sync alone, got:\n{carol_list_stdout}"
     );
 
-    // Carol reconciles her own authorized_keys off that same roster — this
-    // is what "authorizes it without a second human step" means in the
-    // absence of a running sync daemon (see `crate::access::reconcile`'s
-    // doc comment on why "next sync" is "next `reconcile-keys`" here).
+    // Carol reconciles her own authorized_keys off that same roster. This
+    // command is itself the second human step the roster fact alone does
+    // not save her from: nothing runs it for her (see
+    // `crate::access::reconcile`'s doc comment for why "next sync" here
+    // means "the next time an operator on this node runs `reconcile-keys`",
+    // not an automatic effect of the sync above).
     let carol_reconcile_1 = carol.forgectl(&[
         "node",
         "reconcile-keys",

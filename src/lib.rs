@@ -5619,7 +5619,12 @@ fn run_node_command(
             let signer = node::Signer::for_config(config);
             match forge_core::roster::remove_entry(&store, &id, &signer, &format!("revoke {id}")) {
                 Ok(true) => {
-                    println!("Revoked {id}. Removing the roster entry is the whole of revocation.");
+                    println!(
+                        "Revoked {id} in the roster. This node's authorized_keys will drop it \
+                         now; every other node keeps ssh access for {id} until it runs \
+                         `forgectl node reconcile-keys` itself — there is no sync daemon yet to \
+                         do that for it."
+                    );
                     match resolve_authorized_keys_path(authorized_keys) {
                         Ok(ak_path) => {
                             let repo_bare = forge_core::plan::paths::bare_dir(&store);

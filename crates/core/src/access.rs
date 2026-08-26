@@ -13,11 +13,23 @@
 //!
 //! - [`forced_command_line`] builds the `command="…"` entry
 //!   [`crate::roster`]'s admitted peers go into `authorized_keys` under, and
-//!   [`reconcile`] keeps a managed block of them in sync with the roster —
-//!   the mechanism §7 means by "every node learns the newcomer and
-//!   authorizes it without a second human step", and by "revocation is
-//!   removing the roster entry" (every node's next [`reconcile`] drops the
-//!   line).
+//!   [`reconcile`] keeps a managed block of them in sync with the roster.
+//!   §7's "authorizes it without a second human step" and "revocation is
+//!   removing the roster entry" describe the *roster* side only — the
+//!   committed fact of admission or removal, which does spread with no
+//!   human step beyond the one that ran `node pair`/`node join`/`node
+//!   remove`. Turning that fact into a live `authorized_keys` line is a
+//!   second, separate action ([`reconcile`]) that only runs automatically
+//!   for the node that issued the pair/join/remove itself: `grep -rn
+//!   'reconcile(' src crates` finds it called from those three commands and
+//!   from the explicit `node reconcile-keys` command, never from any
+//!   sync/pull path, git hook, or from [`decide`]/`run_git_serve` below —
+//!   there is no sync daemon in this workspace yet (see
+//!   `tests/support/multinode.rs`). So on every *other* node, admission or
+//!   revocation takes effect on that node's own `authorized_keys` only once
+//!   an operator there runs `node reconcile-keys` — one real human step per
+//!   node, not zero. `tests/multinode_pairing.rs` exercises exactly that:
+//!   carol calls `reconcile-keys` herself, twice, after each sync.
 //! - [`decide`] is what that `command="…"` names: it reads
 //!   `SSH_ORIGINAL_COMMAND` the way sshd sets it for a forced command,
 //!   confirms the requested repository is both a forge repo
@@ -27,9 +39,8 @@
 //!   with a `pre-receive` hook installed ([`install_pre_receive_hook`]) that
 //!   enforces the ref-namespace restriction — the actual mechanism
 //!   `crate::claim_ack`'s module docs say has "not landed" yet. `decide`
-//!   itself spawns nothing — this crate never spawns a process outside its
-//!   own tests (`db::tests::forge_core_never_spawns_a_process_outside_its_own_tests`)
-//!   — so [`ServeDecision::Run`] is a plan for `src/lib.rs`'s `git-serve`
+//!   itself spawns nothing — nothing in `access.rs` does — so
+//!   [`ServeDecision::Run`] is a plan for `src/lib.rs`'s `git-serve`
 //!   handler to execute with `forge_git::run_inherited_env`, the one
 //!   function in this codebase that spawns a child with its stdio
 //!   *inherited* rather than captured, which is what relaying a live git
@@ -173,6 +184,18 @@ pub fn reconcile(
     Ok(ReconcileReport { admitted, revoked })
 }
 
+/// A suffix unique within this process, not just to it: `std::process::id()`
+/// alone collides when two calls on two threads of the *same* process race
+/// to install a same-named tmp file next to each other (caught by
+/// `install_pre_receive_hook_is_never_observed_partially_written_under_concurrent_installs`,
+/// which drives `install_pre_receive_hook` from four threads at once), and
+/// costs nothing extra to close off here too.
+fn unique_tmp_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
 /// Write `authorized_keys` the way sshd expects: `0600`, and atomically via
 /// a same-directory rename, so a reader never observes a half-written file —
 /// the file sshd consults on every connection, not a scratch artefact.
@@ -182,7 +205,7 @@ fn write_authorized_keys(path: &Path, text: &str) -> Result<(), String> {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "authorized_keys".to_string()),
-        std::process::id()
+        unique_tmp_suffix()
     ));
     std::fs::write(&tmp, text).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
@@ -294,14 +317,33 @@ pub fn install_pre_receive_hook(bare: &Path) -> Result<(), String> {
          exit \"$status\"\n",
         env = ALLOWED_REF_PREFIX_ENV,
     );
-    std::fs::write(&hook_path, script)
-        .map_err(|e| format!("could not write {}: {e}", hook_path.display()))?;
+    // Written the same way `write_authorized_keys` writes the roster's own
+    // managed file: to a same-directory temp path, made executable, then
+    // renamed into place — never a direct `fs::write` to `hook_path` itself.
+    // `decide` calls this fresh on *every* receive-pack, so under concurrent
+    // pushes into the same bare repo (the exact shape a multi-writer fleet
+    // produces) a plain truncate-in-place write would let git's hook runner
+    // open the file mid-rewrite and see a half-written or momentarily-empty
+    // script. A same-filesystem rename is atomic (POSIX `rename(2)`): any
+    // hook invocation racing this one sees either the old script, complete,
+    // or the new one, complete — never a partial file. It does not order
+    // concurrent installs against each other (the last rename to land wins,
+    // and both write the same content here regardless), only make each
+    // individual read atomic.
+    let tmp = hook_path.with_file_name(format!("pre-receive.forgectl-tmp-{}", unique_tmp_suffix()));
+    std::fs::write(&tmp, script).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("could not make {} executable: {e}", hook_path.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("could not make {} executable: {e}", tmp.display())
+        })?;
     }
+    std::fs::rename(&tmp, &hook_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not put {} in place: {e}", hook_path.display())
+    })?;
     Ok(())
 }
 
@@ -315,11 +357,11 @@ pub fn install_pre_receive_hook(bare: &Path) -> Result<(), String> {
 /// is something the *ssh client* has to see on its own stderr, not this
 /// process's caller, and an exit code is what a forced command reports to
 /// sshd and, through it, to the client.
-/// What `git-serve` should do, decided but not yet *done* — this crate
-/// spawns no process (see `db::tests::forge_core_never_spawns_a_process_outside_its_own_tests`,
-/// which makes that a checked property of every file directly under `src/`,
-/// this one included), so the actual `git upload-pack`/`git receive-pack`
-/// exec lives one layer up, in `src/lib.rs`, via
+/// What `git-serve` should do, decided but not yet *done* — `access.rs`
+/// spawns no process for it (the crate as a whole does, for `ssh-keygen`
+/// key management; see the module doc's `grep` for exactly where — but
+/// none of it is the `git upload-pack`/`git receive-pack` exec this decides
+/// on), so that exec lives one layer up, in `src/lib.rs`, via
 /// `forge_git::run_inherited_env`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServeDecision {
@@ -562,6 +604,77 @@ mod tests {
         }
         // Reinstalling must not fail or change behaviour.
         install_pre_receive_hook(&bare).unwrap();
+    }
+
+    /// The class of bug review flagged on `install_pre_receive_hook`: a
+    /// concurrent reader (git's own hook runner, mid-`receive-pack`) must
+    /// never observe the hook file partially written. Four threads
+    /// reinstall the hook in a tight loop while a fifth reads it
+    /// continuously and demands every read equal the one known-good
+    /// content byte-for-byte — a plain truncate-then-write can be caught
+    /// with the file at length 0 (open with `O_TRUNC` lands before the
+    /// write syscall that repopulates it), which this asserts against.
+    #[test]
+    fn install_pre_receive_hook_is_never_observed_partially_written_under_concurrent_installs() {
+        let bare = bootstrapped_bare("access-hook-race");
+        let hook = bare.join("hooks").join("pre-receive");
+        install_pre_receive_hook(&bare).unwrap();
+        let expected = std::fs::read(&hook).unwrap();
+        assert!(!expected.is_empty(), "sanity: the hook script is not empty");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bad: std::sync::Arc<std::sync::Mutex<Option<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let bare = bare.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        install_pre_receive_hook(&bare).unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let reader = {
+            let hook = hook.clone();
+            let expected = expected.clone();
+            let stop = stop.clone();
+            let bad = bad.clone();
+            std::thread::spawn(move || {
+                let mut reads = 0usize;
+                loop {
+                    let done = stop.load(std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(bytes) = std::fs::read(&hook) {
+                        if bytes != expected {
+                            *bad.lock().unwrap() = Some(bytes.len());
+                            break;
+                        }
+                    }
+                    reads += 1;
+                    if done || reads > 200_000 {
+                        break;
+                    }
+                }
+            })
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        reader.join().unwrap();
+
+        assert_eq!(
+            *bad.lock().unwrap(),
+            None,
+            "a concurrent reader must never see the pre-receive hook at a length other than \
+             {} bytes (the complete script)",
+            expected.len()
+        );
     }
 
     fn bootstrapped_bare(name: &str) -> PathBuf {
