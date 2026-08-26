@@ -264,7 +264,11 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
         "import {} --force\nadd-feature later \"a later problem\" feature/later\nexit\n",
         backup.display()
     );
-    let out = session(&repo, &store, None, &script);
+    // `gate`, not the default: since `gate-sha-binding`, `import` needs the
+    // `gate` capability, and `add-feature` after it still needs `plan` — both
+    // granted explicitly here because setting `FORGECTL_CAPS` at all drops
+    // the unset-default grant.
+    let out = session(&repo, &store, Some("plan,gate"), &script);
     let said = stdout(&out);
     assert!(
         said.contains("Imported 1 feature(s)"),
@@ -293,6 +297,67 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// **Criterion 4, for `gate-sha-binding`.** The shell inherits the process's
+/// capabilities rather than granting its own — `run_shell` calls
+/// `check_capability` on every line before dispatch, the same function `run()`
+/// calls for the command line. This types a `gate`-family command at the
+/// prompt under the default grant (no `gate`) and checks both halves: the
+/// refusal is the same one the command line prints, and — because a refusal
+/// inside the shell must not end the session — the line after it still runs
+/// and the feature it would have merged is untouched.
+#[test]
+fn a_gate_command_at_the_prompt_is_refused_without_the_capability() {
+    let (root, repo, store) = repo_and_store("gate-in-shell");
+    let out = forgectl(
+        &repo,
+        &store,
+        &["add-feature", "auth", "a problem", "feature/auth"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
+
+    // `None`: the default grant (`spec,plan`), which does not include `gate`.
+    let out = session(
+        &repo,
+        &store,
+        None,
+        "set-ci auth --green true\n\
+         add-feature after \"a later problem\" feature/after\n\
+         exit\n",
+    );
+    let said = stdout(&out);
+    assert!(
+        said.contains("'set-ci' requires the 'gate' capability"),
+        "the shell must print the same refusal the command line does:\n{}",
+        said
+    );
+    assert!(
+        said.contains("grant with: FORGECTL_CAPS=spec,plan,gate"),
+        "and say how to fix it:\n{}",
+        said
+    );
+    assert!(
+        said.contains("Added feature after"),
+        "a refusal inside the shell must not end the session:\n{}",
+        said
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the session saved what it was allowed to and owes nothing for a \
+         refusal reported on its own line;\nstderr:\n{}",
+        stderr(&out)
+    );
+
+    let after = stdout(&forgectl(&repo, &store, &["show-feature", "auth"]));
+    assert!(
+        !after.contains("green=true") && after.contains("green=false"),
+        "the refused set-ci must not have touched the feature:\n{}",
+        after
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `import` with no file reads the export from stdin, and in a session stdin
 /// is where the next command comes from. Running it there would swallow the
 /// rest of the script and then reject it as malformed JSON, so it refuses —
@@ -300,10 +365,13 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
 #[test]
 fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
     let (root, repo, store) = repo_and_store("import-no-file");
+    // `gate` granted so this exercises `import`'s own "stdin is the command
+    // stream" refusal rather than the capability gate's — `import` has
+    // needed `gate` since `gate-sha-binding`.
     let out = session(
         &repo,
         &store,
-        None,
+        Some("plan,gate"),
         "import\nadd-feature after \"a later problem\" feature/after\nexit\n",
     );
     let said = stdout(&out);

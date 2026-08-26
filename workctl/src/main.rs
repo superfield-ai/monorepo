@@ -3137,9 +3137,19 @@ fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> b
 /// status alone, so `"slugify: NOT ready — checks-not-green"` came back as
 /// `Ok` and the loop reloaded the plan as though a merge had landed.
 fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String, String> {
+    // `merge-feature` requires the `gate` capability as of `gate-sha-binding`
+    // (`capability_families!` in `src/lib.rs` puts `MergeFeature` in the
+    // `Some(Capability::Gate)` family, and nowhere else). This harness IS the
+    // orchestrator the capability model calls "an agent" — it is the one
+    // caller of `merge-feature` that must run unattended, so it grants itself
+    // the capability on this one subprocess rather than relying on whatever
+    // `FORGECTL_CAPS` the surrounding shell happens to have (unset, by
+    // default, grants only `spec,plan` and would make every unattended merge
+    // fail with "requires the 'gate' capability").
     let out = std::process::Command::new(forge)
         .args(["merge-feature", feature_id, "--db"])
         .arg(db_path)
+        .env("FORGECTL_CAPS", "gate")
         .output()
         .map_err(|e| format!("could not run {}: {}", forge, e))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -9043,6 +9053,42 @@ steps:
 
         let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
             .expect("a reported merge must be accepted");
+        assert!(said.contains("Merged auth"), "got: {}", said);
+    }
+
+    /// `merge_feature` must grant itself the `gate` capability on the
+    /// subprocess it spawns, rather than depending on whatever
+    /// `FORGECTL_CAPS` happens to be set in the environment `workctl` itself
+    /// is running under (unset, for the unattended loop, by default).
+    ///
+    /// The fake forge here plays the part of a real `forgectl merge-feature`
+    /// that enforces the `gate-sha-binding` capability check: it merges only
+    /// when it is handed `FORGECTL_CAPS=gate`, and otherwise refuses the way
+    /// the real gate does. This is deliberately independent of this test
+    /// binary's own ambient environment — `merge_feature` sets the variable
+    /// on the child via `.env(...)`, which overrides whatever the parent
+    /// process does or does not have, so this passes or fails on that one
+    /// line regardless of how the suite itself is invoked.
+    #[test]
+    fn merge_feature_grants_itself_the_gate_capability() {
+        let store = TempStore::new("merge-grants-gate");
+        let forge = fake_forge(
+            &store,
+            "forge",
+            "case \"$1\" in merge-feature) \
+               if [ \"$FORGECTL_CAPS\" = \"gate\" ]; then \
+                 echo \"Merged auth (feature/auth) into main. Branch deleted.\"; \
+               else \
+                 echo \"auth: NOT ready — requires the 'gate' capability\" >&2; \
+                 exit 3; \
+               fi;; \
+             esac",
+        );
+
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth").expect(
+            "merge_feature must grant itself FORGECTL_CAPS=gate on the subprocess it \
+             spawns; without it every unattended merge-feature call would be refused",
+        );
         assert!(said.contains("Merged auth"), "got: {}", said);
     }
 

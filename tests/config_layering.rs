@@ -80,6 +80,29 @@ fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
         .expect("the forgectl binary must be runnable")
 }
 
+/// [`forgectl`] with the `gate` capability granted, which `set-default-branch`
+/// requires since `gate-sha-binding`. A separate function rather than a
+/// parameter on `forgectl` so every other call in this file keeps running
+/// under the default grant, matching the `forgectl_replan` pattern in
+/// `tests/plan_archive.rs`.
+fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .arg("--db")
+        .arg(store)
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("FORGECTL_CAPS", "gate")
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("FORGECTL_TRUNK")
+        .env_remove("FORGECTL_CI_COMMAND")
+        .env_remove("FORGECTL_DB")
+        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
+        .output()
+        .expect("the forgectl binary must be runnable")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -98,7 +121,7 @@ fn a_second_clone_reads_the_same_trunk_from_the_committed_file() {
     std::fs::create_dir_all(&home).unwrap();
     let origin = repo(&root, "origin");
 
-    let out = forgectl(
+    let out = forgectl_gate(
         &origin,
         &home,
         &root.join("origin.plan"),
@@ -247,7 +270,7 @@ fn the_store_is_never_where_the_project_file_lives() {
          && git commit -q --allow-empty -m init",
     );
 
-    let out = forgectl(&repo, &home, &store, &["set-default-branch", "trunkish"]);
+    let out = forgectl_gate(&repo, &home, &store, &["set-default-branch", "trunkish"]);
     assert!(out.status.success(), "stderr:\n{}", stderr(&out));
 
     let out = forgectl(&store, &home, &store, &["show-default-branch"]);
@@ -257,7 +280,7 @@ fn the_store_is_never_where_the_project_file_lives() {
         "standing in the store must still read the code repo's project file"
     );
 
-    let out = forgectl(&store, &home, &store, &["set-default-branch", "second"]);
+    let out = forgectl_gate(&store, &home, &store, &["set-default-branch", "second"]);
     assert!(out.status.success(), "stderr:\n{}", stderr(&out));
     assert!(
         !store.join(".forgectl.yaml").exists(),

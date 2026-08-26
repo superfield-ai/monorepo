@@ -898,6 +898,7 @@ pub enum Capability {
     Spec,
     Plan,
     Replan,
+    Gate,
 }
 
 impl Capability {
@@ -906,6 +907,7 @@ impl Capability {
             Capability::Spec => "spec",
             Capability::Plan => "plan",
             Capability::Replan => "replan",
+            Capability::Gate => "gate",
         }
     }
 
@@ -931,6 +933,10 @@ impl Capability {
             Capability::Replan => {
                 "re-wire, unplace, delete or revive planned work, and force execution order"
             }
+            Capability::Gate => {
+                "declare test and review verdicts, merge a feature into trunk, change the \
+                 default branch, or overwrite the whole plan from a file"
+            }
         }
     }
 
@@ -952,6 +958,7 @@ impl Capability {
             "spec" => Some(Capability::Spec),
             "plan" => Some(Capability::Plan),
             "replan" => Some(Capability::Replan),
+            "gate" => Some(Capability::Gate),
             _ => None,
         }
     }
@@ -962,7 +969,12 @@ impl Capability {
 /// asked for.
 const DEFAULT_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan];
 
-const ALL_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan, Capability::Replan];
+const ALL_CAPS: &[Capability] = &[
+    Capability::Spec,
+    Capability::Plan,
+    Capability::Replan,
+    Capability::Gate,
+];
 
 /// Parse a $FORGECTL_CAPS value. `None` (variable unset) yields the default set.
 /// Unknown tokens are reported so a typo like `re-plan` fails loudly instead of
@@ -990,7 +1002,7 @@ pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
     }
     if !unknown.is_empty() {
         return Err(format!(
-            "FORGECTL_CAPS contains unknown capabilit{}: {} (known: spec, plan, replan, all)",
+            "FORGECTL_CAPS contains unknown capabilit{}: {} (known: spec, plan, replan, gate, all)",
             if unknown.len() == 1 { "y" } else { "ies" },
             unknown.join(", "),
         ));
@@ -1110,6 +1122,29 @@ capability_families! {
         SetTestSurfaces,
     ],
 
+    // --- Declaring a verdict binding, and acting on it ---
+    //
+    // A gate verdict is mutable, hand-settable state: `set-ci` and
+    // `set-review` stamp it, `merge-feature` merges on the strength of it, and
+    // `set-default-branch` changes which branch that verdict is even about.
+    // None of the four reshapes the plan's DAG — that is what `plan` and
+    // `replan` already cover — but every one of them lets a caller declare a
+    // feature safe to ship, which is a stronger claim than recording what
+    // git/CI actually did. `import --force` belongs beside them for the same
+    // reason: it is not a read and not a record of reality either, it
+    // replaces every feature and group in the store wholesale, which is a
+    // strictly stronger rewrite than anything `replan` grants a name for.
+    // Kept as its own family rather than folded into `replan` so that a
+    // caller can be handed permission to reorder the DAG without also being
+    // handed permission to declare something merge-safe, and the reverse.
+    Some(Capability::Gate) => [
+        SetCi,
+        SetReview,
+        MergeFeature,
+        SetDefaultBranch,
+        Import,
+    ],
+
     // --- Ungated ---
     //
     // Listed one by one rather than caught by a `_` arm on purpose: with a
@@ -1120,8 +1155,6 @@ capability_families! {
     None => [
         SetStatus,
         SetBranch,
-        SetCi,
-        SetReview,
         ListFeatures,
         ShowFeature,
         ListGroups,
@@ -1148,7 +1181,6 @@ capability_families! {
         // that lets it be ungated and stateless at the same time.
         CiExec,
         Export,
-        Import,
         Shell,
         SyncBranch,
         RunCi,
@@ -1171,7 +1203,6 @@ capability_families! {
         ReleaseClaim,
         PlanPosition,
         StatusSummary,
-        MergeFeature,
         Backup,
         ValidateFeature,
         Tick,
@@ -1185,7 +1216,6 @@ capability_families! {
         AdhocStatus,
         SetCiCommand,
         ShowCiCommand,
-        SetDefaultBranch,
         ShowDefaultBranch,
         ShowCapabilities,
     ],
@@ -5723,7 +5753,7 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
         }
     }
     println!();
-    println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
+    println!("Grant more with FORGECTL_CAPS=spec,plan,replan,gate (or FORGECTL_CAPS=all).");
 }
 
 /// Answer `show-capabilities`, wherever the word was typed.
@@ -8592,6 +8622,100 @@ mod tests {
         }
     }
 
+    /// `gate-sha-binding`: declaring a verdict, merging on it, moving what the
+    /// verdict is even about, and replacing the whole plan wholesale all need
+    /// the `gate` capability now — none of the four is in the default grant.
+    ///
+    /// Two-phase, like every capability test in this module: the same command
+    /// is checked blocked under the default grant and permitted once `gate`
+    /// is held, rather than trusting `required_capability` alone. Before this
+    /// feature these four were `required_capability(cmd) == None` and
+    /// `check_capability(cmd, &[], None).is_ok()` — see the defeat run in this
+    /// feature's notes for the exact diff that makes this test fail again.
+    #[test]
+    fn caps_gate_commands_are_gated() {
+        let default = parse_caps(None).unwrap();
+        let gate_cmds = vec![
+            Commands::SetCi {
+                id: "a".into(),
+                green: Some(true),
+                collected: None,
+                executed: None,
+            },
+            Commands::SetReview {
+                id: "a".into(),
+                verdict: GateVerdict::Pass,
+            },
+            Commands::MergeFeature {
+                id: "a".into(),
+                no_push: false,
+            },
+            Commands::SetDefaultBranch {
+                branch: "trunkish".into(),
+            },
+            Commands::Import {
+                path: Some(PathBuf::from("backup.json")),
+                force: true,
+            },
+        ];
+        for cmd in &gate_cmds {
+            assert_eq!(
+                required_capability(cmd),
+                Some(Capability::Gate),
+                "{:?} should require gate",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, &default, None).is_err(),
+                "{:?} should be refused by default",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, &[Capability::Gate], None).is_ok(),
+                "{:?} should pass holding gate alone",
+                cmd
+            );
+            assert!(
+                check_capability(cmd, ALL_CAPS, None).is_ok(),
+                "{:?} should pass with all caps",
+                cmd
+            );
+            // Holding every OTHER family is not holding this one.
+            for other in [Capability::Spec, Capability::Plan, Capability::Replan] {
+                assert!(
+                    check_capability(cmd, &[other], None).is_err(),
+                    "{:?} should still be refused holding only {}",
+                    cmd,
+                    other.as_str()
+                );
+            }
+        }
+    }
+
+    /// **Criterion 3's repro, made permanent.** `FORGECTL_CAPS=''` (the
+    /// read-only posture: the variable is set but empty, so `parse_caps`
+    /// grants nothing) used to let `import --force` replace the whole store
+    /// while `bump-now` in the same posture was correctly refused — the
+    /// asymmetry the spec calls out by name. Both must now refuse the same
+    /// way.
+    #[test]
+    fn caps_import_force_matches_bump_now_in_the_read_only_posture() {
+        let read_only: Vec<Capability> = Vec::new();
+        let import = Commands::Import {
+            path: Some(PathBuf::from("backup.json")),
+            force: true,
+        };
+        let bump_now = Commands::BumpNow { id: "a".into() };
+        assert!(
+            check_capability(&import, &read_only, None).is_err(),
+            "import --force must be refused under FORGECTL_CAPS=''"
+        );
+        assert!(
+            check_capability(&bump_now, &read_only, None).is_err(),
+            "bump-now must be refused under FORGECTL_CAPS=''"
+        );
+    }
+
     #[test]
     fn caps_plan_and_spec_commands_pass_by_default() {
         let default = parse_caps(None).unwrap();
@@ -8782,10 +8906,6 @@ mod tests {
             Commands::SetBranch {
                 id: "a".into(),
                 sha: "abc".into(),
-            },
-            Commands::MergeFeature {
-                id: "a".into(),
-                no_push: false,
             },
             Commands::CheckMergeReady { id: "a".into() },
             Commands::IdleWork,
@@ -9005,6 +9125,28 @@ mod tests {
             Commands::SetTestSurfaces {
                 id: "a".into(),
                 surfaces: vec!["unit".into()],
+            },
+            // gate
+            Commands::SetCi {
+                id: "a".into(),
+                green: Some(true),
+                collected: None,
+                executed: None,
+            },
+            Commands::SetReview {
+                id: "a".into(),
+                verdict: GateVerdict::Pass,
+            },
+            Commands::MergeFeature {
+                id: "a".into(),
+                no_push: false,
+            },
+            Commands::SetDefaultBranch {
+                branch: "trunkish".into(),
+            },
+            Commands::Import {
+                path: Some(PathBuf::from("backup.json")),
+                force: true,
             },
         ]
     }
