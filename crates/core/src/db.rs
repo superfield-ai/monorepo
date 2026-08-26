@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1501,27 +1501,32 @@ impl Database {
             .flows
             .get(flow_id)
             .ok_or_else(|| format!("flow {} not found", flow_id))?;
-        // See `RegisteredFlow::is_scheduled`'s doc comment for why this is a
-        // refusal and not a best-effort run: `flow_advance`/`route_skipping`
-        // below walk one `current_step` at a time via `branches:`/`default:`
-        // and have no `needs:` concept at all, so without this check a
-        // scheduled flow does not error — it silently finishes as soon as the
-        // first step with no routing match is reached, reporting `done` after
-        // running a fraction of the DAG. Run it today via
-        // `forge_flow::run_scheduled` instead.
-        if flow.is_scheduled() {
-            return Err(format!(
-                "flow {} is a scheduled flow (some step declares needs:); \
-                 flow_start/flow_advance only run routed flows today — a scheduled \
-                 flow's DAG runs via forge_flow::run_scheduled, not yet wired into \
-                 workctl (docs/technical/statemachine-dsl-unification.md, phase 5)",
-                flow_id
-            ));
-        }
-        let start_step = flow
-            .steps
-            .first()
-            .ok_or_else(|| format!("flow {} has no steps", flow_id))?;
+        let start_step_id = if flow.is_scheduled() {
+            // For a scheduled flow, find the first wave of ready steps (those
+            // with no `needs:` dependencies) and set the first one as
+            // `current_step`. `flow_advance_on` will walk to the next ready
+            // step after each one completes, using `ready_among` from the
+            // shared DAG engine.
+            let needs: HashMap<String, Vec<String>> = flow
+                .steps
+                .iter()
+                .map(|s| (s.id.clone(), s.needs.clone()))
+                .collect();
+            let ready = crate::dag::ready_among(&needs, &HashSet::new());
+            ready.into_iter().next().ok_or_else(|| {
+                format!(
+                    "flow {} is a scheduled flow but no step is ready \
+                     (all steps have unmet needs)",
+                    flow_id
+                )
+            })?
+        } else {
+            flow.steps
+                .first()
+                .ok_or_else(|| format!("flow {} has no steps", flow_id))?
+                .id
+                .clone()
+        };
         // A millisecond stamp alone collides: starting several executions in the
         // same millisecond — routine when a batch of features begins together —
         // produced one id, so each insert silently overwrote the last. Suffix
@@ -1541,7 +1546,7 @@ impl Database {
             FlowExecution {
                 flow_id: flow_id.to_string(),
                 state: crate::types::FlowState {
-                    current_step: start_step.id.clone(),
+                    current_step: start_step_id,
                     variables: HashMap::new(),
                     executed: Vec::new(),
                     done: false,
@@ -1779,28 +1784,81 @@ impl Database {
             node: node.map(|n| n.to_string()),
         });
 
-        // Route to next step. `default` is the fallthrough for a routed step
-        // whose branches all declined; a text step has no value to compare and
-        // so takes `default`, then its first branch, as it always has.
-        let next_id = if parsed.is_some() {
-            crate::dag::evaluate_branches_on_outcome(&outcome, &step.branches)
-                .or_else(|| step.default.as_ref().cloned())
+        // Route to next step. Scheduled and routed flows dispatch
+        // differently: a scheduled flow uses the DAG scheduler (needs graph +
+        // `ready_among`); a routed flow follows `branches`/`default` via
+        // `route_skipping`.
+        let result = if flow.is_scheduled() {
+            Self::advance_scheduled(&mut exec.state, &flow.steps, &outcome, node, now)
         } else {
-            step.default
-                .as_ref()
-                .cloned()
-                .or_else(|| step.branches.first().map(|b| b.goto.clone()))
-        };
+            // `default` is the fallthrough for a routed step whose branches
+            // all declined; a text step has no value to compare and so takes
+            // `default`, then its first branch, as it always has.
+            let next_id = if parsed.is_some() {
+                crate::dag::evaluate_branches_on_outcome(&outcome, &step.branches)
+                    .or_else(|| step.default.as_ref().cloned())
+            } else {
+                step.default
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| step.branches.first().map(|b| b.goto.clone()))
+            };
 
-        let flow_steps = flow.steps.clone();
-        Ok(Self::route_skipping(
-            &mut exec.state,
-            &flow_steps,
-            next_id,
-            &outcome,
-            node,
-            now,
-        ))
+            let flow_steps = flow.steps.clone();
+            Self::route_skipping(&mut exec.state, &flow_steps, next_id, &outcome, node, now)
+        };
+        Ok(result)
+    }
+
+    /// After recording a scheduled step's result, find the next ready step
+    /// in the DAG. Steps are ready when all their `needs:` are satisfied by
+    /// the `executed` record. When multiple steps are ready, the first
+    /// (alphabetically) is returned as `current_step`; the caller's loop
+    /// will reach the others via subsequent `flow_advance_on` calls. When
+    /// no steps remain, `state.done` is set and `None` is returned.
+    fn advance_scheduled(
+        state: &mut crate::types::FlowState,
+        steps: &[crate::types::FlowStep],
+        upstream: &crate::types::StepOutcome,
+        node: Option<&str>,
+        now: u64,
+    ) -> Option<String> {
+        let executed_set: HashSet<String> =
+            state.executed.iter().map(|e| e.step_id.clone()).collect();
+        let needs: HashMap<String, Vec<String>> = steps
+            .iter()
+            .map(|s| (s.id.clone(), s.needs.clone()))
+            .collect();
+        let ready = crate::dag::ready_among(&needs, &executed_set);
+
+        // Walk ready steps, skipping any whose `if:` condition is false.
+        for step_id in &ready {
+            let step = match steps.iter().find(|s| s.id == *step_id) {
+                Some(s) => s,
+                None => continue,
+            };
+            if let Some(ref cond) = step.if_condition {
+                if !crate::conditions::evaluate_condition_on_outcome(cond, upstream) {
+                    state.executed.push(crate::types::FlowExecutedStep {
+                        step_id: step.id.clone(),
+                        response: String::new(),
+                        parsed: None,
+                        variables: Vec::new(),
+                        status: crate::types::StepStatus::Completed,
+                        conclusion: crate::types::StepConclusion::Skipped,
+                        started_at: None,
+                        finished_at: (now > 0).then_some(now),
+                        node: node.map(|n| n.to_string()),
+                    });
+                    continue;
+                }
+            }
+            state.current_step = step.id.clone();
+            return Some(state.current_step.clone());
+        }
+
+        state.done = true;
+        None
     }
 
     /// Land on the next step that actually runs, recording every `if:`-false
@@ -2629,18 +2687,12 @@ mod tests {
         assert_eq!(db.flow_executions.len(), 25, "every execution must be kept");
     }
 
-    /// `scheduled-mode-dag`'s production-honesty fix: `flow_start` must
-    /// refuse a scheduled flow (a step declaring `needs:`) rather than
-    /// silently walking it one `current_step` at a time and reporting it
-    /// `done` after running only the steps `route_skipping` happens to reach
-    /// via `default`/next-in-file-order. This is the exact scenario an
-    /// adversarial review reproduced against this function before the guard
-    /// existed: a two-step flow `a` (no needs) then `b` (needs: [a]) started
-    /// and advanced through the real `flow_start`/`flow_advance` reported
-    /// `done = true` and `executed = ["a"]` — step `b` never ran and nothing
-    /// errored.
+    /// `workctl-drives-scheduled-flows`: `flow_start` must accept a scheduled
+    /// flow (a step declaring `needs:`) and set `current_step` to the first
+    /// ready step, not refuse it. The execution must be able to advance
+    /// through all steps in the DAG via sequential `flow_advance` calls.
     #[test]
-    fn flow_start_refuses_a_scheduled_flow_rather_than_silently_running_it_short() {
+    fn flow_start_accepts_a_scheduled_flow_and_advances_through_the_dag() {
         let mut db = Database::new();
         db.register_flow(
             "needs-flow",
@@ -2674,13 +2726,95 @@ mod tests {
                 },
             ],
         );
-        let err = db.flow_start("needs-flow").unwrap_err();
-        assert!(err.contains("scheduled"), "{err}");
-        assert!(err.contains("needs-flow"), "{err}");
+        let exec_id = db.flow_start("needs-flow").unwrap();
         assert!(
-            db.flow_executions.is_empty(),
-            "a refused start must not create an execution record"
+            db.flow_executions.contains_key(&exec_id),
+            "execution record must exist"
         );
+        // First step is "a" (no dependencies)
+        assert_eq!(
+            db.flow_executions[&exec_id].state.current_step, "a",
+            "first ready step must be a"
+        );
+        // Advance "a" → should move to "b"
+        let next = db.flow_advance(&exec_id, "ok").unwrap();
+        assert_eq!(next, Some("b".to_string()));
+        // Advance "b" → should be done
+        let next = db.flow_advance(&exec_id, "ok").unwrap();
+        assert_eq!(next, None);
+        assert!(db.flow_executions[&exec_id].state.done);
+        assert_eq!(db.flow_executions[&exec_id].state.executed.len(), 2);
+    }
+
+    /// A diamond DAG (a,b independent, c needs both) must run all three
+    /// steps through the sequential `flow_advance` path, with each step
+    /// advancing to the next ready one.
+    #[test]
+    fn scheduled_diamond_dag_advances_through_all_steps() {
+        let mut db = Database::new();
+        db.register_flow(
+            "diamond",
+            "diamond",
+            None,
+            "name: diamond\nsteps: []",
+            vec![
+                crate::types::FlowStep {
+                    id: "a".to_string(),
+                    prompt: String::new(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                    if_condition: None,
+                    run: vec!["true".to_string()],
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
+                },
+                crate::types::FlowStep {
+                    id: "b".to_string(),
+                    prompt: String::new(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                    if_condition: None,
+                    run: vec!["true".to_string()],
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
+                },
+                crate::types::FlowStep {
+                    id: "c".to_string(),
+                    prompt: String::new(),
+                    expect: crate::types::FlowExpect::Text,
+                    branches: Vec::new(),
+                    default: None,
+                    output: None,
+                    if_condition: None,
+                    run: vec!["true".to_string()],
+                    needs: vec!["a".to_string(), "b".to_string()],
+                    runs_on: Vec::new(),
+                },
+            ],
+        );
+        let exec_id = db.flow_start("diamond").unwrap();
+        // First ready step is "a" or "b" (sorted by ready_among)
+        let first = &db.flow_executions[&exec_id].state.current_step;
+        assert!(
+            first == "a" || first == "b",
+            "first ready step must be a or b, got: {first}"
+        );
+        let mut ran = vec![first.clone()];
+        while let Some(next) = db.flow_advance(&exec_id, "ok").unwrap() {
+            ran.push(next);
+        }
+        assert!(
+            ran.contains(&"a".to_string())
+                && ran.contains(&"b".to_string())
+                && ran.contains(&"c".to_string()),
+            "all three steps must have run: {ran:?}"
+        );
+        assert!(db.flow_executions[&exec_id].state.done);
+        assert_eq!(db.flow_executions[&exec_id].state.executed.len(), 3);
     }
 
     #[test]
