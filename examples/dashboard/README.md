@@ -181,7 +181,7 @@ rather than 7. The nine are all `Proposed` with zero criteria.
 One of them is worth calling out because it contradicts the tool: `capture-work`
 appears in `show-plan`'s **ready** list, but has no criteria and no test plan.
 It is also the head of a chain — `trunk-guard` and `plugin-trunk-hygiene` depend
-on it, and the whole `forgectl-defects` group sits behind its group. So the single
+on it, and the whole `fctl-defects` group sits behind its group. So the single
 highest-leverage human action on this plan is to spec it, and a dashboard that
 called it "ready" because the tool did would have hidden that.
 

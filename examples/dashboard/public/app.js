@@ -127,7 +127,7 @@ const LAYOUT = {
   "external-review-codex": { x: 192,  y: 320, label: "Codex review" },
   "gate-model":            { x: 364,  y: 320, label: "Merge gates" },
   "trunk-hygiene":         { x: 536,  y: 320, label: "Trunk hygiene" },
-  "forgectl-defects":          { x: 708,  y: 320, label: "forgectl defects" },
+  "fctl-defects":          { x: 708,  y: 320, label: "fctl defects" },
 };
 const EDGES = {
   "e0-truth->e2-storage":            "M 172 92 L 188 92",
@@ -139,7 +139,7 @@ const EDGES = {
   "e2-storage->gh-compat":           "M 268 114 L 268 132 L 440 132 L 440 146",
   "e0-truth->e3-dsl-core":           "M 96 114 L 96 247 L 188 247",
   "e3-dsl-core->e6-distributed-ci":  "M 344 247 L 784 247 L 784 118",
-  "trunk-hygiene->forgectl-defects":     "M 688 342 L 704 342",
+  "trunk-hygiene->fctl-defects":     "M 688 342 L 704 342",
 };
 
 let data = null, prev = null;

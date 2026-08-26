@@ -30,15 +30,25 @@ fn repo_root() -> PathBuf {
 }
 
 /// Word-boundary search: `needle` must not be glued to an identifier
-/// character on either side, so this does not fire on `forgectl` (no `fctl`
-/// substring at all) or on env vars like `FORGECTL_BIN` (underscore-joined,
-/// and wrong case besides). Case-sensitive on purpose: `FCTL` does not appear
-/// anywhere and adding case-insensitivity would only invite false positives
-/// from unrelated words.
+/// character, or a hyphen, on either side, so this does not fire on
+/// `forgectl` (no `fctl` substring at all), on env vars like `FORGECTL_BIN`
+/// (underscore-joined, and wrong case besides), or on an unrelated kebab-case
+/// id that merely starts or ends with the four letters — `fctl-defects` and
+/// `fctl-backup-command` are real, still-existing plan group/feature ids
+/// (see `../ctl.plan`) that predate and have nothing to do with the binary
+/// rename this file guards; treating the hyphen as identifier-joining is
+/// what keeps this test from flagging them as a live reference to the
+/// retired command name. Confirmed by grepping this tracked tree for any
+/// *other* hyphen-adjacent `fctl` — `git ls-files ... | xargs grep -nE
+/// '(^|[^a-zA-Z0-9_-])fctl-|-fctl([^a-zA-Z0-9_]|$)'` — which returns only
+/// that one `fctl-defects` line, so no real command-name mention depends on
+/// a hyphen boundary to be caught. Case-sensitive on purpose: `FCTL` does
+/// not appear anywhere and adding case-insensitivity would only invite false
+/// positives from unrelated words.
 fn contains_word(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let idx = start + pos;

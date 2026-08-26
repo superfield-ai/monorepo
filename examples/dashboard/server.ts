@@ -72,9 +72,15 @@ async function refreshCompletionTimes(features: Record<string, any>) {
       // recording the feature as done.
       for (const line of log.split("\n")) {
         const [ct, subject = ""] = line.split("\u0000");
-        let m = /^forgectl merge-feature (\S+)/.exec(subject);
+        // The commit subject is built from argv[0] verbatim (see
+        // `subject_of` in crates/core/src/plan/mod.rs), so it records
+        // whatever binary name was actually typed at the time — `fctl` for
+        // every commit made before the rename, `forgectl` for every one
+        // made after. Both prefixes have to match or the older history
+        // silently loses its completion timestamp.
+        let m = /^(?:fctl|forgectl) merge-feature (\S+)/.exec(subject);
         if (!m) {
-          const w = /^forgectl set-status (\S+) wontfix/.exec(subject);
+          const w = /^(?:fctl|forgectl) set-status (\S+) wontfix/.exec(subject);
           if (w) m = w;
         }
         if (m) completedAt.set(m[1], Number(ct));
