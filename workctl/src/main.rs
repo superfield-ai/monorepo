@@ -603,7 +603,9 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
                 Ok(msg) => {
                     println!("{}", msg);
                     if usage_tokens_field.is_some() || usage_cost_field.is_some() {
-                        if let Err(e) = db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field) {
+                        if let Err(e) =
+                            db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field)
+                        {
                             println!("Warning: failed to set usage fields for {}: {}", id, e);
                         }
                     }
@@ -653,7 +655,9 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
                     if preset.usage_cost_field().is_some() {
                         // Same as above: registration for `target` just
                         // succeeded, so this can't fail on "vendor not found".
-                        if let Err(e) = db.vendor_set_usage_fields(&target, None, preset.usage_cost_field()) {
+                        if let Err(e) =
+                            db.vendor_set_usage_fields(&target, None, preset.usage_cost_field())
+                        {
                             println!("Warning: failed to set usage fields for {}: {}", target, e);
                         }
                     }
