@@ -254,3 +254,54 @@ fn explain_names_same_group_for_a_parallel_safe_sibling() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A `parallel_safe` candidate in a *different* group from the primary still
+/// loses its slot when its declared touchpoints collide with the primary's —
+/// `ExplainReason::Touchpoint`, the one arm of `select_batch_explain` the
+/// other tests in this file never take (they all use candidates that are
+/// either not parallel-safe or share the primary's group, so none of them
+/// reach the touchpoint test at all). The plain `SKIP` line and the
+/// `--explain` line have to agree, because `select_batch_explain` wraps the
+/// same `SkipReason` the plain line prints in its `ExplainReason::Touchpoint`
+/// variant.
+#[test]
+fn explain_names_touchpoint_for_a_parallel_safe_different_group_conflict() {
+    let (root, repo, store) = repo_and_store("touchpoint-conflict");
+    feature(&repo, &store, "primary", "p1", "src/a.rs", false, true);
+    feature(&repo, &store, "conflict", "p2", "src/a.rs", true, true);
+
+    let out = stdout(&forgectl(
+        &repo,
+        &store,
+        &["select-batch", "--allow-dirty", "--explain"],
+    ));
+    assert!(
+        out.contains("SKIP conflict: touchpoints overlap primary at src/a.rs"),
+        "the plain SKIP line names the same collision; got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("EXPLAIN"),
+        "the wave narrowed on a real ready candidate, so --explain must have something to say; got:\n{}",
+        out
+    );
+    // Checked as a whole line, not `contains`: "SKIP conflict: touchpoints
+    // overlap primary at src/a.rs" (asserted above, from the plain output
+    // that always prints regardless of --explain) already contains
+    // "conflict: touchpoints overlap primary at src/a.rs" as a substring, so
+    // a `contains` check here would pass even if the EXPLAIN section printed
+    // nothing of its own — e.g. if it fell through to WaveFull instead of
+    // wrapping the real Touchpoint reason. Matching the bare "  conflict:
+    // ..." line (no "SKIP" before it, the shape `select_batch_explain`'s own
+    // section prints) is what actually pins the EXPLAIN section's content.
+    assert!(
+        out.lines()
+            .any(|l| l == "  conflict: touchpoints overlap primary at src/a.rs"),
+        "--explain must name the touchpoint collision itself, not fall through to \
+         NotParallelSafe/SameGroup/WaveFull for a candidate that is parallel-safe, \
+         in a different group, and only loses on files; got:\n{}",
+        out
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

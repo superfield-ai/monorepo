@@ -2943,6 +2943,111 @@ mod tests {
         );
     }
 
+    /// A candidate that clears `parallel_safe` and the same-group test still
+    /// loses on files: it reaches [`select_batch_with_skips`]'s touchpoint
+    /// check, which records it as [`SkipReason::Overlap`], and
+    /// `select_batch_explain` has to wrap that same record as
+    /// `ExplainReason::Touchpoint` rather than falling through to some other
+    /// arm. Every other `select_batch_explain` test above builds a candidate
+    /// that never reaches the touchpoint test at all (not parallel-safe, same
+    /// group, claimed) — none of them can tell the `Touchpoint` arm from a
+    /// version that never took it. Proven: stubbing that arm's condition to
+    /// `false` made the candidate fall through to `WaveFull` instead, and
+    /// this test's `assert_eq!` on `explanation.skipped` then failed —
+    /// `cargo test --workspace explain_names_touchpoint_for_a_parallel_safe_different_group_conflict`.
+    #[test]
+    fn explain_names_touchpoint_for_a_parallel_safe_different_group_conflict() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        let primary = touching(make_feature("primary"), &["src/a.rs"]);
+        let mut conflict = touching(make_feature("conflict"), &["src/a.rs"]);
+        conflict.parallel_safe = true;
+        features.insert("primary".to_string(), primary);
+        features.insert("conflict".to_string(), conflict);
+        let mut g0 = make_group("g0");
+        g0.children = vec![GroupChild::Feature("primary".to_string())];
+        let mut g1 = make_group("g1");
+        g1.children = vec![GroupChild::Feature("conflict".to_string())];
+        groups.insert("g0".to_string(), g0);
+        groups.insert("g1".to_string(), g1);
+
+        let explanation = select_batch_explain(&features, &groups, &[], None, 0, 2);
+        assert_eq!(explanation.picks, vec!["primary".to_string()]);
+        assert_eq!(
+            explanation.skipped,
+            vec![ExplainedSkip {
+                feature_id: "conflict".to_string(),
+                reason: ExplainReason::Touchpoint(SkipReason::Overlap {
+                    with: "primary".to_string(),
+                    paths: vec!["src/a.rs".to_string()],
+                }),
+            }],
+            "parallel-safe and a different group still loses on the shared touchpoint,\
+             and the reason must come through as Touchpoint, not NotParallelSafe/SameGroup/WaveFull"
+        );
+        assert_eq!(
+            explanation.skipped[0].reason.explain(),
+            "touchpoints overlap primary at src/a.rs"
+        );
+    }
+
+    /// A candidate that clears every other test — parallel-safe, a different
+    /// group, declared touchpoints that do not collide with anything already
+    /// accepted — can still miss the wave because `max_speculative` filled up
+    /// before plan order reached it. `select_batch_with_skips` never looks at
+    /// such a candidate at all (its loop breaks first), so it is absent from
+    /// `skipped` too; `WaveFull` is `select_batch_explain`'s name for that
+    /// silence. Proven: replacing that arm's `WaveFull` with a different
+    /// reason made this test's `assert_eq!` on `explanation.skipped` fail —
+    /// `cargo test --workspace explain_names_wave_full_for_a_candidate_the_speculative_loop_never_reached`.
+    #[test]
+    fn explain_names_wave_full_for_a_candidate_the_speculative_loop_never_reached() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        let primary = touching(make_feature("primary"), &["src/a.rs"]);
+        let mut admitted = touching(make_feature("admitted"), &["src/b.rs"]);
+        admitted.parallel_safe = true;
+        let mut crowded_out = touching(make_feature("crowded-out"), &["src/c.rs"]);
+        crowded_out.parallel_safe = true;
+        features.insert("primary".to_string(), primary);
+        features.insert("admitted".to_string(), admitted);
+        features.insert("crowded-out".to_string(), crowded_out);
+        let mut g0 = make_group("g0");
+        g0.children = vec![GroupChild::Feature("primary".to_string())];
+        let mut g1 = make_group("g1");
+        g1.children = vec![GroupChild::Feature("admitted".to_string())];
+        let mut g2 = make_group("g2");
+        g2.children = vec![GroupChild::Feature("crowded-out".to_string())];
+        groups.insert("g0".to_string(), g0);
+        groups.insert("g1".to_string(), g1);
+        groups.insert("g2".to_string(), g2);
+
+        // max_speculative = 1: the primary plus exactly one speculative slot.
+        // `admitted` fills it; the loop then breaks (`result.len() >
+        // max_speculative`) before it ever inspects `crowded-out`, even
+        // though `crowded-out` would have passed every test `admitted` did.
+        let explanation = select_batch_explain(&features, &groups, &[], None, 0, 1);
+        assert_eq!(
+            explanation.picks,
+            vec!["primary".to_string(), "admitted".to_string()],
+            "one speculative slot, filled by the first eligible candidate in plan order"
+        );
+        assert_eq!(
+            explanation.skipped,
+            vec![ExplainedSkip {
+                feature_id: "crowded-out".to_string(),
+                reason: ExplainReason::WaveFull,
+            }],
+            "crowded-out fails no test of its own; the wave was simply full by the time \
+             plan order reached it, and that has to be named as WaveFull rather than \
+             silently absent or misattributed to NotParallelSafe/SameGroup/Touchpoint"
+        );
+        assert_eq!(
+            explanation.skipped[0].reason.explain(),
+            "max_speculative was already filled before plan order reached it"
+        );
+    }
+
     /// `select_batch` and `check-clean` answer off one rule.
     ///
     /// `forgectl::features_claiming` — what `check-clean` and `tree-status`
