@@ -966,7 +966,11 @@ impl Database {
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
-        dag::check_merge_ready(&self.features, feature_id)
+        dag::check_merge_ready(
+            &self.features,
+            feature_id,
+            self.config.ci_require_test_evidence.value,
+        )
     }
 
     /// The ready set in pick order. See `dag::ready_ordered`.
@@ -2455,6 +2459,25 @@ mod tests {
         f.ci_tests_executed = 0;
         db.add_feature(f);
         assert!(!db.check_merge_ready("a").contains(&"tests-did-not-execute"));
+    }
+
+    /// `ci.require_test_evidence` reaches `check_merge_ready` through
+    /// `Database::config`, not through a parameter every caller has to thread
+    /// — this is the wiring test for that path, one layer above
+    /// `dag::check_merge_ready`'s own unit tests.
+    #[test]
+    fn merge_ready_blocks_unknown_evidence_when_project_requires_it() {
+        let mut db = Database::new();
+        let mut config = crate::config::Config::default();
+        config.ci_require_test_evidence = crate::config::Resolved {
+            value: true,
+            layer: crate::config::Layer::Project,
+        };
+        db.set_config(config);
+        let f = make_mergeable_feature("a");
+        assert_eq!(f.ci_tests_collected, 0);
+        db.add_feature(f);
+        assert!(db.check_merge_ready("a").contains(&"ci-report-missing"));
     }
 
     #[test]

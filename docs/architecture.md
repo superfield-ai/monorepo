@@ -662,6 +662,7 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `branch-behind` | `branch_behind == true` (feature branch is behind main) |
 | `checks-not-green` | `ci_checks_green == false` |
 | `tests-did-not-execute` | `ci_tests_executed == 0` (skipped for `proposed` status) |
+| `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`) |
 | `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once) |
 | `review-fail` | `review_verdict` is not `pass` or `advisory` |
 | `review-stale` | `review_head_sha != branch_sha` |
@@ -1146,13 +1147,14 @@ For the same reason `sync_all_feature` reports every gate's failure instead of d
 | `branch-behind` | Main has moved on; rebase (`forgectl remediate` attempts this) |
 | `checks-not-green` | The CI command failed |
 | `tests-did-not-execute` | Tests were **collected but none ran** |
+| `ci-report-missing` | Test-execution evidence is **unknown** (`ci_tests_collected == 0`) — only when `ci.require_test_evidence: true` |
 | `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
 | `branch-not-mergeable` | A dry-run merge conflicts |
 
 Two of these were previously unsatisfiable, so **no feature could ever merge**:
 
 - **`branch-is-draft` was self-contradictory.** `draft` was `ahead > 0 && !merged`, so a branch earned "draft" precisely by having the commits that make it worth merging — and it was `sync_branch`, the call used to *verify* a feature, that set it. `draft` now means `ahead == 0`: no commits of its own, nothing to merge. (`merged` is deliberately not consulted — a fresh branch sitting on main's commit reports as merged, and is still a draft.) The reason is now named `branch-has-no-commits`.
-- **`tests-did-not-execute` fired on absent counts.** The CI command is an arbitrary user shell command, so nothing populates `ci_tests_collected`/`executed` unless someone sets them with `set-ci`. Zero collected now means *unknown*, not *failed*; the gate only fires when tests were collected and none ran. Parsing counts out of arbitrary CI output would mean re-hardcoding pytest/cargo assumptions, which is what making CI a user command was meant to avoid.
+- **`tests-did-not-execute` fired on absent counts.** The CI command is an arbitrary user shell command, so nothing populates `ci_tests_collected`/`executed` unless someone sets them with `set-ci`, or the `ci_command` itself writes them to the path named in `FORGECTL_CI_REPORT` (`run_ci`; `ci-zero-tests-blocks-merge`). Zero collected now means *unknown*, not *failed*; the gate only fires when tests were collected and none ran. Parsing counts out of arbitrary CI output would mean re-hardcoding pytest/cargo assumptions, which is what making CI a user command was meant to avoid — so a command that never writes the report (every `ci_command` before this feature) keeps reporting *unknown*, and *unknown* stays non-blocking unless `ci.require_test_evidence: true` opts a project into treating it as a reason to refuse (`ci-report-missing`, above).
 
 ## Sandboxing
 

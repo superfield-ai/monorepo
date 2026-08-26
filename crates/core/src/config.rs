@@ -355,6 +355,19 @@ pub struct CiSection {
     /// supply for it, the same rule the agent sandbox's `docker_args` follows.
     #[serde(default)]
     pub docker_args: Vec<String>,
+    /// Whether `check_merge_ready` blocks a feature whose test-execution
+    /// evidence is unknown (`ci_tests_collected == 0`) — see
+    /// [`crate::Config::ci_require_test_evidence`].
+    ///
+    /// Default `false`, which is load-bearing: nothing populates the counts
+    /// unless the `ci_command` writes the `FORGECTL_CI_REPORT` file
+    /// (`forge_ci::run_ci_script_in`), so 0 collected is what every feature
+    /// reports until an operator opts a project's CI command into the
+    /// contract. A blocking default would block every feature on the first
+    /// run — see `crates/ci/src/lib.rs`'s `run_review` doc comment for the
+    /// prior regression this default is refusing to repeat.
+    #[serde(default)]
+    pub require_test_evidence: bool,
 }
 
 /// One named CI step.
@@ -545,6 +558,7 @@ const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "docker_args",
             "env",
             "image",
+            "require_test_evidence",
             "required_checks",
             "workflow",
         ],
@@ -1159,6 +1173,10 @@ pub struct Config {
     /// Extra `docker run` flags for the CI container — the cache-mount escape
     /// hatch; see [`CiSection::docker_args`].
     pub ci_docker_args: Resolved<Vec<String>>,
+    /// Whether unknown test-execution evidence blocks a merge; see
+    /// [`CiSection::require_test_evidence`]. Project-only — there is no
+    /// environment-variable layer for it, the same as `required_checks`.
+    pub ci_require_test_evidence: Resolved<bool>,
     pub peers: Resolved<Vec<String>>,
     pub arbiter: Resolved<String>,
     pub forge_protocol_version: Resolved<u32>,
@@ -1210,6 +1228,7 @@ impl Default for Config {
             ci_image: Resolved::default_of(String::new()),
             ci_env: Resolved::default_of(Vec::new()),
             ci_docker_args: Resolved::default_of(Vec::new()),
+            ci_require_test_evidence: Resolved::default_of(false),
             peers: Resolved::default_of(Vec::new()),
             arbiter: Resolved::default_of(String::new()),
             forge_protocol_version: Resolved::default_of(1),
@@ -1464,6 +1483,15 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
         &project.ci.docker_args,
         Layer::Project,
     );
+    // Same reasoning as `forge_protocol_version`: the serde default is
+    // already `false`, so a file that declares `false` has stated the
+    // default rather than overridden it.
+    if project.ci.require_test_evidence {
+        config.ci_require_test_evidence = Resolved {
+            value: true,
+            layer: Layer::Project,
+        };
+    }
     set_list(&mut config.peers, &project.peers, Layer::Project);
     set_str(&mut config.arbiter, &project.arbiter, Layer::Project);
     set_str(
@@ -1735,6 +1763,7 @@ mod tests {
                 image: "ci:1".to_string(),
                 env: vec!["CI_TOKEN".to_string()],
                 docker_args: vec!["-v cargo-cache:/cache/cargo".to_string()],
+                require_test_evidence: true,
             },
             sandbox: SandboxSection {
                 image: "forge-agent:2".to_string(),
@@ -1863,6 +1892,36 @@ mod tests {
             "",
             "neither set: empty, which the caller reads as a refusal to issue"
         );
+    }
+
+    /// `ci.require_test_evidence` reaches `Config` the way every other
+    /// project-only key does: unset resolves to the built-in default
+    /// (`false`, at `Layer::Default`), and `true` in the project file resolves
+    /// to `true` at `Layer::Project` — the layer `Database::check_merge_ready`
+    /// reads (`crates/core/src/db.rs`).
+    #[test]
+    fn require_test_evidence_resolves_from_the_project_file() {
+        let unset = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert!(!unset.ci_require_test_evidence.value);
+        assert_eq!(unset.ci_require_test_evidence.layer, Layer::Default);
+
+        let project = ProjectConfig {
+            ci: CiSection {
+                require_test_evidence: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let set = resolve(
+            &Overrides::default(),
+            &Env::default(),
+            Some(&project),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(set.ci_require_test_evidence.value);
+        assert_eq!(set.ci_require_test_evidence.layer, Layer::Project);
     }
 
     /// The flag layer's position, pinned on the one key that has a flag.
@@ -2118,7 +2177,8 @@ mod tests {
              required_checks: []\n  \
              image: ''\n  \
              env: []\n  \
-             docker_args: []\n\
+             docker_args: []\n  \
+             require_test_evidence: false\n\
              sandbox:\n  \
              image: ''\n"
         );

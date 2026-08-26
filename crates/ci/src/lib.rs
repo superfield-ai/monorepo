@@ -1,13 +1,78 @@
+use std::path::{Path, PathBuf};
+
 use forge_core::{GateVerdict, SandboxConfig};
 
 pub mod exec;
 pub mod log;
 pub mod slots;
 
+/// The environment variable naming where a `ci_command` may write its
+/// evidence report — the structured contract this feature adds in place of
+/// sniffing test counts out of stdout/stderr (see [`CiEvidence`] and the doc
+/// comment on [`run_review`]). `forge_workflow::run_ci` and
+/// [`run_ci_script_in`] are the only things that read this name; a
+/// `ci_command` need only know it exists.
+pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
+
+/// One CI run's test-execution evidence, exactly as a `ci_command` reports it
+/// by writing this shape to the path named in [`CI_REPORT_ENV`].
+///
+/// Deliberately the whole of the contract: two counts, nothing about a
+/// command's stdout format. A wrapper around `pytest`/`cargo test`/anything
+/// else writes this JSON object itself — `{"collected": N, "executed": M}` —
+/// which is what keeps parsing out of forgectl's business the way
+/// `crates/ci/src/lib.rs`'s original `run_review` doc comment (still true,
+/// see below) says it has to stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+pub struct CiEvidence {
+    #[serde(default)]
+    pub collected: u32,
+    #[serde(default)]
+    pub executed: u32,
+}
+
+/// Read and parse a CI report file, if one is there.
+///
+/// `None` covers both "the command never wrote one" (the common case: 0 of 70
+/// features in the real plan report a count today) and "it wrote something
+/// this build cannot parse" — both are the same answer, *unknown*, because a
+/// malformed report is not evidence either. This is the one place JSON is
+/// parsed and the one place that could ever change if the report shape grows;
+/// nothing sniffs a command's stdout to get here.
+fn read_ci_report(path: &Path) -> Option<CiEvidence> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// A path to hand a `ci_command` for exactly one run, guaranteed not to
+/// collide with another run using the same `base_dir` concurrently in this
+/// process.
+///
+/// Not a fixed name: `run_ci_script`'s `dir: None` case reports into this
+/// process's own current directory, which every thread in a `cargo test`
+/// binary shares, so a fixed name would let two tests calling it at once each
+/// see (or delete) the other's report.
+fn unique_report_path(base_dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    base_dir.join(format!(
+        ".forgectl-ci-report-{}-{}.json",
+        std::process::id(),
+        n
+    ))
+}
+
 pub struct CiResult {
     pub green: bool,
     pub stdout: String,
     pub stderr: String,
+    /// From the report the `ci_command` wrote at [`CI_REPORT_ENV`], or `0` if
+    /// it wrote none — `0` collected already means "unknown" throughout this
+    /// crate ([`run_review`]) and in `check_merge_ready`, so no separate
+    /// `Option` is needed here to say the same thing twice.
+    pub tests_collected: u32,
+    pub tests_executed: u32,
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -29,6 +94,15 @@ pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult
 /// caller) always resolves an image and refuses without Docker before
 /// calling this with `Some` — see `ci-runs-unconfined`. `None` stays reachable
 /// here only for a caller that is not running a CI gate at all.
+///
+/// Alongside running the command, this hands it a place to report test
+/// evidence: [`CI_REPORT_ENV`] names a path (inside `dir`, so it survives a
+/// confined run the same bind mount that isolates everything else already
+/// crosses — see `exec::run_confined`), and whatever the command leaves there
+/// is read back as [`CiEvidence`] once it exits. A command that writes
+/// nothing — every `ci_command` today — leaves `tests_collected`/
+/// `tests_executed` at `0`, exactly the "unknown" reading `run_review` and
+/// `check_merge_ready` already give that value.
 pub fn run_ci_script_in(
     command: &str,
     dir: Option<&str>,
@@ -39,14 +113,34 @@ pub fn run_ci_script_in(
             green: false,
             stdout: String::new(),
             stderr: "no ci_command configured".to_string(),
+            tests_collected: 0,
+            tests_executed: 0,
         };
     }
+    // The same directory `run_confined` mounts (or falls back to the
+    // process's own cwd for): a report written anywhere else would not
+    // survive a confined run, since nothing but that one path is bind
+    // mounted into the container.
+    let base_dir = dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let report_path = unique_report_path(&base_dir);
+    let extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
+
     let step = exec::ci_command_step(command);
-    let output = exec::RunExecutor.run_full(&step, dir.map(std::path::Path::new), sandbox);
+    let output =
+        exec::RunExecutor.run_full_env(&step, dir.map(std::path::Path::new), sandbox, &extra_env);
+
+    let evidence = read_ci_report(&report_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&report_path);
+
     CiResult {
         green: output.success,
         stdout: output.stdout,
         stderr: output.stderr,
+        tests_collected: evidence.collected,
+        tests_executed: evidence.executed,
     }
 }
 
@@ -99,6 +193,116 @@ mod tests {
         let r = run_ci_script("echo hello", None);
         assert!(r.green);
         assert!(r.stdout.contains("hello"), "{:?}", r.stdout);
+        assert_eq!(
+            (r.tests_collected, r.tests_executed),
+            (0, 0),
+            "a command that writes no report leaves evidence unknown"
+        );
+    }
+
+    /// Criterion 1: `run_ci_script_in` hands the command a path in
+    /// `FORGECTL_CI_REPORT`, and whatever JSON the command leaves there lands
+    /// on the result's counts.
+    #[test]
+    fn a_command_that_writes_a_report_gets_its_counts_read_back() {
+        let r = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 12, \"executed\": 11}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!((r.tests_collected, r.tests_executed), (12, 11));
+    }
+
+    /// Criterion 2: the contract is with the report file, never with stdout —
+    /// a command that prints the exact same numbers to stdout but writes no
+    /// report file must yield no evidence at all.
+    #[test]
+    fn printing_counts_to_stdout_without_a_report_file_is_not_evidence() {
+        let r = run_ci_script("echo '{\"collected\": 12, \"executed\": 11}'", None);
+        assert!(r.green, "{:?}", r.stderr);
+        assert!(
+            r.stdout.contains("\"collected\": 12"),
+            "the command did print the counts: {:?}",
+            r.stdout
+        );
+        assert_eq!(
+            (r.tests_collected, r.tests_executed),
+            (0, 0),
+            "stdout is not the contract; only the report file is"
+        );
+    }
+
+    /// A malformed report is read as absence, not as a crash or a false
+    /// count — the same "unknown, not failed" answer a missing file gives.
+    #[test]
+    fn a_malformed_report_reads_as_no_evidence() {
+        let r = run_ci_script(
+            &format!("echo 'not json at all' > \"${}\"", CI_REPORT_ENV),
+            None,
+        );
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!((r.tests_collected, r.tests_executed), (0, 0));
+    }
+
+    /// Criterion 5's other half, one layer below `check_merge_ready`: a
+    /// report claiming more collected than executed downgrades the verdict
+    /// through the path `run_review` already documents, driven by a real run
+    /// rather than by calling `run_review` directly with hand-picked numbers.
+    #[test]
+    fn a_report_with_more_collected_than_executed_downgrades_through_run_review() {
+        let r = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 10, \"executed\": 1}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!(
+            run_review(
+                r.tests_executed,
+                r.tests_collected,
+                forge_core::FeatureStatus::Proposed
+            ),
+            GateVerdict::Advisory,
+            "1 of 10 collected executed is a real signal, just not a hard failure \
+             (that path is reserved for 0 executed against a nonzero collected)"
+        );
+    }
+
+    /// The report path is unique per call: two runs sharing `dir: None` (this
+    /// process's own cwd) must not see each other's report, which is exactly
+    /// the race a fixed filename would create under `cargo test`'s parallel
+    /// threads.
+    #[test]
+    fn concurrent_report_writers_do_not_collide() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            run_ci_script(
+                &format!(
+                    "echo '{{\"collected\": 1, \"executed\": 1}}' > \"${}\"",
+                    CI_REPORT_ENV
+                ),
+                None,
+            )
+        });
+        barrier.wait();
+        let r2 = run_ci_script(
+            &format!(
+                "echo '{{\"collected\": 2, \"executed\": 2}}' > \"${}\"",
+                CI_REPORT_ENV
+            ),
+            None,
+        );
+        let r1 = t1.join().unwrap();
+        assert_eq!((r1.tests_collected, r1.tests_executed), (1, 1));
+        assert_eq!((r2.tests_collected, r2.tests_executed), (2, 2));
     }
 
     #[test]
