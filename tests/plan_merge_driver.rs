@@ -427,3 +427,89 @@ fn a_dependency_cycle_across_two_files_fails_the_sync_and_leaves_the_plan_unchan
         "the undone merge must not have left the other half of the cycle behind"
     );
 }
+
+/// Criterion 6, at the per-file driver level rather than the whole-graph
+/// level the previous test exercises: a feature whose merged `dependencies`
+/// would include itself. `add-dependency` already refuses this on one node
+/// (`dag::has_cycle` in `src/lib.rs`), so the only way to actually reach it
+/// is a file no CLI command produced — standing in for a hand-edited plan
+/// file, or a bug elsewhere that wrote one. The point of this test is
+/// specifically to watch the real driver dispatch: a whole-file conflict
+/// (both sides touch `problem`) whose `dependencies` field resolves, through
+/// this feature's own field logic, to a list containing the entity's own id.
+///
+/// Verifies git's own contract for a failed custom merge driver, exercised
+/// for real: non-zero exit, the merge reported as conflicted, and whatever
+/// this driver left in the file — not the internal merge machinery's own
+/// markers, since a custom driver owns its own failure output.
+///
+/// Defeat run (recorded in the session's structured report): with the
+/// self-cycle check removed from `resolve_dependencies`, `git pull` here
+/// exits 0, the merge is reported clean, and `features/loopy.yaml` ends up
+/// with `dependencies: [loopy]` on disk with no error anywhere — exactly the
+/// "silently picking a side" criterion 6 forbids.
+#[test]
+fn a_feature_depending_on_itself_fails_the_driver_with_markers_and_a_named_field() {
+    let root = scratch("self-cycle-driver");
+    let nodes = multinode::build(&root, &["a", "b"]);
+    let (a, b) = (&nodes[0], &nodes[1]);
+
+    assert_ok(
+        &a.forgectl(&["add-feature", "loopy", "original problem", "feature/loopy"]),
+        "add-feature loopy on a",
+    );
+    b.sync_from(a)
+        .expect("b must learn of loopy before diverging");
+
+    // A hand edit standing in for whatever produced a self-referencing
+    // `dependencies` list outside `add-dependency`'s own guard — this file
+    // is B's plan checkout, not run through `forgectl` at all.
+    let b_loopy = b.plan_store.join("features/loopy.yaml");
+    let text = std::fs::read_to_string(&b_loopy).unwrap();
+    let hand_edited = text.replace("dependencies: []", "dependencies:\n- 'loopy'");
+    assert_ne!(
+        text, hand_edited,
+        "the fixture must actually find `dependencies: []` to edit"
+    );
+    std::fs::write(&b_loopy, hand_edited).unwrap();
+    git_ok(
+        &b.plan_store,
+        &["commit", "-qam", "hand-edit: loopy depends on itself"],
+    );
+
+    // A concurrent, ordinary edit to the *same file*'s `problem` on A — this
+    // is what forces git to see the whole file as conflicting on both sides,
+    // rather than a one-sided change it would take with no driver call.
+    assert_ok(
+        &a.forgectl(&["set-problem", "loopy", "an unrelated edit from A"]),
+        "set-problem on a",
+    );
+
+    let pull = a.sync_from(b);
+    assert!(
+        pull.is_err(),
+        "a merge whose dependencies resolve to a self-reference must be refused"
+    );
+    let message = pull.unwrap_err();
+    assert!(
+        message.contains("loopy") && message.contains("dependencies"),
+        "the driver's own stderr, surfaced through git's failure, must name the \
+         entity and field: {message}"
+    );
+
+    let on_disk = feature_file(&a.plan_store, "loopy");
+    assert!(
+        on_disk.contains("<<<<<<<") && on_disk.contains(">>>>>>>"),
+        "the driver's own conflict markers must be left in the file on failure:\n{on_disk}"
+    );
+    assert!(
+        on_disk.contains("loopy") && on_disk.contains("dependencies"),
+        "the driver's failure comment must name the entity and the field:\n{on_disk}"
+    );
+
+    let status = git_ok(&a.plan_store, &["status", "--porcelain"]);
+    assert!(
+        status.contains("loopy.yaml"),
+        "the checkout must be left in a conflicted (unmerged) state, not committed: {status}"
+    );
+}
