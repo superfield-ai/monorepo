@@ -425,6 +425,32 @@ The executor seam is independent of the scheduler: a dev machine can also
 dispatch to `ci-exec` directly over ssh (push model) with none of the sync
 machinery — a useful stepping stone and a degraded mode if sync is down.
 
+**Implemented (`ci-worker-pull-loop`), and where it reads narrower than the
+table above.** `forgectl ci-enqueue` and `forgectl ci-worker` are real, in
+`forge_core::ci_queue` and `forge_ci::worker`. Three places the landed shape
+is a specific reading of what is sketched above, recorded the same way
+`plan-merge-driver`'s own addendum resolves §5's field table against the real
+`Feature` struct:
+
+- **The claim task, not a second ref shape.** The table's `refs/forge/
+  <node-id>/ci/<sha>/<workflow>/<step>` namespace was never built as its own
+  thing — a queue job's *claim* goes through `crate::claim_ack`'s existing
+  `refs/forge/<node-id>/claim/<task>`, with `task` set to the job id. §5's
+  protocol is generic over "a feature id, or a CI step" already; this is that
+  genericity used, not a parallel mechanism next to it.
+- **Peers are still named explicitly, not discovered.** §7's roster and
+  pairing gate discovery in the design, but neither has been wired into
+  `ci-worker`'s job-fold or `ci-enqueue`'s peer-repo push — both take
+  `--peer`/`--peer-repo <node-id>=<path>`, the same explicit-address-book
+  shape `node claim`/`who-holds`/`sync-plan` already use, for the same reason
+  those commands do (see §7's own note that discovery is unimplemented).
+- **`workflow_hash` is folded from the queued step's own serialized
+  definition**, not from `Config::ci_workflow_hash()` — a scheduled step is
+  not necessarily this project's one `ci_command`, so there is no single
+  project-level workflow definition to hash. The key shape in the Results row
+  above — `(sha, workflow, hash, image)` — is unchanged; only what feeds the
+  hash for a queue-originated result differs from a `run-ci`-originated one.
+
 ### 7. Identity, admission, discovery
 
 **Identity is a per-node Ed25519 key.** `forgectl node init` generates it; the
