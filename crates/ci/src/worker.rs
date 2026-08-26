@@ -366,6 +366,10 @@ mod tests {
     /// it, runs it, and records a result.
     #[test]
     fn a_lone_node_claims_and_runs_its_own_queued_job() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
         let repo = code_repo("solo-repo");
         let sha = head(&repo);
         let store = plan_store("solo-store");
