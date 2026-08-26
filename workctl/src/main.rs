@@ -8,6 +8,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+// The confinement mechanism itself now lives in `forge-sandbox`, shared with
+// `forge-ci` (`ci-runs-unconfined`). Imported by name rather than qualified
+// everywhere below, so every existing call site and test in this file that
+// already read as `docker_argv(...)`, `effective_network(...)`, etc. keeps
+// compiling unchanged.
+use forge_sandbox::{docker_argv, effective_network, owner_of, owner_of_path, sandbox_summary};
+// The default-value constants are asserted against by name only in this
+// file's own tests (the production code reads them indirectly, through
+// `docker_argv`/`sandbox_summary`), so this import is test-only: brought in
+// unconditionally, it is unused in the non-test build and trips `-D
+// warnings` there.
+#[cfg(test)]
+use forge_sandbox::{
+    DEFAULT_SANDBOX_CPUS, DEFAULT_SANDBOX_MEMORY, DEFAULT_SANDBOX_PIDS, SANDBOX_UNLIMITED,
+};
+
 mod flow_engine;
 use flow_engine::RunConfig;
 
@@ -1550,24 +1566,6 @@ const NO_HOOKS_PATH: &str = "/forge/no-hooks";
 /// reach a sibling's scratch — or its own bookkeeping.
 const SCRATCH_DIR: &str = "forge-sandbox";
 
-/// Network mode for a sandboxed container when none was chosen.
-///
-/// Deny by default. The agent is an untrusted process holding whatever
-/// credentials were forwarded to it, so an open network is an exfiltration
-/// path on its own; `workctl sandbox set --network bridge` is the opt-in.
-const DEFAULT_SANDBOX_NETWORK: &str = "none";
-
-/// Enough CPU for a cargo or npm build, and few enough that the host stays
-/// usable while an agent runs.
-const DEFAULT_SANDBOX_CPUS: &str = "2";
-
-/// This repository's own `cargo test --workspace` fits well inside this. A
-/// process that does not is one the host would rather kill than swap for.
-const DEFAULT_SANDBOX_MEMORY: &str = "4g";
-
-/// Generous for a parallel build, and nowhere near what a fork bomb needs.
-const DEFAULT_SANDBOX_PIDS: &str = "512";
-
 /// File inside a scratch tree recording why the last import against it failed.
 ///
 /// Under `scratch` rather than `shadow`, so it sits outside every mount and
@@ -1590,11 +1588,6 @@ const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// would happily fast-forward trunk to whatever the agent committed. Cheaper
 /// to refuse by name than to argue from a naming convention.
 const PROTECTED_BRANCHES: &[&str] = &["main", "master", "trunk"];
-
-/// A limit set to this emits no flag at all. Having an explicit spelling for
-/// "no limit" is what lets an empty value safely mean "use the default", so an
-/// upgraded install gets limits rather than keeping its unlimited container.
-const SANDBOX_UNLIMITED: &str = "unlimited";
 
 /// Layouts this process has prepared, keyed by canonical worktree path.
 ///
@@ -2013,7 +2006,8 @@ fn docker_wrapper(
     config: &forge_core::SandboxConfig,
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
-    docker_argv(config, &GitIsolation::plan(workdir)?)
+    let iso = GitIsolation::plan(workdir)?;
+    docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())
 }
 
 /// The same argv, with the shadow git directory it mounts actually built.
@@ -2022,211 +2016,8 @@ fn docker_wrapper_prepared(
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
     let iso = GitIsolation::plan(workdir)?;
-    let argv = docker_argv(config, &iso)?;
+    let argv = docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())?;
     iso.materialise()?;
-    Ok(argv)
-}
-
-/// True when the operator already named one of these flags themselves.
-///
-/// Every default this function guards is a default, not a policy: an operator
-/// who writes `--arg=--network=host` gets `--network=host` and no argument
-/// about it. Matching on the flag name rather than letting docker take the
-/// last occurrence is deliberate — a repeated `--network` is not behaviour to
-/// rest a deny-by-default on.
-fn flag_supplied(docker_args: &[String], names: &[&str]) -> bool {
-    docker_args.iter().any(|a| {
-        names
-            .iter()
-            .any(|n| a == n || a.starts_with(&format!("{}=", n)))
-    })
-}
-
-/// The value an operator gave one of these flags, in either spelling docker
-/// accepts.
-///
-/// Both forms have to be understood, and the two-argument one is the reason:
-/// reading only `--flag=value` made `--arg=--network --arg=none` look like a
-/// network nobody could name, which skipped the credential refusal below and
-/// printed a placeholder where the run banner should have said `none`. A flag
-/// the harness cannot read the value of is a flag it cannot reason about.
-fn flag_value(docker_args: &[String], names: &[&str]) -> Option<String> {
-    for (at, arg) in docker_args.iter().enumerate() {
-        for name in names {
-            if let Some(value) = arg.strip_prefix(&format!("{}=", name)) {
-                return Some(value.to_string());
-            }
-            if arg == name {
-                return docker_args.get(at + 1).cloned();
-            }
-        }
-    }
-    None
-}
-
-/// A configured limit, the default when it is empty, or nothing at all when it
-/// is the literal `unlimited`.
-fn limit_value<'a>(configured: &'a str, default: &'a str) -> Option<&'a str> {
-    let value = if configured.is_empty() {
-        default
-    } else {
-        configured
-    };
-    (value != SANDBOX_UNLIMITED).then_some(value)
-}
-
-/// The network mode a config resolves to, which is what `sandbox show` and the
-/// per-run banner report, what the credential coupling below is checked
-/// against, and what [`docker_argv`] emits. One answer, so the line the
-/// operator reads and the flag the container gets cannot drift apart.
-fn effective_network(config: &forge_core::SandboxConfig) -> String {
-    if let Some(explicit) = flag_value(&config.docker_args, &["--network", "--net"]) {
-        return explicit;
-    }
-    if config.network.is_empty() {
-        DEFAULT_SANDBOX_NETWORK.to_string()
-    } else {
-        config.network.clone()
-    }
-}
-
-/// One line naming what the container is actually allowed to do.
-fn sandbox_summary(config: &forge_core::SandboxConfig) -> String {
-    let show = |v: Option<&str>| v.unwrap_or(SANDBOX_UNLIMITED).to_string();
-    format!(
-        "network {}, cpus {}, memory {}, pids {}",
-        effective_network(config),
-        show(limit_value(&config.cpus, DEFAULT_SANDBOX_CPUS)),
-        show(limit_value(&config.memory, DEFAULT_SANDBOX_MEMORY)),
-        show(limit_value(&config.pids, DEFAULT_SANDBOX_PIDS)),
-    )
-}
-
-fn docker_argv(
-    config: &forge_core::SandboxConfig,
-    iso: &GitIsolation,
-) -> Result<Vec<String>, String> {
-    if config.image.is_empty() {
-        return Err("no sandbox image configured".to_string());
-    }
-
-    let mut argv: Vec<String> = vec![
-        "docker".into(),
-        "run".into(),
-        "--rm".into(),
-        // The prompt may arrive on stdin, so keep it open.
-        "-i".into(),
-    ];
-    for spec in iso.volume_specs() {
-        argv.push("-v".into());
-        argv.push(spec);
-    }
-    argv.push("-w".into());
-    argv.push(iso.worktree.clone());
-
-    // Deny egress unless it was asked for. Docker's default is a bridge with
-    // full outbound access, and the agent is holding forwarded credentials.
-    // Read through `effective_network` rather than re-deriving the default, so
-    // the flag the container gets and the line the operator was shown are the
-    // same answer.
-    if !flag_supplied(&config.docker_args, &["--network", "--net"]) {
-        argv.push(format!("--network={}", effective_network(config)));
-    }
-    // A container with no limits can take the host down without ever escaping
-    // it: all the CPU, all the memory, or all the process ids.
-    if !flag_supplied(&config.docker_args, &["--cpus"]) {
-        if let Some(cpus) = limit_value(&config.cpus, DEFAULT_SANDBOX_CPUS) {
-            argv.push(format!("--cpus={}", cpus));
-        }
-    }
-    // Whichever of the two set the memory ceiling, it needs a swap ceiling
-    // beside it: docker's default lets a container swap to twice its limit, so
-    // a limit on its own is a suggestion the container swaps past and takes
-    // the host's disk with it. An operator tightening memory with
-    // `--arg=--memory=64m` was getting exactly that.
-    let memory = match flag_value(&config.docker_args, &["--memory", "-m"]) {
-        Some(theirs) => Some(theirs),
-        None if flag_supplied(&config.docker_args, &["--memory", "-m"]) => None,
-        None => {
-            let ours = limit_value(&config.memory, DEFAULT_SANDBOX_MEMORY).map(str::to_string);
-            if let Some(memory) = &ours {
-                argv.push(format!("--memory={}", memory));
-            }
-            ours
-        }
-    };
-    if let Some(memory) = memory {
-        if !flag_supplied(&config.docker_args, &["--memory-swap"]) {
-            argv.push(format!("--memory-swap={}", memory));
-        }
-    }
-    if !flag_supplied(&config.docker_args, &["--pids-limit"]) {
-        if let Some(pids) = limit_value(&config.pids, DEFAULT_SANDBOX_PIDS) {
-            argv.push(format!("--pids-limit={}", pids));
-        }
-    }
-    // The container runs as an unprivileged host uid and compiles code. It has
-    // no use for a capability, and no use for gaining one.
-    //
-    // `--cap-add` is deliberately not in this list, unlike the flags above
-    // where the operator's value genuinely replaces the harness's:
-    // `--cap-drop=ALL --cap-add=SYS_PTRACE` is docker's own idiom for "one
-    // capability", so treating an added capability as a request for docker's
-    // default set of fourteen would answer a narrower question with a wider
-    // answer.
-    if !flag_supplied(&config.docker_args, &["--cap-drop", "--privileged"]) {
-        argv.push("--cap-drop=ALL".into());
-    }
-    // Same reasoning: a `--security-opt` naming a seccomp profile is itself a
-    // hardening choice and composes with this one, so only an explicit
-    // `no-new-privileges` of the operator's own suppresses it.
-    if !config
-        .docker_args
-        .iter()
-        .any(|a| a.contains("no-new-privileges"))
-    {
-        argv.push("--security-opt=no-new-privileges".into());
-    }
-
-    // Run as whoever owns the worktree. A container defaulting to root writes
-    // root-owned files into the bind-mounted worktree, and the host user can
-    // then no longer stage them: `git merge-tree` fails with "insufficient
-    // permission", which the forge reads as branch-not-mergeable. The agent's
-    // work is fine; the repository has simply become half-unusable.
-    if !flag_supplied(&config.docker_args, &["--user", "-u"]) {
-        match owner_of(&iso.worktree) {
-            Ok((uid, gid)) => {
-                argv.push("--user".into());
-                argv.push(format!("{}:{}", uid, gid));
-            }
-            Err(e) => eprintln!(
-                "Warning: could not determine the owner of {}: {}",
-                iso.worktree, e
-            ),
-        }
-    }
-
-    // An arbitrary uid has no passwd entry, so HOME would land somewhere
-    // unwritable. Point it at a scratch directory rather than the worktree,
-    // which the agent commits from — config droppings there would be committed.
-    if !config
-        .docker_args
-        .iter()
-        .any(|a| a.starts_with("HOME=") || a == "HOME")
-        && !config.env.iter().any(|e| e == "HOME")
-    {
-        argv.push("-e".into());
-        argv.push("HOME=/tmp".into());
-    }
-    // `-e NAME` with no value forwards the host's value at run time, so
-    // credentials stay in the caller's environment rather than the database.
-    for name in &config.env {
-        argv.push("-e".into());
-        argv.push(name.clone());
-    }
-    argv.extend(config.docker_args.iter().cloned());
-    argv.push(config.image.clone());
-    argv.push(forge_agent::CMD_PLACEHOLDER.to_string());
     Ok(argv)
 }
 
@@ -2546,22 +2337,6 @@ fn restore_gitfile(iso: &GitIsolation) -> Result<(), String> {
         live.display()
     );
     Ok(())
-}
-
-/// Owner (uid, gid) of a path.
-///
-/// Read from the filesystem rather than a `getuid` call, which would mean a
-/// `libc` dependency; the worktree was created by the host user, so its owner is
-/// the identity the container should assume.
-fn owner_of(path: &str) -> Result<(u32, u32), String> {
-    owner_of_path(Path::new(path))
-}
-
-fn owner_of_path(path: &Path) -> Result<(u32, u32), String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {}", path.display(), e))?;
-    Ok((meta.uid(), meta.gid()))
 }
 
 /// Refuse a run whose container could not read its own scratch tree.

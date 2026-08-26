@@ -16,5 +16,9 @@ forge-flow = { path = "../crates/flow" }
 forge-ci = { path = "../crates/ci" }
 forge-supervisor = { path = "../crates/supervisor" }
 forge-agent = { path = "../crates/agent" }
+# For `docker_argv` and its supporting helpers: the confinement mechanism this
+# crate used to own alone, now shared with `forge-ci` — see
+# `ci-runs-unconfined` and `docs/technical/universal-isolation.md`.
+forge-sandbox = { path = "../crates/sandbox" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"

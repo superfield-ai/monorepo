@@ -5,4 +5,8 @@ edition = "2021"
 
 [dependencies]
 forge-core = { path = "../core" }
+# For `apply_sandbox`/`CMD_PLACEHOLDER`: splicing a command into a wrapper
+# template at a `{cmd}` token never knew about prompts or vendors, so it now
+# lives at the level `forge-ci` can reach too — see `ci-runs-unconfined`.
+forge-sandbox = { path = "../sandbox" }
 serde_json = "1"

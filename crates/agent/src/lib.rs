@@ -51,27 +51,11 @@ pub struct AgentRun {
 
 /// Splice a vendor command into a sandbox wrapper at its `{cmd}` token.
 ///
-/// Returns the program to spawn and its arguments.
-pub fn apply_sandbox(
-    wrapper: &[String],
-    binary: &str,
-    args: &[String],
-) -> Result<(String, Vec<String>), String> {
-    if !wrapper.iter().any(|w| w == CMD_PLACEHOLDER) {
-        return Err(format!("sandbox wrapper has no {} token", CMD_PLACEHOLDER));
-    }
-    let mut full: Vec<String> = Vec::with_capacity(wrapper.len() + args.len());
-    for part in wrapper {
-        if part == CMD_PLACEHOLDER {
-            full.push(binary.to_string());
-            full.extend(args.iter().cloned());
-        } else {
-            full.push(part.clone());
-        }
-    }
-    let program = full.remove(0);
-    Ok((program, full))
-}
+/// Lives in `forge-sandbox` now — it never knew about prompts or vendors, and
+/// `forge-ci` needs the identical splice for a `sh -c <ci command>` under
+/// `ci-runs-unconfined`. Re-exported here so every existing caller of
+/// `forge_agent::apply_sandbox` keeps working unchanged.
+pub use forge_sandbox::apply_sandbox;
 
 /// Build the argument list for a vendor, substituting the prompt where asked.
 pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
@@ -104,7 +88,8 @@ pub fn extract_reply(output: &VendorOutput, stdout: &str) -> Result<String, Stri
 }
 
 /// Token in a sandbox wrapper replaced by the vendor command and its arguments.
-pub const CMD_PLACEHOLDER: &str = "{cmd}";
+/// Also moved to `forge-sandbox`; re-exported for existing callers.
+pub use forge_sandbox::CMD_PLACEHOLDER;
 
 /// Where and how long a vendor invocation may run.
 #[derive(Debug, Clone, Default)]

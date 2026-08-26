@@ -724,15 +724,18 @@ pub struct FlowExecution {
 
 // --- Sandbox types ---
 
-/// How agents are confined while they work.
+/// How agents are confined while they work — and, since `ci-runs-unconfined`,
+/// the same struct a CI command is confined by (`run_ci` and `fctl ci-exec`
+/// each build one from resolved configuration; see
+/// `forge_sandbox::docker_argv`).
 ///
 /// A working directory says where an agent *starts*; it has a shell and can
 /// write anywhere it has permission to. Confinement has to come from the OS, so
 /// the vendor runs inside a container.
 ///
-/// Docker is the only mechanism, deliberately. This project already runs CI
-/// commands in containers, so it is the convention here, and one mechanism
-/// that is actually exercised beats several that are not.
+/// Docker is the only mechanism, deliberately: one mechanism that is actually
+/// exercised, by both callers, beats several that are not. See
+/// `docs/technical/universal-isolation.md`, "one policy, one implementation."
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxConfig {
     /// Image the agent runs in. It must contain the agent CLI — a
