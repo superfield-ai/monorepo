@@ -320,12 +320,14 @@ pub struct CiSection {
     /// The one-step special case, and the only form anything runs today.
     #[serde(default)]
     pub command: String,
-    /// Named steps, for when one command is not enough. Nothing executes these
-    /// yet.
+    /// Named steps, for when one command is not enough. Nothing executes these yet.
     #[serde(default)]
     pub workflow: Vec<CiStep>,
     /// Which step names must be green before a merge. Every name here must
-    /// name a declared step.
+    /// either name a declared `ci.workflow` step, or be the literal `"ci"`
+    /// while `ci.command` is set — `"ci"` (`forge_core::plan::results::WORKFLOW_NAME`)
+    /// is the one step name a plain `ci.command` run ever writes a result
+    /// for, so it is the one name satisfiable without a workflow at all.
     #[serde(default)]
     pub required_checks: Vec<String>,
     /// The image `run-ci`/`ci-exec` confine this project's CI command in — a
@@ -703,19 +705,38 @@ impl ProjectConfig {
             ));
         }
         for check in &self.ci.required_checks {
-            if !self.ci.workflow.iter().any(|step| &step.name == check) {
+            let declared_in_workflow = self.ci.workflow.iter().any(|step| &step.name == check);
+            // `"ci"` is satisfiable without any `ci.workflow` step: it is the
+            // literal name `run_ci` (`crates/workflow/src/lib.rs`) writes a
+            // result under for a plain `ci.command` run — see
+            // `forge_core::plan::results::WORKFLOW_NAME` and that function's
+            // `record.step = "ci"`. Without this, `ci.command` set plus
+            // `required_checks: ['ci']` — the one shape a real `run_ci`
+            // execution can ever satisfy — failed validation outright.
+            let satisfiable_by_plain_command =
+                check == crate::plan::results::WORKFLOW_NAME && !self.ci.command.is_empty();
+            if !declared_in_workflow && !satisfiable_by_plain_command {
                 return Err(format!(
-                    "{} requires the check '{}', but no step in 'ci.workflow' declares \
-                     that name. {} A required check that names nothing can never go \
-                     green.",
+                    "{} requires the check '{}', but {} A required check that names \
+                     nothing can never go green.",
                     file,
                     check,
-                    if self.ci.workflow.is_empty() {
-                        "'ci.workflow' declares no steps at all.".to_string()
+                    if self.ci.workflow.is_empty() && self.ci.command.is_empty() {
+                        "no step in 'ci.workflow' declares that name, 'ci.workflow' declares \
+                         no steps at all, and 'ci.command' is not set either."
+                            .to_string()
+                    } else if !self.ci.workflow.is_empty() {
+                        format!(
+                            "no step in 'ci.workflow' declares that name. The declared steps \
+                             are {}.",
+                            quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
+                        )
                     } else {
                         format!(
-                            "The declared steps are {}.",
-                            quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
+                            "'ci.command' is set, and the only check name a plain \
+                             'ci.command' run can ever satisfy is '{}', not '{}'.",
+                            crate::plan::results::WORKFLOW_NAME,
+                            check
                         )
                     }
                 ));
@@ -1286,6 +1307,69 @@ impl Config {
             &self.sandbox_image.value
         }
     }
+
+    /// A hash of the parts of this project's CI configuration that determine
+    /// what running a step actually *means* — `ci-results-keyed-by-config`'s
+    /// half of a result's identity that is not the commit and not the image.
+    ///
+    /// `ci_command` and `ci_workflow` are what runs; `ci_env` and
+    /// `ci_docker_args` are named/flagged inputs to the container that can
+    /// change a run's outcome without touching either of those. Two fields on
+    /// this same struct are deliberately **excluded**, and both exclusions are
+    /// load-bearing rather than oversights:
+    ///
+    /// - `required_checks` says which recorded steps must be green to merge;
+    ///   it names nothing about what a step's own execution consists of, so
+    ///   toggling a check in or out of that list must not silently invalidate
+    ///   every result already recorded for it.
+    /// - `ci_image`/`sandbox_image` are tracked as the *other* half of a
+    ///   result's key (see [`Self::effective_ci_image`]) — folding it in here
+    ///   would collapse "different workflow" and "different image" into one
+    ///   indistinguishable hash, which is exactly the distinction
+    ///   `docs/technical/multimaster-forge.md` §6 keys a result on.
+    ///
+    /// Not cryptographic, and not meant to be: like `forge_sandbox`'s content
+    /// tag for a built `dockerfile:` image, this only has to change when the
+    /// definition does, not resist being forged by anyone who already has
+    /// write access to `.forgectl.yaml`.
+    pub fn ci_workflow_hash(&self) -> String {
+        let mut bytes = Vec::new();
+        bytes.extend(self.ci_command.value.as_bytes());
+        bytes.push(0);
+        for step in &self.ci_workflow.value {
+            bytes.extend(step.name.as_bytes());
+            bytes.push(0);
+            bytes.extend(step.run.as_bytes());
+            bytes.push(0);
+        }
+        bytes.push(0);
+        for e in &self.ci_env.value {
+            bytes.extend(e.as_bytes());
+            bytes.push(0);
+        }
+        for a in &self.ci_docker_args.value {
+            bytes.extend(a.as_bytes());
+            bytes.push(0);
+        }
+        fnv1a_hex(&bytes)
+    }
+}
+
+/// FNV-1a, 64-bit, rendered as 16 lowercase hex digits.
+///
+/// `forge_sandbox` carries its own private copy of this exact algorithm for
+/// its Dockerfile content tag (`crates/sandbox/src/lib.rs`) — duplicated
+/// rather than shared because `forge-sandbox` already depends on
+/// `forge-core` (for `SandboxConfig`), so a dependency the other way round
+/// would be circular. Both copies exist only to produce a tag that changes
+/// when its input does; neither is asked to resist forgery.
+pub(crate) fn fnv1a_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
 }
 
 /// Apply the four layers in precedence order and report what won.
@@ -1917,6 +2001,105 @@ mod tests {
         );
     }
 
+    /// The half of a result's key that lives in `ci_workflow_hash` changes
+    /// when what a step *does* changes, and only then — this is
+    /// `ci-results-keyed-by-config`'s AC1 ("keyed by ... workflow definition
+    /// hash ... not sha alone"), pinned directly against the method rather
+    /// than inferred from the merge-ready gate that consumes it.
+    #[test]
+    fn workflow_hash_changes_with_the_command() {
+        let mut config = Config::default();
+        let base = config.ci_workflow_hash();
+        config.ci_command = Resolved {
+            value: "cargo test --workspace".to_string(),
+            layer: Layer::Project,
+        };
+        let changed = config.ci_workflow_hash();
+        assert_ne!(
+            base, changed,
+            "a different ci_command must hash differently"
+        );
+
+        // Same value again: same hash. Not just "different inputs differ" —
+        // the whole point is that an *unchanged* config keeps satisfying a
+        // result recorded under it.
+        let same = Config {
+            ci_command: Resolved {
+                value: "cargo test --workspace".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            changed,
+            same.ci_workflow_hash(),
+            "the same command must hash the same way every time"
+        );
+    }
+
+    #[test]
+    fn workflow_hash_changes_with_the_named_steps() {
+        let mut config = Config::default();
+        let base = config.ci_workflow_hash();
+        config.ci_workflow = Resolved {
+            value: vec![CiStep {
+                name: "test".to_string(),
+                run: "cargo test".to_string(),
+            }],
+            layer: Layer::Project,
+        };
+        assert_ne!(
+            base,
+            config.ci_workflow_hash(),
+            "adding a named step must change the hash"
+        );
+    }
+
+    /// `required_checks` is *which* results gate a merge, not what any one of
+    /// them consists of — grepped straight off `ci_workflow_hash`'s own doc
+    /// comment rather than assumed: toggling it must leave every already
+    /// recorded result's key exactly as it was.
+    #[test]
+    fn workflow_hash_is_unaffected_by_required_checks() {
+        let mut config = Config {
+            ci_command: Resolved {
+                value: "make ci".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base = config.ci_workflow_hash();
+        config.required_checks = Resolved {
+            value: vec!["ci".to_string(), "lint".to_string()],
+            layer: Layer::Project,
+        };
+        assert_eq!(
+            base,
+            config.ci_workflow_hash(),
+            "required_checks names which steps gate a merge, not what a step does"
+        );
+    }
+
+    /// The image is tracked as a separate key component
+    /// (`effective_ci_image`), not folded into this hash — otherwise
+    /// "different workflow" and "different image" would be indistinguishable.
+    #[test]
+    fn workflow_hash_is_unaffected_by_the_image() {
+        let mut config = Config {
+            ci_command: Resolved {
+                value: "make ci".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base = config.ci_workflow_hash();
+        config.ci_image = Resolved {
+            value: "rust:1.75".to_string(),
+            layer: Layer::Project,
+        };
+        assert_eq!(base, config.ci_workflow_hash());
+    }
+
     /// `ci.require_test_evidence` reaches `Config` the way every other
     /// project-only key does: unset resolves to the built-in default
     /// (`false`, at `Layer::Default`), and `true` in the project file resolves
@@ -2262,6 +2445,44 @@ mod tests {
         assert!(
             err.contains("'test'"),
             "the declared steps must be listed: {}",
+            err
+        );
+    }
+
+    /// `ci-results-keyed-by-config` review finding (blocker): a plain
+    /// `ci.command` plus `required_checks: ['ci']` is the ONLY shape a real
+    /// `run_ci` execution can ever satisfy — `run_ci` desugars `ci.command`
+    /// into a single step it always writes a result for under the literal
+    /// name `"ci"` (`crates/workflow/src/lib.rs`, `record.step = "ci"`) and
+    /// never executes a single `ci.workflow` step. Before this fix, `validate`
+    /// rejected exactly this shape because `"ci"` named no declared
+    /// `ci.workflow` step, making criterion 5 ("required checks... actually
+    /// gates a merge") undeliverable through any config that passes
+    /// validation. This must parse.
+    #[test]
+    fn a_plain_ci_command_can_require_its_own_implicit_check() {
+        let config = ProjectConfig::parse(
+            "forge_protocol_version: 1\n\
+             ci:\n  command: 'cargo test'\n  required_checks:\n    - 'ci'\n",
+        )
+        .unwrap();
+        assert_eq!(config.ci.command, "cargo test");
+        assert_eq!(config.ci.required_checks, vec!["ci".to_string()]);
+    }
+
+    /// The flip side: a plain `ci.command` still cannot satisfy a required
+    /// check under any OTHER name, because `run_ci` only ever writes a result
+    /// named `"ci"`. Naming anything else must still be refused.
+    #[test]
+    fn a_plain_ci_command_cannot_require_any_other_check_name() {
+        let err = ProjectConfig::parse(
+            "ci:\n  command: 'cargo test'\n  required_checks:\n    - 'lint'\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("'lint'"), "{}", err);
+        assert!(
+            err.contains("'ci.command' is set"),
+            "the message should explain the plain-command case: {}",
             err
         );
     }

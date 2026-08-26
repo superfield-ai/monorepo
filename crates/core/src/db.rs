@@ -966,11 +966,62 @@ impl Database {
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
+        let required = &self.config.required_checks.value;
+        // Zero filesystem reads for the pre-existing shape (`required_checks`
+        // unset, which is every project before `ci-results-keyed-by-config`
+        // and every one that has not opted in since): the vector this feeds
+        // `dag::check_merge_ready` is empty without ever looking, so this
+        // stays exactly as cheap as it always was for `show-plan`'s per-
+        // feature loop. Only a project that has named steps pays for the
+        // lookup, and only for those steps.
+        let steps_at = if required.is_empty() {
+            Vec::new()
+        } else {
+            self.required_step_results(feature_id, required)
+        };
         dag::check_merge_ready(
             &self.features,
             feature_id,
             self.config.ci_require_test_evidence.value,
+            required,
+            &steps_at,
         )
+    }
+
+    /// For each name in `required`, the result recorded at this feature's
+    /// branch sha under the project's *current* CI configuration — a
+    /// workflow definition that has since changed, or an image that has,
+    /// simply has no file at that path (`crate::plan::results::ResultKey`),
+    /// so it is silently absent from what comes back rather than being
+    /// compared and rejected. `check_merge_ready`'s `required-check-missing`
+    /// is what a caller sees for both "never ran" and "ran under an old key".
+    fn required_step_results(
+        &self,
+        feature_id: &str,
+        required: &[String],
+    ) -> Vec<(String, Option<String>, crate::types::StepConclusion)> {
+        let Some(f) = self.features.get(feature_id) else {
+            return Vec::new();
+        };
+        let Some(sha) = f.branch_sha.clone() else {
+            return Vec::new();
+        };
+        let Some(store) = self.config.store_path.clone() else {
+            return Vec::new();
+        };
+        let key = crate::plan::results::ResultKey {
+            sha,
+            workflow: crate::plan::results::WORKFLOW_NAME.to_string(),
+            workflow_hash: self.config.ci_workflow_hash(),
+            image: self.config.effective_ci_image().to_string(),
+        };
+        required
+            .iter()
+            .filter_map(|step| {
+                crate::plan::results::read_step_result(&store, &key, step)
+                    .map(|record| (step.clone(), Some(record.sha), record.conclusion))
+            })
+            .collect()
     }
 
     /// The ready set in pick order. See `dag::ready_ordered`.

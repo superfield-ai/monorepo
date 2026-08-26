@@ -288,10 +288,22 @@ pub fn ready_features_for(
 /// feature reports until its `ci_command` writes a `FORGECTL_CI_REPORT` file
 /// (`forge_ci::run_ci_script_in`) — never the `tests-did-not-execute` case
 /// below, which is a real failure regardless of this flag.
+/// `required_checks` and `steps_at` are `ci-results-keyed-by-config`'s
+/// addition: project config's named list of steps that must be green, and
+/// the results already looked up *at the feature's branch sha and the
+/// project's current (workflow hash, image) key* — see
+/// `crate::plan::results` for why that lookup, not this function, is what
+/// makes a config-changed result read as absent. An empty `required_checks`
+/// is the pre-existing project shape (every project before this feature, and
+/// every project that has not opted in since) and takes the untouched
+/// original path below: the single implicit `ci` check this gate has always
+/// had, read straight off `ci_checks_green`/`ci_head_sha`.
 pub fn check_merge_ready(
     features: &HashMap<String, Feature>,
     feature_id: &str,
     require_test_evidence: bool,
+    required_checks: &[String],
+    steps_at: &[(String, Option<String>, crate::types::StepConclusion)],
 ) -> Vec<&'static str> {
     let f = match features.get(feature_id) {
         Some(f) => f,
@@ -310,8 +322,28 @@ pub fn check_merge_ready(
     if f.branch_behind {
         reasons.push("branch-behind");
     }
-    if !f.ci_checks_green {
-        reasons.push("checks-not-green");
+    if required_checks.is_empty() {
+        if !f.ci_checks_green {
+            reasons.push("checks-not-green");
+        }
+        // Only meaningful once CI has actually run against some commit: a
+        // feature that has never had CI run yet already gets
+        // "checks-not-green", and flagging staleness on top of that would
+        // just be noise.
+        if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
+            reasons.push("ci-stale");
+        }
+    } else {
+        // Named steps: each one gates on a result found *at the current
+        // key* — `steps_at` was already filtered to that key by the caller,
+        // so a step whose only recorded result belongs to a since-changed
+        // workflow definition or image reaches `required_steps_not_successful`
+        // as missing, exactly like a step nothing has ever run.
+        if !required_steps_not_successful(steps_at, required_checks, f.branch_sha.as_deref())
+            .is_empty()
+        {
+            reasons.push("required-check-missing");
+        }
     }
     // Only a real failure: tests collected but none run. Zero collected means
     // the CI command reports no count, which is unknown rather than bad.
@@ -324,12 +356,6 @@ pub fn check_merge_ready(
     // green, and zero collected because nothing wrote a report.
     if require_test_evidence && f.ci_tests_collected == 0 {
         reasons.push("ci-report-missing");
-    }
-    // Only meaningful once CI has actually run against some commit: a feature
-    // that has never had CI run yet already gets "checks-not-green", and
-    // flagging staleness on top of that would just be noise.
-    if f.ci_head_sha.is_some() && f.ci_head_sha.as_deref() != f.branch_sha.as_deref() {
-        reasons.push("ci-stale");
     }
     if !f.review_verdict.is_acceptable() {
         reasons.push("review-fail");
@@ -2473,7 +2499,7 @@ mod tests {
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        assert!(check_merge_ready(&features, "a", false).is_empty());
+        assert!(check_merge_ready(&features, "a", false, &[], &[]).is_empty());
     }
 
     #[test]
@@ -2490,7 +2516,7 @@ mod tests {
         f.review_verdict = GateVerdict::Pass;
         f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(reasons.contains(&"acceptance-criteria-empty"));
     }
 
@@ -2500,7 +2526,7 @@ mod tests {
         let mut f = make_merge_ready_feature("a");
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(reasons.contains(&"branch-behind"));
     }
 
@@ -2511,7 +2537,7 @@ mod tests {
         // Rebase landed a new commit; CI's verdict is still against the old one.
         f.branch_sha = Some("def".to_string());
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(reasons.contains(&"ci-stale"));
     }
 
@@ -2520,8 +2546,83 @@ mod tests {
         let mut features = HashMap::new();
         let f = make_merge_ready_feature("a");
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(!reasons.contains(&"ci-stale"));
+    }
+
+    /// `ci-results-keyed-by-config` AC2/AC5: once `required_checks` is
+    /// non-empty, the legacy implicit-check reasons (`checks-not-green`,
+    /// `ci-stale`) are no longer emitted at all — a project that has opted
+    /// into named steps is gated purely on those. Forced false here
+    /// specifically so the test can tell "ignored" from "happened to already
+    /// be satisfied": if the named-step path still consulted this field, a
+    /// false value here would leak a `checks-not-green` into the result.
+    #[test]
+    fn required_checks_non_empty_stops_gating_on_the_legacy_implicit_check() {
+        let mut features = HashMap::new();
+        let mut f = make_merge_ready_feature("a");
+        // The legacy field says "not green" — if it still gated, this would
+        // block. It must not: once named steps are configured, this field is
+        // not consulted at all.
+        f.ci_checks_green = false;
+        features.insert("a".to_string(), f);
+        let required = vec!["ci".to_string()];
+        let steps_at = vec![(
+            "ci".to_string(),
+            Some("abc".to_string()),
+            crate::types::StepConclusion::Success,
+        )];
+        let reasons = check_merge_ready(&features, "a", false, &required, &steps_at);
+        assert!(
+            !reasons.contains(&"checks-not-green"),
+            "the legacy field must be ignored once required_checks is set: {reasons:?}"
+        );
+    }
+
+    /// The other half: a required step with no matching result — because
+    /// nothing ever ran it, or because the only result on file belongs to a
+    /// different (sha, workflow, image) key than `steps_at` was looked up
+    /// under — blocks the merge by name.
+    #[test]
+    fn required_checks_missing_result_blocks_with_a_named_reason() {
+        let mut features = HashMap::new();
+        let f = make_merge_ready_feature("a");
+        features.insert("a".to_string(), f);
+        let required = vec!["ci".to_string(), "lint".to_string()];
+        // Only "ci" has a result; "lint" has none at all.
+        let steps_at = vec![(
+            "ci".to_string(),
+            Some("abc".to_string()),
+            crate::types::StepConclusion::Success,
+        )];
+        let reasons = check_merge_ready(&features, "a", false, &required, &steps_at);
+        assert!(reasons.contains(&"required-check-missing"));
+    }
+
+    /// And the satisfied case: every required step has a matching-key,
+    /// successful result, so this reason is absent — the same fixture that
+    /// blocks above, completed.
+    #[test]
+    fn required_checks_all_satisfied_blocks_nothing() {
+        let mut features = HashMap::new();
+        let f = make_merge_ready_feature("a");
+        features.insert("a".to_string(), f);
+        let required = vec!["ci".to_string(), "lint".to_string()];
+        let steps_at = vec![
+            (
+                "ci".to_string(),
+                Some("abc".to_string()),
+                crate::types::StepConclusion::Success,
+            ),
+            (
+                "lint".to_string(),
+                Some("abc".to_string()),
+                crate::types::StepConclusion::Success,
+            ),
+        ];
+        let reasons = check_merge_ready(&features, "a", false, &required, &steps_at);
+        assert!(!reasons.contains(&"required-check-missing"));
+        assert!(reasons.is_empty());
     }
 
     #[test]
@@ -2533,7 +2634,7 @@ mod tests {
         f.ci_checks_green = false;
         f.ci_head_sha = None;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(reasons.contains(&"checks-not-green"));
         assert!(!reasons.contains(&"ci-stale"));
     }
@@ -2545,7 +2646,7 @@ mod tests {
         f.branch_sha = Some("def".to_string());
         f.branch_behind = true;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", false);
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(reasons.contains(&"ci-stale"));
         assert!(reasons.contains(&"branch-behind"));
     }
@@ -2560,7 +2661,7 @@ mod tests {
         let f = make_merge_ready_feature("a");
         assert_eq!(f.ci_tests_collected, 0, "the case every real feature is in");
         features.insert("a".to_string(), f);
-        assert!(check_merge_ready(&features, "a", false).is_empty());
+        assert!(check_merge_ready(&features, "a", false, &[], &[]).is_empty());
     }
 
     /// Criterion 4, and the hazard the feature is named for:
@@ -2572,7 +2673,7 @@ mod tests {
         let mut features = HashMap::new();
         let f = make_merge_ready_feature("a");
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", true);
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
         assert!(reasons.contains(&"ci-report-missing"), "got: {:?}", reasons);
     }
 
@@ -2586,7 +2687,7 @@ mod tests {
         f.ci_tests_collected = 12;
         f.ci_tests_executed = 12;
         features.insert("a".to_string(), f);
-        let reasons = check_merge_ready(&features, "a", true);
+        let reasons = check_merge_ready(&features, "a", true, &[], &[]);
         assert!(
             !reasons.contains(&"ci-report-missing"),
             "got: {:?}",
