@@ -1,4 +1,4 @@
-//! What a caller learns from `fctl`'s exit status when a mutation does not
+//! What a caller learns from `forgectl`'s exit status when a mutation does not
 //! reach the disk.
 //!
 //! Every mutating command used to print its save failure on stderr and then
@@ -11,8 +11,8 @@
 //!
 //! These run the **real binary**, not a library entry point, because the whole
 //! subject is the process's exit status and there is no way to observe that
-//! from inside the process that is setting it. `cargo test` builds `fctl` for
-//! us and hands over its path in `CARGO_BIN_EXE_fctl`.
+//! from inside the process that is setting it. `cargo test` builds `forgectl` for
+//! us and hands over its path in `CARGO_BIN_EXE_forgectl`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -41,13 +41,13 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` with a clean environment.
+/// Run `forgectl --db <store> <args…>` with a clean environment.
 ///
 /// `FORGECTL_CAPS` is unset rather than inherited: a capability refusal exits
 /// 3, and a test that accidentally measured *that* would pass for the wrong
 /// reason.
-fn fctl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -55,11 +55,13 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("fctl must not die from a signal")
+    out.status
+        .code()
+        .expect("forgectl must not die from a signal")
 }
 
 fn stderr(out: &Output) -> String {
@@ -73,7 +75,7 @@ fn a_mutation_that_saves_exits_zero() {
     let root = scratch("saved");
     let store = root.join("proj.plan");
 
-    let out = fctl(
+    let out = forgectl(
         &store,
         &["add-feature", "a", "a problem", "feature/a", "--risk", "3"],
     );
@@ -100,7 +102,7 @@ fn a_refused_save_exits_with_the_refusal_code() {
     let root = scratch("refused");
     let store = root.join("proj.plan");
 
-    let first = fctl(
+    let first = forgectl(
         &store,
         &["add-feature", "a", "a problem", "feature/a", "--risk", "3"],
     );
@@ -110,7 +112,7 @@ fn a_refused_save_exits_with_the_refusal_code() {
     // it still holds every commit.
     std::fs::remove_dir_all(&store).expect("the checkout must be removable");
 
-    let out = fctl(
+    let out = forgectl(
         &store,
         &["add-feature", "b", "b problem", "feature/b", "--risk", "3"],
     );
@@ -127,7 +129,7 @@ fn a_refused_save_exits_with_the_refusal_code() {
     );
     // And the re-run it asks for is a re-run that works, which is the whole
     // reason this code is distinct from the failure one.
-    let again = fctl(
+    let again = forgectl(
         &store,
         &["add-feature", "b", "b problem", "feature/b", "--risk", "3"],
     );
@@ -149,7 +151,7 @@ fn a_save_that_cannot_work_exits_with_the_failure_code() {
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("someone-elses-file.txt"), "not a plan\n").unwrap();
 
-    let out = fctl(
+    let out = forgectl(
         &store,
         &["add-feature", "a", "a problem", "feature/a", "--risk", "3"],
     );
@@ -180,14 +182,14 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
     let root = scratch("codes");
     let store = root.join("proj.plan");
 
-    let capability = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let capability = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .args(["add-feature", "a", "a problem", "feature/a"])
         .env("FORGECTL_CAPS", "")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert_eq!(
         capability.status.code(),
         Some(3),
@@ -199,14 +201,14 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
         "a refused command must leave no store behind"
     );
 
-    let caps = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let caps = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .args(["show-capabilities"])
         .env("FORGECTL_CAPS", "not-a-capability")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert_eq!(
         caps.status.code(),
         Some(2),
@@ -241,7 +243,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
 fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
     let root = scratch("contended");
     let store = root.join("proj.plan");
-    let out = fctl(
+    let out = forgectl(
         &store,
         &["add-feature", "x", "a problem", "feature/x", "--risk", "3"],
     );
@@ -251,7 +253,7 @@ fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
     let children: Vec<(&str, std::process::Child)> = values
         .iter()
         .map(|value| {
-            let child = Command::new(env!("CARGO_BIN_EXE_fctl"))
+            let child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
                 .arg("--db")
                 .arg(&store)
                 .args(["set-handoff", "x", value])
@@ -262,7 +264,7 @@ fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
-                .expect("the fctl binary must be runnable");
+                .expect("the forgectl binary must be runnable");
             (*value, child)
         })
         .collect();
@@ -327,8 +329,8 @@ fn git(store: &Path, args: &[&str]) -> String {
 
 /// The shell keeps going after a failed save — and still tells the caller.
 ///
-/// `fctl shell` reads commands from stdin, and stdin is not always a human:
-/// `fctl shell < script` is a scripted caller like any other, and it is the
+/// `forgectl shell` reads commands from stdin, and stdin is not always a human:
+/// `forgectl shell < script` is a scripted caller like any other, and it is the
 /// one shape in which a *series* of mutations can go missing at once. So the
 /// session must not die on a refusal — killing it would throw away every
 /// earlier mutation that did land — but the process it leaves behind owes the
@@ -341,7 +343,7 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("someone-elses-file.txt"), "not a plan\n").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .arg("shell")
@@ -351,7 +353,7 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     std::io::Write::write_all(
         child.stdin.as_mut().expect("the shell reads stdin"),
         b"add-feature a 'a problem' feature/a\nexit\n",

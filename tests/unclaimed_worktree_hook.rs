@@ -13,7 +13,7 @@
 //!
 //! Shell-level on purpose. What is under test is
 //! `claude-plugin/forgectl/scripts/trunk-clean-check.sh` — a script Claude Code
-//! runs, whose whole contract is an exit code — and the two `fctl` commands it
+//! runs, whose whole contract is an exit code — and the two `forgectl` commands it
 //! reads are only correct together with the strings the script matches on.
 //! Calling the Rust side directly would test neither the matching nor the
 //! script, which is where every part of this feature lives.
@@ -66,17 +66,17 @@ fn sh(dir: &Path, script: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Run one `fctl` command as `agent`, standing in `dir`.
+/// Run one `forgectl` command as `agent`, standing in `dir`.
 ///
 /// `--db` is never omitted and the ambient environment is cleared: the default
 /// store is this project's own live plan, `$FORGECTL_AGENT` is the identity
 /// these tests vary, and `$FORGECTL_STATE_DIR` keeps the node-local sidecar
 /// inside the scratch root instead of the developer's state directory.
-fn fctl(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let out = fctl_raw(dir, store, agent, args);
+fn forgectl(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
+    let out = forgectl_raw(dir, store, agent, args);
     assert!(
         out.status.success(),
-        "fctl {:?} failed: {}{}",
+        "forgectl {:?} failed: {}{}",
         args,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -87,8 +87,8 @@ fn fctl(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output 
 /// The same call without the success assertion, for the commands whose exit
 /// code is their answer: `tree-status` says 128 for a linked worktree, which is
 /// the very state the fixture is checking it built.
-fn fctl_raw(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fctl"));
+fn forgectl_raw(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -102,7 +102,7 @@ fn fctl_raw(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Out
     if let Some(agent) = agent {
         cmd.env("FORGECTL_AGENT", agent);
     }
-    cmd.output().expect("the fctl binary must be runnable")
+    cmd.output().expect("the forgectl binary must be runnable")
 }
 
 fn state_dir(store: &Path) -> PathBuf {
@@ -153,7 +153,7 @@ fn run_hook_with(project_dir: &Path, store: &Path, stop_hook_active: bool) -> Ho
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env("CLAUDE_PROJECT_DIR", project_dir)
-        .env("FORGECTL_BIN", env!("CARGO_BIN_EXE_fctl"))
+        .env("FORGECTL_BIN", env!("CARGO_BIN_EXE_forgectl"))
         .env("FORGECTL_DB", store)
         .env("FORGECTL_STATE_DIR", state_dir(store))
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
@@ -208,7 +208,7 @@ fn repo_feature_and_worktree(name: &str) -> Fixture {
     );
 
     let store = root.join("work.plan");
-    fctl(
+    forgectl(
         &root,
         &store,
         None,
@@ -235,14 +235,14 @@ fn repo_feature_and_worktree(name: &str) -> Fixture {
     // fixture whose trunk was not `main` would make every case below skip; and
     // the two directories have to read as the two different vantage points the
     // scan is supposed to give the same answer from.
-    let from_worktree = fctl_raw(&worktree, &store, None, &["tree-status", "--porcelain"]);
+    let from_worktree = forgectl_raw(&worktree, &store, None, &["tree-status", "--porcelain"]);
     let from_worktree = String::from_utf8_lossy(&from_worktree.stdout).into_owned();
     assert!(
         from_worktree.contains("reason linked-worktree") && from_worktree.contains("trunk main"),
         "the worktree fixture must read as a linked worktree off main: {}",
         from_worktree
     );
-    let from_repo = fctl_raw(&repo, &store, None, &["tree-status", "--porcelain"]);
+    let from_repo = forgectl_raw(&repo, &store, None, &["tree-status", "--porcelain"]);
     let from_repo = String::from_utf8_lossy(&from_repo.stdout).into_owned();
     assert!(
         from_repo.contains("applicable 1") && from_repo.contains("state clean"),
@@ -291,7 +291,7 @@ fn a_committed_worktree_with_no_claim_refuses_the_stop() {
         run.said
     );
     assert!(
-        run.said.contains("fctl claim aa"),
+        run.said.contains("forgectl claim aa"),
         "and the command that fixes it: {}",
         run.said
     );
@@ -329,14 +329,14 @@ fn a_session_standing_in_trunk_sees_the_unclaimed_worktree_beside_it() {
         run.said
     );
     assert!(
-        run.said.contains("fctl claim aa"),
+        run.said.contains("forgectl claim aa"),
         "and name the feature and the fix: {}",
         run.said
     );
 
     // And the fix works from here too, which is what makes the refusal
     // actionable rather than a wall.
-    fctl(&f.repo, &f.store, Some("agent-1"), &["claim", "aa"]);
+    forgectl(&f.repo, &f.store, Some("agent-1"), &["claim", "aa"]);
     let after = run_hook(&f.repo, &f.store);
     assert_eq!(
         after.code, 0,
@@ -364,7 +364,7 @@ fn taking_the_claim_lets_the_same_worktree_end_its_session() {
         before.said
     );
 
-    fctl(&f.worktree, &f.store, Some("agent-1"), &["claim", "aa"]);
+    forgectl(&f.worktree, &f.store, Some("agent-1"), &["claim", "aa"]);
 
     let after = run_hook(&f.worktree, &f.store);
     assert_eq!(
@@ -409,7 +409,7 @@ fn a_worktree_with_no_commits_of_its_own_is_let_through_claimed_or_not() {
         reverted.said
     );
 
-    fctl(&f.worktree, &f.store, Some("agent-1"), &["claim", "aa"]);
+    forgectl(&f.worktree, &f.store, Some("agent-1"), &["claim", "aa"]);
     let claimed = run_hook(&f.worktree, &f.store);
     assert_eq!(
         claimed.code, 0,
@@ -429,7 +429,7 @@ fn an_expired_lease_is_refused_the_same_as_no_claim_at_all() {
     let f = repo_feature_and_worktree("expired-lease");
     commit_in(&f.worktree, "a.txt");
 
-    fctl(&f.worktree, &f.store, Some("agent-1"), &["claim", "aa"]);
+    forgectl(&f.worktree, &f.store, Some("agent-1"), &["claim", "aa"]);
     let held = run_hook(&f.worktree, &f.store);
     assert_eq!(
         held.code, 0,
@@ -448,7 +448,7 @@ fn an_expired_lease_is_refused_the_same_as_no_claim_at_all() {
         expired.said
     );
     assert!(
-        expired.said.contains("fctl claim aa"),
+        expired.said.contains("forgectl claim aa"),
         "and the fix is still to claim it: {}",
         expired.said
     );
@@ -526,7 +526,7 @@ fn a_dirty_trunk_still_blocks_through_the_json_channel() {
         dirty.said
     );
     assert!(
-        dirty.said.contains("fctl capture"),
+        dirty.said.contains("forgectl capture"),
         "and still name capture as the fix: {}",
         dirty.said
     );
@@ -551,7 +551,7 @@ fn a_dirty_trunk_beside_unclaimed_work_is_not_masked_by_it() {
         run.said
     );
     assert!(
-        run.said.contains("fctl claim aa"),
+        run.said.contains("forgectl claim aa"),
         "saying how to fix the claim: {}",
         run.said
     );

@@ -58,7 +58,7 @@ use crate::plan::git;
 /// process reads it next.
 pub const FALLBACK_STORE_NAME: &str = ".forgectl.plan";
 
-/// Resolve the plan store for this invocation. Shared by `fctl` and `workctl`
+/// Resolve the plan store for this invocation. Shared by `forgectl` and `workctl`
 /// so the two can never disagree about which ledger they are editing.
 ///
 /// An explicit `--db` always wins — every existing caller that already passes
@@ -96,7 +96,7 @@ pub fn resolve_plan_path(explicit: Option<PathBuf>) -> PathBuf {
 /// operation runs `git -C <store>` in a child started with `current_dir(store)`
 /// — both, deliberately, and for a reason [`git::run_with_index`] spells out —
 /// so a relative name is resolved twice, once by the operating system and once
-/// by git from inside the directory it just landed in. `fctl --db ./p
+/// by git from inside the directory it just landed in. `forgectl --db ./p
 /// add-feature x` printed "Added feature x" and then `fatal: cannot change to
 /// ./p`, with the whole save rolled back. Nothing was corrupted and nothing was
 /// written either, and the store had looked perfectly healthy up to that point
@@ -159,8 +159,8 @@ pub(crate) fn anchored(path: PathBuf) -> PathBuf {
 ///
 /// The plan checkout is a git worktree of `<store>.git`, so `git rev-parse
 /// --git-common-dir` inside it answers `<store>.git` and the sibling formula
-/// then appends another `.plan`: `cd ctl.plan && fctl status-summary` resolved
-/// to `ctl.plan.plan` and reported an empty ledger, and `fctl add-feature`
+/// then appends another `.plan`: `cd ctl.plan && forgectl status-summary` resolved
+/// to `ctl.plan.plan` and reported an empty ledger, and `forgectl add-feature`
 /// there would have bootstrapped a whole second, disconnected plan repository
 /// beside the real one — the same "a worktree never forks a second store"
 /// failure the common-dir walk exists to prevent, in the one directory the
@@ -194,7 +194,7 @@ fn store_at_anchor(anchor: &Path) -> Option<PathBuf> {
 /// repo's own directory — reached from anywhere inside it, including a linked
 /// worktree. `None` outside a git repo.
 ///
-/// `fctl ensure-worktree` checks features out into linked git worktrees, and
+/// `forgectl ensure-worktree` checks features out into linked git worktrees, and
 /// resolving a bare relative default there used to load an empty database and
 /// let the next mutating command silently fork a second, disconnected plan.
 /// Going through git's common dir finds the main checkout root from any
@@ -239,7 +239,7 @@ fn repo_anchor() -> Option<PathBuf> {
 /// the handful of directories that could possibly be a store.
 ///
 /// `resolve_plan_path` needs this indirectly, through `store_at_anchor`, so
-/// that `cd ctl.plan && fctl status-summary` reads the real ledger.
+/// that `cd ctl.plan && forgectl status-summary` reads the real ledger.
 /// `config::project_root` needs it directly and for the mirror-image reason:
 /// the plan checkout is a working tree, so `git rev-parse --show-toplevel`
 /// there answers *it*, and the project layer would be read out of — and
@@ -554,7 +554,7 @@ mod tests {
     ///
     /// The three shapes are the three a human types. Two of them used to reach
     /// git unchanged and fail there — `git -C <store>` runs in a child started
-    /// *in* `<store>`, so the path was resolved twice and `fctl --db ./p
+    /// *in* `<store>`, so the path was resolved twice and `forgectl --db ./p
     /// add-feature x` reported the feature added and then `fatal: cannot
     /// change to ./p`. The third, `../x`, is the one family that came out
     /// right anyway, because `../x` read from inside `../x` names `../x` again
@@ -682,7 +682,7 @@ mod tests {
     ///
     /// The checkout is a git worktree of `<store>.git`, so `--git-common-dir`
     /// there answers the *bare plan repo* and the sibling formula appended
-    /// another `.plan`: `cd ctl.plan && fctl status-summary` reported an empty
+    /// another `.plan`: `cd ctl.plan && forgectl status-summary` reported an empty
     /// ledger from `ctl.plan.plan`, and a mutating command would have
     /// bootstrapped a whole second store beside the real one. Both places a
     /// human ends up when they go looking — the checkout the docs tell agents

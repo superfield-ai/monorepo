@@ -938,7 +938,7 @@ mod tests {
         }
         // The names that must keep working, checked in the same place so the
         // guard cannot be tightened into refusing ordinary branches.
-        for name in ["main", "feature/fctl-backup-command", "v1.0"] {
+        for name in ["main", "feature/forgectl-backup-command", "v1.0"] {
             assert!(
                 git_is_valid_branch_name(name),
                 "'{}' is an ordinary branch name and must pass",

@@ -1,4 +1,4 @@
-//! Running a deterministic step, and the stateless executor `fctl ci-exec` is.
+//! Running a deterministic step, and the stateless executor `forgectl ci-exec` is.
 //!
 //! Two layers, deliberately separate:
 //!
@@ -24,7 +24,7 @@
 //! [`forge_sandbox::refuse_without_docker`] and checking the image is
 //! non-empty) *before* reaching this function, never after, so a refusal
 //! never leaves a worktree made or a log opened behind it. [`ci_exec`] does
-//! exactly that refusal for its caller, `fctl ci-exec`; `forge_workflow::run_ci`
+//! exactly that refusal for its caller, `forgectl ci-exec`; `forge_workflow::run_ci`
 //! does the same for `sync-all`/`run-ci`. A `None` here is reserved for a
 //! `run:` step that named no image at all — [`RunExecutor::execute_supported`]
 //! reads that straight off [`StepRequest::image`], which is also how a bare

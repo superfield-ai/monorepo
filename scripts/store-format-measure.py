@@ -215,9 +215,9 @@ def m2_union_merge(tmp, features):
 # --- M3: concurrent whole-file writers, real binary --------------------------
 
 def m3_lost_updates(tmp, binary, n=10):
-    print(f"\n--- {n} concurrent `fctl set-branch` writers against one store")
+    print(f"\n--- {n} concurrent `forgectl set-branch` writers against one store")
     if not binary:
-        print("  skipped: no fctl binary resolved")
+        print("  skipped: no forgectl binary resolved")
         return None
     root = tmp / f"m3-{n}"
     root.mkdir()
@@ -277,9 +277,9 @@ def m4_parse_cost(tmp, features, sizes):
 
 
 def m5_show_plan(tmp, binary, features, sizes):
-    print("\n=== M5  `fctl show-plan` on the shipped YAML store ===")
+    print("\n=== M5  `forgectl show-plan` on the shipped YAML store ===")
     if not binary:
-        print("  skipped: no fctl binary resolved")
+        print("  skipped: no forgectl binary resolved")
         return
     for n in sizes:
         root = tmp / f"m5-{n}"
@@ -301,7 +301,7 @@ def m5_show_plan(tmp, binary, features, sizes):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plan", default=None, help="a plan store to sample real records from")
-    ap.add_argument("--bin", default=None, help="path to fctl")
+    ap.add_argument("--bin", default=None, help="path to forgectl")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
 
@@ -327,12 +327,12 @@ def main():
     binary = args.bin
     if binary is None:
         for r in roots:
-            cand = r / "target" / "release" / "fctl"
+            cand = r / "target" / "release" / "forgectl"
             if cand.exists():
                 binary = str(cand)
                 break
         else:
-            binary = shutil.which("fctl")
+            binary = shutil.which("forgectl")
 
     print(f"plan sampled from: {plan or '(synthetic)'}")
     print(f"binary:            {binary or '(none)'}")

@@ -49,7 +49,7 @@
 //! safe.** Merged-ness and wontfix-ness are *not* here: they are the archive
 //! directory a plan file sits in plus its `outcome` key. Delete `derived.json`
 //! and you lose branch/CI/review freshness for the features still in flight,
-//! which one `fctl sync-all-features` rebuilds; you lose nothing about what
+//! which one `forgectl sync-all-features` rebuilds; you lose nothing about what
 //! shipped. So a missing or unreadable cache is never an error — it is every
 //! field at its default plus one line on stderr.
 //!
@@ -88,7 +88,7 @@ use crate::types::{
 /// One line, and the same line whether the file is absent or unreadable,
 /// because the remedy is identical in both cases and the state that matters —
 /// what has shipped — is unaffected either way.
-pub const NO_DERIVED_STATE_NOTICE: &str = "No derived state cached for this plan — branch, CI and review status will read as unknown until `fctl sync-all-features` runs.";
+pub const NO_DERIVED_STATE_NOTICE: &str = "No derived state cached for this plan — branch, CI and review status will read as unknown until `forgectl sync-all-features` runs.";
 
 /// Where the derived cache lives, relative to the plan store `store`.
 pub fn derived_path(store: &Path) -> PathBuf {
@@ -362,7 +362,7 @@ impl LocalState {
 /// A missing one is silent and an unreadable *derived* cache costs one line —
 /// but this file is refused outright, and the asymmetry is the whole point.
 /// `derived.json` is a cache of facts git, CI and review still hold, so losing
-/// it costs one `fctl sync-all-features`. Nothing anywhere rebuilds a flow
+/// it costs one `forgectl sync-all-features`. Nothing anywhere rebuilds a flow
 /// execution transcript, a registered flow's version log, a vendor
 /// registration or the sandbox: this file is their only copy, it is in no
 /// tree, on no ref and in no commit. Continuing with an empty `LocalState`
@@ -444,7 +444,7 @@ pub struct Baseline {
 /// `Database`.
 ///
 /// The reader for a caller that is about to *replace* the store rather than
-/// continue from it: `fctl import --force` builds its database from a JSON
+/// continue from it: `forgectl import --force` builds its database from a JSON
 /// envelope, so it never loads, so its baseline would otherwise say "this
 /// process knows nothing about any entry" — and [`write`]'s merge would then
 /// keep every flow, vendor and derived record the export deliberately does not
@@ -495,7 +495,7 @@ pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
 /// per-entity re-read is ever reached. It used to be a wholesale rewrite from
 /// this process's in-memory snapshot, and that made the ordinary shape of a
 /// forgectl session a lost update: `workctl loop` holds a `Database` open for
-/// minutes while its own `fctl` children sync branches, record CI results and
+/// minutes while its own `forgectl` children sync branches, record CI results and
 /// take claims into these same two files, and the loop's next save — of one
 /// unrelated field — put every one of those back the way they were at load.
 /// Silently, with no commit and exit 0. Two agents holding the same claim is
@@ -520,8 +520,8 @@ pub fn hydrate(store: &Path, db: &mut Database) -> Result<Baseline, String> {
 /// nothing about *when*, and read-merge-render-rename is a read-modify-write
 /// with a window in the middle of it. That protected the long-lived process
 /// the paragraphs above are about and did nothing at all for the shape this
-/// store actually runs — short-lived `fctl` children, several at a time, which
-/// is the whole `workctl`/sync fan-out. Ten concurrent `fctl set-branch`
+/// store actually runs — short-lived `forgectl` children, several at a time, which
+/// is the whole `workctl`/sync fan-out. Ten concurrent `forgectl set-branch`
 /// processes lost nine of the ten branch shas, every round, every process
 /// exiting 0 with no message and no git subprocess involved; staggering the
 /// same ten writes by 30 ms dropped the loss to one, which is the signature of
@@ -586,7 +586,7 @@ pub fn write(store: &Path, db: &Database, baseline: &mut Baseline) -> Result<(),
 /// run of them is a run of other people's work landing rather than a spin, and
 /// each one costs a read plus, at most, a few hundred microseconds of JSON.
 /// Set well above the fan-out this store sees — `workctl loop` drives a
-/// handful of `fctl` children at once, and the reviewer's worst measured case
+/// handful of `forgectl` children at once, and the reviewer's worst measured case
 /// was ten concurrent processes — because one more round costs nothing and
 /// running out costs an entry.
 const MERGE_ATTEMPTS: usize = 32;
@@ -594,7 +594,7 @@ const MERGE_ATTEMPTS: usize = 32;
 /// What to do about a sidecar that is there and will not parse.
 ///
 /// The two files answer this differently and the asymmetry is the module's
-/// oldest rule: `derived.json` is a cache that one `fctl sync-all-features`
+/// oldest rule: `derived.json` is a cache that one `forgectl sync-all-features`
 /// rebuilds, so an unreadable one is overwritten; `local.json` is the only
 /// copy of every flow, execution transcript, vendor and the sandbox, in no
 /// tree and on no ref, so an unreadable one stops the process rather than
@@ -622,7 +622,7 @@ enum Unparseable {
 /// filesystems and these files are kilobytes.
 ///
 /// It does **not** fix the failure this loop exists for, and measuring it is
-/// the only way to see why. Ten concurrent `fctl set-branch` processes against
+/// the only way to see why. Ten concurrent `forgectl set-branch` processes against
 /// one store still lost one to eight of the ten branch shas per round with the
 /// compare-and-swap and nothing else — against nine or ten lost with neither.
 /// The reason is that the window is not *independent* between processes: ten
@@ -679,7 +679,7 @@ enum Unparseable {
 /// It is not mutual exclusion and it is not meant to be. Mutual exclusion is
 /// [`crate::plan::lock`]'s job and it is held across the whole of a save — but
 /// it is advisory, so what it excludes is other forgectl processes and not a
-/// human's editor, an older `fctl` on the same machine, or a hand-typed `git
+/// human's editor, an older `forgectl` on the same machine, or a hand-typed `git
 /// -C <store>`. Against those, two writers touching *the same entry* still
 /// settle on the last one to write, with neither told — that is the granularity this
 /// file has always offered, and it is what six agents claiming the same
@@ -1773,7 +1773,7 @@ mod tests {
         let mut a = Database::new();
         let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
 
-        // B is a child of it: `fctl flow register release`.
+        // B is a child of it: `forgectl flow register release`.
         let mut b = Database::new();
         let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
         b.flows.insert("release".to_string(), flow("release"));
@@ -1862,7 +1862,7 @@ mod tests {
     /// agents. Last-writer-wins on a contended entry is the documented limit
     /// of what this shape can offer, and the store's write lock does not lift
     /// it: being advisory, it excludes forgectl processes from this window and
-    /// leaves everything else — a human's editor, an older `fctl` — inside
+    /// leaves everything else — a human's editor, an older `forgectl` — inside
     /// it.
     #[test]
     fn a_removal_survives_the_merge_and_a_contended_entry_is_last_writer_wins() {

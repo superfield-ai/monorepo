@@ -1,10 +1,10 @@
-//! `fctl ci-exec` as a caller over ssh meets it: the real binary, a repository
+//! `forgectl ci-exec` as a caller over ssh meets it: the real binary, a repository
 //! with no plan store anywhere near it, and the step definition on stdin.
 //!
 //! The library tests in `forge_ci::exec` already cover what the executor does.
 //! What only the process can show is the property the whole command exists for
 //! — that it answers **without a plan**. So every test here runs in a scratch
-//! git repository that has never been `fctl`-managed, and asserts afterwards
+//! git repository that has never been `forgectl`-managed, and asserts afterwards
 //! that none appeared: `git rev-parse` for the tree, a directory listing for
 //! the store. A library call cannot make that claim, because the decision it
 //! rests on is the position of one arm inside `run()`.
@@ -90,11 +90,11 @@ impl Node {
         ]
     }
 
-    /// Run `fctl ci-exec …` from inside the repository, with `definition` piped
+    /// Run `forgectl ci-exec …` from inside the repository, with `definition` piped
     /// in on stdin — which is exactly the shape
-    /// `ssh node 'cd repo && fctl ci-exec --sha … --step -' < step.yaml` takes.
+    /// `ssh node 'cd repo && forgectl ci-exec --sha … --step -' < step.yaml` takes.
     fn ci_exec(&self, definition: &str, extra: &[&str]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fctl"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
             .arg("ci-exec")
             .args(extra)
             .args(self.roots())
@@ -106,7 +106,7 @@ impl Node {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("the fctl binary must be runnable");
+            .expect("the forgectl binary must be runnable");
         child
             .stdin
             .as_mut()
@@ -340,7 +340,7 @@ fn naming_a_plan_store_is_refused() {
     let node = Node::new("db-flag");
     let head = node.head();
     let store = node.root.join("some-plan");
-    let out = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .args(["ci-exec", "--sha", &head, "--step", "-"])
@@ -349,7 +349,7 @@ fn naming_a_plan_store_is_refused() {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert_eq!(out.status.code(), Some(REFUSED), "stdout={}", stdout(&out));
     assert!(stderr(&out).contains("no --db"), "{}", stderr(&out));
     assert!(
@@ -369,7 +369,7 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
     let head = node.head();
     let definition = "name: ci\nsteps:\n  - id: gates\n    run: sleep 5\n";
 
-    let mut holder = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("ci-exec")
         .args([
             "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
@@ -381,7 +381,7 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     holder
         .stdin
         .as_mut()

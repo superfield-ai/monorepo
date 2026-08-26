@@ -22,9 +22,9 @@
 # drifted:
 #
 #   - Delegated. Whether trunk is dirty, and which of the four reasons makes
-#     the question inapplicable, is `fctl tree-status --porcelain`. Which
+#     the question inapplicable, is `forgectl tree-status --porcelain`. Which
 #     worktrees exist, which feature owns each branch, and whether a claim on
-#     that feature is live is `fctl worktree-status`.
+#     that feature is live is `forgectl worktree-status`.
 #   - Decided here. Reading that second answer, because `worktree-status` has
 #     no porcelain form: the note per row is matched against the two literal
 #     spellings that mean "no live claim", `UNCLAIMED` (src/lib.rs, the
@@ -33,7 +33,7 @@
 #     reworded this match goes quiet and the hook under-reports.
 #   - Decided here, and nowhere else. "Carries commits of its own" is
 #     `git rev-list --count refs/heads/<trunk>..refs/heads/<branch>`, against
-#     the trunk `tree-status` named. No fctl subcommand answers this at hook
+#     the trunk `tree-status` named. No forgectl subcommand answers this at hook
 #     time: `check-merge-ready`'s `branch-has-no-commits` reads the stored
 #     `draft` flag, which is only as fresh as the last `sync-all`.
 #
@@ -52,7 +52,7 @@
 #     filename contains.
 #   - Unclaimed work exits non-zero with its reason on stderr, which is the
 #     other block channel. Its message *must* interpolate — the feature ids and
-#     the `fctl claim <id>` that fixes each are the whole point of the refusal —
+#     the `forgectl claim <id>` that fixes each are the whole point of the refusal —
 #     and that is exactly what the payload above will not do.
 #
 # So when both are true the unclaimed refusal wins the channel and says the
@@ -78,32 +78,36 @@ esac
 cd "${CLAUDE_PROJECT_DIR:-$PWD}" 2>/dev/null || exit 0
 
 # Resolution matches the forgectl-workflow skill exactly: $FORGECTL_BIN, then
-# <repo-root>/target/release/fctl, then PATH. The release path is a probe, not
-# an assumption that the host repo is cargo-built — if it is absent, resolution
-# just falls through. target/debug is excluded at every position: preferring a
-# repo-local build under active edit is what made a half-built binary able to
-# break the very workflow used to fix it.
-resolve_fctl() {
+# <repo-root>/target/release/forgectl, then forgectl on PATH. The release path
+# is a probe, not an assumption that the host repo is cargo-built — if it is
+# absent, resolution just falls through. target/debug is excluded at every
+# position: preferring a repo-local build under active edit is what made a
+# half-built binary able to break the very workflow used to fix it.
+#
+# `forgectl` used to also answer to a short name, `fctl`, and this ladder used
+# to check for it at every rung. That name is retired: an operator with an old
+# `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall
+# or rebuild so a binary named `forgectl` exists at one of the positions below
+# — this hook no longer looks for the old name anywhere.
+resolve_forgectl() {
   if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
     printf '%s' "$FORGECTL_BIN"; return 0
   fi
   root="$(git rev-parse --show-toplevel 2>/dev/null)"
-  if [ -x "${root:-.}/target/release/fctl" ]; then
-    printf '%s' "${root:-.}/target/release/fctl"; return 0
+  if [ -x "${root:-.}/target/release/forgectl" ]; then
+    printf '%s' "${root:-.}/target/release/forgectl"; return 0
   fi
-  for name in fctl forgectl; do
-    command -v "$name" >/dev/null 2>&1 && { command -v "$name"; return 0; }
-  done
+  command -v forgectl 2>/dev/null && return 0
   return 1
 }
 
-fctl_bin="$(resolve_fctl)" || exit 0
+forgectl_bin="$(resolve_forgectl)" || exit 0
 
 # `--porcelain` rather than the bare exit code, because 128 alone cannot tell
 # the four inapplicable reasons apart, and they do not all mean the same thing
 # here: `linked-worktree` and `off-trunk` are still inside a forge-managed repo
 # whose worktrees can be scanned, while `not-a-repo` and `no-database` are not.
-report="$("$fctl_bin" tree-status --porcelain 2>/dev/null)"
+report="$("$forgectl_bin" tree-status --porcelain 2>/dev/null)"
 tree_code=$?
 
 case "$report" in
@@ -117,7 +121,7 @@ trunk="$(printf '%s\n' "$report" | sed -n 's/^trunk //p' | head -n 1)"
 
 unclaimed=""
 if [ -n "$trunk" ] && git rev-parse --verify --quiet "refs/heads/$trunk" >/dev/null 2>&1; then
-  rows="$("$fctl_bin" worktree-status 2>/dev/null)"
+  rows="$("$forgectl_bin" worktree-status 2>/dev/null)"
   while IFS= read -r row; do
     # Row shape: `  <path> [<id>] branch=<b> head=<sha> <state> <claim note>`.
     # The note is cut out before matching rather than globbing the whole line,
@@ -145,7 +149,7 @@ if [ -n "$trunk" ] && git rev-parse --verify --quiet "refs/heads/$trunk" >/dev/n
     case "$own" in '' | 0) continue ;; esac
 
     unclaimed="$unclaimed
-  - '$fid' ($branch, $own commit(s) of its own): FORGECTL_AGENT=<your-name> fctl claim $fid"
+  - '$fid' ($branch, $own commit(s) of its own): FORGECTL_AGENT=<your-name> forgectl claim $fid"
   done <<< "$rows"
 fi
 
@@ -154,7 +158,7 @@ if [ -n "$unclaimed" ]; then
   if [ "$tree_code" -eq 1 ]; then
     also="
 
-Trunk is dirty as well, and this channel can only carry one refusal: run \`fctl tree-status\` and capture that work too (\`fctl capture <id>\`)."
+Trunk is dirty as well, and this channel can only carry one refusal: run \`forgectl tree-status\` and capture that work too (\`forgectl capture <id>\`)."
   fi
   cat >&2 <<EOF
 Feature work in this repo carries commits that the ledger records no live claim on:
@@ -177,7 +181,7 @@ fi
 # building JSON in shell and escaping whatever a filename contains. Claude can
 # run tree-status itself, which is the command that knows the answer anyway.
 cat <<'JSON'
-{"decision":"block","reason":"Uncommitted work is still sitting in the trunk working tree, and nothing in the forgectl loop will pick it up: no feature tracks it, so no merge will happen and no backup push will fire.\n\nRun `fctl tree-status` to see the paths and which features' touchpoints claim them.\n\nCapture it before finishing: `fctl capture <id>` commits it onto a feature branch and registers it in the ledger, leaving trunk clean. Use `fctl capture <id> -- <paths>` to split unrelated changes into separate features rather than one blob commit. If leaving it dirty is deliberate, say so and stop."}
+{"decision":"block","reason":"Uncommitted work is still sitting in the trunk working tree, and nothing in the forgectl loop will pick it up: no feature tracks it, so no merge will happen and no backup push will fire.\n\nRun `forgectl tree-status` to see the paths and which features' touchpoints claim them.\n\nCapture it before finishing: `forgectl capture <id>` commits it onto a feature branch and registers it in the ledger, leaving trunk clean. Use `forgectl capture <id> -- <paths>` to split unrelated changes into separate features rather than one blob commit. If leaving it dirty is deliberate, say so and stop."}
 JSON
 
 exit 0

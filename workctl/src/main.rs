@@ -45,19 +45,19 @@ struct Cli {
 /// plan store: `--db` is the flag layer of the `plan_path` key, `$FORGECTL_DB`
 /// its environment layer, and `.forgectl.yaml` can name the store outright.
 ///
-/// `--db` still names the store, and still names the same store `fctl` uses;
+/// `--db` still names the store, and still names the same store `forgectl` uses;
 /// the store is now a directory — the plan checkout, a sibling of the code
 /// repo's root named `<stem>.plan`. An explicit `--db` always wins.
 ///
 /// The resolution itself lives in `forge_core::config`, the one both binaries
-/// share, so `workctl` and `fctl` cannot disagree about which ledger they are
+/// share, so `workctl` and `forgectl` cannot disagree about which ledger they are
 /// editing — they hand each other this path across six subprocess boundaries,
 /// so a second opinion here would be a second, silent plan. That shared
 /// function moved down a level when `plan_path` became a configuration key: a
 /// `workctl` still calling `plan::resolve_plan_path` derived the sibling store
-/// while `fctl`, in the same directory, used the one the project file names.
+/// while `forgectl`, in the same directory, used the one the project file names.
 /// Underneath, when no layer names a store, it is still the same
-/// git-common-dir walk: `workctl` run inside one of `fctl ensure-worktree`'s
+/// git-common-dir walk: `workctl` run inside one of `forgectl ensure-worktree`'s
 /// linked worktrees resolves the main checkout's store rather than an empty
 /// database its next save would fork.
 ///
@@ -67,7 +67,7 @@ struct Cli {
 /// from outside any working tree would find the store and then answer the
 /// *built-in* trunk for the project that store belongs to.
 ///
-/// A configuration this binary cannot read exits 2, as it does in `fctl`: the
+/// A configuration this binary cannot read exits 2, as it does in `forgectl`: the
 /// same bad input, the same code, and before the store has been touched.
 fn resolve_config(explicit: Option<PathBuf>) -> forge_core::config::Config {
     let flags = forge_core::config::Overrides {
@@ -170,7 +170,7 @@ enum Commands {
         /// batch. An upper bound, not a promise: forgectl fills a speculative
         /// slot only from a feature whose expected_touchpoints miss the rest of
         /// the wave, and refuses one that declares nothing, so a round can come
-        /// back narrower than asked. `fctl select-batch` prints the SKIP reason
+        /// back narrower than asked. `forgectl select-batch` prints the SKIP reason
         /// for each; this loop does not.
         #[arg(long, default_value = "1")]
         parallel: usize,
@@ -3646,7 +3646,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
             // touchpoint refusals it recorded are dropped on the way out, so a
             // round that comes back short here says nothing about why. That is
             // a real gap in this loop's reporting, not a claim that the
-            // narrowing does not happen — `fctl select-batch` and `fctl tick`
+            // narrowing does not happen — `forgectl select-batch` and `forgectl tick`
             // print a `SKIP <id>: <reason>` line off the same selection.
             for id in db.select_batch(Some(caller), now, args.parallel - 1) {
                 if batch.len() >= args.parallel {
@@ -4469,14 +4469,14 @@ fn main() {
 
     let outcome = execute_command(&mut db, &db_path, cli.command);
     if outcome.is_dirty() {
-        // The same arm, and the same fix, as `fctl`'s own dispatch: the
+        // The same arm, and the same fix, as `forgectl`'s own dispatch: the
         // command has reported what it did, and this is the only place that
         // can say whether any of it outlived the process. Printing and falling
         // off the end left the mutation in the memory of a process one
         // statement from exiting, and told every caller that checks status —
         // the plugin's commands, the supervisor, the shell scripts around
         // both binaries — that it had landed. `forge-core` owns the two codes
-        // so `workctl` and `fctl` cannot come to mean different things by
+        // so `workctl` and `forgectl` cannot come to mean different things by
         // them.
         if let Err(e) = db.save(&db_path) {
             eprintln!("Failed to save: {}", e);
@@ -8663,8 +8663,8 @@ steps:
         forge_core::config::plan_store_path(&resolve_config(explicit))
     }
 
-    /// workctl and fctl hand each other `--db` across six subprocess
-    /// boundaries, and `fctl ensure-worktree` runs agents inside linked
+    /// workctl and forgectl hand each other `--db` across six subprocess
+    /// boundaries, and `forgectl ensure-worktree` runs agents inside linked
     /// worktrees that hold no store of their own. So a worktree has to
     /// resolve to the main checkout's store: resolving the old cwd-relative
     /// default there found nothing, loaded an empty database, and let the
@@ -8728,7 +8728,7 @@ steps:
 
     /// `plan_path` is a configuration key, and both binaries have to read it.
     /// While `workctl` still called `plan::resolve_plan_path` directly, a repo
-    /// whose `.forgectl.yaml` named a store had two ledgers: `fctl` edited the
+    /// whose `.forgectl.yaml` named a store had two ledgers: `forgectl` edited the
     /// named one and `workctl`, in the same directory, bootstrapped the
     /// derived sibling.
     #[test]
@@ -8789,7 +8789,7 @@ steps:
     ///
     /// Every save into it fails, and re-running will not help, so it is
     /// `SaveOutcome::Failed` and exit 5 — the same fixture
-    /// `tests/save_exit_codes.rs` uses on the `fctl` side, for the same
+    /// `tests/save_exit_codes.rs` uses on the `forgectl` side, for the same
     /// reason: it is the one way to make a save fail that does not depend on
     /// timing.
     fn unsaveable(store: &TempStore) -> PathBuf {

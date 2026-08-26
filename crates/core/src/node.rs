@@ -87,7 +87,7 @@ pub const GENERATED_NAME_PREFIX: &str = "anon-";
 ///
 /// A constant rather than two hand-written copies because there are exactly
 /// two printers of it and they must not drift: `print_node_identity` in
-/// `src/lib.rs`, which puts it in `fctl node show`'s output, and
+/// `src/lib.rs`, which puts it in `forgectl node show`'s output, and
 /// [`Signer::fallback_note`], which puts it on stderr when a commit could not
 /// be signed. `docs/architecture.md` states the same property in prose.
 pub const SIGNING_IS_ATTRIBUTION: &str =
@@ -101,7 +101,7 @@ pub struct NodeIdentity {
     /// characters. See the module docs for why it is hex.
     pub id: String,
     /// The same fingerprint as OpenSSH spells it — `SHA256:` and unpadded
-    /// base64 — so an operator can match `fctl node show` against
+    /// base64 — so an operator can match `forgectl node show` against
     /// `ssh-keygen -lf`.
     pub openssh_fingerprint: String,
     /// The public key line, exactly as it would appear in a peer's
@@ -118,7 +118,7 @@ pub struct NodeIdentity {
 ///
 /// `Ok(None)` when there is no key there, which is the ordinary state of a
 /// fresh checkout and is never an error: nothing in forgectl requires a node
-/// identity, and `fctl node init` is the only command that makes one.
+/// identity, and `forgectl node init` is the only command that makes one.
 ///
 /// The private key is what is named, because that is the thing that has to be
 /// present for the key to be usable at all — but the *fingerprint* is taken
@@ -585,7 +585,7 @@ impl CallerIdentity {
 ///
 /// Reads the node key; **never creates one**. That is criterion 4 in one line:
 /// a fresh checkout with no `~/.config/forgectl` selects, merges and saves as
-/// it did before, and `fctl node init` is the only command that mints a key.
+/// it did before, and `forgectl node init` is the only command that mints a key.
 ///
 /// One thing does change for a node with no key, and it is the point rather
 /// than a side effect: an anonymous caller gets a name of its own instead of
@@ -603,7 +603,7 @@ pub fn caller_identity(config: &Config) -> CallerIdentity {
         Err(why) => {
             eprintln!(
                 "forgectl: this node's key at {} could not be read ({}), so ids are being \
-                 minted without a node segment. `fctl node show` explains it in full.",
+                 minted without a node segment. `forgectl node show` explains it in full.",
                 config.node_key_path.value.display(),
                 why
             );
@@ -761,7 +761,7 @@ pub(crate) fn signature_carries_key(
 /// Nothing in this build opens a peer connection: `node pair`, `node join`,
 /// the roster and the `git-serve` forced command are §7's other half and land
 /// separately. This exists so that the key `node init` writes is demonstrably
-/// the one an operator hands to `ssh` today — `fctl node show` prints this
+/// the one an operator hands to `ssh` today — `forgectl node show` prints this
 /// line, and prints the public key that goes in a peer's `authorized_keys`
 /// beside it.
 pub fn ssh_command(key_path: &Path) -> String {

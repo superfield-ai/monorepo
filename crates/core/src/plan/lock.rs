@@ -7,8 +7,8 @@
 //! check-then-act that only mutual exclusion can close.
 //!
 //! Just as deliberately, nothing *above* `save` locks. `load` takes nothing,
-//! and no command wraps a lock around itself. `fctl shell` and `workctl loop`
-//! hold a `Database` open for minutes at a time while spawning `fctl` children
+//! and no command wraps a lock around itself. `forgectl shell` and `workctl loop`
+//! hold a `Database` open for minutes at a time while spawning `forgectl` children
 //! against the same store, so a lock held from load to save would be a parent
 //! waiting out the timeout against its own child, every time — the deadlock
 //! being bought with the guarantee, at the exact call sites the guarantee
@@ -52,7 +52,7 @@
 //!
 //! # It is advisory, and only against ourselves
 //!
-//! `flock` excludes processes that ask for it. Every `fctl` and `workctl`
+//! `flock` excludes processes that ask for it. Every `forgectl` and `workctl`
 //! build that has this code asks; a human's editor, a `git -C <store> commit`
 //! typed by hand, and an older forgectl on the same machine do not. So this
 //! narrows what the guards in the module header have to survive — it does not
@@ -73,7 +73,7 @@ use super::paths;
 /// ahead of it drops its guard, and this only decides how long a wait that
 /// will never end is allowed to look like one that has not ended yet. So it is
 /// set by the worst honest queue rather than by the typical save, which is
-/// under a fifth of a second: `workctl loop` fans out ten `fctl` children at
+/// under a fifth of a second: `workctl loop` fans out ten `forgectl` children at
 /// once, each of them running git, on a machine that may be running the test
 /// suite in three worktrees at the same time. A minute is far past any of
 /// that and far short of a human deciding the tool has hung.

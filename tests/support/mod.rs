@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// and both are machine state a test cannot control: a plan commit made by
 /// these tests would be signed by whatever key that machine happens to have,
 /// and the tests' git objects would differ between a machine that has run
-/// `fctl node init` and one that has not. Pointing it at a path that does not
+/// `forgectl node init` and one that has not. Pointing it at a path that does not
 /// exist turns signing off, which is what every test outside
 /// `node_identity_commands.rs` assumes.
 ///

@@ -37,12 +37,12 @@ fn sh(dir: &Path, script: &str) {
     );
 }
 
-/// One `fctl` invocation, with the ambient environment cleared. `FORGECTL_CAPS`
+/// One `forgectl` invocation, with the ambient environment cleared. `FORGECTL_CAPS`
 /// is granted rather than removed because `set-parallel-safe` needs `replan`,
 /// and a capability refusal standing in for the behaviour under test is
 /// exactly the false green this file exists to avoid.
-fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -59,10 +59,10 @@ fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
                 .join("state"),
         )
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert!(
         out.status.success(),
-        "`fctl {}` failed: {}",
+        "`forgectl {}` failed: {}",
         args.join(" "),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -75,8 +75,8 @@ fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
 /// with no `ci_command` and no feature branches every gate fails to run — so a
 /// tick here exits 1 while still printing the selection this file is about.
 /// Asserting success would test the fixture, not the report.
-fn fctl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -93,7 +93,7 @@ fn fctl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
                 .join("state"),
         )
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn stdout(out: &Output) -> String {
@@ -124,12 +124,12 @@ fn repo_and_store(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 /// excluded by the same-group rule and touchpoints are the only thing left
 /// that can narrow the wave.
 fn feature(repo: &Path, store: &Path, id: &str, group: &str, touchpoints: &str, safe: bool) {
-    fctl(
+    forgectl(
         repo,
         store,
         &["add-group", group, "--name", group, "--goal", "g"],
     );
-    fctl(
+    forgectl(
         repo,
         store,
         &[
@@ -145,9 +145,9 @@ fn feature(repo: &Path, store: &Path, id: &str, group: &str, touchpoints: &str, 
             "t",
         ],
     );
-    fctl(repo, store, &["group-add-feature", group, id]);
+    forgectl(repo, store, &["group-add-feature", group, id]);
     if safe {
-        fctl(repo, store, &["set-parallel-safe", id, "--safe", "true"]);
+        forgectl(repo, store, &["set-parallel-safe", id, "--safe", "true"]);
     }
 }
 
@@ -166,7 +166,7 @@ fn select_batch_names_the_path_a_dropped_candidate_shares_with_the_primary() {
     feature(&repo, &store, "collider", "p2", "src/lib.rs", true);
     feature(&repo, &store, "clear", "p3", "docs/x.md", true);
 
-    let before = stdout(&fctl(&repo, &store, &["select-batch", "--allow-dirty"]));
+    let before = stdout(&forgectl(&repo, &store, &["select-batch", "--allow-dirty"]));
     assert!(
         before.contains("PRIMARY primary"),
         "plan order still owns the primary pick; got:\n{}",
@@ -189,12 +189,12 @@ fn select_batch_names_the_path_a_dropped_candidate_shares_with_the_primary() {
     );
 
     // Phase two: same fixture, same command, one declaration changed.
-    fctl(
+    forgectl(
         &repo,
         &store,
         &["set-touchpoints", "collider", "src/other.rs"],
     );
-    let after = stdout(&fctl(&repo, &store, &["select-batch", "--allow-dirty"]));
+    let after = stdout(&forgectl(&repo, &store, &["select-batch", "--allow-dirty"]));
     assert!(
         after.contains("SPEC collider"),
         "with the overlap gone collider is a speculative pick again; got:\n{}",
@@ -219,9 +219,9 @@ fn select_batch_says_a_candidate_was_dropped_for_declaring_no_files() {
     feature(&repo, &store, "blind", "p2", "docs/x.md", true);
     // `set-touchpoints <id>` with no paths is how a declaration is cleared;
     // `add-feature` leaves the same empty list when `--touchpoints` is omitted.
-    fctl(&repo, &store, &["set-touchpoints", "blind"]);
+    forgectl(&repo, &store, &["set-touchpoints", "blind"]);
 
-    let out = stdout(&fctl(&repo, &store, &["select-batch", "--allow-dirty"]));
+    let out = stdout(&forgectl(&repo, &store, &["select-batch", "--allow-dirty"]));
     assert!(
         !out.contains("SPEC blind"),
         "an undeclared candidate is unschedulable speculatively, not safe; got:\n{}",
@@ -254,7 +254,11 @@ fn tick_prints_the_skip_line_for_a_candidate_it_narrowed_out() {
     feature(&repo, &store, "primary", "p1", "src/lib.rs", false);
     feature(&repo, &store, "collider", "p2", "src/lib.rs", true);
 
-    let before = stdout(&fctl_any_status(&repo, &store, &["tick", "--allow-dirty"]));
+    let before = stdout(&forgectl_any_status(
+        &repo,
+        &store,
+        &["tick", "--allow-dirty"],
+    ));
     assert!(
         before.contains("PRIMARY primary"),
         "the tick still reports a primary; got:\n{}",
@@ -272,12 +276,16 @@ fn tick_prints_the_skip_line_for_a_candidate_it_narrowed_out() {
     );
 
     // Phase two: one declaration changed, nothing else.
-    fctl(
+    forgectl(
         &repo,
         &store,
         &["set-touchpoints", "collider", "src/other.rs"],
     );
-    let after = stdout(&fctl_any_status(&repo, &store, &["tick", "--allow-dirty"]));
+    let after = stdout(&forgectl_any_status(
+        &repo,
+        &store,
+        &["tick", "--allow-dirty"],
+    ));
     assert!(
         after.contains("SPEC collider"),
         "with the overlap gone the tick offers collider again; got:\n{}",

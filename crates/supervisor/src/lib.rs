@@ -95,7 +95,7 @@ pub enum RunOutcome {
     /// crash is worth retrying — that is what this supervisor is for — while
     /// a refusal means the world has to change first, so restarting five
     /// times with backoff only converts a deterministic "no" into "forge
-    /// failed 6 times in a row" a minute later. `fctl auto-loop`'s refusal on
+    /// failed 6 times in a row" a minute later. `forgectl auto-loop`'s refusal on
     /// a dirty trunk is exactly that shape, and it is the supervisor's own
     /// default vendor.
     Refused {

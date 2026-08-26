@@ -323,7 +323,7 @@ function paintDetail() {
     ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""}`);
 }
 
-/* What is actually happening, which is usually several things at once. fctl's
+/* What is actually happening, which is usually several things at once. forgectl's
    NEXT names a single pick, and on a plan with several workers running that
    reads as if one task were up next when five are already underway — so this
    lists the work in flight, one full-width row each, and falls back to a
@@ -352,10 +352,10 @@ function renderActivity(d) {
 
   if (running.length) {
     setText($("act-title"), `In progress · ${running.length}`);
-    // fctl handing back a task somebody already holds is worth saying plainly.
+    // forgectl handing back a task somebody already holds is worth saying plainly.
     const clash = next && stateOf(next) === "prog";
     setHTML($("act-note"), clash
-      ? `fctl select-next returns ${esc(next.id)}, which is already claimed`
+      ? `forgectl select-next returns ${esc(next.id)}, which is already claimed`
       : next
         ? `next unclaimed pick is ${esc(next.id)}`
         : "");
@@ -739,7 +739,7 @@ function featureRow(d, id) {
     <div class="fmain">
       <div class="ftop">
         <span class="fname">${esc(id)}</span>
-        ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in fctl's pick order">#${f.rank + 1}</span>` : ""}
+        ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in forgectl's pick order">#${f.rank + 1}</span>` : ""}
         <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
         ${claimPill}
         ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
@@ -836,7 +836,7 @@ function render(next) {
   applyFilter();
   const archivedFoot = data.meta.featuresArchived ? ` (${data.meta.featuresArchived} archived)` : "";
   setText($("foot-left"), `${data.meta.featuresTotal} features${archivedFoot} · ${data.meta.groupsTotal} groups`);
-  setText($("foot-right"), `live from fctl export · forgectl ${data.meta.version} (${data.meta.commit})`);
+  setText($("foot-right"), `live from forgectl export · forgectl ${data.meta.version} (${data.meta.commit})`);
 }
 
 /* ------------------------------------------------------------ interaction */
@@ -1006,7 +1006,7 @@ es.addEventListener("synced", () => {
 es.addEventListener("planerror", (e) => {
   try {
     const { message } = JSON.parse(e.data);
-    setText($("errbar"), `fctl poll failed — showing the last good snapshot. ${message}`);
+    setText($("errbar"), `forgectl poll failed — showing the last good snapshot. ${message}`);
     $("errbar").classList.add("on");
   } catch {}
 });

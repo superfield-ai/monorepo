@@ -72,7 +72,7 @@ pub struct Feature {
     /// means unclaimed; see `CLAIM_LEASE_SECS` for how long a claim holds.
     ///
     /// `#[serde(default)]` on these three (and nowhere else on this struct
-    /// gratuitously) is deliberate: it is what lets `fctl import` accept a
+    /// gratuitously) is deliberate: it is what lets `forgectl import` accept a
     /// JSON export taken before these fields existed — the values default to
     /// unclaimed/unset rather than failing to parse. Bincode's own on-disk
     /// format is unaffected (it is positional, not key-based), so this is
@@ -725,7 +725,7 @@ pub struct FlowExecution {
 // --- Sandbox types ---
 
 /// How agents are confined while they work — and, since `ci-runs-unconfined`,
-/// the same struct a CI command is confined by (`run_ci` and `fctl ci-exec`
+/// the same struct a CI command is confined by (`run_ci` and `forgectl ci-exec`
 /// each build one from resolved configuration; see
 /// `forge_sandbox::docker_argv`).
 ///

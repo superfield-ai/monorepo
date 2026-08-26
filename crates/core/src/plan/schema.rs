@@ -688,7 +688,7 @@ fn outcome_error(outcome: &str) -> String {
 ///
 /// Under the blob store an id was a `HashMap` key and could be any string at
 /// all. Here it *is* a file name, and that changed what a bad one costs.
-/// `fctl add-feature '../../pwned' …` used to render to
+/// `forgectl add-feature '../../pwned' …` used to render to
 /// `features/../../pwned.yaml`, which the atomic write resolves to a file one
 /// level *above* the store — outside the checkout entirely. Two things follow
 /// from that and both are bad: an id is agent-supplied text, so a long enough

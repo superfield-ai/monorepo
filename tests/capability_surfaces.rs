@@ -32,10 +32,10 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` in the posture this is all about: no
+/// Run `forgectl --db <store> <args…>` in the posture this is all about: no
 /// `FORGECTL_CAPS` at all, which is the default grant.
-fn fctl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -43,13 +43,13 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 /// The same, under an explicit `$FORGECTL_CAPS` — the posture in which the
 /// default grant and the caller's grant are different things.
-fn fctl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -57,7 +57,7 @@ fn fctl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn stdout(out: &Output) -> String {
@@ -128,13 +128,13 @@ fn the_plan_footer_agrees_with_what_the_default_grant_actually_permits() {
     let store = root.join("work.plan");
 
     assert_eq!(
-        fctl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
+        forgectl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
             .status
             .code(),
         Some(0)
     );
     assert_eq!(
-        fctl(
+        forgectl(
             &store,
             &[
                 "add-group",
@@ -151,7 +151,7 @@ fn the_plan_footer_agrees_with_what_the_default_grant_actually_permits() {
     );
 
     // What the gate does.
-    let grouped = fctl(&store, &["group-add-feature", "e1-foundations", "aa"]);
+    let grouped = forgectl(&store, &["group-add-feature", "e1-foundations", "aa"]);
     assert_eq!(
         grouped.status.code(),
         Some(0),
@@ -159,7 +159,7 @@ fn the_plan_footer_agrees_with_what_the_default_grant_actually_permits() {
         stdout(&grouped),
         String::from_utf8_lossy(&grouped.stderr),
     );
-    let bumped = fctl(&store, &["bump-now", "aa"]);
+    let bumped = forgectl(&store, &["bump-now", "aa"]);
     assert_eq!(
         bumped.status.code(),
         Some(REFUSED),
@@ -168,7 +168,7 @@ fn the_plan_footer_agrees_with_what_the_default_grant_actually_permits() {
     );
 
     // What the footer says about those same two commands.
-    let footer = plan_footer_families(&stdout(&fctl(&store, &["show-plan"])));
+    let footer = plan_footer_families(&stdout(&forgectl(&store, &["show-plan"])));
     assert_eq!(
         footer.get("group-add-feature").map(String::as_str),
         Some("plan"),
@@ -193,14 +193,14 @@ fn show_plan_and_show_capabilities_file_every_command_the_same_way() {
     let root = scratch("agree");
     let store = root.join("work.plan");
     assert_eq!(
-        fctl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
+        forgectl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
             .status
             .code(),
         Some(0)
     );
 
-    let footer = plan_footer_families(&stdout(&fctl(&store, &["show-plan"])));
-    let table = show_capabilities_families(&stdout(&fctl(&store, &["show-capabilities"])));
+    let footer = plan_footer_families(&stdout(&forgectl(&store, &["show-plan"])));
+    let table = show_capabilities_families(&stdout(&forgectl(&store, &["show-capabilities"])));
 
     assert!(
         footer.contains_key("group-add-feature") && footer.contains_key("bump-now"),
@@ -236,13 +236,13 @@ fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
     // Phase one: the default grant. group-add-feature succeeds, and the
     // footer marks plan as held.
     assert_eq!(
-        fctl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
+        forgectl(&store, &["add-feature", "aa", "a problem", "feature/aa"])
             .status
             .code(),
         Some(0)
     );
     assert_eq!(
-        fctl(
+        forgectl(
             &store,
             &[
                 "add-group",
@@ -257,14 +257,14 @@ fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
         .code(),
         Some(0)
     );
-    let permitted = fctl(&store, &["group-add-feature", "e1-foundations", "aa"]);
+    let permitted = forgectl(&store, &["group-add-feature", "e1-foundations", "aa"]);
     assert_eq!(
         permitted.status.code(),
         Some(0),
         "group-add-feature must succeed under the default grant:\n{}",
         stdout(&permitted),
     );
-    let default_plan = footer_heading(&stdout(&fctl(&store, &["show-plan"])), "plan");
+    let default_plan = footer_heading(&stdout(&forgectl(&store, &["show-plan"])), "plan");
     assert!(
         default_plan.contains("[yes]"),
         "the footer withholds plan from a caller that just used it: {}",
@@ -273,7 +273,7 @@ fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
 
     // Phase two: the same store, the same command, an explicit grant that
     // leaves plan out. The gate refuses it, so the footer must too.
-    let refused = fctl_with_caps(
+    let refused = forgectl_with_caps(
         &store,
         "spec",
         &["group-add-feature", "e1-foundations", "aa"],
@@ -284,7 +284,7 @@ fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
         "group-add-feature must be refused under FORGECTL_CAPS=spec:\n{}",
         stdout(&refused),
     );
-    let restricted = stdout(&fctl_with_caps(&store, "spec", &["show-plan"]));
+    let restricted = stdout(&forgectl_with_caps(&store, "spec", &["show-plan"]));
     let restricted_plan = footer_heading(&restricted, "plan");
     assert!(
         restricted_plan.contains("[NO ]"),
@@ -306,7 +306,7 @@ fn the_footer_describes_the_callers_own_grant_not_the_default_one() {
     // grant changes the marker, never the boundary.
     assert_eq!(
         plan_footer_families(&restricted),
-        plan_footer_families(&stdout(&fctl(&store, &["show-plan"]))),
+        plan_footer_families(&stdout(&forgectl(&store, &["show-plan"]))),
     );
 
     let _ = std::fs::remove_dir_all(&root);

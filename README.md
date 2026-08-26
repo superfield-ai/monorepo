@@ -6,9 +6,9 @@ These tools are low-level and unopinionated about workflow — closer to `git` o
 
 ## forgectl
 
-**forgectl** (binary alias: `fctl`) is a local mini forge — a single Rust binary providing the coordination layer of a code-hosting platform (features, branches-as-PRs, CI gates, review verdicts, merge checks), with no server, no web UI, and no GitHub API: all state lives in a local database and local git. Features form a dependency DAG from which the tool derives what's ready to build, what can run in parallel, and when a branch is legal to merge. An auto loop (`fctl tick`) drives that cycle end to end, making it a machine-readable scheduler for AI agents rather than a forge for humans clicking buttons.
+**forgectl** is a local mini forge — a single Rust binary providing the coordination layer of a code-hosting platform (features, branches-as-PRs, CI gates, review verdicts, merge checks), with no server, no web UI, and no GitHub API: all state lives in a local database and local git. Features form a dependency DAG from which the tool derives what's ready to build, what can run in parallel, and when a branch is legal to merge. An auto loop (`forgectl tick`) drives that cycle end to end, making it a machine-readable scheduler for AI agents rather than a forge for humans clicking buttons.
 
-forgectl can be driven two ways. Pair it with `workctl` below for an unattended agent loop, or skip workctl entirely and drive it from an interactive Claude Code session via [`claude-plugin/forgectl`](claude-plugin/forgectl) — a plugin that makes forgectl the repo's task-planning source of truth, replacing GitHub-style project management, PR merges, and CI review with `fctl` commands Claude runs itself.
+forgectl can be driven two ways. Pair it with `workctl` below for an unattended agent loop, or skip workctl entirely and drive it from an interactive Claude Code session via [`claude-plugin/forgectl`](claude-plugin/forgectl) — a plugin that makes forgectl the repo's task-planning source of truth, replacing GitHub-style project management, PR merges, and CI review with `forgectl` commands Claude runs itself.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design.
 

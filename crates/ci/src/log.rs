@@ -100,7 +100,7 @@ fn path_safe(raw: &str, fallback: &str) -> String {
 /// deliberately answers the linked worktree a command was run from — see
 /// `config::project_root`, whose own test pins that behaviour. Anchoring on it
 /// gives one repository as many log roots as it has worktrees, and
-/// `fctl ensure-worktree` makes that the normal case here rather than an edge:
+/// `forgectl ensure-worktree` makes that the normal case here rather than an edge:
 /// `grep -r` over "one root" would then miss every run recorded from a
 /// worktree, retention would only ever walk the root it happened to be invoked
 /// from, and a removed worktree would strand a log root nothing will ever
@@ -111,7 +111,7 @@ fn path_safe(raw: &str, fallback: &str) -> String {
 /// It also ties the two halves of a prune to one another. The days retention
 /// may not touch are computed from *this database's* features, and the root it
 /// walks is now named by the same store those features came out of — so
-/// `fctl --db /tmp/junk.plan ci prune` walks `<state>/junk/logs/ci`, which is
+/// `forgectl --db /tmp/junk.plan ci prune` walks `<state>/junk/logs/ci`, which is
 /// empty, instead of deleting the real root with an empty protection set.
 ///
 /// Readable on purpose, and deliberately not a hash of the path. This is the
@@ -165,7 +165,7 @@ pub fn log_root(config: &Config) -> PathBuf {
 }
 
 /// Everything this node keeps for one repository: the log root above, and the
-/// scratch `fctl ci-exec` needs — its slot files and its throwaway worktrees.
+/// scratch `forgectl ci-exec` needs — its slot files and its throwaway worktrees.
 ///
 /// Split out of [`log_root`] so those three sit under one directory per
 /// repository rather than three unrelated ones, and so the anchoring rule is
@@ -466,7 +466,7 @@ pub fn partitions(root: &Path) -> Result<Vec<Partition>, String> {
 ///
 /// A partition that is no longer there reads as empty, not as an error. A
 /// prune walks a snapshot of directory names, and a second prune — another
-/// `fctl ci prune`, or the pass a `run_ci` in some other process applies for
+/// `forgectl ci prune`, or the pass a `run_ci` in some other process applies for
 /// itself; nothing serialises them — can take a day between the two steps.
 /// Aborting there would leave every older partition in the walk unpruned and
 /// tell the operator the root was corrupt, so "already gone" is answered the
@@ -659,7 +659,7 @@ impl PruneReport {
         )
     }
 
-    /// The whole report, a line at a time, for `fctl ci prune`.
+    /// The whole report, a line at a time, for `forgectl ci prune`.
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!(
             "{} — {} partition(s)",
@@ -878,7 +878,7 @@ fn with_gz_suffix(path: &Path) -> PathBuf {
 
 /// Remove one day directory, treating "already gone" as done.
 ///
-/// Two passes can race — two `fctl ci prune`, or one of those against the pass
+/// Two passes can race — two `forgectl ci prune`, or one of those against the pass
 /// a `run_ci` in another process applies for itself — and the loser must not
 /// abort the rest of its walk over a directory the winner already took.
 fn remove_partition(dir: &Path) -> Result<(), String> {
@@ -1696,7 +1696,7 @@ mod tests {
         );
 
         // And a database that names no store at all is the same refusal: it is
-        // what `fctl` would have if it had never resolved one.
+        // what `forgectl` would have if it had never resolved one.
         config.store_path = None;
         db.set_config(config);
         let failure = prune(&root, &db, AUG_23, false).unwrap_err();
@@ -1939,7 +1939,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state2);
     }
 
-    /// Two passes race — two `fctl ci prune`, or one of them against the pass
+    /// Two passes race — two `forgectl ci prune`, or one of them against the pass
     /// a `run_ci` in another process applies for itself — and the loser must
     /// treat "already gone" as done rather than aborting the rest of its walk
     /// over a directory the winner took.

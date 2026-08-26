@@ -2,7 +2,7 @@
 /**
  * forgectl plan dashboard — a live view of the plan DAG.
  *
- * Polls `fctl export` and `fctl show-plan` on an interval, and pushes a new
+ * Polls `forgectl export` and `forgectl show-plan` on an interval, and pushes a new
  * snapshot to every connected browser over SSE whenever the plan actually
  * changed. `export` carries the structured plan; `show-plan` carries the
  * readiness verdict and pick order, which are the tool's own judgement rather
@@ -24,13 +24,13 @@ const HEARTBEAT_MS = 15_000;
 function resolveBinary(): string {
   const explicit = Bun.env.FORGECTL_BIN;
   if (explicit) return explicit;
-  const release = join(REPO_ROOT, "target", "release", "fctl");
+  const release = join(REPO_ROOT, "target", "release", "forgectl");
   if (existsSync(release)) return release;
-  return Bun.which("fctl") ?? Bun.which("forgectl") ?? "fctl";
+  return Bun.which("forgectl") ?? "forgectl";
 }
 const FCTL = resolveBinary();
 
-/* AGENTS.md: the plan is a sibling repo, <repo>.plan. Nothing in fctl prints
+/* AGENTS.md: the plan is a sibling repo, <repo>.plan. Nothing in forgectl prints
    its location, so follow the documented convention and let it be overridden. */
 const PLAN_REPO = Bun.env.PLAN_REPO ?? join(REPO_ROOT, "..", `${basename(REPO_ROOT)}.plan`);
 
@@ -48,7 +48,7 @@ async function git(cwd: string, ...args: string[]): Promise<string | null> {
    field on a feature. Two places do record one:
 
    - the plan repo, where every mutating command is exactly one commit, so
-     `fctl merge-feature <id>` carries the moment the tool recorded the merge;
+     `forgectl merge-feature <id>` carries the moment the tool recorded the merge;
    - the code repo, where a feature's merge_commit has a commit date.
 
    The plan repo is authoritative but only reaches back to the file-store
@@ -72,9 +72,15 @@ async function refreshCompletionTimes(features: Record<string, any>) {
       // recording the feature as done.
       for (const line of log.split("\n")) {
         const [ct, subject = ""] = line.split("\u0000");
-        let m = /^fctl merge-feature (\S+)/.exec(subject);
+        // The commit subject is built from argv[0] verbatim (see
+        // `subject_of` in crates/core/src/plan/mod.rs), so it records
+        // whatever binary name was actually typed at the time — `fctl` for
+        // every commit made before the rename, `forgectl` for every one
+        // made after. Both prefixes have to match or the older history
+        // silently loses its completion timestamp.
+        let m = /^(?:fctl|forgectl) merge-feature (\S+)/.exec(subject);
         if (!m) {
-          const w = /^fctl set-status (\S+) wontfix/.exec(subject);
+          const w = /^(?:fctl|forgectl) set-status (\S+) wontfix/.exec(subject);
           if (w) m = w;
         }
         if (m) completedAt.set(m[1], Number(ct));
@@ -98,7 +104,7 @@ async function refreshCompletionTimes(features: Record<string, any>) {
   }
 }
 
-async function fctl(...args: string[]): Promise<{ out: string; err: string }> {
+async function forgectl(...args: string[]): Promise<{ out: string; err: string }> {
   const proc = Bun.spawn([FCTL, ...args], {
     cwd: REPO_ROOT,
     stdout: "pipe",
@@ -176,7 +182,7 @@ function parseShowPlan(text: string) {
 const DONE = new Set(["Merged", "Wontfix"]);
 
 async function snapshot() {
-  const [exported, shown] = await Promise.all([fctl("export"), fctl("show-plan")]);
+  const [exported, shown] = await Promise.all([forgectl("export"), forgectl("show-plan")]);
   const parsed = JSON.parse(exported.out);
   // Envelope is {schema_version, db}; older exports were just {db:…}.
   const db = parsed.db ?? parsed;

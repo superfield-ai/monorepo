@@ -445,7 +445,7 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   </div>
   <p style="margin:-6px 0 20px;font-size:13.5px;color:var(--ink-2);max-width:76ch">
     Filtered to what is being worked, or to what an agent could start if nothing is. <code>#n</code> is the
-    position in <code>fctl</code>'s pick order. Click any feature for its dependencies, branch, touchpoints,
+    position in <code>forgectl</code>'s pick order. Click any feature for its dependencies, branch, touchpoints,
     acceptance criteria and test plan.
   </p>
   <div id="groups"></div>
@@ -458,13 +458,13 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   </div>
   <div class="loop">
     <ol>
-      <li><code>fctl select-next --claim</code><span class="why">Pick and claim the next feature from the DAG.</span></li>
-      <li><code>fctl show-feature &lt;id&gt;</code><span class="why">Read its criteria, test plan and handoff note.</span></li>
-      <li><code>fctl ensure-worktree &lt;id&gt;</code><span class="why">Get a worktree on its branch, cut from trunk.</span></li>
+      <li><code>forgectl select-next --claim</code><span class="why">Pick and claim the next feature from the DAG.</span></li>
+      <li><code>forgectl show-feature &lt;id&gt;</code><span class="why">Read its criteria, test plan and handoff note.</span></li>
+      <li><code>forgectl ensure-worktree &lt;id&gt;</code><span class="why">Get a worktree on its branch, cut from trunk.</span></li>
       <li><code>…implement, with tests…</code><span class="why">Criteria met and covered, not merely compiling.</span></li>
-      <li><code>fctl sync-all &lt;id&gt;</code><span class="why">Record what git and CI actually say.</span></li>
-      <li><code>fctl check-merge-ready &lt;id&gt;</code><span class="why">List anything still blocking the merge.</span></li>
-      <li><code>fctl merge-feature &lt;id&gt;</code><span class="why">Merge — it pushes trunk itself.</span></li>
+      <li><code>forgectl sync-all &lt;id&gt;</code><span class="why">Record what git and CI actually say.</span></li>
+      <li><code>forgectl check-merge-ready &lt;id&gt;</code><span class="why">List anything still blocking the merge.</span></li>
+      <li><code>forgectl merge-feature &lt;id&gt;</code><span class="why">Merge — it pushes trunk itself.</span></li>
     </ol>
     <div class="rules">
       <p><b>Three gates, all clean, before a merge:</b> <code>cargo test --workspace</code> ·
@@ -473,7 +473,7 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
       <p><b>Re-wiring the DAG</b> — dependencies, parallelism, bump, taking work back out of a
       group — needs <code>FORGECTL_CAPS=replan</code>, withheld by default: write the commands up
       and hand them over rather than self-granting. Putting new work <i>into</i> a group needs only
-      <code>plan</code>, which is granted by default. <code>fctl show-capabilities</code> prints the
+      <code>plan</code>, which is granted by default. <code>forgectl show-capabilities</code> prints the
       split command by command, generated from the gate.</p>
       <p><b>The plan is a sibling git repo</b>, <code>../ctl.plan</code>, one YAML file per feature and
       per group. Every mutating command makes exactly one commit, so a bad edit is a

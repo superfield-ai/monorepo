@@ -1,4 +1,4 @@
-//! What `fctl set-problem` prints, and to whom it refuses to print it.
+//! What `forgectl set-problem` prints, and to whom it refuses to print it.
 //!
 //! The arm itself is unit-tested through `execute_command`, which sees whether
 //! a mutation happened but not a word of what was said about it. That gap is
@@ -31,11 +31,11 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>`. `--db` is never omitted: the default store
+/// Run `forgectl --db <store> <args…>`. `--db` is never omitted: the default store
 /// is this project's own live plan, and a test must not be one typo away from
 /// writing to it.
-fn fctl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -43,7 +43,7 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn stdout(out: &Output) -> String {
@@ -54,7 +54,7 @@ fn stdout(out: &Output) -> String {
 fn store_with_a_stale_problem(name: &str) -> (PathBuf, PathBuf) {
     let root = scratch(name);
     let store = root.join("proj.plan");
-    let out = fctl(
+    let out = forgectl(
         &store,
         &[
             "add-feature",
@@ -75,7 +75,7 @@ fn store_with_a_stale_problem(name: &str) -> (PathBuf, PathBuf) {
 fn set_problem_replaces_the_statement_in_the_store() {
     let (root, store) = store_with_a_stale_problem("replaces");
 
-    let out = fctl(&store, &["set-problem", "aa", "the branch is gone"]);
+    let out = forgectl(&store, &["set-problem", "aa", "the branch is gone"]);
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(
         stdout(&out).contains("Updated problem for aa"),
@@ -83,7 +83,7 @@ fn set_problem_replaces_the_statement_in_the_store() {
         stdout(&out)
     );
 
-    let shown = stdout(&fctl(&store, &["show-feature", "aa"]));
+    let shown = stdout(&forgectl(&store, &["show-feature", "aa"]));
     assert!(
         shown.contains("Problem: the branch is gone"),
         "the correction did not reach the store: {}",
@@ -99,7 +99,7 @@ fn set_problem_replaces_the_statement_in_the_store() {
 fn an_unknown_id_is_named_in_the_refusal() {
     let (root, store) = store_with_a_stale_problem("unknown-id");
 
-    let out = fctl(&store, &["set-problem", "nope", "something true"]);
+    let out = forgectl(&store, &["set-problem", "nope", "something true"]);
     let said = stdout(&out);
     assert!(
         said.contains("Feature nope not found"),
@@ -107,7 +107,7 @@ fn an_unknown_id_is_named_in_the_refusal() {
         said
     );
 
-    let shown = stdout(&fctl(&store, &["show-feature", "aa"]));
+    let shown = stdout(&forgectl(&store, &["show-feature", "aa"]));
     assert!(
         shown.contains("Problem: the branch is merely stale"),
         "an unknown id disturbed a feature that does exist: {}",
@@ -123,7 +123,7 @@ fn a_blank_statement_is_refused_with_a_reason() {
     let (root, store) = store_with_a_stale_problem("blank");
 
     for blank in ["", "   ", "\n\t "] {
-        let said = stdout(&fctl(&store, &["set-problem", "aa", blank]));
+        let said = stdout(&forgectl(&store, &["set-problem", "aa", blank]));
         assert!(
             said.contains("Problem must not be empty"),
             "a blank statement {:?} was refused without saying why: {}",
@@ -132,7 +132,7 @@ fn a_blank_statement_is_refused_with_a_reason() {
         );
     }
 
-    let shown = stdout(&fctl(&store, &["show-feature", "aa"]));
+    let shown = stdout(&forgectl(&store, &["show-feature", "aa"]));
     assert!(
         shown.contains("Problem: the branch is merely stale"),
         "a refused blank statement still landed: {}",
@@ -151,7 +151,7 @@ fn a_blank_statement_is_refused_with_a_reason() {
 fn a_wrong_id_is_reported_before_an_empty_statement() {
     let (root, store) = store_with_a_stale_problem("both-wrong");
 
-    let said = stdout(&fctl(&store, &["set-problem", "nope", ""]));
+    let said = stdout(&forgectl(&store, &["set-problem", "nope", ""]));
     assert!(
         said.contains("Feature nope not found"),
         "the wrong id went unmentioned: {}",
@@ -173,7 +173,7 @@ fn a_wrong_id_is_reported_before_an_empty_statement() {
 fn a_caller_without_the_spec_capability_is_refused() {
     let (root, store) = store_with_a_stale_problem("caps");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .args(["set-problem", "aa", "the branch is gone"])
@@ -181,7 +181,7 @@ fn a_caller_without_the_spec_capability_is_refused() {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     let said = String::from_utf8_lossy(&out.stderr).into_owned() + &stdout(&out);
     assert_eq!(out.status.code(), Some(3), "{}", said);
     assert!(
@@ -190,7 +190,7 @@ fn a_caller_without_the_spec_capability_is_refused() {
         said
     );
 
-    let shown = stdout(&fctl(&store, &["show-feature", "aa"]));
+    let shown = stdout(&forgectl(&store, &["show-feature", "aa"]));
     assert!(
         shown.contains("Problem: the branch is merely stale"),
         "a refused caller still edited the spec: {}",
@@ -206,7 +206,7 @@ fn a_caller_without_the_spec_capability_is_refused() {
 fn a_mistyped_kind_is_refused_with_the_valid_kinds_named() {
     let (root, store) = store_with_a_stale_problem("kind");
 
-    let out = fctl(&store, &["set-kind", "aa", "bug"]);
+    let out = forgectl(&store, &["set-kind", "aa", "bug"]);
     let said = String::from_utf8_lossy(&out.stderr).into_owned() + &stdout(&out);
     assert!(!out.status.success(), "a bad kind was accepted: {}", said);
     for kind in ["feature", "dev-scout", "chore"] {
@@ -218,7 +218,7 @@ fn a_mistyped_kind_is_refused_with_the_valid_kinds_named() {
         );
     }
 
-    let help = stdout(&fctl(&store, &["set-kind", "--help"]));
+    let help = stdout(&forgectl(&store, &["set-kind", "--help"]));
     for kind in ["feature", "dev-scout", "chore"] {
         assert!(help.contains(kind), "--help omits {}: {}", kind, help);
     }
@@ -233,7 +233,7 @@ fn add_feature_refuses_a_blank_problem_as_well() {
     let root = scratch("add-feature-blank");
     let store = root.join("proj.plan");
 
-    let out = fctl(&store, &["add-feature", "bb", "  ", "feature/bb"]);
+    let out = forgectl(&store, &["add-feature", "bb", "  ", "feature/bb"]);
     let said = stdout(&out);
     assert!(
         said.contains("Problem must not be empty"),

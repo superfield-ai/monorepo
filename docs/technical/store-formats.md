@@ -11,10 +11,10 @@ The store holds four kinds of state, and two of them are machine-written facts:
 
 | Kind | Today | Committed? | Written by |
 |---|---|---|---|
-| Plan files — `features/<id>.yaml`, `groups/<id>.yaml`, `plan.yaml` | YAML, one entity per file | yes, in `<repo>.plan.git` | humans and `fctl` |
-| Derived cache — `<P>.git/forgectl/derived.json` | JSON, whole file | no | `fctl` only |
-| Node-local runtime — `<P>.git/forgectl/local.json` | JSON, whole file | no | `fctl` only |
-| CI logs — `<state>/<repo>/logs/ci/<Y>/<M>/<D>/<run>.jsonl` | JSONL, one event per line | no | `fctl` only |
+| Plan files — `features/<id>.yaml`, `groups/<id>.yaml`, `plan.yaml` | YAML, one entity per file | yes, in `<repo>.plan.git` | humans and `forgectl` |
+| Derived cache — `<P>.git/forgectl/derived.json` | JSON, whole file | no | `forgectl` only |
+| Node-local runtime — `<P>.git/forgectl/local.json` | JSON, whole file | no | `forgectl` only |
+| CI logs — `<state>/<repo>/logs/ci/<Y>/<M>/<D>/<run>.jsonl` | JSONL, one event per line | no | `forgectl` only |
 
 The proposal on the table was JSONL for the machine-written halves, on two
 arguments: that CI result records keyed by `(sha, workflow, image)` could merge
@@ -78,7 +78,7 @@ file — see decision 5.
 
 ### M3 — Concurrent whole-file writers, against the real binary
 
-The lost-update premise, tested directly: N concurrent `fctl set-branch`
+The lost-update premise, tested directly: N concurrent `forgectl set-branch`
 processes against one store, counting how many branch SHAs survive in
 `derived.json`.
 
@@ -91,7 +91,7 @@ Zero lost updates. The window is not open. `sidecar::write` merges each file
 entry-by-entry against what is on disk and publishes it with a compare-and-swap
 that re-reads immediately before the `rename` and recomputes when the bytes
 moved (`MERGE_ATTEMPTS = 32`). The doc comment on that function records what the
-same probe did before it existed: *"Ten concurrent `fctl set-branch` processes
+same probe did before it existed: *"Ten concurrent `forgectl set-branch` processes
 lost nine of the ten branch shas, every round."* That is now 0 of 24.
 
 **So the second argument for JSONL is answered, and the answer is not a
@@ -116,7 +116,7 @@ and something real in CPU.
 
 ### M5 — The shipped path, end to end
 
-`fctl show-plan` against a real YAML store, wall time including process start:
+`forgectl show-plan` against a real YAML store, wall time including process start:
 
 | Feature files | show-plan |
 |---|---|

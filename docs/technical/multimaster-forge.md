@@ -13,7 +13,7 @@ decides what *drives* the state this document decides where to *keep*.
 
 forgectl should graduate from "one binary, one host, one bincode file" to a
 fleet of **isomorphic nodes** — each a full forge that holds the plan, runs
-agents, runs CI, and serves `fctl` calls — with **no database vendor and no
+agents, runs CI, and serves `forgectl` calls — with **no database vendor and no
 hosted git origin required**. The plan stops being a serialized struct and
 becomes a **git repository of small YAML files**; nodes sync it the way they
 already sync code; each node is a git server in the only sense that matters
@@ -29,12 +29,12 @@ makes it follow.
 
 ## Requirements, as stated
 
-1. **Very fast status.** `fctl status`, `show-ready`, `check-merge-ready` are
+1. **Very fast status.** `forgectl status`, `show-ready`, `check-merge-ready` are
    short-lived executables, often called by agents in a loop. Milliseconds.
 2. **Survives migrations.** A schema change must never make existing data
    unreadable. (A `SCHEMA_VERSION` bump refused to load the old file three
    times in one session; recovery was re-entering the plan by hand until
-   `fctl import` existed.)
+   `forgectl import` existed.)
 3. **Multiplayer.** Multiple hosts running forgectl, each serving agents that
    may be co-located or remote; a host is added to get more CI concurrency;
    agents may run local forges that see the same plan. Nodes are
@@ -97,7 +97,7 @@ writing.
 | redb, sled | Embedded KV, no remote story (sled stale since 2024). Out. |
 | Automerge / Loro / yrs + iroh | Merge plans, cannot express exclusivity. Out as store; pattern relevant. |
 | **Git as the substrate** | Every clone is a full replica; the only single-master thing is the trunk ref, which is exactly the serialization wanted. Prior art: Fossil, Radicle, git-bug, Beads. **Chosen.** |
-| `fctl serve` daemon | Fastest status, trivial coordination, but a new server per repo per host and contradicts the README's "no server." Out. |
+| `forgectl serve` daemon | Fastest status, trivial coordination, but a new server per repo per host and contradicts the README's "no server." Out. |
 
 ### Prior art: Radicle collaborative objects
 
@@ -135,7 +135,7 @@ peers/<node-id>.yaml         roster: id, label, url, pubkey, admitted_at (§7)
 `wontfix` is moved — same file, same schema, same id — into the month it
 completed in. Three reasons, in order of weight:
 
-1. **The hot path stays small.** Every `fctl` invocation reads the active set.
+1. **The hot path stays small.** Every `forgectl` invocation reads the active set.
    A repo with 2,000 finished features should not pay for them on every
    `show-plan`. Directory size is the cost model here, so the fix is fewer
    entries, not a faster parser.
@@ -150,7 +150,7 @@ merge, and it is the question the layout should answer cheaply.
 
 The schema does not change across the boundary, so a reader that globs both
 `features/*.yaml` and `archive/*/*/features/*.yaml` sees the whole history with
-no special case, and ids stay globally unique so `fctl show-feature <id>`
+no special case, and ids stay globally unique so `forgectl show-feature <id>`
 resolves wherever the file lives. Archiving is a move plus a commit, inside the
 same one-commit-per-invocation transaction as the merge that caused it.
 
@@ -163,17 +163,17 @@ derived state is not in the plan files at all (§3), so a `sync-all` never
 rewrites a file a human is editing.
 
 A mutation is an edit plus a commit; the commit is the transaction; **one
-commit per `fctl` invocation**, however many files it touches. `fctl status`
+commit per `forgectl` invocation**, however many files it touches. `forgectl status`
 reads the checkout — tens of small files, sub-millisecond, faster than
 opening SQLite, no network hop. The in-memory `Database` model and every DAG
 algorithm in `forge-core` stay as they are; only load/save changes.
 
 **Migrations** become: `plan.yaml` carries a format version; forgectl upgrades
 files forward and commits; every old version stays readable at its own
-commit forever. `fctl export`/`import` survive as thin shims.
+commit forever. `forgectl export`/`import` survive as thin shims.
 
 **Same-host concurrency:** a `flock` on the plan checkout, held across
-mutate-and-commit *and* across fetch-and-merge (§5), so two `fctl` processes
+mutate-and-commit *and* across fetch-and-merge (§5), so two `forgectl` processes
 on one box serialize and sync never merges into a dirty tree. This replaces
 the `(mtime, len)` stamp check, which was never airtight.
 
@@ -198,13 +198,13 @@ multi-writer refs sound.
 
 **Heartbeats and capacity are not refs.** Liveness changes every few seconds
 and would churn packed-refs on every peer forever. They are answered by a
-direct probe — `ssh <peer> fctl peer-status` returns `{node, labels,
+direct probe — `ssh <peer> forgectl peer-status` returns `{node, labels,
 slots_total, slots_free, load}` — which is cheap, leaves git alone, and is
 trivially what a scheduler wants to ask. Claims stay in refs because they
 must survive a restart; liveness is, by definition, what doesn't.
 
 **CI logs and agent transcripts are neither.** They are JSONL files on the
-node that produced them, one event per line, fetched on demand (`fctl ci log
+node that produced them, one event per line, fetched on demand (`forgectl ci log
 <run-id>` → ssh to the executing node, stream). Git is wrong for append-only
 bulk on every axis; this is the standard status/log split every CI system
 makes.
@@ -237,7 +237,7 @@ Two properties are load-bearing and constrain the implementation:
   node has ever written must keep working, because that is how an agent
   actually debugs "has this flake happened before?". Compression breaks the
   one interface that matters, so it is off by default; where retention enables
-  it, it applies only to partitions older than the grep horizon, and `fctl ci
+  it, it applies only to partitions older than the grep horizon, and `forgectl ci
   grep` reads both forms so the answer never depends on a file's age.
 - **Retention is a policy, not a script.** Expressed in config (§4) as a number
   of days, enforced by forgectl. A cron job with `find -delete` is how a
@@ -365,7 +365,7 @@ more. The *unit* of CI work is a `run` step of a flow (see the DSL document);
 | Problem | Design |
 |---|---|
 | Scheduling | **Pull.** Every node runs a `ci-worker` loop that claims queued steps whose `runs-on` labels it has and for which it has a free slot. Self-scheduling balances load; a dead node's in-progress refs expire and the step re-queues. |
-| Execution | **`fctl ci-exec`**, stateless: `(sha, step, image) → (conclusion, counts, duration, log)`. Makes a worktree at the SHA, runs the step in the sandbox container, writes JSONL, cleans up. No plan access required. |
+| Execution | **`forgectl ci-exec`**, stateless: `(sha, step, image) → (conclusion, counts, duration, log)`. Makes a worktree at the SHA, runs the step in the sandbox container, writes JSONL, cleans up. No plan access required. |
 | Tree transport | The step record carries `(sha, ref, source_node)`. **A step is never queued until its SHA is reachable from every peer**: the enqueuing node pushes `refs/forge/jobs/<id>` to peers first, then writes the queue entry. Named refs, so `uploadpack.allowAnySHA1InWant` is never required. |
 | Capacity | Each node owns a **slot semaphore** (`flock`-held slot files); `ci-exec` acquires or returns `busy` immediately. Slots and labels are reported by the `peer-status` probe. One node can serve several callers without coordination. |
 | Results | `ci/<sha>/<workflow>/<step>.yaml`, keyed by **(sha, workflow definition hash, image digest)** — the same SHA under a different workflow or image is a different test — committed by the executing node and synced like any file. `check-merge-ready` on any node reads the *required* steps' conclusions. |
@@ -376,12 +376,12 @@ machinery — a useful stepping stone and a degraded mode if sync is down.
 
 ### 7. Identity, admission, discovery
 
-**Identity is a per-node Ed25519 key.** `fctl node init` generates it; the
+**Identity is a per-node Ed25519 key.** `forgectl node init` generates it; the
 **node id is the key's fingerprint** — stable, globally unique without
 coordination, unforgeable without the private key. The human label (`vm-b`)
 is an alias in config, never the id. The same key is the node's ssh key for
 peer traffic and signs its plan/CI commits (git's native `gpg.format=ssh`),
-so `fctl` can say *which node* produced a result — attribution, not defense
+so `forgectl` can say *which node* produced a result — attribution, not defense
 (see trust below). Agent id = `<node-id>/<agent-name>`, with a generated
 per-process nonce when no name is given, so the old `unidentified` collision
 becomes impossible rather than discouraged.
@@ -390,10 +390,10 @@ becomes impossible rather than discouraged.
 not a long-lived secret:
 
 ```
-bob$   fctl node pair
+bob$   forgectl node pair
        Pairing open for 10m on 127.0.0.1:7432 — on the joining node run:
-         fctl node join forge@bob:/srv/forge/ctl --code 7QF3-K9X2-MN4P-B8RT-SHA256:aB3d…
-alice$ fctl node join forge@bob:/srv/forge/ctl --code 7QF3-…-SHA256:aB3d…
+         forgectl node join forge@bob:/srv/forge/ctl --code 7QF3-K9X2-MN4P-B8RT-SHA256:aB3d…
+alice$ forgectl node join forge@bob:/srv/forge/ctl --code 7QF3-…-SHA256:aB3d…
        Paired with vm-bob. Roster updated; syncing.
 ```
 
@@ -403,7 +403,7 @@ suffix lets alice verify she is talking to the intended node without a
 PAKE. `join` sends `{alice_pubkey, HMAC(code, alice_pubkey)}`; bob verifies,
 answers with his pubkey signed over alice's; alice checks it against the
 fingerprint in the code. Bob adds alice's key to `authorized_keys` under a
-**forced command** (`fctl git-serve`: only `upload-pack`/`receive-pack` on
+**forced command** (`forgectl git-serve`: only `upload-pack`/`receive-pack` on
 forge repos, and writes only to `refs/forge/<alice-id>/*`) and commits
 `peers/<alice-id>.yaml` to the roster. The listener **closes after one
 successful claim or the TTL**. Defaults: loopback bind (the operator reaches
@@ -448,12 +448,12 @@ migrations" true across two nodes and not only on one.
 
 ### 9. Operations
 
-- `fctl node init | pair | join | list | remove` — identity and roster.
-- `fctl peers` — roster plus live `peer-status` for each.
-- `fctl ci log <run-id>` — stream a log from the node that has it.
+- `forgectl node init | pair | join | list | remove` — identity and roster.
+- `forgectl peers` — roster plus live `peer-status` for each.
+- `forgectl ci log <run-id>` — stream a log from the node that has it.
 - Garbage: `refs/forge/jobs/*` are deleted by the executing node when the
   step concludes; CI results older than N merged trunk commits are pruned by
-  a periodic `fctl gc`; claim refs are deleted on release and ignored when
+  a periodic `forgectl gc`; claim refs are deleted on release and ignored when
   their node's heartbeat is stale.
 - Any clone is a backup of the plan; ephemeral refs are not backed up, by
   design.
@@ -488,7 +488,7 @@ claim/lease work, the re-verify-at-merge and configuration-digest halves of
 
 - `forge-core`'s in-memory model and every DAG algorithm.
 - "Status is derived from git and CI, never claimed." Strengthened.
-- One `fctl` binary, one plan per repo, path resolution from the git common
+- One `forgectl` binary, one plan per repo, path resolution from the git common
   dir — now resolving to the plan repo's checkout.
 - The README's "no server" stance: no daemon, no API. `sshd` was already
   there; the forced command is a restriction on it, not a service.
@@ -503,7 +503,7 @@ numbers interleave with the DSL document's; the combined order is under
    `.forgectl.yaml` + global config. Replaces bincode. No sync yet.
 2. **Identity.** `node init`, keypair, agent ids; `(host, agent)` language
    gone everywhere.
-3. **Executor seam.** `fctl ci-exec` + slot semaphore + `peer-status`.
+3. **Executor seam.** `forgectl ci-exec` + slot semaphore + `peer-status`.
    Usable over ssh from one machine to one VM before any sync exists.
 4. **Multi-node test harness.** Two nodes on one machine = two state dirs +
    bare repos with `file://` remotes. Built *before* sync, not after; if two

@@ -1,4 +1,4 @@
-//! What a caller learns from `fctl`'s exit status about the operation it
+//! What a caller learns from `forgectl`'s exit status about the operation it
 //! asked for — as opposed to about the save, which `save_exit_codes.rs`
 //! covers.
 //!
@@ -42,11 +42,11 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `fctl --db <store> <args…>` with a clean environment: an inherited
+/// Run `forgectl --db <store> <args…>` with a clean environment: an inherited
 /// `FORGECTL_CAPS` would let a capability refusal (3) stand in for the thing
 /// under test.
-fn fctl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
@@ -54,13 +54,13 @@ fn fctl(store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 /// The same, run from `dir` — for the commands whose answer is about the
 /// working tree the process is standing in.
-fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -69,11 +69,13 @@ fn fctl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 fn code(out: &Output) -> i32 {
-    out.status.code().expect("fctl must not die from a signal")
+    out.status
+        .code()
+        .expect("forgectl must not die from a signal")
 }
 
 fn stdout(out: &Output) -> String {
@@ -88,7 +90,7 @@ fn stderr(out: &Output) -> String {
 fn store_with_a_feature(name: &str) -> (PathBuf, PathBuf) {
     let root = scratch(name);
     let store = root.join("proj.plan");
-    let out = fctl(
+    let out = forgectl(
         &store,
         &["add-feature", "auth", "users cannot log in", "feature/auth"],
     );
@@ -106,7 +108,7 @@ fn store_with_a_feature(name: &str) -> (PathBuf, PathBuf) {
 fn a_blocked_merge_exits_with_the_refusal_code() {
     let (root, store) = store_with_a_feature("blocked-merge");
 
-    let out = fctl(&store, &["merge-feature", "auth"]);
+    let out = forgectl(&store, &["merge-feature", "auth"]);
     assert_eq!(
         code(&out),
         REFUSED,
@@ -134,7 +136,7 @@ fn a_blocked_merge_exits_with_the_refusal_code() {
 fn a_merge_of_an_unknown_id_is_refused() {
     let (root, store) = store_with_a_feature("unknown-merge");
 
-    let out = fctl(&store, &["merge-feature", "no-such-feature"]);
+    let out = forgectl(&store, &["merge-feature", "no-such-feature"]);
     assert_eq!(code(&out), REFUSED, "stdout:\n{}", stdout(&out));
     assert!(
         stderr(&out).contains("no-such-feature"),
@@ -151,7 +153,7 @@ fn a_merge_of_an_unknown_id_is_refused() {
 fn a_mutation_against_an_unknown_id_is_refused() {
     let (root, store) = store_with_a_feature("unknown-mutation");
 
-    let out = fctl(&store, &["set-handoff", "no-such-feature", "do the thing"]);
+    let out = forgectl(&store, &["set-handoff", "no-such-feature", "do the thing"]);
     assert_eq!(code(&out), REFUSED, "stdout:\n{}", stdout(&out));
     assert!(
         !store.join("features/no-such-feature.yaml").exists(),
@@ -159,7 +161,7 @@ fn a_mutation_against_an_unknown_id_is_refused() {
     );
 
     // And the mutation that does aim at a real id still exits 0.
-    let good = fctl(
+    let good = forgectl(
         &store,
         &["set-handoff", "auth", "start with the session store"],
     );
@@ -181,7 +183,7 @@ fn a_mutation_against_an_unknown_id_is_refused() {
 fn a_command_that_answers_a_question_still_exits_zero_when_the_answer_is_no() {
     let (root, store) = store_with_a_feature("verdicts");
 
-    let ready = fctl(&store, &["check-merge-ready", "auth"]);
+    let ready = forgectl(&store, &["check-merge-ready", "auth"]);
     assert_eq!(
         code(&ready),
         0,
@@ -190,10 +192,10 @@ fn a_command_that_answers_a_question_still_exits_zero_when_the_answer_is_no() {
     );
     assert!(stdout(&ready).contains("NOT ready"), "{}", stdout(&ready));
 
-    let validated = fctl(&store, &["validate-feature", "auth"]);
+    let validated = forgectl(&store, &["validate-feature", "auth"]);
     assert_eq!(code(&validated), 0, "stdout:\n{}", stdout(&validated));
 
-    let audit = fctl(&store, &["audit-features"]);
+    let audit = forgectl(&store, &["audit-features"]);
     assert_eq!(code(&audit), 0, "stdout:\n{}", stdout(&audit));
 
     let _ = std::fs::remove_dir_all(&root);
@@ -205,7 +207,7 @@ fn a_command_that_answers_a_question_still_exits_zero_when_the_answer_is_no() {
 fn an_inspection_of_an_unknown_id_is_refused_rather_than_answered() {
     let (root, store) = store_with_a_feature("unknown-inspection");
 
-    let out = fctl(&store, &["check-merge-ready", "no-such-feature"]);
+    let out = forgectl(&store, &["check-merge-ready", "no-such-feature"]);
     assert_eq!(
         code(&out),
         REFUSED,
@@ -229,7 +231,7 @@ fn an_inspection_of_an_unknown_id_is_refused_rather_than_answered() {
         vec!["find-worktree", "no-such-feature"],
         vec!["validate-feature", "no-such-feature"],
     ] {
-        let shown = fctl(&store, &args);
+        let shown = forgectl(&store, &args);
         assert_eq!(
             code(&shown),
             REFUSED,
@@ -254,17 +256,17 @@ fn the_refusal_code_does_not_collide_with_the_codes_already_in_use() {
     let root = scratch("collide");
     let store = root.join("proj.plan");
 
-    let capability = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let capability = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(&store)
         .args(["add-feature", "a", "a problem", "feature/a"])
         .env("FORGECTL_CAPS", "")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     assert_eq!(capability.status.code(), Some(3));
 
-    let usage = fctl(&store, &["no-such-command"]);
+    let usage = forgectl(&store, &["no-such-command"]);
     assert_eq!(code(&usage), 2, "a bad invocation is 2");
 
     for taken in [0, 1, 2, 3, 4, 5, 128] {
@@ -289,7 +291,7 @@ fn check_clean_says_the_question_does_not_apply_rather_than_answering_it() {
     let outside = root.join("not-a-repo");
     std::fs::create_dir_all(&outside).unwrap();
 
-    let out = fctl_in(&outside, &store, &["check-clean"]);
+    let out = forgectl_in(&outside, &store, &["check-clean"]);
     assert_eq!(
         code(&out),
         NOT_APPLICABLE,
@@ -304,13 +306,13 @@ fn check_clean_says_the_question_does_not_apply_rather_than_answering_it() {
 
     // The command it shares its report with has always said this, and the two
     // must not disagree about the same tree.
-    let sibling = fctl_in(&outside, &store, &["tree-status"]);
+    let sibling = forgectl_in(&outside, &store, &["tree-status"]);
     assert_eq!(code(&sibling), NOT_APPLICABLE, "{}", stdout(&sibling));
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `tree-status` must not take an `fctl shell` session down with it.
+/// `tree-status` must not take an `forgectl shell` session down with it.
 ///
 /// Its arm used to call `std::process::exit` from inside the dispatch, so a
 /// `tree-status` typed mid-session ended the shell: every line after it was
@@ -320,13 +322,13 @@ fn check_clean_says_the_question_does_not_apply_rather_than_answering_it() {
 fn a_tree_status_inside_the_shell_does_not_end_the_session() {
     let root = scratch("shell-survives-tree-status");
     let store = root.join("proj.plan");
-    let out = fctl(
+    let out = forgectl(
         &store,
         &["add-feature", "auth", "a problem", "feature/auth"],
     );
     assert_eq!(code(&out), 0, "stderr:\n{}", stderr(&out));
 
-    let session = Command::new(env!("CARGO_BIN_EXE_fctl"))
+    let session = Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(&root)
         .arg("--db")
         .arg(&store)
@@ -338,7 +340,7 @@ fn a_tree_status_inside_the_shell_does_not_end_the_session() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("the fctl binary must be runnable");
+        .expect("the forgectl binary must be runnable");
     use std::io::Write;
     session
         .stdin
@@ -373,7 +375,7 @@ fn a_sync_whose_gate_could_not_run_says_so_in_the_status() {
     // Run from the scratch directory, not the crate root: the repository this
     // test lives in configures a `ci_command`, and the gate under test is the
     // one that errors because there is none.
-    let out = fctl_in(&root, &store, &["sync-all", "auth"]);
+    let out = forgectl_in(&root, &store, &["sync-all", "auth"]);
     assert_eq!(
         code(&out),
         FAILED,
@@ -386,7 +388,7 @@ fn a_sync_whose_gate_could_not_run_says_so_in_the_status() {
         stdout(&out)
     );
     // The sibling that runs the same gate on its own has always said this.
-    let one = fctl_in(&root, &store, &["run-ci", "auth"]);
+    let one = forgectl_in(&root, &store, &["run-ci", "auth"]);
     assert_eq!(code(&one), FAILED, "stdout:\n{}", stdout(&one));
 
     // A gate that *ran* and said no is still exit 0: that is the answer, and
@@ -394,7 +396,7 @@ fn a_sync_whose_gate_could_not_run_says_so_in_the_status() {
     // configure a `ci_command`, so every gate has something to run — and a
     // feature whose branch does not exist yet is the ordinary state of most of
     // a plan, which must not make `sync-all-features` red.
-    let answered = fctl(&store, &["sync-all", "auth"]);
+    let answered = forgectl(&store, &["sync-all", "auth"]);
     assert_eq!(
         code(&answered),
         0,
@@ -417,7 +419,7 @@ fn an_argument_the_command_rejects_is_refused_not_a_usage_error() {
         vec!["archive-status", "--month", "bogus"],
         vec!["set-risk", "auth", "99"],
     ] {
-        let out = fctl(&store, &args);
+        let out = forgectl(&store, &args);
         assert_eq!(
             code(&out),
             REFUSED,
@@ -429,7 +431,7 @@ fn an_argument_the_command_rejects_is_refused_not_a_usage_error() {
 
     // And what clap itself rejects stays 2, so a caller can still separate
     // "this build has no such flag" from "the plan says no".
-    let usage = fctl(&store, &["archive-status", "--no-such-flag"]);
+    let usage = forgectl(&store, &["archive-status", "--no-such-flag"]);
     assert_eq!(code(&usage), 2, "stdout:\n{}", stdout(&usage));
 
     let _ = std::fs::remove_dir_all(&root);

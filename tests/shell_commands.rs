@@ -1,4 +1,4 @@
-//! What `fctl shell` does with the commands its own parser accepts.
+//! What `forgectl shell` does with the commands its own parser accepts.
 //!
 //! Three of them used to abort the process. `run()` answers
 //! `show-capabilities` and `import` itself, before the plan store is loaded,
@@ -56,12 +56,12 @@ fn sh(dir: &Path, script: &str) {
     );
 }
 
-/// Run one `fctl` command, for the setup these tests do before they open a
+/// Run one `forgectl` command, for the setup these tests do before they open a
 /// session. A cleared environment, like every other test binary here: an
 /// inherited `FORGECTL_CAPS` would let a capability refusal stand in for the
 /// thing under test.
-fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fctl"))
+fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -73,7 +73,7 @@ fn fctl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env("FORGECTL_STATE_DIR", state_dir(store))
         .env("FORGECTL_NODE_KEY_PATH", node_key_path(store))
         .output()
-        .expect("the fctl binary must be runnable")
+        .expect("the forgectl binary must be runnable")
 }
 
 /// Where this test's node state goes: beside the store, inside the scratch
@@ -109,11 +109,11 @@ fn node_key_path(store: &Path) -> PathBuf {
         .join("node.key")
 }
 
-/// Feed `script` to an `fctl shell` standing in `dir`, and hand back what the
+/// Feed `script` to an `forgectl shell` standing in `dir`, and hand back what the
 /// whole session did — including its exit status, which is how a panic shows
 /// up out here at all.
 fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fctl"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -130,7 +130,7 @@ fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output
     if let Some(caps) = caps {
         cmd.env("FORGECTL_CAPS", caps);
     }
-    let mut child = cmd.spawn().expect("the fctl binary must be runnable");
+    let mut child = cmd.spawn().expect("the forgectl binary must be runnable");
     child
         .stdin
         .as_mut()
@@ -186,7 +186,7 @@ fn repo_and_store(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 #[test]
 fn show_capabilities_answers_at_the_prompt_instead_of_ending_the_session() {
     let (root, repo, store) = repo_and_store("show-capabilities");
-    let out = fctl(
+    let out = forgectl(
         &repo,
         &store,
         &["add-feature", "auth", "a problem", "feature/auth"],
@@ -238,13 +238,13 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
     let backup = root.join("backup.json");
     let other_store = root.join("other.plan");
 
-    let out = fctl(
+    let out = forgectl(
         &repo,
         &other_store,
         &["add-feature", "auth", "a problem", "feature/auth"],
     );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
-    let exported = fctl(&repo, &other_store, &["export"]);
+    let exported = forgectl(&repo, &other_store, &["export"]);
     assert_eq!(
         exported.status.code(),
         Some(0),
@@ -253,7 +253,7 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
     );
     std::fs::write(&backup, exported.stdout).unwrap();
 
-    let out = fctl(
+    let out = forgectl(
         &repo,
         &store,
         &["add-feature", "stale", "a stale problem", "feature/stale"],
@@ -273,7 +273,7 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
 
-    let after = stdout(&fctl(&repo, &store, &["list-features"]));
+    let after = stdout(&forgectl(&repo, &store, &["list-features"]));
     assert!(
         after.contains("auth"),
         "the imported plan must still be on disk after the session saved again:\n{}",
@@ -381,7 +381,7 @@ fn a_failed_set_ci_command_ends_the_command_not_the_session() {
         complained
     );
 
-    let after = stdout(&fctl(&root, &store, &["list-features"]));
+    let after = stdout(&forgectl(&root, &store, &["list-features"]));
     for id in ["keepme", "after"] {
         assert!(
             after.contains(id),
@@ -417,7 +417,7 @@ fn a_failed_set_ci_command_ends_the_command_not_the_session() {
 #[test]
 fn every_command_the_shell_lists_returns_to_the_prompt() {
     let (root, repo, store) = repo_and_store("sweep");
-    let out = fctl(
+    let out = forgectl(
         &repo,
         &store,
         &["add-feature", "auth", "a problem", "feature/auth"],
