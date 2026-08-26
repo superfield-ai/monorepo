@@ -1,4 +1,5 @@
 pub mod access;
+pub mod ci_queue;
 pub mod claim_ack;
 mod conditions;
 pub mod config;

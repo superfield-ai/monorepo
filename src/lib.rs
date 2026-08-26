@@ -565,6 +565,111 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Publish a step so any node's `ci-worker` can pull it — the enqueuing
+    /// half of `ci-worker-pull-loop`
+    /// (`docs/technical/multimaster-forge.md` §6).
+    ///
+    /// Reads and writes the plan store (`--db`), unlike `ci-exec`: a queue
+    /// entry is coordination state, and coordination state is what the plan
+    /// store's ephemeral ref namespaces are for
+    /// (`forge_core::ci_queue`'s module docs).
+    ///
+    /// **Non-negotiable ordering** (criterion 2): every `--peer-repo` is
+    /// pushed the named job ref *before* the queue entry is written, and if
+    /// any one push fails, nothing is queued at all — see
+    /// `forge_core::ci_queue::enqueue`'s doc comment for why reversing this
+    /// is the "job visible but tree unreachable" race the whole design
+    /// exists to prevent, and `crates/core/src/ci_queue.rs`'s own tests for a
+    /// demonstration of what the reversed order actually does.
+    CiEnqueue {
+        /// The commit to queue. Anything `git worktree add` accepts.
+        #[arg(long)]
+        sha: String,
+        /// A step definition in flow YAML (a `steps:` list of exactly one),
+        /// same shape `ci-exec --step` reads. `-` reads it from stdin.
+        #[arg(long)]
+        step: String,
+        /// The workflow name a recorded result is filed under
+        /// (`ci/<sha>/<workflow>-<hash>/<step>.yaml`,
+        /// `forge_core::plan::results`). Defaults to `"ci"`, the one name
+        /// this project's own `CiSection` can produce today.
+        #[arg(long, default_value = "ci")]
+        workflow: String,
+        /// The container image a worker runs the step in. Required, the same
+        /// reason `ci-exec --image` is: there is no unconfined fallback
+        /// (`ci-runs-unconfined`).
+        #[arg(long)]
+        image: Option<String>,
+        /// Repository the commit already lives in. Defaults to the working
+        /// directory.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// A peer whose *code* repository must have `sha` pushed to it before
+        /// this job is queued, as `<node-id>=<path-to-its-code-repo>`.
+        /// Repeatable. Deliberately a different flag from `--peer` (which
+        /// names a peer's *plan store*): the two repositories are not
+        /// interchangeable — see `forge_core::ci_queue`'s module docs.
+        #[arg(long = "peer-repo")]
+        peer_repos: Vec<String>,
+        /// Emit the queued job as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Claim and run one queued step, pulled rather than dispatched — the
+    /// worker half of `ci-worker-pull-loop`
+    /// (`docs/technical/multimaster-forge.md` §6): "every node runs a
+    /// `ci-worker` loop that claims queued steps whose `runs-on` labels it
+    /// has and for which it has a free slot."
+    ///
+    /// One invocation is one pass, the same short-lived shape as every other
+    /// forgectl command: it looks at every job this node and its named peers
+    /// have queued, keeps the ones this node's labels satisfy, and claims and
+    /// runs the earliest one nobody else already holds — see
+    /// `forge_ci::worker`'s module docs for exactly how "claims" and "runs"
+    /// are the acknowledged claim protocol and `ci-exec`, not new mechanisms.
+    /// A loop that keeps capacity fed is an operator's `while true; do
+    /// forgectl ci-worker …; done`, not something this command does itself.
+    CiWorker {
+        /// A peer this node can reach, as `<node-id>=<path-to-its-plan-store>`
+        /// — the same `--peer` shape `node claim`/`who-holds`/`sync-plan`
+        /// already use. Repeatable: both where this node looks for queued
+        /// jobs beyond its own namespace, and who the claim-ack round trip
+        /// asks.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// How many CI steps this node runs at once. Same flag and the same
+        /// meaning as `ci-exec --slots`.
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        /// The code repository to build a worktree from. Defaults to the
+        /// working directory.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Seconds to wait for a peer to answer a claim before treating it as
+        /// unreachable (§5's `T`). Same default as `node claim`.
+        #[arg(long, default_value_t = 30)]
+        ack_timeout_secs: u64,
+        /// Seconds an owner may go unreachable before its claim on a job
+        /// expires (§5's `X`). Same default as `node claim`.
+        #[arg(long, default_value_t = 600)]
+        lease_secs: u64,
+        /// Where the JSONL run log goes. Defaults to this node's CI log root.
+        #[arg(long)]
+        log_root: Option<PathBuf>,
+        /// Where the throwaway worktree is made. Defaults to this node's
+        /// scratch directory.
+        #[arg(long)]
+        work_root: Option<PathBuf>,
+        /// Where the slot files live. Defaults to this node's scratch
+        /// directory — the same default `ci-exec` uses, so a worker and a
+        /// manual `ci-exec` on one node share one capacity count rather than
+        /// each believing it owns the whole of it.
+        #[arg(long)]
+        slot_dir: Option<PathBuf>,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The forced ssh command an admitted peer's `authorized_keys` entry
     /// names (`docs/technical/multimaster-forge.md` §7) — "the honest sense
     /// in which forgectl is a git server" (this feature's handoff note).
@@ -1426,6 +1531,12 @@ capability_families! {
         // loaded and so before this command runs at all, which is the order
         // that lets it be ungated and stateless at the same time.
         CiExec,
+        // The pull-scheduling queue and the worker that drains it
+        // (`ci-worker-pull-loop`): coordination facts about who is running
+        // what, in the same family as `Claim`/`Ci` just above — recording
+        // and acting on operational reality, not reshaping the plan's DAG.
+        CiEnqueue,
+        CiWorker,
         // The forced-command entry point (`docs/technical/multimaster-forge.md`
         // §7): an admitted peer's forced ssh command *is* the gate, and it
         // reads no plan (the store it may touch is named by `--repo`, not
@@ -3378,6 +3489,54 @@ fn execute_command(
         Commands::Node { command } => run_node_command(db.config(), command, now),
 
         Commands::PeerStatus => run_peer_status(db.config()),
+
+        Commands::CiEnqueue {
+            sha,
+            step,
+            workflow,
+            image,
+            repo,
+            peer_repos,
+            json,
+        } => run_ci_enqueue(
+            db.config(),
+            &CiEnqueueArgs {
+                sha,
+                step,
+                workflow,
+                image,
+                repo,
+                peer_repos,
+                json,
+            },
+            now,
+        ),
+
+        Commands::CiWorker {
+            peers,
+            slots,
+            repo,
+            ack_timeout_secs,
+            lease_secs,
+            log_root,
+            work_root,
+            slot_dir,
+            json,
+        } => run_ci_worker(
+            db.config(),
+            &CiWorkerArgs {
+                peers,
+                slots,
+                repo,
+                ack_timeout_secs,
+                lease_secs,
+                log_root,
+                work_root,
+                slot_dir,
+                json,
+            },
+            now,
+        ),
 
         // Reachable only from `forgectl shell`, where a store is already open —
         // `run()` answers this command before the store is loaded, which is
@@ -6074,6 +6233,295 @@ fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
         println!("Labels: {}", labels.join(", "));
     }
     CommandOutcome::ok()
+}
+
+/// Parse repeated `--peer-repo <node-id>=<path>` flags into
+/// [`forge_core::ci_queue::RepoPeer`]s — the code-repo twin of
+/// [`parse_peers`], kept a separate function (rather than the same one) for
+/// the reason `forge_core::ci_queue::RepoPeer`'s own doc comment gives: a
+/// code-repo address and a plan-store address are not the same peer, even
+/// when they name the same node.
+fn parse_repo_peers(raw: &[String]) -> Result<Vec<forge_core::ci_queue::RepoPeer>, String> {
+    raw.iter()
+        .map(|spec| {
+            let (node_id, path) = spec.split_once('=').ok_or_else(|| {
+                format!("--peer-repo {spec:?} is not `<node-id>=<path>` (missing `=`)")
+            })?;
+            if node_id.is_empty() || path.is_empty() {
+                return Err(format!(
+                    "--peer-repo {spec:?} is not `<node-id>=<path>` (empty node id or path)"
+                ));
+            }
+            Ok(forge_core::ci_queue::RepoPeer {
+                node_id: node_id.to_string(),
+                repo: std::path::PathBuf::from(path),
+            })
+        })
+        .collect()
+}
+
+/// Everything `forgectl ci-enqueue` needs off the command line.
+struct CiEnqueueArgs {
+    sha: String,
+    step: String,
+    workflow: String,
+    image: Option<String>,
+    repo: Option<PathBuf>,
+    peer_repos: Vec<String>,
+    json: bool,
+}
+
+/// `forgectl ci-enqueue`: publish one step so any node's `ci-worker` can pull
+/// it. See `Commands::CiEnqueue`'s doc comment for the ordering guarantee
+/// this refuses to violate.
+fn run_ci_enqueue(
+    config: &forge_core::config::Config,
+    args: &CiEnqueueArgs,
+    now: u64,
+) -> CommandOutcome {
+    let key_path = config.node_key_path.value.clone();
+    let Some(self_node) = node_id_or_refuse(&key_path) else {
+        return CommandOutcome::refused();
+    };
+    let Some(store) = config.store_path.clone() else {
+        println!("No plan store resolved for this invocation; nothing to queue into.");
+        return CommandOutcome::refused();
+    };
+    let Some(image) = args.image.as_deref().filter(|i| !i.is_empty()) else {
+        eprintln!(
+            "ci-enqueue has no image to confine the step in \u{2014} pass --image (see \
+             docs/technical/universal-isolation.md: there is no unconfined fallback)"
+        );
+        return CommandOutcome::refused();
+    };
+    let definition = match read_step_definition(&args.step) {
+        Ok(text) => text,
+        Err(why) => {
+            eprintln!("{}", why);
+            return CommandOutcome::refused();
+        }
+    };
+    let step = match forge_ci::exec::parse_step_yaml(&definition) {
+        Ok(step) => step,
+        Err(why) => {
+            eprintln!("{}", why);
+            return CommandOutcome::refused();
+        }
+    };
+    let code_peers = match parse_repo_peers(&args.peer_repos) {
+        Ok(p) => p,
+        Err(why) => {
+            println!("{why}");
+            return CommandOutcome::refused();
+        }
+    };
+    let repo = args
+        .repo
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+
+    match forge_core::ci_queue::enqueue(&forge_core::ci_queue::EnqueueRequest {
+        repo: &repo,
+        plan_store: &store,
+        self_node: &self_node,
+        sha: &args.sha,
+        workflow: &args.workflow,
+        step: &step,
+        image: Some(image),
+        code_peers: &code_peers,
+        now,
+    }) {
+        Ok(record) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "job_id": record.job_id,
+                        "sha": record.sha,
+                        "workflow": record.workflow,
+                        "step": record.step.id,
+                        "image": record.image,
+                        "job_ref": record.job_ref,
+                        "source_node": record.source_node,
+                        "enqueued_at": record.enqueued_at,
+                    })
+                );
+            } else {
+                println!(
+                    "Queued {} ({} {} on {}); reachable at {} peer repo(s).",
+                    record.job_id,
+                    record.workflow,
+                    record.step.id,
+                    &record.sha[..record.sha.len().min(12)],
+                    code_peers.len(),
+                );
+            }
+            CommandOutcome::ok()
+        }
+        Err(why) => {
+            eprintln!("Error: {}", why);
+            CommandOutcome::refused()
+        }
+    }
+}
+
+/// Everything `forgectl ci-worker` needs off the command line.
+struct CiWorkerArgs {
+    peers: Vec<String>,
+    slots: usize,
+    repo: Option<PathBuf>,
+    ack_timeout_secs: u64,
+    lease_secs: u64,
+    log_root: Option<PathBuf>,
+    work_root: Option<PathBuf>,
+    slot_dir: Option<PathBuf>,
+    json: bool,
+}
+
+/// `forgectl ci-worker`: one pull-scheduling pass. See `Commands::CiWorker`'s
+/// doc comment and `forge_ci::worker`'s module docs for what this composes.
+fn run_ci_worker(
+    config: &forge_core::config::Config,
+    args: &CiWorkerArgs,
+    now: u64,
+) -> CommandOutcome {
+    let key_path = config.node_key_path.value.clone();
+    let Some(self_node) = node_id_or_refuse(&key_path) else {
+        return CommandOutcome::refused();
+    };
+    let Some(store) = config.store_path.clone() else {
+        println!("No plan store resolved for this invocation; nothing to claim in.");
+        return CommandOutcome::refused();
+    };
+    if args.slots == 0 {
+        eprintln!("--slots 0 means this node runs nothing; pass at least 1.");
+        return CommandOutcome::refused();
+    }
+    let peers = match parse_peers(&args.peers) {
+        Ok(p) => p,
+        Err(why) => {
+            println!("{why}");
+            return CommandOutcome::refused();
+        }
+    };
+    let caller = forge_core::node::caller_identity(config);
+    let labels = config.node_labels.value.clone();
+    let repo = args
+        .repo
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let node_root = forge_ci::log::node_root(config);
+    let log_root = args
+        .log_root
+        .clone()
+        .unwrap_or_else(|| forge_ci::log::log_root(config));
+    let work_root = args
+        .work_root
+        .clone()
+        .unwrap_or_else(|| node_root.join("ci-exec"));
+    let slot_dir = args
+        .slot_dir
+        .clone()
+        .unwrap_or_else(|| node_root.join("slots"));
+
+    let request = forge_ci::worker::WorkerRequest {
+        plan_store: &store,
+        self_node: &self_node,
+        agent: &caller.id,
+        repo: &repo,
+        peers: &peers,
+        labels: &labels,
+        slots: args.slots,
+        slot_dir: &slot_dir,
+        work_root: &work_root,
+        log_root: &log_root,
+        now,
+        ack_timeout_secs: args.ack_timeout_secs,
+        lease_secs: args.lease_secs,
+    };
+
+    match forge_ci::worker::run_once(&request) {
+        Ok(forge_ci::worker::WorkerOutcome::Busy { total }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "busy": true, "slots": total, "ran": false })
+                );
+            } else {
+                println!(
+                    "ci-worker: busy {}/{} \u{2014} nothing was run",
+                    total, total
+                );
+            }
+            // 6, not 1 — matches `ci-exec`'s own "checked, said no, did
+            // nothing" reading: a dispatcher (or the operator's own retry
+            // loop) reads this as "ask again shortly", not as an incident.
+            CommandOutcome::refused()
+        }
+        Ok(forge_ci::worker::WorkerOutcome::Idle { considered }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ran": false, "idle": true, "considered": considered })
+                );
+            } else {
+                println!(
+                    "ci-worker: nothing to run ({considered} candidate(s) considered, none \
+                     claimable)."
+                );
+            }
+            CommandOutcome::ok()
+        }
+        Ok(forge_ci::worker::WorkerOutcome::ClaimedButCouldNotRun { job_id, reason }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ran": false, "job_id": job_id, "note": reason })
+                );
+            } else {
+                println!("ci-worker: claimed {job_id} but could not run it: {reason}");
+            }
+            CommandOutcome::refused()
+        }
+        Ok(forge_ci::worker::WorkerOutcome::Ran {
+            job_id,
+            sha,
+            step_id,
+            report,
+        }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ran": true,
+                        "job_id": job_id,
+                        "conclusion": report.conclusion_label(),
+                        "sha": sha,
+                        "step": step_id,
+                        "exit_code": report.exit_code,
+                        "slot": report.slot,
+                        "duration_secs": report.duration_secs,
+                        "log": report.log.as_ref().map(|p| p.display().to_string()),
+                        "log_note": report.log_note,
+                        "outcome": report.outcome,
+                    })
+                );
+            } else {
+                println!(
+                    "ci-worker: ran {job_id} ({step_id} at {}) \u{2014} conclusion={} \
+                     duration={}s",
+                    &sha[..sha.len().min(12)],
+                    report.conclusion_label(),
+                    report.duration_secs,
+                );
+            }
+            CommandOutcome::ok()
+        }
+        Err(why) => {
+            eprintln!("Error: {}", why);
+            CommandOutcome::failed()
+        }
+    }
 }
 
 /// This node's id, or `None` after printing why the peer-ack commands cannot

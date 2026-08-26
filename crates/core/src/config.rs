@@ -1363,7 +1363,17 @@ impl Config {
 /// `forge-core` (for `SandboxConfig`), so a dependency the other way round
 /// would be circular. Both copies exist only to produce a tag that changes
 /// when its input does; neither is asked to resist forgery.
-pub(crate) fn fnv1a_hex(data: &[u8]) -> String {
+///
+/// `pub` rather than `pub(crate)` since `ci-worker-pull-loop`
+/// (`crate::ci_queue::enqueue`): a queued job's `workflow_hash` is folded
+/// from the step definition itself, not from this project's single
+/// `CiSection`, and `crate::ci_queue` needs the same hash
+/// `ci-results-keyed-by-config` already uses for its own `workflow_hash` so
+/// the two never disagree about what "the same tag" means. `forge_ci::worker`
+/// (a different crate) reads a queued job's already-computed hash back off
+/// the record rather than calling this directly, so this crate's own
+/// boundary is the only one actually widened.
+pub fn fnv1a_hex(data: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in data {
         hash ^= u64::from(*byte);

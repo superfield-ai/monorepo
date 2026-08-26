@@ -5,6 +5,7 @@ use forge_core::{GateVerdict, SandboxConfig};
 pub mod exec;
 pub mod log;
 pub mod slots;
+pub mod worker;
 
 /// The environment variable naming where a `ci_command` may write its
 /// evidence report — the structured contract this feature adds in place of
