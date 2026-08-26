@@ -1,3 +1,4 @@
+pub mod access;
 pub mod claim_ack;
 mod conditions;
 pub mod config;
@@ -6,8 +7,10 @@ mod db;
 pub mod exit;
 mod model;
 pub mod node;
+pub mod pairing;
 pub mod plan;
 pub mod protocol;
+pub mod roster;
 pub mod step;
 mod types;
 

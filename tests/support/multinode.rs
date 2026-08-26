@@ -45,6 +45,11 @@ use std::process::{Command, Output};
 /// (`forge_core::node`): each node runs its own `forgectl node init`, so its id
 /// is the fingerprint of a key nothing else holds.
 pub struct Node {
+    /// See `root`'s own comment just below on why this carries
+    /// `#[allow(dead_code)]` too: a consumer that identifies its nodes by
+    /// position (`nodes[0]`, `nodes[1]`) rather than by printing which is
+    /// which never reads this back.
+    #[allow(dead_code)]
     pub name: String,
     /// Not every consumer of this fixture reads this field back — `dead_code`
     /// is evaluated per test binary, since each `#[path = "support/multinode.rs"]
@@ -68,9 +73,13 @@ impl Node {
     /// Where `go_away` parks the bare plan repo while this node is "away".
     ///
     /// `#[allow(dead_code)]`, same reasoning as the `root` field above: a
-    /// consumer whose scenarios never take a node offline (`protocol_version_negotiation.rs`,
-    /// which only varies what a peer *announces*, never whether it answers
-    /// at all) never calls `go_away`/`come_back`, so never calls this either.
+    /// consumer whose scenarios never take a node offline never calls
+    /// `go_away`/`come_back`, so never calls this either —
+    /// `protocol_version_negotiation.rs` only varies what a peer
+    /// *announces*, never whether it answers at all, and pairing/roster sync
+    /// does not touch liveness either. Each is its own compiland via
+    /// `#[path = "support/multinode.rs"]`, so "the only caller" is
+    /// per-consumer, not global.
     #[allow(dead_code)]
     fn unreachable_marker(&self) -> PathBuf {
         let mut name = self.plan_bare().into_os_string();
@@ -95,6 +104,37 @@ impl Node {
             .env("FORGECTL_NODE_KEY_PATH", &self.key_path)
             .output()
             .expect("the forgectl binary must be runnable")
+    }
+
+    /// [`Node::forgectl`], backgrounded — for `node pair`, which blocks
+    /// accepting connections until its TTL or a successful coded claim.
+    /// stdout/stderr are piped so a caller can read the printed address and
+    /// code off the child's stdout before it exits.
+    #[allow(dead_code)]
+    pub fn forgectl_spawn(&self, args: &[&str]) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_forgectl"))
+            .current_dir(&self.code_dir)
+            .arg("--db")
+            .arg(&self.plan_store)
+            .args(args)
+            .env_remove("FORGECTL_CAPS")
+            .env_remove("FORGECTL_AGENT")
+            .env_remove("FORGECTL_TRUNK")
+            .env_remove("FORGECTL_DB")
+            .env("FORGECTL_NODE_KEY_PATH", &self.key_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the forgectl binary must be runnable")
+    }
+
+    /// A throwaway `authorized_keys` path under this node's own scratch
+    /// root — never `~/.ssh/authorized_keys` (see `--authorized-keys`'s own
+    /// doc comment in `src/lib.rs` for why that file has no default).
+    #[allow(dead_code)]
+    pub fn authorized_keys_path(&self) -> PathBuf {
+        self.root.join("authorized_keys")
     }
 
     /// Pull `peer`'s plan branch into this node's own checkout over a
@@ -166,7 +206,7 @@ impl Node {
     /// block, and the rename itself is a single syscall rather than a sleep.
     ///
     /// `#[allow(dead_code)]`: see [`Node::unreachable_marker`] for which
-    /// consumer skips this.
+    /// consumers skip this.
     #[allow(dead_code)]
     pub fn go_away(&self) {
         let bare = self.plan_bare();

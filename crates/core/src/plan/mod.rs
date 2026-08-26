@@ -145,7 +145,7 @@
 //! refusal a re-run fixes — and the lock is what makes reaching it rare.
 
 pub mod git;
-mod lock;
+pub(crate) mod lock;
 pub mod paths;
 pub mod schema;
 pub mod sidecar;
@@ -346,7 +346,7 @@ pub fn bootstrap(store: &Path) -> Result<Bootstrapped, String> {
 /// checkout do not; the bare repo's `HEAD` is the other half of the pair. The
 /// no-subprocess part is load-bearing: an empty change set — every `sync`
 /// arm's whole product — must reach neither git nor this check.
-fn is_live_checkout(store: &Path) -> bool {
+pub(crate) fn is_live_checkout(store: &Path) -> bool {
     store.join(".git").is_file() && paths::bare_dir(store).join("HEAD").is_file()
 }
 
