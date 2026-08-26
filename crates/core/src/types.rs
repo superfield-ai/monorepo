@@ -724,20 +724,27 @@ pub struct FlowExecution {
 
 // --- Sandbox types ---
 
-/// How agents are confined while they work.
+/// How agents are confined while they work — and, since `ci-runs-unconfined`,
+/// the same struct a CI command is confined by (`run_ci` and `fctl ci-exec`
+/// each build one from resolved configuration; see
+/// `forge_sandbox::docker_argv`).
 ///
 /// A working directory says where an agent *starts*; it has a shell and can
 /// write anywhere it has permission to. Confinement has to come from the OS, so
 /// the vendor runs inside a container.
 ///
-/// Docker is the only mechanism, deliberately. This project already runs CI
-/// commands in containers, so it is the convention here, and one mechanism
-/// that is actually exercised beats several that are not.
+/// Docker is the only mechanism, deliberately: one mechanism that is actually
+/// exercised, by both callers, beats several that are not. See
+/// `docs/technical/universal-isolation.md`, "one policy, one implementation."
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxConfig {
-    /// Image the agent runs in. It must contain the agent CLI — a
-    /// host-installed binary will not run inside a stock image. Empty means no
-    /// sandbox is configured.
+    /// Image the confined process runs in. It must contain whatever the
+    /// command needs — an agent image needs the agent CLI, a CI image needs
+    /// the project's toolchain — since a host-installed binary will not run
+    /// inside a stock image. Empty means no sandbox is configured. A value
+    /// prefixed `dockerfile:<path>` names a Dockerfile for
+    /// `forge_sandbox::docker_argv` to build rather than an image reference
+    /// to pull; see `forge_sandbox::resolve_image`.
     pub image: String,
     /// Extra flags for `docker run`, inserted before the image. An escape
     /// hatch for anything the fields below do not cover; a flag named here

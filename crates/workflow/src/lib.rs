@@ -79,7 +79,11 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
             "{}: branch '{}' does not exist{}{}",
             feature_id,
             branch,
-            if cleared { "; cleared the stale branch pointer" } else { "" },
+            if cleared {
+                "; cleared the stale branch pointer"
+            } else {
+                ""
+            },
             if changed {
                 format!(" status: {} -> {}", old_status, f.status)
             } else {
@@ -168,6 +172,29 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
 
+    // Both checked before a worktree exists or a log is opened, same as the
+    // guard above: a refused run must cost the caller nothing, and there is
+    // no unconfined fallback for either failure
+    // (`docs/technical/universal-isolation.md`) — a host without Docker, or
+    // one with Docker but no image named anywhere, gets exactly this message
+    // instead of a host-run gate recorded as if it were confined.
+    let image = db.effective_ci_image().to_string();
+    if image.is_empty() {
+        return Err(
+            "no CI image configured: set `sandbox.image` or `ci.image` in .forgectl.yaml (or \
+             ~/.config/forgectl/config.yaml), so run-ci has an image to confine the CI command \
+             in \u{2014} there is no unconfined fallback"
+                .to_string(),
+        );
+    }
+    forge_sandbox::refuse_without_docker()?;
+    let sandbox = forge_core::SandboxConfig {
+        image,
+        env: db.ci_env_names().to_vec(),
+        docker_args: db.ci_docker_args().to_vec(),
+        ..Default::default()
+    };
+
     // Taken once, before anything runs, and never taken again: it is the
     // partition this whole run is filed under, so a run that crosses midnight
     // stays in the directory it started in. The guards above have already
@@ -203,12 +230,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // the gate silently never ran.
     let worktree = forge_git::git_worktree_for_branch(&branch);
     let ci = match &worktree {
-        Some(dir) => forge_ci::run_ci_script_in(&ci_command, Some(dir)),
+        Some(dir) => forge_ci::run_ci_script_in(&ci_command, Some(dir), Some(&sandbox)),
         None => {
             if !forge_git::git_checkout(&branch) {
                 return Err(format!("failed to checkout {}", branch));
             }
-            let ci = forge_ci::run_ci_script(&ci_command);
+            let ci = forge_ci::run_ci_script(&ci_command, Some(&sandbox));
             let _ = forge_git::git_checkout(&trunk);
             ci
         }
@@ -535,10 +562,21 @@ mod tests {
     /// tests set. `Database::ci_command` is still consulted underneath, but it
     /// is the deprecated copy nothing writes any more, and a test that went on
     /// setting it would be exercising the path being retired.
+    /// This host is documented to have Docker (`ci-runs-unconfined`'s test
+    /// plan asks for real integration tests, not stubs), and `alpine:3` is
+    /// small and already local wherever this suite has run before — so every
+    /// `run_ci` test below runs a real, confined container rather than a
+    /// mocked one.
+    const TEST_CI_IMAGE: &str = "alpine:3";
+
     fn set_ci_command(db: &mut Database, command: &str) {
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: command.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
             ..Default::default()
@@ -603,6 +641,51 @@ mod tests {
             msg
         );
         assert!(db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Test-plan item 1, and the regression this whole feature exists to make
+    /// structurally impossible: a `sync-all`/`run_ci` with `FORGECTL_AGENT` set
+    /// in the caller's shell and one without return the same ci verdict for the
+    /// same commit.
+    ///
+    /// Before confinement the command ran on the host and inherited the
+    /// caller's whole environment (`AGENTS.md`'s gate warning names this exact
+    /// variable), so a `ci_command` that reads it — this repository's own
+    /// `cargo test --workspace` gate is two such tests away from being one —
+    /// saw a different value depending on who called it. Guarded by
+    /// `lock_cwd()`, the same mutex every other `cwd`-mutating test in this
+    /// module takes, so mutating the process's own `FORGECTL_AGENT` here cannot
+    /// race a concurrently running test in this binary.
+    #[test]
+    fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-env-parity-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        // Green only if the container never saw the variable — the "same
+        // command, two verdicts" bug in one line.
+        set_ci_command(&mut db, "test -z \"$FORGECTL_AGENT\"");
+
+        // SAFETY (of the test, not the language): serialized with every other
+        // test in this module via `_guard`, so no other test observes this
+        // process's environment while it is set.
+        std::env::set_var("FORGECTL_AGENT", "ultracode-wave-x");
+        let with_agent = run_ci(&mut db, "x").unwrap();
+        std::env::remove_var("FORGECTL_AGENT");
+        let without_agent = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            with_agent.contains("ci=PASS"),
+            "FORGECTL_AGENT in the caller's shell leaked into the confined command: {}",
+            with_agent
+        );
+        assert!(without_agent.contains("ci=PASS"), "got: {}", without_agent);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -804,10 +887,17 @@ mod tests {
         let msg = sync_branch(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
-        assert_eq!(db.features["x"].branch_sha, None, "the pointer is stale, not history");
+        assert_eq!(
+            db.features["x"].branch_sha, None,
+            "the pointer is stale, not history"
+        );
         assert!(!db.features["x"].draft);
         assert_eq!(db.features["x"].status, FeatureStatus::Specced);
-        assert!(msg.contains("cleared the stale branch pointer"), "got: {}", msg);
+        assert!(
+            msg.contains("cleared the stale branch pointer"),
+            "got: {}",
+            msg
+        );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -835,6 +925,154 @@ mod tests {
             out
         );
         assert!(!db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Test-plan item 2: a `ci_command` that tries to reach the plan store, the
+    /// host state dir, or a sibling worktree cannot — the container gets one
+    /// bind mount, the worktree the branch was checked out into, and nothing
+    /// else (criterion 4).
+    ///
+    /// Two-phase per path, the way the rest of this feature's tests are: the
+    /// same `ls` finds the file when it is run unconfined (proving the marker
+    /// really is there, at the path the command is looking for) and fails to
+    /// find it once `run_ci` confines the command — so the failure demonstrates
+    /// containment rather than a typo in the test.
+    #[test]
+    fn a_ci_command_cannot_reach_the_plan_store_the_state_dir_or_a_sibling_worktree() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-confinement-boundary-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        // A second worktree, sibling to the one `feature/x` runs in — the
+        // repository's other branches, criterion 4's third named thing.
+        sh(
+            &repo,
+            "git worktree add -q ../wt-sibling -b feature/sibling main",
+        );
+        std::fs::write(repo.join("../wt-sibling/sibling-marker.txt"), "x").unwrap();
+
+        // A plan store and a state dir, both outside the worktree.
+        let store = repo.parent().unwrap().join("repo.plan");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("plan-marker.txt"), "x").unwrap();
+        let state = repo.parent().unwrap().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("state-marker.txt"), "x").unwrap();
+
+        for (label, path) in [
+            ("the plan store", store.join("plan-marker.txt")),
+            ("the state dir", state.join("state-marker.txt")),
+            (
+                "a sibling worktree",
+                repo.parent().unwrap().join("wt-sibling/sibling-marker.txt"),
+            ),
+        ] {
+            // Unconfined: the marker really is there, at exactly this path —
+            // otherwise a failure below would prove nothing.
+            assert!(
+                path.is_file(),
+                "{} marker missing on the host: {:?}",
+                label,
+                path
+            );
+
+            let mut db = Database::new();
+            db.add_feature(feature("x", "feature/x"));
+            set_ci_command(&mut db, &format!("test -f {}", path.display()));
+            let msg = run_ci(&mut db, "x").unwrap();
+            assert!(
+                !msg.contains("ci=PASS"),
+                "a confined command could see {}: {}",
+                label,
+                msg
+            );
+        }
+
+        std::env::set_current_dir(&previous).unwrap();
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Test-plan item 3: a `ci_command` that runs a binary the image does not
+    /// contain fails, rather than finding the host's copy. `cargo` is on this
+    /// host (it is building this very workspace) and not in `alpine:3`, which
+    /// ships no toolchain at all — so this is real evidence of containment,
+    /// not a command chosen to fail on general principle.
+    #[test]
+    fn a_ci_command_cannot_find_a_binary_the_image_does_not_contain() {
+        let _guard = lock_cwd();
+        assert!(
+            std::process::Command::new("cargo")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false),
+            "this test host is documented to have cargo; if this fails, the assertion below \
+             proves nothing"
+        );
+
+        let repo = repo_with_worktree("forge-workflow-missing-binary-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        set_ci_command(&mut db, "cargo --version");
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            !msg.contains("ci=PASS"),
+            "the confined command found a `cargo` it should not have: {}",
+            msg
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The cache-mount escape hatch (`ci.docker_args`,
+    /// `docs/technical/universal-isolation.md`'s "a cache mount is not
+    /// optional ergonomics") is a real, working path to a bind mount
+    /// `docker_argv` does not build by default — proved by mounting a host
+    /// directory the default confinement (proved absent above and in
+    /// `a_ci_command_cannot_reach_the_plan_store_the_state_dir_or_a_sibling_worktree`)
+    /// could not otherwise reach, and reading a marker back out of it.
+    #[test]
+    fn ci_docker_args_can_mount_an_extra_host_directory() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-docker-args-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let cache = repo.parent().unwrap().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("cache-marker.txt"), "x").unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: "test -f /cache/cache-marker.txt".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ci_docker_args: forge_core::config::Resolved {
+                value: vec!["-v".to_string(), format!("{}:/cache", cache.display())],
+                layer: forge_core::config::Layer::Project,
+            },
+            ..Default::default()
+        });
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(msg.contains("ci=PASS"), "got: {}", msg);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
@@ -872,6 +1110,10 @@ mod tests {
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: "true".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
             state_dir: forge_core::config::Resolved {
@@ -928,6 +1170,10 @@ mod tests {
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: "echo 'first line'; echo 'second line'; echo oops >&2".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
             // Absolute, so nothing here depends on the directory the test
@@ -1010,6 +1256,25 @@ mod tests {
         enforced
     }
 
+    /// Recursively find the first `*.jsonl` file under `dir`, or `None` if the
+    /// tree does not exist yet or holds none. Used to catch a run's log file
+    /// the moment `RunLog::open` creates it, without knowing its name (the run
+    /// id) ahead of time.
+    fn find_jsonl(dir: &Path) -> Option<PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_jsonl(&path) {
+                    return Some(found);
+                }
+            } else if path.extension().is_some_and(|e| e == "jsonl") {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     /// A log the run could not finish writing is named as incomplete rather
     /// than reported as though it were whole.
     ///
@@ -1017,6 +1282,18 @@ mod tests {
     /// verdict, so a disk that filled up half way through has to show up in the
     /// message. Still not fatal: the gate's answer matters more than the record
     /// of it.
+    ///
+    /// Before `ci-runs-unconfined` this sabotaged the log from *inside* the CI
+    /// command (`chmod -w` on the log path, run as the command itself) — which
+    /// depended on the command being able to reach a path outside its own
+    /// worktree. Confinement makes that reach structurally impossible (the
+    /// same property test-plan item 2 checks directly), so the run-log write
+    /// itself is now sabotaged from the host, racing a background thread
+    /// against `run_ci`: the log file is created (empty), on the host, before
+    /// the confined command is even spawned, so the racer only has to win
+    /// against however long the confined command then runs for — not against
+    /// any part of Docker's own startup. The CI command below is a `sleep`
+    /// long enough that the race is not close in practice.
     #[test]
     fn a_log_that_could_not_be_finished_is_reported_as_incomplete() {
         // Root writes through a mode that forbids it, which would make this
@@ -1032,12 +1309,21 @@ mod tests {
 
         let mut db = Database::new();
         db.add_feature(feature("x", "feature/x"));
-        // The CI command takes the log away from underneath the run, which is
-        // the one deterministic way to fail a write that has already opened.
-        // `run_ci` writes the captured output only after the command returns.
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
-                value: format!("chmod -w {}/repo/logs/ci/*/*/*/*.jsonl", state.display()),
+                // The log file is created on the host before this command is
+                // even spawned (see the doc comment above), so the racer only
+                // has to notice the file and make it read-only before this
+                // `sleep` returns and `run_ci` tries to append. Finding an
+                // already-created file is a tight, no-sleep poll loop below —
+                // typically sub-millisecond — so five whole seconds is a wide
+                // margin even under a busy host, at a small fixed cost to
+                // this test's runtime.
+                value: "sleep 5".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
             state_dir: forge_core::config::Resolved {
@@ -1047,8 +1333,33 @@ mod tests {
             ..Default::default()
         });
 
+        let log_root = state.join("repo").join("logs").join("ci");
+        let racer = {
+            let log_root = log_root.clone();
+            std::thread::spawn(move || {
+                // Finding the file (created eagerly, on the host, before the
+                // command is spawned) never needs to wait on Docker at all,
+                // so this deadline is generous for the unrelated case of a
+                // loaded host being slow to schedule this thread at all — not
+                // for the sabotage race itself, which the CI command's
+                // `sleep` duration above is what actually guards.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if let Some(path) = find_jsonl(&log_root) {
+                        let mut mode = std::fs::metadata(&path).unwrap().permissions();
+                        mode.set_readonly(true);
+                        let _ = std::fs::set_permissions(&path, mode);
+                        return true;
+                    }
+                    std::thread::yield_now();
+                }
+                false
+            })
+        };
+
         let msg = run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
+        assert!(racer.join().unwrap(), "the racer never found a log file");
 
         assert!(
             msg.contains("incomplete: cannot append to"),
@@ -1104,6 +1415,48 @@ mod tests {
             !report.every_gate_ran(),
             "and the caller must be able to see it without reading prose: {:?}",
             msgs
+        );
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Test-plan item 4's other half, and item 5's "no gate is recorded": a
+    /// `ci_command` with no image anywhere to resolve is refused by name,
+    /// before a worktree exists or a log is opened — not run on the host as if
+    /// that were confined.
+    #[test]
+    fn run_ci_refuses_by_name_when_no_image_is_configured_anywhere() {
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-no-image-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        // `ci_command` configured, deliberately no `sandbox.image`/`ci.image`:
+        // the point is the image check, not the command check above it.
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: "true".to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ..Default::default()
+        });
+
+        let err = run_ci(&mut db, "x").unwrap_err();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(err.contains("sandbox.image"), "{}", err);
+        assert!(err.contains("ci.image"), "{}", err);
+        assert!(
+            err.contains("no unconfined fallback"),
+            "the refusal must say there is no fallback: {}",
+            err
+        );
+        assert!(!db.features["x"].ci_checks_green);
+        assert!(
+            db.features["x"].ci_run_id.is_none(),
+            "a refusal must not stamp a run id, since no run happened"
         );
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());

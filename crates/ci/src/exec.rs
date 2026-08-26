@@ -13,21 +13,33 @@
 //!   put the worktree back. It reads no plan and takes no `--db`, so a machine
 //!   with none of this repository's state can be dispatched to over ssh.
 //!
-//! ## Where confinement goes
+//! ## Where confinement happens
 //!
-//! `image` is carried from the caller into the run log and nowhere else today:
-//! the step's commands are spawned on the host by [`run_commands`], via
-//! `forge_git::run_in("sh", ["-c", command], dir)`. That single call is the
-//! container boundary — wrapping it is what `ci-runs-unconfined` is for, and it
-//! is the only place in this file that runs anything a step author wrote. The
-//! other processes this module starts are all `git` (`make_worktree`,
-//! `remove_worktree`), which are the node's own, run outside whatever the step
-//! is confined in and deliberately so: the worktree has to exist before the
-//! container that mounts it.
+//! [`run_commands`] is the only place in this file that runs anything a step
+//! author wrote, and its `sandbox` parameter is the whole of
+//! `ci-runs-unconfined`: `Some(cfg)` wraps `sh -c <command>` in
+//! `forge_sandbox::confine` before spawning it, `None` runs it on the host as
+//! before. There is no third option and no fallback between them — a caller
+//! that means to run a CI gate resolves an image and refuses (by calling
+//! [`forge_sandbox::refuse_without_docker`] and checking the image is
+//! non-empty) *before* reaching this function, never after, so a refusal
+//! never leaves a worktree made or a log opened behind it. [`ci_exec`] does
+//! exactly that refusal for its caller, `fctl ci-exec`; `forge_workflow::run_ci`
+//! does the same for `sync-all`/`run-ci`. A `None` here is reserved for a
+//! `run:` step that named no image at all — [`RunExecutor::execute_supported`]
+//! reads that straight off [`StepRequest::image`], which is also how a bare
+//! flow `run:` step (not a CI gate) keeps running unconfined exactly as it did
+//! before this feature.
+//!
+//! The other processes this module starts are all `git`
+//! (`make_worktree`/`remove_worktree`), which are the node's own, run outside
+//! whatever the step is confined in and deliberately so: the worktree has to
+//! exist before the container that mounts it.
 
 use std::path::{Path, PathBuf};
 
 use forge_core::step::{StepExecutor, StepRequest};
+use forge_core::SandboxConfig;
 use forge_core::{FlowStep, StepConclusion, StepKind, StepOutcome};
 
 /// How much of a run step's captured output survives into its outcome.
@@ -154,11 +166,23 @@ pub mod spawned {
 /// flow step, and there each command only runs because the one before it
 /// passed. Output accumulates across commands so a failure is readable
 /// together with whatever set it up.
-pub fn run_commands(commands: &[String], dir: Option<&Path>) -> RunOutput {
+///
+/// `sandbox` decides whether a command reaches the host directly or a
+/// container — see "Where confinement happens" above. It is never resolved or
+/// refused *in* this function: by the time a caller passes `Some(cfg)`, the
+/// image is already known non-empty and Docker is already known to answer,
+/// because [`ci_exec`] and `forge_workflow::run_ci` check both before a
+/// worktree exists or a log is opened. This function's job is narrower —
+/// build the argv and run it — precisely so it has no fallback branch of its
+/// own to get wrong.
+pub fn run_commands(
+    commands: &[String],
+    dir: Option<&Path>,
+    sandbox: Option<&SandboxConfig>,
+) -> RunOutput {
     let started = now_secs();
     let mut stdout = String::new();
     let mut stderr = String::new();
-    let dir = dir.and_then(|d| d.to_str());
 
     if commands.is_empty() {
         return RunOutput {
@@ -176,7 +200,10 @@ pub fn run_commands(commands: &[String], dir: Option<&Path>) -> RunOutput {
         // container wrapper belongs.
         #[cfg(test)]
         spawned::note(command);
-        let result = forge_git::run_in("sh", &["-c", command], dir);
+        let result = match sandbox {
+            Some(cfg) => run_confined(cfg, dir, command),
+            None => forge_git::run_in("sh", &["-c", command], dir.and_then(|d| d.to_str())),
+        };
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
         if !result.exit_ok {
@@ -201,6 +228,49 @@ pub fn run_commands(commands: &[String], dir: Option<&Path>) -> RunOutput {
     }
 }
 
+/// Run one `sh -c <command>` inside `cfg`'s container, mounting exactly `dir`
+/// (or the process's own working directory when `dir` is `None`) read-write
+/// at the same absolute path — the one bind mount criterion 4 asks for: no
+/// plan store, no host state dir, no sibling worktree, because none of them
+/// is in `volumes`.
+fn run_confined(cfg: &SandboxConfig, dir: Option<&Path>, command: &str) -> forge_git::CmdResult {
+    let workdir = match dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+    {
+        Some(w) => w,
+        None => {
+            return forge_git::CmdResult {
+                exit_ok: false,
+                stdout: String::new(),
+                stderr: "cannot confine a command with no working directory to mount".to_string(),
+                code: None,
+            }
+        }
+    };
+    let workdir_str = workdir.display().to_string();
+    let volumes = vec![format!("{}:{}", workdir_str, workdir_str)];
+    let args = vec!["-c".to_string(), command.to_string()];
+    match forge_sandbox::confine(cfg, &workdir, &volumes, "sh", &args) {
+        Ok((program, argv)) => {
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            forge_git::run_in(&program, &argv_refs, None)
+        }
+        // Defensive: real callers resolve the image and check Docker before
+        // ever passing `Some(cfg)`, so this is not the refusal path a bare
+        // host without Docker takes (that refusal happens above this
+        // function and never reaches here at all). It exists so a config
+        // built by hand with an empty image fails loudly rather than as
+        // `docker run ... "" {cmd}`.
+        Err(why) => forge_git::CmdResult {
+            exit_ok: false,
+            stdout: String::new(),
+            stderr: why,
+            code: None,
+        },
+    }
+}
+
 /// `forgectl`'s step executor: deterministic steps only.
 pub struct RunExecutor;
 
@@ -222,7 +292,19 @@ impl StepExecutor for RunExecutor {
     }
 
     fn execute_supported(&self, request: &StepRequest<'_>) -> Result<StepOutcome, String> {
-        Ok(self.run_full(request.step, request.dir).outcome())
+        // `request.image` is the field `ci-exec` has carried since before this
+        // feature existed, specified for exactly this ("the confinement
+        // feature will wrap the spawn in") and consumed by nothing until now.
+        // A bare `run:` step in a flow that named no image keeps running
+        // unconfined, exactly as it did before — this only changes behaviour
+        // for a caller that opted in by naming one.
+        let sandbox = request.image.map(|image| SandboxConfig {
+            image: image.to_string(),
+            ..SandboxConfig::default()
+        });
+        Ok(self
+            .run_full(request.step, request.dir, sandbox.as_ref())
+            .outcome())
     }
 }
 
@@ -233,9 +315,15 @@ impl RunExecutor {
     /// The two callers want different halves of the same run: a flow wants the
     /// bounded outcome object, and `run_ci` wants the whole of stdout to write
     /// into its log. Both go through here so there is one place a run step is
-    /// executed.
-    pub fn run_full(&self, step: &FlowStep, dir: Option<&Path>) -> RunOutput {
-        run_commands(&step.run, dir)
+    /// executed. `sandbox` is [`run_commands`]'s parameter of the same name,
+    /// unchanged.
+    pub fn run_full(
+        &self,
+        step: &FlowStep,
+        dir: Option<&Path>,
+        sandbox: Option<&SandboxConfig>,
+    ) -> RunOutput {
+        run_commands(&step.run, dir, sandbox)
     }
 }
 
@@ -371,6 +459,30 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     if !executor.supports(kind) {
         return Err(executor.refusal(kind));
     }
+    // Same reasoning, for the same guard order: an unconfined CI run is not a
+    // cheaper failure than a refused one, so this is checked before a slot, a
+    // worktree or a log exists too. `ci-exec` is deliberately stateless and
+    // holds no configuration to fall back to (`CiExec` takes every path and
+    // setting explicitly — see the struct doc above) — `--image` is the only
+    // source (`grep -n 'args.image' src/lib.rs`: passed straight through, no
+    // `effective_ci_image` in between), unlike `forge_workflow::run_ci`,
+    // which does fall back to `sandbox.image` because it holds a resolved
+    // `Config`.
+    let image = match request.image.filter(|i| !i.is_empty()) {
+        Some(image) => image,
+        None => {
+            return Err(
+                "ci-exec has no image to confine the step in \u{2014} pass --image (see \
+                 docs/technical/universal-isolation.md: there is no unconfined fallback)"
+                    .to_string(),
+            )
+        }
+    };
+    forge_sandbox::refuse_without_docker()?;
+    let sandbox = SandboxConfig {
+        image: image.to_string(),
+        ..SandboxConfig::default()
+    };
 
     let repo = request
         .repo
@@ -409,7 +521,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             Err(why) => (None, Some(format!("log unwritten: {}", why))),
         };
 
-    let output = executor.run_full(request.step, Some(&worktree));
+    let output = executor.run_full(request.step, Some(&worktree), Some(&sandbox));
     let ended = now_secs();
 
     let mut log_note = log_note;
@@ -651,14 +763,14 @@ mod tests {
     /// object — the copy that travels into a later prompt — is cut.
     #[test]
     fn a_run_outcome_carries_exit_code_success_and_bounded_output() {
-        let ok = run_commands(&["echo hello".to_string()], None);
+        let ok = run_commands(&["echo hello".to_string()], None, None);
         assert!(ok.success);
         assert_eq!(ok.exit_code, Some(0));
         assert!(ok.stdout.contains("hello"), "{:?}", ok.stdout);
         assert_eq!(ok.value()["success"], serde_json::json!(true));
         assert_eq!(ok.value()["exit_code"], serde_json::json!(0));
 
-        let bad = run_commands(&["exit 3".to_string()], None);
+        let bad = run_commands(&["exit 3".to_string()], None, None);
         assert!(!bad.success);
         assert_eq!(bad.exit_code, Some(3));
         assert_eq!(bad.value()["exit_code"], serde_json::json!(3));
@@ -666,6 +778,7 @@ mod tests {
 
         let big = run_commands(
             &[format!("printf 'x%.0s' $(seq 1 {})", RUN_OUTPUT_LIMIT * 2)],
+            None,
             None,
         );
         assert!(big.success, "{:?}", big.stderr);
@@ -694,6 +807,7 @@ mod tests {
                 "touch three".to_string(),
             ],
             Some(&dir),
+            None,
         );
         assert!(!output.success);
         assert_eq!(output.exit_code, Some(7));
@@ -711,6 +825,7 @@ mod tests {
                 "echo second >> order".to_string(),
             ],
             Some(&dir),
+            None,
         );
         assert!(output.success, "{:?}", output.stderr);
         assert_eq!(
@@ -790,7 +905,7 @@ mod tests {
             repo: &repo.dir,
             sha,
             step,
-            image: Some("ghcr.io/example/ci:1"),
+            image: Some(TEST_IMAGE),
             log_root: &roots.0,
             work_root: &roots.1,
             slot_dir: &roots.2,
@@ -798,6 +913,12 @@ mod tests {
             now: 1_700_000_000,
         }
     }
+
+    /// This host is documented to have Docker (the test plan asks for real
+    /// integration tests, not stubs) and `alpine:3` is small and already
+    /// local wherever this suite has run before, so `ci_exec`'s tests confine
+    /// their steps in a real container rather than a mocked one.
+    const TEST_IMAGE: &str = "alpine:3";
 
     fn roots(repo: &Repo) -> (PathBuf, PathBuf, PathBuf) {
         let base = repo.scratch_root();
@@ -847,11 +968,7 @@ mod tests {
         assert!(text.contains("\"kind\":\"run_start\""), "{}", text);
         assert!(text.contains("\"kind\":\"run_end\""), "{}", text);
         assert!(text.contains(&head), "the log names the sha: {}", text);
-        assert!(
-            text.contains("ghcr.io/example/ci:1"),
-            "the image is recorded: {}",
-            text
-        );
+        assert!(text.contains(TEST_IMAGE), "the image is recorded: {}", text);
 
         // A failing step is a conclusion, not an error.
         let bad = run_step("gates", &["exit 5"]);
