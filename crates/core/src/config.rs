@@ -448,6 +448,18 @@ pub struct NodeSection {
     /// Human alias for this node — `vm-b`. An alias, never the id.
     #[serde(default)]
     pub label: String,
+    /// Capability labels this node announces via `peer-status`
+    /// (`forge_core::protocol::announce_labels`), matched against a flow
+    /// step's `runs-on:` (`docs/technical/statemachine-dsl-unification.md`
+    /// §3). Unlike `label`, which is a display alias, these are read back by
+    /// something: the scheduler's `runs-on:` match.
+    ///
+    /// No environment-variable layer, on purpose — see [`Env`]'s doc comment
+    /// on why the other list-valued keys have none: a comma-joined list in
+    /// an environment variable is an escaping convention nobody has asked
+    /// for, and this key does not get to be the first exception.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// Where credentials come from, as pointers.
@@ -584,7 +596,7 @@ const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
             "retention_days",
         ],
     ),
-    ("node", &["key_path", "label"]),
+    ("node", &["key_path", "label", "labels"]),
     ("sandbox", &["image"]),
 ];
 
@@ -1191,6 +1203,9 @@ pub struct Config {
     // Global-sourced.
     pub node_key_path: Resolved<PathBuf>,
     pub node_label: Resolved<String>,
+    /// Capability labels this node announces via `peer-status`, matched
+    /// against a scheduled flow step's `runs-on:`. See [`NodeSection::labels`].
+    pub node_labels: Resolved<Vec<String>>,
     pub agent_name: Resolved<String>,
     pub state_dir: Resolved<PathBuf>,
     pub credential_env: Resolved<Vec<String>>,
@@ -1241,6 +1256,7 @@ impl Default for Config {
             sandbox_image: Resolved::default_of(String::new()),
             node_key_path: Resolved::default_of(PathBuf::from(".forgectl.node.key")),
             node_label: Resolved::default_of(String::new()),
+            node_labels: Resolved::default_of(Vec::new()),
             agent_name: Resolved::default_of(String::new()),
             state_dir: Resolved::default_of(PathBuf::from(".forgectl.state")),
             credential_env: Resolved::default_of(Vec::new()),
@@ -1424,6 +1440,7 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
         Layer::Global,
     );
     set_str(&mut config.node_label, &global.node.label, Layer::Global);
+    set_list(&mut config.node_labels, &global.node.labels, Layer::Global);
     set_str(&mut config.agent_name, &global.agent_name, Layer::Global);
     set_str(
         &mut config.cluster_secret_env,
@@ -1782,6 +1799,7 @@ mod tests {
             node: NodeSection {
                 key_path: "/home/l/.config/forgectl/node.key".to_string(),
                 label: "vm-b".to_string(),
+                labels: vec!["gpu".to_string(), "linux".to_string()],
             },
             agent_name: "lucas".to_string(),
             state_dir: "/var/lib/forgectl".to_string(),
@@ -1927,6 +1945,39 @@ mod tests {
         .unwrap();
         assert!(set.ci_require_test_evidence.value);
         assert_eq!(set.ci_require_test_evidence.layer, Layer::Project);
+    }
+
+    /// `node.labels` resolves from the global file, the same layer
+    /// `node.label` uses — unset is empty at `Layer::Default`, set is exactly
+    /// what the file declared, at `Layer::Global`. This is the set
+    /// `runs-on:` is matched against once a step's `peer-status` reads it
+    /// back (`forge_core::protocol::announce_labels`).
+    #[test]
+    fn node_labels_resolves_from_the_global_file() {
+        let unset = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert!(unset.node_labels.value.is_empty());
+        assert_eq!(unset.node_labels.layer, Layer::Default);
+
+        let global = GlobalConfig {
+            node: NodeSection {
+                labels: vec!["gpu".to_string(), "linux".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let set = resolve(
+            &Overrides::default(),
+            &Env::default(),
+            None,
+            Some(&global),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            set.node_labels.value,
+            vec!["gpu".to_string(), "linux".to_string()]
+        );
+        assert_eq!(set.node_labels.layer, Layer::Global);
     }
 
     /// The flag layer's position, pinned on the one key that has a flag.

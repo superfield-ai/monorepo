@@ -135,6 +135,47 @@ pub fn read_announced(store: &Path, node_id: &str) -> Option<u32> {
         .ok()
 }
 
+/// `refs/forge/<node_id>/labels` — the capability labels a node reports via
+/// `peer-status` (`config::NodeSection::labels`), matched against a scheduled
+/// flow step's `runs-on:` (`docs/technical/statemachine-dsl-unification.md`
+/// §3). Same per-node-namespace shape as [`announce_ref`], on purpose: this
+/// is the same reporting mechanism carrying a second fact, not a second
+/// mechanism — the handoff for `scheduled-mode-dag` is explicit that a
+/// second capability-reporting channel would be exactly the kind of drift
+/// this codebase has already paid for once (§8, "Consolidation").
+pub fn labels_announce_ref(node_id: &str) -> String {
+    format!("{FORGE_REF_ROOT}/{node_id}/labels")
+}
+
+/// Stamp `labels` (this node's own resolved `node.labels`) into `store` under
+/// `node_id`'s own namespace, the same call [`announce`] makes for the
+/// protocol version, just against [`labels_announce_ref`] and comma-joined
+/// rather than a bare integer. Empty `labels` still writes an empty blob
+/// rather than skipping the write, so a node that has announced zero labels
+/// is distinguishable from one that has never run `peer-status` at all (see
+/// [`read_announced_labels`]).
+pub fn announce_labels(store: &Path, node_id: &str, labels: &[String]) -> Result<(), String> {
+    plan_git::write_ref_blob(store, &labels_announce_ref(node_id), &labels.join(","))
+}
+
+/// Read back whatever `node_id` last announced in `store` — empty for a peer
+/// that has never run `peer-status` (the ref is simply absent) or that has
+/// announced no labels, which [`announce_labels`] leaves indistinguishable on
+/// purpose: either way, this node satisfies no `runs-on:` requirement.
+/// A blank entry from a stray trailing comma is dropped rather than kept as
+/// `""`, for the same leniency [`read_announced`] gives a garbled version
+/// blob: this feature has no format-version story of its own to fall back to.
+pub fn read_announced_labels(store: &Path, node_id: &str) -> Vec<String> {
+    plan_git::read_ref_blob(store, &labels_announce_ref(node_id))
+        .map(|blob| {
+            blob.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +295,50 @@ mod tests {
         plan_git::write_ref_blob(&store, &announce_ref("alice"), "not-a-number")
             .expect("writing the ref directly must succeed");
         assert_eq!(read_announced(&store, "alice"), None);
+    }
+
+    // --- Labels: the same ref mechanism, carrying a `runs-on:` fact instead ---
+
+    #[test]
+    fn a_node_that_never_announced_labels_reads_back_empty() {
+        let store = scratch("labels-no-announce");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        assert!(read_announced_labels(&store, "some-node").is_empty());
+    }
+
+    #[test]
+    fn announcing_and_reading_back_round_trips_the_labels() {
+        let store = scratch("labels-round-trip");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        let labels = vec!["gpu".to_string(), "linux".to_string()];
+        announce_labels(&store, "alice", &labels).expect("announce_labels must succeed");
+        assert_eq!(read_announced_labels(&store, "alice"), labels);
+        // A different node's namespace is untouched, same as the version ref.
+        assert!(read_announced_labels(&store, "bob").is_empty());
+    }
+
+    #[test]
+    fn announcing_zero_labels_is_distinct_from_never_announcing() {
+        let store = scratch("labels-zero");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        announce_labels(&store, "alice", &[]).expect("announce_labels must succeed");
+        // Both read back empty — the point is that the write actually
+        // happened (a real ref exists) rather than that the two cases are
+        // told apart by this function; `read_announced_labels` intentionally
+        // does not distinguish them (see its own doc comment).
+        assert!(read_announced_labels(&store, "alice").is_empty());
+        assert!(plan_git::read_ref_blob(&store, &labels_announce_ref("alice")).is_some());
+    }
+
+    #[test]
+    fn a_blank_entry_from_a_stray_comma_is_dropped() {
+        let store = scratch("labels-stray-comma");
+        crate::plan::bootstrap(&store).expect("bootstrap must succeed");
+        plan_git::write_ref_blob(&store, &labels_announce_ref("alice"), "gpu,,linux,")
+            .expect("writing the ref directly must succeed");
+        assert_eq!(
+            read_announced_labels(&store, "alice"),
+            vec!["gpu".to_string(), "linux".to_string()]
+        );
     }
 }

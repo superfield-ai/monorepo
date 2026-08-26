@@ -6008,6 +6008,12 @@ fn run_node_command(
 /// the compatible range this build accepts from a peer. See
 /// `Commands::PeerStatus`'s doc comment and `forge_core::protocol`'s module
 /// docs for why this is a ref write rather than a network service.
+///
+/// Also announces this node's `node.labels` (`scheduled-mode-dag`'s
+/// `runs-on:` match) in the same call — one report, two facts, the same ref
+/// namespace `announce`/`announce_labels` both write into — rather than a
+/// second command or a second channel for what is still "what this node
+/// is/can do".
 fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
     let key_path = config.node_key_path.value.clone();
     let Some(self_node) = node_id_or_refuse(&key_path) else {
@@ -6022,12 +6028,22 @@ fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
         eprintln!("Error: {why}");
         return CommandOutcome::failed();
     }
+    let labels = config.node_labels.value.clone();
+    if let Err(why) = forge_core::protocol::announce_labels(&store, &self_node, &labels) {
+        eprintln!("Error: {why}");
+        return CommandOutcome::failed();
+    }
     println!("Node id: {self_node}");
     println!(
         "Protocol version: {version} (this build accepts {}-{})",
         forge_core::protocol::MIN_COMPATIBLE_PROTOCOL_VERSION,
         forge_core::protocol::PROTOCOL_VERSION
     );
+    if labels.is_empty() {
+        println!("Labels: (none) \u{2014} set node.labels in the global config so a runs-on: step can be matched to this node");
+    } else {
+        println!("Labels: {}", labels.join(", "));
+    }
     CommandOutcome::ok()
 }
 

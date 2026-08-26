@@ -1197,6 +1197,8 @@ mod tests {
             output: Some("verdict".to_string()),
             if_condition: None,
             run: Vec::new(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }
     }
 

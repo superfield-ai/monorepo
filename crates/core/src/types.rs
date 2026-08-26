@@ -354,9 +354,41 @@ pub struct FlowStep {
     /// absent list is exactly what one looks like.
     #[serde(default)]
     pub run: Vec<String>,
+    /// `needs:` — the step ids this one waits on in **scheduled** mode
+    /// (`docs/technical/statemachine-dsl-unification.md` §3). Empty is
+    /// "routed": this step's turn comes from `branches:`/`default:` on
+    /// whichever step preceded it, exactly as before this field existed.
+    ///
+    /// A flow either has `needs:` on some steps and no `branches:`/`default:`
+    /// anywhere (scheduled), or the reverse (routed) — `forge_flow::parse`
+    /// refuses the mix at the file surface, the same seam that refuses a step
+    /// carrying both `prompt:` and `run:`.
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// `runs-on:` — labels this step requires of whatever node executes it,
+    /// matched against what a node reports via `peer-status`
+    /// (`forge_core::protocol::announce_labels`/`read_announced_labels`).
+    /// Empty means any node.
+    #[serde(default, rename = "runs-on")]
+    pub runs_on: Vec<String>,
 }
 
 impl FlowStep {
+    /// Whether this step is scheduled — i.e. it declares `needs:`. A step
+    /// with no `needs:` in an otherwise-scheduled flow still counts as
+    /// scheduled by [`Flow::is_scheduled`]; this is the per-step half of that
+    /// question, used to decide which steps a DAG wave has to wait on.
+    pub fn is_scheduled(&self) -> bool {
+        !self.needs.is_empty()
+    }
+
+    /// Whether this step routes — i.e. it declares `branches:` or `default:`.
+    /// The other half of the v1 lint: a flow may not mix a step answering yes
+    /// here with a step answering yes to [`FlowStep::is_scheduled`].
+    pub fn is_routed(&self) -> bool {
+        !self.branches.is_empty() || self.default.is_some()
+    }
+
     /// Which kind of step this is, read off the keys rather than stored.
     ///
     /// A step with commands is a run step; anything else is a prompt step.

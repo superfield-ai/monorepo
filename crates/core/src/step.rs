@@ -100,6 +100,8 @@ mod tests {
             output: None,
             if_condition: None,
             run: run.iter().map(|c| c.to_string()).collect(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }
     }
 

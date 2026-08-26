@@ -2549,6 +2549,8 @@ mod tests {
                 output: None,
                 if_condition: None,
                 run: Vec::new(),
+                needs: Vec::new(),
+                runs_on: Vec::new(),
             }],
         );
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
@@ -2585,6 +2587,8 @@ mod tests {
                     output: Some("verdict".to_string()),
                     if_condition: None,
                     run: Vec::new(),
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
                 },
                 crate::types::FlowStep {
                     id: "research".to_string(),
@@ -2595,6 +2599,8 @@ mod tests {
                     output: None,
                     if_condition: None,
                     run: Vec::new(),
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
                 },
             ],
         );
@@ -2633,6 +2639,8 @@ mod tests {
                 output: None,
                 if_condition: None,
                 run: Vec::new(),
+                needs: Vec::new(),
+                runs_on: Vec::new(),
             },
             simple_step("matched"),
             simple_step("fell-through"),
@@ -2700,6 +2708,8 @@ mod tests {
                     output: Some("classification".to_string()),
                     if_condition: None,
                     run: Vec::new(),
+                    needs: Vec::new(),
+                    runs_on: Vec::new(),
                 },
                 simple_step("deep-research"),
                 simple_step("quick-triage"),
@@ -2774,6 +2784,8 @@ mod tests {
                 output: Some("captured".to_string()),
                 if_condition: None,
                 run: Vec::new(),
+                needs: Vec::new(),
+                runs_on: Vec::new(),
             }],
         );
         let exec_id = db.flow_start("long").unwrap();
@@ -3110,6 +3122,8 @@ mod tests {
             output: None,
             if_condition: None,
             run: Vec::new(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
         }
     }
 

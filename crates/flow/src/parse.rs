@@ -36,6 +36,14 @@ pub struct StepYaml {
     /// this existed.
     #[serde(rename = "if", default)]
     if_condition: Option<String>,
+    /// `needs:` — this step's dependencies, in scheduled mode. Absent (empty)
+    /// means routed: this step's turn is decided by whichever step's
+    /// `branches:`/`default:` names it, exactly as before this field existed.
+    #[serde(default)]
+    needs: Vec<String>,
+    /// `runs-on:` — labels this step requires of its executing node.
+    #[serde(default, rename = "runs-on")]
+    runs_on: Vec<String>,
 }
 
 /// `run:` accepts a string or a list of strings, and the list is what lets an
@@ -161,6 +169,8 @@ impl TryFrom<FlowYaml> for Flow {
                     output: s.output,
                     if_condition: s.if_condition,
                     run,
+                    needs: s.needs,
+                    runs_on: s.runs_on,
                 })
             })
             .collect();
@@ -203,6 +213,60 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
                 return Err(format!(
                     "Step '{}' default references unknown step: {}",
                     step.id, default
+                ));
+            }
+        }
+        for need in &step.needs {
+            if !step_ids.contains(need.as_str()) {
+                return Err(format!(
+                    "Step '{}' needs: references unknown step: {}",
+                    step.id, need
+                ));
+            }
+        }
+    }
+
+    // v1 lint (`docs/technical/statemachine-dsl-unification.md` §3): a flow
+    // mixing `needs:` with `branches:`/`default:` gets no defined semantics,
+    // because a scheduled step's turn is decided by dependency completion
+    // and a routed step's is decided by the previous step's outcome — two
+    // different answers to "when does this run", and nothing here picks
+    // between them. Named explicitly, both constructs, both step ids: the
+    // handoff calls the plausible mixed case "expressible as a nested flow
+    // step, which may be the right answer permanently", not a bug to work
+    // around by guessing.
+    if let Some(scheduled) = parsed.steps.iter().find(|s| !s.needs.is_empty()) {
+        if let Some(routed) = parsed
+            .steps
+            .iter()
+            .find(|s| !s.branches.is_empty() || s.default.is_some())
+        {
+            return Err(format!(
+                "Flow '{}' mixes needs: (step '{}') with branches:/default: (step '{}') — v1 \
+                 lints this rather than defining mixed semantics; a scheduled flow may still \
+                 use if: to skip steps",
+                parsed.name, scheduled.id, routed.id
+            ));
+        }
+    }
+
+    // Cycle check for a scheduled flow's `needs:` graph, reusing
+    // `forge_core::dag::has_cycle_via` rather than a second graph walk — the
+    // named prior mistake (`docs/technical/statemachine-dsl-unification.md`
+    // §8) was exactly two copies of one graph algorithm drifting apart.
+    for step in &parsed.steps {
+        for need in &step.needs {
+            if forge_core::has_cycle_via(&step.id, need, |id| {
+                parsed
+                    .steps
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| s.needs.clone())
+                    .unwrap_or_default()
+            }) {
+                return Err(format!(
+                    "Step '{}' needs: {} creates a cycle in the scheduled flow's dependency graph",
+                    step.id, need
                 ));
             }
         }
@@ -275,6 +339,63 @@ mod tests {
         let yaml = "name: baddefault\nsteps:\n  - id: a\n    prompt: x\n    default: nowhere\n";
         let err = parse_flow_yaml(yaml).unwrap_err();
         assert!(err.contains("unknown step: nowhere"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_a_needs_reference_to_an_unknown_step() {
+        let yaml =
+            "name: badneeds\nsteps:\n  - id: a\n    run: 'true'\n    needs:\n      - nowhere\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(
+            err.contains("needs: references unknown step: nowhere"),
+            "{}",
+            err
+        );
+    }
+
+    /// Criterion 2: mixing `needs:` with `branches:`/`default:` is a lint
+    /// error naming both constructs, not defined mixed semantics.
+    #[test]
+    fn rejects_a_flow_mixing_needs_with_branches() {
+        let yaml = "name: mixed\nsteps:\n  - id: a\n    run: 'true'\n  - id: b\n    run: 'true'\n    needs:\n      - a\n  - id: c\n    prompt: x\n    default: a\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("needs:"), "{}", err);
+        assert!(err.contains("branches:/default:"), "{}", err);
+        assert!(err.contains("step 'b'"), "{}", err);
+        assert!(err.contains("step 'c'"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_a_flow_mixing_needs_with_branches_the_other_way_round() {
+        // Same lint, with the routed step declared first — the mix is
+        // refused regardless of which construct the parser meets first.
+        let yaml = "name: mixed\nsteps:\n  - id: a\n    prompt: x\n    branches:\n      - condition: '.ok == true'\n        goto: b\n  - id: b\n    run: 'true'\n    needs:\n      - a\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("needs:"), "{}", err);
+        assert!(err.contains("branches:/default:"), "{}", err);
+    }
+
+    /// A scheduled flow may still use `if:` to skip steps — the v1 lint is
+    /// only about `needs:` mixed with `branches:`/`default:`.
+    #[test]
+    fn a_scheduled_flow_may_still_use_if_to_skip_a_step() {
+        let yaml = "name: skip\nsteps:\n  - id: a\n    run: 'true'\n  - id: b\n    run: 'true'\n    needs:\n      - a\n    if: '.success == true'\n";
+        let flow = parse_flow_yaml(yaml).unwrap();
+        assert!(flow.is_scheduled());
+    }
+
+    #[test]
+    fn rejects_a_needs_cycle() {
+        let yaml = "name: cyclic\nsteps:\n  - id: a\n    run: 'true'\n    needs:\n      - b\n  - id: b\n    run: 'true'\n    needs:\n      - a\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("creates a cycle"), "{}", err);
+    }
+
+    #[test]
+    fn accepts_a_needs_diamond_with_no_cycle() {
+        let yaml = "name: diamond\nsteps:\n  - id: a\n    run: 'true'\n  - id: b\n    run: 'true'\n    needs:\n      - a\n  - id: c\n    run: 'true'\n    needs:\n      - a\n  - id: d\n    run: 'true'\n    needs:\n      - b\n      - c\n";
+        let flow = parse_flow_yaml(yaml).unwrap();
+        assert!(flow.is_scheduled());
     }
 
     #[test]
