@@ -97,13 +97,14 @@ fn git_ok(dir: &Path, args: &[&str]) -> String {
     stdout(&out)
 }
 
-/// Register this node's merge driver on a bare repo this test cloned by
-/// hand — a plain `git clone --bare` does not carry local config, so a
-/// clone of a node's bare repo has `.gitattributes` (committed content) but
-/// not `merge.forgectl-plan.driver` (node-local config) until this runs.
-/// Mirrors exactly what `forge_core::plan::merge_driver::configure` writes.
+/// Register this node's merge driver and test identity on a bare repo this
+/// test cloned by hand. A plain `git clone --bare` does not carry local config,
+/// so the clone has `.gitattributes` (committed content) but neither the
+/// node-local merge driver nor a committer identity until this runs.
 fn configure_driver(bare: &Path) {
     let exe = env!("CARGO_BIN_EXE_forgectl");
+    git_ok(bare, &["config", "user.email", "test@example.invalid"]);
+    git_ok(bare, &["config", "user.name", "forgectl test"]);
     git_ok(
         bare,
         &[
