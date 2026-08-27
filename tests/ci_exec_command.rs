@@ -24,6 +24,14 @@ const REFUSED: i32 = 6;
 /// Docker, so these are real container runs, not stubs.
 const TEST_IMAGE: &str = "alpine:3";
 
+fn skip_without_docker() -> bool {
+    !Command::new("docker")
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 fn scratch(name: &str) -> PathBuf {
     let root =
         std::env::temp_dir().join(format!("forgectl-ci-exec-{}-{}", name, std::process::id()));
@@ -199,6 +207,9 @@ fn stderr(out: &Output) -> String {
 /// phase makes the same call produce `failure`.
 #[test]
 fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
+    if skip_without_docker() {
+        return;
+    }
     let node = Node::new("stdin");
     let head = node.head();
 
@@ -260,6 +271,9 @@ fn a_node_with_no_plan_runs_a_step_from_stdin_and_says_what_it_concluded() {
 /// places — which is why the check is a path comparison and not a file test.
 #[test]
 fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
+    if skip_without_docker() {
+        return;
+    }
     let node = Node::new("json");
     let head = node.head();
     let out = node.ci_exec(
@@ -365,6 +379,9 @@ fn naming_a_plan_store_is_refused() {
 /// once the holder is gone.
 #[test]
 fn a_full_node_answers_busy_and_the_slot_comes_back() {
+    if skip_without_docker() {
+        return;
+    }
     let node = Node::new("busy");
     let head = node.head();
     let definition = "name: ci\nsteps:\n  - id: gates\n    run: sleep 5\n";
@@ -458,6 +475,9 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
 /// rather than being a constant that happens to match.
 #[test]
 fn the_image_the_caller_named_reaches_the_run_log() {
+    if skip_without_docker() {
+        return;
+    }
     let node = Node::new("image");
     let head = node.head();
     let definition = "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n";
@@ -516,6 +536,9 @@ fn the_image_the_caller_named_reaches_the_run_log() {
 /// means "zero was refused" and not "this call never worked".
 #[test]
 fn a_node_told_it_has_zero_slots_is_refused_before_the_step_is_read() {
+    if skip_without_docker() {
+        return;
+    }
     let node = Node::new("zero-slots");
     let head = node.head();
     let missing = node.root.join("no-such-step.yaml");
