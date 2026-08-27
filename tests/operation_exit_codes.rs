@@ -407,11 +407,22 @@ fn a_sync_whose_gate_could_not_run_says_so_in_the_status() {
     assert_eq!(code(&one), FAILED, "stdout:\n{}", stdout(&one));
 
     // A gate that *ran* and said no is still exit 0: that is the answer, and
-    // the whole point of the split. Run from this repository, which does
-    // configure a `ci_command`, so every gate has something to run — and a
-    // feature whose branch does not exist yet is the ordinary state of most of
-    // a plan, which must not make `sync-all-features` red.
-    let answered = forgectl(&store, &["sync-all", "auth"]);
+    // the whole point of the split. Give this fixture its own `ci_command` so
+    // the assertion does not depend on the checkout Cargo happened to run the
+    // test from. A feature whose branch does not exist yet is the ordinary
+    // state of most of a plan, which must not make `sync-all-features` red.
+    let initialized = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .output()
+        .expect("git must be runnable");
+    assert!(initialized.status.success());
+    std::fs::write(
+        root.join(".forgectl.yaml"),
+        "format_version: 1\nci:\n  command: 'true'\n",
+    )
+    .unwrap();
+    let answered = forgectl_in(&root, &store, &["sync-all", "auth"]);
     assert_eq!(
         code(&answered),
         0,
