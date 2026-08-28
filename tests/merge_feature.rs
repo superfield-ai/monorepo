@@ -38,7 +38,11 @@ fn merge_feature_pushes_trunk_when_origin_is_configured() {
 
     assert_eq!(db.features["a"].status, FeatureStatus::Merged);
 
-    let remote_main = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
+    let remote_main = forge_git::run_in(
+        "git",
+        &["ls-remote", origin.to_str().unwrap(), "main"],
+        repo.to_str(),
+    );
 
     assert!(
         remote_main.exit_ok && !remote_main.stdout.trim().is_empty(),
@@ -162,7 +166,11 @@ fn merge_feature_no_push_flag_skips_push_even_with_origin() {
 
     assert_eq!(db.features["a"].status, FeatureStatus::Merged);
 
-    let remote_refs = forge_git::run("git", &["ls-remote", origin.to_str().unwrap()]);
+    let remote_refs = forge_git::run_in(
+        "git",
+        &["ls-remote", origin.to_str().unwrap()],
+        repo.to_str(),
+    );
 
     assert!(
         remote_refs.exit_ok && remote_refs.stdout.trim().is_empty(),
@@ -229,8 +237,7 @@ fn merge_feature_refuses_when_the_branch_moved_since_the_gate_ran() {
     sh(
         &repo,
         "git checkout -q feature/a && echo race > race.txt && git add -A && \
-
-git commit -qm race && git checkout -q main",
+         git commit -qm race && git checkout -q main",
     );
 
     let raced_sha = in_dir(&repo, || forge_git::git_head_sha("feature/a")).unwrap();

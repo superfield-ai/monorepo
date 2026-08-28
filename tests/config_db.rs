@@ -174,8 +174,7 @@ fn a_shown_value_says_which_layer_it_came_from() {
     assert_eq!(
         provenance(&TRUNK_KEY, "master", Layer::PlanStore, &config),
         "trunk 'master' came from plan.yaml in the plan store, which is deprecated. \
-
-Move it into .forgectl.yaml with: forgectl set-default-branch master"
+         Move it into .forgectl.yaml with: forgectl set-default-branch master"
     );
 
     assert!(provenance(

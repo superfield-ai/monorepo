@@ -16,7 +16,11 @@ fn backup_pushes_the_configured_trunk_rather_than_a_hardcoded_main() {
 
     assert_eq!(report.message(), "pushed origin/trunk");
 
-    let pushed = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "trunk"]);
+    let pushed = forge_git::run_in(
+        "git",
+        &["ls-remote", origin.to_str().unwrap(), "trunk"],
+        repo.to_str(),
+    );
 
     assert!(
         pushed.exit_ok && !pushed.stdout.trim().is_empty(),
@@ -49,9 +53,10 @@ fn backup_pushes_a_named_branch_instead_of_the_trunk() {
 
     assert_eq!(report.exit_code(), 0, "{}", report.message());
 
-    let pushed = forge_git::run(
+    let pushed = forge_git::run_in(
         "git",
         &["ls-remote", origin.to_str().unwrap(), "feature/long"],
+        repo.to_str(),
     );
 
     assert!(
@@ -59,7 +64,11 @@ fn backup_pushes_a_named_branch_instead_of_the_trunk() {
         "origin should hold the branch that was named"
     );
 
-    let trunk_pushed = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "trunk"]);
+    let trunk_pushed = forge_git::run_in(
+        "git",
+        &["ls-remote", origin.to_str().unwrap(), "trunk"],
+        repo.to_str(),
+    );
 
     assert!(
         trunk_pushed.exit_ok && trunk_pushed.stdout.trim().is_empty(),
@@ -96,7 +105,11 @@ fn backup_refuses_a_refspec_argument_rather_than_deleting_the_remote_branch() {
         "':refs/heads/precious' is not a valid git branch name — nothing was pushed"
     );
 
-    let survived = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "precious"]);
+    let survived = forge_git::run_in(
+        "git",
+        &["ls-remote", origin.to_str().unwrap(), "precious"],
+        repo.to_str(),
+    );
 
     assert!(
         survived.exit_ok && !survived.stdout.trim().is_empty(),
