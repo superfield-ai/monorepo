@@ -560,6 +560,14 @@ mod tests {
         CWD.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn skip_without_docker() -> bool {
+        if forge_sandbox::docker_available() {
+            return false;
+        }
+        eprintln!("skipping: no docker on this host");
+        true
+    }
+
     fn sh(dir: &Path, script: &str) {
         let out = std::process::Command::new("sh")
             .args(["-c", script])
@@ -691,6 +699,9 @@ mod tests {
     /// `sync_all_feature` swallowed the error, leaving no trace.
     #[test]
     fn ci_runs_inside_the_worktree_holding_the_branch() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-worktree-test");
         let previous = std::env::current_dir().unwrap();
@@ -738,6 +749,9 @@ mod tests {
     /// race a concurrently running test in this binary.
     #[test]
     fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-env-parity-test");
         let previous = std::env::current_dir().unwrap();
@@ -984,6 +998,9 @@ mod tests {
     /// caused it. Without it, a retry prompt is byte-identical to the first.
     #[test]
     fn ci_output_is_recorded_on_the_feature() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-output-test");
         let previous = std::env::current_dir().unwrap();
@@ -1019,6 +1036,9 @@ mod tests {
     /// containment rather than a typo in the test.
     #[test]
     fn a_ci_command_cannot_reach_the_plan_store_the_state_dir_or_a_sibling_worktree() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-confinement-boundary-test");
         let previous = std::env::current_dir().unwrap();
@@ -1080,6 +1100,9 @@ mod tests {
     /// not a command chosen to fail on general principle.
     #[test]
     fn a_ci_command_cannot_find_a_binary_the_image_does_not_contain() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         assert!(
             std::process::Command::new("cargo")
@@ -1120,6 +1143,9 @@ mod tests {
     /// could not otherwise reach, and reading a marker back out of it.
     #[test]
     fn ci_docker_args_can_mount_an_extra_host_directory() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-docker-args-test");
         let previous = std::env::current_dir().unwrap();
@@ -1163,6 +1189,9 @@ mod tests {
     /// setting one would race this for the single pass.
     #[test]
     fn a_ci_run_applies_the_configured_retention_policy_itself() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-retention-test");
         let state = repo.parent().unwrap().join("state");
@@ -1237,6 +1266,9 @@ mod tests {
     /// stamps the feature with the id that names it.
     #[test]
     fn run_ci_writes_a_partitioned_log_and_stamps_the_run_id() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-log-test");
         let state = repo.parent().unwrap().join("state");
@@ -1374,6 +1406,9 @@ mod tests {
     /// long enough that the race is not close in practice.
     #[test]
     fn a_log_that_could_not_be_finished_is_reported_as_incomplete() {
+        if skip_without_docker() {
+            return;
+        }
         // Root writes through a mode that forbids it, which would make this
         // vacuous rather than failing.
         if !permissions_are_enforced() {
@@ -1577,6 +1612,9 @@ mod tests {
     /// rebase can be told apart from the commit the green verdict is about.
     #[test]
     fn run_ci_stamps_ci_head_sha_to_branch_sha() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-head-sha-test");
         let previous = std::env::current_dir().unwrap();
@@ -1605,6 +1643,9 @@ mod tests {
     /// its counts onto the feature, and `check_merge_ready` sees them.
     #[test]
     fn run_ci_reads_a_written_report_onto_the_feature() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-report-test");
         let previous = std::env::current_dir().unwrap();
@@ -1641,6 +1682,9 @@ mod tests {
     /// existing features, unconfigured, must keep merging exactly like this.
     #[test]
     fn run_ci_true_with_no_report_still_merges_by_default() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-true-default-test");
         let previous = std::env::current_dir().unwrap();
@@ -1676,6 +1720,9 @@ mod tests {
     /// clears.
     #[test]
     fn run_ci_writes_a_keyed_result_that_a_config_change_invalidates() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-keyed-test");
         let previous = std::env::current_dir().unwrap();
@@ -1765,6 +1812,9 @@ mod tests {
     /// would keep passing.
     #[test]
     fn a_real_forgectl_yaml_with_required_checks_ci_validates_and_gates() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-real-yaml-required-check-test");
         let previous = std::env::current_dir().unwrap();
@@ -1834,6 +1884,9 @@ mod tests {
     /// feature.
     #[test]
     fn run_ci_true_is_blocked_when_evidence_is_required() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-true-required-test");
         let previous = std::env::current_dir().unwrap();
@@ -1875,6 +1928,9 @@ mod tests {
     /// claims tests were collected but none executed.
     #[test]
     fn run_ci_report_of_collected_but_none_executed_blocks_the_merge() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-none-executed-test");
         let previous = std::env::current_dir().unwrap();
@@ -1908,6 +1964,9 @@ mod tests {
     /// is what makes the staleness detectable by `check_merge_ready`.
     #[test]
     fn sync_branch_alone_leaves_ci_head_sha_pointing_at_the_old_commit() {
+        if skip_without_docker() {
+            return;
+        }
         let _guard = lock_cwd();
         let repo = repo_with_worktree("forge-workflow-ci-stale-sync-test");
         let previous = std::env::current_dir().unwrap();

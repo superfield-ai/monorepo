@@ -22,6 +22,14 @@ use multinode::{build, Node};
 
 const TEST_IMAGE: &str = "alpine:3";
 
+fn skip_without_docker() -> bool {
+    !Command::new("docker")
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "forgectl-ci-worker-pull-loop-{}-{}",
@@ -210,6 +218,9 @@ fn worker_pass_with_lease(
 /// across both nodes (not all four landing on one).
 #[test]
 fn two_nodes_drain_four_queued_steps_with_no_step_run_twice() {
+    if skip_without_docker() {
+        return;
+    }
     let root = scratch("four-steps");
     let nodes = build(&root, &["alice", "bob"]);
     let (alice, bob) = (&nodes[0], &nodes[1]);
@@ -281,6 +292,9 @@ fn two_nodes_drain_four_queued_steps_with_no_step_run_twice() {
 /// lives permanently in whichever node's namespace wrote it.
 #[test]
 fn a_step_claimed_by_a_node_that_then_dies_is_picked_up_elsewhere_after_expiry() {
+    if skip_without_docker() {
+        return;
+    }
     let root = scratch("dies-mid-step");
     let nodes = build(&root, &["alice", "bob"]);
     let (alice, bob) = (&nodes[0], &nodes[1]);
@@ -403,6 +417,9 @@ fn enqueue_refuses_and_queues_nothing_when_a_peer_repo_is_unreachable() {
 /// demonstrate, not merely assert.
 #[test]
 fn a_second_node_measurably_increases_throughput() {
+    if skip_without_docker() {
+        return;
+    }
     let root = scratch("throughput");
 
     // --- One node, one slot: four jobs must serialize. ---

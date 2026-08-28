@@ -12001,7 +12001,11 @@ mod tests {
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
-        let remote_main = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
+        let remote_main = forge_git::run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "main"],
+            repo.to_str(),
+        );
         assert!(
             remote_main.exit_ok && !remote_main.stdout.trim().is_empty(),
             "origin should have received the pushed main branch"
@@ -12109,7 +12113,11 @@ mod tests {
 
         assert!(dirty);
         assert_eq!(db.features["a"].status, FeatureStatus::Merged);
-        let remote_refs = forge_git::run("git", &["ls-remote", origin.to_str().unwrap()]);
+        let remote_refs = forge_git::run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap()],
+            repo.to_str(),
+        );
         assert!(
             remote_refs.exit_ok && remote_refs.stdout.trim().is_empty(),
             "--no-push must not push anything, but origin has: {}",
@@ -12270,7 +12278,11 @@ mod tests {
 
         assert_eq!(report.exit_code(), 0, "{}", report.message());
         assert_eq!(report.message(), "pushed origin/trunk");
-        let pushed = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "trunk"]);
+        let pushed = forge_git::run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "trunk"],
+            repo.to_str(),
+        );
         assert!(
             pushed.exit_ok && !pushed.stdout.trim().is_empty(),
             "origin should hold the configured trunk, not something called main"
@@ -12296,15 +12308,20 @@ mod tests {
         let report = in_dir(&repo, || backup(&db, Some("feature/long".to_string())));
 
         assert_eq!(report.exit_code(), 0, "{}", report.message());
-        let pushed = forge_git::run(
+        let pushed = forge_git::run_in(
             "git",
             &["ls-remote", origin.to_str().unwrap(), "feature/long"],
+            repo.to_str(),
         );
         assert!(
             pushed.exit_ok && !pushed.stdout.trim().is_empty(),
             "origin should hold the branch that was named"
         );
-        let trunk_pushed = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "trunk"]);
+        let trunk_pushed = forge_git::run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "trunk"],
+            repo.to_str(),
+        );
         assert!(
             trunk_pushed.exit_ok && trunk_pushed.stdout.trim().is_empty(),
             "naming a branch must push that branch and nothing else"
@@ -12338,7 +12355,11 @@ mod tests {
             report.message(),
             "':refs/heads/precious' is not a valid git branch name — nothing was pushed"
         );
-        let survived = forge_git::run("git", &["ls-remote", origin.to_str().unwrap(), "precious"]);
+        let survived = forge_git::run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "precious"],
+            repo.to_str(),
+        );
         assert!(
             survived.exit_ok && !survived.stdout.trim().is_empty(),
             "origin/precious was deleted by a command whose job is backing it up"

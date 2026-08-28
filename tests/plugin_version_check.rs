@@ -344,6 +344,12 @@ fn a_missing_manifest_fails_rather_than_reporting_nothing_to_do() {
 #[test]
 fn this_repository_satisfies_the_invariant() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !run(root, "git", &["rev-parse", "--is-inside-work-tree"])
+        .status
+        .success()
+    {
+        return;
+    }
     let (ok, out) = check(root);
     assert!(
         ok,

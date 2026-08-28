@@ -902,19 +902,17 @@ mod tests {
     /// when nobody asked for it.
     #[test]
     fn run_commands_env_forwards_a_variable_to_the_command() {
+        const TEST_ENV: &str = "FORGECTL_TEST_EXTRA_ENV_7F0A";
         let with = run_commands_env(
-            &["echo -n \"$FORGECTL_CI_REPORT\"".to_string()],
+            &[format!("echo -n \"${TEST_ENV}\"")],
             None,
             None,
-            &[(
-                "FORGECTL_CI_REPORT".to_string(),
-                "/tmp/report.json".to_string(),
-            )],
+            &[(TEST_ENV.to_string(), "/tmp/report.json".to_string())],
         );
         assert!(with.success);
         assert_eq!(with.stdout, "/tmp/report.json");
 
-        let without = run_commands(&["echo -n \"$FORGECTL_CI_REPORT\"".to_string()], None, None);
+        let without = run_commands(&[format!("echo -n \"${TEST_ENV}\"")], None, None);
         assert!(without.success);
         assert_eq!(without.stdout, "");
     }
@@ -1050,6 +1048,10 @@ mod tests {
     /// written, the conclusion comes back, and the worktree is gone again.
     #[test]
     fn ci_exec_runs_the_step_in_a_worktree_at_the_sha_logs_it_and_cleans_up() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
         let repo = Repo::new("end-to-end");
         let head = repo.head();
         let roots = roots(&repo);
@@ -1109,6 +1111,10 @@ mod tests {
     /// what stops "busy" from also being the answer to "this never worked".
     #[test]
     fn ci_exec_answers_busy_without_making_a_worktree_when_the_node_is_full() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
         let repo = Repo::new("busy");
         let head = repo.head();
         let roots = roots(&repo);
@@ -1146,6 +1152,10 @@ mod tests {
     /// hand cannot make forgectl do inference work to find that out.
     #[test]
     fn ci_exec_refuses_a_prompt_step_before_it_takes_a_slot() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
         let repo = Repo::new("refuse");
         let head = repo.head();
         let roots = roots(&repo);
@@ -1173,6 +1183,10 @@ mod tests {
     /// back, not a slot held for the life of the process.
     #[test]
     fn an_unknown_sha_is_refused_and_the_slot_comes_back() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
         let repo = Repo::new("unknown-sha");
         let roots = roots(&repo);
         let step = run_step("gates", &["true"]);

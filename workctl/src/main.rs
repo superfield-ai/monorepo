@@ -603,7 +603,9 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
                 Ok(msg) => {
                     println!("{}", msg);
                     if usage_tokens_field.is_some() || usage_cost_field.is_some() {
-                        if let Err(e) = db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field) {
+                        if let Err(e) =
+                            db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field)
+                        {
                             println!("Warning: failed to set usage fields for {}: {}", id, e);
                         }
                     }
@@ -653,7 +655,9 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
                     if preset.usage_cost_field().is_some() {
                         // Same as above: registration for `target` just
                         // succeeded, so this can't fail on "vendor not found".
-                        if let Err(e) = db.vendor_set_usage_fields(&target, None, preset.usage_cost_field()) {
+                        if let Err(e) =
+                            db.vendor_set_usage_fields(&target, None, preset.usage_cost_field())
+                        {
                             println!("Warning: failed to set usage fields for {}: {}", target, e);
                         }
                     }
@@ -1662,7 +1666,15 @@ impl GitIsolation {
             .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?
             .display()
             .to_string();
-        let common = git_path_of(&worktree, "--git-common-dir")?;
+        let common = git_path_of(&worktree, "--git-common-dir").map_err(|error| {
+            if error.contains("refstorage") {
+                "this repository uses the `reftable` ref storage extension; the sandbox's \
+                 shadow git directory only reproduces the `files` format"
+                    .to_string()
+            } else {
+                error
+            }
+        })?;
         let private = git_path_of(&worktree, "--git-dir")?;
 
         // A main checkout keeps its HEAD, index, lock files and merge state
@@ -8043,6 +8055,13 @@ steps:
     fn a_reftable_repository_is_refused_rather_than_silently_emptied() {
         let (repo, wt) = repo_with_worktree("workctl-sandbox-reftable-test");
         let common = repo.canonicalize().unwrap().join(".git");
+        sh_in(
+            &repo,
+            &format!(
+                "git config --file {}/config core.repositoryformatversion 1",
+                common.display()
+            ),
+        );
         sh_in(
             &repo,
             &format!(

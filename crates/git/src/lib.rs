@@ -566,7 +566,13 @@ pub fn git_push_to_origin(branch: &str) -> PushOutcome {
 /// `trunk` check is a different, narrower thing — it catches the shapes that
 /// misfire in `git checkout` and `git merge`, where a bad name merely fails.
 pub fn git_is_valid_branch_name(name: &str) -> bool {
-    run("git", &["check-ref-format", "--branch", name]).exit_ok
+    let neutral_dir = std::env::temp_dir();
+    run_in(
+        "git",
+        &["check-ref-format", "--branch", name],
+        neutral_dir.to_str(),
+    )
+    .exit_ok
 }
 
 /// Whether `branch` reached `origin`, for the caller that only wants the
@@ -997,7 +1003,11 @@ mod tests {
         let outcome = in_repo(&repo, || git_push_to_origin("main"));
 
         assert_eq!(outcome, PushOutcome::Pushed);
-        let refs = run("git", &["ls-remote", origin.to_str().unwrap(), "main"]);
+        let refs = run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "main"],
+            repo.to_str(),
+        );
         assert!(
             refs.exit_ok && !refs.stdout.trim().is_empty(),
             "origin should hold the pushed branch"
@@ -1033,7 +1043,11 @@ mod tests {
         let outcome = in_repo(&repo, || git_push_to_origin(":refs/heads/precious"));
 
         assert_eq!(outcome, PushOutcome::InvalidBranch);
-        let refs = run("git", &["ls-remote", origin.to_str().unwrap(), "precious"]);
+        let refs = run_in(
+            "git",
+            &["ls-remote", origin.to_str().unwrap(), "precious"],
+            repo.to_str(),
+        );
         assert!(
             refs.exit_ok && !refs.stdout.trim().is_empty(),
             "the remote branch a backup was pointed at must survive it"
