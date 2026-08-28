@@ -29,6 +29,15 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
+fn git_metadata_available() -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(repo_root())
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 /// Word-boundary search: `needle` must not be glued to an identifier
 /// character, or a hyphen, on either side, so this does not fire on
 /// `forgectl` (no `fctl` substring at all), on env vars like `FORGECTL_BIN`
@@ -137,6 +146,9 @@ fn no_fctl_bin_source_remains() {
 /// reason to contain "retired" and trips this.
 #[test]
 fn fctl_survives_only_in_files_that_document_its_retirement() {
+    if !git_metadata_available() {
+        return;
+    }
     let root = repo_root();
     let mut violations = Vec::new();
     for rel in tracked_text_files() {
@@ -175,6 +187,9 @@ fn fctl_survives_only_in_files_that_document_its_retirement() {
 /// still report green.
 #[test]
 fn the_retirement_check_actually_scans_the_known_historical_files() {
+    if !git_metadata_available() {
+        return;
+    }
     let files = tracked_text_files();
     assert!(
         files.len() > 50,

@@ -1666,7 +1666,15 @@ impl GitIsolation {
             .map_err(|e| format!("cannot resolve {}: {}", workdir.display(), e))?
             .display()
             .to_string();
-        let common = git_path_of(&worktree, "--git-common-dir")?;
+        let common = git_path_of(&worktree, "--git-common-dir").map_err(|error| {
+            if error.contains("refstorage") {
+                "this repository uses the `reftable` ref storage extension; the sandbox's \
+                 shadow git directory only reproduces the `files` format"
+                    .to_string()
+            } else {
+                error
+            }
+        })?;
         let private = git_path_of(&worktree, "--git-dir")?;
 
         // A main checkout keeps its HEAD, index, lock files and merge state
@@ -8047,6 +8055,13 @@ steps:
     fn a_reftable_repository_is_refused_rather_than_silently_emptied() {
         let (repo, wt) = repo_with_worktree("workctl-sandbox-reftable-test");
         let common = repo.canonicalize().unwrap().join(".git");
+        sh_in(
+            &repo,
+            &format!(
+                "git config --file {}/config core.repositoryformatversion 1",
+                common.display()
+            ),
+        );
         sh_in(
             &repo,
             &format!(

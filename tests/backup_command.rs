@@ -223,6 +223,7 @@ fn a_backup_argument_that_is_really_a_refspec_is_refused_not_pushed() {
     );
     let refs = Command::new("git")
         .args(["ls-remote", origin.to_str().unwrap(), "precious"])
+        .current_dir(&repo)
         .output()
         .expect("git ls-remote must run");
     assert!(
