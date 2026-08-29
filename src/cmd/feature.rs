@@ -1,0 +1,589 @@
+use crate::*;
+
+pub(super) fn supports(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::AddFeature { .. }
+            | Commands::SetStatus { .. }
+            | Commands::Reopen { .. }
+            | Commands::RemoveFeature { .. }
+            | Commands::SetBranch { .. }
+            | Commands::SetCi { .. }
+            | Commands::SetReview { .. }
+            | Commands::AddDependency { .. }
+            | Commands::RemoveDependency { .. }
+            | Commands::SetParallelSafe { .. }
+            | Commands::SetParallelGroup { .. }
+            | Commands::SetKind { .. }
+            | Commands::SetRisk { .. }
+            | Commands::SetHandoff { .. }
+            | Commands::SetProblem { .. }
+            | Commands::SetSpecQuality { .. }
+            | Commands::SetTouchpoints { .. }
+            | Commands::SetTestSurfaces { .. }
+            | Commands::SetCriteria { .. }
+            | Commands::SetTestPlan { .. }
+            | Commands::ListFeatures
+            | Commands::ShowFeature { .. }
+    )
+}
+
+pub(super) fn execute(
+    db: &mut Database,
+    command: Commands,
+    _agent: Option<&str>,
+    now: u64,
+) -> CommandOutcome {
+    match command {
+        Commands::AddFeature {
+            id,
+            problem,
+            branch_name,
+            status,
+            acceptance_criteria,
+            test_plan,
+            agent_handoff,
+            kind,
+            risk,
+            touchpoints,
+            test_surfaces,
+        } => {
+            // The id becomes the name of a file in the plan store, so it is
+            // checked here — before anything is added — to give a human the
+            // message at the moment they can act on it. The save-time check in
+            // `plan::schema::render` is the one that cannot be gone around;
+            // this one is the one that reads well.
+            if let Err(why) = forge_core::plan::schema::validate_entity_id("feature", &id) {
+                println!("{}", why);
+                return CommandOutcome::refused();
+            }
+            // The same rule `set-problem` enforces, applied to the other way
+            // in: a feature added with a blank problem would be a feature
+            // nothing downstream can distinguish from unspecified work, and
+            // the only route back would be the command that refuses to create
+            // it. Checked in argument order, after the id and before the risk.
+            let problem = match clean_problem(&problem) {
+                Ok(text) => text,
+                Err(why) => {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
+            };
+            if risk == 0 || risk > 10 {
+                println!("Risk must be 1-10, got {}", risk);
+                return CommandOutcome::refused();
+            }
+            if db.features.contains_key(&id) {
+                println!("Feature {} already exists", id);
+                return CommandOutcome::refused();
+            }
+            let feature = Feature {
+                id: id.clone(),
+                problem,
+                branch_name,
+                status,
+                archived_at: None,
+                acceptance_criteria,
+                test_plan,
+                agent_handoff,
+                dependencies: Vec::new(),
+                parallel_safe: false,
+                parallel_group: None,
+                kind,
+                risk,
+                expected_touchpoints: touchpoints,
+                test_surfaces,
+                branch_sha: None,
+                merge_commit: None,
+                draft: true,
+                mergeable: false,
+                branch_behind: false,
+                adhoc: false,
+                bumped_now: false,
+                claimed_by: None,
+                claimed_at: None,
+                ci_checks_green: false,
+                ci_tests_collected: 0,
+                ci_tests_executed: 0,
+                ci_head_sha: None,
+                ci_run_id: None,
+                review_verdict: GateVerdict::None,
+                review_head_sha: None,
+                spec_quality: None,
+                ci_output: None,
+            };
+            db.add_feature(feature);
+            println!("Added feature {}", id);
+            CommandOutcome::changed()
+        }
+
+        Commands::SetStatus { id, status } => {
+            if status != FeatureStatus::Wontfix {
+                println!(
+                    "set-status now only accepts wontfix — every other status is derived \
+                     automatically by sync-branch/sync-all, or set by merge-feature. To mark \
+                     this out of scope: forgectl set-status {} wontfix. If the record is junk \
+                     rather than work you decided against, delete it instead: forgectl \
+                     remove-feature {} — wontfix is a verdict, not a delete.",
+                    id, id
+                );
+                return CommandOutcome::refused();
+            }
+            match db.get_feature_mut(&id) {
+                Some(f) => {
+                    if !Database::status_transition_valid(f.status, status) {
+                        println!(
+                            "Invalid transition: {} -> {} (status can only move forward)",
+                            f.status, status
+                        );
+                        return CommandOutcome::refused();
+                    }
+                    f.status = status;
+                    println!("Updated {} status to {}", id, f.status);
+                    CommandOutcome::changed()
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        Commands::Reopen { id } => match db.reopen_feature(&id) {
+            Ok(()) => {
+                println!(
+                    "{} is back in the active set as proposed. Its file leaves the \
+                     archive when this command saves, and its group follows it out if \
+                     that was the last open thing in it.",
+                    id
+                );
+                CommandOutcome::changed()
+            }
+            Err(why) => {
+                println!("{}", why);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::RemoveFeature { id } => match db.remove_feature(&id) {
+            Ok(()) => {
+                println!(
+                    "Removed feature {}. Its file leaves the plan when this command \
+                     saves, in one commit whose subject is this invocation — so \
+                     `git -C <store> log` says what went and `git revert` puts it back.",
+                    id
+                );
+                CommandOutcome::changed()
+            }
+            Err(why) => {
+                println!("{}", why);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetBranch { id, sha } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.branch_sha = Some(sha);
+                f.draft = false;
+                println!("Linked branch to {}", id);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetCi {
+            id,
+            green,
+            collected,
+            executed,
+        } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                if let Some(g) = green {
+                    f.ci_checks_green = g;
+                }
+                if let Some(c) = collected {
+                    f.ci_tests_collected = c;
+                }
+                if let Some(e) = executed {
+                    f.ci_tests_executed = e;
+                }
+                println!(
+                    "Updated CI for {}: green={} collected={} executed={}",
+                    id, f.ci_checks_green, f.ci_tests_collected, f.ci_tests_executed
+                );
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetReview { id, verdict } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.review_verdict = verdict;
+                f.review_head_sha = f.branch_sha.clone();
+                println!("Review for {}: {}", id, verdict);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::AddDependency {
+            feature,
+            depends_on,
+        } => {
+            if !db.features.contains_key(&depends_on) {
+                println!("Dependency {} not found", depends_on);
+                return CommandOutcome::refused();
+            }
+            if db.has_cycle(&feature, &depends_on) {
+                println!("Adding {} -> {} would create a cycle", feature, depends_on);
+                return CommandOutcome::refused();
+            }
+            match db.get_feature_mut(&feature) {
+                Some(f) => {
+                    if !f.dependencies.contains(&depends_on) {
+                        f.dependencies.push(depends_on.clone());
+                    }
+                    println!("{} now depends on {}", feature, depends_on);
+                    CommandOutcome::changed()
+                }
+                None => {
+                    println!("Feature {} not found", feature);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        Commands::RemoveDependency {
+            feature,
+            depends_on,
+        } => match db.get_feature_mut(&feature) {
+            Some(f) => {
+                let len = f.dependencies.len();
+                f.dependencies.retain(|d| d != &depends_on);
+                if f.dependencies.len() == len {
+                    println!("{} does not depend on {}", feature, depends_on);
+                    CommandOutcome::ok()
+                } else {
+                    println!("Removed dependency {} from {}", depends_on, feature);
+                    CommandOutcome::changed()
+                }
+            }
+            None => {
+                println!("Feature {} not found", feature);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetParallelSafe { id, safe } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.parallel_safe = safe;
+                println!("{} parallel_safe={}", id, safe);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetParallelGroup { id, group } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.parallel_group = group.clone();
+                println!(
+                    "{} parallel_group={}",
+                    id,
+                    group.as_deref().unwrap_or("none")
+                );
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetKind { id, kind } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.kind = kind;
+                println!("{} kind={}", id, f.kind);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetRisk { id, risk } => {
+            if risk == 0 || risk > 10 {
+                println!("Risk must be 1-10, got {}", risk);
+                return CommandOutcome::refused();
+            }
+            match db.get_feature_mut(&id) {
+                Some(f) => {
+                    f.risk = risk;
+                    println!("{} risk={}", id, risk);
+                    CommandOutcome::changed()
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        Commands::SetHandoff { id, handoff } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.agent_handoff = handoff;
+                println!("Updated handoff for {}", id);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetProblem { id, problem } => {
+            // A problem statement can go stale, and until now the only cure
+            // was hand-editing the store. It must not be curable by emptying
+            // it either, which is what `clean_problem` refuses.
+            //
+            // The id is checked first even though the text is the cheaper
+            // check: when both arguments are wrong, naming only the text would
+            // send the operator to fix the argument that matters less and
+            // leave them to discover the wrong id on the next attempt.
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            }
+            let problem = match clean_problem(&problem) {
+                Ok(text) => text,
+                Err(why) => {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
+            };
+            let feature = db
+                .get_feature_mut(&id)
+                .expect("the feature was found a few lines above");
+            feature.problem = problem;
+            println!("Updated problem for {}", id);
+            CommandOutcome::changed()
+        }
+
+        Commands::SetSpecQuality { id, quality } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.spec_quality = quality.clone();
+                println!(
+                    "{} spec_quality={}",
+                    id,
+                    quality.as_deref().unwrap_or("none")
+                );
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetTouchpoints { id, touchpoints } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.expected_touchpoints = touchpoints;
+                println!("Updated touchpoints for {}", id);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetTestSurfaces { id, surfaces } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.test_surfaces = surfaces;
+                println!("Updated test surfaces for {}", id);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        // Criteria gate merges, so they must be settable after creation — not
+        // only via add-feature. Repeated flags rather than a comma-delimited
+        // list, since criteria routinely contain commas.
+        Commands::SetCriteria { id, criteria } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.acceptance_criteria = criteria;
+                println!(
+                    "Updated acceptance criteria for {} ({} item(s))",
+                    id,
+                    f.acceptance_criteria.len()
+                );
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetTestPlan { id, steps } => match db.get_feature_mut(&id) {
+            Some(f) => {
+                f.test_plan = steps;
+                println!(
+                    "Updated test plan for {} ({} step(s))",
+                    id,
+                    f.test_plan.len()
+                );
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Feature {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::ListFeatures => {
+            let mut archived = 0;
+            for (id, feature) in &db.features {
+                // The active set, which is what "the features" means once a
+                // plan is old enough to have a history. `archive-status`
+                // lists the rest, by the month each of them completed in.
+                if db.feature_archived(id) {
+                    archived += 1;
+                    continue;
+                }
+                let deps = if feature.dependencies.is_empty() {
+                    String::new()
+                } else {
+                    format!(" deps=[{}]", feature.dependencies.join(","))
+                };
+                let branch = feature
+                    .branch_sha
+                    .as_ref()
+                    .map_or(String::new(), |s| format!(" branch={}", &s[..8]));
+                let ci = if feature.ci_checks_green {
+                    " CI✓"
+                } else {
+                    ""
+                };
+                println!(
+                    "{} [{}] {}{}{}{}",
+                    id,
+                    feature.status,
+                    one_line(&feature.problem),
+                    branch,
+                    ci,
+                    deps
+                );
+            }
+            if archived > 0 {
+                println!("({} archived — forgectl archive-status)", archived);
+            }
+            CommandOutcome::ok()
+        }
+
+        Commands::ShowFeature { id } => {
+            // Criterion 3: an archived id answers exactly as an active one
+            // does. The load left its body on disk; this is the one file that
+            // reads it, and it is a no-op for everything else.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let archived_month = db
+                .features
+                .get(&id)
+                .filter(|_| db.feature_archived(&id))
+                .and_then(|f| f.archived_at)
+                .map(month_label);
+            match db.features.get(&id) {
+                Some(f) => {
+                    println!("Feature: {} ({})", f.id, f.kind);
+                    println!("  Problem: {}", f.problem);
+                    println!("  Branch: {}", f.branch_name);
+                    println!("  Status: {}", f.status);
+                    if let Some(month) = &archived_month {
+                        println!("  Archived: {}", month);
+                    }
+                    println!("  Risk: {}/10", f.risk);
+                    if let Some(ref q) = f.spec_quality {
+                        println!("  Spec quality: {}", q);
+                    }
+                    if !f.acceptance_criteria.is_empty() {
+                        println!("  Acceptance Criteria:");
+                        for c in &f.acceptance_criteria {
+                            println!("    - {}", c);
+                        }
+                    }
+                    if !f.test_plan.is_empty() {
+                        println!("  Test Plan:");
+                        for t in &f.test_plan {
+                            println!("    - {}", t);
+                        }
+                    }
+                    println!("  Agent Handoff: {}", f.agent_handoff);
+                    if !f.dependencies.is_empty() {
+                        println!("  Dependencies: {}", f.dependencies.join(", "));
+                    }
+                    println!(
+                        "  Parallel safe: {} | Parallel group: {}",
+                        f.parallel_safe,
+                        f.parallel_group.as_deref().unwrap_or("none")
+                    );
+                    if !f.expected_touchpoints.is_empty() {
+                        println!("  Touchpoints: {}", f.expected_touchpoints.join(", "));
+                    }
+                    if !f.test_surfaces.is_empty() {
+                        println!("  Test surfaces: {}", f.test_surfaces.join(", "));
+                    }
+                    match f.branch_sha {
+                        Some(ref sha) => println!(
+                            "  Branch: {} (sha={}, draft={}, mergeable={})",
+                            f.branch_name,
+                            &sha[..8],
+                            f.draft,
+                            f.mergeable
+                        ),
+                        None => println!("  Branch: {} (not linked)", f.branch_name),
+                    }
+                    println!(
+                        "  CI: green={} collected={} executed={} (sha={})",
+                        f.ci_checks_green,
+                        f.ci_tests_collected,
+                        f.ci_tests_executed,
+                        f.ci_head_sha.as_deref().unwrap_or("none")
+                    );
+                    println!(
+                        "  Review: {} (sha={})",
+                        f.review_verdict,
+                        f.review_head_sha.as_deref().unwrap_or("none")
+                    );
+                    match claim_line(&claim_state(f, now)) {
+                        Some(line) => println!("  Claim: {}", line),
+                        None => println!("  Claim: none"),
+                    }
+                    CommandOutcome::ok()
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+        _ => unreachable!("feature command dispatcher called for another domain"),
+    }
+}
