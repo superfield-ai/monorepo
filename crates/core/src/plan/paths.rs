@@ -375,412 +375,253 @@ pub fn is_managed(store: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    include!("tests/paths.rs");
+}
+/// The branch every plan file lives on.
+///
+/// Deliberately not `main` or `master`: a store's history shows up in `git
+/// log`, in a future refspec and in whatever a human types when they go
+/// looking, and `plan` is unmistakable in all three. Nothing derives this and
+/// nothing configures it.
+pub const PLAN_BRANCH: &str = "plan";
 
-    use crate::plan::test_support::{lock_process_env, scratch_name};
+/// The fully-qualified form of [`PLAN_BRANCH`], for plumbing that will not
+/// take a short name.
+pub(super) const PLAN_REF: &str = "refs/heads/plan";
 
-    /// Build a fixture by running `script` in `dir`.
-    ///
-    /// The repository variables are cleared for the same reason
-    /// [`git::run_with_index`] clears them: `GIT_DIR` and its relatives are
-    /// stronger than the directory a `git init` or `git worktree add` names,
-    /// so a stray one in this process's environment would build the fixture in
-    /// somebody else's repository and leave the assertion below describing a
-    /// directory that was never created. These are process-global, and this is
-    /// a test binary in which other tests set them.
-    fn sh(dir: &Path, script: &str) {
-        let mut command = std::process::Command::new("sh");
-        for name in git::INHERITED_REPOSITORY_ENV {
-            command.env_remove(name);
-        }
-        let out = command
-            .args(["-c", script])
-            .current_dir(dir)
-            .output()
-            .expect("failed to run shell");
-        assert!(
-            out.status.success(),
-            "`{}` failed: {}",
-            script,
-            String::from_utf8_lossy(&out.stderr)
-        );
+/// Subject of the one commit a bootstrap makes. It has an empty tree: the
+/// store's first *content* arrives with the save that triggered the bootstrap.
+pub(super) const BOOTSTRAP_SUBJECT: &str = "plan store created by forgectl";
+
+/// What a bootstrap found, and therefore what the save that called it may do
+/// next.
+///
+/// The distinction is not cosmetic. `load` on a store whose checkout is not
+/// there returns an *empty* `Database` — that is the long-standing contract
+/// that keeps `forgectl tree-status` from creating a store in an unrelated repo.
+/// So when a bootstrap discovers that the plan branch was there all along and
+/// only the checkout had gone missing, the database the caller is holding was
+/// read from nothing while the real ledger sat on the branch. Saying which of
+/// the two happened is what lets `save` refuse that projection instead of
+/// laying an empty plan over a full one.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Bootstrapped {
+    /// There was no plan repo here, so one was created: an empty root commit
+    /// on `refs/heads/plan` and a checkout of it.
+    Created,
+    /// The plan repo and its branch were already here; only the checkout was
+    /// missing, and it has been re-attached to the branch exactly as it was.
+    /// Nothing was written to any ref.
+    Reattached,
+}
+
+/// Create the bare plan repo and check its `plan` branch out at `store` — or,
+/// when either half of that already exists, restore whichever half does not.
+///
+/// Called by the first **mutating** save against a path that is not already a
+/// live plan checkout. A read-only invocation never lands here: `load` on a
+/// missing store returns an empty `Database` and creates nothing, so `forgectl
+/// show-plan` in an unrelated repo cannot leave a plan store behind.
+///
+/// **This function is idempotent and it never writes over a ref that already
+/// resolves.** That is not a nicety, it is the whole safety property, and it
+/// was learned the expensive way: the checkout is the disposable-looking half
+/// of the store — it holds nothing git does not already have, it sits beside
+/// the code repo under an innocuous name, and the docs tell agents the history
+/// lives in `<store>.git`. So it gets deleted, or a restore brings back only
+/// the bare repo, or a move is followed by `git worktree prune`. If a
+/// bootstrap in that state re-ran `mktree` + `commit-tree` + `update-ref`, it
+/// would force `refs/heads/plan` back to a fresh empty root commit and orphan
+/// the entire ledger, which would survive only in a reflog that expires.
+/// Restoring the backup would destroy the thing it was backing up. So:
+///
+/// - a bare repo that already exists is never `init`ed over destructively (an
+///   `init --bare` on an existing repo is in fact a no-op reinitialise, but
+///   the check is what makes the rest of the sequence conditional);
+/// - a `refs/heads/plan` that already resolves is never rebuilt — no `mktree`,
+///   no `commit-tree`, no `update-ref`, no `symbolic-ref`;
+/// - a missing checkout is re-attached with `worktree prune` (to clear the
+///   registration the deleted directory left behind) and then `worktree add`
+///   of the *existing* branch;
+/// - and if that re-attach fails, the failure propagates. Failing loudly with
+///   the ledger intact is always the better trade than any repair that starts
+///   by moving a ref.
+///
+/// The creating sequence is plumbing rather than porcelain, and the reason is
+/// version floor: the obvious `git worktree add --orphan` needs git ≥ 2.42, so
+/// instead an empty tree is built with `mktree`, committed with `commit-tree`,
+/// and the branch is created by writing the ref directly. That works on every
+/// git that has `worktree add` at all.
+///
+/// Two config settings are written into the bare repo's **local** config, and
+/// both are there to survive somebody else's global:
+///
+/// - `commit.gpgsign false` — a global `commit.gpgsign = true` would otherwise
+///   fail every mutation in a headless agent run, where there is no key and no
+///   pinentry to ask on.
+/// - `core.whitespace -blank-at-eol` — a literal block scalar with a blank
+///   interior line emits as an indent-only line, which `git diff --check`
+///   flags. Stripping those in the writer was implemented once and proven to
+///   corrupt a value containing a spaces-only line, so the cosmetics are
+///   handled here instead.
+///
+/// They are (re)written on both paths, because a store whose bare repo
+/// predates this build must end up with the same two guarantees as one created
+/// by it. The identity is only written when git cannot already find one, so a
+/// human's own `user.name`/`user.email` keeps authoring their plan commits.
+pub fn bootstrap(store: &Path) -> Result<Bootstrapped, String> {
+    let store = self::anchored(store.to_path_buf());
+    let bare = self::bare_dir(&store);
+    let parent = match bare.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        // A relative store name like `.forgectl.plan` has no parent to speak
+        // of. `self::anchored` has already ruled that out for every store
+        // that reached a working directory to be anchored against, so this is
+        // a belt to its braces — live only when `current_dir()` itself failed,
+        // which is the one case it hands a name back unanchored.
+        _ => PathBuf::from("."),
+    };
+
+    let bare_arg = git::arg(&bare)?;
+    let store_arg = git::arg(&store)?;
+
+    // `HEAD` as a regular file is git's own smallest "there is a repository
+    // here": every bare repo has one and nothing else does.
+    let repo_exists = bare.join("HEAD").is_file();
+    if !repo_exists {
+        // Only on the creating path, and only *before* anything is written:
+        // `worktree add` will happily take an existing empty directory, but a
+        // directory with anything in it is either somebody else's or the
+        // wreckage of a store whose bare repo went missing. Rendering 78 plan
+        // files into it and discovering that at `git add` leaves an
+        // unversioned half-store, which is worse than any error message.
+        refuse_an_occupied_store_path(&store)?;
+        std::fs::create_dir_all(&parent)
+            .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
+        git::output(&parent, &["init", "--bare", "-q", bare_arg])?;
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(scratch_name(name));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    git::output(&bare, &["config", "commit.gpgsign", "false"])?;
+    git::output(&bare, &["config", "core.whitespace", "-blank-at-eol"])?;
+    if git::run(&bare, &["config", "--get", "user.email"])
+        .stdout
+        .trim()
+        .is_empty()
+    {
+        git::output(&bare, &["config", "user.name", "forgectl"])?;
+        git::output(&bare, &["config", "user.email", "forgectl@localhost"])?;
     }
 
-    fn in_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir).unwrap();
-        let out = f();
-        std::env::set_current_dir(previous).unwrap();
-        out
+    // The one branch of this function that may touch a ref, and it is reached
+    // only when there is no ref to lose: either a repo we just created, or one
+    // whose bootstrap was interrupted between `init` and `update-ref`.
+    let branch_exists = git::succeeds(&bare, &["rev-parse", "--verify", "--quiet", PLAN_REF]);
+    if !branch_exists {
+        let tree = git::output(&bare, &["mktree"])?;
+        let commit = git::output(&bare, &["commit-tree", &tree, "-m", BOOTSTRAP_SUBJECT])?;
+        git::output(&bare, &["update-ref", PLAN_REF, &commit])?;
+        git::output(&bare, &["symbolic-ref", "HEAD", PLAN_REF])?;
     }
 
-    /// An explicit `--db` must never be second-guessed by git resolution:
-    /// standing in a repo that would derive its own sibling store changes
-    /// nothing about the store that was named.
-    #[test]
-    fn an_explicit_store_path_beats_the_repo_it_was_typed_in() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-explicit");
-        sh(&root, "git init -qb main");
-        let resolved = in_dir(&root, || {
-            resolve_plan_path(Some(PathBuf::from("/tmp/explicit.plan")))
-        });
-        assert_eq!(resolved, PathBuf::from("/tmp/explicit.plan"));
-        let _ = std::fs::remove_dir_all(&root);
+    // A checkout that is still registered against a directory that no longer
+    // exists makes `worktree add` fail with "missing but already registered
+    // worktree"; pruning first is what turns a deleted checkout back into an
+    // addable one. `prune` only ever drops entries whose directory is gone, so
+    // it cannot disturb a live worktree of this repo.
+    git::output(&bare, &["worktree", "prune"])?;
+    git::output(
+        &bare,
+        &["worktree", "add", "--quiet", store_arg, PLAN_BRANCH],
+    )?;
+
+    Ok(if branch_exists {
+        Bootstrapped::Reattached
+    } else {
+        Bootstrapped::Created
+    })
+}
+
+/// Whether `store` is a plan checkout that is attached to its bare repo right
+/// now — the one state in which a save has nothing to bootstrap.
+///
+/// Deliberately *not* `Path::exists()`, which was the old gate and which is
+/// true of three states that all need a bootstrap: a bare directory somebody
+/// created with the store's name, a checkout whose bare repo went missing, and
+/// a full store copied without its `.git`. Under `exists()` every one of them
+/// wrote plan files and then died at `git add` with the store already dirty.
+///
+/// Deliberately not [`self::is_managed`] either: that answers "was a store
+/// ever written here", which is about `plan.yaml` and says nothing about git.
+///
+/// Two filesystem facts, no subprocess. `.git` being a *file* is what a linked
+/// worktree has and what a plain directory, a bare repo and a normal
+/// checkout do not; the bare repo's `HEAD` is the other half of the pair. The
+/// no-subprocess part is load-bearing: an empty change set — every `sync`
+/// arm's whole product — must reach neither git nor this check.
+pub(crate) fn is_live_checkout(store: &Path) -> bool {
+    store.join(".git").is_file() && self::bare_dir(store).join("HEAD").is_file()
+}
+
+/// Refuse to create a plan repo underneath a directory that already holds
+/// something.
+///
+/// Raised before the first byte is written, which is the entire point. The
+/// case that made it necessary: `mkdir foo.plan && forgectl --db foo.plan import
+/// ledger.json` used to pass every guard, render and write `plan.yaml` plus
+/// every feature, group and archived file, and only then die at `git add -A`
+/// with "not a git repository" — leaving a directory full of plan files that
+/// no repository, no commit and no later command knows anything about. An
+/// empty directory is fine and is deliberately allowed: `git worktree add`
+/// takes one, and refusing it would refuse `import` into a path the caller
+/// created a moment earlier, which is the exact case that command is for.
+fn refuse_an_occupied_store_path(store: &Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(store) else {
+        // Not there at all, or not readable: `worktree add` is the one that
+        // gets to have an opinion, and its message will be git's own.
+        return Ok(());
+    };
+    if entries.count() == 0 {
+        return Ok(());
     }
+    Err(format!(
+        "{} already exists and is not a plan store: it holds files, but there is no \
+         plan repository at {}. Refusing to write plan files into it, because they \
+         would be unversioned and no later command would find them. Move that \
+         directory aside, or point --db somewhere else.",
+        store.display(),
+        self::bare_dir(store).display()
+    ))
+}
 
-    /// A feature's linked worktree and the main checkout are two views of one
-    /// project, so they must reach one ledger. Forking a second store here is
-    /// the failure the common-dir walk exists to prevent.
-    #[test]
-    fn a_linked_worktree_and_its_main_checkout_share_one_store() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-worktree");
-        let repo = root.join("ctl");
-        std::fs::create_dir_all(&repo).unwrap();
-        sh(
-            &repo,
-            "git init -qb main && git config user.email t@t.t && git config user.name t \
-             && echo one > tracked.txt && git add -A && git commit -qm init \
-             && git worktree add -q ../wt-foo -b feature/w main",
-        );
-        let wt = root.join("wt-foo");
-
-        let from_main = in_dir(&repo, || resolve_plan_path(None));
-        let from_wt = in_dir(&wt, || resolve_plan_path(None));
-
-        let expected = std::fs::canonicalize(&root).unwrap().join("ctl.plan");
-        assert_eq!(from_main, expected);
-        assert_eq!(
-            from_wt, expected,
-            "the worktree must resolve to the main checkout's store, not its own"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
+/// Ask [`refuse_an_occupied_store_path`] once *before* the write lock is taken,
+/// so that a path forgectl is about to decline gets no lock file beside it.
+///
+/// This is the same question `bootstrap` asks, deliberately asked twice, and
+/// the duplication buys one specific thing. `lock::hold` creates
+/// `<store>.write-lock` before anything has decided whether the store may be
+/// written at all — it has to, because the bootstrap that decides is one of
+/// the things the lock covers — so a `forgectl --db ~/photos add-feature x` that
+/// is correctly refused for pointing at somebody else's directory used to
+/// leave `~/photos.write-lock` behind in their home directory. Nothing ever
+/// cleaned that up, and it could not safely be cleaned up afterwards either:
+/// unlinking a lock file while another process is polling the same inode is
+/// how two writers end up holding two different locks and calling it mutual
+/// exclusion.
+///
+/// Asking first costs one `stat` on the ordinary path — a store with a repo
+/// behind it skips the `read_dir` entirely — and weakens nothing, because
+/// neither answer is acted on as if it were still true later. If the directory
+/// fills up after this returns `Ok`, the bootstrap refuses under the lock as
+/// it always did. If it is emptied after this refuses, a save that could have
+/// worked is refused and the re-run the message asks for does it. What is not
+/// possible is the third case: this cannot let a save through that the check
+/// under the lock would stop.
+pub(super) fn decline_before_locking(store: &Path) -> Result<(), String> {
+    // `HEAD` as a regular file is git's own smallest "there is a repository
+    // here", exactly as in `bootstrap`, and a store that has one is a store
+    // this question is not about: the lock file belongs beside it.
+    if self::bare_dir(store).join("HEAD").is_file() {
+        return Ok(());
     }
-
-    /// A `clone --bare` + `worktree add` layout. Two separate things are being
-    /// asserted at once and both have bitten before: the anchor is the bare
-    /// repo's own directory rather than its parent, and the trailing `.git` is
-    /// stripped from the stem, so `proj.git` yields `proj.plan` — never
-    /// `proj.git.plan`, and never the parent directory's name.
-    #[test]
-    fn a_bare_repo_resolves_to_a_sibling_plan_not_a_git_plan() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-bare");
-        sh(&root, "git init -qb main --bare proj.git");
-        sh(
-            &root.join("proj.git"),
-            "git worktree add -q ../wt -b checkout",
-        );
-        let wt = root.join("wt");
-
-        let canonical = std::fs::canonicalize(&root).unwrap();
-        let from_wt = in_dir(&wt, || resolve_plan_path(None));
-        assert_eq!(
-            from_wt,
-            canonical.join("proj.plan"),
-            "a bare repo must anchor a sibling `proj.plan`"
-        );
-        assert_ne!(from_wt, canonical.join("proj.git.plan"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Two bare repos sharing a parent directory are unrelated projects. The
-    /// `.git` strip must not merge them into one store — the collision this
-    /// repo already paid for once, in the other direction.
-    #[test]
-    fn two_sibling_bare_repos_get_distinct_stores() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-siblings");
-        sh(
-            &root,
-            "git init -qb main --bare a.git && git init -qb main --bare b.git",
-        );
-        sh(
-            &root.join("a.git"),
-            "git worktree add -q ../a-wt -b checkout",
-        );
-        sh(
-            &root.join("b.git"),
-            "git worktree add -q ../b-wt -b checkout",
-        );
-
-        let canonical = std::fs::canonicalize(&root).unwrap();
-        let from_a = in_dir(&root.join("a-wt"), || resolve_plan_path(None));
-        let from_b = in_dir(&root.join("b-wt"), || resolve_plan_path(None));
-
-        assert_eq!(from_a, canonical.join("a.plan"));
-        assert_eq!(from_b, canonical.join("b.plan"));
-        assert_ne!(from_a, from_b, "sibling bare repos must not share a store");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Outside any git repo there is no anchor, so resolution falls back to
-    /// the store named `.forgectl.plan` *here* rather than erroring out — same
-    /// shape as the `.forgectl.db` default it replaces.
-    ///
-    /// "Here" is nailed down to a directory, which is the whole difference
-    /// between a default store that works and one that cannot be written: the
-    /// bare name went straight to `git -C .forgectl.plan` in a child already
-    /// started inside `.forgectl.plan`, so the documented default store of
-    /// every non-git project refused every save with no user error involved.
-    #[test]
-    fn outside_a_git_repo_the_store_is_the_fallback_in_this_directory() {
-        let _guard = lock_process_env();
-        let dir = scratch("forgectl-plan-paths-non-git");
-        let resolved = in_dir(&dir, || resolve_plan_path(None));
-        assert_eq!(
-            resolved,
-            std::fs::canonicalize(&dir)
-                .unwrap()
-                .join(FALLBACK_STORE_NAME)
-        );
-        assert!(resolved.is_absolute());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A relative `--db` names a store in the directory the command was run
-    /// in, and resolution is the last place that is still known.
-    ///
-    /// The three shapes are the three a human types. Two of them used to reach
-    /// git unchanged and fail there — `git -C <store>` runs in a child started
-    /// *in* `<store>`, so the path was resolved twice and `forgectl --db ./p
-    /// add-feature x` reported the feature added and then `fatal: cannot
-    /// change to ./p`. The third, `../x`, is the one family that came out
-    /// right anyway, because `../x` read from inside `../x` names `../x` again
-    /// — which is exactly why the documented `--db ../ctl.plan` idiom hid the
-    /// bug for as long as it did, and why it is pinned here: anchoring must
-    /// not quietly send the shape that worked somewhere else.
-    #[test]
-    fn a_relative_explicit_store_is_anchored_at_the_working_directory() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-relative");
-        let canonical = std::fs::canonicalize(&root).unwrap();
-        let here = canonical.join("here");
-        std::fs::create_dir_all(&here).unwrap();
-
-        let resolve = |named: &str| {
-            let named = named.to_string();
-            in_dir(&here, || resolve_plan_path(Some(PathBuf::from(named))))
-        };
-
-        assert_eq!(resolve("./nested.plan"), here.join("nested.plan"));
-        assert_eq!(resolve("nested.plan"), here.join("nested.plan"));
-        assert_eq!(
-            resolve("../sibling.plan"),
-            canonical.join("here/../sibling.plan"),
-            "`..` stays a `..`: resolving it lexically is a lie across a symlink"
-        );
-        for named in ["./nested.plan", "nested.plan", "../sibling.plan"] {
-            assert!(
-                resolve(named).is_absolute(),
-                "`--db {named}` must not reach git as a relative path"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// An absolute `--db` is still handed on untouched, `.` segments aside:
-    /// every caller that passes one — six subprocess hand-offs, the shell's
-    /// argv re-injection, the supervisor spawn — has to keep naming the store
-    /// it named before.
-    ///
-    /// No working directory is set up for this one, and none is locked: an
-    /// absolute store is the same store from anywhere, which is the property
-    /// under test.
-    #[test]
-    fn an_absolute_store_survives_anchoring_unchanged() {
-        assert_eq!(
-            resolve_plan_path(Some(PathBuf::from("/srv/plans/./proj.plan"))),
-            PathBuf::from("/srv/plans/proj.plan")
-        );
-    }
-
-    /// The forge-managed oracle. An empty directory is the case that matters:
-    /// under `Path::exists()` it read as managed, which flips `tree-status`
-    /// from "not applicable" to "dirty trunk" and blocks session exit.
-    #[test]
-    fn is_managed_needs_plan_yaml_to_be_a_regular_file() {
-        let store = scratch("forgectl-plan-paths-managed");
-        assert!(!is_managed(&store), "an empty directory is not a store");
-        assert!(
-            !is_managed(&store.join("nope")),
-            "a missing directory is not a store"
-        );
-
-        std::fs::create_dir_all(store.join("plan.yaml")).unwrap();
-        assert!(
-            !is_managed(&store),
-            "a *directory* named plan.yaml is not a store"
-        );
-        std::fs::remove_dir(store.join("plan.yaml")).unwrap();
-
-        std::fs::write(store.join("plan.yaml"), "format_version: 1\n").unwrap();
-        assert!(is_managed(&store));
-
-        let _ = std::fs::remove_dir_all(&store);
-    }
-
-    /// The bare repo and the sidecar directory are pure string derivations, and
-    /// the one that is easy to get wrong is `bare_dir`: it appends to the
-    /// store's *name*, so the result is a sibling `ctl.plan.git` and never a
-    /// child `ctl.plan/.git`.
-    #[test]
-    fn the_bare_repo_and_sidecars_hang_off_the_store_name() {
-        let store = Path::new("/home/l/superfield/ctl.plan");
-        assert_eq!(
-            bare_dir(store),
-            Path::new("/home/l/superfield/ctl.plan.git")
-        );
-        assert_eq!(
-            sidecar_dir(store),
-            Path::new("/home/l/superfield/ctl.plan.git/forgectl")
-        );
-        assert_eq!(
-            bare_dir(Path::new(".forgectl.plan")),
-            Path::new(".forgectl.plan.git"),
-            "a relative store stays relative"
-        );
-    }
-
-    /// The path formula on its own, without a repo to grow around it.
-    #[test]
-    fn the_sibling_formula_strips_exactly_one_trailing_git() {
-        assert_eq!(
-            sibling_plan_path(Path::new("/home/l/superfield/ctl")),
-            Path::new("/home/l/superfield/ctl.plan")
-        );
-        assert_eq!(
-            sibling_plan_path(Path::new("/srv/git/proj.git")),
-            Path::new("/srv/git/proj.plan")
-        );
-        assert_eq!(
-            sibling_plan_path(Path::new("/srv/git/proj.git.git")),
-            Path::new("/srv/git/proj.git.plan"),
-            "only the last .git comes off"
-        );
-        assert_eq!(
-            sibling_plan_path(Path::new("/srv/git/.git")),
-            Path::new("/srv/git/.git.plan"),
-            "stripping to an empty stem would name the parent's own directory"
-        );
-    }
-
-    /// Standing inside the plan store must resolve to that store, not to a
-    /// second one named after it.
-    ///
-    /// The checkout is a git worktree of `<store>.git`, so `--git-common-dir`
-    /// there answers the *bare plan repo* and the sibling formula appended
-    /// another `.plan`: `cd ctl.plan && forgectl status-summary` reported an empty
-    /// ledger from `ctl.plan.plan`, and a mutating command would have
-    /// bootstrapped a whole second store beside the real one. Both places a
-    /// human ends up when they go looking — the checkout the docs tell agents
-    /// to `git -C` into, and the bare repo beside it — are asserted.
-    #[test]
-    fn resolving_from_inside_the_store_lands_on_that_store() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-inside-store");
-        let canonical = std::fs::canonicalize(&root).unwrap();
-        let store = canonical.join("ctl.plan");
-        crate::plan::bootstrap(&store).expect("bootstrap failed");
-
-        let from_checkout = in_dir(&store, || resolve_plan_path(None));
-        assert_eq!(
-            from_checkout, store,
-            "the plan checkout resolved to a second store"
-        );
-
-        let from_bare = in_dir(&bare_dir(&store), || resolve_plan_path(None));
-        assert_eq!(
-            from_bare, store,
-            "the bare plan repo resolved to a second store"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The write lock is never a file *in* the store, for any spelling of the
-    /// store's path.
-    ///
-    /// The invariant is the whole reason [`write_lock_path`] appends to the
-    /// path instead of rebuilding it from [`Path::file_name`], and the two
-    /// ways of getting it wrong are both in this table. The
-    /// `file_name`-and-fallback shape this replaced answered
-    /// `<store>/.write-lock` for `.` and `..`, which is a dotfile inside a
-    /// checkout whose cleanliness a save asserts. A bare append with no trim
-    /// answers the same thing for a path a shell completed with a trailing
-    /// separator. Either way the lock file's own name comes out as exactly
-    /// `.write-lock` — a name that can only mean "inside something" — so that
-    /// is what this asserts it never is.
-    #[test]
-    fn the_write_lock_is_a_sibling_however_the_store_is_spelled() {
-        for spelling in [
-            "/srv/plans/proj.plan",
-            "/srv/plans/proj.plan/",
-            "/srv/plans/proj.plan///",
-            "proj.plan",
-            "nested/deeper/proj.plan",
-            ".",
-            "..",
-        ] {
-            let lock = write_lock_path(Path::new(spelling));
-            assert_ne!(
-                lock.file_name().expect("a lock file always has a name"),
-                ".write-lock",
-                "the lock for `{spelling}` is a dotfile inside the store: {}",
-                lock.display()
-            );
-        }
-
-        // And for the spellings that name a directory, "not inside" is the
-        // stronger statement it sounds like: same parent, name extended.
-        for spelling in ["/srv/plans/proj.plan", "/srv/plans/proj.plan/"] {
-            let store = Path::new(spelling);
-            let lock = write_lock_path(store);
-            assert_eq!(
-                lock,
-                Path::new("/srv/plans/proj.plan.write-lock"),
-                "the lock for `{spelling}` is not the store's sibling"
-            );
-            assert!(
-                !lock.starts_with(store),
-                "the lock for `{spelling}` is under the store"
-            );
-        }
-    }
-
-    /// The name is not proof on its own. A real code repository that happens
-    /// to be called `notes.plan` still gets its own sibling store, because it
-    /// has no `refs/heads/plan` for the store test to find.
-    #[test]
-    fn a_code_repo_merely_named_dot_plan_still_gets_a_sibling_store() {
-        let _guard = lock_process_env();
-        let root = scratch("forgectl-plan-paths-named-plan");
-        let canonical = std::fs::canonicalize(&root).unwrap();
-        sh(&root, "git init -qb main --bare notes.plan.git");
-        sh(
-            &canonical.join("notes.plan.git"),
-            "git worktree add -q ../notes.plan -b checkout",
-        );
-
-        let resolved = in_dir(&canonical.join("notes.plan"), || resolve_plan_path(None));
-        assert_eq!(
-            resolved,
-            canonical.join("notes.plan.plan"),
-            "a repo with no plan branch is a code repo, whatever it is called"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
+    refuse_an_occupied_store_path(store)
 }
