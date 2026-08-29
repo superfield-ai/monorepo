@@ -1,0 +1,875 @@
+use crate::*;
+
+pub(super) fn execute(
+    db: &mut Database,
+    command: Commands,
+    agent: Option<&str>,
+    now: u64,
+) -> CommandOutcome {
+    match command {
+        // --- Tier 3: Mutation workflows ---
+        Commands::MergeFeature { id, no_push } => {
+            // Every way out of this arm short of an actual merge goes to
+            // stderr and takes a non-zero status with it, for the reason
+            // `backup` gives: the only callers of merge-feature that are not a
+            // human are `workctl`'s loop and the plugin's `/forgectl:done`,
+            // neither of which reads stdout for a verdict. A refusal that
+            // arrived as exit 0 with the reason on stdout is precisely how a
+            // correct "not ready" was being read downstream as a merge.
+            let reasons = db.check_merge_ready(&id);
+            if !reasons.is_empty() {
+                eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
+                eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
+                return CommandOutcome::refused();
+            }
+            let (branch, gated_sha) = match db.features.get(&id) {
+                Some(f) => (f.branch_name.clone(), f.branch_sha.clone()),
+                None => {
+                    eprintln!("Feature {} not found", id);
+                    return CommandOutcome::refused();
+                }
+            };
+            let trunk = db.effective_default_branch().to_string();
+            let current = forge_git::git_current_branch().unwrap_or_default();
+            if current != trunk {
+                let r = forge_git::run("git", &["checkout", &trunk]);
+                if !r.exit_ok {
+                    eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
+                    return CommandOutcome::failed();
+                }
+            }
+            // The re-verify half of `gate-sha-binding`: `check_merge_ready`
+            // above judged `gated_sha`, but that judgement was made against
+            // whatever `db` last synced, which can be older than this exact
+            // moment by however long an agent loop, a claim, or a second
+            // process take to reach here. Re-resolving the branch's actual
+            // tip right before the merge — rather than trusting `gated_sha`
+            // all the way to `git merge` — closes the window where a commit
+            // pushed onto `branch` after the gate ran, and never itself
+            // gated, would otherwise be merged as if it had been. This is
+            // deliberately the *last* git-reading step before the merge
+            // itself, not the first thing in this arm, so it covers as much
+            // of the window as this command can.
+            let actual_tip = forge_git::git_head_sha(&branch);
+            if actual_tip != gated_sha {
+                eprintln!(
+                    "{}: branch '{}' moved since the gates were evaluated (gated {}, now {}) — \
+                     refusing to merge a commit nothing has gated. Run `forgectl sync-all {}` \
+                     and re-check.",
+                    id,
+                    branch,
+                    gated_sha.as_deref().unwrap_or("none"),
+                    actual_tip.as_deref().unwrap_or("none"),
+                    id
+                );
+                if current != trunk {
+                    let _ = forge_git::run("git", &["checkout", &current]);
+                }
+                return CommandOutcome::refused();
+            }
+            let r = forge_git::run(
+                "git",
+                &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
+            );
+            if !r.exit_ok {
+                eprintln!("Merge failed: {}", r.stderr);
+                if current != trunk {
+                    let _ = forge_git::run("git", &["checkout", &current]);
+                }
+                return CommandOutcome::failed();
+            }
+            // Record the commit just written, so merged-ness is a fact from
+            // here on rather than a status someone set. The grep fallback in
+            // sync_branch is a backfill for rows predating this; this is the
+            // real answer going forward, and it survives a schema wipe because
+            // it can be re-derived from trunk.
+            let merge_sha = forge_git::git_head_sha(&trunk);
+            if let Some(f) = db.features.get_mut(&id) {
+                f.merge_commit = merge_sha;
+                f.status = FeatureStatus::Merged;
+                // The work reached trunk, so nobody holds it any more. Left
+                // set, the claim outlives the feature: every merged row in
+                // this plan still names the agent that took it, which is what
+                // made 22 dead claims read live.
+                forge_core::release_claim(f);
+            }
+            let _ = forge_git::run("git", &["branch", "-d", &branch]);
+            println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            // A failed push must never undo or fail the merge: the merge
+            // already happened locally, and that has to stay true regardless
+            // of network state. This is also why the push runs after the
+            // branch delete above rather than gating it.
+            if no_push {
+                // Silent: --no-push is an explicit request to stay local.
+            } else {
+                // The same push `backup` runs, so the two can never come to
+                // mean different things by "push the trunk"; only the wording
+                // of the outcome is this caller's own.
+                match forge_git::git_push_to_origin(&trunk) {
+                    forge_git::PushOutcome::Pushed => println!("pushed origin/{}", trunk),
+                    forge_git::PushOutcome::NoRemote => {
+                        println!("no 'origin' remote — merge stayed local")
+                    }
+                    forge_git::PushOutcome::Failed(err) => println!(
+                        "push failed — local merge is intact; retry with forgectl backup: {}",
+                        err
+                    ),
+                    // Unreachable through a config file, which validates
+                    // 'trunk' as it loads, but reachable through --trunk and
+                    // $FORGECTL_TRUNK, which do not go through that check.
+                    forge_git::PushOutcome::InvalidBranch => println!(
+                        "trunk '{}' is not a valid branch name — merge stayed local",
+                        trunk
+                    ),
+                }
+            }
+            CommandOutcome::changed()
+        }
+
+        Commands::Backup { branch } => {
+            let report = backup(db, branch);
+            if report.exit_code() == 0 {
+                println!("{}", report.message());
+                CommandOutcome::ok()
+            } else {
+                // A failure goes to stderr and takes a non-zero status with
+                // it: the only reason to run this command is to learn whether
+                // the push landed, and a caller that has to parse stdout to
+                // find out is a caller that will miss it. It is handed back
+                // rather than exited on, so the same refusal inside `forgectl
+                // shell` ends the command instead of the session.
+                eprintln!("{}", report.message());
+                CommandOutcome::with_code(report.exit_code())
+            }
+        }
+
+        Commands::ValidateFeature { id } => {
+            // Validation is about the record, so the record has to be here.
+            // Judging an archived feature by the stub the load left in its
+            // place would report a missing problem, a missing test plan and a
+            // risk out of range for a feature whose file has all three — and
+            // the groups too, because "not assigned to any group" is answered
+            // by scanning every group's children and a stub group has none.
+            db.thaw_groups();
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            // The unknown-id exception, before the issue list. `validate_feature`
+            // reports "feature 'x' not found" as an ordinary issue line, so the
+            // deliberate exit 0 below — right for a real feature with real
+            // problems — also covered a typo, and answered it as though the
+            // record had been read and found wanting.
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            }
+            let issues = db.validate_feature(&id);
+            if issues.is_empty() {
+                println!("{}: validated OK", id);
+            } else {
+                for i in &issues {
+                    println!("  {}: {}", id, i);
+                }
+            }
+            // Exit 0 either way, like `check-merge-ready` and the audits: this
+            // reports on a record, it does not gate anything, and
+            // `/forgectl:add` and `/forgectl:spec` both run it expecting a
+            // list rather than a verdict on their own success.
+            CommandOutcome::ok()
+        }
+
+        // --- Priority management ---
+        Commands::Bump { id } => match db.bump_to_soonest(&id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::BumpNow { id } => match db.bump_now(&id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::ClearBumpNow { id } => {
+            db.clear_bump_now(&id);
+            println!("{}: bump_now cleared", id);
+            CommandOutcome::changed()
+        }
+
+        // --- Adhoc work ---
+        Commands::Capture {
+            id,
+            message,
+            push,
+            dry_run,
+            pathspecs,
+        } => {
+            let trunk = db.effective_default_branch().to_string();
+            let branch = format!("feature/{}", id);
+
+            // Every refusal below returns before anything is staged, switched
+            // or written: capture runs `git add`, which makes it the most
+            // destructive thing forgectl does, so a bad invocation has to be a
+            // no-op rather than a partial one.
+            if db.features.contains_key(&id) {
+                println!("Error: feature {} already exists — pick another id", id);
+                return CommandOutcome::refused();
+            }
+            // `-m` is both the commit subject and the new feature's problem
+            // statement, so an empty one would write a blank subject and file
+            // the work under a problem nothing downstream can read. Refused
+            // here, with the other argument checks, because the alternative is
+            // discovering it after `git add` has already run.
+            let message = match message.as_deref().map(clean_problem).transpose() {
+                Ok(text) => text,
+                Err(why) => {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
+            };
+            if forge_git::git_is_linked_worktree() {
+                println!(
+                    "Error: this is a linked worktree, not the {} checkout.",
+                    trunk
+                );
+                println!("  Capture commits trunk's working tree; run it from the main checkout.");
+                return CommandOutcome::refused();
+            }
+            if let Some(op) = forge_git::git_operation_in_progress() {
+                println!("Error: a {} is in progress — finish or abort it first.", op);
+                println!("  Capturing now would commit its intermediate state.");
+                return CommandOutcome::refused();
+            }
+            match forge_git::git_current_branch() {
+                Some(b) if b == trunk => {}
+                Some(b) => {
+                    println!(
+                        "Error: HEAD is on '{}', not the configured trunk '{}'.",
+                        b, trunk
+                    );
+                    println!("  Work on a feature branch is already captured — commit it there.");
+                    return CommandOutcome::refused();
+                }
+                None => {
+                    println!(
+                        "Error: HEAD is detached; capture needs to be on '{}'.",
+                        trunk
+                    );
+                    return CommandOutcome::refused();
+                }
+            }
+            if forge_git::git_branch_exists(&branch) {
+                println!("Error: branch '{}' already exists", branch);
+                return CommandOutcome::refused();
+            }
+            if forge_git::git_is_worktree_clean() {
+                // Exit 0: nothing to capture because there is nothing wrong.
+                // The pathspec case below is the opposite — the caller named
+                // paths and none of them exist, which is a request that could
+                // not be honoured.
+                println!("Nothing to capture: {} is clean.", trunk);
+                return CommandOutcome::ok();
+            }
+
+            // Ignored files never appear here — `git status --porcelain` omits
+            // them. The plan store no longer needs that: it is a sibling of
+            // the repo root, outside this worktree entirely, so a capture
+            // structurally cannot see plan churn or commit it.
+            // Ask git which paths the pathspecs actually select, rather than
+            // matching them here: a prefix match gets globs, directories and
+            // renames wrong, and capture would then report a different set
+            // than the one it committed.
+            let captured = forge_git::git_dirty_paths_for(&pathspecs);
+            if captured.is_empty() {
+                println!("Nothing to capture: no dirty path matches the given pathspecs.");
+                return CommandOutcome::refused();
+            }
+            let subject = message
+                .clone()
+                .unwrap_or_else(|| format!("Capture in-flight work as {}", id));
+            let commit_msg = format!("{}\n\nforgectl-feature: {}\n", subject, id);
+
+            if dry_run {
+                println!("Would capture onto '{}' from '{}':", branch, trunk);
+                for path in &captured {
+                    println!("  {}", path);
+                }
+                let untouched = forge_git::git_dirty_paths().len() - captured.len();
+                if untouched > 0 {
+                    println!("Leaving {} other dirty path(s) on {}.", untouched, trunk);
+                }
+                println!("Commit subject: {}", subject);
+                println!("Nothing was changed.");
+                return CommandOutcome::ok();
+            }
+
+            if !forge_git::git_switch_new_branch(&branch) {
+                println!("Error: could not create branch '{}'", branch);
+                return CommandOutcome::failed();
+            }
+            // From here a failure must put HEAD back on trunk, or the caller is
+            // left on a branch they did not ask to be on.
+            let restore = |why: &str| -> CommandOutcome {
+                println!("Error: {}", why);
+                if !forge_git::git_checkout(&trunk) {
+                    println!(
+                        "  and could not switch back to '{}' — you are on '{}'",
+                        trunk, branch
+                    );
+                } else {
+                    forge_git::git_delete_branch(&branch);
+                }
+                CommandOutcome::failed()
+            };
+            if !forge_git::git_add(&pathspecs) {
+                return restore("git add failed; nothing was committed");
+            }
+            if !forge_git::git_commit(&commit_msg) {
+                return restore("git commit failed (nothing staged?); nothing was committed");
+            }
+            let sha = forge_git::git_head_sha(&branch);
+            if !forge_git::git_checkout(&trunk) {
+                println!(
+                    "Warning: committed to '{}' but could not switch back to '{}'",
+                    branch, trunk
+                );
+            }
+
+            if let Err(e) = db.adhoc_start(&id, &branch) {
+                println!(
+                    "Warning: work is committed on '{}' but the ledger rejected it: {}",
+                    branch, e
+                );
+                return CommandOutcome::failed();
+            }
+            if let Some(f) = db.features.get_mut(&id) {
+                f.branch_sha = sha.clone();
+                f.draft = false;
+                if let Some(m) = message {
+                    f.problem = m;
+                }
+                f.expected_touchpoints = captured.clone();
+            }
+
+            println!(
+                "{}: captured {} path(s) onto '{}'",
+                id,
+                captured.len(),
+                branch
+            );
+            let left = forge_git::git_dirty_paths().len();
+            if left > 0 {
+                println!(
+                    "  {} path(s) still dirty on {} — capture them separately",
+                    left, trunk
+                );
+            }
+            if let Some(sha) = sha {
+                println!("  commit {}", &sha[..sha.len().min(8)]);
+            }
+            if push {
+                // A failed push does not fail the capture, for the reason
+                // `merge-feature` gives: the commit already exists on the
+                // branch, and that has to stay true whatever the network did.
+                // `capture` is asked to get the work off the trunk and onto a
+                // branch; pushing it is the part `forgectl backup` is the retry
+                // for, and backup is the command that exits 1 when a push is
+                // the whole of the job.
+                if forge_git::git_push(&branch) {
+                    println!("  pushed to origin/{}", branch);
+                } else {
+                    println!("  push failed — the work is committed locally; retry with git push");
+                }
+            }
+            CommandOutcome::changed()
+        }
+
+        Commands::AdhocStart { id, branch } => match db.adhoc_start(&id, &branch) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::AdhocStatus => {
+            let adhoc: Vec<&Feature> = db.features.values().filter(|f| f.adhoc).collect();
+            if adhoc.is_empty() {
+                println!("No adhoc features.");
+            } else {
+                for f in &adhoc {
+                    println!(
+                        "{} [{}] {} branch={}",
+                        f.id, f.status, f.problem, f.branch_name
+                    );
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        Commands::AdhocIntegrate { id, group } => match db.adhoc_integrate(&id, &group) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::refused()
+            }
+        },
+
+        // --- Tier 4: Auto loop ---
+        Commands::Tick { allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "tick") {
+                return CommandOutcome::refused();
+            }
+            // Phase 1: Cleanup — remove worktrees for merged features
+            let worktrees = forge_git::git_worktree_list();
+            let mut cleaned = 0;
+            for (path, branch) in &worktrees {
+                let feature_id = db
+                    .features
+                    .iter()
+                    .find(|(_, f)| &f.branch_name == branch)
+                    .map(|(id, _)| id.clone());
+                if let Some(fid) = feature_id {
+                    if db.features[&fid].status.is_done() && forge_git::git_worktree_remove(path) {
+                        cleaned += 1;
+                    }
+                }
+            }
+            if cleaned > 0 {
+                forge_git::git_worktree_prune();
+                println!("Cleaned {} stale worktrees.", cleaned);
+            }
+
+            // Phase 2: Sync all non-terminal features
+            let ids: Vec<String> = db
+                .features
+                .keys()
+                .filter(|id| !db.features[*id].status.is_done())
+                .cloned()
+                .collect();
+
+            // Folded rather than printed and forgotten, for the reason
+            // `sync-all` gives above: a tick whose gates could not run has not
+            // observed the reality the rest of the tick then selects against.
+            let mut synced = CommandOutcome::ok();
+            if !ids.is_empty() {
+                println!("Syncing {} features...", ids.len());
+                for id in &ids {
+                    let report = forge_workflow::sync_all_feature(db, id);
+                    for msg in &report.messages {
+                        println!("  {}", msg);
+                    }
+                    if !report.every_gate_ran() {
+                        synced = synced.then(CommandOutcome::failed());
+                    }
+                }
+            }
+
+            // Phase 3: Select — primary + speculative. Through `caller_of`,
+            // which is also what the `SelectNext`, `SelectBatch`, `Claim`,
+            // `ReleaseClaim`, `ShowReady` and `ShowPlan` arms above call — grep
+            // `caller_of(` for the list. An absent identity has to resolve to
+            // the same string in all seven, or a feature claimed via
+            // `select-next --claim` reads here as held by someone else instead
+            // of the same caller resuming.
+            let caller = caller_of(agent);
+            let selection = db.select_batch_with_skips(Some(caller), now, 2);
+            let batch = selection.picks;
+            if batch.is_empty() {
+                // Phase 6: Idle — suggest what to unblock
+                println!("\nNo features ready to develop.");
+                let open: Vec<(&String, &Feature)> = db
+                    .features
+                    .iter()
+                    .filter(|(_, f)| !f.status.is_done())
+                    .collect();
+                if open.is_empty() {
+                    println!("All features done.");
+                } else {
+                    let mut blocked_features: Vec<(&String, Vec<&String>)> = Vec::new();
+                    for (id, f) in &open {
+                        let missing: Vec<&String> = f
+                            .dependencies
+                            .iter()
+                            .filter(|dep| db.features.get(*dep).is_none_or(|d| !d.status.is_done()))
+                            .collect();
+                        if !missing.is_empty() {
+                            blocked_features.push((id, missing));
+                        }
+                    }
+                    if !blocked_features.is_empty() {
+                        println!("Blocked features:");
+                        for (id, deps) in &blocked_features {
+                            let names: Vec<&str> = deps.iter().map(|d| d.as_str()).collect();
+                            println!("  {} waiting on: {}", id, names.join(", "));
+                        }
+                    }
+                }
+            } else {
+                // Phase 4: Dispatch — report what to work on
+                for (i, id) in batch.iter().enumerate() {
+                    let f = &db.features[id];
+                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                    println!(
+                        "\n  {} {} [{}] {} (risk={})",
+                        label,
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
+                    );
+                    if let Some(pos) = db.group_position(id) {
+                        println!("    {}", pos);
+                    }
+                    let reasons = db.check_merge_ready(id);
+                    if !reasons.is_empty() {
+                        println!("    merge-blocked: {}", reasons.join(", "));
+                    } else {
+                        println!("    READY TO MERGE");
+                    }
+                    db.record_select(id);
+                }
+                // Why the wave is as wide as it is. `select-batch` prints
+                // the same lines from the same `SelectedBatch.skipped`, so the
+                // two surfaces a human reads agree. They are not the only
+                // callers of the selector: `workctl loop --parallel` calls
+                // `Database::select_batch`, which returns `.picks` alone, so
+                // that loop still narrows without saying so — see the comment
+                // on its selection block. One blank line ahead of the block
+                // rather than one per line: the picks above are stanzas, the
+                // skips are a list.
+                if !selection.skipped.is_empty() {
+                    println!();
+                    for skip in &selection.skipped {
+                        println!("  SKIP {}", skip);
+                    }
+                }
+                // Phase 5: Compact — agent handles commit/push
+                println!("\nAgent: commit, push, then run `forgectl sync-all <id>`.");
+            }
+            CommandOutcome::changed().then(synced)
+        }
+
+        Commands::AutoLoop { max, allow_dirty } => {
+            let mut count = 0;
+            // Every tick's outcome, folded. Dropping them is what this loop
+            // used to do, and it cost more than a status: a tick records
+            // selections and sync results, so the loop reported "not dirty",
+            // `run` skipped the save, and a bounded auto-loop threw away
+            // everything all of its ticks had learned.
+            let mut so_far = CommandOutcome::ok();
+            loop {
+                count += 1;
+                if max > 0 && count > max {
+                    break;
+                }
+                println!("=== tick {} ===", count);
+                let tick = execute_command(db, Commands::Tick { allow_dirty }, agent, now_secs());
+                so_far = so_far.then(tick);
+                if auto_loop_stops_here(max, tick) {
+                    break;
+                }
+                if max == 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            }
+            so_far
+        }
+
+        Commands::RetryStalled => {
+            let stalled: Vec<String> = db
+                .features
+                .keys()
+                .filter(|id| {
+                    let f = &db.features[*id];
+                    !f.status.is_done() && !f.ci_checks_green && f.branch_sha.is_some()
+                })
+                .cloned()
+                .collect();
+            if stalled.is_empty() {
+                println!("No stalled features.");
+                return CommandOutcome::ok();
+            }
+            let mut outcome = CommandOutcome::changed();
+            for id in &stalled {
+                match forge_workflow::run_ci(db, id) {
+                    Ok(msg) => println!("  {}", msg),
+                    Err(e) => {
+                        // The other features' results are still worth saving,
+                        // so this stays dirty; what it stops doing is claiming
+                        // that every stalled feature was retried.
+                        eprintln!("  {} error: {}", id, e);
+                        outcome = outcome.then(CommandOutcome::failed().and_changed());
+                    }
+                }
+            }
+            outcome
+        }
+
+        Commands::Remediate { id } => {
+            let reasons = db.check_merge_ready(&id);
+            if reasons.is_empty() {
+                println!("{}: already ready", id);
+                // `clear_remediation` removes the attempt counter, so this arm
+                // reports a dirty database rather than a clean one. It used to
+                // say "nothing to save" and the reset was thrown away with the
+                // process — the same discarded-result defect as everywhere
+                // else here, just pointing the other way.
+                db.clear_remediation(&id);
+                return CommandOutcome::changed();
+            }
+            let max_attempts = 3;
+            let attempts = db.remediation_attempts(&id);
+            if attempts >= max_attempts {
+                println!(
+                    "{}: max remediation attempts ({}) reached, needs human intervention",
+                    id, max_attempts
+                );
+                return CommandOutcome::refused();
+            }
+            println!(
+                "{}: remediation attempt {}/{}",
+                id,
+                attempts + 1,
+                max_attempts
+            );
+            for reason in &reasons {
+                match *reason {
+                    "checks-not-green" => {
+                        println!("  re-running CI...");
+                        if let Ok(msg) = forge_workflow::run_ci(db, &id) {
+                            println!("    {}", msg);
+                        }
+                    }
+                    "review-stale" | "review-fail" => {
+                        println!("  re-running review...");
+                        if let Ok(msg) = forge_workflow::sync_review(db, &id) {
+                            println!("    {}", msg);
+                        }
+                    }
+                    "branch-not-mergeable" | "branch-behind" => {
+                        println!("  attempting rebase...");
+                        let f = match db.features.get(&id) {
+                            Some(f) => f,
+                            None => continue,
+                        };
+                        let branch = f.branch_name.clone();
+                        let trunk = db.effective_default_branch().to_string();
+                        let r = forge_git::run("git", &["checkout", &branch]);
+                        if r.exit_ok {
+                            let r2 = forge_git::run("git", &["rebase", &trunk]);
+                            if !r2.exit_ok {
+                                let _ = forge_git::run("git", &["rebase", "--abort"]);
+                            }
+                            let _ = forge_git::run("git", &["checkout", &trunk]);
+                        }
+                    }
+                    _ => println!("  no auto-remediation for: {}", reason),
+                }
+            }
+            db.record_remediation(&id);
+            CommandOutcome::changed()
+        }
+
+        Commands::IdleWork => {
+            let ready = db.ready_features();
+            if !ready.is_empty() {
+                println!("Features ready to develop:");
+                for id in &ready {
+                    let f = &db.features[id];
+                    println!("  {} [{}] {}", id, f.status, f.problem);
+                }
+                return CommandOutcome::ok();
+            }
+
+            let open: Vec<(&String, &Feature)> = db
+                .features
+                .iter()
+                .filter(|(_, f)| !f.status.is_done())
+                .collect();
+            if open.is_empty() {
+                println!("No open features.");
+                return CommandOutcome::ok();
+            }
+
+            let mut blockers: Vec<(&String, Vec<&String>)> = Vec::new();
+            for (id, f) in &open {
+                let missing: Vec<&String> = f
+                    .dependencies
+                    .iter()
+                    .filter(|dep| db.features.get(*dep).is_none_or(|d| !d.status.is_done()))
+                    .collect();
+                if !missing.is_empty() {
+                    blockers.push((id, missing));
+                }
+            }
+
+            if blockers.is_empty() {
+                println!("Nothing ready but no obvious blockers. Check phase dependencies:");
+                for (id, _) in &open {
+                    if let Some(pos) = db.group_position(id) {
+                        println!("  {}: {}", id, pos);
+                    }
+                }
+            } else {
+                println!("Features blocked by open dependencies:");
+                for (id, deps) in &blockers {
+                    let dep_names: Vec<&str> = deps.iter().map(|d| d.as_str()).collect();
+                    println!("  {} waiting on: {}", id, dep_names.join(", "));
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        // --- Tier 5: Audit ---
+        Commands::AuditFeatures => {
+            let issues = db.audit_features_pure();
+            if issues.is_empty() {
+                println!("All features OK.");
+            } else {
+                for i in &issues {
+                    println!("  {}", i);
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        Commands::AuditGroups => {
+            let issues = db.audit_groups();
+            if issues.is_empty() {
+                println!("All groups OK.");
+            } else {
+                for i in &issues {
+                    println!("  {}", i);
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        Commands::AuditGates => {
+            let issues = db.audit_gates();
+            if issues.is_empty() {
+                println!("All gates fresh.");
+            } else {
+                for i in &issues {
+                    println!("  {}", i);
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        Commands::SetCiCommand { command } => {
+            let path =
+                match edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone())
+                {
+                    Ok(path) => path,
+                    // Reported and handed back, never exited on: this arm is
+                    // reached from the `forgectl shell` prompt as well as from the
+                    // command line, and see [`edit_project_config`] for what
+                    // exiting from here used to do to a session.
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                };
+            println!("CI command updated in {}.", path.display());
+            // The plan store's copy is now the stale one. Clearing it is the
+            // migration, and it is the only reason this arm reports a dirty
+            // database at all — the setting itself no longer lives there.
+            let migrated = !db.ci_command.is_empty();
+            db.ci_command.clear();
+            CommandOutcome::from_dirty(migrated)
+        }
+        Commands::ShowCiCommand => {
+            let command = db.effective_ci_command().to_string();
+            if command.is_empty() {
+                println!("No CI command configured.");
+            } else {
+                println!("{}", command);
+            }
+            // Provenance on stderr, never stdout: the plugin's Stop hook, the
+            // skill and the backup command all parse this command's stdout,
+            // and it has to stay the bare value it has always been.
+            eprintln!(
+                "{}",
+                provenance(
+                    &CI_COMMAND_KEY,
+                    &command,
+                    db.ci_command_source(),
+                    db.config()
+                )
+            );
+            CommandOutcome::ok()
+        }
+        Commands::SetDefaultBranch { branch } => {
+            let path =
+                match edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone()) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                };
+            println!("Default branch set to {} in {}.", branch, path.display());
+            let migrated = !db.default_branch.is_empty();
+            db.default_branch.clear();
+            CommandOutcome::from_dirty(migrated)
+        }
+        Commands::ShowDefaultBranch => {
+            let trunk = db.effective_default_branch().to_string();
+            println!("{}", trunk);
+            eprintln!(
+                "{}",
+                provenance(&TRUNK_KEY, &trunk, db.trunk_source(), db.config())
+            );
+            CommandOutcome::ok()
+        }
+        Commands::ShowCapabilities => show_capabilities(agent),
+        // `run()` exits on this arm directly for an ordinary invocation —
+        // the same optimization `CiExec` gets, and for the same reason
+        // (`run_git_serve` reads no plan config to answer). `forgectl shell`
+        // reaches here instead, the same way it reaches `CiExec`'s arm just
+        // above: a session must survive this the way it survives any other
+        // command's exit code, per `CommandOutcome`'s own doc comment on why
+        // nothing in this dispatcher calls `std::process::exit`.
+        Commands::GitServe { node, repo } => CommandOutcome::with_code(run_git_serve(&node, &repo)),
+        // Unreachable in practice — `run()` intercepts this variant and exits
+        // before `execute_command` is ever called, the same as `GitServe`
+        // just above. Handled the same way for the same reason: `Commands`
+        // must match exhaustively, and calling the real handler here rather
+        // than `unreachable!()` means a refactor that ever did reach this arm
+        // would still behave correctly instead of panicking.
+        Commands::PlanMergeDriver {
+            ancestor,
+            current,
+            other,
+            marker_size,
+            path,
+        } => CommandOutcome::with_code(run_plan_merge_driver(
+            &ancestor,
+            &current,
+            &other,
+            &marker_size,
+            &path,
+        )),
+        _ => unreachable!("completion command dispatcher called for another domain"),
+    }
+}

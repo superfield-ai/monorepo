@@ -1,0 +1,654 @@
+use crate::*;
+
+pub(super) fn supports(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::SyncBranch { .. }
+            | Commands::RunCi { .. }
+            | Commands::SyncReview { .. }
+            | Commands::SyncAll { .. }
+            | Commands::SyncAllFeatures
+            | Commands::EnsureWorktree { .. }
+            | Commands::FindWorktree { .. }
+            | Commands::CleanupWorktrees
+            | Commands::WorktreeStatus
+            | Commands::CheckClean
+            | Commands::TreeStatus { .. }
+            | Commands::SelectNext { .. }
+            | Commands::SelectBatch { .. }
+            | Commands::Claim { .. }
+            | Commands::ReleaseClaim { .. }
+            | Commands::PlanPosition { .. }
+            | Commands::StatusSummary
+    )
+}
+
+pub(super) fn execute(
+    db: &mut Database,
+    command: Commands,
+    agent: Option<&str>,
+    now: u64,
+) -> CommandOutcome {
+    match command {
+        // --- Tier 1: Local sync ---
+        Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::failed()
+            }
+        },
+
+        Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::failed()
+            }
+        },
+
+        Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::failed()
+            }
+        },
+
+        // Both of these report a gate that could not run the way their
+        // single-gate siblings above do. They used to flatten every `Err` into
+        // an ordinary line of output and exit 0, and `workctl` reads this
+        // command's *status* to decide whether a feature's state is fresh
+        // enough to merge on — so the guard that refuses to merge on a state
+        // that would not refresh could never fire. A gate that ran and said
+        // "no" is still exit 0: that is the answer, and it is on the feature.
+        Commands::SyncAll { id } => {
+            let report = forge_workflow::sync_all_feature(db, &id);
+            for msg in &report.messages {
+                println!("{}", msg);
+            }
+            if report.every_gate_ran() {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::failed().and_changed()
+            }
+        }
+
+        Commands::SyncAllFeatures => {
+            let ids: Vec<String> = db
+                .features
+                .keys()
+                .filter(|id| !db.features[*id].status.is_done())
+                .cloned()
+                .collect();
+            let mut all_ran = true;
+            for id in &ids {
+                let report = forge_workflow::sync_all_feature(db, id);
+                for msg in &report.messages {
+                    println!("{}", msg);
+                }
+                all_ran &= report.every_gate_ran();
+            }
+            if all_ran {
+                CommandOutcome::changed()
+            } else {
+                CommandOutcome::failed().and_changed()
+            }
+        }
+
+        // --- Worktree lifecycle ---
+        Commands::EnsureWorktree { id, allow_dirty } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
+                return CommandOutcome::refused();
+            }
+            // A stub's branch name is the empty string, and git rejects that
+            // with a message about creating a worktree rather than about the
+            // record never having been read. Ask for the record.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let f = match db.features.get(&id) {
+                Some(f) => f.clone(),
+                None => {
+                    println!("Feature {} not found", id);
+                    return CommandOutcome::refused();
+                }
+            };
+            let wt_path = format!("../wt-{}", id);
+            let existing = forge_git::git_worktree_list();
+            if existing.iter().any(|(_, b)| b == &f.branch_name) {
+                // Exit 0: the command is `ensure`, and the state it exists to
+                // ensure holds. `workctl`'s own `ensure_worktree` runs this and
+                // then `find-worktree`, and treats a non-zero status here as a
+                // hard error — a feature whose worktree already existed would
+                // stop being workable the moment this became a refusal.
+                println!(
+                    "{}: worktree already exists for branch '{}'",
+                    id, f.branch_name
+                );
+                return CommandOutcome::ok();
+            }
+            let trunk = db.effective_default_branch();
+            if forge_git::git_branch_exists(&f.branch_name) {
+                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
+                    println!("{}: failed to create worktree", id);
+                    return CommandOutcome::failed();
+                }
+            } else {
+                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
+                    println!("{}: failed to create worktree + branch", id);
+                    return CommandOutcome::failed();
+                }
+            }
+            println!("{}: worktree created at {}", id, wt_path);
+            CommandOutcome::changed()
+        }
+
+        Commands::FindWorktree { id } => {
+            // As in `ensure-worktree`: a stub has no branch name, and
+            // `git_worktree_list` filters empty branch names out, so an
+            // archived id would always be answered "no worktree found"
+            // whatever the truth.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let f = match db.features.get(&id) {
+                Some(f) => f,
+                None => {
+                    println!("Feature {} not found", id);
+                    return CommandOutcome::refused();
+                }
+            };
+            let worktrees = forge_git::git_worktree_list();
+            match worktrees.iter().find(|(_, b)| b == &f.branch_name) {
+                Some((path, _)) => println!("{}: {}", id, path),
+                None => println!("{}: no worktree found", id),
+            }
+            CommandOutcome::ok()
+        }
+
+        Commands::CleanupWorktrees => {
+            // The whole archive, and it is the point of the command rather
+            // than an indulgence: a worktree is cleaned up when its feature is
+            // *done*, so every feature this arm exists to act on is an
+            // archived one, and the match is made on a branch name a stub does
+            // not carry. Without this, every merged feature's worktree reads
+            // as an orphan and is never removed.
+            if let Err(why) = db.thaw_all() {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let worktrees = forge_git::git_worktree_list();
+            let mut cleaned = 0;
+            for (path, branch) in &worktrees {
+                let feature_id = db
+                    .features
+                    .iter()
+                    .find(|(_, f)| &f.branch_name == branch)
+                    .map(|(id, _)| id.clone());
+                match feature_id {
+                    Some(fid) => {
+                        if db.features[&fid].status.is_done()
+                            && forge_git::git_worktree_remove(path)
+                        {
+                            println!("Removed worktree for {} ({})", fid, path);
+                            cleaned += 1;
+                        }
+                    }
+                    None => {
+                        println!("Orphan worktree: {} (branch '{}')", path, branch);
+                    }
+                }
+            }
+            forge_git::git_worktree_prune();
+            println!("Cleaned {} worktrees", cleaned);
+            CommandOutcome::ok()
+        }
+
+        Commands::WorktreeStatus => {
+            // Same reason as `cleanup-worktrees`: the id beside each worktree
+            // is found by its branch name, which a stub does not have.
+            if let Err(why) = db.thaw_all() {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let worktrees = forge_git::git_worktree_list();
+            if worktrees.is_empty() {
+                println!("No feature worktrees.");
+                return CommandOutcome::ok();
+            }
+            for (path, branch) in &worktrees {
+                let feature_id = db
+                    .features
+                    .iter()
+                    .find(|(_, f)| &f.branch_name == branch)
+                    .map(|(id, _)| id.as_str())
+                    .unwrap_or("?");
+                let clean = forge_git::run("git", &["-C", path, "status", "--porcelain"])
+                    .stdout
+                    .is_empty();
+                let head = forge_git::run("git", &["-C", path, "rev-parse", "--short", "HEAD"])
+                    .stdout
+                    .trim()
+                    .to_string();
+                let detached = forge_git::run("git", &["-C", path, "symbolic-ref", "HEAD"])
+                    .stdout
+                    .is_empty();
+                let status = if detached {
+                    "DETACHED"
+                } else if clean {
+                    "clean"
+                } else {
+                    "dirty"
+                };
+                println!(
+                    "  {} [{}] branch={} head={} {} {}",
+                    path,
+                    feature_id,
+                    branch,
+                    head,
+                    status,
+                    worktree_claim_note(db, feature_id, now)
+                );
+            }
+            CommandOutcome::ok()
+        }
+
+        // --- Tier 2: Selection ---
+        Commands::CheckClean => {
+            // Same report tree-status computes, rendered the way check-clean
+            // has always rendered it. A second copy of "is trunk dirty" is
+            // exactly the duplication that let the Stop hook drift.
+            let report = tree_report(db);
+            // Before the dirty list, because an empty one means two different
+            // things. `tree_report` returns no dirty paths both when the trunk
+            // really is clean and when it never looked — outside a repository,
+            // inside a linked worktree, or on a branch that is not the trunk —
+            // and this arm used to answer "<trunk> is clean." to all four. A
+            // command answering confidently about a question it never asked is
+            // the failure this whole table exists to close, and `tree-status`
+            // has always said 128 for exactly these three.
+            if let Some(reason) = &report.not_applicable {
+                println!("not applicable: {}", reason.explain());
+                return CommandOutcome::with_code(EXIT_NOT_APPLICABLE);
+            }
+            if report.dirty.is_empty() {
+                println!("{} is clean.", report.trunk);
+                return CommandOutcome::ok();
+            }
+            println!(
+                "{} has {} uncommitted path(s):",
+                report.trunk,
+                report.dirty.len()
+            );
+            for (path, claims) in &report.dirty {
+                match claims.as_slice() {
+                    [] => println!("  {}", path),
+                    ids => println!("  {}  (touchpoint of: {})", path, ids.join(", ")),
+                }
+            }
+            println!("Capture them with: forgectl capture <id> [-- <paths>]");
+            // Still exit 1, and still exactly 1: this predates the outcome
+            // table and `claude-plugin/forgectl/scripts/trunk-clean-check.sh`
+            // matches the number. Renumbering a dirty trunk to the refusal
+            // code would silently unblock the Stop hook it exists to drive.
+            CommandOutcome::with_code(1)
+        }
+
+        Commands::TreeStatus { porcelain, json } => {
+            print_tree_report(&tree_report(db), porcelain, json)
+        }
+
+        Commands::SelectNext { allow_dirty, claim } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
+                return CommandOutcome::refused();
+            }
+            let caller = caller_of(agent);
+            let selected = db.select_next(Some(caller), now);
+            match &selected {
+                Some(id) => {
+                    let f = &db.features[id];
+                    println!(
+                        "Next: {} [{}] {} (risk={})",
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
+                    );
+                    if let Some(pos) = db.group_position(id) {
+                        println!("  {}", pos);
+                    }
+                }
+                None => println!("No features ready to develop."),
+            }
+            match selected {
+                Some(id) if claim => {
+                    let displaced = claim_feature(db, &id, caller, now);
+                    print_claim_taken(&id, caller, displaced);
+                    CommandOutcome::changed()
+                }
+                _ => CommandOutcome::ok(),
+            }
+        }
+
+        Commands::SelectBatch {
+            max_speculative,
+            allow_dirty,
+            claim,
+            explain,
+        } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
+                return CommandOutcome::refused();
+            }
+            let caller = caller_of(agent);
+            let selection = db.select_batch_with_skips(Some(caller), now, max_speculative);
+            let batch = selection.picks;
+            if batch.is_empty() {
+                println!("No features ready to develop.");
+                return CommandOutcome::ok();
+            }
+            for (i, id) in batch.iter().enumerate() {
+                let f = &db.features[id];
+                let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                println!(
+                    "  {} {} [{}] {} (risk={})",
+                    label,
+                    id,
+                    f.status,
+                    one_line(&f.problem),
+                    f.risk
+                );
+            }
+            // A wave that came back narrow says why. Silence here is what let
+            // two features that both edit src/lib.rs be proposed together.
+            for skip in &selection.skipped {
+                println!("  SKIP {}", skip);
+            }
+            if explain {
+                // The full accounting: every ready candidate the wave left
+                // out, not only the touchpoint-tested ones printed above.
+                // `select_batch_explain` reuses `select_batch_with_skips` and
+                // the selectors' own predicates rather than re-deriving any
+                // of this — see its doc comment in `dag.rs`.
+                let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
+                if explanation.skipped.is_empty() {
+                    println!("EXPLAIN: nothing else was ready.");
+                } else {
+                    println!("EXPLAIN");
+                    for skip in &explanation.skipped {
+                        println!("  {}", skip);
+                    }
+                }
+            } else {
+                // When the wave narrowed all the way to one and more than one
+                // feature was actually ready, name the single most common
+                // cause in one line. `--explain` gives the full breakdown;
+                // this gives the one thing worth knowing without it.
+                let ready = db.ready_ordered(Some(caller), now);
+                if batch.len() == 1 && ready.len() > 1 {
+                    let explanation = db.select_batch_explain(Some(caller), now, max_speculative);
+                    let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
+                    let relevant: Vec<ExplainedSkip> = explanation
+                        .skipped
+                        .into_iter()
+                        .filter(|s| ready_set.contains(s.feature_id.as_str()))
+                        .collect();
+                    if let Some((cause, count)) = dominant_skip_cause(&relevant) {
+                        println!(
+                            "  Wave is 1 of {} ready: most ({}) are {} — see --explain.",
+                            ready.len(),
+                            count,
+                            cause
+                        );
+                    }
+                }
+            }
+            // Only the primary is claimed: the speculative picks stay open
+            // for whoever actually runs select-next/select-batch on them —
+            // claiming every candidate here would lock out the very
+            // parallelism speculative selection exists for.
+            match batch.first() {
+                Some(id) if claim => {
+                    let displaced = claim_feature(db, id, caller, now);
+                    print_claim_taken(id, caller, displaced);
+                    CommandOutcome::changed()
+                }
+                _ => CommandOutcome::ok(),
+            }
+        }
+
+        Commands::Claim { id } => {
+            let caller = caller_of(agent);
+            // Read the record before judging it. An archived feature loads as
+            // a stub whose status is hardcoded `merged`
+            // (`Feature::archived_stub`), so refusing off the stub told the
+            // caller a `wontfix` feature was "merged" — a status nobody had
+            // read. `show-feature` thaws first for the same reason.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let Some(f) = db.features.get(&id) else {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            };
+            // Merged and wontfix work is refused rather than stamped. A claim
+            // on a finished feature is the state `stale-claim-visibility` went
+            // to the trouble of clearing on merge — 22 dead claims read live
+            // because of it — and a command that could put one back would
+            // reopen that hole from the other end.
+            if f.status.is_done() {
+                println!("{} is {} — finished work cannot be claimed.", id, f.status);
+                return CommandOutcome::refused();
+            }
+            let state = claim_state(f, now);
+            if let ClaimState::Held { by, .. } = &state {
+                if by != caller {
+                    print_live_claim(&id, &state);
+                    // Both ways out are named because they are genuinely
+                    // different situations: a session still running should be
+                    // waited for, and one that is gone should say so by
+                    // releasing. Guessing which it is from a bare refusal is
+                    // what sent the operator to the sidecar with an editor.
+                    println!(
+                        "Refusing to claim it for {}. Wait for the lease to lapse, or have {} run `forgectl release-claim {}`.",
+                        caller, by, id
+                    );
+                    // Both sides generated their own name: this is the shape a
+                    // single unnamed user hits running two commands in a row,
+                    // not necessarily two people. Say so, because `by` cannot
+                    // be told apart from "yourself, a minute ago" without a
+                    // name on at least one side.
+                    if is_generated_name(caller) && is_generated_name(by) {
+                        println!(
+                            "  Both ids are generated names, unique to a process rather than a person: if {} is you a moment ago, set FORGECTL_AGENT (or a global agent_name) so this doesn't recur.",
+                            by
+                        );
+                    }
+                    return CommandOutcome::refused();
+                }
+            }
+            let displaced = claim_feature(db, &id, caller, now);
+            print_claim_taken(&id, caller, displaced);
+            CommandOutcome::changed()
+        }
+
+        Commands::ReleaseClaim { id, force } => {
+            let caller = caller_of(agent);
+            // Same reason as `claim` above: the closing line names the
+            // feature's status, and a stub's status is a placeholder rather
+            // than a fact. Doing it here also means a record too damaged to
+            // read is refused by the store's own diagnostic instead of
+            // failing later, deeper in.
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            let Some(f) = db.features.get(&id) else {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            };
+            let state = claim_state(f, now);
+            match &state {
+                // Exit 0, not a refusal, and on purpose: releasing what nobody
+                // holds is the state the caller asked for. A session-end hook
+                // that runs this after the lease has already lapsed must not
+                // fail for having been beaten to it.
+                ClaimState::Unclaimed => {
+                    println!("{} is not claimed \u{2014} nothing to release.", id);
+                    return CommandOutcome::ok();
+                }
+                // Only a *live* claim held by someone else is protected. An
+                // expired one blocks nobody — `select-next` has always handed
+                // those out — so refusing to tidy one away would be guarding
+                // a lock that is not there.
+                ClaimState::Held { by, .. } if by != caller && !force => {
+                    print_live_claim(&id, &state);
+                    println!(
+                        "Refusing: {} is not the holder. Releasing a live claim out from under the session holding it is how two agents end up in one feature; re-run with --force only if you know that session is gone.",
+                        caller
+                    );
+                    // Same shape as the claim refusal above: a lone unnamed
+                    // caller cannot release its own earlier claim, because
+                    // each process minted a distinct `anon-…` name. `by` here
+                    // is that earlier claim's holder, so if `by` was this same
+                    // caller a moment ago, `--force` is not a workaround for a
+                    // stuck peer — it is the ordinary way an unnamed user gets
+                    // their own claim back.
+                    if is_generated_name(caller) && is_generated_name(by) {
+                        println!(
+                            "  Both ids are generated names, unique to a process rather than a person: if {} is you a moment ago, --force is expected here, and setting FORGECTL_AGENT (or a global agent_name) avoids needing it next time.",
+                            by
+                        );
+                    }
+                    return CommandOutcome::refused();
+                }
+                _ => {}
+            }
+            let holder = state
+                .holder()
+                .expect("the unclaimed arm returned a few lines above")
+                .to_string();
+            let forced = matches!(&state, ClaimState::Held { by, .. } if by != caller);
+            // Refused, not unwrapped. Finding the record with
+            // `db.features.get` above is not proof that `get_feature_mut` can
+            // hand it over: the first is satisfied by an archive stub, while
+            // the second reads the file behind it and answers `None` when that
+            // read fails. Unwrapping here turned a damaged archived record
+            // into a panic and exit 101, moments after the store had promised
+            // that only the commands needing that one record are refused.
+            let Some(f) = db.get_feature_mut(&id) else {
+                println!("Refusing to release {}: its record could not be read.", id);
+                return CommandOutcome::refused();
+            };
+            forge_core::release_claim(f);
+            let status = db.features[&id].status;
+            println!("Released the claim {} held on {}.", holder, id);
+            if forced {
+                println!("  Forced past a lease that had not run out.");
+            }
+            // Said out loud because the two facts are easy to conflate: giving
+            // up the claim is not giving up the work, and a feature that got
+            // as far as `coded` still reads `coded` afterwards. Rewinding it
+            // here would destroy the only record of how far the work got.
+            //
+            // Finished work is the exception, and it gets the opposite
+            // sentence: `claim` refuses a merged or wontfix feature outright,
+            // so telling the caller it is "selectable by anyone" would
+            // promise what the sibling command immediately denies. Releasing
+            // one is still worth doing — it is how the dead claims left on
+            // already-merged features get tidied away.
+            if status.is_done() {
+                println!(
+                    "  Status is unchanged at {}; the work is finished, so nobody can claim it again.",
+                    status
+                );
+            } else {
+                println!(
+                    "  Status is unchanged at {}; it is now selectable by anyone.",
+                    status
+                );
+            }
+            CommandOutcome::changed()
+        }
+
+        Commands::PlanPosition { id } => {
+            // A feature's group is found by scanning every group's children
+            // for a reference to it, and a stub group's children are empty —
+            // so the group tree has to be real before the question can be
+            // asked at all. Groups are bounded by the plan's shape, not by its
+            // age, which is why this is affordable and reading every archived
+            // feature would not be.
+            db.thaw_groups();
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            if !db.features.contains_key(&id) {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            }
+            match db.group_position(&id) {
+                Some(pos) => {
+                    println!("{}: {}", id, pos);
+                    CommandOutcome::ok()
+                }
+                None => {
+                    // A real feature that no group holds. That is an answer,
+                    // so it is exit 0; only the unknown id above is a refusal.
+                    println!("{}: not in any group", id);
+                    CommandOutcome::ok()
+                }
+            }
+        }
+
+        Commands::StatusSummary => {
+            let total = db.features.len();
+            let done = db.features.values().filter(|f| f.status.is_done()).count();
+            let ready = db.ready_features().len();
+            let total_groups = db.groups.len();
+            let complete_groups = db.groups.keys().filter(|id| db.group_complete(id)).count();
+
+            println!("Features: {}/{} done, {} ready", done, total, ready);
+            // A single tally, not "phases" and "releases" separately: those
+            // were the same AllChildrenDone check at two fixed levels, and
+            // group_complete now answers it recursively at any depth.
+            println!("Groups: {}/{} complete", complete_groups, total_groups);
+            // A dashboard that reports a tidy plan while real work sits
+            // unsaved is worse than one that says nothing.
+            if let Some(dirt) = trunk_dirt(db) {
+                if !dirt.is_empty() {
+                    println!(
+                        "Trunk: {} uncommitted path(s) — forgectl check-clean",
+                        dirt.len()
+                    );
+                }
+            }
+
+            let by_status = |s: FeatureStatus| -> usize {
+                db.features.values().filter(|f| f.status == s).count()
+            };
+            println!(
+                "  proposed: {}  specced: {}  in-progress: {}  coded: {}  qa: {}",
+                by_status(FeatureStatus::Proposed),
+                by_status(FeatureStatus::Specced),
+                by_status(FeatureStatus::InProgress),
+                by_status(FeatureStatus::Coded),
+                by_status(FeatureStatus::Qa)
+            );
+            CommandOutcome::ok()
+        }
+        _ => unreachable!("workflow command dispatcher called for another domain"),
+    }
+}

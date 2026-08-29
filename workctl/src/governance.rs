@@ -1,0 +1,1706 @@
+// --- Parallel batch execution ---
+
+/// One feature being driven through a flow as part of a batch.
+struct BatchItem {
+    feature: Feature,
+    exec_id: String,
+    cwd: Option<PathBuf>,
+    sandbox: Option<Vec<String>>,
+    steps: u32,
+    /// Set when the flow finished, errored, or hit the step budget.
+    finished: bool,
+}
+
+/// What one round of `run_batch` did: which features it drove, and what the
+/// process owes its caller for the ones it could not.
+///
+/// `run_batch` used to return only the ids, and `run_loop` discarded even
+/// those — so a round in which every agent errored, every save was refused and
+/// the vendor was missing entirely reported exactly what a clean round did.
+struct BatchReport {
+    /// The features this round actually started a flow for.
+    worked: Vec<String>,
+    /// Whether the round did what it was asked, and what to exit with if not.
+    outcome: CommandOutcome,
+}
+
+impl BatchReport {
+    /// A round that dispatched nobody, for the reason `outcome` carries.
+    fn nothing(outcome: CommandOutcome) -> Self {
+        BatchReport {
+            worked: Vec::new(),
+            outcome,
+        }
+    }
+}
+
+/// Drive several features through a flow at once.
+///
+/// Only the slow part runs concurrently. Prompt building, flow advancement, and
+/// saving stay serial — they all touch one `Database`, and the DB is a single
+/// file rewritten wholesale, so concurrent writers would clobber each other.
+/// Worktree creation is serial too: `git worktree add` mutates shared repo
+/// state and is not safe to run concurrently against one repository.
+///
+/// Features advance in lockstep, one step per round. A fast feature waits for
+/// the slowest in each round, which costs some wall clock but keeps the whole
+/// thing free of shared mutable state during the agent calls.
+fn run_batch(
+    db: &mut Database,
+    db_path: &Path,
+    args: &LoopArgs,
+    feature_ids: &[String],
+) -> BatchReport {
+    let vendor = match db.vendor_get(&args.vendor) {
+        Some(v) => v.clone(),
+        None => {
+            // Refused, and said so in the status: a round that dispatched
+            // nobody because the vendor does not exist used to be
+            // indistinguishable from a round in which every agent worked.
+            println!("Vendor not found: {}", args.vendor);
+            return BatchReport::nothing(CommandOutcome::refused());
+        }
+    };
+    // Everything this round could not do. Each one is printed where it
+    // happens and the batch carries on — that part is deliberate, one bad
+    // feature must not strand the others — but the round as a whole is not a
+    // success, and `run_loop` reads that from here.
+    let mut failures = 0usize;
+
+    // Serial setup: worktrees and flow executions.
+    let mut items: Vec<BatchItem> = Vec::new();
+    for id in feature_ids {
+        let Some(feature) = db.features.get(id).cloned() else {
+            // Unreachable from `run_loop`, which only ever passes ids the
+            // forge just selected — which is exactly why it must not be
+            // swallowed if it ever happens.
+            eprintln!("[batch] skipping {}: not in the plan", id);
+            failures += 1;
+            continue;
+        };
+        let cwd = if args.worktree {
+            match ensure_worktree(&args.forge, db_path, id) {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    eprintln!("[batch] skipping {}: {}", id, e);
+                    failures += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        // Resolved per feature: each agent is confined to its own worktree.
+        let sandbox = match sandbox_for(db, cwd.as_ref(), args.allow_unsandboxed) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[batch] skipping {}: {}", id, e);
+                failures += 1;
+                continue;
+            }
+        };
+        match db.flow_start(&args.flow) {
+            Ok(exec_id) => items.push(BatchItem {
+                feature,
+                exec_id,
+                cwd,
+                sandbox,
+                steps: 0,
+                finished: false,
+            }),
+            Err(e) => {
+                eprintln!("[batch] skipping {}: {}", id, e);
+                failures += 1;
+            }
+        }
+    }
+    if items.is_empty() {
+        return BatchReport::nothing(outcome_for(failures));
+    }
+    let redact_names = db.sandbox.env.clone();
+    if let Err(e) = db.save(db_path) {
+        // Stop, exactly as `run_work` does with the same event. The comment on
+        // the claim loop in `run_loop` says unclaimed features are features a
+        // second `workctl loop --parallel` picks up underneath this one, and
+        // that is true here too — dispatching agents anyway is running the
+        // race the claim exists to close, and doing it in the path where two
+        // processes racing for the same features actually matters.
+        eprintln!(
+            "Failed to save: {} — this round's claims are in memory only, so another \
+             loop may pick the same features up",
+            e
+        );
+        return BatchReport::nothing(CommandOutcome::with_code(
+            db.last_save_outcome().failure_exit_code(),
+        ));
+    }
+
+    println!(
+        "[batch] {} feature(s) in flight: {}",
+        items.len(),
+        items
+            .iter()
+            .map(|i| i.feature.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    loop {
+        // Build this round's prompts serially.
+        let mut round: Vec<(usize, String)> = Vec::new();
+        for (idx, item) in items.iter_mut().enumerate() {
+            if item.finished {
+                continue;
+            }
+            if db
+                .flow_executions
+                .get(&item.exec_id)
+                .map(|e| e.state.done)
+                .unwrap_or(true)
+            {
+                item.finished = true;
+                continue;
+            }
+            if item.steps >= args.max_steps {
+                println!("[batch] {} hit the step budget", item.feature.id);
+                item.finished = true;
+                continue;
+            }
+            let prompt = match db.flow_current_prompt(&item.exec_id) {
+                Ok(p) => {
+                    let cfg = RunConfig {
+                        vendor_id: args.vendor.clone(),
+                        sandbox: item.sandbox.clone(),
+                        timeout: args.timeout,
+                        verbose: args.verbose,
+                        max_steps: args.max_steps,
+                        cwd: item.cwd.clone(),
+                        target: None,
+                    };
+                    match flow_engine::resolve_flow_references(db, db_path, &p, &item.exec_id, &cfg)
+                    {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            eprintln!("[batch] {}: {}", item.feature.id, e);
+                            item.finished = true;
+                            failures += 1;
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[batch] {}: {}", item.feature.id, e);
+                    item.finished = true;
+                    failures += 1;
+                    continue;
+                }
+            };
+            let ctx = PromptContext::new(db, &item.feature);
+            match interpolate_feature(&prompt, Some(&ctx)) {
+                Ok(p) => {
+                    if args.verbose {
+                        println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
+                    }
+                    item.steps += 1;
+                    round.push((idx, p));
+                }
+                Err(e) => {
+                    eprintln!("[batch] {}: {}", item.feature.id, e);
+                    item.finished = true;
+                    failures += 1;
+                }
+            }
+        }
+        if round.is_empty() {
+            break;
+        }
+
+        // The only concurrent part: the agent calls themselves.
+        let replies: Vec<(usize, Result<forge_agent::AgentRun, String>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = round
+                    .iter()
+                    .map(|(idx, prompt)| {
+                        let vendor = &vendor;
+                        let opts = forge_agent::InvokeOptions {
+                            timeout: Duration::from_secs(args.timeout),
+                            cwd: items[*idx].cwd.clone(),
+                            sandbox: items[*idx].sandbox.clone(),
+                        };
+                        let idx = *idx;
+                        let prompt = prompt.clone();
+                        scope.spawn(move || (idx, forge_agent::invoke(vendor, &prompt, &opts)))
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+
+        // Apply replies serially.
+        for (idx, result) in replies {
+            let id = items[idx].feature.id.clone();
+            let exec_id = items[idx].exec_id.clone();
+            // Serial on purpose, unlike the agent calls above: the import
+            // writes packs and moves refs in one shared repository, and this
+            // loop is where the batch already does its shared-state work.
+            let mut import_failed = None;
+            if items[idx].sandbox.is_some() {
+                if let Some(cwd) = items[idx].cwd.clone() {
+                    if let Err(e) = import_sandbox_work(&cwd) {
+                        import_failed = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = import_failed {
+                // This feature is done for this run: its work never left the
+                // container, so advancing the flow would prompt the next step
+                // against a worktree that does not contain it.
+                eprintln!("[batch] {} sandbox work did not come back: {}", id, e);
+                items[idx].finished = true;
+                failures += 1;
+                continue;
+            }
+            let run = match result {
+                Ok(run) if run.timed_out => {
+                    eprintln!("[batch] {} timed out after {}s", id, args.timeout);
+                    items[idx].finished = true;
+                    failures += 1;
+                    continue;
+                }
+                Ok(run) => run,
+                Err(e) => {
+                    eprintln!("[batch] {} vendor error: {}", id, e);
+                    items[idx].finished = true;
+                    failures += 1;
+                    continue;
+                }
+            };
+            let reply = redact_secrets(&run.reply, &redact_names);
+            if args.verbose {
+                println!(
+                    "[batch] --- reply from {} ({:.1}s) ---\n{}",
+                    id,
+                    run.duration.as_secs_f64(),
+                    reply
+                );
+            } else {
+                println!(
+                    "[batch] {} ({:.1}s): {}",
+                    id,
+                    run.duration.as_secs_f64(),
+                    first_line(&reply, 80)
+                );
+            }
+            match db.flow_advance(&exec_id, &reply) {
+                Ok(Some(next)) => println!("[batch] {} -> {}", id, next),
+                Ok(None) => {
+                    println!("[batch] {} -> done", id);
+                    items[idx].finished = true;
+                }
+                Err(e) => {
+                    eprintln!("[batch] {} could not advance: {}", id, e);
+                    items[idx].finished = true;
+                    failures += 1;
+                }
+            }
+        }
+        // Persist after each round, and stop when it did not land: the manual
+        // twin's comment applies unchanged here — an interrupted run stays
+        // resumable only if the round it just paid for is on disk, and the
+        // next round would be bought on top of a transcript nobody can resume.
+        if let Err(e) = db.save(db_path) {
+            eprintln!(
+                "Failed to save: {} — this round's steps are in memory only, so the run \
+                 stops rather than paying for another",
+                e
+            );
+            return BatchReport {
+                worked: items.into_iter().map(|i| i.feature.id).collect(),
+                outcome: CommandOutcome::with_code(db.last_save_outcome().failure_exit_code()),
+            };
+        }
+    }
+
+    BatchReport {
+        worked: items.into_iter().map(|i| i.feature.id).collect(),
+        outcome: outcome_for(failures),
+    }
+}
+
+/// Whether a round that hit `failures` per-feature problems did its job.
+fn outcome_for(failures: usize) -> CommandOutcome {
+    if failures == 0 {
+        CommandOutcome::ok()
+    } else {
+        CommandOutcome::failed()
+    }
+}
+
+/// Merge a feature if the forge says every gate passed, reporting either way.
+///
+/// The harness never decides readiness — it asks, and `forgectl merge-feature`
+/// re-checks for itself, so neither a harness bug nor an agent's claims can
+/// produce a merge the forge would refuse.
+/// Returns false if the merge was attempted and did not happen, so the caller
+/// can stop retrying: a feature the forge calls ready stays ready, and a merge
+/// that keeps failing would otherwise be attempted every iteration. "Did not
+/// happen" now includes a forge that refused, which used to come back as
+/// success and put the id straight back in the queue for the next iteration.
+fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> bool {
+    let blockers = db.check_merge_ready(id);
+    if !blockers.is_empty() {
+        println!("[loop] {} not merge-ready: {}", id, blockers.join(", "));
+        return true;
+    }
+    println!("[loop] {} is merge-ready", id);
+    match merge_feature(forge, db_path, id) {
+        Ok(msg) => {
+            println!("[loop] {}", msg.trim());
+            match Database::load(db_path) {
+                Ok(fresh) => *db = fresh,
+                Err(e) => eprintln!("Warning: could not reload after merge: {}", e),
+            }
+            true
+        }
+        Err(e) => {
+            // stderr, because this line is the loop giving up on a feature and
+            // the surrounding `[loop]` chatter is not.
+            eprintln!("[loop] {} was not merged: {}", id, e);
+            false
+        }
+    }
+}
+
+/// Ask the forge to merge a feature, and to clean up its now-dead worktree.
+///
+/// The forge owns merging: it re-checks readiness itself, so a harness bug
+/// cannot talk it into merging something that is not ready.
+///
+/// **Two checks, not one.** The status is the contract — `merge-feature` exits
+/// [`EXIT_REFUSED`] when it will not merge and [`EXIT_FAILED`] when the merge
+/// itself broke. The announcement on stdout is checked as well, and that is
+/// belt and braces on purpose: `--forge` names *a* binary, not this build, so
+/// an older `forgectl` on `PATH` — one that still reports a refusal as exit 0
+/// — must not be able to talk this loop into recording a merge that never
+/// happened. That is exactly the shape this whole check is here to stop, and
+/// it is not hypothetical: the previous version of this function trusted the
+/// status alone, so `"slugify: NOT ready — checks-not-green"` came back as
+/// `Ok` and the loop reloaded the plan as though a merge had landed.
+fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String, String> {
+    // `merge-feature` requires the `gate` capability as of `gate-sha-binding`
+    // (`capability_families!` in `src/lib.rs` puts `MergeFeature` in the
+    // `Some(Capability::Gate)` family, and nowhere else). This harness IS the
+    // orchestrator the capability model calls "an agent" — it is the one
+    // caller of `merge-feature` that must run unattended, so it grants itself
+    // the capability on this one subprocess rather than relying on whatever
+    // `FORGECTL_CAPS` the surrounding shell happens to have (unset, by
+    // default, grants only `spec,plan` and would make every unattended merge
+    // fail with "requires the 'gate' capability").
+    let out = std::process::Command::new(forge)
+        .args(["merge-feature", feature_id, "--db"])
+        .arg(db_path)
+        .env("FORGECTL_CAPS", "gate")
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        return Err(format!(
+            "exit {}: {}",
+            out.status.code().unwrap_or(-1),
+            why_it_failed(&out.stderr, &stdout)
+        ));
+    }
+    if !announces_a_merge(&stdout, feature_id) {
+        return Err(format!(
+            "{} exited 0 without reporting a merge of {}. Its output was: {}",
+            forge,
+            feature_id,
+            stdout.trim()
+        ));
+    }
+    // The branch is gone; its worktree would otherwise linger, and a stale
+    // worktree makes the next ensure-worktree for that id ambiguous. Reported
+    // and not returned: the merge has happened, and nothing about a worktree
+    // that failed to go away can un-happen it — but the consequence this
+    // comment names is one the next run meets, so somebody has to be told.
+    if let Err(e) = cleanup_worktrees(forge, db_path) {
+        eprintln!(
+            "{} merged, but its worktree was not cleaned up: {}. The next \
+             ensure-worktree for it may find two.",
+            feature_id, e
+        );
+    }
+    Ok(stdout)
+}
+
+/// Ask the forge to remove the worktrees of features that are done.
+fn cleanup_worktrees(forge: &str, db_path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(forge)
+        .args(["cleanup-worktrees", "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    Err(format!(
+        "exit {}: {}",
+        out.status.code().unwrap_or(-1),
+        why_it_failed(&out.stderr, &stdout)
+    ))
+}
+
+/// What the forge said about a subprocess that did not succeed.
+///
+/// stderr is where a refusal now goes, but "stderr is not empty" is useless as
+/// a test for "the forge explained itself": `print_version_banner` writes one
+/// line there on every single invocation. Reading that stream raw is how
+/// `ensure-worktree failed: forgectl 0.1.0 (45477b3) · by superfield.co`
+/// became the harness's account of a dirty trunk. The banner is dropped, and
+/// only if nothing is left does this fall back to stdout — which is where an
+/// older forge named by `--forge` put its reasons.
+fn why_it_failed(stderr: &[u8], stdout: &str) -> String {
+    let said: String = String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|line| !forge_core::is_version_banner(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if said.is_empty() {
+        return stdout.trim().to_string();
+    }
+    said
+}
+
+/// Whether `merge-feature`'s output actually claims the merge happened.
+///
+/// It prints `Merged <id> (<branch>) into <trunk>. Branch deleted.` and prints
+/// that line only after `git merge` returned successfully. Matching the line
+/// rather than the whole blob keeps a refusal that merely *mentions* the word
+/// from passing: `"<id>: NOT ready — ..."` does not start with `Merged`.
+fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
+    stdout
+        .lines()
+        .any(|line| line.starts_with("Merged ") && line.contains(feature_id))
+}
+
+/// Ask the forge to create the feature's worktree if needed, and report its path.
+///
+/// Shelling out keeps `workctl` free of `forge-git`: worktree layout is the
+/// forge's business, and the harness only needs the resulting directory.
+fn ensure_worktree(forge: &str, db_path: &Path, feature_id: &str) -> Result<PathBuf, String> {
+    let ensure = std::process::Command::new(forge)
+        .args(["ensure-worktree", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    if !ensure.status.success() {
+        return Err(format!(
+            "forge ensure-worktree failed: {}",
+            why_it_failed(&ensure.stderr, &String::from_utf8_lossy(&ensure.stdout))
+        ));
+    }
+
+    let find = std::process::Command::new(forge)
+        .args(["find-worktree", feature_id, "--db"])
+        .arg(db_path)
+        .output()
+        .map_err(|e| format!("could not run {}: {}", forge, e))?;
+    let out = String::from_utf8_lossy(&find.stdout);
+    // `find-worktree` prints "<id>: <path>" or "<id>: no worktree found".
+    let path = out
+        .split_once(':')
+        .map(|(_, p)| p.trim())
+        .filter(|p| !p.is_empty() && *p != "no worktree found")
+        .ok_or_else(|| {
+            format!(
+                "no worktree for {} after ensure ({})",
+                feature_id,
+                out.trim()
+            )
+        })?;
+
+    let path = PathBuf::from(path);
+    if !path.is_dir() {
+        return Err(format!(
+            "forge reported worktree {} but it is not a directory",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Current unix time for the selectors' claim-lease checks. workctl has no
+/// long-lived dispatch loop of its own comparable to forgectl's `run()` — each
+/// selection point just asks for the current time on the spot.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Caller identity for claims, from `$FORGECTL_AGENT` — same env var and same
+/// "unidentified" fallback forgectl's CLI uses, so a claim recorded by either
+/// binary reads the same way.
+///
+/// Called once, at the command dispatcher, and the answer is threaded into
+/// `run_work`/`run_loop` as an argument — the shape forgectl's own
+/// `execute_command` already uses for its `agent` parameter. It used to be
+/// called from inside those two functions instead, which made the ambient
+/// environment an undeclared input to every test that drives them: with
+/// `FORGECTL_AGENT` exported, `loop_claims_every_feature_it_dispatches_work_to`
+/// and `work_claims_the_feature_it_selects_and_persists_it` both read back the
+/// exported name where they asserted "unidentified" and failed. Since
+/// `cargo test --workspace` is this repo's configured CI command, that turned
+/// the merge gate red for anyone whose session had an agent identity — which
+/// is precisely the setup the forgectl plugin tells operators to adopt.
+///
+/// Having the tests set `FORGECTL_AGENT` themselves was the alternative and it
+/// loses twice: `std::env::set_var` is process-global, so it races the other
+/// tests in the same binary running in parallel, and it would leave the
+/// identity still arriving through a channel no caller declares.
+fn caller_identity() -> String {
+    std::env::var("FORGECTL_AGENT").unwrap_or_else(|_| "unidentified".to_string())
+}
+
+/// Record `caller` as holding `feature_id`, refreshing the lease, and advance
+/// status to in-progress only if the feature hasn't started yet — mirrors
+/// forgectl's own `claim_feature` exactly. Duplicated rather than shared:
+/// forgectl's version is a private CLI-layer helper, not something
+/// `forge-core` exposes, and workctl already duplicates `caller_identity`/
+/// `now_secs` above for the same reason. `select_next`/`select_batch` only
+/// *respect* other callers' claims here (see their call sites); without this,
+/// nothing ever stamps one, so two concurrent `workctl` processes would still
+/// both be handed — and both start agent work on — the same feature.
+fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
+    if let Some(f) = db.get_feature_mut(feature_id) {
+        f.claimed_by = Some(caller.to_string());
+        f.claimed_at = Some(now);
+        if matches!(f.status, FeatureStatus::Proposed | FeatureStatus::Specced) {
+            f.status = FeatureStatus::InProgress;
+        }
+    }
+}
+
+/// Ask the forge what to work on, run an agent through a flow against it, then
+/// let the forge observe what actually happened.
+///
+/// Deliberately does **not** write feature status from the agent's reply. The
+/// forge derives state from git and CI — deterministic checks — so a model
+/// claiming "done" cannot move a feature. `--sync` shells out to the forge to
+/// re-observe reality instead.
+fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
+    if db.vendor_get(&args.vendor).is_none() {
+        println!(
+            "Vendor not found: {}. Run `workctl vendor list`.",
+            args.vendor
+        );
+        return CommandOutcome::refused();
+    }
+    if db.flow_get(&args.flow).is_none() {
+        println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
+        return CommandOutcome::refused();
+    }
+
+    // Selection: explicit feature, else ask the forge.
+    let feature_id = match args.feature {
+        Some(id) => {
+            if !db.features.contains_key(&id) {
+                println!("Feature not found: {}", id);
+                return CommandOutcome::refused();
+            }
+            id
+        }
+        None => match db.select_next(Some(caller), now_secs()) {
+            Some(id) => id,
+            None => {
+                println!("The forge has nothing ready to work on.");
+                println!("Try `forgectl idle-work` to see what would unblock it.");
+                return CommandOutcome::ok();
+            }
+        },
+    };
+
+    let feature = db.features[&feature_id].clone();
+    println!("=== work: {} ===", feature.id);
+    println!("problem: {}", feature.problem);
+    println!(
+        "status:  {}  risk: {}  branch: {}",
+        feature.status, feature.risk, feature.branch_name
+    );
+    if let Some(pos) = db.group_position(&feature.id) {
+        println!("plan:    {}", pos);
+    }
+    println!("flow:    {}   vendor: {}", args.flow, args.vendor);
+
+    if args.dry_run {
+        // @skill: references are left unresolved here rather than actually run —
+        // resolving means spawning a vendor for real, which a dry run must not do.
+        // A dry run previews only — no agent runs, so claiming it would be a lie.
+        println!("\n--- resolved first prompt (dry run; @skill: references not run) ---");
+        match db.flow_get(&args.flow).and_then(|f| f.steps.first()) {
+            Some(step) => {
+                let ctx = PromptContext::new(db, &feature);
+                match interpolate_feature(&step.prompt, Some(&ctx)) {
+                    Ok(p) => println!("{}", p),
+                    Err(e) => {
+                        println!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                }
+            }
+            None => println!("(flow has no steps)"),
+        }
+        return CommandOutcome::ok();
+    }
+
+    // Claim and persist immediately, before the agent runs: a second
+    // `workctl work` invocation racing to pick the same feature must see this
+    // claim, and it only can if it's on disk before that other process's own
+    // selection reads the file. This is the same window `select-next --claim`
+    // closes for forgectl's own CLI, just from the harness side.
+    claim_feature(db, &feature_id, caller, now_secs());
+    if let Err(e) = db.save(db_path) {
+        // Discarding this used to make the comment above a wish: the claim
+        // closes the window only if it is on disk, so a save that failed left
+        // two processes free to pick the same feature while this one carried
+        // on as though it had reserved it.
+        eprintln!("Could not claim {}: {}", feature_id, e);
+        return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
+    }
+    // Re-read: claiming may have advanced status to in-progress, and the
+    // agent's prompt context (`{{feature.status}}`) should see that, not the
+    // stale snapshot taken before the claim.
+    let feature = db.features[&feature_id].clone();
+
+    // Feature work belongs in the feature's own checkout, not wherever the
+    // harness was invoked. Without this, parallel features would trample one
+    // working tree.
+    let worktree = if args.worktree {
+        match ensure_worktree(&args.forge, db_path, &feature.id) {
+            Ok(path) => {
+                println!("worktree: {}", path.display());
+                Some(path)
+            }
+            Err(e) => {
+                println!("Could not prepare a worktree for {}: {}", feature.id, e);
+                return CommandOutcome::failed();
+            }
+        }
+    } else {
+        None
+    };
+
+    let sandbox = match sandbox_for(db, worktree.as_ref(), args.allow_unsandboxed) {
+        Ok(s) => {
+            if let Some(ref w) = s {
+                println!(
+                    "sandbox: {} ({})",
+                    w.first().cloned().unwrap_or_default(),
+                    sandbox_summary(&db.sandbox)
+                );
+            } else {
+                println!("sandbox: NONE (--no-sandbox)");
+            }
+            s
+        }
+        Err(e) => {
+            println!("Error: {}", e);
+            return CommandOutcome::failed();
+        }
+    };
+
+    let completed = run_flow_auto(
+        db,
+        db_path,
+        &args.flow,
+        &AutoOptions {
+            sandbox,
+            max_steps: args.max_steps,
+            timeout: args.timeout,
+            verbose: args.verbose,
+            feature: Some(&feature),
+            cwd: worktree.clone(),
+            ..AutoOptions::new(&args.vendor)
+        },
+    );
+
+    if args.sync {
+        let synced = forge_sync(db, db_path, &args.forge, &feature.id);
+        // The forge owns the file now; saving our copy would undo its work, so
+        // this returns clean whatever happened — but it still carries both
+        // verdicts, because a run that broke and then synced cleanly is not a
+        // run that worked.
+        return CommandOutcome::with_code(completed.then(synced).exit_code());
+    }
+
+    completed
+}
+
+/// Ask the forge to re-derive a feature's state from git and CI, then reload.
+///
+/// Shelling out keeps `workctl` free of `forge-git`/`forge-ci`: the harness asks
+/// the forge to observe reality rather than asserting anything itself. The
+/// reload matters — the forge rewrites the DB file, so a later save of our
+/// in-memory copy would undo it.
+/// Re-derive one feature's state from git and CI, by asking the forge.
+///
+/// Reports whether the refresh actually happened. The answer used to go
+/// nowhere — a `sync-all` that exited non-zero was printed and the function
+/// returned `()` — which mattered most in the loop, where the very next thing
+/// it does is decide whether to merge, on a picture of the world it has just
+/// failed to refresh.
+fn forge_sync(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str) -> CommandOutcome {
+    println!("\n=== forge sync: {} ===", feature_id);
+    let status = std::process::Command::new(forge)
+        .args(["sync-all", feature_id, "--db"])
+        .arg(db_path)
+        .status();
+    match status {
+        Ok(s) if s.success() => match Database::load(db_path) {
+            Ok(fresh) => {
+                *db = fresh;
+                if let Some(f) = db.features.get(feature_id) {
+                    println!("now: status={} ci_green={}", f.status, f.ci_checks_green);
+                }
+                CommandOutcome::ok()
+            }
+            Err(e) => {
+                // The forge wrote the store and this process cannot read what
+                // it wrote, so every decision after this one is made against a
+                // snapshot the forge has already superseded.
+                eprintln!("Could not reload after sync: {}", e);
+                CommandOutcome::failed()
+            }
+        },
+        Ok(s) => {
+            eprintln!(
+                "Forge sync of {} exited with {}",
+                feature_id,
+                s.code().unwrap_or(-1)
+            );
+            CommandOutcome::failed()
+        }
+        Err(e) => {
+            eprintln!("Could not run {}: {}", forge, e);
+            CommandOutcome::failed()
+        }
+    }
+}
+
+// --- The autonomous loop ---
+
+struct LoopArgs {
+    vendor: String,
+    flow: String,
+    forge: String,
+    /// Merge features the forge certifies as ready. Off by default: merging
+    /// rewrites main, and that should be an explicit choice.
+    merge: bool,
+    max_iterations: u32,
+    worktree: bool,
+    max_steps: u32,
+    timeout: u64,
+    verbose: bool,
+    /// Consecutive no-progress iterations on one feature before giving up on it.
+    max_stalls: u32,
+    /// How many features to work at once.
+    parallel: usize,
+    /// Run agents unconfined. Deliberate opt-out, never a fallback.
+    allow_unsandboxed: bool,
+}
+
+/// A feature's observable state, used to tell progress from spinning.
+///
+/// Deliberately built from what the *forge* records — branch SHA and gate
+/// verdicts — not from anything the agent said about itself.
+#[derive(PartialEq, Eq)]
+struct Progress {
+    status: String,
+    branch_sha: Option<String>,
+    ci_green: bool,
+    review: String,
+}
+
+fn progress_of(db: &Database, id: &str) -> Option<Progress> {
+    let f = db.features.get(id)?;
+    Some(Progress {
+        status: f.status.to_string(),
+        branch_sha: f.branch_sha.clone(),
+        ci_green: f.ci_checks_green,
+        review: f.review_verdict.to_string(),
+    })
+}
+
+/// Repeatedly ask the forge for work and drive an agent through it.
+///
+/// Stops when the forge has nothing ready, the iteration budget is spent, or a
+/// feature stalls: selected again and again with nothing the forge can observe
+/// having changed. Without that last check the loop would happily burn tokens
+/// re-attempting an impossible feature forever.
+fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
+    let args_ref = &args;
+    if db.vendor_get(&args.vendor).is_none() {
+        println!(
+            "Vendor not found: {}. Run `workctl vendor list`.",
+            args.vendor
+        );
+        return CommandOutcome::refused();
+    }
+    if db.flow_get(&args.flow).is_none() {
+        println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
+        return CommandOutcome::refused();
+    }
+
+    let mut stalls: HashMap<String, u32> = HashMap::new();
+    let mut skip: HashSet<String> = HashSet::new();
+    // Everything that went wrong along the way, folded. The loop keeps going
+    // past most of it on purpose — one broken feature is not a reason to stop
+    // working the rest — but the exit status has to carry it out.
+    let mut trouble = CommandOutcome::ok();
+    let mut reported_ready: HashSet<String> = HashSet::new();
+    let mut iteration = 0;
+
+    loop {
+        if args.max_iterations > 0 && iteration >= args.max_iterations {
+            println!(
+                "\n=== stopped: reached --max-iterations {} ===",
+                args.max_iterations
+            );
+            break;
+        }
+        iteration += 1;
+
+        // Ask the forge what to do, skipping anything already given up on.
+        //
+        // select_next picks the primary; select_batch tops up with speculative
+        // work. Both are needed: select_batch only considers features assigned
+        // to a phase, so on its own it never picks up unphased work.
+        // A feature the forge already considers ready has nothing left for an
+        // agent to do. Selection does not know that — `select_next` scores by
+        // phase and risk, not by merge readiness — so without this check a
+        // finished feature stays selectable and the loop pays an agent to
+        // redo work that is already done.
+        let done_here = |db: &Database, id: &String| -> bool {
+            !skip.contains(id) && db.check_merge_ready(id).is_empty()
+        };
+
+        let now = now_secs();
+        let mut batch: Vec<String> = Vec::new();
+        let mut finished: Vec<String> = Vec::new();
+        if let Some(primary) = db
+            .select_next(Some(caller), now)
+            .filter(|id| !skip.contains(id))
+        {
+            if done_here(db, &primary) {
+                finished.push(primary);
+            } else {
+                batch.push(primary);
+            }
+        }
+        if args.parallel > 1 {
+            // `select_batch` is `select_batch_with_skips(..).picks`: the
+            // touchpoint refusals it recorded are dropped on the way out, so a
+            // round that comes back short here says nothing about why. That is
+            // a real gap in this loop's reporting, not a claim that the
+            // narrowing does not happen — `forgectl select-batch` and `forgectl tick`
+            // print a `SKIP <id>: <reason>` line off the same selection.
+            for id in db.select_batch(Some(caller), now, args.parallel - 1) {
+                if batch.len() >= args.parallel {
+                    break;
+                }
+                if skip.contains(&id) || batch.contains(&id) || finished.contains(&id) {
+                    continue;
+                }
+                if done_here(db, &id) {
+                    finished.push(id);
+                } else {
+                    batch.push(id);
+                }
+            }
+        }
+
+        // Claim everything about to receive agent work this round, and persist
+        // right away. Unlike select-batch's speculative candidates in
+        // forgectl's own CLI (deliberately left open for whoever selects
+        // them), every id in `batch` here is about to actually be dispatched
+        // by *this* process via `run_batch` below — leaving them unclaimed
+        // would let a second `workctl loop --parallel` process pick up the
+        // same features mid-run.
+        if !batch.is_empty() {
+            for id in &batch {
+                claim_feature(db, id, caller, now);
+            }
+            if let Err(e) = db.save(db_path) {
+                // As in `run_work`: unclaimed features are features a second
+                // `workctl loop --parallel` will pick up underneath this one.
+                eprintln!("Could not claim this round's batch: {}", e);
+                return CommandOutcome::with_code(db.last_save_outcome().failure_exit_code());
+            }
+        }
+
+        // Report them once rather than every iteration: with --merge they are
+        // about to be merged anyway, and without it the user needs to know why
+        // the loop is idle while features still look outstanding.
+        for id in &finished {
+            if !reported_ready.contains(id) {
+                println!("[loop] {} is already ready; no agent work needed", id);
+                reported_ready.insert(id.clone());
+            }
+        }
+
+        // Merge anything that became ready without needing this round's work.
+        if args.merge && !finished.is_empty() {
+            for id in &finished {
+                if !merge_if_ready(db, db_path, &args.forge, id) {
+                    println!("[loop] giving up on {}: it is ready but will not merge", id);
+                    skip.insert(id.clone());
+                }
+            }
+            continue;
+        }
+
+        if batch.is_empty() {
+            if !finished.is_empty() {
+                println!(
+                    "\n=== idle: {} feature(s) ready to merge, but --merge is off ===",
+                    finished.len()
+                );
+                println!("Merge them with: forgectl merge-feature <id>");
+            } else if skip.is_empty() {
+                println!("\n=== idle: the forge has nothing ready ===");
+            } else {
+                println!(
+                    "\n=== idle: nothing ready except {} stalled feature(s) ===",
+                    skip.len()
+                );
+            }
+            break;
+        }
+
+        println!(
+            "\n########## iteration {} : {} ##########",
+            iteration,
+            batch.join(", ")
+        );
+        let before: Vec<Option<Progress>> = batch.iter().map(|id| progress_of(db, id)).collect();
+
+        // The round's own verdict, folded into the loop's. Discarding it left
+        // `loop --max-iterations 1` reporting success after a round in which
+        // every agent failed to spawn — the only thing that could ever make
+        // this command non-zero was a feature stalling `--max-stalls` times.
+        let round = run_batch(db, db_path, args_ref, &batch);
+        trouble = trouble.then(round.outcome);
+        // A save this round could not make is not something the next round
+        // recovers from: it is the same store, and the next round would buy
+        // more work on top of a claim and a transcript that are not on disk.
+        if matches!(
+            round.outcome.exit_code(),
+            forge_core::plan::EXIT_SAVE_REFUSED | forge_core::plan::EXIT_SAVE_FAILED
+        ) {
+            return trouble;
+        }
+
+        // Re-observe reality for everything worked this round. A feature whose
+        // refresh failed is not merged on this pass: `check_merge_ready` would
+        // be answering from the state this loop already knows is stale, and a
+        // "ready" derived from it is the harness certifying its own guess.
+        let mut stale: HashSet<String> = HashSet::new();
+        // A feature the round could not even start is exactly as unrefreshed
+        // as one whose sync failed: nothing observed it, so nothing may be
+        // merged on the strength of what the loop already believed.
+        for id in batch.iter().filter(|id| !round.worked.contains(id)) {
+            stale.insert(id.clone());
+        }
+        for id in &round.worked {
+            let synced = forge_sync(db, db_path, &args.forge, id);
+            if !synced.succeeded() {
+                eprintln!(
+                    "[loop] {}: not merging on a state that would not refresh",
+                    id
+                );
+                stale.insert(id.clone());
+                // And it counts against the run. A loop asked to drive a
+                // feature to a merge that then refuses to merge it, because it
+                // could not tell what state the feature is in, has not done
+                // what it was asked however quietly it stopped.
+                trouble = trouble.then(synced);
+            }
+        }
+
+        // Merge only what the forge certifies — the harness never second-guesses
+        // that verdict, and never merges on the agent's say-so.
+        if args.merge {
+            for id in batch.iter().filter(|id| !stale.contains(*id)) {
+                if !merge_if_ready(db, db_path, &args.forge, id) {
+                    println!("[loop] giving up on {}: it is ready but will not merge", id);
+                    skip.insert(id.clone());
+                }
+            }
+        }
+
+        // Did anything the forge can see actually change, per feature?
+        for (id, before) in batch.iter().zip(before) {
+            if before == progress_of(db, id) {
+                let count = stalls.entry(id.clone()).or_insert(0);
+                *count += 1;
+                println!(
+                    "[loop] no observable progress on {} ({}/{})",
+                    id, count, args.max_stalls
+                );
+                if *count >= args.max_stalls {
+                    println!(
+                        "[loop] giving up on {} after {} stalled attempts",
+                        id, count
+                    );
+                    skip.insert(id.clone());
+                }
+            } else {
+                stalls.remove(id);
+                println!("[loop] {} advanced", id);
+            }
+        }
+    }
+
+    if !skip.is_empty() {
+        println!(
+            "\nStalled features (skipped): {}",
+            skip.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        println!("Inspect with: forgectl check-merge-ready <id>");
+        // Non-zero, because the loop was asked to drive these to a merge and
+        // stopped trying. A feature merely waiting on a gate is not in here:
+        // `skip` only collects the ones whose agent run failed, whose merge
+        // failed, or that hit --max-stalls without moving.
+        return trouble.then(CommandOutcome::failed());
+    }
+    trouble
+}
+
+// --- Feature context interpolation ---
+//
+// This is the bridge between the two halves: the forge decides *what* to work
+// on, and these placeholders carry that decision into the agent's prompt.
+
+/// What a prompt can be filled in from: the feature, plus the forge's current
+/// verdict on it.
+///
+/// The verdict is what turns a retry into a repair. Without it the loop
+/// re-prompts a stalled feature with byte-identical text, and the agent never
+/// learns that its last attempt failed or why.
+pub struct PromptContext<'a> {
+    pub feature: &'a Feature,
+    /// Why the feature cannot merge right now; empty means it can.
+    pub blockers: Vec<&'static str>,
+}
+
+impl<'a> PromptContext<'a> {
+    fn new(db: &Database, feature: &'a Feature) -> Self {
+        Self {
+            blockers: db.check_merge_ready(&feature.id),
+            feature,
+        }
+    }
+}
+
+/// Substitute `{{feature.*}}` placeholders in a prompt.
+///
+/// Returns an error naming any placeholder it cannot resolve. Leaving a literal
+/// `{{feature.problem}}` in a prompt sent to an agent would silently produce
+/// nonsense work, so an unknown or unbound placeholder must fail loudly.
+fn interpolate_feature(prompt: &str, ctx: Option<&PromptContext>) -> Result<String, String> {
+    if !prompt.contains("{{") {
+        return Ok(prompt.to_string());
+    }
+    let Some(ctx) = ctx else {
+        return Err("prompt uses {{feature.*}} but no feature is bound — \
+                    pass --feature <id> or --select"
+            .to_string());
+    };
+
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            // Unclosed brace: emit the rest verbatim.
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let key = after[..end].trim();
+        out.push_str(&resolve_feature_key(key, ctx)?);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn resolve_feature_key(key: &str, ctx: &PromptContext) -> Result<String, String> {
+    let f = ctx.feature;
+    let value = match key {
+        "feature.id" => f.id.clone(),
+        "feature.problem" => f.problem.clone(),
+        "feature.branch" => f.branch_name.clone(),
+        "feature.status" => f.status.to_string(),
+        "feature.kind" => f.kind.to_string(),
+        "feature.risk" => f.risk.to_string(),
+        "feature.handoff" => f.agent_handoff.clone(),
+        "feature.criteria" => bullet_list(&f.acceptance_criteria),
+        "feature.test_plan" => bullet_list(&f.test_plan),
+        "feature.touchpoints" => bullet_list(&f.expected_touchpoints),
+        "feature.test_surfaces" => bullet_list(&f.test_surfaces),
+        "feature.dependencies" => bullet_list(&f.dependencies),
+
+        // The forge's verdict. These are what let a retry differ from the first
+        // attempt: what is still wrong, and what the tests actually said.
+        "feature.blockers" => {
+            if ctx.blockers.is_empty() {
+                "(none — this feature is ready to merge)".to_string()
+            } else {
+                ctx.blockers
+                    .iter()
+                    .map(|b| format!("- {}", b))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "feature.ci_status" => if f.ci_checks_green {
+            "passing"
+        } else {
+            "failing"
+        }
+        .to_string(),
+        "feature.ci_output" => f
+            .ci_output
+            .clone()
+            .unwrap_or_else(|| "(CI has not run yet)".to_string()),
+
+        other => {
+            return Err(format!(
+                "unknown placeholder {{{{{}}}}}. Known: feature.id, .problem, .branch, .status, \
+             .kind, .risk, .handoff, .criteria, .test_plan, .touchpoints, .test_surfaces, \
+             .dependencies, .blockers, .ci_status, .ci_output",
+                other
+            ))
+        }
+    };
+    Ok(value)
+}
+
+fn bullet_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "(none)".to_string();
+    }
+    items
+        .iter()
+        .map(|i| format!("- {}", i))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// First line of `s`, truncated, for single-line progress output.
+fn first_line(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    let has_more = s.lines().count() > 1;
+    if line.chars().count() > max {
+        let kept: String = line.chars().take(max).collect();
+        format!("{}…", kept)
+    } else if has_more {
+        format!("{} …", line)
+    } else {
+        line.to_string()
+    }
+}
+
+// --- Supervisor process tracking ---
+//
+// The supervisor runs in the foreground, so `status` and `stop` in another
+// terminal need somewhere to look. We record the supervisor's own PID and its
+// current vendor child's PID beside the plan store. The child PID is rewritten
+// on every restart, so `stop` can take down both rather than orphaning the
+// forge.
+
+/// Path of the PID file for a given store, e.g. `.forgectl.plan.supervisor.pid`.
+///
+/// The store is a directory now, so this is a sibling of it rather than of a
+/// file. Because `--db` still names the store, appending still lands the PID
+/// file beside `ctl.plan` exactly where it used to land beside the old
+/// single-file store — no change here, and none in the supervisor.
+fn pid_file_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(".supervisor.pid");
+    PathBuf::from(name)
+}
+
+/// PIDs recorded for a running supervisor, each with the start time it had
+/// when recorded — the identity check that keeps a stale record from
+/// signaling whatever unrelated process the OS has since handed that PID to.
+struct SupervisorPids {
+    supervisor: u32,
+    supervisor_started: Option<String>,
+    vendor: Option<u32>,
+    vendor_started: Option<String>,
+}
+
+/// Each line is `pid:started`, `started` empty when unavailable. A bare `pid`
+/// with no colon (the pre-identity-check format) still parses: `splitn`
+/// yields it whole as the first field either way.
+fn write_pid_file(path: &Path, pids: &SupervisorPids) {
+    let mut contents = format!(
+        "{}:{}
+",
+        pids.supervisor,
+        pids.supervisor_started.as_deref().unwrap_or("")
+    );
+    if let Some(vendor) = pids.vendor {
+        contents.push_str(&format!(
+            "{}:{}
+",
+            vendor,
+            pids.vendor_started.as_deref().unwrap_or("")
+        ));
+    }
+    if let Err(e) = std::fs::write(path, contents) {
+        eprintln!("Warning: could not write {}: {}", path.display(), e);
+    }
+}
+
+fn read_pid_file(path: &Path) -> Option<SupervisorPids> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut lines = contents.lines();
+
+    let mut sup_parts = lines.next()?.trim().splitn(2, ':');
+    let supervisor = sup_parts.next()?.parse().ok()?;
+    let supervisor_started = sup_parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (vendor, vendor_started) = match lines.next() {
+        Some(line) => {
+            let mut parts = line.trim().splitn(2, ':');
+            match parts.next().and_then(|p| p.parse().ok()) {
+                Some(pid) => (
+                    Some(pid),
+                    parts.next().filter(|s| !s.is_empty()).map(str::to_string),
+                ),
+                None => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+
+    Some(SupervisorPids {
+        supervisor,
+        supervisor_started,
+        vendor,
+        vendor_started,
+    })
+}
+
+/// Whether a PID is alive, via `kill -0` (no signal sent).
+///
+/// Shelling out avoids a `libc` dependency, consistent with how `forge-git` and
+/// `forge-ci` already invoke external tools.
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// A live PID's start time, as `ps` reports it — an opaque identity token,
+/// not parsed into a real timestamp. Used only for exact-match comparison
+/// against what was recorded when the PID was first tracked.
+fn process_start_time(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Whether `pid` is both alive and still the process we recorded — not just
+/// some unrelated process the OS has since handed the same PID to. A PID
+/// space wraps around on a long-running host; `process_alive` alone cannot
+/// tell "the process we tracked" from "a different process that happens to
+/// have this number now".
+///
+/// `expected_started: None` means no start time was ever recorded (`ps` was
+/// unavailable, or this is a pre-identity-check PID file) — identity can't be
+/// verified in that case, so this falls back to the plain aliveness check
+/// rather than refusing to ever signal a legitimately-tracked process.
+fn process_matches(pid: u32, expected_started: Option<&str>) -> bool {
+    if !process_alive(pid) {
+        return false;
+    }
+    match expected_started {
+        None => true,
+        Some(expected) => process_start_time(pid).as_deref() == Some(expected),
+    }
+}
+
+/// Send SIGTERM to a PID. Returns whether the signal was delivered.
+fn terminate(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Signal `pid`'s whole process group rather than just `pid` — `forge-supervisor`
+/// spawns the vendor into its own new group precisely so this can reap
+/// anything it shelled out to (a CI command, say) instead of orphaning it.
+/// `-<pid>` is POSIX for "the process group led by pid".
+fn terminate_group(pid: u32) -> bool {
+    // `--` is load-bearing: confirmed by hand that procps-ng's `kill` exits 0
+    // and signals nothing for `kill -TERM -<pid>` without it — the pid's
+    // leading `-` gets eaten by its own argument parser instead of being read
+    // as "negative pid means process group". `kill -TERM -- -<pid>` works.
+    std::process::Command::new("kill")
+        .args(["-TERM", "--", &format!("-{}", pid)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Supervise the forge auto-loop, pointing it at the same DB file workctl uses.
+fn run_supervised(
+    mut config: forge_supervisor::SupervisorConfig,
+    db_path: &Path,
+    dry_run: bool,
+) -> CommandOutcome {
+    config.vendor_args.push("--db".to_string());
+    config.vendor_args.push(db_path.display().to_string());
+
+    let command_line = format!("{} {}", config.vendor_binary, config.vendor_args.join(" "));
+    println!("=== workctl supervised run ===");
+    println!("Command:        {}", command_line);
+    println!("Max restarts:   {}", config.max_restarts);
+    println!(
+        "Initial backoff: {}s (cap {}s)",
+        config.initial_backoff_secs, config.max_backoff_secs
+    );
+    if config.tick_timeout_secs == 0 {
+        println!("Tick timeout:   disabled");
+    } else {
+        println!("Tick timeout:   {}s", config.tick_timeout_secs);
+    }
+    println!();
+
+    if dry_run {
+        println!("(dry run — not spawning)");
+        return CommandOutcome::ok();
+    }
+
+    let pid_path = pid_file_path(db_path);
+    let own_pid = std::process::id();
+    let own_started = process_start_time(own_pid);
+    write_pid_file(
+        &pid_path,
+        &SupervisorPids {
+            supervisor: own_pid,
+            supervisor_started: own_started.clone(),
+            vendor: None,
+            vendor_started: None,
+        },
+    );
+
+    let mut supervisor = forge_supervisor::Supervisor::new(config);
+    let result = supervisor.run(|event| match event {
+        forge_supervisor::SupervisorEvent::Started { attempt, pid } => {
+            write_pid_file(
+                &pid_path,
+                &SupervisorPids {
+                    supervisor: own_pid,
+                    supervisor_started: own_started.clone(),
+                    vendor: Some(pid),
+                    vendor_started: process_start_time(pid),
+                },
+            );
+            if attempt == 0 {
+                println!("[supervisor] starting forge (pid {})", pid);
+            } else {
+                println!(
+                    "[supervisor] starting forge (restart {}, pid {})",
+                    attempt, pid
+                );
+            }
+        }
+        forge_supervisor::SupervisorEvent::Exited { outcome, ran_for } => {
+            let secs = ran_for.as_secs_f64();
+            match outcome {
+                forge_supervisor::RunOutcome::Success => {
+                    println!("[supervisor] forge exited cleanly after {:.1}s", secs)
+                }
+                forge_supervisor::RunOutcome::Refused { code } => println!(
+                    "[supervisor] forge refused with {} after {:.1}s — not a crash, so not restarted",
+                    code, secs
+                ),
+                forge_supervisor::RunOutcome::Failed { code } => {
+                    let code = code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string());
+                    println!("[supervisor] forge exited with {} after {:.1}s", code, secs);
+                }
+                forge_supervisor::RunOutcome::TimedOut => println!(
+                    "[supervisor] forge exceeded tick timeout after {:.1}s — killed",
+                    secs
+                ),
+                forge_supervisor::RunOutcome::MemoryLimitExceeded { rss_bytes } => println!(
+                    "[supervisor] forge exceeded its memory limit ({:.0} MB) after {:.1}s — killed",
+                    rss_bytes as f64 / (1024.0 * 1024.0),
+                    secs
+                ),
+            }
+        }
+        forge_supervisor::SupervisorEvent::Restarting { attempt, backoff } => {
+            println!("[supervisor] restart {} in {}s", attempt, backoff.as_secs());
+        }
+        forge_supervisor::SupervisorEvent::GaveUp { restarts } => {
+            println!("[supervisor] giving up after {} restarts", restarts);
+        }
+    });
+
+    let _ = std::fs::remove_file(&pid_path);
+
+    // A supervisor that ran out of restarts and one that finished the work are
+    // the two answers this command exists to give, and until now both of them
+    // were exit 0 — so whatever runs `workctl run` learned nothing from it.
+    match result {
+        Ok(forge_supervisor::SupervisorOutcome::Completed) => {
+            println!("\nForge run complete.");
+            CommandOutcome::ok()
+        }
+        // A refusal is the vendor working correctly, so it is neither a
+        // completed run nor a crash: the code it chose is handed straight
+        // back, and nothing here dresses it up as an incident.
+        Ok(forge_supervisor::SupervisorOutcome::Refused { code }) => {
+            eprintln!("\nForge refused; nothing to restart until that changes.");
+            CommandOutcome::with_code(code)
+        }
+        Ok(forge_supervisor::SupervisorOutcome::RestartsExhausted { restarts }) => {
+            eprintln!(
+                "\nForge failed {} times in a row; supervisor stopped.",
+                restarts + 1
+            );
+            CommandOutcome::failed()
+        }
+        Err(e) => {
+            eprintln!("\nSupervisor error: {}", e);
+            CommandOutcome::failed()
+        }
+    }
+}
+
+fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcome {
+    match command {
+        SandboxCommands::Set {
+            image,
+            docker_args,
+            env,
+            network,
+            cpus,
+            memory,
+            pids,
+        } => {
+            // Storing a secret in the database would persist it in plaintext and
+            // leak it to anyone who can read the file. Names only.
+            if let Some(bad) = env.iter().find(|e| e.contains('=')) {
+                println!("Error: --env takes a NAME, not NAME=value (got {:?}).", bad);
+                println!(
+                    "The host's value is forwarded at run time, so the secret is never stored."
+                );
+                println!("To set a literal value anyway: --arg=-e --arg={}", bad);
+                return CommandOutcome::refused();
+            }
+            let candidate = forge_core::SandboxConfig {
+                image,
+                docker_args,
+                env,
+                network: network.unwrap_or_default(),
+                cpus: cpus.unwrap_or_default(),
+                memory: memory.unwrap_or_default(),
+                pids: pids.unwrap_or_default(),
+            };
+            // A credential in a container that cannot reach anything is a
+            // credential the agent can read for nothing. Refusing the pair
+            // makes the operator say which of the two they actually meant,
+            // rather than quietly forwarding a secret that never works.
+            if !candidate.env.is_empty() && effective_network(&candidate) == "none" {
+                println!(
+                    "Error: --env {} with no network. The credential would reach the agent \
+                     and reach nothing else.",
+                    candidate.env.join(", ")
+                );
+                println!("Either drop the --env, or say --network bridge and accept that the");
+                println!("agent can then reach the whole network with that credential.");
+                return CommandOutcome::refused();
+            }
+            db.sandbox = candidate;
+            println!("Sandbox image: {}", db.sandbox.image);
+            println!("Confinement:   {}", sandbox_summary(&db.sandbox));
+            if !db.sandbox.docker_args.is_empty() {
+                println!("Extra flags:   {}", db.sandbox.docker_args.join(" "));
+            }
+            if !db.sandbox.env.is_empty() {
+                println!("Forwarded env: {}", db.sandbox.env.join(", "));
+                report_unset_env(&db.sandbox.env);
+                report_credential_exposure(&db.sandbox);
+            }
+            println!("\nThe image must contain the agent CLI. See docker/agent.Dockerfile");
+            println!("for a reference image; you are expected to supply your own.");
+            CommandOutcome::changed()
+        }
+
+        SandboxCommands::Show { workdir } => {
+            if !db.sandbox.is_configured() {
+                println!("No sandbox configured. Agents refuse to run without --no-sandbox.");
+                println!("Set one up: workctl sandbox set --image <image-with-the-agent-cli>");
+                return CommandOutcome::ok();
+            }
+            println!("Image:       {}", db.sandbox.image);
+            println!("Confinement: {}", sandbox_summary(&db.sandbox));
+            if !db.sandbox.docker_args.is_empty() {
+                println!("Extra flags: {}", db.sandbox.docker_args.join(" "));
+            }
+            if !db.sandbox.env.is_empty() {
+                println!("Forwarded env: {}", db.sandbox.env.join(", "));
+                report_unset_env(&db.sandbox.env);
+                report_credential_exposure(&db.sandbox);
+            }
+            println!(
+                "Git:         the shared git directory is never mounted; the container gets a \
+                 copy, and what it commits is fetched back as a verified pack."
+            );
+            if let Some(dir) = workdir {
+                match docker_wrapper(&db.sandbox, &dir) {
+                    Ok(argv) => println!("\nFor {}:\n  {}", dir.display(), argv.join(" ")),
+                    Err(e) => println!("\nCannot expand for {}: {}", dir.display(), e),
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        SandboxCommands::Clear => {
+            db.sandbox = forge_core::SandboxConfig::default();
+            println!("Sandbox cleared. Agents now refuse to run without --no-sandbox.");
+            CommandOutcome::changed()
+        }
+    }
+}
+
+fn execute_supervisor(db_path: &Path, command: SupervisorCommands) -> CommandOutcome {
+    let pid_path = pid_file_path(db_path);
+    let pids = read_pid_file(&pid_path);
+
+    match command {
+        SupervisorCommands::Status => {
+            match pids {
+                None => println!("No supervisor running (no {}).", pid_path.display()),
+                Some(pids)
+                    if !process_matches(pids.supervisor, pids.supervisor_started.as_deref()) =>
+                {
+                    if process_alive(pids.supervisor) {
+                        println!(
+                            "No supervisor running: pid {} is alive but is not the process that \
+                             was recorded (a stale record, reused after that supervisor exited) \
+                             — removing.",
+                            pids.supervisor
+                        );
+                    } else {
+                        println!("No supervisor running.");
+                        println!(
+                            "Stale PID file at {} (pid {} is gone) — removing.",
+                            pid_path.display(),
+                            pids.supervisor
+                        );
+                    }
+                    let _ = std::fs::remove_file(&pid_path);
+                }
+                Some(pids) => {
+                    println!("Supervisor running (pid {}).", pids.supervisor);
+                    match pids.vendor {
+                        Some(vendor) if process_matches(vendor, pids.vendor_started.as_deref()) => {
+                            println!("Forge running (pid {}).", vendor)
+                        }
+                        Some(vendor) => println!(
+                            "Forge not running (pid {} exited, or was reused by another process; \
+                             supervisor may be backing off).",
+                            vendor
+                        ),
+                        None => println!("Forge not started yet."),
+                    }
+                }
+            }
+            CommandOutcome::ok()
+        }
+
+        SupervisorCommands::Stop => {
+            let Some(pids) = pids else {
+                println!("No supervisor running (no {}).", pid_path.display());
+                return CommandOutcome::ok();
+            };
+            if !process_matches(pids.supervisor, pids.supervisor_started.as_deref()) {
+                if process_alive(pids.supervisor) {
+                    println!(
+                        "Not stopping: pid {} is alive but is not the supervisor that was \
+                         recorded — refusing to signal an unrelated process. Removing the stale \
+                         PID file.",
+                        pids.supervisor
+                    );
+                } else {
+                    println!("No supervisor running; removing stale PID file.");
+                }
+                let _ = std::fs::remove_file(&pid_path);
+                return CommandOutcome::ok();
+            }
+            // Stop the forge first so killing the supervisor cannot orphan it.
+            // Its whole process group, not just its own pid: forge-supervisor
+            // spawns it into a new group specifically so a CI command it
+            // shelled out to gets reaped too, rather than left running.
+            if let Some(vendor) = pids.vendor {
+                if process_matches(vendor, pids.vendor_started.as_deref())
+                    && terminate_group(vendor)
+                {
+                    println!(
+                        "Sent SIGTERM to forge (pid {}) and its process group.",
+                        vendor
+                    );
+                } else if process_alive(vendor) {
+                    println!(
+                        "Not signaling forge pid {}: alive but not the process that was \
+                         recorded.",
+                        vendor
+                    );
+                }
+            }
+            if terminate(pids.supervisor) {
+                println!("Sent SIGTERM to supervisor (pid {}).", pids.supervisor);
+            } else {
+                println!("Failed to signal supervisor (pid {}).", pids.supervisor);
+            }
+            CommandOutcome::failed()
+        }
+    }
+}
+
