@@ -55,7 +55,34 @@ fn oversized_entrypoints_delegate_to_named_domains() {
     for domain in ["schema", "sidecar", "paths", "lock", "git", "yaml"] {
         assert!(plan.contains(&format!("mod {domain};")));
     }
-    assert!(!plan.contains("pub use paths::"));
+    assert!(!plan.contains("pub use paths::*"));
+    for transitional in ["store.rs", "save.rs", "commit.rs", "completion.rs"] {
+        assert!(
+            !root
+                .join("crates/core/src/plan")
+                .join(transitional)
+                .exists(),
+            "{transitional} must be folded into its owning plan submodule"
+        );
+    }
+    for (module, owned_item) in [
+        ("sidecar.rs", "pub fn load("),
+        ("yaml.rs", "pub fn save("),
+        ("git.rs", "fn commit("),
+        ("paths.rs", "pub fn bootstrap("),
+        ("schema.rs", "fn completion_dates("),
+    ] {
+        let source =
+            std::fs::read_to_string(root.join("crates/core/src/plan").join(module)).unwrap();
+        assert!(
+            source.contains(owned_item),
+            "{module} does not own {owned_item}"
+        );
+        assert!(
+            !source.contains("use super::*;"),
+            "{module} imports its parent's internals wholesale"
+        );
+    }
 
     let workctl = std::fs::read_to_string(root.join("workctl/src/main.rs")).unwrap();
     for domain in ["harness.rs", "sandbox.rs", "governance.rs"] {

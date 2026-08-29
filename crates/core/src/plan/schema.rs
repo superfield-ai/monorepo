@@ -42,16 +42,17 @@
 //! corruption, and it returns `Err`. A partial load followed by a save is how
 //! you delete a plan.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::dag;
 use crate::db::Database;
 use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
 use crate::plan::yaml;
-use crate::plan::Dormancy;
+use crate::plan::{git, Dormancy, StoreState};
 use crate::types::{CompletionRule, Feature, Group, GroupChild, ParallelGroup};
 
 /// Version of the per-file plan format.
@@ -1056,804 +1057,395 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    include!("tests/schema.rs");
+}
+// --- Completion dates ---
 
-    /// A feature with every one of the fifteen authored fields populated, and
-    /// every derived field populated too — with values that are *not* the zero
-    /// value, so a derived field leaking into the file, or surviving a
-    /// round trip, shows up as a difference rather than as a coincidence.
-    ///
-    /// The prose is deliberately awkward: a multi-line problem statement, a
-    /// criterion whose first character is a space (a shape a bare YAML scalar
-    /// cannot carry at all), and a one-liner that must stay a one-liner.
-    fn populated_feature() -> Feature {
-        Feature {
-            archived_at: None,
-            id: "plan-file-format".to_string(),
-            problem: "The plan is one opaque binary blob.\nA diff shows `Binary \
-                      files differ`, so nothing about the ledger is reviewable."
-                .to_string(),
-            branch_name: "feature/plan-file-format".to_string(),
-            status: FeatureStatus::Coded,
-            acceptance_criteria: vec![
-                "The store is a directory of YAML files under its own git repo".to_string(),
-                "  indented so the leading space is part of the value".to_string(),
-                "Completed features live under archive/<YYYY>/<MM>/,\nand the month \
-                 comes from completed_at rather than from the clock"
-                    .to_string(),
-            ],
-            test_plan: vec![
-                "cargo test -p forge-core plan::".to_string(),
-                "A round trip over a fully populated feature\nis byte-stable both ways".to_string(),
-            ],
-            agent_handoff: "Start at crates/core/src/plan/yaml.rs.\nThe writer is proven \
-                            before the schema is."
-                .to_string(),
-            dependencies: vec!["derive-merged-from-trunk".to_string()],
-            parallel_safe: true,
-            parallel_group: Some("e2-storage".to_string()),
-            kind: FeatureKind::DevScout,
-            risk: 8,
-            expected_touchpoints: vec![
-                "crates/core/src/db.rs".to_string(),
-                "crates/core/src/plan/".to_string(),
-            ],
-            test_surfaces: vec!["forge-core".to_string(), "forgectl".to_string()],
-            adhoc: true,
-            bumped_now: true,
-            spec_quality: Some("good".to_string()),
-            // Derived. None of these may reach a file, and none may come back
-            // out of one.
-            branch_sha: Some("cafebabe".to_string()),
-            merge_commit: Some("deadbeef".to_string()),
-            draft: true,
-            mergeable: true,
-            branch_behind: true,
-            claimed_by: Some("session-7".to_string()),
-            claimed_at: Some(1_755_820_800),
-            ci_checks_green: true,
-            ci_tests_collected: 149,
-            ci_tests_executed: 149,
-            ci_head_sha: Some("cafebabe".to_string()),
-            ci_run_id: Some("20260823T141530Z-plan-file-format".to_string()),
-            review_verdict: GateVerdict::Pass,
-            review_head_sha: Some("cafebabe".to_string()),
-            ci_output: Some("test result: ok. 149 passed".to_string()),
+fn completion_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Decide which entities belong in the archive, and under which month.
+///
+/// Only placement is decided here; [`self::render`] does the placing. The
+/// split is what lets the date policy be read on its own — and the date policy
+/// is the part with an opinion in it.
+pub(super) fn completion_dates(
+    store: &Path,
+    db: &Database,
+    state: &StoreState,
+) -> self::CompletedAt {
+    let mut dates = self::CompletedAt::default();
+    let mut resolver = Dates::new(store, db.effective_default_branch());
+
+    // Sorted, so that the one trunk scan — if it happens at all — is provoked
+    // by the same feature every time and a failed run is reproducible.
+    let features: BTreeMap<&String, &Feature> = db.features.iter().collect();
+    for (id, feature) in features {
+        if !feature.status.is_done() {
+            continue;
+        }
+        // A record whose body was never read is not projected, so it has no
+        // path to place and needs no date — and a stub is the one thing that
+        // could not supply an honest one, carrying the *month* its path names
+        // rather than the instant its file records.
+        if state.dormant.features.contains_key(id) {
+            continue;
+        }
+        dates
+            .features
+            .insert(id.clone(), resolver.resolve(id, feature, state));
+    }
+
+    // Said once, after the loop, and only about features that were merged: a
+    // date nothing could establish is a date this save is about to invent, and
+    // the archived file it writes pins it forever. A silent guess is the one
+    // outcome a migration must not have.
+    if !resolver.guessed.is_empty() {
+        eprintln!(
+            "No merge date could be found for {}, so {} being filed under a fallback \
+             date — and an archived file keeps the date it was filed under, so this \
+             is the date {} will have from now on. Merge dates live in the code \
+             repository; run this from inside it, or point --db at the store beside \
+             it, if these should be filed under the month they actually shipped in.",
+            resolver.guessed.join(", "),
+            if resolver.guessed.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            if resolver.guessed.len() == 1 {
+                "it"
+            } else {
+                "they"
+            },
+        );
+    }
+
+    let ids: Vec<&String> = db.groups.keys().collect();
+    for id in ids {
+        if state.dormant.groups.contains_key(id) {
+            continue;
+        }
+        if let Some(at) = group_completion(db, state, id, &dates) {
+            dates.groups.insert(id.clone(), at);
         }
     }
+    dates
+}
 
-    /// A group with all ten fields populated: both `GroupChild` variants, a
-    /// nested parallel group, and the four fields §1's layout sketch forgets.
-    fn populated_group() -> Group {
-        Group {
-            archived_at: None,
-            id: "e2-storage".to_string(),
-            name: "E2 · Storage".to_string(),
-            goal: "Make the ledger a reviewable, mergeable git repository.\nEverything \
-                   else in E4 is blocked on it."
-                .to_string(),
-            children: vec![
-                GroupChild::Feature("plan-file-format".to_string()),
-                GroupChild::Group("e2-storage-followups".to_string()),
-                GroupChild::Feature("plan-write-lock".to_string()),
-            ],
-            depends_on: vec!["e1-model".to_string()],
-            completion: CompletionRule::NOfM(2),
-            parallelizable: false,
-            serialization_reason: Some(
-                "Every feature here rewrites db.rs.\nTwo at once is a guaranteed \
-                 conflict."
-                    .to_string(),
-            ),
-            parallel_groups: vec![
-                ParallelGroup {
-                    name: "readers".to_string(),
-                    feature_ids: vec!["plan-file-format".to_string()],
-                    depends_on: vec![],
-                },
-                ParallelGroup {
-                    name: "writers".to_string(),
-                    feature_ids: vec![
-                        "plan-write-lock".to_string(),
-                        "plan-merge-driver".to_string(),
-                    ],
-                    depends_on: vec!["readers".to_string()],
-                },
-            ],
-            scout_feature_id: Some("plan-file-format".to_string()),
-        }
+/// When a group finished, or `None` while it has not.
+///
+/// A group is complete when its own `CompletionRule` says so **and** every
+/// feature beneath it is already archived, and it carries the latest of their
+/// dates. Both halves are derived from content rather than recorded, which is
+/// what makes the move reversible: add a new feature to a "finished" group and
+/// the group file comes back out of the archive, which is the honest answer
+/// rather than a one-way door.
+///
+/// A group with no features beneath it at all is never archived. `all children
+/// done` is vacuously true of an empty group, and a group created a minute ago
+/// filing itself under last month's archive is nobody's idea of correct.
+fn group_completion(
+    db: &Database,
+    state: &StoreState,
+    group_id: &str,
+    dates: &self::CompletedAt,
+) -> Option<u64> {
+    if !dag::group_complete(&db.features, &db.groups, group_id) {
+        return None;
     }
-
-    /// Round trip in both directions: the file renders, parses back to the
-    /// same file, re-renders to the same bytes, and converts to a `Feature`
-    /// that projects back to the same file again.
-    #[test]
-    fn a_fully_populated_feature_round_trips() {
-        let feature = populated_feature();
-        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
-
-        let text = yaml::emit(&file).unwrap();
-        let parsed = match read_feature_file(&text).unwrap() {
-            FileRead::Current(f) => f,
-            other => panic!("a file we just wrote must read as current: {:?}", other),
-        };
-        assert_eq!(parsed, file, "value-equal after a parse");
-        assert_eq!(
-            yaml::emit(&parsed).unwrap(),
-            text,
-            "byte-stable after a parse"
-        );
-
-        // And back through the model. Every authored field survives; the
-        // derived ones are gone, which is the point.
-        let back = parsed.into_feature("plan-file-format").unwrap();
-        assert_eq!(back.problem, feature.problem);
-        assert_eq!(back.acceptance_criteria, feature.acceptance_criteria);
-        assert_eq!(back.test_plan, feature.test_plan);
-        assert_eq!(back.agent_handoff, feature.agent_handoff);
-        assert_eq!(back.kind, feature.kind);
-        assert_eq!(back.risk, feature.risk);
-        assert_eq!(back.spec_quality, feature.spec_quality);
-        assert_eq!(back.adhoc, feature.adhoc);
-        assert_eq!(back.bumped_now, feature.bumped_now);
-        assert_eq!(back.parallel_safe, feature.parallel_safe);
-        assert_eq!(back.parallel_group, feature.parallel_group);
-        assert_eq!(back.dependencies, feature.dependencies);
-        assert_eq!(back.expected_touchpoints, feature.expected_touchpoints);
-        assert_eq!(back.test_surfaces, feature.test_surfaces);
-        assert_eq!(back.branch_name, feature.branch_name);
-        assert_eq!(
-            FeatureFileV1::from_feature(&back, None).unwrap(),
-            file,
-            "the model round trip is lossless for everything a file carries"
-        );
-
-        // The prose rules reached the file rather than stopping at the helper.
-        assert!(text.contains("problem: |-"), "{}", text);
-        assert!(
-            text.contains("- '  indented so the leading space is part of the value'"),
-            "a leading space must survive, quoted:\n{}",
-            text
-        );
-        assert!(
-            text.contains("- 'cargo test -p forge-core plan::'"),
-            "a one-line criterion must stay one line:\n{}",
-            text
-        );
+    let group = db.groups.get(group_id)?;
+    let mut beneath = Beneath::default();
+    descendant_features(db, state, group_id, &mut BTreeSet::new(), &mut beneath);
+    if beneath.is_empty() {
+        return None;
     }
-
-    #[test]
-    fn a_fully_populated_group_round_trips() {
-        let group = populated_group();
-        let file = GroupFileV1::from_group(&group, None);
-
-        let text = yaml::emit(&file).unwrap();
-        let parsed = match read_group_file(&text).unwrap() {
-            FileRead::Current(g) => g,
-            other => panic!("a file we just wrote must read as current: {:?}", other),
-        };
-        assert_eq!(parsed, file, "value-equal after a parse");
-        assert_eq!(
-            yaml::emit(&parsed).unwrap(),
-            text,
-            "byte-stable after a parse"
-        );
-
-        let back = parsed.into_group("e2-storage").unwrap();
-        assert_eq!(back.name, group.name);
-        assert_eq!(back.goal, group.goal);
-        assert_eq!(back.children, group.children, "both child variants");
-        assert_eq!(back.depends_on, group.depends_on);
-        assert_eq!(back.completion, group.completion);
-        assert_eq!(back.parallelizable, group.parallelizable);
-        assert_eq!(back.serialization_reason, group.serialization_reason);
-        assert_eq!(back.scout_feature_id, group.scout_feature_id);
-        assert_eq!(back.parallel_groups.len(), 2);
-        assert_eq!(back.parallel_groups[1].name, "writers");
-        assert_eq!(
-            back.parallel_groups[1].feature_ids,
-            group.parallel_groups[1].feature_ids
-        );
-        assert_eq!(
-            back.parallel_groups[1].depends_on, group.parallel_groups[1].depends_on,
-            "ParallelGroup.depends_on is dead in the tree and still written"
-        );
-        assert_eq!(GroupFileV1::from_group(&back, None), file);
-
-        // The shape of the two nested structures, pinned: a child is a
-        // two-key row rather than a Rust variant name, the completion rule is
-        // the CLI's own vocabulary, and an empty list is `[]` rather than a
-        // bare key that reads back as null.
-        assert!(
-            text.contains("children:\n- kind: 'feature'\n  id: 'plan-file-format'\n"),
-            "{}",
-            text
-        );
-        assert!(
-            text.contains("- kind: 'group'\n  id: 'e2-storage-followups'\n"),
-            "{}",
-            text
-        );
-        assert!(
-            text.contains("completion:\n  rule: 'n-of-m'\n  count: 2\n"),
-            "{}",
-            text
-        );
-        assert!(text.contains("depends_on: []\n"), "{}", text);
-        assert!(text.contains("serialization_reason: |-\n"), "{}", text);
+    // A group already in the archive keeps the date it was filed under, for
+    // the same reason a feature does: re-deriving it every save would walk the
+    // file between months whenever one of its children's dates was itself
+    // re-derived. It leaves the archive by ceasing to be complete, which is
+    // decided above, and not by being re-dated.
+    if let Some(at) = group.archived_at {
+        return Some(at);
     }
-
-    /// An absent optional is written as `null` and read back as `None`.
-    ///
-    /// Worth its own test because the alternative — skipping the key — would
-    /// make a plan file's key set depend on its values, so two features would
-    /// stop being comparable in a diff and a hand-editor would have to know
-    /// which keys are legal. Only the two archive keys are ever skipped.
-    #[test]
-    fn an_absent_optional_renders_as_null_and_reads_back() {
-        let mut feature = populated_feature();
-        feature.parallel_group = None;
-        feature.spec_quality = None;
-        let text = yaml::emit(&FeatureFileV1::from_feature(&feature, None).unwrap()).unwrap();
-        assert!(text.contains("\nparallel_group: null\n"), "{}", text);
-        assert!(text.contains("\nspec_quality: null\n"), "{}", text);
-        assert!(
-            !text.contains("\noutcome:"),
-            "an active file has no outcome: {}",
-            text
-        );
-        assert!(!text.contains("\ncompleted_at:"), "{}", text);
-        let back = match read_feature_file(&text).unwrap() {
-            FileRead::Current(f) => f.into_feature("plan-file-format").unwrap(),
-            other => panic!("{:?}", other),
-        };
-        assert_eq!(back.parallel_group, None);
-        assert_eq!(back.spec_quality, None);
-
-        let mut group = populated_group();
-        group.serialization_reason = None;
-        group.scout_feature_id = None;
-        let text = yaml::emit(&GroupFileV1::from_group(&group, None)).unwrap();
-        assert!(text.contains("\nserialization_reason: null\n"), "{}", text);
-        assert!(text.contains("\nscout_feature_id: null\n"), "{}", text);
-        let back = match read_group_file(&text).unwrap() {
-            FileRead::Current(g) => g.into_group("e2-storage").unwrap(),
-            other => panic!("{:?}", other),
-        };
-        assert_eq!(back.serialization_reason, None);
-        assert_eq!(back.scout_feature_id, None);
+    let mut latest = beneath.sealed.into_iter().max().unwrap_or(0);
+    for feature_id in beneath.features {
+        // A child that is not in the archive is a child that is not done, and
+        // the group cannot be filed under a date that has not happened. A
+        // child that *is* archived but whose body was never read answers with
+        // the month from its path, which is the resolution this group's own
+        // path has anyway.
+        let at = dates
+            .features
+            .get(&feature_id)
+            .copied()
+            .or_else(|| db.features.get(&feature_id).and_then(|f| f.archived_at))?;
+        latest = latest.max(at);
     }
+    Some(latest)
+}
 
-    /// The rendered file, pinned byte for byte.
-    ///
-    /// This is the test that notices a reordered key, a changed quoting rule
-    /// or an upstream emitter default moving — none of which any round-trip
-    /// test can see, because a round trip is happy with any format that is
-    /// self-consistent. The fixture is checked in and is meant to be read: if
-    /// this fails and the new output is genuinely better, update the fixture
-    /// in the same commit and the diff shows exactly what changed about the
-    /// ledger's shape.
-    #[test]
-    fn a_rendered_feature_matches_the_golden_file() {
-        let file = FeatureFileV1::from_feature(&populated_feature(), None).unwrap();
-        let golden = include_str!("fixtures/golden-feature.yaml");
-        assert_eq!(
-            yaml::emit(&file).unwrap(),
-            golden,
-            "the rendered feature file no longer matches \
-             crates/core/src/plan/fixtures/golden-feature.yaml"
-        );
-        assert_eq!(file.path(), PathBuf::from("features/plan-file-format.yaml"));
+/// What lies beneath a group, as far as this load can see it.
+#[derive(Default)]
+struct Beneath {
+    /// The features reachable from it, however deeply nested.
+    features: BTreeSet<String>,
+    /// The dates of the archived sub-groups whose own contents were never
+    /// read. Their features are beneath this group too, but their ids are on
+    /// disk rather than in memory, and their group's month is the only thing
+    /// the walk can learn about them without opening the archive.
+    sealed: Vec<u64>,
+}
+
+impl Beneath {
+    fn is_empty(&self) -> bool {
+        self.features.is_empty() && self.sealed.is_empty()
     }
+}
 
-    /// Determinism, which is load-bearing rather than tidy: `save()` diffs the
-    /// render against the bytes on disk, so a `HashMap` iteration order
-    /// leaking into the output would make every invocation find differences
-    /// and commit churn over files someone may be mid-edit.
-    #[test]
-    fn rendering_the_same_database_twice_is_byte_identical() {
-        let mut db = Database::new();
-        db.ci_command = "cargo test --workspace".to_string();
-        db.default_branch = "main".to_string();
-        // Enough entities that a HashMap's iteration order is genuinely
-        // unspecified, and ids whose insertion order is not their sort order.
-        for n in 0..24 {
-            let mut f = populated_feature();
-            f.id = format!("feature-{:02}", (n * 7) % 24);
-            f.branch_name = format!("feature/{}", f.id);
-            db.add_feature(f);
-        }
-        for n in 0..8 {
-            let mut g = populated_group();
-            g.id = format!("group-{:02}", (n * 3) % 8);
-            db.add_group(g);
-        }
-        let completed = CompletedAt::default();
-
-        let dormant = Dormancy::default();
-        let first = render(&db, &completed, &dormant).unwrap();
-        let second = render(&db, &completed, &dormant).unwrap();
-        assert_eq!(
-            first, second,
-            "the same database must render the same bytes"
-        );
-        assert_eq!(
-            first.len(),
-            24 + 8 + 2,
-            "plan.yaml, .gitattributes, 24 features, 8 groups"
-        );
-        assert!(first.contains_key(&PathBuf::from("plan.yaml")));
-        assert!(first.contains_key(&PathBuf::from(".gitattributes")));
-        assert!(first.contains_key(&PathBuf::from("features/feature-07.yaml")));
-        assert!(first.contains_key(&PathBuf::from("groups/group-03.yaml")));
+/// Every feature reachable from `group_id`, however deeply nested, plus the
+/// dates of the archived sub-groups this load did not read.
+///
+/// The second half is what keeps a *nested* group archivable. An archived
+/// sub-group is a stub with no children, so recursing into it finds nothing:
+/// a parent whose every descendant sits behind one would come back empty, be
+/// read as "a group with no features beneath it", and stay in the active tree
+/// forever even though `dag::group_complete` says it is done. Contributing the
+/// sub-group's own month instead is both non-empty and right — a parent is
+/// filed under the month its last child finished in, and that child's month is
+/// what the sub-group is filed under.
+///
+/// `seen` is not defensive tidiness: `add_child_group` deliberately does not
+/// reject a containment cycle (validation reports one, mutation never
+/// refuses), so a cycle is a shape this walk can actually be handed.
+fn descendant_features(
+    db: &Database,
+    state: &StoreState,
+    group_id: &str,
+    seen: &mut BTreeSet<String>,
+    out: &mut Beneath,
+) {
+    if !seen.insert(group_id.to_string()) {
+        return;
     }
-
-    /// An archived file is the active file plus exactly two keys, and it sits
-    /// in the month its `completed_at` names — the two can never disagree
-    /// because the path is computed from the key.
-    #[test]
-    fn an_archived_file_adds_exactly_two_keys() {
-        let mut feature = populated_feature();
-        feature.status = FeatureStatus::Merged;
-
-        let active = yaml::emit(&FeatureFileV1::from_feature(&feature, None).unwrap()).unwrap();
-        let file = FeatureFileV1::from_feature(&feature, Some(1_755_820_800)).unwrap();
-        let archived = yaml::emit(&file).unwrap();
-
-        assert_eq!(
-            file.path(),
-            PathBuf::from("archive/2025/08/features/plan-file-format.yaml")
-        );
-        assert_eq!(
-            archived,
-            format!("{}outcome: 'merged'\ncompleted_at: 1755820800\n", active),
-            "an archive move must add exactly `outcome` and `completed_at`"
-        );
-
-        // And the outcome is what carries merged-ness back, since nothing else
-        // in the file does.
-        let back = file.into_feature("plan-file-format").unwrap();
-        assert_eq!(back.status, FeatureStatus::Merged);
-
-        let mut wontfix = populated_feature();
-        wontfix.status = FeatureStatus::Wontfix;
-        let file = FeatureFileV1::from_feature(&wontfix, Some(1_767_225_600)).unwrap();
-        assert_eq!(file.outcome.as_deref(), Some("wontfix"));
-        assert_eq!(
-            file.path(),
-            PathBuf::from("archive/2026/01/features/plan-file-format.yaml")
-        );
-        assert_eq!(
-            file.into_feature("plan-file-format").unwrap().status,
-            FeatureStatus::Wontfix
-        );
-
-        // A group has no status of its own; being archived is its outcome.
-        let group = GroupFileV1::from_group(&populated_group(), Some(1_755_820_800));
-        assert_eq!(group.outcome.as_deref(), Some("merged"));
-        assert_eq!(
-            group.path(),
-            PathBuf::from("archive/2025/08/groups/e2-storage.yaml")
-        );
-    }
-
-    /// Archiving a feature that is not done is refused rather than written:
-    /// a file in the archive with no outcome comes back from the next load as
-    /// `Proposed`, which is the exact shape of the three wipes.
-    #[test]
-    fn a_feature_that_is_not_done_cannot_be_archived() {
-        let feature = populated_feature(); // Coded
-        let err = FeatureFileV1::from_feature(&feature, Some(1_755_820_800)).unwrap_err();
-        assert!(err.contains("cannot be archived"), "{}", err);
-        assert!(err.contains("coded"), "{}", err);
-    }
-
-    #[test]
-    fn utc_year_month_is_exact_at_the_awkward_days() {
-        assert_eq!(utc_year_month(0), (1970, 1));
-        // 2024-02-29T23:59:59Z — a leap day, and the last second of it.
-        assert_eq!(utc_year_month(1_709_251_199), (2024, 2));
-        // 2024-03-01T00:00:00Z — the following second.
-        assert_eq!(utc_year_month(1_709_251_200), (2024, 3));
-        // 2025-12-31T23:59:59Z and the new year one second later.
-        assert_eq!(utc_year_month(1_767_225_599), (2025, 12));
-        assert_eq!(utc_year_month(1_767_225_600), (2026, 1));
-    }
-
-    /// The day component the CI log layout partitions on, at the same days the
-    /// month test picks — plus the round trip, because a partition directory
-    /// name is turned back into a timestamp every time retention decides
-    /// whether that day is past the horizon.
-    #[test]
-    fn utc_year_month_day_is_exact_at_the_awkward_days() {
-        assert_eq!(utc_year_month_day(0), (1970, 1, 1));
-        // 2024-02-29T23:59:59Z — a leap day, and the last second of it.
-        assert_eq!(utc_year_month_day(1_709_251_199), (2024, 2, 29));
-        // 2024-03-01T00:00:00Z — the following second.
-        assert_eq!(utc_year_month_day(1_709_251_200), (2024, 3, 1));
-        // 2025-12-31T23:59:59Z and the new year one second later.
-        assert_eq!(utc_year_month_day(1_767_225_599), (2025, 12, 31));
-        assert_eq!(utc_year_month_day(1_767_225_600), (2026, 1, 1));
-    }
-
-    /// A year out of any calendar's reach comes from a *directory name*, not
-    /// from a date: `logs/ci/<YYYY>/<MM>/<DD>` is a path anybody can create,
-    /// and the era multiplication used to overflow on it — a panic in a debug
-    /// build, and in release a wrap to a timestamp near zero, which reads as
-    /// "older than every horizon" to the code deciding what to delete.
-    #[test]
-    fn day_start_saturates_rather_than_overflowing_on_an_impossible_year() {
-        assert_eq!(day_start(i64::MAX, 1, 1), u64::MAX);
-        assert_eq!(day_start(i64::MIN, 12, 31), 0);
-        // A year before the epoch has no place in an archive or a log root, so
-        // it clamps rather than going negative.
-        assert_eq!(day_start(-5, 1, 1), 0);
-        assert_eq!(day_start(1969, 12, 31), 0);
-        assert_eq!(day_start(1970, 1, 1), 0);
-    }
-
-    /// `day_start` is the inverse of `utc_year_month_day`, and the two meet on
-    /// every day of a leap year and of the year after it — a partition whose
-    /// name did not survive the round trip would be pruned as some other day.
-    #[test]
-    fn day_start_round_trips_through_every_day_of_two_years() {
-        // 2024-01-01T00:00:00Z, chosen so the walk crosses a leap day, a
-        // month end and a year end without a calendar to consult.
-        let mut at = 1_704_067_200;
-        let end = at + 731 * 86_400;
-        while at < end {
-            let (year, month, day) = utc_year_month_day(at);
-            assert_eq!(
-                day_start(year, month, day),
-                at,
-                "{:04}-{:02}-{:02} did not round trip",
-                year,
-                month,
-                day
-            );
-            at += 86_400;
-        }
-    }
-
-    /// `month_start` is `day_start` on the first of the month, and the month
-    /// helpers still answer what they answered before the day was extracted
-    /// out of them.
-    #[test]
-    fn month_start_is_the_first_day_of_its_month() {
-        assert_eq!(month_start(2024, 2), day_start(2024, 2, 1));
-        assert_eq!(utc_year_month(month_start(2024, 2)), (2024, 2));
-        assert_eq!(utc_year_month_day(month_start(2026, 1)), (2026, 1, 1));
-        // Before the epoch there is nothing to name, and both clamp alike.
-        assert_eq!(day_start(1969, 12, 31), 0);
-    }
-
-    /// No derived field appears in a plan file, in either direction. Grepping
-    /// the rendered bytes is a blunt instrument and that is why it is used:
-    /// it fails if someone adds a key to the struct, and it fails for a key
-    /// nobody thought to write an assertion about.
-    #[test]
-    fn no_derived_field_reaches_a_plan_file() {
-        let mut feature = populated_feature();
-        feature.status = FeatureStatus::Merged;
-        let text = yaml::emit(&FeatureFileV1::from_feature(&feature, Some(1_755_820_800)).unwrap())
-            .unwrap();
-        for derived in [
-            "status:",
-            "branch_sha",
-            "merge_commit",
-            "draft",
-            "mergeable",
-            "branch_behind",
-            "claimed_by",
-            "claimed_at",
-            "ci_",
-            "review_",
-            "cafebabe",
-            "deadbeef",
-            "session-7",
-        ] {
-            assert!(
-                !text.contains(derived),
-                "derived state '{}' reached a plan file:\n{}",
-                derived,
-                text
-            );
-        }
-
-        // The other direction: a file cannot put derived state back.
-        let back = FeatureFileV1::from_feature(&feature, None)
-            .unwrap()
-            .into_feature("plan-file-format")
-            .unwrap();
-        assert_eq!(back.branch_sha, None);
-        assert_eq!(back.merge_commit, None);
-        assert!(!back.draft);
-        assert!(!back.mergeable);
-        assert!(!back.branch_behind);
-        assert_eq!(back.claimed_by, None);
-        assert_eq!(back.claimed_at, None);
-        assert!(!back.ci_checks_green);
-        assert_eq!(back.ci_tests_collected, 0);
-        assert_eq!(back.ci_tests_executed, 0);
-        assert_eq!(back.ci_head_sha, None);
-        assert_eq!(back.ci_run_id, None);
-        assert_eq!(back.review_verdict, GateVerdict::None);
-        assert_eq!(back.review_head_sha, None);
-        assert_eq!(back.ci_output, None);
-        assert_eq!(
-            back.status,
-            FeatureStatus::Proposed,
-            "an active file says nothing about status; recompute_status does"
-        );
-    }
-
-    /// A body `id` that disagrees with the file name is a hard error, not a
-    /// silent rename: the feature would come back under a new id and every
-    /// `dependencies` entry naming the old one would dangle.
-    #[test]
-    fn a_body_id_that_disagrees_with_the_file_name_is_refused() {
-        let file = FeatureFileV1::from_feature(&populated_feature(), None).unwrap();
-        let err = file.into_feature("plan-file-formatt").unwrap_err();
-        assert!(err.contains("plan-file-formatt"), "{}", err);
-        assert!(err.contains("plan-file-format'"), "{}", err);
-        assert!(err.contains("must agree"), "{}", err);
-
-        let group = GroupFileV1::from_group(&populated_group(), None);
-        let err = group.into_group("e2-store").unwrap_err();
-        assert!(err.contains("e2-store"), "{}", err);
-        assert!(err.contains("must agree"), "{}", err);
-    }
-
-    /// A hand-written file with no `format_version` is the v0 ancestor: it
-    /// loads, every absent key defaults, and what comes out is stamped at the
-    /// current version so the next save writes it forward.
-    #[test]
-    fn a_v0_feature_file_upgrades_forward() {
-        let text = "id: 'old-feature'\n\
-                    problem: 'written before format_version existed'\n\
-                    branch_name: 'feature/old-feature'\n\
-                    risk: 3\n";
-        let file = match read_feature_file(text).unwrap() {
-            FileRead::Upgraded(f) => f,
-            other => panic!("a file with no format_version is v0: {:?}", other),
-        };
-        assert_eq!(file.format_version, PLAN_FORMAT_VERSION);
-        assert_eq!(file.kind, "feature", "a missing kind defaults, not errors");
-        assert!(file.acceptance_criteria.is_empty());
-        assert_eq!(file.spec_quality, None);
-        assert!(!file.adhoc);
-        let feature = file.into_feature("old-feature").unwrap();
-        assert_eq!(feature.kind, FeatureKind::Feature);
-        assert_eq!(feature.risk, 3);
-
-        // Same for a group, whose missing completion rule takes the default
-        // every group created by `add_group_simple` already has.
-        let text = "format_version: 0\nid: 'old-group'\nname: 'Old'\n";
-        let file = match read_group_file(text).unwrap() {
-            FileRead::Upgraded(g) => g,
-            other => panic!("format_version 0 is v0: {:?}", other),
-        };
-        assert_eq!(file.format_version, PLAN_FORMAT_VERSION);
-        let group = file.into_group("old-group").unwrap();
-        assert_eq!(group.completion, CompletionRule::AllChildrenDone);
-        assert!(group.children.is_empty());
-        assert!(group.parallel_groups.is_empty());
-    }
-
-    /// A newer file loads. That is criterion 7 in one test: a version bump
-    /// never refuses to load again — unknown keys are ignored and missing ones
-    /// default. What a newer file loses is only the right to be rewritten,
-    /// which the store enforces elsewhere by refusing to save.
-    #[test]
-    fn a_newer_feature_file_still_loads() {
-        let mut text =
-            yaml::emit(&FeatureFileV1::from_feature(&populated_feature(), None).unwrap())
-                .unwrap()
-                .replace("format_version: 1", "format_version: 99");
-        text.push_str("owner: 'someone'\nblast_radius: 4\n");
-
-        match read_feature_file(&text).unwrap() {
-            FileRead::Newer {
-                file,
-                format_version,
-            } => {
-                assert_eq!(format_version, 99);
-                assert_eq!(file.id, "plan-file-format");
-                assert_eq!(file.risk, 8);
+    let Some(group) = db.groups.get(group_id) else {
+        return;
+    };
+    for child in &group.children {
+        match child {
+            GroupChild::Feature(id) => {
+                out.features.insert(id.clone());
             }
-            other => panic!("a newer file must load: {:?}", other),
-        }
-    }
-
-    /// A newer file the current reader cannot make sense of is skipped with
-    /// its diagnostic, not refused — one unreadable future file must not take
-    /// the whole plan down with it.
-    #[test]
-    fn a_newer_file_that_cannot_be_read_is_skipped_with_its_diagnostic() {
-        let text = "format_version: 99\nid: 'x'\nrisk: 'not a number'\n";
-        match read_feature_file(text).unwrap() {
-            FileRead::Unreadable {
-                format_version,
-                diagnostic,
-            } => {
-                assert_eq!(format_version, 99);
-                assert!(
-                    diagnostic.contains("-->") && diagnostic.contains('^'),
-                    "the caret diagnostic must survive verbatim:\n{}",
-                    diagnostic
-                );
+            GroupChild::Group(id) if state.dormant.groups.contains_key(id) => {
+                if let Some(at) = db.groups.get(id).and_then(|g| g.archived_at) {
+                    out.sealed.push(at);
+                }
             }
-            other => panic!("an unreadable future file is skipped: {:?}", other),
+            GroupChild::Group(id) => descendant_features(db, state, id, seen, out),
+        }
+    }
+}
+
+/// The completion-date policy, and the cache that keeps it cheap.
+///
+/// Five sources in descending order of how much they actually know:
+///
+/// 1. the date the last successful save in this process filed the entity
+///    under, and
+/// 2. the date the record itself carries — read off its archived file, or
+///    brought in by an import. Both say the same thing: **an archived file's
+///    date never moves**, or the file would migrate between months on every
+///    save and the archive would stop being a record. They are two rungs
+///    rather than one because they cover different gaps: the second is what a
+///    record that has been read remembers, and the first is what a record
+///    archived a moment ago by this same process has not had a chance to be
+///    told yet;
+/// 3. the merge commit's own date, when the feature carries one;
+/// 4. one scan of trunk for the `merge: <id>` subject `merge-feature` writes.
+///    Only 4 of this repository's 18 merged features carry a `merge_commit`,
+///    but all 18 have that subject on trunk, so this is the source that makes
+///    a migration land in the right months rather than all in one;
+/// 5. the plan repository's own HEAD date, then the clock.
+///
+/// The scan runs **at most once per save, and only if something needs it**:
+/// zero times in the steady state where nothing newly completed, once for all
+/// of them at migration.
+pub(super) struct Dates<'a> {
+    store: &'a Path,
+    trunk: String,
+    /// The `merge: <id>` subjects found on trunk. `None` until the first
+    /// feature that needs it forces the scan.
+    scanned: Option<BTreeMap<String, u64>>,
+    /// The plan repository's HEAD date. The outer `Option` is "not looked up
+    /// yet"; the inner is "looked up, and there was none".
+    head: Option<Option<u64>>,
+    now: u64,
+    /// The code repository both git-backed sources are asked. The outer
+    /// `Option` is "not worked out yet"; the inner is "worked out, and there
+    /// is no code repository to ask". See [`code_repo_for`].
+    code_repo: Option<Option<PathBuf>>,
+    /// Features that were merged and whose merge date nothing could establish,
+    /// so that a run which guessed says so instead of filing them silently.
+    pub(super) guessed: Vec<String>,
+}
+
+impl<'a> Dates<'a> {
+    pub(super) fn new(store: &'a Path, trunk: &str) -> Self {
+        Dates {
+            store,
+            trunk: trunk.to_string(),
+            scanned: None,
+            head: None,
+            now: completion_now_secs(),
+            code_repo: None,
+            guessed: Vec::new(),
         }
     }
 
-    /// A newer file whose *syntax* this reader refuses is skipped, not refused.
-    ///
-    /// The reader options are deliberately stricter than YAML itself — merge
-    /// keys are an error, duplicate keys are an error, aliases are bounded,
-    /// `yes` is not a boolean — and a v2 writer is under no obligation to
-    /// avoid any of that. Probing the version with those same strict options
-    /// meant a newer file using one of them never got as far as being
-    /// recognised as newer: the probe returned `Err`, the load refused, and
-    /// the whole plan — every untouched feature in it — became unreadable
-    /// until somebody hand-edited the store. That is criterion 7 broken by
-    /// exactly the case it was written for, so the version has to be
-    /// established before the file is judged.
-    #[test]
-    fn a_newer_file_this_reader_calls_bad_syntax_is_still_recognised_as_newer() {
-        let text = "format_version: 99\nid: 'x'\ndefaults: &d\n  a: 'x'\nextra:\n  <<: *d\n";
-        // The strict reader must genuinely refuse this, or the test proves
-        // nothing about the probe.
-        assert!(
-            yaml::parse::<FeatureFileV1>(text).is_err(),
-            "the pinned reader is supposed to reject a merge key"
-        );
-
-        match read_feature_file(text).unwrap() {
-            FileRead::Unreadable {
-                format_version,
-                diagnostic,
-            } => {
-                assert_eq!(format_version, 99);
-                assert!(!diagnostic.is_empty());
+    pub(super) fn resolve(&mut self, id: &str, feature: &Feature, state: &StoreState) -> u64 {
+        if let Some(at) = state.completed.features.get(id) {
+            return *at;
+        }
+        if let Some(at) = feature.archived_at {
+            return at;
+        }
+        if let Some(repo) = self.code_repo() {
+            if let Some(sha) = &feature.merge_commit {
+                if let Some(at) = commit_date(&repo, sha) {
+                    return at;
+                }
             }
-            other => panic!("a newer file must never take the plan down: {:?}", other),
+            if let Some(at) = self.trunk_scan().get(id).copied() {
+                return at;
+            }
         }
-
-        // The same file at a version this build owns is corruption, and still
-        // refuses. "Skip it" is a licence a newer version earns, not one that
-        // bad syntax earns.
-        let ours = text.replace("format_version: 99", "format_version: 1");
-        assert!(
-            read_feature_file(&ours).is_err(),
-            "a merge key at our own version is corruption, not a skip"
-        );
+        // Nothing that *knows* answered. A merged feature has a real merge
+        // date somewhere and we did not find it, so the value about to be
+        // written is a guess — and rungs 1 and 2 above will pin it forever
+        // from the next save on. Say so. A `wontfix` feature is not in that
+        // position: there was never a merge, so a fallback date is the only
+        // honest answer there is and announcing it would be noise.
+        if feature.status == crate::model::FeatureStatus::Merged {
+            self.guessed.push(id.to_string());
+        }
+        if let Some(at) = self.plan_head() {
+            return at;
+        }
+        self.now
     }
 
-    /// Corruption at a version we own is the one case that returns `Err`, so
-    /// the whole load refuses rather than handing back a partial plan that the
-    /// next save would write out as the truth.
-    #[test]
-    fn a_corrupt_file_at_our_own_version_is_an_error() {
-        let err = read_feature_file("format_version: 1\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
-        assert!(
-            err.contains("-->") && err.contains('^'),
-            "the caret diagnostic must survive verbatim:\n{}",
-            err
-        );
+    /// The code repository, worked out once and only when something actually
+    /// needs a date out of it.
+    fn code_repo(&mut self) -> Option<PathBuf> {
+        let store = self.store;
+        self.code_repo
+            .get_or_insert_with(|| code_repo_for(store))
+            .clone()
     }
 
-    #[test]
-    fn plan_yaml_round_trips_and_tolerates_an_ancestor() {
-        let mut db = Database::new();
-        db.ci_command = "cargo test --workspace".to_string();
-        db.default_branch = "trunk".to_string();
-        let text = yaml::emit(&PlanFile::from_database(&db)).unwrap();
-        assert_eq!(
-            text,
-            "format_version: 1\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
-        );
-
-        let mut back = Database::new();
-        match read_plan_file(&text).unwrap() {
-            FileRead::Current(p) => p.apply(&mut back),
-            other => panic!("{:?}", other),
-        }
-        assert_eq!(back.ci_command, db.ci_command);
-        assert_eq!(back.default_branch, db.default_branch);
-
-        // An ancestor with neither key set means "unset", which is what an
-        // absent plan.yaml means too — so `effective_default_branch` still
-        // answers "main".
-        let mut empty = Database::new();
-        match read_plan_file("ci_command: 'make'\n").unwrap() {
-            FileRead::Upgraded(p) => p.apply(&mut empty),
-            other => panic!("{:?}", other),
-        }
-        assert_eq!(empty.ci_command, "make");
-        assert_eq!(empty.effective_default_branch(), "main");
+    fn trunk_scan(&mut self) -> &BTreeMap<String, u64> {
+        let repo = self.code_repo().unwrap_or_else(|| PathBuf::from("."));
+        self.scanned.get_or_insert_with(|| {
+            let mut found = BTreeMap::new();
+            let result = git::run(&repo, &["log", "--format=%ct %s", &self.trunk, "--"]);
+            if !result.ok {
+                // No trunk, no repository, a shallow clone: all of them mean
+                // "this source has nothing to say", and the next one answers.
+                return found;
+            }
+            for line in result.stdout.lines() {
+                let Some((seconds, subject)) = line.split_once(' ') else {
+                    continue;
+                };
+                let Some(id) = subject.trim().strip_prefix("merge: ") else {
+                    continue;
+                };
+                let Ok(at) = seconds.parse::<u64>() else {
+                    continue;
+                };
+                // git logs newest first, so the first sighting of an id is the
+                // most recent merge of it, which is the one that landed.
+                found.entry(id.trim().to_string()).or_insert(at);
+            }
+            found
+        })
     }
 
-    /// The completion rule survives all three shapes, and `n-of-m` without an
-    /// `n` is refused rather than silently becoming "all".
-    #[test]
-    fn completion_rules_round_trip() {
-        for rule in [
-            CompletionRule::AllChildrenDone,
-            CompletionRule::AnyChildDone,
-            CompletionRule::NOfM(3),
-        ] {
-            let spec = CompletionSpec::from_rule(rule);
-            assert_eq!(spec.clone().into_rule().unwrap(), rule);
-            assert_eq!(
-                spec.count.is_some(),
-                matches!(rule, CompletionRule::NOfM(_))
-            );
-        }
-        let err = CompletionSpec {
-            rule: "n-of-m".to_string(),
-            count: None,
-        }
-        .into_rule()
-        .unwrap_err();
-        assert!(err.contains("needs a `count`"), "{}", err);
-        let err = CompletionSpec {
-            rule: "most".to_string(),
-            count: None,
-        }
-        .into_rule()
-        .unwrap_err();
-        assert!(err.contains("unknown completion rule"), "{}", err);
+    fn plan_head(&mut self) -> Option<u64> {
+        *self
+            .head
+            .get_or_insert_with(|| commit_date(self.store, "HEAD"))
     }
+}
 
-    #[test]
-    fn an_unknown_child_kind_is_refused() {
-        let file = GroupFileV1 {
-            children: vec![ChildRef {
-                kind: "release".to_string(),
-                id: "x".to_string(),
-            }],
-            ..GroupFileV1::from_group(&populated_group(), None)
-        };
-        let err = file.into_group("e2-storage").unwrap_err();
-        assert!(err.contains("unknown child kind: release"), "{}", err);
+/// The code repository whose history explains this store's completion dates,
+/// or `None` when there is not one to consult.
+///
+/// Both git-backed date sources — the merge commit a feature carries, and the
+/// scan of trunk for the `merge: <id>` subject `merge-feature` writes — are
+/// questions about the *code* repository, and this used to answer them with
+/// `std::env::current_dir()`. That is right only when forgectl happens to be
+/// run from inside the code repo, and `--db` exists precisely so it need not
+/// be: the supervisor spawn, a cron run, a CI run and every `--db` hand-off
+/// can stand anywhere. Run from an empty directory, both sources fail, and
+/// every feature being archived for the first time collapses onto the plan
+/// repo's own HEAD date — one fabricated timestamp shared by all of them,
+/// indistinguishable in the file and in the `archive/<YYYY>/<MM>` path from a
+/// real completion date, and pinned permanently the moment it is written,
+/// because the next save reads the date back out of the archived file. A
+/// migration of eighteen merged features run from the wrong directory files
+/// all eighteen under the wrong month and cannot be repaired by re-running it
+/// from the right one.
+///
+/// So the store is asked first, because the store knows: `<store>` is
+/// `<repo>.plan` by [`paths::sibling_plan_path`], and that formula inverts.
+/// Both spellings the formula collapses are tried, since `proj` and
+/// `proj.git` both yield `proj.plan`.
+///
+/// The current directory is the fallback rather than the rule, and it is kept
+/// because it is the only thing that can answer for a store which is *not* a
+/// sibling of anything — `forgectl --db /tmp/scratch.plan import ledger.json` run
+/// from inside the code repo, which is exactly how a migration is rehearsed.
+/// Its answer is a guess about which repository the caller meant, so it comes
+/// second; the sibling is a derivation.
+///
+/// `None` when neither is a git repository, and the callers treat that as "no
+/// git-backed source has anything to say" rather than running `git log` in a
+/// directory that is not a repository at all.
+fn code_repo_for(store: &Path) -> Option<PathBuf> {
+    if let Some(name) = store.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = name.strip_suffix(".plan").filter(|s| !s.is_empty()) {
+            let parent = store.parent().unwrap_or(Path::new(""));
+            for candidate in [parent.join(stem), parent.join(format!("{stem}.git"))] {
+                if is_git_repo(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
     }
+    let cwd = std::env::current_dir().ok()?;
+    is_git_repo(&cwd).then_some(cwd)
+}
 
-    /// The id charset, pinned from both directions.
-    ///
-    /// The accepting half matters as much as the rejecting half: every id in
-    /// the live 77-entity ledger is kebab-case, and a rule tightened past that
-    /// would refuse to save the real plan.
-    #[test]
-    fn an_entity_id_must_be_one_ordinary_file_name() {
-        for good in [
-            "plan-file-format",
-            "e2-storage",
-            "a",
-            "v1.2",
-            "under_score",
-            "9lives",
-        ] {
-            validate_entity_id("feature", good)
-                .unwrap_or_else(|e| panic!("'{good}' should be a usable id: {e}"));
-        }
-        for bad in [
-            "",
-            ".",
-            "..",
-            "../../pwned",
-            "sub/nested",
-            "back\\slash",
-            ".hidden",
-            "-flag",
-            "with space",
-            "quote'd",
-            "new\nline",
-        ] {
-            assert!(
-                validate_entity_id("feature", bad).is_err(),
-                "'{bad}' must not be a usable id"
-            );
-        }
+/// Whether `dir` exists and git will talk about it.
+///
+/// The `is_dir` is not redundant: `git -C <missing>` fails with a message
+/// about the directory rather than about the repository, and spawning a
+/// process to learn what `stat` already knows is a subprocess per candidate on
+/// a path that runs during a migration of every archived feature at once.
+fn is_git_repo(dir: &Path) -> bool {
+    dir.is_dir() && git::run(dir, &["rev-parse", "--git-dir"]).ok
+}
+
+/// The committer date of one revision, or `None` if git cannot resolve it.
+pub(super) fn commit_date(dir: &Path, revision: &str) -> Option<u64> {
+    let result = git::run(dir, &["log", "-1", "--format=%ct", revision, "--"]);
+    if !result.ok {
+        return None;
     }
+    result.stdout.trim().parse().ok()
 }

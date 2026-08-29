@@ -153,6 +153,21 @@ pub mod schema;
 pub mod sidecar;
 pub mod yaml;
 
+pub(crate) use paths::is_live_checkout;
+pub use paths::{bootstrap, Bootstrapped, PLAN_BRANCH};
+pub use sidecar::{
+    adopt_baseline, dormant_feature_ids, dormant_group_ids, load, sync_plan_from, thaw_feature,
+    thaw_group, wake_feature, wake_group, Dormancy, DormantFile, StoreState,
+};
+pub(crate) use yaml::write_atomically;
+pub use yaml::{save, SaveOutcome, EXIT_SAVE_FAILED, EXIT_SAVE_REFUSED};
+
+#[cfg(test)]
+pub(crate) use git::{
+    block_until_released, rendezvous_path, PAUSE_BEFORE_COMMITTING, PAUSE_BEFORE_WRITING,
+    RENDEZVOUS_TIMEOUT, TEST_PAUSE,
+};
+
 /// Public plan-store facade. The path module remains an implementation detail
 /// of the store orchestration rather than being glob-re-exported here.
 pub fn resolve_plan_path(explicit: Option<PathBuf>) -> PathBuf {
@@ -183,18 +198,26 @@ pub fn is_managed(store: &Path) -> bool {
     paths::is_managed(store)
 }
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::dag;
+#[cfg(test)]
 use crate::db::Database;
-use crate::plan::schema::FileRead;
-use crate::types::{Feature, Group, GroupChild};
-include!("store.rs");
-include!("save.rs");
-include!("commit.rs");
-include!("completion.rs");
+#[cfg(test)]
+use crate::types::{Feature, GroupChild};
+#[cfg(test)]
+use git::{body_of, branch_content, reconcile, subject_of, PAUSE_INSIDE_SIDECAR};
+#[cfg(test)]
+use paths::{BOOTSTRAP_SUBJECT, PLAN_REF};
+#[cfg(test)]
+use schema::{commit_date, completion_dates, Dates};
+#[cfg(test)]
+use sidecar::{index, now_secs};
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
+use yaml::{stages_in_flight, temporary_for, Changes, Failure, Inspection, Published};
 include!("test_support.rs");
 
 #[cfg(test)]

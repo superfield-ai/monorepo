@@ -76,11 +76,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::dag;
 use crate::db::Database;
 use crate::model::GateVerdict;
-use crate::plan::paths;
+use crate::plan::yaml::SaveOutcome;
+use crate::plan::{git, merge_driver, paths, schema, yaml};
 use crate::types::{
-    Feature, FlowExecution, RegisteredFlow, RegisteredVendor, SandboxConfig, SelectRecord,
+    Feature, FlowExecution, Group, RegisteredFlow, RegisteredVendor, SandboxConfig, SelectRecord,
 };
 
 /// What a load says when there is no derived cache to read.
@@ -736,9 +738,9 @@ fn publish<T: Serialize + DeserializeOwned>(
         // A test-only stop, so that a regression test can put a real
         // concurrent writer exactly in the window this loop exists to catch.
         // Nothing in a release build reads this.
-        crate::plan::pause_for_tests(&format!(
+        git::pause_for_tests(&format!(
             "{}-{}",
-            crate::plan::PAUSE_INSIDE_SIDECAR,
+            git::PAUSE_INSIDE_SIDECAR,
             path.file_name().unwrap_or_default().to_string_lossy()
         ));
 
@@ -798,9 +800,9 @@ fn publish<T: Serialize + DeserializeOwned>(
             return Ok(());
         }
 
-        let staged = super::stage_atomically(path, &text)?;
+        let staged = yaml::stage_atomically(path, &text)?;
         if read_raw(path)? == seen {
-            super::publish_staged(&staged, path)?;
+            yaml::publish_staged(&staged, path)?;
             published = Some((theirs.unwrap_or_else(|| Value::Object(Map::new())), wanted));
             continue;
         }
@@ -885,7 +887,7 @@ fn settle(published: &Option<(Value, Value)>, path: &Path) {
     // keep looking in step. It is a poll interval and not a window: shrinking
     // it only spends more scans noticing the same instant sooner.
     let mut poll = std::time::Duration::from_micros(100 + u64::from(std::process::id() % 61));
-    while !super::stages_in_flight(path).is_empty() {
+    while !yaml::stages_in_flight(path).is_empty() {
         if std::time::Instant::now() >= deadline {
             return;
         }
@@ -1117,851 +1119,834 @@ fn array(value: Option<&Value>) -> Option<&Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::model::{FeatureKind, FeatureStatus};
-    use crate::plan::test_support::scratch_name;
-    use crate::types::{
-        Budget, CompletionRule, FeedbackOutcome, FlowBranch, FlowExecutedStep, FlowExpect,
-        FlowState, FlowStep, FlowVariable, FlowVersion, HaltReason, HumanFeedback, PromptDelivery,
-        Spend, SpinCheckConfig, VendorOutput, VersionOrigin, VersionStatus,
+    include!("tests/sidecar.rs");
+}
+use crate::plan::schema::FileRead;
+
+#[derive(Debug, Default)]
+pub struct StoreState {
+    pub baseline: BTreeMap<PathBuf, String>,
+    /// Where this state was read from, so that a later question about an
+    /// archived id can open the one file that answers it. See [`thaw_feature`].
+    pub root: PathBuf,
+    /// The archived entities this load will not project: where each one's
+    /// file sits, and its bytes once something has asked to see them.
+    ///
+    /// Dormancy is deliberately *not* a field on `Feature`. The two look alike
+    /// and mean different things: `Feature::archived_at` says "this record
+    /// belongs in the archive", which is equally true of one imported from a
+    /// JSON envelope with a full body, while this says "this file is not this
+    /// save's to write". Only the second may be withheld from the projection,
+    /// and conflating them would have `forgectl import` write empty files over
+    /// history.
+    pub dormant: Dormancy,
+    /// The dates the last successful [`save`] filed things under.
+    ///
+    /// The top rung of the completion-date ladder, and the reason it is a rung
+    /// at all is `workctl loop`: it holds one database open across a dozen
+    /// saves, and the fallback sources are not stable across them — the plan
+    /// repository's own HEAD date moves every time this store commits. Without
+    /// a pin, a feature archived by one save is re-dated by the next and its
+    /// file walks between months for the rest of the run.
+    pub completed: schema::CompletedAt,
+    /// The same idea for the two node-local sidecars: what they held when this
+    /// database was loaded, so that the save which follows can write the
+    /// entries this process changed without writing over the ones another
+    /// process changed while it was thinking. See [`self::write`].
+    pub sidecars: self::Baseline,
+    pub upgraded: usize,
+    pub poison: Option<String>,
+    /// What the most recent [`save`] against this store did, as a fact a
+    /// caller can branch on rather than a sentence it has to read.
+    ///
+    /// It lives on the store's state and not in the error because
+    /// `Database::save` returns `Result<(), String>` and must keep doing so;
+    /// see [`SaveOutcome`] for why that constraint is worth honouring and what
+    /// the two failing arms mean. Every call to `save` sets it, success
+    /// included, so it can never be read as stale news from an earlier one.
+    pub last_save: SaveOutcome,
+}
+
+/// The archived entities a save must leave exactly where it found them, by
+/// id: the features in one map and the groups in the other.
+///
+/// Two maps keyed by id rather than one keyed by `(kind, id)` because every
+/// question asked of this is asked with a `&str` in hand, on a path this
+/// feature exists to keep proportional to *open* work. A tuple key has no
+/// `Borrow<(&str, &str)>`, so each of those lookups would allocate two
+/// `String`s to ask about history.
+///
+/// [`schema::render`] is handed the whole of it and projects nothing that is
+/// in it, which is what makes "an archived file is never rewritten" a property
+/// of the projection rather than a rule someone has to remember. The deletes
+/// fall out of the same fact: `Changes::between` only removes paths the
+/// baseline holds, and [`thaw_feature`] deliberately does not put one there.
+#[derive(Debug, Default)]
+pub struct Dormancy {
+    pub features: BTreeMap<String, DormantFile>,
+    pub groups: BTreeMap<String, DormantFile>,
+}
+
+/// One archived file the load listed but did not project.
+#[derive(Debug)]
+pub struct DormantFile {
+    /// Where the file sits relative to the store — the path the load read off
+    /// the archive's directory names, and the baseline key it will take if
+    /// this record is ever woken.
+    pub relative: PathBuf,
+    /// The file's own bytes, once a [`thaw_feature`] has read them, so that
+    /// the [`wake_feature`] which may follow adopts exactly the text the
+    /// record in memory was built from rather than re-reading a file that
+    /// might have moved underneath it in between.
+    text: Option<String>,
+}
+
+impl StoreState {
+    /// Record that `relative` is written in a format this build does not
+    /// produce. The first such file wins: it is the one to name, and a second
+    /// message about a second file adds nothing a human would act on
+    /// differently.
+    fn poison_with(&mut self, relative: &Path, format_version: u32) {
+        if self.poison.is_none() {
+            self.poison = Some(format!(
+                "{} is at plan format version {}, and this forgectl writes version {}. \
+                 The plan loaded, but it cannot be written back: rewriting a newer file \
+                 at an older version would silently drop whatever this build could not \
+                 parse. Upgrade forgectl.",
+                relative.display(),
+                format_version,
+                schema::PLAN_FORMAT_VERSION
+            ));
+        }
+    }
+}
+
+/// Read a whole plan store.
+///
+/// `Database::load` is a delegation to this, and the contract it has always
+/// had is the first line of it: a store that does not exist is an empty
+/// `Database` and nothing is created. A read-only invocation in an unrelated
+/// repository must not leave a plan store behind, and `forgectl tree-status`
+/// running from the Stop hook is exactly that invocation.
+///
+/// The order of the rest is forced by what depends on what:
+///
+/// 1. list the archive's directories — names only, not one file opened — and
+///    put a stub in the map for each id found there;
+/// 2. `plan.yaml` for the project settings;
+/// 3. read every *active* entity file, dispatching on its declared format
+///    version and stashing its bytes in the baseline;
+/// 4. the sidecars, which restore the derived facts *and the claim lease*;
+/// 5. `dag::recompute_status` over every feature — which is step 5 precisely
+///    because the claim lease from step 4 is the only input that derives
+///    `InProgress`.
+///
+/// **Step 1 is what keeps the cost of a load proportional to open work.** A
+/// finished feature is still an answer the DAG needs — an active feature is
+/// allowed to depend on one, and `feature_deps_closed` reads an id it cannot
+/// find as *not done*, which stalls the whole plan — but the only thing it
+/// needs to know is that the id is done. Presence under `archive/` is proof
+/// of exactly that, because [`schema::FeatureFileV1::from_feature`] refuses to
+/// archive a feature with no outcome to record. So the id and its month come
+/// out of the path, the body stays on disk, and a store whose archive is
+/// larger than its active set costs one `read_dir` per month instead of a
+/// parse per file. What needs the body — `show-feature`, `export`,
+/// `plan-position`, `reopen` — asks for it by name; see [`thaw_feature`].
+///
+/// What that does and does not buy, stated plainly so nobody reads more into
+/// it: no archived file is opened, parsed or held. The residual cost of
+/// history is one stub per archived id — a map entry the DAG passes over — so
+/// a load is O(open work) in I/O and still O(total ids) in iteration. Taking
+/// the second half as well would mean threading a done-set through every
+/// mutually recursive function in `dag.rs`, and a map entry is not worth that.
+///
+/// Not one git subprocess anywhere in it. The Stop hook runs `forgectl
+/// tree-status` under a 15-second timeout and exits 0 on every path, so
+/// anything slow or blocking here degrades to trunk protection quietly
+/// switching itself off.
+pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
+    if !store.exists() {
+        return Ok((Database::new(), StoreState::default()));
+    }
+
+    let mut state = StoreState {
+        root: store.to_path_buf(),
+        ..StoreState::default()
     };
-    use std::collections::HashMap;
+    let mut db = Database::new();
 
-    /// A tempdir standing in for a plan store. Nothing here needs a real git
-    /// repository: the sidecars are plain files under `<P>.git/forgectl/`, and
-    /// `write` creates that directory itself.
-    fn store(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(scratch_name(name));
-        cleanup(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
+    // The archive first, and by name only. Doing it before the active set is
+    // also what preserves the tie-break the two-tree layout has always had:
+    // an id present in both trees resolves to the archived copy, because the
+    // archive is where merged-ness is recorded and an active file cannot say
+    // anything about it.
+    for (slot, at) in archive_slots(store, "features")? {
+        db.features
+            .insert(slot.id.clone(), Feature::archived_stub(&slot.id, at));
+        state.dormant.features.insert(
+            slot.id,
+            DormantFile {
+                relative: slot.relative,
+                text: None,
+            },
+        );
+    }
+    for (slot, at) in archive_slots(store, "groups")? {
+        db.groups
+            .insert(slot.id.clone(), Group::archived_stub(&slot.id, at));
+        state.dormant.groups.insert(
+            slot.id,
+            DormantFile {
+                relative: slot.relative,
+                text: None,
+            },
+        );
     }
 
-    /// Remove both halves of a store. The sidecars are a *sibling* of the
-    /// checkout, not a child of it, so removing the checkout alone leaves the
-    /// interesting directory behind — which is the same property that keeps
-    /// `git add -A` in the checkout from ever reaching them.
-    fn cleanup(store: &Path) {
-        let _ = std::fs::remove_dir_all(store);
-        let _ = std::fs::remove_dir_all(paths::bare_dir(store));
-    }
-
-    fn feature(id: &str) -> Feature {
-        Feature {
-            archived_at: None,
-            id: id.to_string(),
-            problem: "p".to_string(),
-            branch_name: format!("feature/{}", id),
-            status: FeatureStatus::Proposed,
-            acceptance_criteria: Vec::new(),
-            test_plan: Vec::new(),
-            agent_handoff: String::new(),
-            dependencies: Vec::new(),
-            parallel_safe: false,
-            parallel_group: None,
-            kind: FeatureKind::Feature,
-            risk: 1,
-            expected_touchpoints: Vec::new(),
-            test_surfaces: Vec::new(),
-            branch_sha: None,
-            merge_commit: None,
-            draft: false,
-            mergeable: false,
-            branch_behind: false,
-            adhoc: false,
-            bumped_now: false,
-            claimed_by: None,
-            claimed_at: None,
-            ci_checks_green: false,
-            ci_tests_collected: 0,
-            ci_tests_executed: 0,
-            ci_head_sha: None,
-            ci_run_id: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            spec_quality: None,
-            ci_output: None,
+    // `plan.yaml`. Absent is not an error: it is what a store looks like
+    // between `bootstrap` and the save that triggered it, and both settings it
+    // carries already mean "unset" when empty.
+    let plan_rel = PathBuf::from("plan.yaml");
+    if let Some(text) = read_into_baseline(store, &plan_rel, &mut state)? {
+        let read = schema::read_plan_file(&text).map_err(|d| corruption(&plan_rel, d))?;
+        if let Some(file) = accept(read, &plan_rel, &mut state) {
+            file.apply(&mut db);
         }
     }
 
-    fn step(id: &str) -> FlowStep {
-        FlowStep {
-            id: id.to_string(),
-            prompt: "Classify.".to_string(),
-            expect: FlowExpect::Json,
-            branches: vec![FlowBranch {
-                condition: ".novel == true".to_string(),
-                goto: "research".to_string(),
-            }],
-            default: None,
-            output: Some("verdict".to_string()),
-            if_condition: None,
-            run: Vec::new(),
-            needs: Vec::new(),
-            runs_on: Vec::new(),
+    // `.gitattributes`: not part of the `Database` model at all (nothing here
+    // ever calls `.apply()` on it) — this exists only so `state.baseline`
+    // agrees with disk the moment this store is loaded, the same reason
+    // `plan.yaml` is read this way just above. Without it, every *fresh*
+    // `load()` of an already-configured store would see this path as absent
+    // from its own baseline while `render()` still wants to write it, and
+    // `Inspection::of` would read the file already sitting there (written by
+    // whichever save put it there first) as somebody else's concurrent
+    // creation — a false conflict on every second load of a healthy store,
+    // not a race at all.
+    let _ = read_into_baseline(store, &PathBuf::from(".gitattributes"), &mut state)?;
+
+    for slot in index_active(store, "features")? {
+        if let Some(winner) = state.dormant.features.get(&slot.id) {
+            warn_duplicate("feature", &slot.id, &winner.relative);
+            // Into the baseline all the same, and that is what heals the
+            // duplicate. The archived copy wins, so nothing is projected at
+            // this path; a path the baseline holds and the projection does
+            // not is a delete, so the next save removes the stale file rather
+            // than leaving it to warn on every invocation forever. Reading it
+            // is also what keeps it out of `Inspection`'s "I did not read this
+            // and it already exists" arm, which would otherwise contest the
+            // whole entity and make a `reopen` of this id impossible.
+            read_into_baseline(store, &slot.relative, &mut state)?;
+            continue;
         }
-    }
-
-    /// The heir of four round-trip tests from the binary-blob era —
-    /// `persistence_roundtrip_after_json_flow_step`,
-    /// `flow_record_feedback_round_trips_through_persistence`,
-    /// `persistence_roundtrip_with_a_pending_draft_alongside_a_live_version`
-    /// and workctl's `sandbox_survives_a_save_load_cycle`. Each of them exists
-    /// because some serde shape did not survive the codec, so this one carries
-    /// all of their shapes at once and through the new one:
-    ///
-    /// - a `FlowExecutedStep` whose `parsed` is raw JSON *text* (the shape that
-    ///   field has at all because the old binary codec could not
-    ///   `deserialize_any`, which made the whole database undecodable on the
-    ///   next load),
-    /// - a struct-variant enum (`HaltReason::JudgedStalled { reason }`) and a
-    ///   newtype-variant one (`VendorOutput::JsonField`),
-    /// - an empty `HashMap` (`FlowState::variables`), a length prefix with
-    ///   nothing after it,
-    /// - a fully populated `SandboxConfig`, including the env-var *names*,
-    /// - a `RegisteredFlow` carrying a version log with a live version and a
-    ///   pending draft beside it,
-    /// - a `SelectRecord`, and a populated `remediation_attempts`.
-    #[test]
-    fn local_state_round_trips() {
-        let path = store("forgectl-plan-sidecar-local-test");
-
-        let mut db = Database::new();
-
-        db.flows.insert(
-            "triage".to_string(),
-            RegisteredFlow {
-                id: "triage".to_string(),
-                name: "Triage".to_string(),
-                steps: vec![step("classify")],
-                description: "Sort the inbox".to_string(),
-                tags: vec!["ops".to_string()],
-                vendor: Some("claude".to_string()),
-                raw_yaml: "name: triage\nsteps: []\n".to_string(),
-                live_version: 1,
-                versions: vec![
-                    FlowVersion {
-                        version: 1,
-                        raw_yaml: "v1".to_string(),
-                        steps: vec![step("classify")],
-                        status: VersionStatus::Live,
-                        created_at: 1_700_000_000,
-                        origin: VersionOrigin::Human,
-                        note: None,
-                    },
-                    FlowVersion {
-                        version: 2,
-                        raw_yaml: "v2-draft".to_string(),
-                        steps: vec![step("research")],
-                        status: VersionStatus::Pending,
-                        created_at: 1_700_000_100,
-                        origin: VersionOrigin::Rewrite {
-                            vendor_id: "claude".to_string(),
-                        },
-                        note: Some("try this".to_string()),
-                    },
-                ],
-                created_at: 1_700_000_000,
-                updated_at: 1_700_000_100,
-            },
-        );
-
-        db.flow_executions.insert(
-            "triage-1".to_string(),
-            FlowExecution {
-                flow_id: "triage".to_string(),
-                state: FlowState {
-                    current_step: "research".to_string(),
-                    // Deliberately empty: a map with a length and no entries
-                    // is its own hazard, and it is the shape every execution
-                    // has until its first captured output.
-                    variables: HashMap::new(),
-                    executed: vec![FlowExecutedStep {
-                        step_id: "classify".to_string(),
-                        response: r#"{"novel": true}"#.to_string(),
-                        parsed: Some(r#"{"novel":true,"why":"unseen"}"#.to_string()),
-                        variables: vec![FlowVariable {
-                            name: "verdict".to_string(),
-                            value: "novel".to_string(),
-                        }],
-                        status: crate::types::StepStatus::Completed,
-                        conclusion: crate::types::StepConclusion::Success,
-                        started_at: None,
-                        finished_at: Some(1_700_000_100),
-                        node: None,
-                    }],
-                    done: false,
-                },
-                feedback: Some(HumanFeedback {
-                    outcome: FeedbackOutcome::Success,
-                    note: "worked great".to_string(),
-                    recorded_at: 1_700_000_200,
-                    recorded_by: Some("lucas".to_string()),
-                }),
-                budget: Some(Budget {
-                    max_tokens: Some(50_000),
-                    max_usd: Some(1.25),
-                }),
-                spend: Spend {
-                    tokens: 1_234,
-                    usd: 0.42,
-                },
-                spin_check: Some(SpinCheckConfig {
-                    vendor_id: "judge".to_string(),
-                    every_n_steps: 3,
-                }),
-                halted: Some(HaltReason::JudgedStalled {
-                    reason: "no progress in three steps".to_string(),
-                }),
-                apply_to: Some("triage".to_string()),
-                apply_var: Some("rewritten".to_string()),
-                apply_draft: true,
-            },
-        );
-
-        db.vendors.insert(
-            "claude".to_string(),
-            RegisteredVendor {
-                id: "claude".to_string(),
-                binary: "claude".to_string(),
-                args: vec!["-p".to_string(), "--output-format".to_string()],
-                prompt_delivery: PromptDelivery::Stdin,
-                output: VendorOutput::JsonField("result".to_string()),
-                error_field: Some("is_error".to_string()),
-                usage_tokens_field: Some("total_tokens".to_string()),
-                usage_cost_field: Some("total_cost_usd".to_string()),
-                created_at: 1_700_000_000,
-                updated_at: 1_700_000_050,
-            },
-        );
-
-        db.sandbox = SandboxConfig {
-            image: "agent:1".to_string(),
-            docker_args: vec!["--shm-size".to_string(), "1g".to_string()],
-            env: vec!["ANTHROPIC_API_KEY".to_string()],
-            network: "bridge".to_string(),
-            cpus: "2".to_string(),
-            memory: "2g".to_string(),
-            pids: "512".to_string(),
+        let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
+            continue;
         };
+        let read = schema::read_feature_file(&text).map_err(|d| corruption(&slot.relative, d))?;
+        let Some(file) = accept(read, &slot.relative, &mut state) else {
+            continue;
+        };
+        let feature = file
+            .into_feature(&slot.id)
+            .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
+        db.features.insert(slot.id.clone(), feature);
+    }
 
-        db.select_history.push(SelectRecord {
-            feature_id: "auth".to_string(),
-            branch_sha: "abc123".to_string(),
-            timestamp: 1_700_000_300,
+    for slot in index_active(store, "groups")? {
+        if let Some(winner) = state.dormant.groups.get(&slot.id) {
+            warn_duplicate("group", &slot.id, &winner.relative);
+            read_into_baseline(store, &slot.relative, &mut state)?;
+            continue;
+        }
+        let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
+            continue;
+        };
+        let read = schema::read_group_file(&text).map_err(|d| corruption(&slot.relative, d))?;
+        let Some(file) = accept(read, &slot.relative, &mut state) else {
+            continue;
+        };
+        let group = file
+            .into_group(&slot.id)
+            .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
+        db.groups.insert(slot.id.clone(), group);
+    }
+
+    state.sidecars = self::hydrate(store, &mut db)?;
+
+    let now = now_secs();
+    for feature in db.features.values_mut() {
+        dag::recompute_status(feature, now);
+    }
+
+    Ok((db, state))
+}
+
+/// Adopt whatever is at `store` right now as `state`'s baseline, so that the
+/// save which follows **replaces** the store instead of merging into it.
+///
+/// A save writes the files its projection wants and deletes the ones the
+/// baseline holds and the projection does not. That second half is the whole
+/// of "replace", and it is why a database which never loaded — whose baseline
+/// is therefore empty — cannot express one: it computes zero deletes, so every
+/// entity already on disk survives whatever it is asked to write over it.
+/// `forgectl import --force` is exactly that database, built by `serde_json` from
+/// an export envelope, and it is the one command that exists for disaster
+/// recovery: restoring a backup taken after a feature was deleted used to
+/// silently resurrect that feature, while the command's own refusal message
+/// promised to "overwrite" the store.
+///
+/// **This reads bytes, not plan files.** No YAML is parsed, no format version
+/// is judged, no id is checked. The store this runs against is by definition
+/// one somebody is trying to recover — half-written, at a version this build
+/// cannot read, corrupt in a file that has nothing to do with the export — and
+/// a replacement that first insists on understanding what it is replacing is
+/// no recovery at all. Every file the projection can produce is enumerated the
+/// same way [`load`] enumerates them, so the delete set is exactly the set of
+/// files this writer owns; anything else in the checkout is somebody else's
+/// and is left alone.
+///
+/// Fetch and merge `branch` from `url` into `store`'s checkout — [`git::pull`]
+/// — and then refuse the result if it would leave the plan with a dependency
+/// cycle.
+///
+/// This exists because of a real hole in git's own merge-driver dispatch,
+/// established empirically and recorded in [`merge_driver`]'s module docs: a
+/// cycle formed by two *different* feature files (A gains a dependency on B
+/// in one branch, B gains a dependency on A in the other, neither branch
+/// touching the other's file) never produces a content conflict on either
+/// path, so no per-file merge driver is ever invoked for it — git merges both
+/// files cleanly on its own. [`merge_driver`] can therefore only catch a
+/// feature depending on itself; every cycle spanning more than one file has
+/// to be caught here, after the fact, over the whole merged graph, which is
+/// the only point in the pipeline that ever loads more than one file at once.
+///
+/// A cycle caught here means git's own opinion of the merge (success, clean,
+/// exit 0) disagrees with the plan's — so this is the one case where the
+/// merge is unwound after git already accepted it, with `git reset --hard`
+/// back to the branch's pre-pull tip (verified end to end: `git merge
+/// --abort` looks like the obvious tool but does not work here — by the time
+/// this runs, `git pull` has already made a real merge *commit*, `MERGE_HEAD`
+/// is already gone, and `merge --abort` fails with "There is no merge to
+/// abort"; `reset --hard` is the operation that actually undoes a committed
+/// merge). Contrast a driver-level conflict ([`merge_driver::run_driver`]
+/// exiting non-zero), which is left exactly as git leaves any failed merge —
+/// conflicted, with markers in the working tree — because that is criterion
+/// 6's own contract, not a bug to unwind.
+pub fn sync_plan_from(store: &Path, url: &str, branch: &str) -> Result<(), String> {
+    let bare = paths::bare_dir(store);
+    if bare.is_dir() {
+        // Best-effort, same reasoning as the call in `attempt`: a sync should
+        // not depend on some earlier mutating command having already
+        // configured this node's driver.
+        let _ = merge_driver::configure(&bare, &merge_driver::this_forgectl_exe());
+    }
+    // Recorded *before* the pull, not read back from a ref the pull might
+    // clear: `git merge --abort` only works while a merge is mid-flight
+    // (conflicted, uncommitted) — once `git pull` has made a real merge
+    // commit, which is exactly what happens on the success path this
+    // function is guarding, `MERGE_HEAD` is already gone and `merge --abort`
+    // fails outright ("There is no merge to abort"). Confirmed by running
+    // this end to end before trusting the claim: the first version of this
+    // function used `merge --abort` here and it did not work. `reset --hard`
+    // back to the sha this branch pointed at a moment ago is the operation
+    // that actually undoes a *committed* merge, on both the ref and the
+    // working tree the caller reads next.
+    let before = git::output(store, &["rev-parse", "HEAD"])?;
+    git::pull(store, url, branch)?;
+
+    let (db, _state) = load(store)?;
+    if let Some(cycle) = first_dependency_cycle(&db) {
+        git::output(store, &["reset", "--hard", &before])?;
+        return Err(format!(
+            "sync from {url} ({branch}) would create a dependency cycle and was \
+             refused: {cycle}. The merge has been undone; the plan is unchanged."
+        ));
+    }
+    Ok(())
+}
+
+/// The first dependency edge, in feature-id order, whose target can already
+/// reach its source — i.e. the edge that closes a cycle — or `None` if the
+/// graph is acyclic. Built on [`dag::has_cycle`], which already answers "does
+/// `dep` reach `feature_id`" by walking the very edges this checks, so a
+/// cycle spanning any number of features and any number of files is found
+/// the same way a single self-loop would be.
+fn first_dependency_cycle(db: &Database) -> Option<String> {
+    let mut ids: Vec<&String> = db.features.keys().collect();
+    ids.sort();
+    for id in ids {
+        let feature = &db.features[id];
+        let mut deps = feature.dependencies.clone();
+        deps.sort();
+        for dep in deps {
+            if dag::has_cycle(&db.features, id, &dep) {
+                return Some(format!("{id} -> {dep}"));
+            }
+        }
+    }
+    None
+}
+
+/// The sidecars are adopted too, for the same reason and with the same effect:
+/// see [`self::baseline_of`].
+pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String> {
+    state.baseline.clear();
+    read_into_baseline(store, Path::new("plan.yaml"), state)?;
+    // Same reasoning as `load`'s own read of this path: it is not part of
+    // the `Database` model, but it is part of what `render()` always wants
+    // to write, so a baseline that omits it reads the file this very save
+    // put there as somebody else's concurrent creation.
+    read_into_baseline(store, Path::new(".gitattributes"), state)?;
+    for kind in ["features", "groups"] {
+        for slot in index(store, kind)? {
+            read_into_baseline(store, &slot.relative, state)?;
+        }
+    }
+    state.sidecars = self::baseline_of(store)?;
+    Ok(())
+}
+
+/// One entity file the index found.
+pub(super) struct Slot {
+    /// Where the file sits relative to the store. Also its baseline key, and
+    /// the name every diagnostic about it uses — an absolute path in an error
+    /// about a plan file tells the reader nothing they did not already know.
+    pub(super) relative: PathBuf,
+    /// The file's stem, which *is* the entity's id. The body's own `id` key is
+    /// checked against this rather than trusted, so a `git mv` that renamed
+    /// the file without renaming the entity is an error rather than a
+    /// resurrection under a new id.
+    pub(super) id: String,
+}
+
+/// Every `<kind>/*.yaml` in the store, active files first and then the
+/// archive, each group sorted by id.
+///
+/// Order matters twice. Sorting makes the load deterministic where `read_dir`
+/// is not, and putting the archive last means that when the same id somehow
+/// exists in both trees the archived copy is the one that survives — which is
+/// the safe direction, because the archive is where merged-ness is recorded
+/// and an active file cannot say anything about it.
+///
+/// [`load`] no longer uses this: it wants the two trees separately, because it
+/// reads one and only lists the other. What is left is [`adopt_baseline`],
+/// which must keep enumerating the whole of both — `forgectl import --force`
+/// deletes the files its baseline holds and its projection does not, so an
+/// archive missing from that baseline is an archive a restore cannot replace.
+pub(super) fn index(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
+    let mut slots = Vec::new();
+    collect(store, &PathBuf::from(kind), &mut slots)?;
+    for (month, _) in archive_months(store)? {
+        collect(store, &month.join(kind), &mut slots)?;
+    }
+    Ok(slots)
+}
+
+/// Every `<kind>/*.yaml` in the active set, sorted by id.
+fn index_active(store: &Path, kind: &str) -> Result<Vec<Slot>, String> {
+    let mut slots = Vec::new();
+    collect(store, &PathBuf::from(kind), &mut slots)?;
+    Ok(slots)
+}
+
+/// Every archived `<kind>/*.yaml`, each paired with the first second of the
+/// month its path names.
+///
+/// **Nothing here opens a file.** One `read_dir` for `archive/`, one per year,
+/// one per month, and one per month's `<kind>/` — and what comes back is a
+/// list of ids and months, which is the whole of what a load needs to know
+/// about work that finished. The date is the month's start rather than the
+/// instant in the file's `completed_at` key, because that is the resolution
+/// the path carries; the exact value arrives with the body when the record is
+/// thawed, and until then nothing may write it back.
+fn archive_slots(store: &Path, kind: &str) -> Result<Vec<(Slot, u64)>, String> {
+    let mut out = Vec::new();
+    for (month, at) in archive_months(store)? {
+        let mut slots = Vec::new();
+        collect(store, &month.join(kind), &mut slots)?;
+        out.extend(slots.into_iter().map(|slot| (slot, at)));
+    }
+    Ok(out)
+}
+
+/// The `archive/<YYYY>/<MM>` directories, in order and with each one's month
+/// resolved to a timestamp, or nothing at all if the store has never archived
+/// anything.
+///
+/// A directory whose name is not a year or not a month in `1..=12` is not one
+/// this writer produced, so it is skipped rather than guessed at — the same
+/// answer [`subdirectories`] already gives a name that is not UTF-8. Guessing
+/// would be worse than ignoring: a month this code could not name would come
+/// back with some fallback date, and the next save would move every file under
+/// it into whatever month that date fell in.
+fn archive_months(store: &Path) -> Result<Vec<(PathBuf, u64)>, String> {
+    let archive = PathBuf::from("archive");
+    let mut months = Vec::new();
+    for year_name in subdirectories(&store.join(&archive))? {
+        let Ok(year) = year_name.parse::<i64>() else {
+            continue;
+        };
+        let year_rel = archive.join(&year_name);
+        for month_name in subdirectories(&store.join(&year_rel))? {
+            let Ok(month) = month_name.parse::<u32>() else {
+                continue;
+            };
+            if !(1..=12).contains(&month) {
+                continue;
+            }
+            months.push((year_rel.join(month_name), schema::month_start(year, month)));
+        }
+    }
+    Ok(months)
+}
+
+/// The sorted names of `dir`'s subdirectories, or an empty list when `dir`
+/// does not exist.
+fn subdirectories(dir: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in dir_entries(dir)? {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        // A directory whose name is not valid UTF-8 cannot be part of an
+        // `archive/<YYYY>/<MM>` path this writer produced, so it is somebody
+        // else's and is left alone rather than refused.
+        if let Some(name) = entry.file_name().to_str() {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Append every `*.yaml` in `<store>/<dir_rel>` to `slots`, sorted by id.
+fn collect(store: &Path, dir_rel: &Path, slots: &mut Vec<Slot>) -> Result<(), String> {
+    let dir = store.join(dir_rel);
+    let mut found = Vec::new();
+    for entry in dir_entries(&dir)? {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+            continue;
+        }
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                format!(
+                    "{} has a name that is not valid UTF-8, so the id it claims cannot \
+                     be read. Rename it to match the entity inside it.",
+                    path.display()
+                )
+            })?
+            .to_string();
+        found.push(Slot {
+            relative: dir_rel.join(format!("{}.yaml", id)),
+            id,
         });
-
-        db.remediation_attempts.insert("auth".to_string(), 2);
-
-        write(&path, &db, &mut Baseline::default()).unwrap();
-
-        let mut loaded = Database::new();
-        hydrate(&path, &mut loaded).expect("both sidecars must hydrate");
-
-        let flow = &loaded.flows["triage"];
-        assert_eq!(flow.name, "Triage");
-        assert_eq!(flow.description, "Sort the inbox");
-        assert_eq!(flow.tags, vec!["ops"]);
-        assert_eq!(flow.vendor.as_deref(), Some("claude"));
-        assert_eq!(flow.raw_yaml, "name: triage\nsteps: []\n");
-        assert_eq!(flow.live_version, 1);
-        assert_eq!(flow.versions.len(), 2);
-        assert_eq!(flow.versions[0].status, VersionStatus::Live);
-        assert_eq!(flow.versions[1].status, VersionStatus::Pending);
-        assert_eq!(flow.versions[1].note.as_deref(), Some("try this"));
-        assert!(
-            matches!(&flow.versions[1].origin, VersionOrigin::Rewrite { vendor_id } if vendor_id == "claude"),
-            "a struct-variant origin lost its payload"
-        );
-        assert!(matches!(flow.steps[0].expect, FlowExpect::Json));
-        assert_eq!(flow.steps[0].branches[0].goto, "research");
-
-        let exec = &loaded.flow_executions["triage-1"];
-        assert_eq!(exec.state.current_step, "research");
-        assert!(
-            exec.state.variables.is_empty(),
-            "an empty map must come back empty, not absent or populated"
-        );
-        assert_eq!(exec.state.executed.len(), 1);
-        assert_eq!(
-            exec.state.executed[0].parsed.as_deref(),
-            Some(r#"{"novel":true,"why":"unseen"}"#),
-            "raw JSON text in `parsed` must survive verbatim"
-        );
-        assert_eq!(exec.state.executed[0].variables[0].name, "verdict");
-        let feedback = exec.feedback.as_ref().unwrap();
-        assert_eq!(feedback.outcome, FeedbackOutcome::Success);
-        assert_eq!(feedback.note, "worked great");
-        assert_eq!(feedback.recorded_by.as_deref(), Some("lucas"));
-        assert_eq!(exec.budget.unwrap().max_tokens, Some(50_000));
-        assert_eq!(exec.budget.unwrap().max_usd, Some(1.25));
-        assert_eq!(exec.spend.tokens, 1_234);
-        assert_eq!(exec.spend.usd, 0.42);
-        assert_eq!(exec.spin_check.as_ref().unwrap().every_n_steps, 3);
-        assert!(
-            matches!(&exec.halted, Some(HaltReason::JudgedStalled { reason })
-                if reason == "no progress in three steps"),
-            "a struct-variant halt reason lost its payload"
-        );
-        assert_eq!(exec.apply_to.as_deref(), Some("triage"));
-        assert_eq!(exec.apply_var.as_deref(), Some("rewritten"));
-        assert!(exec.apply_draft);
-
-        let vendor = &loaded.vendors["claude"];
-        assert_eq!(vendor.prompt_delivery, PromptDelivery::Stdin);
-        assert_eq!(vendor.output, VendorOutput::JsonField("result".to_string()));
-        assert_eq!(vendor.error_field.as_deref(), Some("is_error"));
-        assert_eq!(vendor.usage_cost_field.as_deref(), Some("total_cost_usd"));
-
-        assert_eq!(loaded.sandbox.image, "agent:1");
-        assert_eq!(loaded.sandbox.docker_args, vec!["--shm-size", "1g"]);
-        assert_eq!(loaded.sandbox.env, vec!["ANTHROPIC_API_KEY"]);
-        // The confinement knobs are as load-bearing as the image: a run that
-        // came back with an empty `network` would silently reopen the network.
-        assert_eq!(loaded.sandbox.network, "bridge");
-        assert_eq!(loaded.sandbox.cpus, "2");
-        assert_eq!(loaded.sandbox.memory, "2g");
-        assert_eq!(loaded.sandbox.pids, "512");
-
-        assert_eq!(loaded.select_history.len(), 1);
-        assert_eq!(loaded.select_history[0].feature_id, "auth");
-        assert_eq!(loaded.select_history[0].branch_sha, "abc123");
-        assert_eq!(loaded.select_history[0].timestamp, 1_700_000_300);
-        assert_eq!(loaded.remediation_attempts["auth"], 2);
-
-        // A group's completion rule is authored, so it lives in
-        // `groups/<id>.yaml` and never in a sidecar — but `NOfM` is the one
-        // payload-carrying variant in the model, and the codec's ability to
-        // carry a variant's payload is exactly what this test inherits from
-        // the binary-blob era. Checked here against the sidecars' own codec so
-        // that a codec swap cannot quietly flatten it to `AllChildrenDone`.
-        let rule = CompletionRule::NOfM(2);
-        let text = serde_json::to_string(&rule).unwrap();
-        assert_eq!(
-            serde_json::from_str::<CompletionRule>(&text).unwrap(),
-            CompletionRule::NOfM(2),
-            "a tuple-variant payload must survive the sidecar codec"
-        );
-
-        cleanup(&path);
     }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    slots.append(&mut found);
+    Ok(())
+}
 
-    /// All fourteen derived fields, every one set to something that is not its
-    /// default, out of a database and back into a fresh one.
-    ///
-    /// The values are chosen so that any field silently dropped shows up as a
-    /// difference rather than as a coincidence: no zero, no `None`, no
-    /// `false`, and a verdict that is not `None`.
-    #[test]
-    fn derived_state_round_trips() {
-        let path = store("forgectl-plan-sidecar-derived-test");
+/// Every entry of `dir`, treating a missing directory as an empty one.
+///
+/// Every directory in the layout is optional: a store with no groups has no
+/// `groups/`, and one that has never archived anything has no `archive/`.
+/// Collecting rather than returning the iterator is what lets the missing case
+/// be an empty `Vec` instead of a second return type at every call site.
+fn dir_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {}", dir.display(), e)),
+    };
+    entries
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("could not read {}: {}", dir.display(), e))
+}
 
-        let mut db = Database::new();
-        let mut f = feature("auth");
-        f.branch_sha = Some("aaaa111".to_string());
-        f.merge_commit = Some("bbbb222".to_string());
-        f.draft = true;
-        f.mergeable = true;
-        f.branch_behind = true;
-        f.ci_checks_green = true;
-        f.ci_tests_collected = 42;
-        f.ci_tests_executed = 41;
-        f.ci_head_sha = Some("cccc333".to_string());
-        f.ci_run_id = Some("20260823T141530Z-auth".to_string());
-        f.ci_output = Some("test result: FAILED. 1 failed".to_string());
-        f.review_verdict = GateVerdict::Advisory;
-        f.review_head_sha = Some("dddd444".to_string());
-        f.claimed_by = Some("agent-7".to_string());
-        f.claimed_at = Some(1_700_000_400);
-        db.add_feature(f);
-
-        write(&path, &db, &mut Baseline::default()).unwrap();
-
-        // A fresh database whose feature is what `into_feature` produces: the
-        // authored half, and every derived field at its zero.
-        let mut loaded = Database::new();
-        loaded.add_feature(feature("auth"));
-        hydrate(&path, &mut loaded).expect("both sidecars must hydrate");
-
-        let got = &loaded.features["auth"];
-        assert_eq!(got.branch_sha.as_deref(), Some("aaaa111"));
-        assert_eq!(got.merge_commit.as_deref(), Some("bbbb222"));
-        assert!(got.draft);
-        assert!(got.mergeable);
-        assert!(got.branch_behind);
-        assert!(got.ci_checks_green);
-        assert_eq!(got.ci_tests_collected, 42);
-        assert_eq!(got.ci_tests_executed, 41);
-        assert_eq!(got.ci_head_sha.as_deref(), Some("cccc333"));
-        assert_eq!(
-            got.ci_run_id.as_deref(),
-            Some("20260823T141530Z-auth"),
-            "the link from a gate verdict to its CI log is cached, not committed"
-        );
-        assert_eq!(
-            got.ci_output.as_deref(),
-            Some("test result: FAILED. 1 failed")
-        );
-        assert_eq!(got.review_verdict, GateVerdict::Advisory);
-        assert_eq!(got.review_head_sha.as_deref(), Some("dddd444"));
-        assert_eq!(got.claimed_by.as_deref(), Some("agent-7"));
-        assert_eq!(got.claimed_at, Some(1_700_000_400));
-
-        // The authored half is the plan file's business, and hydration must
-        // not have opinions about it.
-        assert_eq!(got.problem, "p");
-        assert_eq!(got.status, FeatureStatus::Proposed);
-
-        // Nothing derived reaches a committed file, so the cache is the only
-        // place these strings may appear at all.
-        let raw = std::fs::read_to_string(derived_path(&path)).unwrap();
-        assert!(raw.contains("aaaa111"), "{raw}");
-        assert!(
-            derived_path(&path).starts_with(paths::bare_dir(&path)),
-            "the cache must live in the bare repo's git dir, where `git add` cannot reach it"
-        );
-        assert!(
-            local_path(&path).starts_with(paths::bare_dir(&path)),
-            "so must the runtime state"
-        );
-
-        cleanup(&path);
+/// Read one file into the baseline and hand back its text, or `None` when the
+/// file is not there.
+fn read_into_baseline(
+    store: &Path,
+    relative: &Path,
+    state: &mut StoreState,
+) -> Result<Option<String>, String> {
+    let path = store.join(relative);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            state.baseline.insert(relative.to_path_buf(), text.clone());
+            Ok(Some(text))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {}", path.display(), e)),
     }
+}
 
-    /// A store that has never been synced, and one whose *derived cache* has
-    /// been truncated by a `git clean` or a full disk. Both must load, both
-    /// must yield every field at its default, and neither may return an error
-    /// — losing the cache costs branch/CI freshness for the features still in
-    /// flight and nothing at all about what has shipped.
-    ///
-    /// The unreadable `local.json` half of this test used to live here and
-    /// asserted the same tolerance. It does not any more: see
-    /// [`a_torn_local_json_refuses_rather_than_emptying_itself`], which is the
-    /// opposite assertion and the one that is right. The two files differ in
-    /// exactly one respect and it is decisive — a derived fact can be derived
-    /// again, and a flow execution transcript cannot.
-    #[test]
-    fn a_missing_or_corrupt_cache_hydrates_to_defaults() {
-        let path = store("forgectl-plan-sidecar-missing-test");
+// --- Reading an archived record ---
 
-        // As it arrives from a plan file: the authored half, derived zeroed.
-        let mut db = Database::new();
-        db.add_feature(feature("auth"));
+/// Read an archived feature's file and hand back the real record, or `None`
+/// when that id is not dormant at all.
+///
+/// `None` is the answer for an active feature, for one that has already been
+/// thawed, and for a database that never loaded — which is what lets every
+/// caller thaw unconditionally instead of first asking whether it needs to.
+///
+/// **A thaw is a read and only a read.** The record stays dormant, so it is
+/// still not projected and its bytes are still not in the baseline, and the
+/// save that follows leaves the file exactly as it found it. That separation
+/// is the whole reason `show-feature`, `plan-position` and `export` may thaw
+/// freely: the alternative — adopting the text into the baseline here — makes
+/// the record projectable, and a projected record is re-emitted from the model
+/// rather than copied, so its file is rewritten to whatever this build's
+/// emitter produces. For a file written by an older `format_version`, touched
+/// by a human, or moved by the `git mv` criterion 2 promises works, that is a
+/// read silently rewriting history — and one whose `completed_at` disagreed
+/// with its directory would be *relocated* by an `forgectl export`.
+///
+/// [`wake_feature`] is the other half, and mutation is what calls it.
+pub fn thaw_feature(state: &mut StoreState, id: &str) -> Result<Option<Feature>, String> {
+    let Some((relative, text)) = dormant_text(&mut state.dormant.features, &state.root, id)? else {
+        return Ok(None);
+    };
+    let read = schema::read_feature_file(&text).map_err(|d| archive_corruption(&relative, d))?;
+    let Some(file) = accept(read, &relative, state) else {
+        return Err(illegible_archive("feature", id, &relative));
+    };
+    let feature = file
+        .into_feature(id)
+        .map_err(|e| format!("{}: {}", relative.display(), e))?;
+    Ok(Some(feature))
+}
 
-        assert_eq!(load_derived(&path), DerivedState::default());
-        hydrate(&path, &mut db).expect("a store with no sidecars at all must hydrate");
-        assert_eq!(
-            DerivedFeature::from_feature(&db.features["auth"]),
-            DerivedFeature::default(),
-            "a missing cache must leave every derived field at its default"
-        );
-        assert!(db.flows.is_empty());
-        assert!(db.select_history.is_empty());
-        assert!(!db.sandbox.is_configured());
+/// [`thaw_feature`] for a group, on identical terms.
+pub fn thaw_group(state: &mut StoreState, id: &str) -> Result<Option<Group>, String> {
+    let Some((relative, text)) = dormant_text(&mut state.dormant.groups, &state.root, id)? else {
+        return Ok(None);
+    };
+    let read = schema::read_group_file(&text).map_err(|d| archive_corruption(&relative, d))?;
+    let Some(file) = accept(read, &relative, state) else {
+        return Err(illegible_archive("group", id, &relative));
+    };
+    let group = file
+        .into_group(id)
+        .map_err(|e| format!("{}: {}", relative.display(), e))?;
+    Ok(Some(group))
+}
 
-        // Now the same store with a half-written derived cache.
-        std::fs::create_dir_all(paths::sidecar_dir(&path)).unwrap();
-        std::fs::write(derived_path(&path), "{\"features\": {\"auth\":").unwrap();
+/// Give an archived feature back to the save: its file's bytes join the
+/// baseline and it stops being dormant, so from here on it is projected like
+/// any other record.
+///
+/// This is what a *mutation* of an archived record needs and what a read of
+/// one must not do. Both halves matter and neither is optional. Without the
+/// projection the change is written nowhere, silently; without the baseline
+/// entry a record that moves out of the archive is written to its new path
+/// and never deleted from its old one, which is the same id in two trees at
+/// once.
+///
+/// The bytes adopted are the ones [`thaw_feature`] read, remembered on the
+/// dormant record: the caller has always thawed first, and adopting a fresh
+/// read instead would put a baseline in the state that no record in memory was
+/// ever built from — which is precisely what the conflict check compares
+/// against.
+pub fn wake_feature(state: &mut StoreState, id: &str) -> Result<(), String> {
+    wake(
+        &mut state.dormant.features,
+        &mut state.baseline,
+        &state.root,
+        id,
+    )
+}
 
-        assert_eq!(load_derived(&path), DerivedState::default());
-        let mut db = Database::new();
-        db.add_feature(feature("auth"));
-        hydrate(&path, &mut db).expect("an unreadable derived cache is not an error");
-        assert_eq!(
-            DerivedFeature::from_feature(&db.features["auth"]),
-            DerivedFeature::default(),
-            "an unreadable cache must cost no more than a missing one"
-        );
+/// [`wake_feature`] for a group.
+pub fn wake_group(state: &mut StoreState, id: &str) -> Result<(), String> {
+    wake(
+        &mut state.dormant.groups,
+        &mut state.baseline,
+        &state.root,
+        id,
+    )
+}
 
-        cleanup(&path);
+fn wake(
+    dormant: &mut BTreeMap<String, DormantFile>,
+    baseline: &mut BTreeMap<PathBuf, String>,
+    root: &Path,
+    id: &str,
+) -> Result<(), String> {
+    let Some((relative, text)) = dormant_text(dormant, root, id)? else {
+        return Ok(());
+    };
+    dormant.remove(id);
+    baseline.insert(relative, text);
+    Ok(())
+}
+
+/// Every dormant feature id, so a caller that needs all of them — `export`,
+/// and `cleanup-worktrees`' search by branch name — can ask for them by name.
+pub fn dormant_feature_ids(state: &StoreState) -> Vec<String> {
+    state.dormant.features.keys().cloned().collect()
+}
+
+/// [`dormant_feature_ids`] for groups. `plan-position` needs the whole of this
+/// one: a feature's parent is found by scanning every group's children.
+pub fn dormant_group_ids(state: &StoreState) -> Vec<String> {
+    state.dormant.groups.keys().cloned().collect()
+}
+
+/// The text behind a dormant record, remembered on the record so that a
+/// [`wake_feature`] which follows adopts the same bytes rather than re-reading.
+///
+/// Nothing about the baseline happens here, and that is deliberate: a text in
+/// the baseline whose record never made it into the database is a file the
+/// next save deletes, because the projection has nothing to put at that path.
+/// A thaw that fails must leave the archive exactly as it found it.
+fn dormant_text(
+    dormant: &mut BTreeMap<String, DormantFile>,
+    root: &Path,
+    id: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let Some(record) = dormant.get(id) else {
+        return Ok(None);
+    };
+    if let Some(text) = &record.text {
+        return Ok(Some((record.relative.clone(), text.clone())));
     }
-
-    /// The cache carries only what has actually been derived.
-    #[test]
-    fn a_feature_with_nothing_derived_is_absent_from_the_cache() {
-        let mut db = Database::new();
-        db.add_feature(feature("untouched"));
-        assert!(
-            DerivedState::from_database(&db).features.is_empty(),
-            "an unsynced feature must not write sixty lines of nulls"
-        );
-
-        let mut claimed = feature("claimed");
-        claimed.claimed_by = Some("agent-7".to_string());
-        db.add_feature(claimed);
-        let state = DerivedState::from_database(&db);
-        assert_eq!(state.features.len(), 1);
-        assert_eq!(
-            state.features["claimed"].claimed_by.as_deref(),
-            Some("agent-7")
-        );
-
-        // An entry for a feature the plan no longer carries is ignored rather
-        // than resurrecting it: plan files are the roster, the cache annotates.
-        let mut thinned = Database::new();
-        thinned.add_feature(feature("untouched"));
-        state.apply(&mut thinned);
-        assert!(!thinned.features.contains_key("claimed"));
+    let relative = record.relative.clone();
+    let text = read_archived(root, &relative)?;
+    if let Some(record) = dormant.get_mut(id) {
+        record.text = Some(text.clone());
     }
+    Ok(Some((relative, text)))
+}
 
-    // --- Durability and concurrency ---
+/// One archived file, with the message a missing one deserves: the record is
+/// still in git, so it is restored rather than re-created.
+fn read_archived(root: &Path, relative: &Path) -> Result<String, String> {
+    let path = root.join(relative);
+    std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "{} was in the archive when this plan was loaded and cannot be read now: \
+             {}. The record is still in git — `git -C {} show HEAD:{}` — so restore it \
+             rather than re-creating it under the same id.",
+            path.display(),
+            e,
+            root.display(),
+            relative.display()
+        )
+    })
+}
 
-    /// A registered flow, as small as the type allows.
-    fn flow(id: &str) -> RegisteredFlow {
-        RegisteredFlow {
-            id: id.to_string(),
-            name: id.to_string(),
-            steps: vec![step("classify")],
-            description: String::new(),
-            tags: Vec::new(),
-            vendor: None,
-            raw_yaml: String::new(),
-            live_version: 1,
-            versions: Vec::new(),
-            created_at: 1_700_000_000,
-            updated_at: 1_700_000_000,
+/// The message for an archived file this build cannot make sense of.
+///
+/// [`accept`] has already said what is wrong with it and poisoned the store
+/// against being rewritten; what it cannot do is answer the question the
+/// caller asked, and returning a stub in place of the record would answer it
+/// with a fabrication.
+fn illegible_archive(kind: &str, id: &str, relative: &Path) -> String {
+    format!(
+        "the archived {} '{}' is in {}, which this forgectl cannot read. Its id and \
+         the month it completed in are known from the path, but nothing else about \
+         it is — upgrade forgectl to see the record itself.",
+        kind,
+        id,
+        relative.display()
+    )
+}
+
+/// Fold one version dispatch into the store state, yielding the file to use or
+/// `None` for an entity that is to be skipped.
+///
+/// Three of the four arms load the file. That is criterion 7 taken literally:
+/// a file at a newer format version is read by the newest reader this build
+/// has, unknown keys ignored, and what it loses is not its contents but the
+/// right to be rewritten.
+fn accept<T>(read: FileRead<T>, relative: &Path, state: &mut StoreState) -> Option<T> {
+    match read {
+        FileRead::Current(file) => Some(file),
+        FileRead::Upgraded(file) => {
+            state.upgraded += 1;
+            Some(file)
+        }
+        FileRead::Newer {
+            file,
+            format_version,
+        } => {
+            state.poison_with(relative, format_version);
+            Some(file)
+        }
+        FileRead::Unreadable {
+            format_version,
+            diagnostic,
+        } => {
+            eprintln!(
+                "{} is at plan format version {} and this forgectl cannot make sense \
+                 of it, so it is being skipped. Upgrade forgectl to see it.\n{}",
+                relative.display(),
+                format_version,
+                diagnostic
+            );
+            state.poison_with(relative, format_version);
+            None
         }
     }
+}
 
-    fn selection(feature_id: &str) -> SelectRecord {
-        SelectRecord {
-            feature_id: feature_id.to_string(),
-            branch_sha: String::new(),
-            timestamp: 1_700_000_000,
-        }
-    }
+/// The message for a file that will not parse at a version this build writes.
+///
+/// It refuses the whole load, and that is the point: src/lib.rs exits 1 on a
+/// load error precisely so a half-read plan is never handed to a save, because
+/// a save writes what it holds and deletes what it does not.
+///
+/// The parser's own diagnostic goes underneath, verbatim, caret diagram and
+/// all. Collapsing it into a one-line summary throws away the line, the column
+/// and the offending text — everything a human needs to fix the file.
+fn corruption(relative: &Path, diagnostic: String) -> String {
+    format!(
+        "{} is not a readable plan file, and it declares a format version this \
+         forgectl writes, so it is damaged rather than merely new. Refusing to load \
+         the plan: loading half of it and then saving is how the other half gets \
+         deleted.\n{}",
+        relative.display(),
+        diagnostic
+    )
+}
 
-    /// A `local.json` that exists and will not parse must stop the process,
-    /// not empty itself.
-    ///
-    /// The write that produces this state is the one the flow engine performs
-    /// after *every agent turn*, so a crash, an OOM kill or a full disk lands
-    /// in the middle of one routinely. What used to happen next: the load
-    /// printed one line, handed back an empty `LocalState`, and the very next
-    /// save wrote that emptiness over the file — every registered flow, every
-    /// version log, every vendor, the sandbox and every execution transcript,
-    /// gone, with no error, exit 0, and no second copy anywhere, because this
-    /// file is in no tree, on no ref and in no commit.
-    #[test]
-    fn a_torn_local_json_refuses_rather_than_emptying_itself() {
-        let path = store("forgectl-plan-sidecar-torn-local");
+/// [`corruption`] for a file the load deliberately left unread.
+///
+/// The wording has to differ, because the situation does. A damaged *active*
+/// file refuses the whole load, since a plan read in half and then saved is a
+/// plan half deleted. A damaged *archived* file refuses only the command that
+/// asked for that record: the plan itself loaded, the DAG has every answer it
+/// needs from the path, and no save will write over a file it never read. Say
+/// so, rather than telling a human their plan would not load when it plainly
+/// did.
+fn archive_corruption(relative: &Path, diagnostic: String) -> String {
+    format!(
+        "{} is in the archive and will not parse, at a format version this forgectl \
+         writes — so it is damaged rather than merely new. Only commands that need \
+         this one record are refused; the rest of the plan loaded and is unaffected.\n{}",
+        relative.display(),
+        diagnostic
+    )
+}
 
-        let mut db = Database::new();
-        db.flows.insert("triage".to_string(), flow("triage"));
-        write(&path, &db, &mut Baseline::default()).expect("the first write lays the file down");
+fn warn_duplicate(kind: &str, id: &str, winner: &Path) {
+    eprintln!(
+        "{} '{}' exists in both the active set and the archive; {} is the copy that \
+         wins, and the next save removes the other one.",
+        kind,
+        id,
+        winner.display()
+    );
+}
 
-        // Truncated in the middle, which is what a write interrupted half way
-        // through leaves behind.
-        let file = local_path(&path);
-        let whole = std::fs::read_to_string(&file).unwrap();
-        let torn = whole[..whole.len() / 2].to_string();
-        std::fs::write(&file, &torn).unwrap();
-
-        let refusal =
-            load_local(&path).expect_err("a torn local.json must not read as an empty one");
-        assert!(
-            refusal.contains("local.json") && refusal.contains(UNREADABLE_LOCAL_STATE_NOTICE),
-            "the refusal must name the file and say what to do about it: {refusal}"
-        );
-        let mut db = Database::new();
-        assert!(
-            hydrate(&path, &mut db).is_err(),
-            "and a load of the whole store must refuse for the same reason"
-        );
-
-        // The save half matters more than the load half: this is the one that
-        // would have destroyed the file.
-        let mut fresh = Database::new();
-        fresh.flows.insert("other".to_string(), flow("other"));
-        write(&path, &fresh, &mut Baseline::default())
-            .expect_err("a save must not overwrite a local.json it could not read");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            torn,
-            "every byte must still be there to be recovered from"
-        );
-
-        // A missing file is still the ordinary, silent case — that
-        // distinction is deliberate: an empty local.json is what every store
-        // looks like until a flow is registered.
-        std::fs::remove_file(&file).unwrap();
-        assert!(load_local(&path)
-            .expect("an absent local.json is normal")
-            .flows
-            .is_empty());
-
-        cleanup(&path);
-    }
-
-    /// Both sidecars are replaced, never truncated in place.
-    ///
-    /// `std::fs::write` opens the target with `O_TRUNC` and writes into it, so
-    /// for the length of the write the only copy of the file on disk is a
-    /// prefix of the new one — and every reader in that window, plus every
-    /// reader after a crash in that window, sees a truncated JSON object. The
-    /// atomic write puts the bytes in a temporary, `fsync`s it and renames it
-    /// over the target, so the target's inode is a *new* one every time and
-    /// nothing ever observes a partial file. The inode is what makes that
-    /// testable: a truncating write keeps it, a rename replaces it.
-    ///
-    /// Both files have to be given something new to say between the two
-    /// writes, and that is not scaffolding: a save whose merge comes out
-    /// byte-identical to what is already on disk now writes nothing at all, so
-    /// a second `write` of an unchanged `derived.json` would leave its inode
-    /// alone for an honest reason rather than the one this test is hunting.
-    #[test]
-    fn both_sidecars_are_written_all_or_nothing() {
-        use std::os::unix::fs::MetadataExt;
-        let path = store("forgectl-plan-sidecar-atomic");
-
-        let mut db = Database::new();
-        db.flows.insert("triage".to_string(), flow("triage"));
-        let mut auth = feature("auth");
-        auth.branch_sha = Some("aaa".to_string());
-        db.features.insert(auth.id.clone(), auth);
-        let mut baseline = Baseline::default();
-        write(&path, &db, &mut baseline).unwrap();
-
-        let inodes = |path: &Path| {
-            (
-                std::fs::metadata(derived_path(path)).unwrap().ino(),
-                std::fs::metadata(local_path(path)).unwrap().ino(),
-            )
-        };
-        let before = inodes(&path);
-        db.flows.insert("release".to_string(), flow("release"));
-        db.features.get_mut("auth").unwrap().branch_sha = Some("bbb".to_string());
-        write(&path, &db, &mut baseline).unwrap();
-        let after = inodes(&path);
-
-        assert_ne!(
-            before.0, after.0,
-            "derived.json must be renamed into place, not truncated and rewritten"
-        );
-        assert_ne!(
-            before.1, after.1,
-            "local.json must be renamed into place, not truncated and rewritten"
-        );
-
-        let leftovers: Vec<String> = std::fs::read_dir(paths::sidecar_dir(&path))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "a completed write leaves no temporary behind: {leftovers:?}"
-        );
-
-        cleanup(&path);
-    }
-
-    /// Two processes, two different collections, one `local.json`.
-    ///
-    /// The same lost update the derived cache had, in the file where losing an
-    /// entry is unrecoverable: `workctl loop` holds a `Database` for minutes
-    /// while its own children register flows and record executions into the
-    /// file it is holding a snapshot of. A wholesale rewrite from that
-    /// snapshot deleted every one of them.
-    #[test]
-    fn a_flow_another_process_registered_survives_our_save() {
-        let path = store("forgectl-plan-sidecar-local-merge");
-
-        let mut seed = Database::new();
-        seed.flows.insert("triage".to_string(), flow("triage"));
-        write(&path, &seed, &mut Baseline::default()).unwrap();
-
-        // A is the long-lived process; it loads and then holds.
-        let mut a = Database::new();
-        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
-
-        // B is a child of it: `forgectl flow register release`.
-        let mut b = Database::new();
-        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
-        b.flows.insert("release".to_string(), flow("release"));
-        b.remediation_attempts.insert("auth".to_string(), 2);
-        write(&path, &b, &mut b_baseline).expect("B's registration saves");
-
-        // A now changes something else entirely.
-        a.sandbox.image = "ubuntu:24.04".to_string();
-        write(&path, &a, &mut a_baseline).expect("A's unrelated save must not fail");
-
-        let mut back = Database::new();
-        hydrate(&path, &mut back).expect("the sidecars must reload");
-        assert!(
-            back.flows.contains_key("release"),
-            "the flow B registered must survive A's save of something unrelated"
-        );
-        assert!(back.flows.contains_key("triage"), "and so must the old one");
-        assert_eq!(
-            back.remediation_attempts.get("auth"),
-            Some(&2),
-            "so must every other collection B touched"
-        );
-        assert_eq!(
-            back.sandbox.image, "ubuntu:24.04",
-            "and A's own work must land"
-        );
-
-        cleanup(&path);
-    }
-
-    /// Two processes each recording a selection keep both records.
-    ///
-    /// `select_history` is a log, so "ours or theirs" is the wrong question
-    /// for it: two agents being handed work at the same moment is the
-    /// expected case, and dropping one of the records makes `is_spinning`
-    /// under-count exactly when two agents are churning on one feature.
-    #[test]
-    fn two_processes_selecting_at_once_keep_both_records() {
-        let path = store("forgectl-plan-sidecar-select-log");
-
-        let mut seed = Database::new();
-        seed.select_history.push(selection("already-picked"));
-        write(&path, &seed, &mut Baseline::default()).unwrap();
-
-        let mut a = Database::new();
-        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
-        let mut b = Database::new();
-        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
-
-        b.select_history.push(selection("b-picked"));
-        write(&path, &b, &mut b_baseline).unwrap();
-        a.select_history.push(selection("a-picked"));
-        write(&path, &a, &mut a_baseline).unwrap();
-
-        let mut back = Database::new();
-        hydrate(&path, &mut back).expect("the sidecars must reload");
-        let picked: Vec<&str> = back
-            .select_history
-            .iter()
-            .map(|record| record.feature_id.as_str())
-            .collect();
-        assert_eq!(
-            picked,
-            vec!["already-picked", "b-picked", "a-picked"],
-            "both selections must survive, in the order they were recorded"
-        );
-
-        cleanup(&path);
-    }
-
-    /// The two halves of the merge that are not about somebody else's entry:
-    /// what this process removed stays removed, and where both processes
-    /// changed the *same* entry the last writer wins.
-    ///
-    /// Neither is a regression — the wholesale rewrite got both right for free
-    /// — and that is exactly why they are pinned here. The unit of the merge
-    /// is one *entry*, not one field: two processes that both changed feature
-    /// `auth`'s derived record are in genuine conflict and the last one to
-    /// write is the one whose record stands, whole. Removal is the case a
-    /// merge is most likely to get wrong by unioning the two sides, and it is
-    /// the case that matters most: giving up a claim — `release-claim`, or
-    /// `merge-feature` releasing on the way through — nulls both claim fields,
-    /// and on a feature the claim was the only derived fact about,
-    /// `from_database` then drops the whole entry rather than writing a block
-    /// of nulls. A merge that resurrected it would hand one feature to two
-    /// agents. Last-writer-wins on a contended entry is the documented limit
-    /// of what this shape can offer, and the store's write lock does not lift
-    /// it: being advisory, it excludes forgectl processes from this window and
-    /// leaves everything else — a human's editor, an older `forgectl` — inside
-    /// it.
-    #[test]
-    fn a_removal_survives_the_merge_and_a_contended_entry_is_last_writer_wins() {
-        let path = store("forgectl-plan-sidecar-merge-edges");
-
-        let mut seed = Database::new();
-        seed.flows.insert("triage".to_string(), flow("triage"));
-        seed.add_feature(feature("auth"));
-        seed.get_feature_mut("auth").unwrap().claimed_by = Some("agent-a".to_string());
-        write(&path, &seed, &mut Baseline::default()).unwrap();
-
-        let mut a = Database::new();
-        a.add_feature(feature("auth"));
-        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
-        let mut b = Database::new();
-        b.add_feature(feature("auth"));
-        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
-
-        // A drops the flow and releases the claim; B, which did neither,
-        // saves first.
-        a.flows.remove("triage");
-        a.get_feature_mut("auth").unwrap().claimed_by = None;
-        b.get_feature_mut("auth").unwrap().ci_checks_green = true;
-        write(&path, &b, &mut b_baseline).unwrap();
-        write(&path, &a, &mut a_baseline).unwrap();
-
-        let mut back = Database::new();
-        back.add_feature(feature("auth"));
-        hydrate(&path, &mut back).expect("the sidecars must reload");
-        assert!(
-            !back.flows.contains_key("triage"),
-            "a flow this process removed must not come back out of the merge"
-        );
-        assert_eq!(
-            back.features["auth"].claimed_by, None,
-            "and neither must a claim it released"
-        );
-        assert!(
-            !back.features["auth"].ci_checks_green,
-            "the entry is the unit: A changed auth's record too, so A's record is what \
-             lands and B's CI result on that one feature is lost. That is the \
-             last-writer-wins limit, and pinning it here is the point — a merge that \
-             tried to be cleverer, field by field, would have to decide whether a false \
-             ci_checks_green is a value or an absence, and it cannot"
-        );
-
-        cleanup(&path);
-    }
-
-    /// Saving twice from one process must not turn our own first write into a
-    /// change we then re-apply over everybody else's.
-    ///
-    /// The baseline a write adopts is *our projection*, not the merged file:
-    /// if it adopted the merge, then every entry another process owns would
-    /// read as one of ours on the next save and we would write our stale
-    /// snapshot of it back — the original bug, one save later. `run_flow_auto`
-    /// saves after every step, so "twice from one process" is the norm.
-    #[test]
-    fn a_second_save_from_one_process_still_leaves_other_entries_alone() {
-        let path = store("forgectl-plan-sidecar-second-save");
-
-        let mut seed = Database::new();
-        seed.add_feature(feature("auth"));
-        write(&path, &seed, &mut Baseline::default()).unwrap();
-
-        let mut a = Database::new();
-        a.add_feature(feature("auth"));
-        a.add_feature(feature("storage"));
-        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
-
-        a.get_feature_mut("storage").unwrap().branch_sha = Some("first".to_string());
-        write(&path, &a, &mut a_baseline).unwrap();
-
-        // Somebody else claims auth in between A's two saves.
-        let mut b = Database::new();
-        b.add_feature(feature("auth"));
-        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
-        b.get_feature_mut("auth").unwrap().claimed_by = Some("agent-b".to_string());
-        write(&path, &b, &mut b_baseline).unwrap();
-
-        a.get_feature_mut("storage").unwrap().branch_sha = Some("second".to_string());
-        write(&path, &a, &mut a_baseline).unwrap();
-
-        let mut back = Database::new();
-        back.add_feature(feature("auth"));
-        back.add_feature(feature("storage"));
-        hydrate(&path, &mut back).expect("the sidecars must reload");
-        assert_eq!(
-            back.features["auth"].claimed_by.as_deref(),
-            Some("agent-b"),
-            "A's second save must still leave an entry it never touched alone"
-        );
-        assert_eq!(
-            back.features["storage"].branch_sha.as_deref(),
-            Some("second")
-        );
-
-        cleanup(&path);
-    }
+pub(super) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
