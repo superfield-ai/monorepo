@@ -72,19 +72,15 @@ export function dedupeCiFailures(runs: Array<{ id: string; output: string }>) {
   );
 }
 
-export const CLAIM_LEASE_SECS = 14_400; // 4 hours
-
 export type ClaimStateKind = "unclaimed" | "held" | "expired" | "released";
 
-export interface FeatureClaimInput {
+export interface ExportedClaimInput {
+  claim_state?: ClaimStateKind;
+  claim_reclaimable?: boolean;
   claimed_by?: string | null;
-  claimed?: string | null;
-  claimed_at?: number | null;
-  claimedAt?: number | null;
-  status?: string;
-  archived_at?: number | null;
-  archivedAt?: number | null;
-  archived?: boolean;
+  lease_elapsed?: number | null;
+  lease_remaining?: number | null;
+  lease_expired_ago?: number | null;
 }
 
 export interface ClaimStateResult {
@@ -98,47 +94,21 @@ export interface ClaimStateResult {
   secsAgo?: number;       // only when expired
 }
 
-/**
- * Calculates whether a feature's claim is actively held, expired, released, or unclaimed.
- * A claim lease is 4 hours (14400s).
- */
-export function getClaimState(
-  f: FeatureClaimInput,
-  nowSecs: number = Date.now() / 1000,
-): ClaimStateResult {
-  const holder = f.claimed ?? f.claimed_by ?? null;
-  if (!holder) {
-    return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
+/** Read forgectl's verdict without copying the lease rules into the client. */
+export function claimFromExport(f: ExportedClaimInput): ClaimStateResult {
+  const kind = f.claim_state;
+  if (!kind || !["unclaimed", "held", "expired", "released"].includes(kind)) {
+    throw new Error("forgectl export feature is missing a valid claim_state");
   }
-
-  const isDone = f.status === "Merged" || f.status === "Wontfix" || Boolean(f.archived || f.archivedAt || f.archived_at);
-  if (isDone) {
-    return { kind: "released", holder, held: false, expired: false, reclaimable: true };
-  }
-
-  const claimedAt = f.claimedAt ?? f.claimed_at ?? 0;
-  const age = Math.max(0, Math.floor(nowSecs - claimedAt));
-
-  if (age < CLAIM_LEASE_SECS) {
-    return {
-      kind: "held",
-      holder,
-      held: true,
-      expired: false,
-      reclaimable: false,
-      secsHeld: age,
-      secsRemaining: Math.max(0, CLAIM_LEASE_SECS - age),
-    };
-  }
-
   return {
-    kind: "expired",
-    holder,
-    held: false,
-    expired: true,
-    reclaimable: true,
-    secsHeld: age,
-    secsAgo: age - CLAIM_LEASE_SECS,
+    kind,
+    holder: f.claimed_by ?? null,
+    held: kind === "held",
+    expired: kind === "expired",
+    reclaimable: f.claim_reclaimable ?? kind !== "held",
+    secsHeld: f.lease_elapsed ?? undefined,
+    secsRemaining: f.lease_remaining ?? undefined,
+    secsAgo: f.lease_expired_ago ?? undefined,
   };
 }
 
@@ -155,4 +125,3 @@ export function formatDuration(secs: number | undefined | null): string {
   const remM = m % 60;
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
-

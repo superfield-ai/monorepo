@@ -77,6 +77,12 @@ and pick order — that is the tool's own judgement about what may be worked on
 next, so the dashboard reports it rather than re-deriving it from the export
 and risking a second, disagreeing answer.
 
+Claim state is also a forgectl verdict, not client-side lease arithmetic.
+Every exported feature carries `claim_state`, `claim_reclaimable`, and the
+applicable elapsed or remaining seconds; the envelope carries `taken_at` and
+`lease_length`. Its `active` discriminator separates the records forgectl
+currently reads from the archived history the backup intentionally retains.
+
 Every `POLL_MS` (default 5s) the server re-runs both, hashes the result with the
 timestamp excluded, and pushes only when the plan actually changed.
 

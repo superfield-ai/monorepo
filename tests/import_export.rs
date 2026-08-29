@@ -36,6 +36,60 @@ fn export_then_import_round_trips_a_feature_and_group() {
 }
 
 #[test]
+fn export_command_carries_claim_verdicts_and_active_membership() {
+    let path = import_test_path("claim-surface");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut held = make_feature("held");
+    held.claimed_by = Some("live-agent".to_string());
+    held.claimed_at = Some(now - 60);
+    let mut expired = make_feature("expired");
+    expired.claimed_by = Some("old-agent".to_string());
+    expired.claimed_at = Some(now - ClaimState::lease_secs() - 60);
+    let mut archived = make_feature("archived");
+    archived.status = FeatureStatus::Wontfix;
+    archived.claimed_by = Some("done-agent".to_string());
+    archived.claimed_at = Some(now - 60);
+
+    let mut db = Database::new();
+    db.add_feature(held);
+    db.add_feature(expired);
+    db.add_feature(archived);
+    db.add_feature(make_feature("unclaimed"));
+    db.save(&path).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .args(["--db", path.to_str().unwrap(), "export"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let export: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let features = &export["db"]["features"];
+
+    assert_eq!(export["schema_version"], SCHEMA_VERSION);
+    assert!(export["taken_at"].as_u64().is_some());
+    assert_eq!(export["lease_length"], ClaimState::lease_secs());
+    assert_eq!(features["held"]["claim_state"], "held");
+    assert_eq!(features["held"]["claim_reclaimable"], false);
+    assert!(features["held"]["lease_remaining"].as_u64().is_some());
+    assert_eq!(features["expired"]["claim_state"], "expired");
+    assert_eq!(features["expired"]["claim_reclaimable"], true);
+    assert!(features["expired"]["lease_expired_ago"].as_u64().is_some());
+    assert_eq!(features["archived"]["claim_state"], "released");
+    assert_eq!(features["archived"]["active"], false);
+    assert_eq!(features["unclaimed"]["claim_state"], "unclaimed");
+    assert_eq!(features["unclaimed"]["active"], true);
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 
 fn import_refuses_an_existing_file_without_force() {
     let path = import_test_path("existing");

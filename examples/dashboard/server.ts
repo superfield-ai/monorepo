@@ -11,7 +11,7 @@
 
 import { resolve, join, basename } from "node:path";
 import { existsSync } from "node:fs";
-import { parseTestTotals, dedupeCiFailures, getClaimState, CLAIM_LEASE_SECS } from "./ci.ts";
+import { parseTestTotals, dedupeCiFailures, claimFromExport } from "./ci.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const PUBLIC_DIR = join(import.meta.dir, "public");
@@ -191,13 +191,10 @@ async function snapshot() {
 
   const readyRank = new Map(plan.ready.map((r, i) => [r.id, i]));
   const bumped = new Set(plan.ready.filter((r) => r.bumped).map((r) => r.id));
+  const takenAt = parsed.taken_at ?? null;
+  const leaseLength = parsed.lease_length ?? null;
 
   const groupOf: Record<string, string> = {};
-  // Archived means filed under archive/YYYY/MM with an outcome. Export maps
-  // file `completed_at` → `archived_at` on the model, so check both keys and
-  // also `outcome` for forward-compat with a shape that emits it directly.
-  const isArchivedFeature = (f: any) =>
-    Boolean((f.archived_at ?? f.completed_at ?? f.outcome) && DONE.has(f.status));
   const groups = Object.entries(db.groups).map(([id, g]: [string, any]) => {
     // Export today: [{Feature: "id"}]. File shape: [{kind:"feature",id:"…"}].
     // Accept both so a future export switch doesn't silently empty every group.
@@ -222,7 +219,7 @@ async function snapshot() {
       kids,
       done,
       n: kids.length,
-      archived: Boolean(g.archived_at ?? g.completed_at ?? g.outcome),
+      archived: g.active === false,
       archivedAt: g.archived_at ?? g.completed_at ?? null,
     };
   });
@@ -260,13 +257,10 @@ async function snapshot() {
       executed: f.ci_tests_executed ?? f.ciTestsExecuted ?? 0,
       ...totals,
     };
-    const isArchived = isArchivedFeature(f);
-    const claim = getClaimState({
-      claimed_by: f.claimed_by ?? f.claimedBy ?? null,
-      claimed_at: f.claimed_at ?? f.claimedAt ?? null,
-      status: f.status,
-      archived_at: f.archived_at ?? f.completed_at ?? null,
-    });
+    // forgectl owns claim interpretation. A missing claim_state is an
+    // incompatible export, not permission for this client to invent a second
+    // lease implementation and silently disagree again.
+    const claim = claimFromExport(f);
     features[id] = {
       ci,
       id,
@@ -280,7 +274,7 @@ async function snapshot() {
       claimed: f.claimed_by ?? f.claimedBy ?? null,
       claimedAt: f.claimed_at ?? f.claimedAt ?? null,
       claim,
-      archived: isArchived,
+      archived: f.active === false,
       archivedAt: f.archived_at ?? f.completed_at ?? null,
       mergeCommit: f.merge_commit ?? f.mergeCommit ?? null,
       criteria: f.acceptance_criteria ?? f.criteria ?? [],
@@ -365,6 +359,8 @@ async function snapshot() {
     ciSummary,
     ciFailures,
     doneUnknownTime: unknownDone,
+    takenAt,
+    leaseLength,
   };
 }
 

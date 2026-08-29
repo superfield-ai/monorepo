@@ -12,40 +12,9 @@ const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const DONE = (s) => s === "Merged" || s === "Wontfix";
 const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
 
-const CLAIM_LEASE_SECS = 14400; // 4 hours
-
-function getClaimState(f, nowSecs = Date.now() / 1000) {
+function getClaimState(f) {
   if (!f) return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
-  const holder = f.claimed ?? f.claimed_by ?? null;
-  if (!holder) {
-    return { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
-  }
-  const isDone = DONE(f.status) || Boolean(f.archived || f.archivedAt || f.archived_at);
-  if (isDone) {
-    return { kind: "released", holder, held: false, expired: false, reclaimable: true };
-  }
-  const claimedAt = f.claimedAt ?? f.claimed_at ?? 0;
-  const age = Math.max(0, Math.floor(nowSecs - claimedAt));
-  if (age < CLAIM_LEASE_SECS) {
-    return {
-      kind: "held",
-      holder,
-      held: true,
-      expired: false,
-      reclaimable: false,
-      secsHeld: age,
-      secsRemaining: Math.max(0, CLAIM_LEASE_SECS - age),
-    };
-  }
-  return {
-    kind: "expired",
-    holder,
-    held: false,
-    expired: true,
-    reclaimable: true,
-    secsHeld: age,
-    secsAgo: age - CLAIM_LEASE_SECS,
-  };
+  return f.claim ?? { kind: "unclaimed", holder: null, held: false, expired: false, reclaimable: true };
 }
 
 function formatDuration(secs) {
@@ -314,7 +283,7 @@ function paintDetail() {
     }
     ${
       claim.expired
-        ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code>${esc(claim.holder)}</code>, but its 4-hour lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
+        ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code>${esc(claim.holder)}</code>, but its lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
         : ""
     }
     <div class="dsec"><h4>Touchpoints</h4><div class="note-body">${codes(f.touch)}</div></div>
@@ -726,7 +695,7 @@ function featureRow(d, id) {
 
   let claimPill = "";
   if (claim.held) {
-    claimPill = `<span class="pill st-prog" title="Held by ${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left of 4h lease">${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left</span>`;
+    claimPill = `<span class="pill st-prog" title="Held by ${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left">${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left</span>`;
   } else if (claim.expired) {
     claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)" title="Claim by ${esc(claim.holder)} expired ${formatDuration(claim.secsAgo)} ago — reclaimable">reclaimable (${esc(claim.holder)})</span>`;
   }
