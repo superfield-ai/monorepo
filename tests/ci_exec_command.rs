@@ -277,7 +277,7 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     let node = Node::new("json");
     let head = node.head();
     let out = node.ci_exec(
-        "name: ci\nsteps:\n  - id: gates\n    run: pwd\n",
+        "name: release\nsteps:\n  - id: gates\n    run: pwd\n",
         &[
             "--sha", &head, "--step", "-", "--json", "--image", TEST_IMAGE,
         ],
@@ -291,6 +291,20 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     assert_eq!(report["step"], serde_json::json!("gates"));
     assert_eq!(report["exit_code"], serde_json::json!(0));
     assert_eq!(report["cleaned_up"], serde_json::json!(true));
+    assert!(report["cost"]["wall_time_ms"].as_u64().is_some());
+    for field in [
+        "cpu_time_usec",
+        "average_cpu_millicores",
+        "peak_memory_bytes",
+        "disk_bytes",
+    ] {
+        assert!(
+            report["cost"].get(field).is_some(),
+            "missing {}: {}",
+            field,
+            report
+        );
+    }
 
     // Where it ran: a throwaway worktree under --work-root, which is neither
     // the repository nor anywhere the caller was standing.
@@ -320,6 +334,8 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
     let log = report["log"].as_str().expect("a log path");
     let text = std::fs::read_to_string(log).expect("the log the report names exists");
     assert!(text.contains("\"kind\":\"run_end\""), "{}", text);
+    assert!(text.contains("\"kind\":\"ci_cost\""), "{}", text);
+    assert!(text.contains("\"workflow\":\"release\""), "{}", text);
     node.assert_no_plan_store();
     assert_never_looked_for_a_plan(&out);
 }

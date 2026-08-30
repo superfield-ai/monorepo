@@ -1000,6 +1000,14 @@ pub enum Commands {
 /// and nothing else prints it.
 #[derive(Subcommand, Debug)]
 pub enum CiCommands {
+    /// Estimate the retained cost of a step for each workflow/image
+    /// configuration observed on this node.
+    Cost {
+        step: String,
+        /// Emit the estimates as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Search every CI log partition for a substring, oldest run first.
     ///
     /// A substring, not a regular expression: what this adds over `grep -r`

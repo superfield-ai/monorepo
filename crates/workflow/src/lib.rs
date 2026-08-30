@@ -178,8 +178,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // (`docs/technical/universal-isolation.md`) — a host without Docker, or
     // one with Docker but no image named anywhere, gets exactly this message
     // instead of a host-run gate recorded as if it were confined.
-    let image = db.effective_ci_image().to_string();
-    if image.is_empty() {
+    let image_spec = db.effective_ci_image().to_string();
+    if image_spec.is_empty() {
         return Err(
             "no CI image configured: set `sandbox.image` or `ci.image` in .forgectl.yaml (or \
              ~/.config/forgectl/config.yaml), so run-ci has an image to confine the CI command \
@@ -188,12 +188,18 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         );
     }
     forge_sandbox::refuse_without_docker()?;
+    let resolved_image = forge_sandbox::resolve_image(&image_spec)?;
     let sandbox = forge_core::SandboxConfig {
-        image,
+        image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
         docker_args: db.ci_docker_args().to_vec(),
         ..Default::default()
     };
+    let cost_workflow_hash = forge_ci::exec::cost_workflow_hash(
+        &forge_ci::exec::ci_command_step(&ci_command),
+        db.ci_env_names(),
+        db.ci_docker_args(),
+    )?;
 
     // Taken once, before anything runs, and never taken again: it is the
     // partition this whole run is filed under, so a run that crosses midnight
@@ -269,6 +275,24 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 "duration_secs": ended_at.saturating_sub(started_at),
                 "worktree": worktree,
             }),
+        ));
+        note(log.cost(
+            ended_at,
+            &forge_ci::log::CostSample {
+                format_version: forge_ci::log::COST_FORMAT_VERSION,
+                key: forge_ci::log::CostKey {
+                    workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+                    workflow_hash: cost_workflow_hash.clone(),
+                    step: "ci".to_string(),
+                    image: resolved_image.clone(),
+                },
+                conclusion: if ci.green {
+                    "success".to_string()
+                } else {
+                    "failure".to_string()
+                },
+                cost: ci.cost.clone(),
+            },
         ));
         log_note = match trouble.first() {
             Some(why) => format!(" log={}(incomplete: {})", log.path().display(), why),

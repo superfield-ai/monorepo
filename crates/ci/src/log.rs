@@ -36,6 +36,57 @@ use forge_core::config::Config;
 use forge_core::plan::schema;
 use forge_core::Database;
 
+/// The configuration identity a CI cost belongs to. Unlike a gate result it
+/// deliberately has no sha: the sample must survive the feature commit that
+/// first produced it. The workflow hash prevents changed commands from being
+/// blended under the same display name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct CostKey {
+    pub workflow: String,
+    pub workflow_hash: String,
+    pub step: String,
+    pub image: String,
+}
+
+pub const COST_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CostSample {
+    pub format_version: u32,
+    pub key: CostKey,
+    pub conclusion: String,
+    pub cost: crate::exec::RunCost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MetricEstimate {
+    pub samples: usize,
+    pub median: u64,
+    pub p90: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CostEstimate {
+    pub key: CostKey,
+    pub runs: usize,
+    pub wall_time_ms: Option<MetricEstimate>,
+    pub cpu_time_usec: Option<MetricEstimate>,
+    pub average_cpu_millicores: Option<MetricEstimate>,
+    /// Successful identical steps completed per CPU-hour, multiplied by 1000
+    /// to retain three decimal places without floating-point persistence.
+    pub milli_steps_per_cpu_hour: Option<MetricEstimate>,
+    pub peak_memory_bytes: Option<MetricEstimate>,
+    pub worktree_disk_bytes: Option<MetricEstimate>,
+    pub container_disk_bytes: Option<MetricEstimate>,
+    pub disk_bytes: Option<MetricEstimate>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CostReport {
+    pub estimates: Vec<CostEstimate>,
+    pub unreadable: Vec<String>,
+}
+
 /// A UTC day, the way a partition names one: year, month, day-of-month.
 pub type Day = (i64, u32, u32);
 
@@ -323,6 +374,15 @@ impl RunLog {
     /// handed it is worse than one with an oddly shaped record in it.
     pub fn event(&self, kind: &str, at: u64, fields: serde_json::Value) -> Result<(), String> {
         self.append(&[self.record(kind, at, fields)])
+    }
+
+    /// Write one self-contained cost fact beside the run's verdict. Keeping
+    /// the full key on this line means aggregation never has to join a
+    /// possibly truncated `run_start` from the same file.
+    pub fn cost(&self, at: u64, sample: &CostSample) -> Result<(), String> {
+        let fields = serde_json::to_value(sample)
+            .map_err(|e| format!("cannot serialize CI cost sample: {}", e))?;
+        self.event("ci_cost", at, fields)
     }
 
     /// Append one event per line of `text`.
@@ -1028,6 +1088,118 @@ fn read_log(file: &LogFile) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Aggregate every retained cost sample for `step`, grouped by the full
+/// configuration identity. Plain and compressed logs are read through the
+/// same path as [`grep`], so aging a sample never changes whether it counts.
+pub fn costs(root: &Path, step: &str) -> Result<CostReport, String> {
+    let mut report = CostReport::default();
+    let mut grouped: BTreeMap<CostKey, Vec<CostSample>> = BTreeMap::new();
+    for partition in partitions(root)? {
+        let (files, _) = partition_contents(&partition.dir)?;
+        for file in files {
+            let text = match read_log(&file) {
+                Ok(text) => text,
+                Err(why) => {
+                    report.unreadable.push(why);
+                    continue;
+                }
+            };
+            for (line_index, raw) in text.lines().enumerate() {
+                let value = match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(value) => value,
+                    Err(why) if raw.contains("\"kind\":\"ci_cost\"") => {
+                        report.unreadable.push(format!(
+                            "cannot read CI cost at {}:{}: {}",
+                            file.path.display(),
+                            line_index + 1,
+                            why
+                        ));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                if value.get("kind").and_then(|v| v.as_str()) != Some("ci_cost") {
+                    continue;
+                }
+                let sample = match serde_json::from_value::<CostSample>(value) {
+                    Ok(sample) => sample,
+                    Err(why) => {
+                        report.unreadable.push(format!(
+                            "cannot read CI cost at {}:{}: {}",
+                            file.path.display(),
+                            line_index + 1,
+                            why
+                        ));
+                        continue;
+                    }
+                };
+                if sample.format_version != COST_FORMAT_VERSION {
+                    report.unreadable.push(format!(
+                        "cannot read CI cost at {}:{}: format version {} is not supported by this build (supports {})",
+                        file.path.display(),
+                        line_index + 1,
+                        sample.format_version,
+                        COST_FORMAT_VERSION
+                    ));
+                    continue;
+                }
+                if sample.key.step == step {
+                    grouped.entry(sample.key.clone()).or_default().push(sample);
+                }
+            }
+        }
+    }
+
+    report.estimates = grouped
+        .into_iter()
+        .map(|(key, samples)| estimate(key, &samples))
+        .collect();
+    Ok(report)
+}
+
+fn metric(values: impl IntoIterator<Item = Option<u64>>) -> Option<MetricEstimate> {
+    let mut values: Vec<u64> = values.into_iter().flatten().collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let len = values.len();
+    let median = if len % 2 == 1 {
+        values[len / 2]
+    } else {
+        let sum = values[len / 2 - 1] as u128 + values[len / 2] as u128;
+        u64::try_from(sum / 2).unwrap_or(u64::MAX)
+    };
+    let rank = (9 * len).div_ceil(10).max(1);
+    Some(MetricEstimate {
+        samples: len,
+        median,
+        p90: values[rank - 1],
+    })
+}
+
+fn estimate(key: CostKey, samples: &[CostSample]) -> CostEstimate {
+    let successful_efficiency = samples.iter().map(|sample| {
+        (sample.conclusion == "success")
+            .then_some(sample.cost.cpu_time_usec)
+            .flatten()
+            .filter(|cpu| *cpu > 0)
+            .map(|cpu| 3_600_000_000_000_u64 / cpu)
+    });
+    CostEstimate {
+        key,
+        runs: samples.len(),
+        wall_time_ms: metric(samples.iter().map(|s| s.cost.wall_time_ms)),
+        cpu_time_usec: metric(samples.iter().map(|s| s.cost.cpu_time_usec)),
+        average_cpu_millicores: metric(samples.iter().map(|s| s.cost.average_cpu_millicores)),
+        milli_steps_per_cpu_hour: metric(successful_efficiency),
+        peak_memory_bytes: metric(samples.iter().map(|s| s.cost.peak_memory_bytes)),
+        worktree_disk_bytes: metric(samples.iter().map(|s| s.cost.worktree_disk_bytes)),
+        container_disk_bytes: metric(samples.iter().map(|s| s.cost.container_disk_bytes)),
+        disk_bytes: metric(samples.iter().map(|s| s.cost.disk_bytes)),
+    }
 }
 
 /// Replace one log with its gzip, in place.

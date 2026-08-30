@@ -110,6 +110,94 @@ fn seed_logs(root: &Path, store: &Path) -> (PathBuf, Seeded, Seeded) {
     (log_root, older, newer)
 }
 
+fn seed_cost(root: &Path, store: &Path, at: u64, wall: u64, cpu: u64) {
+    let stem = store
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_suffix(".plan")
+        .unwrap();
+    let log_root = root
+        .join("state")
+        .join("forgectl")
+        .join(stem)
+        .join("logs")
+        .join("ci");
+    let log = forge_ci::log::RunLog::open(&log_root, "cost", at).unwrap();
+    log.cost(
+        at,
+        &forge_ci::log::CostSample {
+            format_version: forge_ci::log::COST_FORMAT_VERSION,
+            key: forge_ci::log::CostKey {
+                workflow: "ci".to_string(),
+                workflow_hash: "abc123".to_string(),
+                step: "test".to_string(),
+                image: "alpine:3".to_string(),
+            },
+            conclusion: "success".to_string(),
+            cost: forge_ci::exec::RunCost {
+                wall_time_ms: Some(wall),
+                cpu_time_usec: Some(cpu),
+                average_cpu_millicores: Some(cpu / wall),
+                peak_memory_bytes: Some(64 * 1024 * 1024),
+                worktree_disk_bytes: Some(4096),
+                container_disk_bytes: Some(2048),
+                disk_bytes: Some(6144),
+            },
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn ci_cost_reports_retained_percentiles_and_no_data() {
+    let root = scratch("cost");
+    let store = root.join("proj.plan");
+    seed_store(&root, &store);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    seed_cost(&root, &store, now - 1, 100, 50_000);
+    seed_cost(&root, &store, now, 300, 120_000);
+
+    let out = forgectl(&root, &store, &["ci", "cost", "test"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(
+        text.contains("workflow=ci hash=abc123 image=alpine:3 runs=2"),
+        "{}",
+        text
+    );
+    assert!(
+        text.contains("wall: median=200ms p90=300ms samples=2"),
+        "{}",
+        text
+    );
+    assert!(
+        text.contains("cpu demand: median=450m p90=500m samples=2"),
+        "{}",
+        text
+    );
+    assert!(text.contains("steps/cpu-hour"), "{}", text);
+
+    let none = forgectl(&root, &store, &["ci", "cost", "unseen"]);
+    assert_eq!(code(&none), 0);
+    assert!(stdout(&none).contains("ci cost unseen: no data"));
+
+    let json = forgectl(&root, &store, &["ci", "cost", "test", "--json"]);
+    assert_eq!(code(&json), 0);
+    let value: serde_json::Value = serde_json::from_str(stdout(&json).trim()).unwrap();
+    assert_eq!(value["estimates"][0]["runs"], serde_json::json!(2));
+    assert_eq!(
+        value["estimates"][0]["wall_time_ms"]["median"],
+        serde_json::json!(200)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The `<YYYY>/<MM>/<DD>` directory a seeded run went into.
 fn partition_of(log_root: &Path, seeded: &Seeded) -> PathBuf {
     let (year, month, day) = forge_ci::log::run_day(&seeded.run_id).unwrap();

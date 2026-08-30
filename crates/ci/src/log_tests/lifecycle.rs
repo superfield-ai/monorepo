@@ -114,6 +114,136 @@
         log.run_id().to_string()
     }
 
+    fn cost_sample(image: &str, wall: u64, cpu: u64, memory: Option<u64>) -> CostSample {
+        CostSample {
+            format_version: COST_FORMAT_VERSION,
+            key: CostKey {
+                workflow: "ci".to_string(),
+                workflow_hash: "hash-a".to_string(),
+                step: "test".to_string(),
+                image: image.to_string(),
+            },
+            conclusion: "success".to_string(),
+            cost: crate::exec::RunCost {
+                wall_time_ms: Some(wall),
+                cpu_time_usec: Some(cpu),
+                average_cpu_millicores: Some(cpu / wall),
+                peak_memory_bytes: memory,
+                worktree_disk_bytes: Some(4096),
+                container_disk_bytes: Some(2048),
+                disk_bytes: Some(6144),
+            },
+        }
+    }
+
+    #[test]
+    fn retained_costs_aggregate_by_configuration_and_keep_unknown_out_of_percentiles() {
+        let state = scratch("costs");
+        let db = db_at(&state, 0, 30, false);
+        let root = log_root(db.config());
+        let first = RunLog::open(&root, "a", AUG_23 - 10).unwrap();
+        first
+            .cost(
+                AUG_23 - 9,
+                &cost_sample("alpine:3", 100, 50_000, Some(1000)),
+            )
+            .unwrap();
+        let second = RunLog::open(&root, "b", AUG_23).unwrap();
+        second
+            .cost(AUG_23 + 1, &cost_sample("alpine:3", 300, 120_000, None))
+            .unwrap();
+        second
+            .cost(
+                AUG_23 + 2,
+                &cost_sample("debian:stable", 900, 450_000, Some(2000)),
+            )
+            .unwrap();
+
+        let report = costs(&root, "test").unwrap();
+        assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
+        assert_eq!(report.estimates.len(), 2, "{:?}", report.estimates);
+        let alpine = report
+            .estimates
+            .iter()
+            .find(|estimate| estimate.key.image == "alpine:3")
+            .unwrap();
+        assert_eq!(alpine.runs, 2);
+        assert_eq!(
+            alpine.wall_time_ms,
+            Some(MetricEstimate {
+                samples: 2,
+                median: 200,
+                p90: 300,
+            })
+        );
+        assert_eq!(alpine.peak_memory_bytes.as_ref().unwrap().samples, 1);
+        assert_eq!(alpine.peak_memory_bytes.as_ref().unwrap().median, 1000);
+        assert_eq!(alpine.average_cpu_millicores.as_ref().unwrap().median, 450);
+        assert_eq!(
+            alpine
+                .milli_steps_per_cpu_hour
+                .as_ref()
+                .unwrap()
+                .samples,
+            2
+        );
+        assert!(costs(&root, "unseen").unwrap().estimates.is_empty());
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn cost_estimates_read_plain_and_compressed_retained_runs() {
+        let state = scratch("costs-compressed");
+        let db = db_at(&state, 0, 3, true);
+        let root = log_root(db.config());
+        let old_at = AUG_23 - 9 * SECONDS_PER_DAY;
+        RunLog::open(&root, "old", old_at)
+            .unwrap()
+            .cost(
+                old_at,
+                &cost_sample("alpine:3", 100, 50_000, Some(1000)),
+            )
+            .unwrap();
+        RunLog::open(&root, "new", AUG_23)
+            .unwrap()
+            .cost(
+                AUG_23,
+                &cost_sample("alpine:3", 300, 120_000, Some(2000)),
+            )
+            .unwrap();
+
+        let pruned = prune(&root, &db, AUG_23, false).unwrap();
+        assert_eq!(pruned.compressed.len(), 1);
+        let report = costs(&root, "test").unwrap();
+        assert!(report.unreadable.is_empty());
+        assert_eq!(report.estimates.len(), 1);
+        assert_eq!(report.estimates[0].runs, 2);
+        assert_eq!(report.estimates[0].wall_time_ms.as_ref().unwrap().median, 200);
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn unsupported_cost_records_are_not_reported_as_clean_no_data() {
+        let state = scratch("costs-newer");
+        let db = db_at(&state, 0, 30, false);
+        let root = log_root(db.config());
+        let log = RunLog::open(&root, "future", AUG_23).unwrap();
+        let mut sample = cost_sample("alpine:3", 100, 50_000, Some(1000));
+        sample.format_version = COST_FORMAT_VERSION + 1;
+        log.event("ci_cost", AUG_23, serde_json::to_value(sample).unwrap())
+            .unwrap();
+
+        let report = costs(&root, "test").unwrap();
+        assert!(report.estimates.is_empty());
+        assert_eq!(report.unreadable.len(), 1);
+        assert!(report.unreadable[0].contains("format version"));
+        assert!(report.unreadable[0].contains(log.path().to_str().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     #[test]
     fn a_run_writes_into_the_partition_for_its_start_date() {
         let state = scratch("start-date");

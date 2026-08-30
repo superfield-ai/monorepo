@@ -224,6 +224,8 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
         let exec_request = crate::exec::CiExec {
             repo: req.repo,
             sha: &job.sha,
+            workflow: &job.workflow,
+            workflow_hash: &job.workflow_hash,
             step: &job.step,
             image: job.image.as_deref(),
             log_root: req.log_root,

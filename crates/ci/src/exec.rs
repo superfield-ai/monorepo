@@ -37,6 +37,7 @@
 //! exist before the container that mounts it.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
@@ -75,6 +76,29 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// What running a step's commands produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunCost {
+    /// Monotonic elapsed time for the whole step. `None` means the step never
+    /// started; completed runs always carry a value, including failed runs.
+    pub wall_time_ms: Option<u64>,
+    /// CPU consumed by the step's command containers, summed across them.
+    pub cpu_time_usec: Option<u64>,
+    /// Average simultaneous CPU occupancy in millicores (`cpu / wall`) on the
+    /// node that observed this run. It is a local packing signal, not a claim
+    /// that logical cores on heterogeneous processors have equal throughput.
+    pub average_cpu_millicores: Option<u64>,
+    /// Greatest cgroup memory peak observed across the command containers.
+    pub peak_memory_bytes: Option<u64>,
+    /// Allocated bytes added to the bind-mounted worktree.
+    pub worktree_disk_bytes: Option<u64>,
+    /// Writable-layer bytes added across the command containers.
+    pub container_disk_bytes: Option<u64>,
+    /// Total disk left by the run. For a confined run this is only known when
+    /// both components above are known; an unconfined run has no container
+    /// layer, so its worktree reading is the total.
+    pub disk_bytes: Option<u64>,
+}
+
 pub struct RunOutput {
     pub success: bool,
     /// The exit status of the command that decided the outcome — the first
@@ -84,6 +108,7 @@ pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
     pub duration_secs: u64,
+    pub cost: RunCost,
     /// The command that failed, when one did. Named because a list step's
     /// exit code on its own does not say which of five commands produced it.
     pub failed_command: Option<String>,
@@ -103,6 +128,7 @@ impl RunOutput {
             "stdout": truncate_chars(&self.stdout, RUN_OUTPUT_LIMIT),
             "stderr": truncate_chars(&self.stderr, RUN_OUTPUT_LIMIT),
             "duration": self.duration_secs,
+            "cost": self.cost,
         });
         if let Some(command) = &self.failed_command {
             object["failed_command"] = serde_json::json!(command);
@@ -199,6 +225,25 @@ pub fn run_commands_env(
     let started = now_secs();
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let effective_dir = effective_workdir(dir);
+    let excluded_paths: Vec<PathBuf> = extra_env
+        .iter()
+        .filter(|(key, _)| key == crate::CI_REPORT_ENV)
+        .map(|(_, value)| PathBuf::from(value))
+        .collect();
+    let worktree_before = effective_dir
+        .as_deref()
+        .and_then(|path| allocated_size(path, &excluded_paths));
+    // Disk discovery is accounting overhead rather than time the CI slot was
+    // occupied by execution. Start after the baseline walk; finish_cost takes
+    // the endpoint before its matching final walk.
+    let monotonic_started = Instant::now();
+    let mut container_cost = ContainerCost {
+        cpu_time_usec: Some(0),
+        peak_memory_bytes: Some(0),
+        disk_bytes: Some(0),
+        cleaned_up: None,
+    };
 
     if commands.is_empty() {
         return RunOutput {
@@ -207,6 +252,7 @@ pub fn run_commands_env(
             stdout,
             stderr: "run step has no commands".to_string(),
             duration_secs: 0,
+            cost: RunCost::default(),
             failed_command: None,
         };
     }
@@ -216,38 +262,264 @@ pub fn run_commands_env(
         // container wrapper belongs.
         #[cfg(test)]
         spawned::note(command);
-        let result = match sandbox {
-            Some(cfg) => run_confined(cfg, dir, command, extra_env),
-            None => forge_git::run_in_env(
-                "sh",
-                &["-c", command],
-                dir.and_then(|d| d.to_str()),
-                extra_env,
+        let (result, command_cost) = match sandbox {
+            Some(cfg) => run_confined(cfg, effective_dir.as_deref(), command, extra_env),
+            None => (
+                forge_git::run_in_env(
+                    "sh",
+                    &["-c", command],
+                    effective_dir.as_deref().and_then(|d| d.to_str()),
+                    extra_env,
+                ),
+                ContainerCost::default(),
             ),
         };
+        container_cost.cpu_time_usec =
+            add_known(container_cost.cpu_time_usec, command_cost.cpu_time_usec);
+        container_cost.peak_memory_bytes = max_known(
+            container_cost.peak_memory_bytes,
+            command_cost.peak_memory_bytes,
+        );
+        container_cost.disk_bytes = add_known(container_cost.disk_bytes, command_cost.disk_bytes);
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
         if !result.exit_ok {
+            let cost = finish_cost(
+                monotonic_started,
+                effective_dir.as_deref(),
+                worktree_before,
+                &excluded_paths,
+                sandbox.is_some(),
+                &container_cost,
+            );
             return RunOutput {
                 success: false,
                 exit_code: result.code,
                 stdout,
                 stderr,
                 duration_secs: now_secs().saturating_sub(started),
+                cost,
                 failed_command: Some(command.clone()),
             };
         }
     }
 
+    let cost = finish_cost(
+        monotonic_started,
+        effective_dir.as_deref(),
+        worktree_before,
+        &excluded_paths,
+        sandbox.is_some(),
+        &container_cost,
+    );
     RunOutput {
         success: true,
         exit_code: Some(0),
         stdout,
         stderr,
         duration_secs: now_secs().saturating_sub(started),
+        cost,
         failed_command: None,
     }
 }
+
+fn effective_workdir(dir: Option<&Path>) -> Option<PathBuf> {
+    dir.map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+}
+
+fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
+    Some(total?.saturating_add(value?))
+}
+
+fn max_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
+    Some(total?.max(value?))
+}
+
+fn finish_cost(
+    started: Instant,
+    dir: Option<&Path>,
+    worktree_before: Option<u64>,
+    excluded_paths: &[PathBuf],
+    confined: bool,
+    container_cost: &ContainerCost,
+) -> RunCost {
+    let wall_time_ms = u64::try_from(started.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let worktree_disk_bytes = match (
+        worktree_before,
+        dir.and_then(|path| allocated_size(path, excluded_paths)),
+    ) {
+        (Some(before), Some(after)) => Some(after.saturating_sub(before)),
+        _ => None,
+    };
+    let disk_bytes = if confined {
+        match (worktree_disk_bytes, container_cost.disk_bytes) {
+            (Some(worktree), Some(container)) => Some(worktree.saturating_add(container)),
+            _ => None,
+        }
+    } else {
+        worktree_disk_bytes
+    };
+    let average_cpu_millicores = container_cost.cpu_time_usec.map(|cpu| cpu / wall_time_ms);
+    RunCost {
+        wall_time_ms: Some(wall_time_ms),
+        cpu_time_usec: confined.then_some(container_cost.cpu_time_usec).flatten(),
+        average_cpu_millicores: confined.then_some(average_cpu_millicores).flatten(),
+        peak_memory_bytes: confined
+            .then_some(container_cost.peak_memory_bytes)
+            .flatten(),
+        worktree_disk_bytes,
+        container_disk_bytes: confined.then_some(container_cost.disk_bytes).flatten(),
+        disk_bytes,
+    }
+}
+
+/// Allocated bytes below `path`, without following symlinks. This is the
+/// worktree half of disk-left-behind; cgroup accounting has no filesystem
+/// counter, and the bind mount is the only persistent filesystem a confined
+/// command can change.
+fn allocated_size(path: &Path, excluded_paths: &[PathBuf]) -> Option<u64> {
+    fn visit(path: &Path, excluded_paths: &[PathBuf], total: &mut u64) -> std::io::Result<()> {
+        if excluded_paths.iter().any(|excluded| excluded == path) {
+            return Ok(());
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            *total = total.saturating_add(metadata.blocks().saturating_mul(512));
+        }
+        #[cfg(not(unix))]
+        {
+            *total = total.saturating_add(metadata.len());
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                visit(&entry.path(), excluded_paths, total)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut total = 0_u64;
+    visit(path, excluded_paths, &mut total).ok()?;
+    Some(total)
+}
+
+#[derive(Debug, Default)]
+struct ContainerCost {
+    cpu_time_usec: Option<u64>,
+    peak_memory_bytes: Option<u64>,
+    disk_bytes: Option<u64>,
+    cleaned_up: Option<bool>,
+}
+
+fn unique_cost_path(dir: &Path, kind: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(
+        ".forgectl-cost-{}-{}-{}",
+        kind,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+const COST_CONTAINER_LABEL: &str = "forgectl.cost.run";
+
+fn container_ids(label_filter: &str, status: Option<&str>) -> Vec<String> {
+    let status_filter = status.map(|value| format!("status={}", value));
+    let mut args = vec!["ps", "-aq", "--filter", label_filter];
+    if let Some(filter) = status_filter.as_deref() {
+        args.extend(["--filter", filter]);
+    }
+    let listed = forge_git::run_in("docker", &args, None);
+    if !listed.exit_ok {
+        return Vec::new();
+    }
+    listed
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn remove_container(container_id: &str) -> Result<(), String> {
+    let removed = forge_git::run_in("docker", &["rm", "-f", container_id], None);
+    if removed.exit_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not remove retained CI container {}: {}",
+            container_id,
+            removed.stderr.trim()
+        ))
+    }
+}
+
+/// Reap stopped accounting containers left by an interrupted or failed
+/// earlier caller. Active containers are never touched because another CI
+/// slot may own them.
+fn sweep_stopped_cost_containers() {
+    for container_id in container_ids(&format!("label={}", COST_CONTAINER_LABEL), Some("exited")) {
+        let _ = remove_container(&container_id);
+    }
+}
+
+fn read_container_cost(path: &Path) -> ContainerCost {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return ContainerCost::default();
+    };
+    let field = |name: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{}=", name)))?
+            .parse()
+            .ok()
+    };
+    ContainerCost {
+        cpu_time_usec: field("cpu_usage_usec"),
+        peak_memory_bytes: field("peak_memory_bytes"),
+        disk_bytes: None,
+        cleaned_up: None,
+    }
+}
+
+const COST_WRAPPER: &str = r#"
+read_cpu_usec() {
+    if [ -r /sys/fs/cgroup/cpu.stat ]; then
+        while read key value rest; do
+            if [ "$key" = usage_usec ]; then printf '%s' "$value"; return; fi
+        done < /sys/fs/cgroup/cpu.stat
+    elif [ -r /sys/fs/cgroup/cpuacct/cpuacct.usage ]; then
+        value=$(cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null) || return
+        printf '%s' "$((value / 1000))"
+    elif [ -r /sys/fs/cgroup/cpu,cpuacct/cpuacct.usage ]; then
+        value=$(cat /sys/fs/cgroup/cpu,cpuacct/cpuacct.usage 2>/dev/null) || return
+        printf '%s' "$((value / 1000))"
+    fi
+}
+read_memory_peak() {
+    if [ -r /sys/fs/cgroup/memory.peak ]; then
+        cat /sys/fs/cgroup/memory.peak 2>/dev/null
+    elif [ -r /sys/fs/cgroup/memory/memory.max_usage_in_bytes ]; then
+        cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null
+    fi
+}
+sh -c "$1"
+status=$?
+cpu_usage=$(read_cpu_usec)
+peak_memory=$(read_memory_peak)
+{
+    printf 'cpu_usage_usec=%s\n' "$cpu_usage"
+    printf 'peak_memory_bytes=%s\n' "$peak_memory"
+} > "$2" 2>/dev/null
+exit "$status"
+"#;
 
 /// Run one `sh -c <command>` inside `cfg`'s container, mounting exactly `dir`
 /// (or the process's own working directory when `dir` is `None`) read-write
@@ -266,24 +538,41 @@ fn run_confined(
     dir: Option<&Path>,
     command: &str,
     extra_env: &[(String, String)],
-) -> forge_git::CmdResult {
+) -> (forge_git::CmdResult, ContainerCost) {
     let workdir = match dir
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
     {
         Some(w) => w,
         None => {
-            return forge_git::CmdResult {
-                exit_ok: false,
-                stdout: String::new(),
-                stderr: "cannot confine a command with no working directory to mount".to_string(),
-                code: None,
-            }
+            return (
+                forge_git::CmdResult {
+                    exit_ok: false,
+                    stdout: String::new(),
+                    stderr: "cannot confine a command with no working directory to mount"
+                        .to_string(),
+                    code: None,
+                },
+                ContainerCost::default(),
+            )
         }
     };
     let workdir_str = workdir.display().to_string();
     let volumes = vec![format!("{}:{}", workdir_str, workdir_str)];
-    let args = vec!["-c".to_string(), command.to_string()];
+    let report_path = unique_cost_path(&workdir, "report");
+    let _ = std::fs::remove_file(&report_path);
+    let token = report_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown");
+    let run_label = format!("{}={}", COST_CONTAINER_LABEL, token);
+    let args = vec![
+        "-c".to_string(),
+        COST_WRAPPER.to_string(),
+        "forgectl-cost".to_string(),
+        command.to_string(),
+        report_path.display().to_string(),
+    ];
     let cfg = if extra_env.is_empty() {
         std::borrow::Cow::Borrowed(cfg)
     } else {
@@ -294,10 +583,40 @@ fn run_confined(
         }
         std::borrow::Cow::Owned(with_env)
     };
-    match forge_sandbox::confine(&cfg, &workdir, &volumes, "sh", &args) {
+    sweep_stopped_cost_containers();
+    match forge_sandbox::confine_retained(&cfg, &workdir, &volumes, &run_label, "sh", &args) {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            forge_git::run_in(&program, &argv_refs, None)
+            let mut result = forge_git::run_in(&program, &argv_refs, None);
+            let mut cost = read_container_cost(&report_path);
+            let ids = container_ids(&format!("label={}", run_label), None);
+            if let Some(container_id) = ids.first() {
+                let inspected = forge_git::run_in(
+                    "docker",
+                    &["inspect", "--size", "--format", "{{.SizeRw}}", container_id],
+                    None,
+                );
+                if inspected.exit_ok {
+                    cost.disk_bytes = inspected.stdout.trim().parse().ok();
+                }
+                match remove_container(container_id) {
+                    Ok(()) => cost.cleaned_up = Some(true),
+                    Err(why) => {
+                        cost.cleaned_up = Some(false);
+                        if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
+                            result.stderr.push('\n');
+                        }
+                        result.stderr.push_str(&format!("warning: {}\n", why));
+                    }
+                }
+            } else if result.exit_ok {
+                cost.cleaned_up = Some(false);
+                result.stderr.push_str(
+                    "warning: retained CI container could not be found for disk accounting\n",
+                );
+            }
+            let _ = std::fs::remove_file(&report_path);
+            (result, cost)
         }
         // Defensive: real callers resolve the image and check Docker before
         // ever passing `Some(cfg)`, so this is not the refusal path a bare
@@ -305,12 +624,18 @@ fn run_confined(
         // function and never reaches here at all). It exists so a config
         // built by hand with an empty image fails loudly rather than as
         // `docker run ... "" {cmd}`.
-        Err(why) => forge_git::CmdResult {
-            exit_ok: false,
-            stdout: String::new(),
-            stderr: why,
-            code: None,
-        },
+        Err(why) => {
+            let _ = std::fs::remove_file(&report_path);
+            (
+                forge_git::CmdResult {
+                    exit_ok: false,
+                    stdout: String::new(),
+                    stderr: why,
+                    code: None,
+                },
+                ContainerCost::default(),
+            )
+        }
     }
 }
 
@@ -421,6 +746,33 @@ pub fn ci_command_step(command: &str) -> FlowStep {
         .into()
 }
 
+/// Canonical identity of the execution inputs a cost sample belongs to.
+/// Empty environment/arguments deliberately hash to the serialized step
+/// alone, matching queued jobs. Local `run-ci` appends its configured env
+/// names and Docker arguments so two executions with different inputs do not
+/// share an estimate merely because their shell text matches.
+pub fn cost_workflow_hash(
+    step: &FlowStep,
+    env_names: &[String],
+    docker_args: &[String],
+) -> Result<String, String> {
+    let mut encoded =
+        serde_json::to_vec(step).map_err(|e| format!("cannot hash the step definition: {}", e))?;
+    if !env_names.is_empty() || !docker_args.is_empty() {
+        encoded.push(0);
+        for name in env_names {
+            encoded.extend(name.as_bytes());
+            encoded.push(0);
+        }
+        encoded.push(0);
+        for arg in docker_args {
+            encoded.extend(arg.as_bytes());
+            encoded.push(0);
+        }
+    }
+    Ok(forge_core::config::fnv1a_hex(&encoded))
+}
+
 /// Read one step out of a flow definition.
 ///
 /// `ci-exec` is handed a step, and the way to write one down is the flow YAML
@@ -428,7 +780,14 @@ pub fn ci_command_step(command: &str) -> FlowStep {
 /// step. More than one is refused rather than silently reduced: a caller who
 /// passed a whole workflow expecting all of it to run must be told that is not
 /// what happened.
-pub fn parse_step_yaml(yaml_text: &str) -> Result<FlowStep, String> {
+#[derive(Debug)]
+pub struct ParsedStep {
+    pub workflow: String,
+    pub workflow_hash: String,
+    pub step: FlowStep,
+}
+
+pub fn parse_step_yaml(yaml_text: &str) -> Result<ParsedStep, String> {
     let flow = forge_flow::parse_flow_yaml(yaml_text)?;
     if flow.steps.len() != 1 {
         return Err(format!(
@@ -436,7 +795,14 @@ pub fn parse_step_yaml(yaml_text: &str) -> Result<FlowStep, String> {
             flow.steps.len()
         ));
     }
-    Ok(flow.steps.into_iter().next().unwrap().into())
+    let workflow = flow.name;
+    let step: FlowStep = flow.steps.into_iter().next().unwrap().into();
+    let workflow_hash = cost_workflow_hash(&step, &[], &[])?;
+    Ok(ParsedStep {
+        workflow,
+        workflow_hash,
+        step,
+    })
 }
 
 // --- the stateless executor ---
@@ -451,6 +817,8 @@ pub struct CiExec<'a> {
     /// The repository to make the worktree from.
     pub repo: &'a Path,
     pub sha: &'a str,
+    pub workflow: &'a str,
+    pub workflow_hash: &'a str,
     pub step: &'a FlowStep,
     pub image: Option<&'a str>,
     pub log_root: &'a Path,
@@ -475,6 +843,7 @@ pub struct CiExecReport {
     pub log_note: Option<String>,
     pub slot: usize,
     pub duration_secs: u64,
+    pub cost: RunCost,
     /// Whether the throwaway worktree is gone again. False means it is named
     /// in `cleanup_note` and still on disk.
     pub cleaned_up: bool,
@@ -525,7 +894,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     // `effective_ci_image` in between), unlike `forge_workflow::run_ci`,
     // which does fall back to `sandbox.image` because it holds a resolved
     // `Config`.
-    let image = match request.image.filter(|i| !i.is_empty()) {
+    let image_spec = match request.image.filter(|i| !i.is_empty()) {
         Some(image) => image,
         None => {
             return Err(
@@ -536,8 +905,9 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         }
     };
     forge_sandbox::refuse_without_docker()?;
+    let image = forge_sandbox::resolve_image(image_spec)?;
     let sandbox = SandboxConfig {
-        image: image.to_string(),
+        image: image.clone(),
         ..SandboxConfig::default()
     };
 
@@ -566,8 +936,10 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
                     request.now,
                     serde_json::json!({
                         "sha": request.sha,
+                        "workflow": request.workflow,
+                        "workflow_hash": request.workflow_hash,
                         "step": request.step.id,
-                        "image": request.image,
+                        "image": image,
                         "commands": request.step.run,
                         "slot": slot_index,
                         "worktree": worktree.to_string_lossy(),
@@ -604,6 +976,24 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
                 "duration_secs": ended.saturating_sub(request.now),
             }),
         ));
+        note(log.cost(
+            ended,
+            &crate::log::CostSample {
+                format_version: crate::log::COST_FORMAT_VERSION,
+                key: crate::log::CostKey {
+                    workflow: request.workflow.to_string(),
+                    workflow_hash: request.workflow_hash.to_string(),
+                    step: request.step.id.clone(),
+                    image: image.clone(),
+                },
+                conclusion: if output.success {
+                    "success".to_string()
+                } else {
+                    "failure".to_string()
+                },
+                cost: output.cost.clone(),
+            },
+        ));
         if let Some(why) = trouble.first() {
             log_note = Some(format!("log incomplete: {}", why));
         }
@@ -622,6 +1012,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         log_note,
         slot: slot_index,
         duration_secs: ended.saturating_sub(request.now),
+        cost: output.cost,
         cleaned_up,
         cleanup_note,
     })))
@@ -896,6 +1287,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn unconfined_cost_records_wall_and_worktree_but_not_container_metrics() {
+        let dir = scratch("unconfined-cost");
+        let output = run_commands(
+            &["dd if=/dev/zero of=left.bin bs=4096 count=1 2>/dev/null".to_string()],
+            Some(&dir),
+            None,
+        );
+        assert!(output.success, "{}", output.stderr);
+        assert!(output.cost.wall_time_ms.is_some());
+        assert!(output
+            .cost
+            .worktree_disk_bytes
+            .is_some_and(|bytes| bytes > 0));
+        assert_eq!(output.cost.disk_bytes, output.cost.worktree_disk_bytes);
+        assert_eq!(output.cost.cpu_time_usec, None);
+        assert_eq!(output.cost.average_cpu_millicores, None);
+        assert_eq!(output.cost.peak_memory_bytes, None);
+        assert_eq!(output.cost.container_disk_bytes, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omitted_run_directory_uses_the_current_worktree_for_disk_accounting() {
+        assert_eq!(
+            effective_workdir(None),
+            std::env::current_dir().ok(),
+            "execution and both disk snapshots must resolve the same fallback"
+        );
+    }
+
+    #[test]
+    fn a_missing_cgroup_field_is_unknown_and_never_zero() {
+        let dir = scratch("missing-cgroup");
+        let report = dir.join("report");
+        std::fs::write(&report, "cpu_usage_usec=250\npeak_memory_bytes=\n").unwrap();
+        let cost = read_container_cost(&report);
+        assert_eq!(cost.cpu_time_usec, Some(250));
+        assert_eq!(cost.peak_memory_bytes, None);
+        assert_eq!(cost.disk_bytes, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `run_commands_env`'s whole reason to exist, at the unconfined
     /// (`sandbox: None`) path: a variable named here reaches the command,
     /// and `run_commands` (its zero-extra-env wrapper) does not leak it in
@@ -950,6 +1384,84 @@ mod tests {
             "/work/report.json",
             "the container never saw the variable this call named"
         );
+        assert!(output.cost.wall_time_ms.is_some());
+        assert!(output.cost.cpu_time_usec.is_some());
+        assert!(output.cost.average_cpu_millicores.is_some());
+        assert!(output.cost.peak_memory_bytes.is_some());
+        assert!(output.cost.container_disk_bytes.is_some());
+        assert!(output.cost.disk_bytes.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confined_cost_combines_multi_container_cpu_memory_and_disk() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let dir = scratch("ci-confined-cost");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            memory: "64m".to_string(),
+            ..Default::default()
+        };
+        let output = run_commands(
+            &[
+                "dd if=/dev/zero of=/dev/shm/first bs=1M count=8 2>/dev/null; dd if=/dev/zero of=worktree.bin bs=1M count=1 2>/dev/null".to_string(),
+                "dd if=/dev/zero of=/tmp/layer.bin bs=1M count=1 2>/dev/null".to_string(),
+            ],
+            Some(&dir),
+            Some(&sandbox),
+        );
+        assert!(output.success, "{}", output.stderr);
+        let cost = output.cost;
+        assert!(
+            cost.cpu_time_usec.is_some_and(|value| value > 0),
+            "{:?}",
+            cost
+        );
+        assert!(
+            cost.peak_memory_bytes
+                .is_some_and(|value| (8 * 1024 * 1024..=64 * 1024 * 1024).contains(&value)),
+            "the cgroup peak must include the tmpfs allocation and stay under the ceiling: {:?}",
+            cost
+        );
+        assert!(
+            cost.worktree_disk_bytes
+                .is_some_and(|value| value >= 1024 * 1024),
+            "{:?}",
+            cost
+        );
+        assert!(
+            cost.container_disk_bytes.is_some_and(|value| value > 0),
+            "both stopped containers must be inspectable before cleanup: {:?}",
+            cost
+        );
+        assert_eq!(
+            cost.disk_bytes,
+            Some(
+                cost.worktree_disk_bytes
+                    .unwrap()
+                    .saturating_add(cost.container_disk_bytes.unwrap())
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_container_is_removed_after_accounting() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let dir = scratch("ci-container-cleanup");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        };
+        let (result, cost) = run_confined(&sandbox, Some(&dir), "true", &[]);
+        assert!(result.exit_ok, "{}", result.stderr);
+        assert_eq!(cost.cleaned_up, Some(true), "{}", result.stderr);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -999,8 +1511,17 @@ mod tests {
     #[test]
     fn a_step_definition_with_more_than_one_step_is_refused() {
         let one = parse_step_yaml("name: ci\nsteps:\n  - id: t\n    run: cargo test\n").unwrap();
-        assert_eq!(one.id, "t");
-        assert_eq!(one.run, vec!["cargo test".to_string()]);
+        assert_eq!(one.workflow, "ci");
+        assert_eq!(one.step.id, "t");
+        assert_eq!(one.step.run, vec!["cargo test".to_string()]);
+        assert_eq!(
+            one.workflow_hash,
+            cost_workflow_hash(&one.step, &[], &[]).unwrap()
+        );
+        assert_ne!(
+            one.workflow_hash,
+            cost_workflow_hash(&one.step, &["TOKEN".to_string()], &[]).unwrap()
+        );
 
         let err = parse_step_yaml(
             "name: ci\nsteps:\n  - id: a\n    run: cargo test\n  - id: b\n    run: cargo fmt\n",
@@ -1022,6 +1543,8 @@ mod tests {
         CiExec {
             repo: &repo.dir,
             sha,
+            workflow: "ci",
+            workflow_hash: "test-hash",
             step,
             image: Some(TEST_IMAGE),
             log_root: &roots.0,
@@ -1089,6 +1612,12 @@ mod tests {
         let text = std::fs::read_to_string(log).unwrap();
         assert!(text.contains("\"kind\":\"run_start\""), "{}", text);
         assert!(text.contains("\"kind\":\"run_end\""), "{}", text);
+        assert!(text.contains("\"kind\":\"ci_cost\""), "{}", text);
+        assert!(text.contains("\"workflow\":\"ci\""), "{}", text);
+        assert!(text.contains("\"workflow_hash\":\"test-hash\""), "{}", text);
+        assert!(report.cost.cpu_time_usec.is_some(), "{:?}", report.cost);
+        assert!(report.cost.peak_memory_bytes.is_some(), "{:?}", report.cost);
+        assert!(report.cost.disk_bytes.is_some(), "{:?}", report.cost);
         assert!(text.contains(&head), "the log names the sha: {}", text);
         assert!(text.contains(TEST_IMAGE), "the image is recorded: {}", text);
 
@@ -1101,6 +1630,14 @@ mod tests {
         assert_eq!(report.conclusion, StepConclusion::Failure);
         assert_eq!(report.conclusion_label(), "failure");
         assert_eq!(report.exit_code, Some(5));
+        let failed_log = std::fs::read_to_string(report.log.as_ref().unwrap()).unwrap();
+        let failed_cost: serde_json::Value = failed_log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|event: &serde_json::Value| event["kind"] == "ci_cost")
+            .expect("a failed command still records what it consumed");
+        assert_eq!(failed_cost["conclusion"], "failure");
+        assert!(failed_cost["cost"]["wall_time_ms"].as_u64().is_some());
     }
 
     /// Criterion 4 as the executor sees it: with the node's only slot held,

@@ -914,7 +914,7 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 |---|---|
 | `forge-core` | none |
 | `forge-git` | `forge-core`, `serde_json` |
-| `forge-ci` | `forge-core`, `forge-git`, `forge-flow`, `serde_json` |
+| `forge-ci` | `forge-core`, `forge-git`, `forge-flow`, `forge-sandbox`, `serde`, `serde_json` |
 | `forge-workflow` | `forge-core`, `forge-git`, `forge-ci` |
 | `forge-flow` | `forge-core`, `serde_yaml` |
 | `forge-supervisor` | `serde`, `serde_yaml` |
@@ -945,6 +945,45 @@ CI is not hardcoded to any language, framework, or tool. The user defines a **sh
 2. User names an image the command runs in — `ci.image` in the same file (a local image, a remote reference, or `dockerfile:<path>` naming a Dockerfile the harness builds), or nothing at all, in which case `sandbox.image` (the agent's) is used (see [Sandboxing](#sandboxing) and "Why Docker only" below). With neither set, `run-ci`/`ci-exec` refuse by name rather than falling back to the host.
 3. `run-ci <feature>` checks out the feature branch, confines `sh -c "<ci_command>"` inside a container built from the resolved image — mounting *only* the worktree, forwarding *no* ambient environment variable that `ci.env` does not name — records the exit code, switches back to main.
 4. The CI command can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. It cannot itself start containers (see "Docker-in-Docker" below) and it cannot reach a binary, a file, or an environment variable the image and the mount do not already provide.
+
+### Cost accounting
+
+The full profiling contract and its distributed-placement boundary are in
+[`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md).
+
+Every completed CI run appends a self-contained `ci_cost` event to its existing
+node-local JSONL log. The event carries the verdict and the configuration key
+`(workflow, workflow_hash, step, image)`; it deliberately carries no feature or
+sha in that key, so an estimate survives the feature that first produced it,
+while a changed workflow definition never gets blended with the old command.
+The measurements are nullable: unavailable is JSON `null`, never numeric zero.
+
+The confined executor reads CPU usage and peak memory from the command
+container's cgroup at exit. It retains the stopped container just long enough
+to read Docker's writable-layer `SizeRw`, removes it, and sums that with the
+allocated-byte growth of the bind-mounted worktree. A multi-command step uses
+one container per command, so CPU and writable-layer bytes are summed, memory
+is the greatest peak, and wall/worktree growth cover the whole step. An
+unconfined library caller can still record wall and worktree growth, but its
+container-only fields stay unknown.
+
+Raw cgroup CPU microseconds remain in the event as an auditable counter, but
+they are not treated as equal work across heterogeneous processors. Average
+CPU demand in millicores (`cpu / wall`) is a node-local packing observation.
+Cross-machine efficiency uses the exact keyed CI step itself as the reference
+workload: successful steps per CPU-hour. Two hosts that have both observed the
+same step can therefore be compared without pretending cycles, instructions,
+clock frequency, or a synthetic microbenchmark mean the same thing for a
+compiler and test suite. A sample is never transferred to an unseen hardware
+class as though the destination had measured it.
+
+`forgectl ci cost <step>` scans every retained plain or compressed log, groups
+samples by the full configuration key, and reports median, nearest-rank p90,
+and the sample count for wall, raw CPU, average CPU demand, successful-step CPU
+efficiency, peak memory, worktree disk, container disk, and their disk total.
+Unknown values are omitted from that metric's percentile rather than changed
+to zero. A step with no retained samples prints `no data` and invents no
+default.
 
 **Confinement is real, not an example an operator has to reproduce.** Before `ci-runs-unconfined` that `sh -c` ran on the host and inherited the caller's entire environment — the gap [`technical/universal-isolation.md`](technical/universal-isolation.md), adopted 2026-08-24, rules must close, and which this section now describes as shipped: a gate verdict no longer depends on the shell that invoked it (a `sync-all` carrying `FORGECTL_AGENT` returns the same verdict as one under `env -u`, because the container never receives either), and a CI run cannot reach or modify host state outside the worktree it was given.
 

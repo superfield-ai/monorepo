@@ -273,7 +273,7 @@ pub const DOCKERFILE_PREFIX: &str = "dockerfile:";
 /// that already exists under that tag, which is cheap — and an edited one
 /// gets a new tag instead of a stale image continuing to answer under the
 /// old name. `docker build`'s own layer cache still applies underneath.
-fn resolve_image(image: &str) -> Result<String, String> {
+pub fn resolve_image(image: &str) -> Result<String, String> {
     let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
         return Ok(image.to_string());
     };
@@ -338,20 +338,42 @@ pub fn docker_argv(
     workdir: &Path,
     volumes: &[String],
 ) -> Result<Vec<String>, String> {
+    docker_argv_with_lifecycle(config, workdir, volumes, None)
+}
+
+/// Build the same confinement argv as [`docker_argv`], but retain the stopped
+/// container and attach `run_label`. CI accounting uses this narrow variant
+/// to find and inspect the writable layer after exit, then removes the
+/// container itself. Other sandbox callers keep the ordinary `--rm` path.
+pub fn docker_argv_retained(
+    config: &SandboxConfig,
+    workdir: &Path,
+    volumes: &[String],
+    run_label: &str,
+) -> Result<Vec<String>, String> {
+    docker_argv_with_lifecycle(config, workdir, volumes, Some(run_label))
+}
+
+fn docker_argv_with_lifecycle(
+    config: &SandboxConfig,
+    workdir: &Path,
+    volumes: &[String],
+    run_label: Option<&str>,
+) -> Result<Vec<String>, String> {
     if config.image.is_empty() {
         return Err("no sandbox image configured".to_string());
     }
     let image = resolve_image(&config.image)?;
     let workdir_str = workdir.display().to_string();
 
-    let mut argv: Vec<String> = vec![
-        "docker".into(),
-        "run".into(),
-        "--rm".into(),
-        // The prompt (agent) or stdin redirection (a `run:` step) may arrive
-        // on stdin, so keep it open.
-        "-i".into(),
-    ];
+    let mut argv: Vec<String> = vec!["docker".into(), "run".into()];
+    match run_label {
+        Some(_) => {}
+        None => argv.push("--rm".into()),
+    }
+    // The prompt (agent) or stdin redirection (a `run:` step) may arrive on
+    // stdin, so keep it open.
+    argv.push("-i".into());
     for spec in volumes {
         argv.push("-v".into());
         argv.push(spec.clone());
@@ -459,7 +481,24 @@ pub fn docker_argv(
         argv.push("-e".into());
         argv.push(name.clone());
     }
-    argv.extend(config.docker_args.iter().cloned());
+    argv.extend(
+        config
+            .docker_args
+            .iter()
+            // Retained accounting removes the stopped container itself.
+            // Silently leaving an operator's redundant --rm here would make
+            // the container disappear before it can be inspected.
+            .filter(|arg| {
+                run_label.is_none() || (arg.as_str() != "--rm" && arg.as_str() != "--rm=true")
+            })
+            .cloned(),
+    );
+    if let Some(label) = run_label {
+        // Last, so an operator-provided label with the same key cannot hide
+        // the handle accounting uses for inspection and cleanup.
+        argv.push("--label".into());
+        argv.push(label.to_string());
+    }
     argv.push(image);
     argv.push(CMD_PLACEHOLDER.to_string());
     Ok(argv)
@@ -480,6 +519,20 @@ pub fn confine(
     args: &[String],
 ) -> Result<(String, Vec<String>), String> {
     let wrapper = docker_argv(config, workdir, volumes)?;
+    apply_sandbox(&wrapper, program, args)
+}
+
+/// [`confine`], retaining the stopped Docker container for post-exit
+/// accounting. The caller owns removal, including on command failure.
+pub fn confine_retained(
+    config: &SandboxConfig,
+    workdir: &Path,
+    volumes: &[String],
+    run_label: &str,
+    program: &str,
+    args: &[String],
+) -> Result<(String, Vec<String>), String> {
+    let wrapper = docker_argv_retained(config, workdir, volumes, run_label)?;
     apply_sandbox(&wrapper, program, args)
 }
 
@@ -563,6 +616,32 @@ mod tests {
         assert_eq!(argv.iter().filter(|a| a.as_str() == "-v").count(), 1);
         let w_at = argv.iter().position(|a| a == "-w").unwrap();
         assert_eq!(argv[w_at + 1], "/work/wt-1");
+    }
+
+    #[test]
+    fn retained_argv_labels_the_container_and_neutralizes_only_operator_rm() {
+        let mut retained = config("ci:1");
+        retained.docker_args = vec![
+            "--rm".to_string(),
+            "--cidfile".to_string(),
+            "/tmp/operator.cid".to_string(),
+        ];
+        let argv = docker_argv_retained(
+            &retained,
+            Path::new("/work/wt-1"),
+            &[],
+            "forgectl.cost.run=test",
+        )
+        .unwrap();
+        assert!(!argv.iter().any(|arg| arg == "--rm"), "{:?}", argv);
+        let at = argv.iter().position(|arg| arg == "--label").unwrap();
+        assert_eq!(argv[at + 1], "forgectl.cost.run=test");
+        let cid = argv.iter().position(|arg| arg == "--cidfile").unwrap();
+        assert_eq!(argv[cid + 1], "/tmp/operator.cid");
+
+        let ordinary = docker_argv(&config("ci:1"), Path::new("/work/wt-1"), &[]).unwrap();
+        assert!(ordinary.iter().any(|arg| arg == "--rm"));
+        assert!(!ordinary.iter().any(|arg| arg == "--label"));
     }
 
     /// An operator's `--arg` replaces the harness's answer to the same
