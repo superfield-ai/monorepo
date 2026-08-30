@@ -152,7 +152,15 @@ of state, and the answer is allowed to differ per kind.**
    here trades a solved problem for an unsolved compaction one.
 
 4. **CI logs stay JSONL under one root. No change.** Already the shape
-   implementer rule 3 requires.
+   implementer rule 3 requires. Cost accounting follows the same decision:
+   each completed run adds one `kind: ci_cost`, `format_version: 1` line to its
+   existing run file. That line is self-contained — verdict; workflow,
+   workflow hash, step and image key; nullable wall/CPU/memory/worktree-layer/
+   container-layer/total-disk measurements — so `forgectl ci cost` never has
+   to join it to a `run_start` line that may be missing. It inherits the same
+   compression and whole-day retention automatically. Cost does not enter a
+   plan file or the shared per-step result store: it is a machine-written fact
+   about the node that executed the container.
 
 5. **Cross-node CI result records stay one file per `(sha, workflow, step)`.
    No change, and no JSONL.** This is where the proposal aimed, and measuring

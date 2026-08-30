@@ -74,6 +74,7 @@ pub struct CiResult {
     /// `Option` is needed here to say the same thing twice.
     pub tests_collected: u32,
     pub tests_executed: u32,
+    pub cost: exec::RunCost,
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -116,6 +117,7 @@ pub fn run_ci_script_in(
             stderr: "no ci_command configured".to_string(),
             tests_collected: 0,
             tests_executed: 0,
+            cost: exec::RunCost::default(),
         };
     }
     // The same directory `run_confined` mounts (or falls back to the
@@ -142,6 +144,7 @@ pub fn run_ci_script_in(
         stderr: output.stderr,
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
+        cost: output.cost,
     }
 }
 

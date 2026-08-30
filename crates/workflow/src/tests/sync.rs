@@ -775,10 +775,38 @@
             .collect();
         assert_eq!(
             kinds,
-            vec!["run_start", "stdout", "stdout", "stderr", "run_end"],
+            vec![
+                "run_start",
+                "stdout",
+                "stdout",
+                "stderr",
+                "run_end",
+                "ci_cost"
+            ],
             "one record per printed line, bracketed by the run: {}",
             text
         );
+        let cost: serde_json::Value = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|record: &serde_json::Value| record["kind"] == "ci_cost")
+            .unwrap();
+        assert_eq!(cost["key"]["workflow"], "ci");
+        assert_eq!(cost["key"]["step"], "ci");
+        assert_eq!(cost["key"]["image"], TEST_CI_IMAGE);
+        let parsed = forge_ci::exec::parse_step_yaml(
+            "name: ci\nsteps:\n  - id: ci\n    run: echo 'first line'; echo 'second line'; echo oops >&2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cost["key"]["workflow_hash"],
+            parsed.workflow_hash,
+            "local run-ci and stateless dispatch must key identical work together"
+        );
+        assert!(cost["cost"]["wall_time_ms"].as_u64().is_some());
+        for field in ["cpu_time_usec", "peak_memory_bytes", "disk_bytes"] {
+            assert!(cost["cost"].get(field).is_some(), "missing {}: {}", field, cost);
+        }
         // Greppable as written, with no tooling — the criterion the layout is
         // built around.
         assert!(text.contains("second line"), "{}", text);

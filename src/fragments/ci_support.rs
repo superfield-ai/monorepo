@@ -700,8 +700,8 @@ fn run_ci_enqueue(
             return CommandOutcome::refused();
         }
     };
-    let step = match forge_ci::exec::parse_step_yaml(&definition) {
-        Ok(step) => step,
+    let parsed = match forge_ci::exec::parse_step_yaml(&definition) {
+        Ok(parsed) => parsed,
         Err(why) => {
             eprintln!("{}", why);
             return CommandOutcome::refused();
@@ -725,7 +725,7 @@ fn run_ci_enqueue(
         self_node: &self_node,
         sha: &args.sha,
         workflow: &args.workflow,
-        step: &step,
+        step: &parsed.step,
         image: Some(image),
         code_peers: &code_peers,
         now,
@@ -1130,8 +1130,8 @@ fn run_ci_exec(
             return CommandOutcome::refused();
         }
     };
-    let step = match forge_ci::exec::parse_step_yaml(&definition) {
-        Ok(step) => step,
+    let parsed = match forge_ci::exec::parse_step_yaml(&definition) {
+        Ok(parsed) => parsed,
         Err(why) => {
             eprintln!("{}", why);
             return CommandOutcome::refused();
@@ -1159,7 +1159,9 @@ fn run_ci_exec(
     let request = forge_ci::exec::CiExec {
         repo: &repo,
         sha: &args.sha,
-        step: &step,
+        workflow: &parsed.workflow,
+        workflow_hash: &parsed.workflow_hash,
+        step: &parsed.step,
         image: args.image.as_deref(),
         log_root: &log_root,
         work_root: &work_root,
@@ -1191,11 +1193,12 @@ fn run_ci_exec(
                         "ran": true,
                         "conclusion": report.conclusion_label(),
                         "sha": args.sha,
-                        "step": step.id,
+                        "step": parsed.step.id,
                         "image": args.image,
                         "exit_code": report.exit_code,
                         "slot": report.slot,
                         "duration_secs": report.duration_secs,
+                        "cost": report.cost,
                         "log": report.log.as_ref().map(|p| p.display().to_string()),
                         "log_note": report.log_note,
                         "cleaned_up": report.cleaned_up,
@@ -1207,7 +1210,7 @@ fn run_ci_exec(
                 println!(
                     "ci-exec: conclusion={} step={} sha={} slot={} exit={} duration={}s{}{}{}",
                     report.conclusion_label(),
-                    step.id,
+                    parsed.step.id,
                     args.sha,
                     report.slot,
                     match report.exit_code {
@@ -1250,6 +1253,82 @@ fn run_ci_exec(
 fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcome {
     let root = forge_ci::log::log_root(db.config());
     match command {
+        CiCommands::Cost { step, json } => {
+            let report = match forge_ci::log::costs(&root, &step) {
+                Ok(report) => report,
+                Err(why) => {
+                    eprintln!("Error: {}", why);
+                    return CommandOutcome::failed();
+                }
+            };
+            if json {
+                let rendered = print_json(&serde_json::json!({
+                    "step": step,
+                    "estimates": report.estimates,
+                    "unreadable": report.unreadable,
+                }));
+                if !report.unreadable.is_empty() {
+                    return CommandOutcome::failed();
+                }
+                return rendered;
+            }
+            if report.estimates.is_empty() && report.unreadable.is_empty() {
+                println!("ci cost {}: no data", step);
+            } else if report.estimates.is_empty() {
+                println!("ci cost {}: no readable data", step);
+            } else {
+                let show = |name: &str, unit: &str, value: &Option<forge_ci::log::MetricEstimate>| {
+                    match value {
+                        Some(value) => println!(
+                            "  {}: median={}{} p90={}{} samples={}",
+                            name, value.median, unit, value.p90, unit, value.samples
+                        ),
+                        None => println!("  {}: unknown", name),
+                    }
+                };
+                for estimate in &report.estimates {
+                    println!(
+                        "ci cost {}: workflow={} hash={} image={} runs={}",
+                        step,
+                        estimate.key.workflow,
+                        estimate.key.workflow_hash,
+                        estimate.key.image,
+                        estimate.runs
+                    );
+                    show("wall", "ms", &estimate.wall_time_ms);
+                    show("cpu", "us", &estimate.cpu_time_usec);
+                    show(
+                        "cpu demand",
+                        "m",
+                        &estimate.average_cpu_millicores,
+                    );
+                    match &estimate.milli_steps_per_cpu_hour {
+                        Some(value) => println!(
+                            "  cpu efficiency: median={}.{:03} steps/cpu-hour p90={}.{:03} steps/cpu-hour samples={}",
+                            value.median / 1000,
+                            value.median % 1000,
+                            value.p90 / 1000,
+                            value.p90 % 1000,
+                            value.samples
+                        ),
+                        None => println!("  cpu efficiency: unknown"),
+                    }
+                    show("peak memory", "B", &estimate.peak_memory_bytes);
+                    show("worktree disk", "B", &estimate.worktree_disk_bytes);
+                    show("container disk", "B", &estimate.container_disk_bytes);
+                    show("total disk", "B", &estimate.disk_bytes);
+                }
+            }
+            for why in &report.unreadable {
+                eprintln!("Error: {}", why);
+            }
+            if report.unreadable.is_empty() {
+                CommandOutcome::ok()
+            } else {
+                CommandOutcome::failed()
+            }
+        }
+
         CiCommands::Grep { pattern, json } => {
             let report = match forge_ci::log::grep(&root, &pattern) {
                 Ok(report) => report,
@@ -1296,4 +1375,3 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
         }
     }
 }
-
