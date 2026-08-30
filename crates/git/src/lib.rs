@@ -514,6 +514,14 @@ pub enum PushOutcome {
     NoRemote,
     /// git ran and refused. Carries git's own stderr, trimmed.
     Failed(String),
+    /// The arbiter remote was unreachable — network, missing path, or refused
+    /// connection. Distinct from `Failed` because the merge must queue rather
+    /// than being reported as a generic push failure, and must not stall
+    /// claiming, CI or planning.
+    Unreachable(String),
+    /// The remote trunk moved since the expected SHA — compare-and-swap failed.
+    /// The loser's push must not overwrite the winner; report and re-check.
+    Stale(String),
     /// The name is not one git would accept as a branch, so no push ran.
     ///
     /// Separate from `Failed` because git never saw it: the argument was
@@ -587,6 +595,101 @@ pub fn git_push(branch: &str) -> bool {
 /// no origin, which read as the push having succeeded.
 pub fn git_has_remote(name: &str) -> bool {
     run("git", &["remote", "get-url", name]).exit_ok
+}
+
+/// Whether `err` looks like an unreachable arbiter (network, missing path).
+pub fn is_unreachable_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("could not resolve")
+        || lower.contains("unable to access")
+        || lower.contains("could not read")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("no such file")
+        || lower.contains("does not appear to be a git repository")
+        || lower.contains("fatal: not a git repository")
+        || lower.contains("network is unreachable")
+}
+
+fn is_stale_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("stale info")
+}
+
+/// Push `branch` to `remote` with `--force-with-lease` against `expected_sha`.
+///
+/// The expected SHA is the trunk tip before the local merge — the value the
+/// remote must still hold for the push to succeed. If the remote moved, this
+/// returns `Stale` rather than overwriting the winner.
+pub fn git_push_with_lease(remote: &str, branch: &str, expected_sha: &str) -> PushOutcome {
+    if !git_is_valid_branch_name(branch) {
+        return PushOutcome::InvalidBranch;
+    }
+    if !git_has_remote(remote) {
+        return PushOutcome::NoRemote;
+    }
+    let refspec = format!("refs/heads/{}:refs/heads/{}", branch, branch);
+    let lease = format!("--force-with-lease=refs/heads/{}:{}", branch, expected_sha);
+    let push = run("git", &["push", &lease, remote, &refspec]);
+    if push.exit_ok {
+        return PushOutcome::Pushed;
+    }
+    let msg = push.stderr.trim().to_string();
+    if is_unreachable_error(&msg) {
+        return PushOutcome::Unreachable(msg);
+    }
+    if is_stale_error(&msg) {
+        return PushOutcome::Stale(msg);
+    }
+    PushOutcome::Failed(msg)
+}
+
+/// Fetch `branch` from `remote` into `FETCH_HEAD`.
+pub fn git_fetch_branch(remote: &str, branch: &str) -> bool {
+    run("git", &["fetch", remote, branch]).exit_ok
+}
+
+/// Queue a merge that could not reach the arbiter.
+///
+/// Writes a small file under `.git/forgectl/arbiter-queue/<id>` so the merge
+/// is not lost and can be retried with `forgectl backup`. The file is per-repo
+/// data, not per-install, and `claim`/`ci`/`planning` never read it.
+pub fn queue_arbiter_merge(feature_id: &str, trunk: &str, remote: &str, reason: &str) {
+    let git_dir = run("git", &["rev-parse", "--absolute-git-dir"]);
+    if !git_dir.exit_ok {
+        return;
+    }
+    let dir = std::path::PathBuf::from(git_dir.stdout.trim()).join("forgectl/arbiter-queue");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(feature_id);
+    let content = format!(
+        "feature: {}\ntrunk: {}\nremote: {}\nreason: {}\nqueued_at: {}\n",
+        feature_id,
+        trunk,
+        remote,
+        reason.lines().next().unwrap_or(reason),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    );
+    let _ = std::fs::write(path, content);
+}
+
+/// List queued arbiter merges (ids).
+pub fn queued_arbiter_merges() -> Vec<String> {
+    let git_dir = run("git", &["rev-parse", "--absolute-git-dir"]);
+    if !git_dir.exit_ok {
+        return Vec::new();
+    }
+    let dir = std::path::PathBuf::from(git_dir.stdout.trim()).join("forgectl/arbiter-queue");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
 }
 
 #[cfg(test)]
