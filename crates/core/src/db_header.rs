@@ -28,7 +28,7 @@ use crate::types::{
 /// So this integer no longer gates anything on the load path, and bumping it
 /// no longer protects anyone from anything — leave it at 13 unless the
 /// envelope's own shape changes.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// Ceiling on a single `FlowExecutedStep`'s persisted `response`/`parsed`,
 /// in characters. Every step of every flow execution appends one of these

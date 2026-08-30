@@ -281,6 +281,32 @@ move: the same id, the same schema, and the same bytes plus the two keys that
 record *that* it happened (`outcome` and `completed_at`). `reopen <id>` is the
 inverse for `wontfix`, and it gives back the file it started with.
 
+#### Completion facts on client surfaces
+
+Completion time is a stored plan fact, not something a client should recover
+from git. For each done feature, `export` and `show-plan --json` expose
+`completed_at` (Unix seconds), `completion_outcome` (`merged` or `wontfix`),
+`completion_source` (`established`, `guessed`, or `unknown`), and
+`completion_resolution` (`exact` or `month`). Unfinished features omit the
+four fields. The older `archived_at` field remains in exports for compatible
+readers, but it describes where the record is filed; new clients should use
+the completion fields for the event itself.
+
+The value comes from the single completion-date policy in `Dates::resolve`.
+That resolver first preserves a date already pinned by this process or stored
+in the archive, then asks the recorded merge commit and the trunk merge
+subject. When no source can establish a merged feature's time, its final plan
+HEAD/clock fallback is marked `guessed`; the marker is retained with the date,
+so a later reader does not promote a fallback into an established fact.
+
+Resolution is separate from provenance. A thawed archive record supplies its
+stored instant and therefore has `exact` resolution. A dormant record for
+which only the `archive/YYYY/MM` slot has been read supplies only that month
+and has `month` resolution; its source is `unknown` until the file reveals
+whether the exact value was established or guessed. Clients must render the
+month-resolution value as a month, not as an invented midnight on its first
+day. `show-feature` follows the same rule when it prints a completion date.
+
 **`wontfix` is a verdict, not a delete.** It says a decision was taken about
 real work: the record stays, `archive-status` counts it, and `reopen` undoes the
 decision. A record that should never have existed — a mistyped id, a throwaway
@@ -399,7 +425,7 @@ Migrations are not implemented at the bincode layer. When one is needed there, d
 
 **A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
 
-**`export`/`import` is the practical way around a version bump**, and does not need a bincode migration to work. `export` writes `{"schema_version": N, "db": {...}}` as JSON. `import <file>` (or stdin) parses that back into a `Database` and saves it in the *current* binary's bincode format — `import` runs before the normal database load in `run()`, specifically so it still works when the on-disk file is the wrong version to load normally. A schema-version mismatch between the export and the running binary is not a hard refusal: JSON, unlike bincode, tolerates a field-removal bump on its own (extra keys are ignored), and a field-addition bump succeeds as long as the new field carries `#[serde(default)]` — which is why every field added *after* `claimed_by`/`claimed_at`/`ci_head_sha` should carry it too, going forward. Deserialization failure is the actual arbiter; a version mismatch just gets a printed note, not a refusal. `import` still refuses to silently clobber an existing file without `--force`.
+**`export`/`import` is the practical way around a version bump**, and does not need a bincode migration to work. `export` writes `{"schema_version": N, "db": {...}}` as JSON. `import <file>` (or stdin) parses that back into a `Database` and saves it in the *current* binary's bincode format — `import` runs before the normal database load in `run()`, specifically so it still works when the on-disk file is the wrong version to load normally. The feature entries also carry the additive completion contract described above: `completed_at`, `completion_outcome`, `completion_source`, and `completion_resolution`. Import retains those facts when they are present and still accepts an older envelope that has only `archived_at`. A schema-version mismatch between the export and the running binary is not a hard refusal: JSON, unlike bincode, tolerates a field-removal bump on its own (extra keys are ignored), and a field-addition bump succeeds as long as the new field carries `#[serde(default)]` — which is why every field added *after* `claimed_by`/`claimed_at`/`ci_head_sha` should carry it too, going forward. Deserialization failure is the actual arbiter; a version mismatch just gets a printed note, not a refusal. `import` still refuses to silently clobber an existing file without `--force`.
 
 ### Schema constraint: no self-describing types
 
@@ -601,7 +627,7 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
 | `archive-status [--month YYYY-MM] [--json]` | no | Report what is archived per completion month, and how much is still active; `--month` lists one month by id |
-| `export` | no | Dump full DB as `{"schema_version", "db"}` JSON to stdout |
+| `export` | no | Dump full DB as `{"schema_version", "db"}` JSON to stdout; done features carry completion time, outcome, provenance and resolution |
 | `import [file] [--force]` | yes | Restore a database from `export`'s JSON (stdin if no file given); refuses to overwrite an existing file without `--force`. Needs `gate`: `--force` replaces every feature and group the store holds, the strongest rewrite forgectl offers |
 | `show-capabilities` | no | Report the caller's `FORGECTL_CAPS` grants and what each unlocks |
 | `node init` | writes a file, not the plan | Generate this node's Ed25519 key if it has none, and print the identity; idempotent |

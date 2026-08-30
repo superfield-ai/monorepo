@@ -658,6 +658,12 @@ fn merge_feature(
             &theirs.completed_at,
             ctx,
         ),
+        completion_guessed: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.completion_guessed),
+            &ours.completion_guessed,
+            &theirs.completion_guessed,
+            ctx,
+        ),
     };
 
     yaml::emit(&merged).map_err(|e| {

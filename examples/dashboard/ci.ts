@@ -94,6 +94,60 @@ export interface ClaimStateResult {
   secsAgo?: number;       // only when expired
 }
 
+export type CompletionOutcome = "merged" | "wontfix";
+export type CompletionSource = "established" | "guessed" | "unknown";
+export type CompletionResolution = "exact" | "month";
+
+export interface ExportedCompletionInput {
+  completed_at?: number | null;
+  completion_outcome?: CompletionOutcome | null;
+  completion_source?: CompletionSource | null;
+  completion_resolution?: CompletionResolution | null;
+}
+
+export interface CompletionFact {
+  at: number;
+  outcome: CompletionOutcome;
+  source: CompletionSource;
+  resolution: CompletionResolution;
+}
+
+/** Read the completion fact forgectl exported; never infer one from git. */
+export function completionFromExport(f: ExportedCompletionInput): CompletionFact | null {
+  if (
+    f.completed_at === undefined &&
+    f.completion_outcome === undefined &&
+    f.completion_source === undefined &&
+    f.completion_resolution === undefined
+  ) return null;
+
+  const at = Number(f.completed_at);
+  if (!Number.isFinite(at) || at <= 0) {
+    throw new Error("forgectl export completion is missing a valid completed_at");
+  }
+  if (!f.completion_outcome || !["merged", "wontfix"].includes(f.completion_outcome)) {
+    throw new Error("forgectl export completion is missing a valid completion_outcome");
+  }
+  if (!f.completion_source || !["established", "guessed", "unknown"].includes(f.completion_source)) {
+    throw new Error("forgectl export completion is missing a valid completion_source");
+  }
+  if (!f.completion_resolution || !["exact", "month"].includes(f.completion_resolution)) {
+    throw new Error("forgectl export completion is missing a valid completion_resolution");
+  }
+
+  return {
+    at,
+    outcome: f.completion_outcome,
+    source: f.completion_source,
+    resolution: f.completion_resolution,
+  };
+}
+
+/** Month-resolution archive slots do not belong in a precise rolling window. */
+export function completionAtForRecent(fact: CompletionFact | null): number | null {
+  return fact?.resolution === "exact" ? fact.at : null;
+}
+
 /** Read forgectl's verdict without copying the lease rules into the client. */
 export function claimFromExport(f: ExportedClaimInput): ClaimStateResult {
   const kind = f.claim_state;

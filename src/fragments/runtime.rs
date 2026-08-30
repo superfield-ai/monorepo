@@ -353,7 +353,22 @@ pub fn import_database(
     let db_value = envelope.get("db").cloned().ok_or_else(|| {
         "no `db` field — this doesn't look like `forgectl export` output.".to_string()
     })?;
-    let db: Database = serde_json::from_value(db_value).map_err(|e| {
+    let completion_facts: Vec<(String, u64, forge_core::plan::schema::CompletionSource)> = db_value
+        .get("features")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|features| features.iter())
+        .filter_map(|(id, feature)| {
+            let completed_at = feature.get("completed_at")?.as_u64()?;
+            let source = match feature.get("completion_source")?.as_str()? {
+                "guessed" => forge_core::plan::schema::CompletionSource::Guessed,
+                "established" => forge_core::plan::schema::CompletionSource::Established,
+                _ => forge_core::plan::schema::CompletionSource::Unknown,
+            };
+            Some((id.clone(), completed_at, source))
+        })
+        .collect();
+    let mut db: Database = serde_json::from_value(db_value).map_err(|e| {
         if version != SCHEMA_VERSION {
             format!(
                 "export is schema v{} and this forgectl is v{} — that mismatch is \
@@ -365,6 +380,9 @@ pub fn import_database(
         }
     })?;
 
+    for (id, completed_at, source) in completion_facts {
+        db.seed_completion_fact(&id, completed_at, source);
+    }
     let counts = (db.features.len(), db.groups.len(), version);
     // `--force` has to mean what its own refusal message says it means:
     // *overwrite* the plan, not merge the export into it. A database built by

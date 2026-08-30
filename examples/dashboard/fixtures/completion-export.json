@@ -1,0 +1,31 @@
+{
+  "schema_version": 14,
+  "db": {
+    "features": {
+      "merged": {
+        "status": "Merged",
+        "completed_at": 1788048001,
+        "completion_outcome": "merged",
+        "completion_source": "established",
+        "completion_resolution": "exact"
+      },
+      "wontfix": {
+        "status": "Wontfix",
+        "completed_at": 1788048060,
+        "completion_outcome": "wontfix",
+        "completion_source": "guessed",
+        "completion_resolution": "exact"
+      },
+      "month": {
+        "status": "Merged",
+        "completed_at": 1785542400,
+        "completion_outcome": "merged",
+        "completion_source": "unknown",
+        "completion_resolution": "month"
+      },
+      "todo": {
+        "status": "Todo"
+      }
+    }
+  }
+}

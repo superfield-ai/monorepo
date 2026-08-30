@@ -1,5 +1,47 @@
 use crate::*;
 
+fn show_plan_feature_json(
+    db: &Database,
+    id: &str,
+    feature: &Feature,
+    ready: bool,
+    now: u64,
+) -> serde_json::Value {
+    let state = claim_state(feature, now);
+    let mut exported = serde_json::json!({
+        "id": id,
+        "status": feature.status.to_string(),
+        "risk": feature.risk,
+        "problem": feature.problem,
+        "depends_on": feature.dependencies,
+        "ready": ready,
+        "claimed_by": feature.claimed_by,
+        "claim_state": claim_state_label(&state),
+        "claim_reclaimable": state.is_reclaimable(),
+        "merge_blockers": db.check_merge_ready(id),
+    });
+    if let Some(completion) = db.completion_fact(id) {
+        let object = exported.as_object_mut().expect("feature JSON is an object");
+        object.insert(
+            "completed_at".to_string(),
+            serde_json::json!(completion.completed_at),
+        );
+        object.insert(
+            "completion_outcome".to_string(),
+            serde_json::json!(feature.status.to_string()),
+        );
+        object.insert(
+            "completion_source".to_string(),
+            serde_json::json!(completion.source.as_str()),
+        );
+        object.insert(
+            "completion_resolution".to_string(),
+            serde_json::json!(completion.resolution.as_str()),
+        );
+    }
+    exported
+}
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
@@ -498,19 +540,8 @@ pub(super) fn execute(
                     .features
                     .iter()
                     .filter(|(id, _)| !db.feature_archived(id))
-                    .map(|(id, f)| {
-                        serde_json::json!({
-                            "id": id,
-                            "status": f.status.to_string(),
-                            "risk": f.risk,
-                            "problem": f.problem,
-                            "depends_on": f.dependencies,
-                            "ready": ready.contains(id),
-                            "claimed_by": f.claimed_by,
-                            "claim_state": claim_state_label(&claim_state(f, now)),
-                            "claim_reclaimable": claim_state(f, now).is_reclaimable(),
-                            "merge_blockers": db.check_merge_ready(id),
-                        })
+                    .map(|(id, feature)| {
+                        show_plan_feature_json(db, id, feature, ready.contains(id), now)
                     })
                     .collect();
                 let groups: Vec<serde_json::Value> = db

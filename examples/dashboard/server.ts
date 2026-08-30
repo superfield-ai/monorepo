@@ -9,9 +9,15 @@
  * than something this server should re-derive.
  */
 
-import { resolve, join, basename } from "node:path";
+import { resolve, join } from "node:path";
 import { existsSync } from "node:fs";
-import { parseTestTotals, dedupeCiFailures, claimFromExport } from "./ci.ts";
+import {
+  parseTestTotals,
+  dedupeCiFailures,
+  claimFromExport,
+  completionFromExport,
+  completionAtForRecent,
+} from "./ci.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const PUBLIC_DIR = join(import.meta.dir, "public");
@@ -29,80 +35,6 @@ function resolveBinary(): string {
   return Bun.which("forgectl") ?? "forgectl";
 }
 const FCTL = resolveBinary();
-
-/* AGENTS.md: the plan is a sibling repo, <repo>.plan. Nothing in forgectl prints
-   its location, so follow the documented convention and let it be overridden. */
-const PLAN_REPO = Bun.env.PLAN_REPO ?? join(REPO_ROOT, "..", `${basename(REPO_ROOT)}.plan`);
-
-async function git(cwd: string, ...args: string[]): Promise<string | null> {
-  try {
-    const p = Bun.spawn(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "ignore" });
-    const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
-    return code === 0 ? out : null;
-  } catch {
-    return null;
-  }
-}
-
-/* forgectl records no completion timestamp — `claimed_at` is the only time
-   field on a feature. Two places do record one:
-
-   - the plan repo, where every mutating command is exactly one commit, so
-     `forgectl merge-feature <id>` carries the moment the tool recorded the merge;
-   - the code repo, where a feature's merge_commit has a commit date.
-
-   The plan repo is authoritative but only reaches back to the file-store
-   migration; merge_commit covers some merges made before it. A feature
-   completed before the file store and without a merge commit has no
-   recoverable time anywhere, and is reported as unknown rather than guessed
-   at — a made-up "done 3 minutes ago" is worse than an honest gap. */
-const completedAt = new Map<string, number>();
-const noTimeFor = new Set<string>();
-let planScanKey = "";
-
-async function refreshCompletionTimes(features: Record<string, any>) {
-  const done = Object.entries(features).filter(([, f]) => DONE.has(f.status));
-  const key = done.map(([id]) => id).sort().join(",");
-
-  if (key !== planScanKey) {
-    planScanKey = key;
-    const log = await git(PLAN_REPO, "log", "--format=%ct%x00%s");
-    if (log) {
-      // Newest first, so the last write wins and that is the earliest commit
-      // recording the feature as done.
-      for (const line of log.split("\n")) {
-        const [ct, subject = ""] = line.split("\u0000");
-        // The commit subject is built from argv[0] verbatim (see
-        // `subject_of` in crates/core/src/plan/mod.rs), so it records
-        // whatever binary name was actually typed at the time — `fctl` for
-        // every commit made before the rename, `forgectl` for every one
-        // made after. Both prefixes have to match or the older history
-        // silently loses its completion timestamp.
-        let m = /^(?:fctl|forgectl) merge-feature (\S+)/.exec(subject);
-        if (!m) {
-          const w = /^(?:fctl|forgectl) set-status (\S+) wontfix/.exec(subject);
-          if (w) m = w;
-        }
-        if (m) completedAt.set(m[1], Number(ct));
-      }
-    }
-  }
-
-  for (const [id, f] of done) {
-    if (completedAt.has(id)) continue;
-    const exportedTime = f.archivedAt ?? f.archived_at ?? f.completed_at;
-    if (exportedTime) {
-      completedAt.set(id, Number(exportedTime));
-      continue;
-    }
-    if (noTimeFor.has(id)) continue;
-    const sha = f.mergeCommit;
-    const out = sha ? await git(REPO_ROOT, "log", "-1", "--format=%ct", sha) : null;
-    const t = out && Number(out.trim());
-    if (t) completedAt.set(id, t);
-    else noTimeFor.add(id);
-  }
-}
 
 async function forgectl(...args: string[]): Promise<{ out: string; err: string }> {
   const proc = Bun.spawn([FCTL, ...args], {
@@ -261,6 +193,7 @@ async function snapshot() {
     // incompatible export, not permission for this client to invent a second
     // lease implementation and silently disagree again.
     const claim = claimFromExport(f);
+    const completion = completionFromExport(f);
     features[id] = {
       ci,
       id,
@@ -274,8 +207,10 @@ async function snapshot() {
       claimed: f.claimed_by ?? f.claimedBy ?? null,
       claimedAt: f.claimed_at ?? f.claimedAt ?? null,
       claim,
+      completion,
       archived: f.active === false,
       archivedAt: f.archived_at ?? f.completed_at ?? null,
+      doneAt: completionAtForRecent(completion),
       mergeCommit: f.merge_commit ?? f.mergeCommit ?? null,
       criteria: f.acceptance_criteria ?? f.criteria ?? [],
       testPlan: f.test_plan ?? f.testPlan ?? [],
@@ -291,12 +226,12 @@ async function snapshot() {
     };
   }
 
-  await refreshCompletionTimes(features);
   let unknownDone = 0;
-  for (const [id, f] of Object.entries(features) as [string, any][]) {
+  let guessedDone = 0;
+  for (const f of Object.values(features) as any[]) {
     if (!DONE.has(f.status)) continue;
-    f.doneAt = completedAt.get(id) ?? f.archivedAt ?? null;
     if (f.doneAt === null) unknownDone++;
+    if (f.completion?.source === "guessed") guessedDone++;
   }
 
   const all = Object.values(features);
@@ -359,6 +294,7 @@ async function snapshot() {
     ciSummary,
     ciFailures,
     doneUnknownTime: unknownDone,
+    doneGuessedTime: guessedDone,
     takenAt,
     leaseLength,
   };
@@ -396,6 +332,7 @@ function makePatch(from: any, to: any) {
     next: to.next,
     ciSummary: to.ciSummary,
     doneUnknownTime: to.doneUnknownTime,
+    doneGuessedTime: to.doneGuessedTime,
     features,
   };
   if (!same(from.ciFailures, to.ciFailures)) patch.ciFailures = to.ciFailures;

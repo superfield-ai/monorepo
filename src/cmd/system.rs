@@ -46,6 +46,24 @@ fn export_envelope(
             "active".to_string(),
             serde_json::json!(active_feature_ids.contains(id)),
         );
+        if let Some(completion) = db.completion_fact(id) {
+            exported.insert(
+                "completed_at".to_string(),
+                serde_json::json!(completion.completed_at),
+            );
+            exported.insert(
+                "completion_outcome".to_string(),
+                serde_json::json!(feature.status.to_string()),
+            );
+            exported.insert(
+                "completion_source".to_string(),
+                serde_json::json!(completion.source.as_str()),
+            );
+            exported.insert(
+                "completion_resolution".to_string(),
+                serde_json::json!(completion.resolution.as_str()),
+            );
+        }
     }
 
     let groups = db_object
@@ -370,7 +388,7 @@ mod tests {
         let envelope = export_envelope(&db, now, &active, &HashSet::new()).unwrap();
         let features = envelope["db"]["features"].as_object().unwrap();
 
-        assert_eq!(envelope["schema_version"], 13);
+        assert_eq!(envelope["schema_version"], SCHEMA_VERSION);
         assert_eq!(envelope["taken_at"], now);
         assert_eq!(envelope["lease_length"], lease);
         assert_eq!(features["held"]["claim_state"], "held");
@@ -383,6 +401,174 @@ mod tests {
         assert_eq!(features["unclaimed"]["claim_state"], "unclaimed");
         assert_eq!(features["released"]["active"], false);
         assert_eq!(features["held"]["active"], true);
+    }
+
+    #[test]
+    fn export_names_completion_time_outcome_source_and_resolution() {
+        let mut merged = feature("merged");
+        merged.status = FeatureStatus::Merged;
+        merged.archived_at = Some(1_755_820_801);
+        let mut wontfix = feature("wontfix");
+        wontfix.status = FeatureStatus::Wontfix;
+        wontfix.archived_at = Some(1_767_225_602);
+
+        let mut db = Database::new();
+        db.add_feature(merged);
+        db.add_feature(wontfix);
+        db.add_feature(feature("open"));
+        db.seed_completion_fact(
+            "merged",
+            1_755_820_801,
+            forge_core::plan::schema::CompletionSource::Established,
+        );
+        db.seed_completion_fact(
+            "wontfix",
+            1_767_225_602,
+            forge_core::plan::schema::CompletionSource::Established,
+        );
+
+        let envelope = export_envelope(&db, 2_000_000, &HashSet::new(), &HashSet::new()).unwrap();
+        let features = &envelope["db"]["features"];
+        assert_eq!(features["merged"]["completed_at"], 1_755_820_801u64);
+        assert_eq!(features["merged"]["completion_outcome"], "merged");
+        assert_eq!(features["merged"]["completion_source"], "established");
+        assert_eq!(features["merged"]["completion_resolution"], "exact");
+        assert_eq!(features["wontfix"]["completed_at"], 1_767_225_602u64);
+        assert_eq!(features["wontfix"]["completion_outcome"], "wontfix");
+        assert!(features["open"].get("completed_at").is_none());
+        assert!(features["open"].get("completion_outcome").is_none());
+        assert!(features["open"].get("completion_source").is_none());
+        assert!(features["open"].get("completion_resolution").is_none());
+    }
+
+    #[test]
+    fn resolver_fallback_exports_as_guessed_and_round_trips() {
+        let root = std::env::temp_dir().join(format!(
+            "forgectl-completion-export-round-trip-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.plan");
+        let restored = root.join("restored.plan");
+
+        let mut merged = feature("merged-without-git-date");
+        merged.status = FeatureStatus::Merged;
+        let mut db = Database::new();
+        db.add_feature(merged);
+        db.save(&source).unwrap();
+
+        let envelope = export_envelope(&db, 2_000_000, &HashSet::new(), &HashSet::new()).unwrap();
+        let exported = &envelope["db"]["features"]["merged-without-git-date"];
+        assert_eq!(exported["completion_source"], "guessed");
+        assert_eq!(exported["completion_resolution"], "exact");
+        let completed_at = exported["completed_at"].as_u64().unwrap();
+
+        let raw = serde_json::to_string(&envelope).unwrap();
+        import_database(&restored, &raw, false).unwrap();
+        let mut loaded = Database::load(&restored).unwrap();
+        loaded.thaw_feature("merged-without-git-date").unwrap();
+        let fact = loaded.completion_fact("merged-without-git-date").unwrap();
+        assert_eq!(fact.completed_at, completed_at);
+        assert_eq!(
+            fact.source,
+            forge_core::plan::schema::CompletionSource::Guessed
+        );
+        assert_eq!(
+            fact.resolution,
+            forge_core::plan::schema::CompletionResolution::Exact
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dormant_export_is_month_resolution_and_thaw_makes_it_exact() {
+        let root = std::env::temp_dir().join(format!(
+            "forgectl-completion-resolution-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("plan");
+        let exact = 1_755_820_801;
+
+        let mut done = feature("done");
+        done.status = FeatureStatus::Wontfix;
+        done.archived_at = Some(exact);
+        let mut db = Database::new();
+        db.add_feature(done);
+        db.save(&store).unwrap();
+
+        let mut loaded = Database::load(&store).unwrap();
+        let dormant =
+            export_envelope(&loaded, 2_000_000, &HashSet::new(), &HashSet::new()).unwrap();
+        assert_eq!(
+            dormant["db"]["features"]["done"]["completion_resolution"],
+            "month"
+        );
+        assert_eq!(
+            dormant["db"]["features"]["done"]["completion_source"],
+            "unknown"
+        );
+
+        loaded.thaw_feature("done").unwrap();
+        let thawed = export_envelope(&loaded, 2_000_000, &HashSet::new(), &HashSet::new()).unwrap();
+        assert_eq!(thawed["db"]["features"]["done"]["completed_at"], exact);
+        assert_eq!(
+            thawed["db"]["features"]["done"]["completion_resolution"],
+            "exact"
+        );
+        assert_eq!(
+            thawed["db"]["features"]["done"]["completion_source"],
+            "established"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_accepts_the_export_shape_before_completion_fields() {
+        let root = std::env::temp_dir().join(format!(
+            "forgectl-old-completion-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = root.join("plan");
+
+        let mut done = feature("done");
+        done.status = FeatureStatus::Wontfix;
+        done.archived_at = Some(1_755_820_801);
+        let mut db = Database::new();
+        db.add_feature(done);
+        let mut envelope =
+            export_envelope(&db, 2_000_000, &HashSet::new(), &HashSet::new()).unwrap();
+        envelope["schema_version"] = serde_json::json!(13);
+        let feature = envelope["db"]["features"]["done"].as_object_mut().unwrap();
+        for field in [
+            "completed_at",
+            "completion_outcome",
+            "completion_source",
+            "completion_resolution",
+        ] {
+            feature.remove(field);
+        }
+
+        let raw = serde_json::to_string(&envelope).unwrap();
+        let (_, _, version) = import_database(&store, &raw, false).unwrap();
+        assert_eq!(version, 13);
+        let mut loaded = Database::load(&store).unwrap();
+        loaded.thaw_feature("done").unwrap();
+        let fact = loaded.completion_fact("done").unwrap();
+        assert_eq!(fact.completed_at, 1_755_820_801);
+        assert_eq!(
+            fact.source,
+            forge_core::plan::schema::CompletionSource::Established
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

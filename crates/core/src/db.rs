@@ -1,4 +1,6 @@
 include!("db_header.rs");
+mod completion;
+
 impl Database {
     pub fn new() -> Self {
         Self::default()

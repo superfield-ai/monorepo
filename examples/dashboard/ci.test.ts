@@ -14,7 +14,10 @@ import {
   classify,
   claimFromExport,
   formatDuration,
+  completionFromExport,
+  completionAtForRecent,
 } from "./ci.ts";
+import completionFixture from "./fixtures/completion-export.json";
 
 const runA = `   Compiling forge-core v0.1.0 (/drive2/home/lucas/superfield/ctl/crates/core)
 warning: unused variable: \`ctx\`
@@ -183,6 +186,58 @@ describe("claimFromExport", () => {
     expect(() => claimFromExport({ claimed_by: "legacy-worker" })).toThrow(
       "missing a valid claim_state",
     );
+  });
+});
+
+describe("completionFromExport", () => {
+  test("builds completion facts from an export fixture alone", () => {
+    const features = completionFixture.db.features;
+    expect(completionFromExport(features.merged)).toEqual({
+      at: 1788048001,
+      outcome: "merged",
+      source: "established",
+      resolution: "exact",
+    });
+    expect(completionFromExport(features.wontfix)).toEqual({
+      at: 1788048060,
+      outcome: "wontfix",
+      source: "guessed",
+      resolution: "exact",
+    });
+    expect(completionFromExport(features.todo)).toBeNull();
+  });
+
+  test("keeps archive month resolution explicit", () => {
+    const completion = completionFromExport(completionFixture.db.features.month);
+    expect(completion).toEqual({
+      at: 1785542400,
+      outcome: "merged",
+      source: "unknown",
+      resolution: "month",
+    });
+    expect(completionAtForRecent(completion)).toBeNull();
+  });
+
+  test("builds a Recently done window from the export fixture alone", () => {
+    const now = 1788048100;
+    const recent = Object.entries(completionFixture.db.features)
+      .map(([id, feature]) => [id, completionAtForRecent(completionFromExport(feature))] as const)
+      .filter(([, at]) => at !== null && now - at <= 900)
+      .map(([id]) => id);
+    expect(recent).toEqual(["merged", "wontfix"]);
+  });
+
+  test("refuses a partial completion fact instead of inventing missing metadata", () => {
+    expect(() => completionFromExport({ completed_at: 1788048001 })).toThrow(
+      "missing a valid completion_outcome",
+    );
+  });
+
+  test("server has no git completion process or plan-repo configuration", async () => {
+    const server = await Bun.file(new URL("./server.ts", import.meta.url)).text();
+    expect(server).not.toContain("PLAN_REPO");
+    expect(server).not.toContain("refreshCompletionTimes");
+    expect(server).not.toContain('Bun.spawn(["git"');
   });
 });
 

@@ -11,14 +11,14 @@
 //! flag to forget and no command arm to audit: the field is not in the struct.
 //!
 //! The one exception, and it is the decision the whole archive rests on: a
-//! file under `archive/<YYYY>/<MM>/` carries exactly two extra keys, `outcome`
-//! and `completed_at`. Merged-ness and wontfix-ness are the two facts that
-//! must survive losing every cache and every git object, because three
-//! `SCHEMA_VERSION` wipes have already erased them once each. They live in the
-//! path and in those two keys, and nowhere else. Both are
-//! `skip_serializing_if = "Option::is_none"`, so an active file never grows
-//! them and an archive move stays a move — `plan-archive-completed` asks for
-//! "content byte-identical" across it.
+//! file under `archive/<YYYY>/<MM>/` carries `outcome` and `completed_at`, plus
+//! `completion_guessed` when [`Dates::resolve`] could not establish a merged
+//! feature's instant. Merged-ness, wontfix-ness, completion time and its
+//! provenance must survive losing every cache and every git object, because
+//! three `SCHEMA_VERSION` wipes have already erased the terminal facts once
+//! each. The optional keys are omitted from active files, so an archive move
+//! stays a move — `plan-archive-completed` asks for "content byte-identical"
+//! across it apart from the archive facts.
 //!
 //! ## Version dispatch
 //!
@@ -26,17 +26,19 @@
 //! [`read_group_file`] turn that number into one of four outcomes, and the
 //! asymmetry between them is the point of criterion 7:
 //!
-//! - `== 1` — read with the current reader.
-//! - `< 1`, or the key absent — read with the [`FeatureFileV0`] ancestor,
+//! - `== PLAN_FORMAT_VERSION` — read with the current reader.
+//! - `< PLAN_FORMAT_VERSION`, or the key absent — read with the
+//!   [`FeatureFileV0`] ancestor,
 //!   whose every key is optional, and upgrade forward. v0 exists from day one
 //!   so that the upgrade path has a rung that is actually exercised rather
 //!   than an imaginary future one.
-//! - `> 1` — read with the current reader *anyway*: unknown keys are ignored,
-//!   missing keys default, and the file loads. A version bump never refuses to
-//!   load again. What a newer file loses is the right to be rewritten, which
-//!   the store enforces by refusing to save while one is present.
-//! - `> 1` and unreadable even so — skipped, with the parser's diagnostic
-//!   carried out for the caller to print.
+//! - `> PLAN_FORMAT_VERSION` — read with the current reader *anyway*: unknown
+//!   keys are ignored, missing keys default, and the file loads. A version
+//!   bump never refuses to load again. What a newer file loses is the right to
+//!   be rewritten, which the store enforces by refusing to save while one is
+//!   present.
+//! - `> PLAN_FORMAT_VERSION` and unreadable even so — skipped, with the
+//!   parser's diagnostic carried out for the caller to print.
 //!
 //! A file at *our* version that does not parse is not any of those: it is
 //! corruption, and it returns `Err`. A partial load followed by a save is how
@@ -55,13 +57,17 @@ use crate::plan::yaml;
 use crate::plan::{git, Dormancy, StoreState};
 use crate::types::{CompletionRule, Feature, Group, GroupChild, ParallelGroup};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Version of the per-file plan format.
 ///
 /// Distinct from `SCHEMA_VERSION`, which now means only "export envelope
-/// version" and stays at 12. This one is stamped into every plan file and is
+/// version". This one is stamped into every plan file and is
 /// what [`read_feature_file`] dispatches on. Bumping it is an ordinary
 /// change: older files upgrade forward, newer files still load.
-pub const PLAN_FORMAT_VERSION: u32 = 1;
+pub const PLAN_FORMAT_VERSION: u32 = 2;
 
 // --- plan.yaml ---
 
@@ -168,6 +174,11 @@ pub struct FeatureFileV1 {
     /// two can never disagree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<u64>,
+    /// Whether [`Dates::resolve`] had to use its fallback for a merged
+    /// feature. Persisting the decision keeps later readers from presenting
+    /// an invented instant as one established by git.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completion_guessed: bool,
 }
 
 /// The feature-file ancestor: the same keys, none of them required.
@@ -213,6 +224,8 @@ pub struct FeatureFileV0 {
     pub outcome: Option<String>,
     #[serde(default)]
     pub completed_at: Option<u64>,
+    #[serde(default)]
+    pub completion_guessed: bool,
 }
 
 impl FeatureFileV0 {
@@ -241,6 +254,7 @@ impl FeatureFileV0 {
             test_surfaces: self.test_surfaces,
             outcome: self.outcome,
             completed_at: self.completed_at,
+            completion_guessed: self.completion_guessed,
         }
     }
 }
@@ -265,6 +279,14 @@ impl FeatureFileV1 {
     /// with no outcome is a feature that comes back from the next load as
     /// `Proposed`.
     pub fn from_feature(feature: &Feature, completed_at: Option<u64>) -> Result<Self, String> {
+        Self::from_feature_with_completion(feature, completed_at, false)
+    }
+
+    pub fn from_feature_with_completion(
+        feature: &Feature,
+        completed_at: Option<u64>,
+        completion_guessed: bool,
+    ) -> Result<Self, String> {
         let outcome = match completed_at {
             None => None,
             Some(_) => Some(outcome_of(feature.status).ok_or_else(|| {
@@ -295,6 +317,7 @@ impl FeatureFileV1 {
             test_surfaces: feature.test_surfaces.clone(),
             outcome: outcome.map(|o| o.to_string()),
             completed_at,
+            completion_guessed: completed_at.is_some() && completion_guessed,
         })
     }
 
@@ -804,6 +827,16 @@ pub fn month_label(key: (i64, u32)) -> String {
     format!("{:04}-{:02}", key.0, key.1)
 }
 
+/// An exact Unix second in the UTC spelling used by CLI completion output.
+pub fn instant_label(timestamp: u64) -> String {
+    let (year, month, day) = utc_year_month_day(timestamp);
+    let seconds = timestamp % 86_400;
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    let second = seconds % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// `YYYY-MM` back into a year and a month, or `None` for anything that is not
 /// one — the inverse of [`month_label`], and the same `1..=12` guard the load
 /// applies to an `archive/<YYYY>/<MM>` directory name.
@@ -981,7 +1014,58 @@ pub fn read_group_file(text: &str) -> Result<FileRead<GroupFileV1>, String> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompletedAt {
     pub features: BTreeMap<String, u64>,
+    pub guessed_features: BTreeSet<String>,
     pub groups: BTreeMap<String, u64>,
+}
+
+/// The completion information a client may consume without knowing how the
+/// archive is laid out. `source` says whether the value was established;
+/// `resolution` says how precisely the value is known. Neither may be inferred
+/// from the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionFact {
+    pub completed_at: u64,
+    pub source: CompletionSource,
+    pub resolution: CompletionResolution,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionSource {
+    /// The completion resolver found or recorded the event's real instant.
+    Established,
+    /// The resolver exhausted its evidence and pinned a fallback instant.
+    Guessed,
+    /// A dormant archive path establishes only its month. Reading the file
+    /// reveals whether its exact instant was established or guessed.
+    Unknown,
+}
+
+impl CompletionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Established => "established",
+            Self::Guessed => "guessed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionResolution {
+    /// `completed_at` identifies the completion instant to the second.
+    Exact,
+    /// `completed_at` is the start of the known archive month, not an event
+    /// timestamp that a client may render as an exact instant.
+    Month,
+}
+
+impl CompletionResolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Month => "month",
+        }
+    }
 }
 
 /// Render every plan file a `Database` implies, keyed by its store-relative
@@ -1026,7 +1110,11 @@ pub fn render(
         // save fails here rather than one file quietly landing outside the
         // store.
         validate_entity_id("feature", id)?;
-        let file = FeatureFileV1::from_feature(feature, completed.features.get(id).copied())?;
+        let file = FeatureFileV1::from_feature_with_completion(
+            feature,
+            completed.features.get(id).copied(),
+            completed.guessed_features.contains(id),
+        )?;
         out.insert(file.path(), yaml::emit(&file)?);
     }
     let groups: BTreeMap<&String, &Group> = db.groups.iter().collect();
@@ -1095,9 +1183,11 @@ pub(super) fn completion_dates(
         if state.dormant.features.contains_key(id) {
             continue;
         }
-        dates
-            .features
-            .insert(id.clone(), resolver.resolve(id, feature, state));
+        let (at, guessed) = resolver.resolve(id, feature, state);
+        dates.features.insert(id.clone(), at);
+        if guessed {
+            dates.guessed_features.insert(id.clone());
+        }
     }
 
     // Said once, after the loop, and only about features that were merged: a
@@ -1306,21 +1396,26 @@ impl<'a> Dates<'a> {
         }
     }
 
-    pub(super) fn resolve(&mut self, id: &str, feature: &Feature, state: &StoreState) -> u64 {
+    pub(super) fn resolve(
+        &mut self,
+        id: &str,
+        feature: &Feature,
+        state: &StoreState,
+    ) -> (u64, bool) {
         if let Some(at) = state.completed.features.get(id) {
-            return *at;
+            return (*at, state.completed.guessed_features.contains(id));
         }
         if let Some(at) = feature.archived_at {
-            return at;
+            return (at, state.completed.guessed_features.contains(id));
         }
         if let Some(repo) = self.code_repo() {
             if let Some(sha) = &feature.merge_commit {
                 if let Some(at) = commit_date(&repo, sha) {
-                    return at;
+                    return (at, false);
                 }
             }
             if let Some(at) = self.trunk_scan().get(id).copied() {
-                return at;
+                return (at, false);
             }
         }
         // Nothing that *knows* answered. A merged feature has a real merge
@@ -1329,13 +1424,14 @@ impl<'a> Dates<'a> {
         // from the next save on. Say so. A `wontfix` feature is not in that
         // position: there was never a merge, so a fallback date is the only
         // honest answer there is and announcing it would be noise.
-        if feature.status == crate::model::FeatureStatus::Merged {
+        let guessed = feature.status == crate::model::FeatureStatus::Merged;
+        if guessed {
             self.guessed.push(id.to_string());
         }
         if let Some(at) = self.plan_head() {
-            return at;
+            return (at, guessed);
         }
-        self.now
+        (self.now, guessed)
     }
 
     /// The code repository, worked out once and only when something actually

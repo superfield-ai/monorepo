@@ -506,7 +506,7 @@ fn claim_names_the_status_it_read_not_the_archive_stubs_placeholder() {
     let done = forgectl_as(&root, &store, None, &["set-status", "aa", "wontfix"]);
     assert!(done.status.success(), "{}", stdout(&done));
     assert!(
-        stdout(&forgectl_as(&root, &store, None, &["show-feature", "aa"])).contains("Archived:"),
+        stdout(&forgectl_as(&root, &store, None, &["show-feature", "aa"])).contains("Completed:"),
         "fixture assumption: finished work is filed into the archive"
     );
 
