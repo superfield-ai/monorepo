@@ -1347,6 +1347,12 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         let Some(file) = accept(read, &slot.relative, &mut state) else {
             continue;
         };
+        if let Some(at) = file.completed_at {
+            state.completed.features.insert(slot.id.clone(), at);
+            if file.completion_guessed {
+                state.completed.guessed_features.insert(slot.id.clone());
+            }
+        }
         let feature = file
             .into_feature(&slot.id)
             .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
@@ -1715,6 +1721,12 @@ pub fn thaw_feature(state: &mut StoreState, id: &str) -> Result<Option<Feature>,
     let Some(file) = accept(read, &relative, state) else {
         return Err(illegible_archive("feature", id, &relative));
     };
+    if let Some(at) = file.completed_at {
+        state.completed.features.insert(id.to_string(), at);
+        if file.completion_guessed {
+            state.completed.guessed_features.insert(id.to_string());
+        }
+    }
     let feature = file
         .into_feature(id)
         .map_err(|e| format!("{}: {}", relative.display(), e))?;

@@ -1377,7 +1377,7 @@
         // anything.
         let newer = std::fs::read_to_string(store.join("features/x.yaml"))
             .expect("the feature file must be there")
-            .replace("format_version: 1", "format_version: 99");
+            .replace("format_version: 2", "format_version: 99");
         std::fs::write(store.join("features/x.yaml"), newer).expect("the store must be writable");
 
         let mut poisoned = Database::load(&store).expect("a newer file must still load");
@@ -1732,4 +1732,3 @@
 
         let _ = std::fs::remove_dir_all(&root);
     }
-

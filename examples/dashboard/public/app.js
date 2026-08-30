@@ -269,7 +269,7 @@ function paintDetail() {
       ${cell("Review", esc(String(ci.review).toLowerCase()))}
       ${cell("Mergeable", ci.mergeable ? "yes" : "no")}
       ${cell("Claim", claimCell)}
-      ${f.doneAt ? cell("Completed", sinceText(f.doneAt)) : ""}
+      ${f.completion ? cell("Completed", completionAge(f)) : ""}
       ${f.archivedAt ? cell("Archived", sinceText(f.archivedAt)) : ""}
       ${f.rank !== null && f.rank !== undefined ? cell("Pick order", `#${f.rank + 1}`) : ""}
       ${isNext && data.next.pos ? cell("Position", `${data.next.pos} of ${data.next.posOf} in group`) : ""}
@@ -386,6 +386,15 @@ function sinceText(t) {
   return h < 24 ? `${Math.round(h)}h ago` : `${Math.round(h / 24)}d ago`;
 }
 
+function completionAge(f) {
+  const at = f.completion?.at ?? f.doneAt;
+  if (f.completion?.resolution === "month") {
+    return `${new Date(at * 1000).toISOString().slice(0, 7)} (month precision)`;
+  }
+  const age = sinceText(at);
+  return f.completion?.source === "guessed" ? `about ${age} (guessed)` : age;
+}
+
 function renderRecent(d) {
   if (!recentExplicit) {
     recentWindow = WINDOWS.find((w) => doneWithin(d, w.s).length)?.s ?? WINDOWS[WINDOWS.length - 1].s;
@@ -397,17 +406,17 @@ function renderRecent(d) {
     b.setAttribute("aria-pressed", String(Number(b.dataset.w) === recentWindow)),
   );
 
-  // forgectl stores no completion time, so say how much of the past is simply
-  // not recoverable rather than implying nothing happened.
   const gap = d.doneUnknownTime
-    ? ` ${d.doneUnknownTime} earlier completion${d.doneUnknownTime === 1 ? " has" : "s have"} no recorded time —
-       forgectl stores none, and these predate the plan's file history.`
+    ? ` ${d.doneUnknownTime} completion${d.doneUnknownTime === 1 ? " has" : "s have"} no exact completion instant.`
+    : "";
+  const guesses = d.doneGuessedTime
+    ? ` ${d.doneGuessedTime} completion time${d.doneGuessedTime === 1 ? " is" : "s are"} explicitly marked guessed.`
     : "";
   setHTML(
     $("recent-note"),
     rows.length
-      ? `${rows.length} completed in the last ${win.label}.${gap}`
-      : `Nothing completed in the last ${win.label}.${gap}`,
+      ? `${rows.length} completed in the last ${win.label}.${gap}${guesses}`
+      : `Nothing completed in the last ${win.label}.${gap}${guesses}`,
   );
 
   setHTML(
@@ -415,7 +424,7 @@ function renderRecent(d) {
     rows.length
       ? rows
           .map((f) =>
-            taskRow(f, sinceText(f.doneAt), `risk ${f.risk}${f.mergeCommit ? ` · ${f.mergeCommit.slice(0, 7)}` : ""} — open detail`),
+            taskRow(f, completionAge(f), `risk ${f.risk}${f.mergeCommit ? ` · ${f.mergeCommit.slice(0, 7)}` : ""} — open detail`),
           )
           .join("")
       : "",

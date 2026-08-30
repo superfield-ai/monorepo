@@ -135,23 +135,18 @@ window. The window auto-selects the tightest one with anything in it, so a quiet
 stretch widens the view instead of showing an empty box; clicking one pins it.
 Labels refresh every second, so "3 min ago" stays true between patches.
 
-**forgectl records no completion timestamp.** `claimed_at` is the only time
-field on a feature, so the time has to be recovered from git:
+Completion comes directly from `forgectl export`: `completed_at` is the instant
+work finished, `completion_outcome` says whether it merged or was closed as
+wontfix, and `completion_source` distinguishes an established value from a
+resolver fallback marked `guessed`. An unthawed archive slot reports an
+`unknown` source until its file is read. `completion_resolution` is `exact`
+when the timestamp is known to the second and `month` when only the archive
+slot is known. The dashboard preserves those distinctions: guessed values are
+labelled as such, and month-resolution values are never rendered as precise
+relative times.
 
-- the **plan repo**, where every mutating command is exactly one commit, so
-  `forgectl merge-feature <id>` carries the moment the tool recorded the merge;
-- the **code repo**, where a feature's `merge_commit` has a commit date.
-
-The plan repo is authoritative but only reaches back to the file-store
-migration, and `merge_commit` is set on only some merges. On this plan that
-recovers 6 of 22 completions. The rest are stated as unknown in the section
-note rather than guessed at or quietly dropped — a fabricated "done 3 minutes
-ago" is worse than an honest gap, and the gap closes on its own as new work
-lands under the file store.
-
-The plan repo is located by the convention in `AGENTS.md` (`<repo>.plan`
-alongside the code repo) since nothing in `forgectl` prints it; `PLAN_REPO`
-overrides, and a missing plan repo degrades to `merge_commit` alone.
+The dashboard does not inspect either git repository for completion dates.
+forgectl's resolver owns that derivation and the export is the client contract.
 
 ## The state code
 
@@ -281,7 +276,6 @@ human (failed, or stale), no colour for a branch never run.
 | `PORT` | `8787` | listen port |
 | `HOST` | `0.0.0.0` | listen address; use `127.0.0.1` to keep it local |
 | `POLL_MS` | `5000` | how often to re-read the plan |
-| `PLAN_REPO` | `../<repo>.plan` | plan repo, for completion timestamps |
 | `FORGECTL_BIN` | — | override the binary |
 
 Binary resolution follows the order in `AGENTS.md`: `$FORGECTL_BIN`, then

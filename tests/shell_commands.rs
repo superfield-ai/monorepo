@@ -144,6 +144,46 @@ fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+#[test]
+fn show_plan_json_carries_the_completion_fact_for_done_records_it_reports() {
+    let (root, repo, store) = repo_and_store("show-plan-completion");
+    let added = forgectl(
+        &repo,
+        &store,
+        &["add-feature", "done", "finished work", "feature/done"],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+
+    let out = session(
+        &repo,
+        &store,
+        None,
+        "set-status done wontfix\nshow-plan --json\nexit\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = stdout(&out);
+
+    let exported = forgectl(&repo, &store, &["export"]);
+    assert!(exported.status.success(), "{}", stderr(&exported));
+    let export: serde_json::Value = serde_json::from_slice(&exported.stdout).unwrap();
+    let completed_at = export["db"]["features"]["done"]["completed_at"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        said.contains(&format!("\"completed_at\": {completed_at}")),
+        "show-plan drifted from the stored completion time:\n{said}"
+    );
+    for expected in [
+        "\"completion_outcome\": \"wontfix\"",
+        "\"completion_source\": \"established\"",
+        "\"completion_resolution\": \"exact\"",
+    ] {
+        assert!(said.contains(expected), "missing {expected} in:\n{said}");
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

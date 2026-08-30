@@ -379,6 +379,34 @@
         );
     }
 
+    #[test]
+    fn a_guessed_completion_is_persisted_and_old_files_default_to_established() {
+        let mut feature = populated_feature();
+        feature.status = FeatureStatus::Merged;
+        let file = FeatureFileV1::from_feature_with_completion(
+            &feature,
+            Some(1_755_820_800),
+            true,
+        )
+        .unwrap();
+        let text = yaml::emit(&file).unwrap();
+        assert!(text.contains("completion_guessed: true\n"), "{text}");
+        let parsed = match read_feature_file(&text).unwrap() {
+            FileRead::Current(file) => file,
+            other => panic!("a current file must remain current: {other:?}"),
+        };
+        assert!(parsed.completion_guessed);
+
+        let old = text
+            .replace("format_version: 2", "format_version: 1")
+            .replace("completion_guessed: true\n", "");
+        let upgraded = match read_feature_file(&old).unwrap() {
+            FileRead::Upgraded(file) => file,
+            other => panic!("a v1 file must upgrade: {other:?}"),
+        };
+        assert!(!upgraded.completion_guessed);
+    }
+
     /// Archiving a feature that is not done is refused rather than written:
     /// a file in the archive with no outcome comes back from the next load as
     /// `Proposed`, which is the exact shape of the three wipes.
@@ -400,6 +428,12 @@
         // 2025-12-31T23:59:59Z and the new year one second later.
         assert_eq!(utc_year_month(1_767_225_599), (2025, 12));
         assert_eq!(utc_year_month(1_767_225_600), (2026, 1));
+    }
+
+    #[test]
+    fn exact_instants_include_the_second_in_utc() {
+        assert_eq!(instant_label(0), "1970-01-01T00:00:00Z");
+        assert_eq!(instant_label(1_709_251_199), "2024-02-29T23:59:59Z");
     }
 
     /// The day component the CI log layout partitions on, at the same days the
@@ -591,7 +625,7 @@
         let mut text =
             yaml::emit(&FeatureFileV1::from_feature(&populated_feature(), None).unwrap())
                 .unwrap()
-                .replace("format_version: 1", "format_version: 99");
+                .replace("format_version: 2", "format_version: 99");
         text.push_str("owner: 'someone'\nblast_radius: 4\n");
 
         match read_feature_file(&text).unwrap() {
@@ -665,7 +699,7 @@
         // The same file at a version this build owns is corruption, and still
         // refuses. "Skip it" is a licence a newer version earns, not one that
         // bad syntax earns.
-        let ours = text.replace("format_version: 99", "format_version: 1");
+        let ours = text.replace("format_version: 99", "format_version: 2");
         assert!(
             read_feature_file(&ours).is_err(),
             "a merge key at our own version is corruption, not a skip"
@@ -677,7 +711,7 @@
     /// next save would write out as the truth.
     #[test]
     fn a_corrupt_file_at_our_own_version_is_an_error() {
-        let err = read_feature_file("format_version: 1\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
+        let err = read_feature_file("format_version: 2\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
         assert!(
             err.contains("-->") && err.contains('^'),
             "the caret diagnostic must survive verbatim:\n{}",
@@ -693,7 +727,7 @@
         let text = yaml::emit(&PlanFile::from_database(&db)).unwrap();
         assert_eq!(
             text,
-            "format_version: 1\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
+            "format_version: 2\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
         );
 
         let mut back = Database::new();

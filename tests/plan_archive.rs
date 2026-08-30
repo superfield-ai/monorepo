@@ -262,10 +262,18 @@ fn an_archived_id_answers_show_feature_and_export_like_an_active_one() {
     );
     assert!(shown.contains("Status: wontfix"), "got:\n{}", shown);
     assert!(shown.contains("Risk: 7/10"), "got:\n{}", shown);
+    let archived_text = std::fs::read_to_string(archived_feature(&store)).unwrap();
+    let completed_at = match forge_core::plan::schema::read_feature_file(&archived_text).unwrap() {
+        forge_core::plan::schema::FileRead::Current(file)
+        | forge_core::plan::schema::FileRead::Upgraded(file) => file.completed_at.unwrap(),
+        other => panic!("the archive fixture must be readable: {other:?}"),
+    };
     assert!(
-        shown.contains(&format!("Archived: {}", filed_month(&store))),
-        "and it says where it is filed, which an active feature has nothing to \
-         say about:\n{}",
+        shown.contains(&format!(
+            "Completed: {} (exact; established; wontfix)",
+            forge_core::plan::schema::instant_label(completed_at)
+        )),
+        "and it prints the stored instant rather than only the filing month:\n{}",
         shown
     );
 
@@ -282,6 +290,10 @@ fn an_archived_id_answers_show_feature_and_export_like_an_active_one() {
          store under the wrong month: {}",
         dropped
     );
+    assert_eq!(dropped["completed_at"], completed_at);
+    assert_eq!(dropped["completion_outcome"], "wontfix");
+    assert_eq!(dropped["completion_source"], "established");
+    assert_eq!(dropped["completion_resolution"], "exact");
     assert_eq!(
         json["db"]["features"]["open"]["problem"], "still to do",
         "and the active half is still there too"

@@ -504,20 +504,29 @@ pub(super) fn execute(
                 println!("{}", why);
                 return CommandOutcome::failed();
             }
-            let archived_month = db
-                .features
-                .get(&id)
-                .filter(|_| db.feature_archived(&id))
-                .and_then(|f| f.archived_at)
-                .map(month_label);
+            let completion = db.completion_fact(&id);
             match db.features.get(&id) {
                 Some(f) => {
                     println!("Feature: {} ({})", f.id, f.kind);
                     println!("  Problem: {}", f.problem);
                     println!("  Branch: {}", f.branch_name);
                     println!("  Status: {}", f.status);
-                    if let Some(month) = &archived_month {
-                        println!("  Archived: {}", month);
+                    if let Some(completion) = completion {
+                        let when = match completion.resolution {
+                            forge_core::plan::schema::CompletionResolution::Exact => {
+                                forge_core::plan::schema::instant_label(completion.completed_at)
+                            }
+                            forge_core::plan::schema::CompletionResolution::Month => {
+                                month_label(completion.completed_at)
+                            }
+                        };
+                        println!(
+                            "  Completed: {} ({}; {}; {})",
+                            when,
+                            completion.resolution.as_str(),
+                            completion.source.as_str(),
+                            f.status
+                        );
                     }
                     println!("  Risk: {}/10", f.risk);
                     if let Some(ref q) = f.spec_quality {
