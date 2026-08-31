@@ -82,7 +82,7 @@ const TONE = {
   prog:  { line: "var(--s-prog)",      fill: "var(--s-prog-soft)",  ink: "var(--s-prog)" },
   wait:  { line: "var(--s-wait-line)", fill: "var(--s-wait-fill)",  ink: "var(--s-wait-ink)" },
   queue: { line: "var(--s-queue-line)", fill: "transparent",         ink: "var(--s-queue-ink)" },
-  block: { line: "var(--s-block)",     fill: "var(--s-block-soft)", ink: "var(--s-block)" },
+  block: { line: "var(--s-block)",     fill: "var(--s-block)", ink: "var(--s-block)" },
 };
 
 /* Hand-authored layout: positions are deliberate, state is not. Any group the
@@ -187,12 +187,47 @@ function renderRail(d) {
           if (!f) return "";
           const claim = getClaimState(f);
           const st = stateOf(f);
+          
+          let styleAttr = "";
+          let extraClasses = "";
+          if (st === "prog") {
+             let total = 0;
+             let satisfied = 0;
+             const check = (list) => {
+               if (!list) return;
+               for (const item of list) {
+                 if (typeof item === 'string') {
+                   total++;
+                   if (item.includes('[x]') || item.includes('[X]')) satisfied++;
+                 }
+               }
+             };
+             check(f.criteria);
+             check(f.testPlan);
+             let p = total === 0 ? 0 : (satisfied / total) * 100;
+
+             let stuckPct = 0;
+             if (f.branchTime) {
+                const age = Date.now() / 1000 - f.branchTime;
+                stuckPct = Math.min(100, Math.max(0, (age / (48 * 3600)) * 100));
+             }
+             if (stuckPct === 100) extraClasses += " stuck";
+             
+             // Blue is H:211, S:67%, L:37%
+             // Orange is H:26, S:87%, L:38%
+             const h = 211 - (211 - 26) * (stuckPct / 100);
+             const s = 67 + (87 - 67) * (stuckPct / 100);
+             const l = 37 + (38 - 37) * (stuckPct / 100);
+             const fillCol = `hsl(${h}, ${s}%, ${l}%)`;
+             
+             styleAttr = ` style="background: linear-gradient(to top, ${fillCol} ${p}%, transparent ${p}%); border-color: ${fillCol}"`;
+          }
           const claimTitle = claim.held
             ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
             : claim.expired
               ? ` · claim by ${shortAgentId(claim.holder)} expired (reclaimable)`
               : "";
-          return `<button class="tick st-${st}${f.status === "Wontfix" ? " wontfix" : ""}" data-open="${esc(k)}"
+          return `<button class="tick st-${st}${f.status === "Wontfix" ? " wontfix" : ""}${extraClasses}" data-open="${esc(k)}"${styleAttr}
             title="${esc(k)} — ${LABEL[f.status] || f.status}${claimTitle} — open detail"></button>`;
         })
         .join("")}</div>

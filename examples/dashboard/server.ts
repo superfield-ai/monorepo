@@ -114,7 +114,19 @@ function parseShowPlan(text: string) {
 const DONE = new Set(["Merged", "Wontfix"]);
 
 async function snapshot() {
-  const [exported, shown] = await Promise.all([forgectl("export"), forgectl("show-plan")]);
+  const [exported, shown, gitRefsText] = await Promise.all([
+    forgectl("export"), 
+    forgectl("show-plan"),
+    (async () => {
+      const proc = Bun.spawn(["git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], { cwd: REPO_ROOT, stdout: "pipe" });
+      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+      return code === 0 ? out : "";
+    })()
+  ]);
+  const gitRefs = new Map(gitRefsText.split("\n").filter(Boolean).map(l => {
+    const parts = l.trim().split(" ");
+    return [parts[0], Number(parts[1])];
+  }));
   const parsed = JSON.parse(exported.out);
   // Envelope is {schema_version, db}; older exports were just {db:…}.
   const db = parsed.db ?? parsed;
@@ -172,6 +184,8 @@ async function snapshot() {
     if (out) ciRuns.push({ id, output: out });
     const totals = out ? parseTestTotals(out) : { suites: 0, passed: 0, failed: 0, ignored: 0 };
     const ciHead = f.ci_head_sha ?? f.ciHeadSha ?? null;
+    const branchName = f.branch_name ?? f.branchName ?? id;
+    const branchTime = gitRefs.get(branchName) ?? null;
     const branchSha = f.branch_sha ?? f.branchSha ?? null;
     const ci = {
       ran: Boolean(ciHead),
@@ -203,7 +217,8 @@ async function snapshot() {
       kind: f.kind,
       deps: f.dependencies ?? f.depends_on ?? [],
       problem: f.problem,
-      branch: f.branch_name ?? f.branchName ?? id,
+      branch: branchName,
+      branchTime,
       claimed: f.claimed_by ?? f.claimedBy ?? null,
       claimedAt: f.claimed_at ?? f.claimedAt ?? null,
       claim,

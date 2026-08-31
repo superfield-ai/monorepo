@@ -14,11 +14,11 @@
   --rule:#DCE1E9; --rule-2:#C9D0DB;
   /* State code — the only four colours that carry meaning.
      green complete · blue in progress · filled neutral awaiting pickup ·
-     orange blocking, needs a human. Nothing else is allowed to encode state. */
+     grey blocking, needs a human. Nothing else is allowed to encode state. */
   --s-done:#2F7256;  --s-done-soft:#E4F0EA;
   --s-prog:#1F5C9E;  --s-prog-soft:#E3EDF8;
   --s-wait-fill:#FFFFFF; --s-wait-line:#798494; --s-wait-ink:#39414F;
-  --s-block:#B4540C; --s-block-soft:#FBEDE0;
+  --s-block:#8A93A3; --s-block-soft:#EDF0F5; --s-orange:#B4540C;
   /* queued behind the DAG: correct, expected, needs nobody — so no colour */
   --s-queue-line:#C9D0DB; --s-queue-ink:#8A93A3;
   --accent:#1F5C9E;
@@ -32,7 +32,7 @@
     --s-done:#6DBE96;  --s-done-soft:#152219;
     --s-prog:#6FA8E8;  --s-prog-soft:#132132;
     --s-wait-fill:#242B36; --s-wait-line:#98A3B3; --s-wait-ink:#E6EAF1;
-    --s-block:#F0A05A; --s-block-soft:#2A1E14;
+    --s-block:#6A7382; --s-block-soft:#282E38; --s-orange:#F0A05A;
     --s-queue-line:#39414D; --s-queue-ink:#6A7382;
     --accent:#6FA8E8;
     --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -45,7 +45,7 @@
   --s-done:#6DBE96;  --s-done-soft:#152219;
   --s-prog:#6FA8E8;  --s-prog-soft:#132132;
   --s-wait-fill:#242B36; --s-wait-line:#98A3B3; --s-wait-ink:#E6EAF1;
-  --s-block:#F0A05A; --s-block-soft:#2A1E14;
+  --s-block:#6A7382; --s-block-soft:#282E38; --s-orange:#F0A05A;
   --s-queue-line:#39414D; --s-queue-ink:#6A7382;
   --accent:#6FA8E8;
   --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -130,13 +130,14 @@ h1,h2,h3{font-family:Archivo,"IBM Plex Sans",system-ui,sans-serif; text-wrap:bal
 .ticks{display:flex; gap:2px}
 .tick{width:9px; height:22px; flex:none; padding:0; appearance:none; cursor:pointer;
   border-radius:1px; border:1px solid var(--rule-2); background:transparent;
-  transition:transform .1s ease, box-shadow .1s ease}
+  transition:transform .1s ease, box-shadow .1s ease; position: relative;}
+.tick.stuck::after { content: ''; position: absolute; top: -5px; left: 50%; transform: translateX(-50%); width: 5px; height: 5px; border-radius: 50%; background: var(--s-orange); }
 .tick:hover{transform:translateY(-2px); box-shadow:0 0 0 1px var(--ink-3)}
 .tick:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 .tick.st-done{background:var(--s-done); border-color:var(--s-done)}
 .tick.st-prog{background:var(--s-prog); border-color:var(--s-prog)}
 .tick.st-wait{background:var(--s-wait-fill); border-color:var(--s-wait-line)}
-.tick.st-block{background:var(--s-block-soft); border-color:var(--s-block)}
+.tick.st-block{background:var(--s-block); border-color:var(--s-block)}
 .tick.st-queue{background:transparent; border-color:var(--s-queue-line)}
 .cluster .cl{font-family:"IBM Plex Mono",monospace; font-size:9px; letter-spacing:.06em;
   color:var(--ink-3); text-transform:uppercase}
@@ -379,7 +380,7 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <span><i class="sw" style="background:var(--s-prog);border-color:var(--s-prog)"></i>in progress</span>
     <span><i class="sw" style="background:var(--s-wait-fill);border-color:var(--s-wait-line)"></i>ready for an agent</span>
     <span><i class="sw" style="background:transparent;border-color:var(--s-queue-line)"></i>queued behind the DAG</span>
-    <span><i class="sw" style="background:var(--s-block-soft);border-color:var(--s-block)"></i>needs a human — unspecced</span>
+    <span><i class="sw" style="background:var(--s-block);border-color:var(--s-block)"></i>needs a human — unspecced</span>
   </div>
 </div>
 
