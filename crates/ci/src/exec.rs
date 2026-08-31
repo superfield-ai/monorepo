@@ -718,14 +718,10 @@ impl RunExecutor {
             Some(root) if std::path::Path::new(path).is_relative() => root.join(path),
             _ => std::path::PathBuf::from(path),
         });
-        let step_sandbox = if sandbox.is_some() {
-            sandbox.cloned()
-        } else {
-            step.container.as_ref().map(|image| SandboxConfig {
-                image: image.clone(),
-                ..SandboxConfig::default()
-            })
-        };
+        // A step-level `container:` is the more specific declaration, so it
+        // deliberately overrides the workflow/CI image instead of vanishing
+        // whenever the project configured a default sandbox.
+        let step_sandbox = sandbox_for_step(step, sandbox);
         run_commands_env(
             &commands,
             working_dir.as_deref().or(dir),
@@ -733,6 +729,16 @@ impl RunExecutor {
             &env,
         )
     }
+}
+
+fn sandbox_for_step(step: &FlowStep, sandbox: Option<&SandboxConfig>) -> Option<SandboxConfig> {
+    step.container
+        .as_ref()
+        .map(|image| SandboxConfig {
+            image: image.clone(),
+            ..SandboxConfig::default()
+        })
+        .or_else(|| sandbox.cloned())
 }
 
 fn command_for_step(step: &FlowStep, command: &str) -> String {
@@ -1233,6 +1239,20 @@ mod tests {
             "true"
         )
         .starts_with("timeout 120s bash -c"));
+    }
+
+    #[test]
+    fn a_step_container_overrides_the_configured_ci_image() {
+        let mut step = run_step("container", &["true"]);
+        step.container = Some("step-image:1".to_string());
+        let configured = SandboxConfig {
+            image: "project-image:1".to_string(),
+            ..SandboxConfig::default()
+        };
+        assert_eq!(
+            sandbox_for_step(&step, Some(&configured)).unwrap().image,
+            "step-image:1"
+        );
     }
 
     /// A one-commit repository, so the worktree tests have a sha to check out.

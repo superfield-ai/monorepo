@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 // redeclared here. A second copy of an enum is how this crate ended up with a
 // second copy of the condition evaluator, and that cost a precedence bug that
 // survived in both — see `crate::conditions`.
-pub use forge_core::{StepConclusion, StepKind, StepOutcome, StepStatus};
+pub use forge_core::{FlowTrigger, StepConclusion, StepKind, StepOutcome, StepStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
@@ -19,13 +19,6 @@ pub struct Flow {
     /// larger event catalogue.
     #[serde(default)]
     pub triggers: Vec<FlowTrigger>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FlowTrigger {
-    Push,
-    PullRequest,
-    WorkflowDispatch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

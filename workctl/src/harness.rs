@@ -1,8 +1,8 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use forge_core::exit::CommandOutcome;
 use forge_core::{
     Budget, Database, Feature, FeatureStatus, FeedbackOutcome, FlowStep, PromptDelivery,
-    SpinCheckConfig, StartOptions, VendorOutput, VersionOrigin, VersionStatus,
+    FlowTrigger, SpinCheckConfig, StartOptions, VendorOutput, VersionOrigin, VersionStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -229,6 +229,18 @@ enum FlowCommands {
         #[command(flatten)]
         start: StartArgs,
     },
+    /// Start a flow from an observable represented by its Actions-shaped `on:`.
+    Trigger {
+        id: String,
+        #[arg(long)]
+        event: TriggerEvent,
+        /// The branch whose SHA moved (`push`) or feature branch (`pull_request`).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Required for `push`: the observed new branch SHA.
+        #[arg(long)]
+        sha: Option<String>,
+    },
     /// Feed an agent response to an execution and advance
     Advance {
         id: String,
@@ -282,6 +294,23 @@ enum FlowCommands {
         #[arg(long)]
         version: u32,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TriggerEvent {
+    Push,
+    PullRequest,
+    WorkflowDispatch,
+}
+
+impl TriggerEvent {
+    fn trigger(self) -> FlowTrigger {
+        match self {
+            Self::Push => FlowTrigger::Push,
+            Self::PullRequest => FlowTrigger::PullRequest,
+            Self::WorkflowDispatch => FlowTrigger::WorkflowDispatch,
+        }
+    }
 }
 
 /// Governance and rewrite-target settings shared by `flow start` and
@@ -970,10 +999,12 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                     return CommandOutcome::failed();
                 }
             };
-            match forge_flow::parse_flow_yaml(&yaml) {
+            match forge_flow::parse_flow_yaml_named(&yaml, &file.display().to_string()) {
                 Ok(flow) => {
+                    let triggers = flow.triggers.clone();
                     let steps = flow.steps.into_iter().map(FlowStep::from).collect();
                     db.register_flow(&id, &flow.name, flow.vendor, &yaml, steps);
+                    db.flow_set_triggers(&id, triggers).expect("registered flow exists");
                     println!("Registered flow: {}", id);
                     CommandOutcome::changed()
                 }
@@ -1051,7 +1082,11 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
         }
 
         FlowCommands::Start { id, vendor, start } => {
-            match db.flow_start_with_options(&id, start.into_options()) {
+            match db.flow_start_for_trigger_with_options(
+                &id,
+                FlowTrigger::WorkflowDispatch,
+                start.into_options(),
+            ) {
                 Ok(exec_id) => {
                     let prompt = db.flow_current_prompt(&exec_id).unwrap_or_default();
                     let prompt =
@@ -1071,6 +1106,22 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                     println!("Error: {}", e);
                     CommandOutcome::refused()
                 }
+            }
+        }
+
+        FlowCommands::Trigger { id, event, branch, sha } => {
+            let valid = match event {
+                TriggerEvent::Push => branch.as_deref().is_some_and(|b| !b.is_empty()) && sha.as_deref().is_some_and(|s| !s.is_empty()),
+                TriggerEvent::PullRequest => branch.as_deref().is_some_and(|b| b.starts_with("feature/")),
+                TriggerEvent::WorkflowDispatch => true,
+            };
+            if !valid {
+                println!("Error: push requires --branch and --sha; pull_request requires a feature/ --branch");
+                return CommandOutcome::refused();
+            }
+            match db.flow_start_for_observed_trigger(&id, event.trigger(), sha.as_deref()) {
+                Ok(exec_id) => { println!("=== Execution: {} ===", exec_id); CommandOutcome::changed() }
+                Err(e) => { println!("Error: {}", e); CommandOutcome::refused() }
             }
         }
 
@@ -1545,4 +1596,3 @@ struct WorkArgs {
     verbose: bool,
     dry_run: bool,
 }
-

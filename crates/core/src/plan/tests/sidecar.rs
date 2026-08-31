@@ -119,6 +119,8 @@
                 description: "Sort the inbox".to_string(),
                 tags: vec!["ops".to_string()],
                 vendor: Some("claude".to_string()),
+                triggers: Vec::new(),
+                last_push_sha: None,
                 raw_yaml: "name: triage\nsteps: []\n".to_string(),
                 live_version: 1,
                 versions: vec![
@@ -497,6 +499,8 @@
             description: String::new(),
             tags: Vec::new(),
             vendor: None,
+            triggers: Vec::new(),
+            last_push_sha: None,
             raw_yaml: String::new(),
             live_version: 1,
             versions: Vec::new(),

@@ -608,6 +608,24 @@
         assert_eq!(db.flow_executions.len(), 25, "every execution must be kept");
     }
 
+    #[test]
+    fn declared_triggers_are_persisted_and_gate_flow_starts() {
+        let mut db = Database::new();
+        db.register_flow("triggered", "Triggered", None, "raw", vec![simple_step("run")]);
+        db.flow_set_triggers("triggered", vec![crate::types::FlowTrigger::Push])
+            .unwrap();
+        assert_eq!(db.flow_get("triggered").unwrap().triggers, vec![crate::types::FlowTrigger::Push]);
+        assert!(db
+            .flow_start_for_observed_trigger("triggered", crate::types::FlowTrigger::Push, Some("abc"))
+            .is_ok());
+        assert!(db
+            .flow_start_for_observed_trigger("triggered", crate::types::FlowTrigger::Push, Some("abc"))
+            .unwrap_err()
+            .contains("already observed"));
+        assert!(db.flow_start_for_trigger("triggered", crate::types::FlowTrigger::WorkflowDispatch)
+            .unwrap_err().contains("does not declare"));
+    }
+
     /// `workctl-drives-scheduled-flows`: `flow_start` must accept a scheduled
     /// flow (a step declaring `needs:`) and set `current_step` to the first
     /// ready step, not refuse it. The execution must be able to advance

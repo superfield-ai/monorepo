@@ -45,10 +45,10 @@ pub struct StepYaml {
     /// means routed: this step's turn is decided by whichever step's
     /// `branches:`/`default:` names it, exactly as before this field existed.
     #[serde(default)]
-    needs: Vec<String>,
+    needs: StringOrMany,
     /// `runs-on:` — labels this step requires of its executing node.
     #[serde(default, rename = "runs-on")]
-    runs_on: Vec<String>,
+    runs_on: StringOrMany,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default, rename = "working-directory")]
@@ -61,6 +61,33 @@ pub struct StepYaml {
     container: Option<String>,
     #[serde(default)]
     strategy: Option<StrategyYaml>,
+}
+
+/// Actions accepts one dependency/label or a YAML sequence of them.
+#[derive(Debug, Default, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrMany {
+    #[default]
+    Empty,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrMany {
+    fn values(&self) -> Vec<String> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(value) => vec![value.clone()],
+            Self::Many(values) => values.clone(),
+        }
+    }
+    fn into_values(self) -> Vec<String> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
 }
 
 /// The supported `on:` spellings. Named events may use YAML's null spelling
@@ -222,8 +249,8 @@ impl TryFrom<FlowYaml> for Flow {
                     output: s.output,
                     if_condition: s.if_condition,
                     run,
-                    needs: s.needs,
-                    runs_on: s.runs_on,
+                    needs: s.needs.into_values(),
+                    runs_on: s.runs_on.into_values(),
                     env: s.env,
                     working_directory: s.working_directory,
                     shell: s.shell,
@@ -294,7 +321,7 @@ pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String
                 ));
             }
         }
-        for need in &step.needs {
+        for need in step.needs.values() {
             if !step_ids.contains(need.as_str()) {
                 return Err(at_step(
                     yaml_text,
@@ -318,7 +345,7 @@ pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String
     // handoff calls the plausible mixed case "expressible as a nested flow
     // step, which may be the right answer permanently", not a bug to work
     // around by guessing.
-    if let Some(scheduled) = parsed.steps.iter().find(|s| !s.needs.is_empty()) {
+    if let Some(scheduled) = parsed.steps.iter().find(|s| !s.needs.values().is_empty()) {
         if let Some(routed) = parsed
             .steps
             .iter()
@@ -343,13 +370,13 @@ pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String
     // named prior mistake (`docs/technical/statemachine-dsl-unification.md`
     // §8) was exactly two copies of one graph algorithm drifting apart.
     for step in &parsed.steps {
-        for need in &step.needs {
-            if forge_core::has_cycle_via(&step.id, need, |id| {
+        for need in step.needs.values() {
+            if forge_core::has_cycle_via(&step.id, &need, |id| {
                 parsed
                     .steps
                     .iter()
                     .find(|s| &s.id == id)
-                    .map(|s| s.needs.clone())
+                    .map(|s| s.needs.values())
                     .unwrap_or_default()
             }) {
                 return Err(at_step(
@@ -452,6 +479,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
         triggers,
     } = flow;
     let mut steps = Vec::new();
+    let mut expanded_ids = BTreeMap::<String, Vec<String>>::new();
     for (step, source) in original_steps.into_iter().zip(parsed.steps) {
         if step.kind() != forge_core::StepKind::Run
             && (!source.env.is_empty()
@@ -469,6 +497,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
             ));
         }
         let Some(strategy) = source.strategy else {
+            expanded_ids.insert(step.id.clone(), vec![step.id.clone()]);
             steps.push(step);
             continue;
         };
@@ -509,15 +538,34 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
             let mut expanded = step.clone();
             expanded.id = format!("{}[{}]", expanded.id, suffix);
             substitute_step(&mut expanded, &vars);
+            expanded_ids
+                .entry(step.id.clone())
+                .or_default()
+                .push(expanded.id.clone());
             steps.push(expanded);
         }
     }
-    let result = Flow {
+    let mut result = Flow {
         name,
         steps,
         vendor,
         triggers,
     };
+    // `needs: build` means every parse-time-expanded `build[...]` variant,
+    // not a phantom unexpanded id. This is done before the flow is exposed to
+    // the scheduler, so its graph is the visible graph.
+    for step in &mut result.steps {
+        step.needs = step
+            .needs
+            .iter()
+            .flat_map(|need| {
+                expanded_ids
+                    .get(need)
+                    .cloned()
+                    .unwrap_or_else(|| vec![need.clone()])
+            })
+            .collect();
+    }
     let mut ids = std::collections::HashSet::new();
     for step in &result.steps {
         if !ids.insert(step.id.clone()) {
@@ -896,5 +944,21 @@ mod tests {
         assert_eq!(flow.steps[0].run, vec!["echo ubuntu 1.80"]);
         assert_eq!(flow.steps[3].id, "test[os=macos,rust=stable]");
         assert_eq!(flow.steps[3].env.get("TARGET"), Some(&"macos".to_string()));
+    }
+
+    #[test]
+    fn scalar_actions_needs_and_runs_on_are_accepted() {
+        let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: build\n    run: echo build\n    runs-on: linux\n  - id: test\n    run: echo test\n    needs: build\n").unwrap();
+        assert_eq!(flow.steps[0].runs_on, vec!["linux"]);
+        assert_eq!(flow.steps[1].needs, vec!["build"]);
+    }
+
+    #[test]
+    fn a_need_on_a_matrix_step_expands_to_every_visible_variant() {
+        let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: build\n    run: echo ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [linux, macos]\n  - id: test\n    run: echo test\n    needs: build\n").unwrap();
+        assert_eq!(
+            flow.steps[2].needs,
+            vec!["build[os=linux]", "build[os=macos]"]
+        );
     }
 }

@@ -631,6 +631,14 @@ pub struct RegisteredFlow {
     /// inherits whatever vendor the referencing execution is already using.
     #[serde(default)]
     pub vendor: Option<String>,
+    /// Events permitted to start this flow. Empty retains the pre-trigger
+    /// manual-start behaviour.
+    #[serde(default)]
+    pub triggers: Vec<FlowTrigger>,
+    /// Last observed branch SHA for `on: push`, so receiving the same ref
+    /// again is not mistaken for a new push.
+    #[serde(default)]
+    pub last_push_sha: Option<String>,
     /// Raw YAML source of the live version, verbatim. Retained so a flow can be
     /// viewed and re-registered byte-for-byte — the parsed `steps` above lose
     /// comments, formatting, and anything the schema doesn't model.
@@ -644,6 +652,14 @@ pub struct RegisteredFlow {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+/// The deliberately small observable subset of GitHub Actions' `on:` events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowTrigger {
+    Push,
+    PullRequest,
+    WorkflowDispatch,
 }
 
 impl RegisteredFlow {
