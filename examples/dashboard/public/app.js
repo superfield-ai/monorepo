@@ -206,21 +206,14 @@ function renderRail(d) {
              check(f.testPlan);
              let p = total === 0 ? 0 : (satisfied / total) * 100;
 
-             let stuckPct = 0;
+             let isStuck = false;
              if (f.branchTime) {
                 const age = Date.now() / 1000 - f.branchTime;
-                stuckPct = Math.min(100, Math.max(0, (age / (48 * 3600)) * 100));
+                if (age > 15 * 60) isStuck = true;
              }
-             if (stuckPct === 100) extraClasses += " stuck";
+             if (isStuck) extraClasses += " stuck";
              
-             // Blue is H:211, S:67%, L:37%
-             // Orange is H:26, S:87%, L:38%
-             const h = 211 - (211 - 26) * (stuckPct / 100);
-             const s = 67 + (87 - 67) * (stuckPct / 100);
-             const l = 37 + (38 - 37) * (stuckPct / 100);
-             const fillCol = `hsl(${h}, ${s}%, ${l}%)`;
-             
-             styleAttr = ` style="background: linear-gradient(to top, ${fillCol} ${p}%, color-mix(in srgb, ${fillCol} 15%, transparent) ${p}%); border-color: ${fillCol}"`;
+             styleAttr = ` style="background: linear-gradient(to top, var(--s-prog) ${p}%, var(--s-prog-soft) ${p}%); border-color: var(--s-prog)"`;
           }
           const claimTitle = claim.held
             ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
