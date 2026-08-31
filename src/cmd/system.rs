@@ -118,7 +118,7 @@ pub(super) fn execute(
 
         Commands::PeerStatus => run_peer_status(db.config(), now),
 
-        Commands::Peers { json, peers } => run_peers(db.config(), json, &peers),
+        Commands::Peers { json, peers } => run_peers(db.config(), json, &peers, now),
 
         Commands::CiEnqueue {
             sha,

@@ -448,6 +448,7 @@ pub fn current_capacity_announce_in(
     let reserved = current_reserved(slot_dir, disk_dir);
     let (slots_total, which) = effective_slots(config, &raw);
     let held = held_slot_count(slot_dir, slots_total);
+    let running = crate::slots::held_slot_descriptions(slot_dir, slots_total);
     let slots_free = slots_total.saturating_sub(held);
     let free = Reserved {
         cpu_millicores: usable
@@ -486,6 +487,7 @@ pub fn current_capacity_announce_in(
             disk_bytes: free.disk_bytes,
         },
         load,
+        running,
         updated_at: now,
     }
 }

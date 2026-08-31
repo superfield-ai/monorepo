@@ -109,6 +109,13 @@ pub enum WorkerOutcome {
     /// The claim is released before this is returned, so the job is not
     /// stuck holding a claim nobody is running.
     ClaimedButCouldNotRun { job_id: String, reason: String },
+    /// Matching work exists, but this node's just-observed resources cannot
+    /// admit it.  Crucially this is returned without writing a claim, leaving
+    /// the job for a peer with room.
+    NoCapacity {
+        considered: usize,
+        reasons: Vec<String>,
+    },
 }
 
 /// Run one pull-scheduling pass. See the module docs for the three
@@ -170,6 +177,7 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
     }
 
     let considered = candidates.len();
+    let estimate = crate::capacity::JobEstimate::pessimistic(&req.pessimistic);
     let self_reachable = |node: &str| -> bool {
         if node == req.self_node {
             return true;
@@ -179,6 +187,7 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             .find(|p| p.node_id == node)
             .is_some_and(|p| forge_core::plan::git::repo_reachable(&p.store))
     };
+    let mut capacity_reasons = Vec::new();
     for job in &candidates {
         // A cheap local pre-check before spending a real claim attempt: if
         // this node's own store already shows somebody else clearly holding
@@ -204,6 +213,25 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
         )
         .is_some_and(|w| w.node != req.self_node);
         if locally_owned_elsewhere {
+            continue;
+        }
+
+        // This is the placement check, before a claim is written.  A pull
+        // worker is its node's scheduler: every node independently races only
+        // for jobs its *current* measured resources can run.  The repeat
+        // below remains essential because this snapshot can change while the
+        // acknowledged claim is travelling.
+        let raw = crate::capacity::observe_raw(req.state_dir, req.work_root);
+        let usable = crate::capacity::usable_from_raw(&raw, &req.headroom);
+        let disk_dir = req
+            .slot_dir
+            .parent()
+            .unwrap_or(req.slot_dir)
+            .join("capacity")
+            .join("disk");
+        let reserved = crate::capacity::current_reserved(req.slot_dir, &disk_dir);
+        if let Err(reason) = crate::capacity::can_admit(&estimate, &usable, &reserved) {
+            capacity_reasons.push(format!("{}: {reason}", job.step.id));
             continue;
         }
 
@@ -233,7 +261,6 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
         // check that makes "a node with free cores but no free disk is full for
         // a disk-hungry job" true even when the scheduler thought it had room.
         {
-            let estimate = crate::capacity::JobEstimate::pessimistic(&req.pessimistic);
             let raw = crate::capacity::observe_raw(req.state_dir, req.work_root);
             let usable = crate::capacity::usable_from_raw(&raw, &req.headroom);
             let disk_dir = req
@@ -312,7 +339,14 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
         };
     }
 
-    Ok(WorkerOutcome::Idle { considered })
+    if capacity_reasons.is_empty() {
+        Ok(WorkerOutcome::Idle { considered })
+    } else {
+        Ok(WorkerOutcome::NoCapacity {
+            considered,
+            reasons: capacity_reasons,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -679,19 +713,104 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(outcome, WorkerOutcome::ClaimedButCouldNotRun { .. }),
-            "a disk-full node must refuse the job at claim time, not run it: {outcome:?}"
+            matches!(outcome, WorkerOutcome::NoCapacity { .. }),
+            "a disk-full node must leave the job unclaimed for a peer with disk: {outcome:?}"
         );
-        if let WorkerOutcome::ClaimedButCouldNotRun { reason, .. } = outcome {
-            assert!(reason.contains("disk"), "reason must name disk: {reason}");
+        if let WorkerOutcome::NoCapacity { reasons, .. } = outcome {
+            assert!(
+                reasons.iter().any(|reason| reason.contains("disk")),
+                "reason must name disk: {reasons:?}"
+            );
         }
+        assert!(claim_ack::candidates_for(&store, &job_id_for(&sha)).is_empty());
         // Cleanup.
         crate::capacity::remove_disk_reservation(&disk_dir, "fill");
     }
 
-    /// A claim whose node filled up between poll and claim is refused at
-    /// claim time, not started — capacity is re-checked after the claim is
-    /// held, before exec.
+    #[test]
+    fn two_nodes_leave_a_disk_hungry_job_for_the_peer_that_has_room() {
+        let repo = code_repo("two-node-capacity-repo");
+        let sha = head(&repo);
+        let full_store = plan_store("two-node-full-store");
+        let open_store = plan_store("two-node-open-store");
+        let (full_slots, full_work, full_logs) = worker_dirs("two-node-full-dirs");
+        let full_state = state_dir_for(&full_slots);
+        let disk_dir = full_slots.parent().unwrap().join("capacity").join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let raw = crate::capacity::observe_raw(&full_state, &full_work);
+        let usable = crate::capacity::usable_from_raw(&raw, &default_headroom());
+        crate::capacity::persist_disk_reservation(&disk_dir, "full", usable.disk_bytes).unwrap();
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &full_store,
+            self_node: "full",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .unwrap();
+        let full = run_once(&WorkerRequest {
+            plan_store: &full_store,
+            self_node: "full",
+            agent: "full/a",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            slots: 4,
+            slot_dir: &full_slots,
+            work_root: &full_work,
+            log_root: &full_logs,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &full_state,
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .unwrap();
+        assert!(matches!(full, WorkerOutcome::NoCapacity { .. }), "{full:?}");
+        assert!(claim_ack::candidates_for(&full_store, &job_id_for(&sha)).is_empty());
+
+        let (open_slots, open_work, open_logs) = worker_dirs("two-node-open-dirs");
+        let open_state = state_dir_for(&open_slots);
+        let peers = [Peer {
+            node_id: "full".to_string(),
+            store: full_store.clone(),
+        }];
+        let open = run_once(&WorkerRequest {
+            plan_store: &open_store,
+            self_node: "open",
+            agent: "open/a",
+            repo: &repo,
+            peers: &peers,
+            labels: &[],
+            slots: 4,
+            slot_dir: &open_slots,
+            work_root: &open_work,
+            log_root: &open_logs,
+            now: 1001,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &open_state,
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .unwrap();
+        assert!(
+            matches!(open, WorkerOutcome::Ran { .. }),
+            "the peer with room must run it: {open:?}"
+        );
+        crate::capacity::remove_disk_reservation(&disk_dir, "full");
+    }
+
+    /// A capacity change observed before the claim is never converted into a
+    /// speculative claim.  The post-claim re-check remains the final guard
+    /// for the smaller race after this snapshot.
     #[test]
     fn a_claim_whose_node_filled_between_poll_and_claim_is_refused() {
         let repo = code_repo("claim-time-repo");
@@ -743,9 +862,10 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(outcome, WorkerOutcome::ClaimedButCouldNotRun { .. }),
-            "capacity filled between poll and claim must be refused: {outcome:?}"
+            matches!(outcome, WorkerOutcome::NoCapacity { .. }),
+            "capacity-full node must not claim a job it cannot run: {outcome:?}"
         );
+        assert!(claim_ack::candidates_for(&store, &job_id_for(&sha)).is_empty());
         crate::capacity::remove_disk_reservation(&disk_dir, "fill2");
     }
 

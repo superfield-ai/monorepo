@@ -663,6 +663,7 @@ fn run_peers(
     config: &forge_core::config::Config,
     json: bool,
     raw_peers: &[String],
+    now: u64,
 ) -> CommandOutcome {
     let Some(store) = config.store_path.clone() else {
         println!("No plan store resolved for this invocation; nothing to list.");
@@ -724,13 +725,12 @@ fn run_peers(
             }
         } else if let Some(peer_store) = peer_map.get(node_id) {
             if is_reachable {
-                forge_core::protocol::read_capacity(peer_store, node_id)
-                    .unwrap_or_else(forge_core::protocol::CapacityAnnounce::zero)
+                forge_core::protocol::effective_capacity_at(peer_store, node_id, true, now)
             } else {
                 forge_core::protocol::CapacityAnnounce::zero()
             }
         } else {
-            forge_core::protocol::effective_capacity(&store, node_id, is_reachable)
+            forge_core::protocol::effective_capacity_at(&store, node_id, is_reachable, now)
         };
         let labels = if let Some(peer_store) = peer_map.get(node_id) {
             if is_reachable {
@@ -741,14 +741,14 @@ fn run_peers(
         } else {
             forge_core::protocol::read_announced_labels(&store, node_id)
         };
-        // Determine if this node is stale: no recent capacity and not self.
+        // A readable ref is not enough: an old announcement is zero capacity
+        // by the same liveness policy the worker uses for a stopped peer.
         let reachable_flag = if Some(node_id.as_str()) == self_node.as_deref() {
             true
         } else if peer_map.contains_key(node_id) {
-            is_reachable
+            is_reachable && !capacity.is_zero()
         } else {
-            !(capacity.updated_at == 0 && capacity.is_zero())
-                || Some(node_id.as_str()) == self_node.as_deref()
+            !capacity.is_zero()
         };
         entries.push(serde_json::json!({
             "node": node_id,
@@ -788,6 +788,11 @@ fn run_peers(
             cap.reserved.disk_bytes,
             if labels.is_empty() { "(none)".to_string() } else { labels }
         );
+        if cap.running.is_empty() {
+            println!("  running: (none)");
+        } else {
+            println!("  running: {}", cap.running.join("; "));
+        }
         // Per-resource explainability: if a pessimistic job wouldn't fit, say which resource is short.
         let pessimistic = forge_ci::capacity::Pessimistic::default();
         let est = forge_ci::capacity::JobEstimate::pessimistic(&pessimistic);
@@ -1042,6 +1047,20 @@ fn run_ci_worker(
                     "ci-worker: nothing to run ({considered} candidate(s) considered, none \
                      claimable)."
                 );
+            }
+            CommandOutcome::ok()
+        }
+        Ok(forge_ci::worker::WorkerOutcome::NoCapacity { considered, reasons }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ran": false, "capacity": false, "considered": considered, "reasons": reasons })
+                );
+            } else {
+                println!("ci-worker: {considered} candidate(s) fit this node's labels but none fit its current capacity:");
+                for reason in reasons {
+                    println!("  {reason}");
+                }
             }
             CommandOutcome::ok()
         }

@@ -209,8 +209,18 @@ pub struct CapacityAnnounce {
     pub free: ResourceAmounts,
     /// Fraction of slots busy (0.0–1.0).
     pub load: f64,
+    /// The currently-held slots, as a diagnostic snapshot.  This is not used
+    /// for admission (the lock files remain the authority), but lets a peer
+    /// explain *what* is consuming the capacity it advertised.
+    #[serde(default)]
+    pub running: Vec<String>,
     pub updated_at: u64,
 }
+
+/// A capacity answer is deliberately short-lived.  A worker that has stopped
+/// publishing must not keep attracting work merely because its last ref is
+/// still readable.
+pub const CAPACITY_STALE_AFTER_SECS: u64 = 120;
 
 impl CapacityAnnounce {
     pub fn zero() -> Self {
@@ -228,6 +238,7 @@ impl CapacityAnnounce {
             reserved: z.clone(),
             free: z,
             load: 0.0,
+            running: Vec::new(),
             updated_at: 0,
         }
     }
@@ -267,10 +278,33 @@ pub fn read_capacity(store: &Path, node_id: &str) -> Option<CapacityAnnounce> {
 /// value. `is_reachable` is whether `plan_git::repo_reachable` says the
 /// peer's store can be read — the same liveness rule the claim lease uses.
 pub fn effective_capacity(store: &Path, node_id: &str, is_reachable: bool) -> CapacityAnnounce {
+    effective_capacity_at(store, node_id, is_reachable, now_secs())
+}
+
+/// Like [`effective_capacity`], with an explicit clock for callers that
+/// already have one and for deterministic liveness tests.
+pub fn effective_capacity_at(
+    store: &Path,
+    node_id: &str,
+    is_reachable: bool,
+    now: u64,
+) -> CapacityAnnounce {
     if !is_reachable {
         return CapacityAnnounce::zero();
     }
-    read_capacity(store, node_id).unwrap_or_else(CapacityAnnounce::zero)
+    read_capacity(store, node_id)
+        .filter(|capacity| {
+            capacity.updated_at > 0
+                && now.saturating_sub(capacity.updated_at) <= CAPACITY_STALE_AFTER_SECS
+        })
+        .unwrap_or_else(CapacityAnnounce::zero)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Explain which resource would block `estimate` on `capacity`.
@@ -505,6 +539,7 @@ mod tests {
                 disk_bytes: 80 * 1024 * 1024 * 1024,
             },
             load: 0.55,
+            running: vec!["slot-0: pid 7".to_string()],
             updated_at: 12345,
         };
         announce_capacity(&store, "alice", &cap).expect("announce_capacity must succeed");
@@ -541,23 +576,27 @@ mod tests {
                 disk_bytes: 4000,
             },
             load: 0.55,
+            running: Vec::new(),
             updated_at: 12345,
         };
         announce_capacity(&store, "alice", &cap).unwrap();
         // Reachable reads back the announced value.
-        assert_eq!(effective_capacity(&store, "alice", true).slots_free, 4);
+        assert_eq!(
+            effective_capacity_at(&store, "alice", true, 12346).slots_free,
+            4
+        );
         // Unreachable reads as zero, not last known.
         assert_eq!(
-            effective_capacity(&store, "alice", false),
+            effective_capacity_at(&store, "alice", false, 12346),
             CapacityAnnounce::zero()
         );
         // Never-announced also zero.
         assert_eq!(
-            effective_capacity(&store, "bob", true),
+            effective_capacity_at(&store, "bob", true, 12346),
             CapacityAnnounce::zero()
         );
         assert_eq!(
-            effective_capacity(&store, "bob", false),
+            effective_capacity_at(&store, "bob", false, 12346),
             CapacityAnnounce::zero()
         );
     }
@@ -589,6 +628,7 @@ mod tests {
                 disk_bytes: 4000,
             },
             load: 0.75,
+            running: Vec::new(),
             updated_at: 1,
         };
         let need_cpu = ResourceAmounts {
@@ -612,5 +652,21 @@ mod tests {
             disk_bytes: 100,
         };
         assert!(capacity_short_reason(&cap, &fits).is_none());
+    }
+
+    #[test]
+    fn a_stale_capacity_reads_as_zero_even_when_the_store_is_reachable() {
+        let store = scratch("capacity-stale");
+        crate::plan::bootstrap(&store).unwrap();
+        let mut cap = CapacityAnnounce::zero();
+        cap.slots_total = 2;
+        cap.slots_free = 2;
+        cap.free.cpu_millicores = 1000;
+        cap.updated_at = 100;
+        announce_capacity(&store, "alice", &cap).unwrap();
+        assert_eq!(
+            effective_capacity_at(&store, "alice", true, 100 + CAPACITY_STALE_AFTER_SECS + 1),
+            CapacityAnnounce::zero()
+        );
     }
 }

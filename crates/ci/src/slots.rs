@@ -118,6 +118,29 @@ pub fn acquire_with_reservation(
     Ok(Acquired::Busy { total })
 }
 
+/// Best-effort descriptions of slots that are locked right now.  The lock is
+/// tested before its file is read so stale diagnostic text from an old holder
+/// is never presented as running work.
+pub fn held_slot_descriptions(dir: &Path, total: usize) -> Vec<String> {
+    let mut held = Vec::new();
+    for index in 0..total {
+        let path = dir.join(slot_name(index));
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let detail = text.trim();
+            held.push(if detail.is_empty() {
+                slot_name(index)
+            } else {
+                format!("{}: {}", slot_name(index), detail)
+            });
+        }
+    }
+    held
+}
+
 fn slot_name(index: usize) -> String {
     format!("slot-{}", index)
 }
