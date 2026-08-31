@@ -251,6 +251,15 @@ fn run_shell(
                         continue;
                     }
                 };
+                let canonical_names = <Cli as clap::CommandFactory>::command()
+                    .get_subcommands()
+                    .map(|command| command.get_name().to_string())
+                    .collect::<Vec<_>>();
+                let canonical = canonical_names.iter().map(String::as_str).collect::<Vec<_>>();
+                if let Some(invocation) = ctl_compat::recognize(&args, &canonical) {
+                    println!("{}", ctl_compat::guidance(&invocation));
+                    continue;
+                }
                 match Cli::try_parse_from(
                     std::iter::once("forgectl".to_string())
                         .chain(["--db".to_string(), db_path.display().to_string()])
@@ -457,6 +466,18 @@ pub fn run() {
     // scripts capturing `show-default-branch`), so the banner must never
     // land there.
     forge_core::print_version_banner("forgectl", env!("CARGO_PKG_VERSION"));
+    // Compatibility is deliberately before clap. The inventory contains
+    // command paths, whereas clap can only report the first unfamiliar word.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let canonical_names = <Cli as clap::CommandFactory>::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_string())
+        .collect::<Vec<_>>();
+    let canonical = canonical_names.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Some(invocation) = ctl_compat::recognize(&argv, &canonical) {
+        println!("{}", ctl_compat::guidance(&invocation));
+        return;
+    }
     let cli = Cli::parse();
     // Ahead of capability parsing and config resolution both — neither is
     // meaningful for a forced ssh command reached from wherever sshd happens

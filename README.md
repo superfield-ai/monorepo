@@ -21,3 +21,11 @@ It runs standalone as a flow/vendor runner, or paired with forgectl for unattend
 ## contextctl (coming soon)
 
 **contextctl** will own context assembly — deciding what an agent actually sees for a given unit of work (files, docs, prior decisions, forge/workctl state) instead of leaving that to ad hoc prompt-stuffing. Not yet implemented.
+## Hidden gh recovery aliases
+
+`forgectl`'s documented interface is its normal help output and canonical
+commands. It also recognizes a hidden, pinned set of `gh`-shaped command paths
+as a recovery surface for agents trained on GitHub CLI. Those aliases do not
+call GitHub or create pull requests: they preserve supplied arguments and show
+the canonical forgectl command or documentation needed to accomplish the
+intent. Run `forgectl --help` for supported commands.

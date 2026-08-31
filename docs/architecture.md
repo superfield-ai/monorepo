@@ -1541,3 +1541,13 @@ The proposal sketched a softer landing than what actually shipped, once it came 
 - **Versioned schema**: Bincode doesn't natively support schema migration. A version byte prefix would allow graceful upgrades.
 - **Server mode**: For multi-user concurrency, the in-memory model could be fronted by a TCP/WebSocket server.
 - **Query layer**: At scale (1000+ features), an in-memory index or SQLite cache would improve search performance over linear scans.
+## Hidden gh recovery aliases
+
+Canonical `forgectl` commands are the supported interface and are the only
+commands shown in normal and shell help. The root-level `ctl-compat` crate owns
+the pinned gh command inventory, permissive global/trailing argument capture,
+classification, and guidance. `forgectl` only intercepts a recognized path
+before Clap (including in `forgectl shell`) and renders that crate's result.
+Keeping the policy outside the low-level coordinator leaves it reusable by a
+higher-order agent component later, while preventing the compatibility surface
+from becoming an implied GitHub API contract.
