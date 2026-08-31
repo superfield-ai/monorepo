@@ -78,6 +78,15 @@ pub enum Acquired {
 /// running anyway is the reading that loses a machine's worth of concurrency
 /// control to a typo.
 pub fn acquire(dir: &Path, total: usize) -> Result<Acquired, String> {
+    acquire_with_reservation(dir, total, None)
+}
+
+/// Same as [`acquire`] but records a resource reservation in the slot file.
+pub fn acquire_with_reservation(
+    dir: &Path,
+    total: usize,
+    reservation: Option<&crate::capacity::JobEstimate>,
+) -> Result<Acquired, String> {
     if total == 0 {
         return Err("slot count is 0: this node is configured to run nothing".to_string());
     }
@@ -97,7 +106,7 @@ pub fn acquire(dir: &Path, total: usize) -> Result<Acquired, String> {
                 // Best effort, and after the lock: the pid is for a human
                 // reading the directory, and a slot that could not be
                 // annotated is still a slot this process holds.
-                let _ = write_holder(&mut slot);
+                let _ = write_holder(&mut slot, reservation);
                 return Ok(Acquired::Slot(slot));
             }
             Err(std::fs::TryLockError::WouldBlock) => continue,
@@ -113,9 +122,22 @@ fn slot_name(index: usize) -> String {
     format!("slot-{}", index)
 }
 
-fn write_holder(slot: &mut Slot) -> std::io::Result<()> {
+fn write_holder(
+    slot: &mut Slot,
+    reservation: Option<&crate::capacity::JobEstimate>,
+) -> std::io::Result<()> {
     slot.file.set_len(0)?;
-    writeln!(slot.file, "{}", std::process::id())?;
+    if let Some(r) = reservation {
+        let v = serde_json::json!({
+            "pid": std::process::id(),
+            "cpu_millicores": r.cpu_millicores,
+            "memory_bytes": r.memory_bytes,
+            "disk_bytes": r.disk_bytes,
+        });
+        writeln!(slot.file, "{}", v)?;
+    } else {
+        writeln!(slot.file, "{}", std::process::id())?;
+    }
     slot.file.flush()
 }
 

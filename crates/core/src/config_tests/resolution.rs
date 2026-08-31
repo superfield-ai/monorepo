@@ -64,6 +64,7 @@
                 env: vec!["CI_TOKEN".to_string()],
                 docker_args: vec!["-v cargo-cache:/cache/cargo".to_string()],
                 require_test_evidence: true,
+                ..Default::default()
             },
             sandbox: SandboxSection {
                 image: "forge-agent:2".to_string(),

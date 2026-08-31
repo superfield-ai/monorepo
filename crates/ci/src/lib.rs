@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use forge_core::{GateVerdict, SandboxConfig};
 
+pub mod capacity;
 pub mod exec;
 pub mod log;
 pub mod slots;
