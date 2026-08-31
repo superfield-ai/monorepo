@@ -205,6 +205,14 @@ impl FlowExecutor {
 pub struct StepReply {
     pub reply: String,
     pub spend: Spend,
+    /// The diagnostic owed if the shared state machine cannot accept this
+    /// reply. A run outcome and a model reply fail differently.
+    pub advance_error: String,
+    /// The consequence of retrying after a persistence failure.
+    pub rerun_warning: String,
+    /// Model-only observation hooks (such as workctl's spin check) must not
+    /// run after a deterministic `run:` step.
+    pub spin_check: bool,
 }
 
 /// Context held by the shared engine while one step is being executed.
@@ -272,18 +280,21 @@ pub trait StepRunner {
     ) -> Result<(), FlowRunError> {
         Ok(())
     }
+
+    /// Preserve an embedding's user-facing max-step continuation guidance.
+    fn max_steps_reached(&mut self, _exec_id: &str, _max_steps: u32) {}
 }
 
 /// Drive a persisted execution. This is deliberately the one loop which
 /// checks the root budget, records spend, advances/routs the state and saves
 /// it, so embeddings cannot grow subtly different flow engines.
-pub fn run_to_completion<R: StepRunner>(
+pub fn run_to_completion(
     db: &mut Database,
     db_path: &Path,
     exec_id: &str,
     root_exec_id: &str,
     max_steps: u32,
-    runner: &mut R,
+    runner: &mut dyn StepRunner,
 ) -> Result<(), FlowRunError> {
     let mut steps = 0;
     loop {
@@ -302,17 +313,21 @@ pub fn run_to_completion<R: StepRunner>(
             return Ok(());
         }
         if steps >= max_steps {
+            runner.max_steps_reached(exec_id, max_steps);
             return Ok(());
         }
-        if let Err(error) = db.flow_check_budget(root_exec_id) {
+        if db.flow_check_budget(root_exec_id).is_err() {
             db.flow_set_halted(exec_id, HaltReason::BudgetExhausted);
-            return save_or_error(db, db_path, format!(
-                "[{}] halted on budget, but the halt did not reach", exec_id
-            )).map_err(|e| match e {
-                FlowRunError::NotSaved { message, code } => FlowRunError::NotSaved {
-                    message: format!("{} {}: {}. Until it does, resuming this execution will spend past its budget.", message, db_path.display(), error), code },
-                other => other,
-            });
+            if let Err(save) = db.save(db_path) {
+                return Err(FlowRunError::NotSaved {
+                    message: format!(
+                        "[{}] halted on budget, but the halt did not reach {}: {}. Until it does, resuming this execution will spend past its budget.",
+                        exec_id, db_path.display(), save
+                    ),
+                    code: db.last_save_outcome().failure_exit_code(),
+                });
+            }
+            return Ok(());
         }
         steps += 1;
         let step = db
@@ -351,7 +366,10 @@ pub fn run_to_completion<R: StepRunner>(
                     code: db.last_save_outcome().failure_exit_code(),
                 });
             }
-            return Err(FlowRunError::CouldNotAdvance(format!("[{}] could not advance: {}. The reply may not match what the step expects; inspect it with --verbose.", exec_id, error)));
+            return Err(FlowRunError::CouldNotAdvance(format!(
+                "[{}] could not advance: {}. {}",
+                exec_id, error, result.advance_error
+            )));
         }
         save_or_error(
             db,
@@ -360,25 +378,26 @@ pub fn run_to_completion<R: StepRunner>(
                 "[{}] step {} ran, but its result did not reach",
                 exec_id, steps
             ),
+            &result.rerun_warning,
         )?;
         let still_running = db
             .flow_executions
             .get(exec_id)
             .is_some_and(|e| !e.state.done);
-        if still_running {
+        if still_running && result.spin_check {
             runner.after_advance(db, db_path, exec_id)?;
         }
     }
 }
 
-fn save_or_error(db: &mut Database, path: &Path, prefix: String) -> Result<(), FlowRunError> {
+fn save_or_error(
+    db: &mut Database,
+    path: &Path,
+    prefix: String,
+    rerun_warning: &str,
+) -> Result<(), FlowRunError> {
     db.save(path).map_err(|save| FlowRunError::NotSaved {
-        message: format!(
-            "{} {}: {}. Re-running this execution would repeat the step and pay for it twice.",
-            prefix,
-            path.display(),
-            save
-        ),
+        message: format!("{} {}: {}. {}", prefix, path.display(), save, rerun_warning,),
         code: db.last_save_outcome().failure_exit_code(),
     })
 }

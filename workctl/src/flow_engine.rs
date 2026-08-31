@@ -43,11 +43,7 @@ pub use forge_flow::FlowRunError as RunError;
 /// itself in a step whose prompt is *never* followed by an actual vendor call
 /// would otherwise recurse forever with no spend ever accumulating for the
 /// budget check to catch. This is far above any legitimate nesting depth.
-// The shared executor keeps a little more stack state than the old local
-// loop. Thirty-two levels remains far beyond practical skill nesting while
-// ensuring a malformed self-reference returns its governance error rather
-// than exhausting the process stack first.
-const MAX_RESOLVE_DEPTH: u32 = 32;
+const MAX_RESOLVE_DEPTH: u32 = 200;
 
 /// The target flow bound into `{{target.*}}` placeholders when this run is a
 /// rewrite (`--apply-to <flow-id>`) — mirrors `{{feature.*}}` in `workctl
@@ -187,7 +183,13 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             )))?;
             if self.cfg.verbose { println!("--- outcome ---\n{}", reply); }
             else { println!("outcome: {}", crate::first_line(&reply, 100)); }
-            return Ok(forge_flow::StepReply { reply, spend: Spend::default() });
+            return Ok(forge_flow::StepReply {
+                reply,
+                spend: Spend::default(),
+                advance_error: "A `run:` step's reply is its outcome object, so a step written `expect: text` cannot take one.".to_string(),
+                rerun_warning: "Re-running this execution would run the step's commands a second time.".to_string(),
+                spin_check: false,
+            });
         }
         let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
         let vendor_id = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
@@ -205,11 +207,22 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         let reply = redact_secrets(&run.reply, &db.sandbox.env);
         if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), reply); }
         else { println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), crate::first_line(&reply, 100)); }
-        Ok(forge_flow::StepReply { reply, spend: Spend { tokens: run.tokens_used.unwrap_or(0), usd: run.cost_usd.unwrap_or(0.0) } })
+        Ok(forge_flow::StepReply {
+            reply,
+            spend: Spend { tokens: run.tokens_used.unwrap_or(0), usd: run.cost_usd.unwrap_or(0.0) },
+            advance_error: "The vendor's reply may not match what the step expects (e.g. non-JSON for an `expect: json` step). Inspect it with --verbose.".to_string(),
+            rerun_warning: "Re-running this execution would repeat the step and pay for it twice.".to_string(),
+            spin_check: true,
+        })
     }
 
     fn after_advance(&mut self, db: &mut Database, db_path: &Path, exec_id: &str) -> Result<(), RunError> {
         maybe_spin_check(db, db_path, exec_id, self.cfg)
+    }
+
+    fn max_steps_reached(&mut self, exec_id: &str, max_steps: u32) {
+        println!("[{}] stopped at the --max-steps limit of {}. Resume with:", exec_id, max_steps);
+        println!("  workctl flow auto {} --vendor {}", exec_id, self.cfg.vendor_id);
     }
 }
 
@@ -220,20 +233,9 @@ fn run_shared_at_depth(
     forge_flow::run_to_completion(db, db_path, exec_id, root_exec_id, cfg.max_steps, &mut runner)
 }
 
-#[allow(dead_code)]
-fn legacy_run_flow_to_completion_at_depth(
-    db: &mut Database,
-    db_path: &Path,
-    exec_id: &str,
-    root_exec_id: &str,
-    cfg: &RunConfig,
-    depth: u32,
-) -> Result<(), RunError> {
-    // Kept as a non-executable migration marker until the next source-layout
-    // cleanup; all callers use `run_shared_at_depth` above.
-    let _ = (db, db_path, exec_id, root_exec_id, cfg, depth);
-    unreachable!("the legacy workctl loop is not callable")
-    /*
+/* Retired local execution loop (kept only in history by the source-level
+ * diff; it is intentionally absent from the compiled module). */
+/*
     let mut steps: u32 = 0;
     loop {
         let (done, flow_id, step_name) = {
@@ -444,8 +446,7 @@ fn legacy_run_flow_to_completion_at_depth(
         }
     }
     Ok(())
-    */
-}
+*/
 
 /// Scan `prompt` for `@skill:<id>` tokens and, for each, run flow `<id>` to
 /// completion and splice in its output. Recursive: the nested flow's own
@@ -474,6 +475,30 @@ fn resolve_flow_references_at_depth(
     cfg: &RunConfig,
     depth: u32,
 ) -> Result<String, RunError> {
+    // The shared executor adds stack frames compared with the former local
+    // loop. Move the remainder of exceptionally deep, no-vendor recursion to
+    // one larger stack without changing the documented 200-level valve.
+    if depth == 32 {
+        return std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("workctl-flow-reference".to_string())
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    resolve_flow_references_at_depth(
+                        db,
+                        db_path,
+                        prompt,
+                        root_exec_id,
+                        cfg,
+                        depth + 1,
+                    )
+                })
+                .map_err(|e| RunError::Other(format!("could not grow stack for nested flow: {}", e)))?;
+            handle.join().map_err(|_| RunError::Other(
+                "nested flow resolver panicked on its dedicated stack".to_string(),
+            ))?
+        });
+    }
     let ids = db.referenced_flow_ids(prompt);
     if ids.is_empty() {
         return Ok(prompt.to_string());
