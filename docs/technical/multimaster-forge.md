@@ -634,9 +634,23 @@ implicit.
    `Evaluate` pattern — a typed fold over change commits — and own the storage.
 
 2. **Leaderless trunk? — No. Configured per-repo arbiter.** Sufficient for the
-   two-node case that motivated the work. Reopen when "either node can die and
-   nothing stalls" becomes a real requirement rather than a nice property;
-   sharded arbitration is the next step and it is not free.
+    two-node case that motivated the work. Reopen when "either node can die and
+    nothing stalls" becomes a real requirement rather than a nice property;
+    sharded arbitration is the next step and it is not free.
+
+    **Implementation (trunk-arbiter, 2026-08-30):** `.forgectl.yaml:arbiter` names the
+    node whose trunk ref is canonical — per-repo data, not an install property, so
+    nodes stay isomorphic and the role moves by editing the file. `merge-feature`
+    on any node pushes trunk to that arbiter with `--force-with-lease` against the
+    pre-merge tip; a stale lease reports "trunk moved" and re-runs the merge
+    check rather than overwriting the winner, and exactly one of two concurrent
+    merges lands. If the arbiter is unreachable the merge queues locally
+    (`.git/forgectl/arbiter-queue/<id>`) and reports why while claiming, CI and
+    planning proceed — an outage does not stall the loop. The alternative —
+    fully leaderless sharding via `hash(key) mod N` — is deliberately not built
+    here; it costs a routing table, per-ref quorum and a migration, and the
+    two-node arbiter already gives the required serialization with the simple
+    repair of editing the one line in `.forgectl.yaml`.
 
 3. **Plan repo beside the code repo, or an orphan branch inside it? — Beside,
    as assumed.** Isolation and clean history outweigh one-repo convenience, and

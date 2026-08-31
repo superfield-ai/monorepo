@@ -67,6 +67,8 @@ pub(super) fn execute(
                 }
                 return CommandOutcome::refused();
             }
+            // Capture the trunk tip before the merge for force-with-lease.
+            let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
             let r = forge_git::run(
                 "git",
                 &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
@@ -78,49 +80,127 @@ pub(super) fn execute(
                 }
                 return CommandOutcome::failed();
             }
-            // Record the commit just written, so merged-ness is a fact from
-            // here on rather than a status someone set. The grep fallback in
-            // sync_branch is a backfill for rows predating this; this is the
-            // real answer going forward, and it survives a schema wipe because
-            // it can be re-derived from trunk.
-            let merge_sha = forge_git::git_head_sha(&trunk);
-            if let Some(f) = db.features.get_mut(&id) {
-                f.merge_commit = merge_sha;
-                f.status = FeatureStatus::Merged;
-                // The work reached trunk, so nobody holds it any more. Left
-                // set, the claim outlives the feature: every merged row in
-                // this plan still names the agent that took it, which is what
-                // made 22 dead claims read live.
-                forge_core::release_claim(f);
-            }
-            let _ = forge_git::run("git", &["branch", "-d", &branch]);
-            println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
-            // A failed push must never undo or fail the merge: the merge
-            // already happened locally, and that has to stay true regardless
-            // of network state. This is also why the push runs after the
-            // branch delete above rather than gating it.
             if no_push {
+                // Record the commit just written, so merged-ness is a fact from
+                // here on rather than a status someone set.
+                let merge_sha = forge_git::git_head_sha(&trunk);
+                if let Some(f) = db.features.get_mut(&id) {
+                    f.merge_commit = merge_sha;
+                    f.status = FeatureStatus::Merged;
+                    forge_core::release_claim(f);
+                }
+                let _ = forge_git::run("git", &["branch", "-d", &branch]);
+                println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
                 // Silent: --no-push is an explicit request to stay local.
+                return CommandOutcome::changed();
+            }
+            // Arbiter-aware push: the configured arbiter (per-repo data, not a
+            // property of the install) is the canonical repo for trunk.
+            // Isomorphic nodes push there with --force-with-lease; the rest
+            // mirror. If the arbiter is empty, fall back to origin for
+            // single-node operation.
+            let arbiter = db.config().arbiter.value.trim().to_string();
+            let remote = if arbiter.is_empty() {
+                "origin".to_string()
             } else {
-                // The same push `backup` runs, so the two can never come to
-                // mean different things by "push the trunk"; only the wording
-                // of the outcome is this caller's own.
-                match forge_git::git_push_to_origin(&trunk) {
-                    forge_git::PushOutcome::Pushed => println!("pushed origin/{}", trunk),
-                    forge_git::PushOutcome::NoRemote => {
-                        println!("no 'origin' remote — merge stayed local")
+                arbiter.clone()
+            };
+            // Helper to finalize a successful local merge.
+            let finalize_merge = |db: &mut Database, id: &str, branch: &str, trunk: &str| {
+                let merge_sha = forge_git::git_head_sha(trunk);
+                if let Some(f) = db.features.get_mut(id) {
+                    f.merge_commit = merge_sha;
+                    f.status = FeatureStatus::Merged;
+                    forge_core::release_claim(f);
+                }
+                let _ = forge_git::run("git", &["branch", "-d", branch]);
+                println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            };
+            if !forge_git::git_has_remote(&remote) {
+                if arbiter.is_empty() {
+                    // Single-node with no origin: local merge stays.
+                    finalize_merge(db, &id, &branch, &trunk);
+                    println!("no 'origin' remote — merge stayed local");
+                    return CommandOutcome::changed();
+                }
+                // Arbiter configured but unreachable (no remote entry) — queue.
+                finalize_merge(db, &id, &branch, &trunk);
+                let reason = format!("arbiter '{}' has no remote configured", remote);
+                forge_git::queue_arbiter_merge(&id, &trunk, &remote, &reason);
+                println!(
+                    "arbiter '{}' unreachable — merge queued locally; retry with forgectl backup; claiming, CI and planning continue",
+                    remote
+                );
+                eprintln!("queued: {}", reason);
+                return CommandOutcome::changed();
+            }
+            // Push with force-with-lease against the pre-merge tip when an
+            // arbiter is configured; plain push to origin otherwise preserves
+            // the single-node behaviour the existing tests pin.
+            let outcome = if arbiter.is_empty() {
+                forge_git::git_push_to_origin(&trunk)
+            } else {
+                forge_git::git_push_with_lease(&remote, &trunk, &trunk_before)
+            };
+            match outcome {
+                forge_git::PushOutcome::Pushed => {
+                    finalize_merge(db, &id, &branch, &trunk);
+                    println!("pushed {}/{}", remote, trunk);
+                }
+                forge_git::PushOutcome::NoRemote => {
+                    finalize_merge(db, &id, &branch, &trunk);
+                    println!("no '{}' remote — merge stayed local", remote);
+                }
+                forge_git::PushOutcome::Unreachable(err) => {
+                    // Keep local merge, queue for retry. Does not stall other work.
+                    finalize_merge(db, &id, &branch, &trunk);
+                    forge_git::queue_arbiter_merge(&id, &trunk, &remote, &err);
+                    println!(
+                        "arbiter '{}' unreachable — merge queued locally; retry with forgectl backup; claiming, CI and planning continue: {}",
+                        remote, err
+                    );
+                }
+                forge_git::PushOutcome::Stale(err) => {
+                    // Lost race: trunk moved on the arbiter. Revert local merge
+                    // rather than force-pushing over the winner, then re-check.
+                    let _ = forge_git::run("git", &["reset", "--hard", &trunk_before]);
+                    let _ = forge_git::git_fetch_branch(&remote, &trunk);
+                    // If we fetched a newer trunk, reset to it so the next
+                    // check sees the winner's commit.
+                    let fetched =
+                        forge_git::run("git", &["rev-parse", &format!("{}/{}", remote, trunk)]);
+                    if fetched.exit_ok {
+                        let _ = forge_git::run("git", &["reset", "--hard", fetched.stdout.trim()]);
                     }
-                    forge_git::PushOutcome::Failed(err) => println!(
+                    eprintln!(
+                        "{}: trunk moved on arbiter '{}' — lost race, not overwriting winner: {}",
+                        id, remote, err
+                    );
+                    let reasons = db.check_merge_ready(&id);
+                    if reasons.is_empty() {
+                        eprintln!("re-check: still ready — retry merge after fetching arbiter");
+                    } else {
+                        eprintln!("re-check: {} — {}", id, reasons.join(", "));
+                    }
+                    eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
+                    if current != trunk {
+                        let _ = forge_git::run("git", &["checkout", &current]);
+                    }
+                    return CommandOutcome::refused();
+                }
+                forge_git::PushOutcome::Failed(err) => {
+                    finalize_merge(db, &id, &branch, &trunk);
+                    println!(
                         "push failed — local merge is intact; retry with forgectl backup: {}",
                         err
-                    ),
-                    // Unreachable through a config file, which validates
-                    // 'trunk' as it loads, but reachable through --trunk and
-                    // $FORGECTL_TRUNK, which do not go through that check.
-                    forge_git::PushOutcome::InvalidBranch => println!(
+                    );
+                }
+                forge_git::PushOutcome::InvalidBranch => {
+                    finalize_merge(db, &id, &branch, &trunk);
+                    println!(
                         "trunk '{}' is not a valid branch name — merge stayed local",
                         trunk
-                    ),
+                    );
                 }
             }
             CommandOutcome::changed()

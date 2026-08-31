@@ -752,6 +752,12 @@ impl BackupReport {
             forge_git::PushOutcome::Failed(err) => {
                 format!("push of {} to origin failed: {}", self.branch, err)
             }
+            forge_git::PushOutcome::Unreachable(err) => {
+                format!("push of {} failed — arbiter unreachable: {}", self.branch, err)
+            }
+            forge_git::PushOutcome::Stale(err) => {
+                format!("push of {} rejected — trunk moved on arbiter: {}", self.branch, err)
+            }
             // Worded as a refusal rather than a failure because git was never
             // run: the argument reaches `git push` in refspec position, where
             // a name like ':refs/heads/x' would delete that branch on the
@@ -783,7 +789,39 @@ impl BackupReport {
 /// or compose a push out of it.
 pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
     let branch = branch.unwrap_or_else(|| db.effective_default_branch().to_string());
-    let outcome = forge_git::git_push_to_origin(&branch);
+    let arbiter = db.config().arbiter.value.trim().to_string();
+    let trunk = db.effective_default_branch();
+    // Trunk pushes go to the arbiter when one is configured; other branches to origin.
+    let outcome = if !arbiter.is_empty() && branch == trunk {
+        if !forge_git::git_has_remote(&arbiter) {
+            forge_git::PushOutcome::NoRemote
+        } else {
+            // Best-effort lease: use the remote-tracking tip as expected, if we have one.
+            let expected = forge_git::run(
+                "git",
+                &["rev-parse", &format!("{}/{}", arbiter, trunk)],
+            );
+            if expected.exit_ok {
+                forge_git::git_push_with_lease(&arbiter, &branch, expected.stdout.trim())
+            } else {
+                // No tracking branch yet — plain push to arbiter.
+                let refspec = format!("refs/heads/{0}:refs/heads/{0}", branch);
+                let push = forge_git::run("git", &["push", "-u", &arbiter, &refspec]);
+                if push.exit_ok {
+                    forge_git::PushOutcome::Pushed
+                } else {
+                    let msg = push.stderr.trim().to_string();
+                    if forge_git::is_unreachable_error(&msg) {
+                        forge_git::PushOutcome::Unreachable(msg)
+                    } else {
+                        forge_git::PushOutcome::Failed(msg)
+                    }
+                }
+            }
+        }
+    } else {
+        forge_git::git_push_to_origin(&branch)
+    };
     BackupReport { branch, outcome }
 }
 
