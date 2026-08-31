@@ -14,6 +14,7 @@ import {
   classify,
   claimFromExport,
   formatDuration,
+  shortAgentId,
   completionFromExport,
   completionAtForRecent,
 } from "./ci.ts";
@@ -261,5 +262,17 @@ describe("formatDuration", () => {
   test("handles empty or invalid inputs", () => {
     expect(formatDuration(undefined)).toBe("");
     expect(formatDuration(null)).toBe("");
+  });
+});
+
+describe("shortAgentId", () => {
+  test("shortens a node fingerprint but keeps the agent name", () => {
+    expect(shortAgentId("e69133331ca94ca8b58149c924ea24c80c68c36aba64bcc9c008302c31c50ac3/actions-agent"))
+      .toBe("e691333/actions-agent");
+  });
+
+  test("leaves agent IDs without a full node fingerprint unchanged", () => {
+    expect(shortAgentId("actions-agent")).toBe("actions-agent");
+    expect(shortAgentId("e691333/actions-agent")).toBe("e691333/actions-agent");
   });
 });

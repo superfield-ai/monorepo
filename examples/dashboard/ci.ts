@@ -179,3 +179,9 @@ export function formatDuration(secs: number | undefined | null): string {
   const remM = m % 60;
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
+
+/** Keep the agent name readable without rendering the full node fingerprint. */
+export function shortAgentId(id: string | null | undefined): string {
+  const value = String(id ?? "");
+  return value.replace(/^([0-9a-f]{64})(\/.+)$/i, (_, hash, agent) => `${hash.slice(0, 7)}${agent}`);
+}
