@@ -729,6 +729,14 @@ mod tests {
 
     #[test]
     fn two_nodes_leave_a_disk_hungry_job_for_the_peer_that_has_room() {
+        // This assertion deliberately runs the selected job on the open
+        // peer.  Container CI has no Docker socket by design, so nested
+        // execution is unavailable there; keep the placement test runnable
+        // on Docker-capable hosts just like the single-node execution test.
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
         let repo = code_repo("two-node-capacity-repo");
         let sha = head(&repo);
         let full_store = plan_store("two-node-full-store");
