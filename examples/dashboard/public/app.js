@@ -220,7 +220,7 @@ function renderRail(d) {
              const l = 37 + (38 - 37) * (stuckPct / 100);
              const fillCol = `hsl(${h}, ${s}%, ${l}%)`;
              
-             styleAttr = ` style="background: linear-gradient(to top, ${fillCol} ${p}%, transparent ${p}%); border-color: ${fillCol}"`;
+             styleAttr = ` style="background: linear-gradient(to top, ${fillCol} ${p}%, color-mix(in srgb, ${fillCol} 15%, transparent) ${p}%); border-color: ${fillCol}"`;
           }
           const claimTitle = claim.held
             ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
