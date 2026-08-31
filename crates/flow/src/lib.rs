@@ -5,7 +5,9 @@ pub mod scheduler;
 pub mod types;
 
 pub use conditions::{check_condition, evaluate_condition};
-pub use executor::FlowExecutor;
+pub use executor::{
+    run_to_completion, FlowExecutor, FlowRunError, StepContext, StepReply, StepRunner,
+};
 pub use parse::parse_flow_yaml;
 pub use scheduler::{labels_satisfied, run_scheduled, unsatisfiable_steps, Scheduler};
 pub use types::{

@@ -15,7 +15,6 @@
 //! spin-check, not structural recursion limits.
 
 use forge_ci::exec::RunExecutor;
-use forge_core::exit::EXIT_FAILED;
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::{Database, FlowStep, HaltReason, Spend};
 use std::path::{Path, PathBuf};
@@ -36,42 +35,7 @@ use crate::redact_secrets;
 /// engine used to have no way to say it at all — every `db.save` in here was
 /// `let _ =`, so a lost halt, a lost advance and a clean step were the same
 /// event to everyone upstream.
-#[derive(Debug)]
-pub enum RunError {
-    CouldNotAdvance(String),
-    NotSaved { message: String, code: i32 },
-    Other(String),
-}
-
-impl RunError {
-    /// The exit status a process owes after this error.
-    ///
-    /// A lost save keeps the code [`forge_core::plan::SaveOutcome`] chose for
-    /// it, so "retry, it will work" and "retrying changes nothing" survive the
-    /// trip up through the flow engine instead of collapsing into 1.
-    pub fn exit_code(&self) -> i32 {
-        match self {
-            RunError::NotSaved { code, .. } => *code,
-            RunError::CouldNotAdvance(_) | RunError::Other(_) => EXIT_FAILED,
-        }
-    }
-}
-
-impl std::fmt::Display for RunError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RunError::CouldNotAdvance(msg)
-            | RunError::Other(msg)
-            | RunError::NotSaved { message: msg, .. } => write!(f, "{}", msg),
-        }
-    }
-}
-
-impl From<String> for RunError {
-    fn from(s: String) -> Self {
-        RunError::Other(s)
-    }
-}
+pub use forge_flow::FlowRunError as RunError;
 
 /// A purely technical stack-safety valve, not a product-level cycle limit:
 /// resolving a step's prompt (which may itself contain further `@skill:`
@@ -79,7 +43,11 @@ impl From<String> for RunError {
 /// itself in a step whose prompt is *never* followed by an actual vendor call
 /// would otherwise recurse forever with no spend ever accumulating for the
 /// budget check to catch. This is far above any legitimate nesting depth.
-const MAX_RESOLVE_DEPTH: u32 = 200;
+// The shared executor keeps a little more stack state than the old local
+// loop. Thirty-two levels remains far beyond practical skill nesting while
+// ensuring a malformed self-reference returns its governance error rather
+// than exhausting the process stack first.
+const MAX_RESOLVE_DEPTH: u32 = 32;
 
 /// The target flow bound into `{{target.*}}` placeholders when this run is a
 /// rewrite (`--apply-to <flow-id>`) — mirrors `{{feature.*}}` in `workctl
@@ -117,6 +85,9 @@ pub struct RunConfig {
     pub target: Option<TargetContext>,
 }
 
+/* Historical local helpers retained below only as migration notes. The
+ * executable loop now lives in forge-flow. */
+/*
 /// The step `step_id` names, when it is a `run:` step.
 ///
 /// `None` for a prompt step, which is what sends the loop down the vendor path.
@@ -171,6 +142,7 @@ fn advance_run_step(
     Ok(())
 }
 
+*/
 /// Drive one execution (root or nested) to completion or halt.
 ///
 /// `root_exec_id` is whichever execution's budget/spend this run's vendor
@@ -187,10 +159,69 @@ pub fn run_flow_to_completion(
     root_exec_id: &str,
     cfg: &RunConfig,
 ) -> Result<(), RunError> {
-    run_flow_to_completion_at_depth(db, db_path, exec_id, root_exec_id, cfg, 0)
+    run_shared_at_depth(db, db_path, exec_id, root_exec_id, cfg, 0)
 }
 
-fn run_flow_to_completion_at_depth(
+/// The only workctl-specific part of running a flow: produce a reply for a
+/// step. The loop which budgets, records spend, routes, advances and saves is
+/// `forge_flow::run_to_completion`.
+struct WorkctlPromptExecutor<'a> {
+    cfg: &'a RunConfig,
+    depth: u32,
+}
+
+impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
+    fn run_step(
+        &mut self,
+        context: forge_flow::StepContext<'_>,
+        step: &FlowStep,
+        raw_prompt: &str,
+    ) -> Result<forge_flow::StepReply, RunError> {
+        let forge_flow::StepContext { db, db_path, exec_id, root_exec_id, step_number } = context;
+        if step.kind() == forge_core::StepKind::Run {
+            println!("\n=== [{}] step {}: {} (run) ===", exec_id, step_number, step.id);
+            let outcome = RunExecutor.execute(&StepRequest::new(step).in_dir(self.cfg.cwd.as_deref()))
+                .map_err(RunError::Other)?;
+            let reply = serde_json::to_string(&outcome.value).map_err(|e| RunError::Other(format!(
+                "[{}] step {}: its outcome would not serialise: {}", exec_id, step.id, e
+            )))?;
+            if self.cfg.verbose { println!("--- outcome ---\n{}", reply); }
+            else { println!("outcome: {}", crate::first_line(&reply, 100)); }
+            return Ok(forge_flow::StepReply { reply, spend: Spend::default() });
+        }
+        let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
+        let vendor_id = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
+        let vendor = db.vendor_get(&vendor_id).cloned().ok_or_else(|| RunError::Other(format!("vendor not found: {} (flow {})", vendor_id, flow_id)))?;
+        let prompt = resolve_flow_references_at_depth(db, db_path, raw_prompt, root_exec_id, self.cfg, self.depth)?;
+        let prompt = interpolate_target(&prompt, self.cfg.target.as_ref())?;
+        if self.cfg.verbose { println!("\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n", exec_id, step_number, step.id, prompt); }
+        else { println!("\n=== [{}] step {}: {} ===", exec_id, step_number, step.id); }
+        let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: self.cfg.sandbox.clone() };
+        let run = forge_agent::invoke(&vendor, &prompt, &opts);
+        let imported = crate::import_after_sandboxed_run(&opts);
+        let run = run.map_err(|e| RunError::Other(format!("[{}] vendor error: {} (fix the vendor and resume with `workctl flow auto {} --vendor {}`)", exec_id, e, exec_id, vendor_id)))?;
+        if run.timed_out { return Err(RunError::Other(format!("[{}] vendor timed out after {}s and was killed. Resume with `workctl flow auto {} --vendor {}`", exec_id, self.cfg.timeout, exec_id, vendor_id))); }
+        imported.map_err(|e| RunError::Other(format!("[{}] the sandbox's work did not come back: {}. Nothing after this step would have seen it.", exec_id, e)))?;
+        let reply = redact_secrets(&run.reply, &db.sandbox.env);
+        if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", run.duration.as_secs_f64(), reply); }
+        else { println!("reply ({:.1}s): {}", run.duration.as_secs_f64(), crate::first_line(&reply, 100)); }
+        Ok(forge_flow::StepReply { reply, spend: Spend { tokens: run.tokens_used.unwrap_or(0), usd: run.cost_usd.unwrap_or(0.0) } })
+    }
+
+    fn after_advance(&mut self, db: &mut Database, db_path: &Path, exec_id: &str) -> Result<(), RunError> {
+        maybe_spin_check(db, db_path, exec_id, self.cfg)
+    }
+}
+
+fn run_shared_at_depth(
+    db: &mut Database, db_path: &Path, exec_id: &str, root_exec_id: &str, cfg: &RunConfig, depth: u32,
+) -> Result<(), RunError> {
+    let mut runner = WorkctlPromptExecutor { cfg, depth };
+    forge_flow::run_to_completion(db, db_path, exec_id, root_exec_id, cfg.max_steps, &mut runner)
+}
+
+#[allow(dead_code)]
+fn legacy_run_flow_to_completion_at_depth(
     db: &mut Database,
     db_path: &Path,
     exec_id: &str,
@@ -198,6 +229,11 @@ fn run_flow_to_completion_at_depth(
     cfg: &RunConfig,
     depth: u32,
 ) -> Result<(), RunError> {
+    // Kept as a non-executable migration marker until the next source-layout
+    // cleanup; all callers use `run_shared_at_depth` above.
+    let _ = (db, db_path, exec_id, root_exec_id, cfg, depth);
+    unreachable!("the legacy workctl loop is not callable")
+    /*
     let mut steps: u32 = 0;
     loop {
         let (done, flow_id, step_name) = {
@@ -408,6 +444,7 @@ fn run_flow_to_completion_at_depth(
         }
     }
     Ok(())
+    */
 }
 
 /// Scan `prompt` for `@skill:<id>` tokens and, for each, run flow `<id>` to
@@ -452,7 +489,7 @@ fn resolve_flow_references_at_depth(
         let nested_exec = db.flow_start(&id).map_err(|e| {
             RunError::Other(format!("could not start referenced flow {}: {}", id, e))
         })?;
-        run_flow_to_completion_at_depth(db, db_path, &nested_exec, root_exec_id, cfg, depth + 1)?;
+        run_shared_at_depth(db, db_path, &nested_exec, root_exec_id, cfg, depth + 1)?;
 
         let exec = db
             .flow_executions
