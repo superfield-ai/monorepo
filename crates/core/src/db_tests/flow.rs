@@ -597,6 +597,7 @@
                 run: Vec::new(),
                 needs: Vec::new(),
                 runs_on: Vec::new(),
+                ..Default::default()
             }],
         );
         let ids: Vec<String> = (0..25).map(|_| db.flow_start("f").unwrap()).collect();
@@ -631,6 +632,7 @@
                     run: vec!["true".to_string()],
                     needs: Vec::new(),
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
                 crate::types::FlowStep {
                     id: "b".to_string(),
@@ -643,6 +645,7 @@
                     run: vec!["true".to_string()],
                     needs: vec!["a".to_string()],
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
             ],
         );
@@ -689,6 +692,7 @@
                     run: vec!["true".to_string()],
                     needs: Vec::new(),
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
                 crate::types::FlowStep {
                     id: "b".to_string(),
@@ -701,6 +705,7 @@
                     run: vec!["true".to_string()],
                     needs: Vec::new(),
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
                 crate::types::FlowStep {
                     id: "c".to_string(),
@@ -713,6 +718,7 @@
                     run: vec!["true".to_string()],
                     needs: vec!["a".to_string(), "b".to_string()],
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
             ],
         );
@@ -765,6 +771,7 @@
                     run: Vec::new(),
                     needs: Vec::new(),
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
                 crate::types::FlowStep {
                     id: "research".to_string(),
@@ -777,6 +784,7 @@
                     run: Vec::new(),
                     needs: Vec::new(),
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
             ],
         );
@@ -817,6 +825,7 @@
                 run: Vec::new(),
                 needs: Vec::new(),
                 runs_on: Vec::new(),
+                ..Default::default()
             },
             simple_step("matched"),
             simple_step("fell-through"),
@@ -886,6 +895,7 @@
                     run: Vec::new(),
                     needs: Vec::new(),
                     runs_on: Vec::new(),
+                    ..Default::default()
                 },
                 simple_step("deep-research"),
                 simple_step("quick-triage"),
@@ -962,6 +972,7 @@
                 run: Vec::new(),
                 needs: Vec::new(),
                 runs_on: Vec::new(),
+                ..Default::default()
             }],
         );
         let exec_id = db.flow_start("long").unwrap();
@@ -1231,4 +1242,3 @@
             "halted is a failure for routing, and still names its reason in the record"
         );
     }
-

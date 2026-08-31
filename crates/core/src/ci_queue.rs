@@ -297,6 +297,7 @@ mod tests {
             run: vec!["true".to_string()],
             needs: Vec::new(),
             runs_on: Vec::new(),
+            ..Default::default()
         }
     }
 

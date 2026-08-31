@@ -8,10 +8,10 @@ pub use conditions::{check_condition, evaluate_condition};
 pub use executor::{
     run_to_completion, FlowExecutor, FlowRunError, StepContext, StepReply, StepRunner,
 };
-pub use parse::parse_flow_yaml;
+pub use parse::{parse_flow_yaml, parse_flow_yaml_named};
 pub use scheduler::{labels_satisfied, run_scheduled, unsatisfiable_steps, Scheduler};
 pub use types::{
-    Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowVariable,
+    Flow, FlowBranch, FlowExecutedStep, FlowExpect, FlowState, FlowStep, FlowTrigger, FlowVariable,
     RegisteredFlow, StepConclusion, StepKind, StepOutcome, StepStatus,
 };
 

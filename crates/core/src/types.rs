@@ -371,6 +371,40 @@ pub struct FlowStep {
     /// Empty means any node.
     #[serde(default, rename = "runs-on")]
     pub runs_on: Vec<String>,
+    /// Actions-shaped run-step environment.  Defaults preserve old ledger
+    /// records, which had no per-step execution options.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout_minutes: Option<u64>,
+    #[serde(default)]
+    pub container: Option<String>,
+}
+
+impl Default for FlowStep {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            prompt: String::new(),
+            expect: FlowExpect::Text,
+            branches: Vec::new(),
+            default: None,
+            output: None,
+            if_condition: None,
+            run: Vec::new(),
+            needs: Vec::new(),
+            runs_on: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            working_directory: None,
+            shell: None,
+            timeout_minutes: None,
+            container: None,
+        }
+    }
 }
 
 impl FlowStep {

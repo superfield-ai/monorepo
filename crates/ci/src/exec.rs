@@ -691,7 +691,7 @@ impl RunExecutor {
         dir: Option<&Path>,
         sandbox: Option<&SandboxConfig>,
     ) -> RunOutput {
-        run_commands(&step.run, dir, sandbox)
+        self.run_full_env(step, dir, sandbox, &[])
     }
 
     /// [`run_full`](Self::run_full), plus extra environment variables set on
@@ -703,8 +703,50 @@ impl RunExecutor {
         sandbox: Option<&SandboxConfig>,
         extra_env: &[(String, String)],
     ) -> RunOutput {
-        run_commands_env(&step.run, dir, sandbox, extra_env)
+        let mut env: Vec<(String, String)> = step
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        env.extend_from_slice(extra_env);
+        let commands = step
+            .run
+            .iter()
+            .map(|command| command_for_step(step, command))
+            .collect::<Vec<_>>();
+        let working_dir = step.working_directory.as_ref().map(|path| match dir {
+            Some(root) if std::path::Path::new(path).is_relative() => root.join(path),
+            _ => std::path::PathBuf::from(path),
+        });
+        let step_sandbox = if sandbox.is_some() {
+            sandbox.cloned()
+        } else {
+            step.container.as_ref().map(|image| SandboxConfig {
+                image: image.clone(),
+                ..SandboxConfig::default()
+            })
+        };
+        run_commands_env(
+            &commands,
+            working_dir.as_deref().or(dir),
+            step_sandbox.as_ref(),
+            &env,
+        )
     }
+}
+
+fn command_for_step(step: &FlowStep, command: &str) -> String {
+    let shell = step.shell.as_deref().unwrap_or("sh");
+    let script = format!("{shell} -c {}", shell_quote(command));
+    match step.timeout_minutes {
+        Some(minutes) => format!("timeout {}s {script}", minutes.saturating_mul(60)),
+        None if step.shell.is_some() => script,
+        None => command.to_string(),
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 // --- ci_command, desugared ---
@@ -731,8 +773,14 @@ pub fn ci_command_flow(command: &str) -> forge_flow::Flow {
             run: vec![command.to_string()],
             needs: Vec::new(),
             runs_on: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            working_directory: None,
+            shell: None,
+            timeout_minutes: None,
+            container: None,
         }],
         vendor: None,
+        triggers: Vec::new(),
     }
 }
 
@@ -1145,6 +1193,7 @@ mod tests {
             run: commands.iter().map(|c| c.to_string()).collect(),
             needs: Vec::new(),
             runs_on: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1160,7 +1209,30 @@ mod tests {
             run: Vec::new(),
             needs: Vec::new(),
             runs_on: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn actions_run_options_reach_the_command_executor() {
+        let root = scratch("actions-run-options");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let mut step = run_step("options", &["printf '%s:%s' \"$MARK\" \"$0\""]);
+        step.env.insert("MARK".to_string(), "present".to_string());
+        step.working_directory = Some("child".to_string());
+        step.shell = Some("bash".to_string());
+        let output = RunExecutor.run_full(&step, Some(&root), None);
+        assert!(output.success, "{}", output.stderr);
+        assert_eq!(output.stdout, "present:bash");
+        assert!(command_for_step(
+            &FlowStep {
+                timeout_minutes: Some(2),
+                ..step
+            },
+            "true"
+        )
+        .starts_with("timeout 120s bash -c"));
     }
 
     /// A one-commit repository, so the worktree tests have a sha to check out.

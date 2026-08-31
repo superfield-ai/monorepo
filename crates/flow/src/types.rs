@@ -14,6 +14,18 @@ pub struct Flow {
     /// another flow's step. `None` inherits the referencing execution's vendor.
     #[serde(default)]
     pub vendor: Option<String>,
+    /// The repository events that can start this flow.  These are deliberately
+    /// the small set forgectl can observe, rather than GitHub Actions' much
+    /// larger event catalogue.
+    #[serde(default)]
+    pub triggers: Vec<FlowTrigger>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowTrigger {
+    Push,
+    PullRequest,
+    WorkflowDispatch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +55,17 @@ pub struct FlowStep {
     /// field, same meaning, as [`forge_core::FlowStep::runs_on`].
     #[serde(default, rename = "runs-on")]
     pub runs_on: Vec<String>,
+    /// Environment added to this run step (and only this run step).
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout_minutes: Option<u64>,
+    #[serde(default)]
+    pub container: Option<String>,
 }
 
 impl FlowStep {
@@ -116,6 +139,11 @@ impl From<FlowStep> for forge_core::FlowStep {
             run: step.run,
             needs: step.needs,
             runs_on: step.runs_on,
+            env: step.env,
+            working_directory: step.working_directory,
+            shell: step.shell,
+            timeout_minutes: step.timeout_minutes,
+            container: step.container,
         }
     }
 }
