@@ -31,6 +31,13 @@ function formatDuration(secs) {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
+/* Agent ids are <64-character node fingerprint>/<agent name>. The fingerprint
+   remains in the payload; the UI only needs enough of it to distinguish nodes. */
+function shortAgentId(id) {
+  const value = String(id ?? "");
+  return value.replace(/^([0-9a-f]{64})(\/.+)$/i, (_, hash, agent) => `${hash.slice(0, 7)}${agent}`);
+}
+
 /* The state code, and the only thing allowed to pick a colour:
      done  green   — complete
      prog  blue    — being worked right now (active unexpired claim)
@@ -181,9 +188,9 @@ function renderRail(d) {
           const claim = getClaimState(f);
           const st = stateOf(f);
           const claimTitle = claim.held
-            ? ` · held by ${claim.holder} (${formatDuration(claim.secsRemaining)} left)`
+            ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
             : claim.expired
-              ? ` · claim by ${claim.holder} expired (reclaimable)`
+              ? ` · claim by ${shortAgentId(claim.holder)} expired (reclaimable)`
               : "";
           return `<button class="tick st-${st}${f.status === "Wontfix" ? " wontfix" : ""}" data-open="${esc(k)}"
             title="${esc(k)} — ${LABEL[f.status] || f.status}${claimTitle} — open detail"></button>`;
@@ -225,9 +232,9 @@ function paintDetail() {
 
   let claimPill = "";
   if (claim.held) {
-    claimPill = `<span class="pill st-prog">claimed: ${esc(claim.holder)} (${formatDuration(claim.secsRemaining)} left)</span>`;
+    claimPill = `<span class="pill st-prog" title="${esc(claim.holder)}">claimed: ${esc(shortAgentId(claim.holder))} (${formatDuration(claim.secsRemaining)} left)</span>`;
   } else if (claim.expired) {
-    claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)">reclaimable (${esc(claim.holder)} lease expired)</span>`;
+    claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)" title="${esc(claim.holder)}">reclaimable (${esc(shortAgentId(claim.holder))} lease expired)</span>`;
   }
 
   setText($("detail-title"), f.id);
@@ -251,11 +258,11 @@ function paintDetail() {
 
   let claimCell = "unclaimed";
   if (claim.held) {
-    claimCell = `<span style="color:var(--s-prog);font-weight:600">${esc(claim.holder)}</span> · held ${formatDuration(claim.secsHeld)} · <span style="color:var(--ink-2)">${formatDuration(claim.secsRemaining)} remaining</span>`;
+    claimCell = `<span style="color:var(--s-prog);font-weight:600" title="${esc(claim.holder)}">${esc(shortAgentId(claim.holder))}</span> · held ${formatDuration(claim.secsHeld)} · <span style="color:var(--ink-2)">${formatDuration(claim.secsRemaining)} remaining</span>`;
   } else if (claim.expired) {
-    claimCell = `<span style="color:var(--s-block);font-weight:600">expired (${esc(claim.holder)})</span> · lease expired ${formatDuration(claim.secsAgo)} ago · <span style="color:var(--s-done)">free to reclaim</span>`;
+    claimCell = `<span style="color:var(--s-block);font-weight:600" title="${esc(claim.holder)}">expired (${esc(shortAgentId(claim.holder))})</span> · lease expired ${formatDuration(claim.secsAgo)} ago · <span style="color:var(--s-done)">free to reclaim</span>`;
   } else if (claim.kind === "released") {
-    claimCell = `released (${esc(claim.holder)})`;
+    claimCell = `released (${esc(shortAgentId(claim.holder))})`;
   }
 
   setHTML($("detail-body"), `
@@ -283,7 +290,7 @@ function paintDetail() {
     }
     ${
       claim.expired
-        ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code>${esc(claim.holder)}</code>, but its lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
+        ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code title="${esc(claim.holder)}">${esc(shortAgentId(claim.holder))}</code>, but its lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
         : ""
     }
     <div class="dsec"><h4>Touchpoints</h4><div class="note-body">${codes(f.touch)}</div></div>
@@ -330,7 +337,7 @@ function renderActivity(d) {
         : "");
     setHTML($("act-list"), running.map((f) => {
       const claim = getClaimState(f);
-      const worker = claim.holder || f.claimed || "claimed";
+      const worker = shortAgentId(claim.holder || f.claimed || "claimed");
       const timeInfo = claim.secsRemaining !== undefined
         ? `${formatDuration(claim.secsHeld)} elapsed · ${formatDuration(claim.secsRemaining)} left`
         : `${formatDuration(claim.secsHeld)} elapsed`;
@@ -345,7 +352,7 @@ function renderActivity(d) {
     const nextClaim = getClaimState(next);
     setText($("act-title"), "Next up");
     const expiredNote = nextClaim.expired
-      ? `nothing in progress · claim on ${esc(next.id)} expired (${esc(nextClaim.holder)}) — reclaimable`
+      ? `nothing in progress · claim on ${esc(next.id)} expired (${esc(shortAgentId(nextClaim.holder))}) — reclaimable`
       : "nothing is in progress";
     setText($("act-note"), expiredNote);
     const right = nextClaim.expired
@@ -704,9 +711,9 @@ function featureRow(d, id) {
 
   let claimPill = "";
   if (claim.held) {
-    claimPill = `<span class="pill st-prog" title="Held by ${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left">${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left</span>`;
+    claimPill = `<span class="pill st-prog" title="Held by ${esc(claim.holder)} · ${formatDuration(claim.secsRemaining)} left">${esc(shortAgentId(claim.holder))} · ${formatDuration(claim.secsRemaining)} left</span>`;
   } else if (claim.expired) {
-    claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)" title="Claim by ${esc(claim.holder)} expired ${formatDuration(claim.secsAgo)} ago — reclaimable">reclaimable (${esc(claim.holder)})</span>`;
+    claimPill = `<span class="pill st-wait" style="border-color:var(--s-block);color:var(--s-block)" title="Claim by ${esc(claim.holder)} expired ${formatDuration(claim.secsAgo)} ago — reclaimable">reclaimable (${esc(shortAgentId(claim.holder))})</span>`;
   }
 
   const statusLabel = claim.held ? "in progress" : LABEL[f.status] ?? f.status.toLowerCase();
