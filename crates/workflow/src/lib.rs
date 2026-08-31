@@ -201,6 +201,48 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         db.ci_docker_args(),
     )?;
 
+    // --- capacity admission (computed, not typed) ---
+    let cfg = db.config().clone();
+    let node_root = forge_ci::log::node_root(&cfg);
+    let slot_dir = node_root.join("slots");
+    let disk_dir = node_root.join("capacity").join("disk");
+    let raw = forge_ci::capacity::observe_raw(&cfg.state_dir.value, &node_root);
+    let usable =
+        forge_ci::capacity::usable_from_raw(&raw, &forge_ci::capacity::headroom_from_config(&cfg));
+    let pess = forge_ci::capacity::pessimistic_from_config(&cfg);
+    let (total_slots, _which) = forge_ci::capacity::effective_slots(&cfg, &raw);
+    // Estimate: p90 when history exists, else pessimistic default (never zero)
+    let log_root_for_cost = forge_ci::log::log_root(&cfg);
+    let estimate = {
+        let report = forge_ci::log::costs(&log_root_for_cost, "ci").ok();
+        let from_history = report.as_ref().and_then(|r| {
+            r.estimates
+                .iter()
+                .find(|e| {
+                    e.key.workflow_hash == cost_workflow_hash
+                        && e.key.step == "ci"
+                        && e.key.image == resolved_image
+                })
+                .and_then(forge_ci::capacity::JobEstimate::from_cost_estimate)
+        });
+        from_history.unwrap_or_else(|| forge_ci::capacity::JobEstimate::pessimistic(&pess))
+    };
+    let reserved = forge_ci::capacity::current_reserved(&slot_dir, &disk_dir);
+    if let Err(why) = forge_ci::capacity::can_admit(&estimate, &usable, &reserved) {
+        return Err(format!("capacity busy (waiting): {}", why));
+    }
+    let slot =
+        match forge_ci::slots::acquire_with_reservation(&slot_dir, total_slots, Some(&estimate)) {
+            Ok(forge_ci::slots::Acquired::Slot(s)) => s,
+            Ok(forge_ci::slots::Acquired::Busy { total }) => {
+                return Err(format!(
+                    "capacity busy: all {}/{} slot(s) held",
+                    total, total
+                ))
+            }
+            Err(e) => return Err(e),
+        };
+
     // Taken once, before anything runs, and never taken again: it is the
     // partition this whole run is filed under, so a run that crosses midnight
     // stays in the directory it started in. The guards above have already
@@ -247,6 +289,17 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         }
     };
     let ended_at = now_secs();
+    // Disk reservation held until worktree+logs pruned (not released with slot)
+    {
+        let disk_bytes = ci.cost.disk_bytes.unwrap_or(estimate.disk_bytes);
+        if let Some(log) = &run_log {
+            let _ =
+                forge_ci::capacity::persist_disk_reservation(&disk_dir, log.run_id(), disk_bytes);
+        } else {
+            let _ = forge_ci::capacity::persist_disk_reservation(&disk_dir, feature_id, disk_bytes);
+        }
+    }
+    drop(slot);
 
     if let Some(log) = &run_log {
         // One record per printed line, so `grep -r` over the log root matches
@@ -434,7 +487,15 @@ fn enforce_log_policy(db: &Database, root: &std::path::Path, now: u64) -> Option
     if LOG_POLICY_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    match forge_ci::log::prune(root, db, now, false) {
+    let prune_result = forge_ci::log::prune(root, db, now, false);
+    // Reconcile disk reservations: logs that disappeared free their disk reservation
+    {
+        let cfg = db.config();
+        let node_root = forge_ci::log::node_root(cfg);
+        let disk_dir = node_root.join("capacity").join("disk");
+        forge_ci::capacity::reconcile_disk_reservations(&disk_dir, root);
+    }
+    match prune_result {
         Ok(report) if report.changed_nothing() => None,
         Ok(report) => Some(report.summary()),
         // What the pass managed before it stopped comes back with the error,

@@ -372,6 +372,25 @@ pub struct CiSection {
     /// prior regression this default is refusing to repeat.
     #[serde(default)]
     pub require_test_evidence: bool,
+    /// Fixed slot count overriding derived capacity. `None` means derived from
+    /// host capacity and pessimistic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    /// Headroom fractions reserved for the operator (0.0-0.9). `None` means the
+    /// built-in non-zero default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_headroom: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_headroom: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_headroom: Option<f64>,
+    /// Pessimistic defaults for a step with no cost history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pessimistic_cpu_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pessimistic_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pessimistic_disk_bytes: Option<u64>,
 }
 
 /// One named CI step.
@@ -574,9 +593,16 @@ const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         "ci",
         &[
             "command",
+            "cpu_headroom",
+            "disk_headroom",
             "docker_args",
             "env",
             "image",
+            "max_concurrent",
+            "memory_headroom",
+            "pessimistic_cpu_millicores",
+            "pessimistic_disk_bytes",
+            "pessimistic_memory_bytes",
             "require_test_evidence",
             "required_checks",
             "workflow",
@@ -740,6 +766,28 @@ impl ProjectConfig {
                         )
                     }
                 ));
+            }
+        }
+        if let Some(v) = self.ci.max_concurrent {
+            if v == 0 {
+                return Err(format!(
+                    "{} sets 'ci.max_concurrent' to 0, which means run nothing",
+                    file
+                ));
+            }
+        }
+        for (name, val) in [
+            ("ci.cpu_headroom", self.ci.cpu_headroom),
+            ("ci.memory_headroom", self.ci.memory_headroom),
+            ("ci.disk_headroom", self.ci.disk_headroom),
+        ] {
+            if let Some(v) = val {
+                if !(0.0..=0.9).contains(&v) {
+                    return Err(format!(
+                        "{} sets '{}' to {}, which must be between 0.0 and 0.9",
+                        file, name, v
+                    ));
+                }
             }
         }
         Ok(())
@@ -1215,6 +1263,13 @@ pub struct Config {
     /// [`CiSection::require_test_evidence`]. Project-only — there is no
     /// environment-variable layer for it, the same as `required_checks`.
     pub ci_require_test_evidence: Resolved<bool>,
+    pub ci_max_concurrent: Resolved<Option<usize>>,
+    pub ci_cpu_headroom: Resolved<f64>,
+    pub ci_memory_headroom: Resolved<f64>,
+    pub ci_disk_headroom: Resolved<f64>,
+    pub ci_pessimistic_cpu_millicores: Resolved<u64>,
+    pub ci_pessimistic_memory_bytes: Resolved<u64>,
+    pub ci_pessimistic_disk_bytes: Resolved<u64>,
     pub peers: Resolved<Vec<String>>,
     pub arbiter: Resolved<String>,
     pub forge_protocol_version: Resolved<u32>,
@@ -1270,6 +1325,13 @@ impl Default for Config {
             ci_env: Resolved::default_of(Vec::new()),
             ci_docker_args: Resolved::default_of(Vec::new()),
             ci_require_test_evidence: Resolved::default_of(false),
+            ci_max_concurrent: Resolved::default_of(None),
+            ci_cpu_headroom: Resolved::default_of(0.25),
+            ci_memory_headroom: Resolved::default_of(0.25),
+            ci_disk_headroom: Resolved::default_of(0.10),
+            ci_pessimistic_cpu_millicores: Resolved::default_of(1000),
+            ci_pessimistic_memory_bytes: Resolved::default_of(2 * 1024 * 1024 * 1024),
+            ci_pessimistic_disk_bytes: Resolved::default_of(1024 * 1024 * 1024),
             peers: Resolved::default_of(Vec::new()),
             arbiter: Resolved::default_of(String::new()),
             forge_protocol_version: Resolved::default_of(crate::protocol::PROTOCOL_VERSION),
@@ -1605,6 +1667,48 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
     if project.ci.require_test_evidence {
         config.ci_require_test_evidence = Resolved {
             value: true,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.max_concurrent {
+        config.ci_max_concurrent = Resolved {
+            value: Some(v),
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.cpu_headroom {
+        config.ci_cpu_headroom = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.memory_headroom {
+        config.ci_memory_headroom = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.disk_headroom {
+        config.ci_disk_headroom = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.pessimistic_cpu_millicores {
+        config.ci_pessimistic_cpu_millicores = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.pessimistic_memory_bytes {
+        config.ci_pessimistic_memory_bytes = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.pessimistic_disk_bytes {
+        config.ci_pessimistic_disk_bytes = Resolved {
+            value: v,
             layer: Layer::Project,
         };
     }

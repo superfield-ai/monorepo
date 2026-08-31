@@ -1373,5 +1373,39 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
                 }
             }
         }
+
+        CiCommands::Capacity { json } => {
+            let cfg = db.config();
+            let node_root = forge_ci::log::node_root(cfg);
+            let slot_dir = node_root.join("slots");
+            let disk_dir = node_root.join("capacity").join("disk");
+            let raw = forge_ci::capacity::observe_raw(&cfg.state_dir.value, &node_root);
+            let usable = forge_ci::capacity::usable_from_raw(&raw, &forge_ci::capacity::headroom_from_config(cfg));
+            let reserved = forge_ci::capacity::current_reserved(&slot_dir, &disk_dir);
+            let (total_slots, which) = forge_ci::capacity::effective_slots(cfg, &raw);
+            let free = forge_ci::capacity::Reserved {
+                cpu_millicores: usable.cores_millicores.saturating_sub(reserved.cpu_millicores),
+                memory_bytes: usable.memory_bytes.saturating_sub(reserved.memory_bytes),
+                disk_bytes: usable.disk_bytes.saturating_sub(reserved.disk_bytes),
+            };
+            if json {
+                return print_json(&serde_json::json!({
+                    "raw": { "cores_millicores": raw.cores_millicores, "memory_bytes": raw.memory_bytes, "disk_bytes": raw.disk_bytes },
+                    "usable": { "cores_millicores": usable.cores_millicores, "memory_bytes": usable.memory_bytes, "disk_bytes": usable.disk_bytes },
+                    "reserved": { "cpu_millicores": reserved.cpu_millicores, "memory_bytes": reserved.memory_bytes, "disk_bytes": reserved.disk_bytes },
+                    "free": { "cpu_millicores": free.cpu_millicores, "memory_bytes": free.memory_bytes, "disk_bytes": free.disk_bytes },
+                    "slots_total": total_slots,
+                    "slots_which": which,
+                    "headroom": { "cpu": cfg.ci_cpu_headroom.value, "memory": cfg.ci_memory_headroom.value, "disk": cfg.ci_disk_headroom.value },
+                }));
+            }
+            println!("capacity computed: cores={}m memory={}B disk={}B", raw.cores_millicores, raw.memory_bytes, raw.disk_bytes);
+            println!("capacity usable (after headroom cpu={:.2} mem={:.2} disk={:.2}): cores={}m memory={}B disk={}B", cfg.ci_cpu_headroom.value, cfg.ci_memory_headroom.value, cfg.ci_disk_headroom.value, usable.cores_millicores, usable.memory_bytes, usable.disk_bytes);
+            println!("capacity reserved: cpu={}m memory={}B disk={}B", reserved.cpu_millicores, reserved.memory_bytes, reserved.disk_bytes);
+            println!("capacity free: cpu={}m memory={}B disk={}B", free.cpu_millicores, free.memory_bytes, free.disk_bytes);
+            let limit_which = if cfg.ci_max_concurrent.value.is_some() { "override (ci.max_concurrent)" } else { "derived" };
+            println!("limit: {} slots ({})", total_slots, limit_which);
+            CommandOutcome::ok()
+        }
     }
 }

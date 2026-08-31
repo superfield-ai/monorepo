@@ -1033,6 +1033,12 @@ pub enum CiCommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show host capacity, reservations and which limit is in force.
+    Capacity {
+        /// Emit the same content as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The `forgectl node` group: this node's key, and what is built on it.

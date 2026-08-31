@@ -916,7 +916,13 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         .to_str()
         .ok_or_else(|| format!("repository path is not utf-8: {}", request.repo.display()))?;
 
-    let slot = match crate::slots::acquire(request.slot_dir, request.slots)? {
+    let pess = crate::capacity::Pessimistic::default();
+    let est = crate::capacity::JobEstimate::pessimistic(&pess);
+    let slot = match crate::slots::acquire_with_reservation(
+        request.slot_dir,
+        request.slots,
+        Some(&est),
+    )? {
         crate::slots::Acquired::Slot(slot) => slot,
         crate::slots::Acquired::Busy { total } => return Ok(CiExecResult::Busy { total }),
     };
