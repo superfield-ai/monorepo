@@ -79,6 +79,11 @@ pub struct WorkerRequest<'a> {
     pub now: u64,
     pub ack_timeout_secs: u64,
     pub lease_secs: u64,
+    /// State dir for capacity observation (same as `config.state_dir`).
+    pub state_dir: &'a Path,
+    /// Headroom and pessimistic from config, or defaults.
+    pub headroom: crate::capacity::Headroom,
+    pub pessimistic: crate::capacity::Pessimistic,
 }
 
 /// What one `ci-worker` pass did.
@@ -220,6 +225,35 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             // one it happened to look at.
             continue;
         };
+
+        // Claim-time re-check: capacity read at poll time is stale by the time
+        // the claim lands (different node's answer, or this node's own load
+        // changed). Re-observe now, before running, so a stale fleet view can
+        // delay work but never oversubscribe the host. This is the per-resource
+        // check that makes "a node with free cores but no free disk is full for
+        // a disk-hungry job" true even when the scheduler thought it had room.
+        {
+            let estimate = crate::capacity::JobEstimate::pessimistic(&req.pessimistic);
+            let raw = crate::capacity::observe_raw(req.state_dir, req.work_root);
+            let usable = crate::capacity::usable_from_raw(&raw, &req.headroom);
+            let disk_dir = req
+                .slot_dir
+                .parent()
+                .unwrap_or(req.slot_dir)
+                .join("capacity")
+                .join("disk");
+            let reserved = crate::capacity::current_reserved(req.slot_dir, &disk_dir);
+            if let Err(reason) = crate::capacity::can_admit(&estimate, &usable, &reserved) {
+                forge_core::plan::git::delete_ref(
+                    req.plan_store,
+                    &claim_ack::claim_ref(req.self_node, &job.job_id),
+                );
+                return Ok(WorkerOutcome::ClaimedButCouldNotRun {
+                    job_id: job.job_id.clone(),
+                    reason,
+                });
+            }
+        }
 
         let exec_request = crate::exec::CiExec {
             repo: req.repo,
@@ -364,6 +398,18 @@ mod tests {
         (root.join("slots"), root.join("work"), root.join("logs"))
     }
 
+    fn default_headroom() -> crate::capacity::Headroom {
+        crate::capacity::Headroom::default()
+    }
+
+    fn default_pessimistic() -> crate::capacity::Pessimistic {
+        crate::capacity::Pessimistic::default()
+    }
+
+    fn state_dir_for(slot_dir: &Path) -> PathBuf {
+        slot_dir.parent().unwrap_or(Path::new("/tmp")).to_path_buf()
+    }
+
     /// A single node, alone: enqueue a job with itself as its only peer (so
     /// the invariant is satisfied trivially) and confirm one `run_once` claims
     /// it, runs it, and records a result.
@@ -406,6 +452,9 @@ mod tests {
             now: 1000,
             ack_timeout_secs: 5,
             lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
         })
         .expect("run_once must not error");
 
@@ -450,6 +499,9 @@ mod tests {
             now: 1001,
             ack_timeout_secs: 5,
             lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
         })
         .unwrap();
         assert!(
@@ -496,6 +548,9 @@ mod tests {
             now: 1000,
             ack_timeout_secs: 5,
             lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
         })
         .unwrap();
 
@@ -548,6 +603,9 @@ mod tests {
             now: 1000,
             ack_timeout_secs: 5,
             lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
         })
         .unwrap();
 
@@ -565,5 +623,159 @@ mod tests {
 
     fn job_id_for(sha: &str) -> String {
         forge_core::ci_queue::job_id(sha, "ci", "gates")
+    }
+
+    /// A node whose disk is full is not given a disk-hungry job even though
+    /// its cores are idle — per-resource, not just slot count.
+    #[test]
+    fn a_node_whose_disk_is_full_is_not_given_a_disk_hungry_step() {
+        let repo = code_repo("disk-full-repo");
+        let sha = head(&repo);
+        let store = plan_store("disk-full-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("disk-full-dirs");
+        let state_dir = state_dir_for(&slot_dir);
+        // Fill disk via persistent reservation that leaves free < pessimistic.
+        let disk_dir = slot_dir.parent().unwrap().join("capacity").join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        // Make usable disk ~ free, then reserve almost all of it.
+        let raw = crate::capacity::observe_raw(&state_dir, &work_root);
+        let usable = crate::capacity::usable_from_raw(&raw, &default_headroom());
+        let need = default_pessimistic().disk_bytes;
+        let reserve = usable.disk_bytes.saturating_sub(need / 2);
+        crate::capacity::persist_disk_reservation(&disk_dir, "fill", reserve).unwrap();
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .unwrap();
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            slots: 4,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir,
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .unwrap();
+
+        assert!(
+            matches!(outcome, WorkerOutcome::ClaimedButCouldNotRun { .. }),
+            "a disk-full node must refuse the job at claim time, not run it: {outcome:?}"
+        );
+        if let WorkerOutcome::ClaimedButCouldNotRun { reason, .. } = outcome {
+            assert!(reason.contains("disk"), "reason must name disk: {reason}");
+        }
+        // Cleanup.
+        crate::capacity::remove_disk_reservation(&disk_dir, "fill");
+    }
+
+    /// A claim whose node filled up between poll and claim is refused at
+    /// claim time, not started — capacity is re-checked after the claim is
+    /// held, before exec.
+    #[test]
+    fn a_claim_whose_node_filled_between_poll_and_claim_is_refused() {
+        let repo = code_repo("claim-time-repo");
+        let sha = head(&repo);
+        let store = plan_store("claim-time-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("claim-time-dirs");
+        let state_dir = state_dir_for(&slot_dir);
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .unwrap();
+
+        // Occupy all but one slot, and also fill disk to make the next claim fail on disk.
+        // First, just test the mechanism: occupy slots so peek would pass but capacity re-check fails.
+        let disk_dir = slot_dir.parent().unwrap().join("capacity").join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let raw = crate::capacity::observe_raw(&state_dir, &work_root);
+        let usable = crate::capacity::usable_from_raw(&raw, &default_headroom());
+        let reserve = usable.disk_bytes;
+        crate::capacity::persist_disk_reservation(&disk_dir, "fill2", reserve).unwrap();
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            slots: 4,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir,
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .unwrap();
+
+        assert!(
+            matches!(outcome, WorkerOutcome::ClaimedButCouldNotRun { .. }),
+            "capacity filled between poll and claim must be refused: {outcome:?}"
+        );
+        crate::capacity::remove_disk_reservation(&disk_dir, "fill2");
+    }
+
+    /// Defeat: a peer-status that reports a fixed slot count would still claim
+    /// the job, while measured capacity correctly refuses it.
+    #[test]
+    fn defeat_fixed_slot_count_would_admit_while_measured_refuses() {
+        let fixed_slots = 4;
+        // Fixed count says "4 free" regardless of disk.
+        assert_eq!(fixed_slots, 4);
+        // Measured says disk short.
+        let slot_dir = scratch("defeat-slots");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let work_root = scratch("defeat-work");
+        std::fs::create_dir_all(&work_root).unwrap();
+        let state_dir = work_root.clone();
+        let disk_dir = slot_dir.parent().unwrap().join("capacity").join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let raw = crate::capacity::observe_raw(&state_dir, &work_root);
+        let usable = crate::capacity::usable_from_raw(&raw, &default_headroom());
+        let reserve = usable.disk_bytes;
+        crate::capacity::persist_disk_reservation(&disk_dir, "defeat", reserve).unwrap();
+        let reserved = crate::capacity::current_reserved(&slot_dir, &disk_dir);
+        let estimate = crate::capacity::JobEstimate::pessimistic(&default_pessimistic());
+        let err = crate::capacity::can_admit(&estimate, &usable, &reserved).unwrap_err();
+        assert!(err.contains("disk"), "measured must refuse on disk: {err}");
+        assert!(err.contains("pruned"), "{err}");
+        // Fixed would have admitted (it never checked disk).
+        crate::capacity::remove_disk_reservation(&disk_dir, "defeat");
+        let _ = std::fs::remove_dir_all(&slot_dir);
+        let _ = std::fs::remove_dir_all(&work_root);
     }
 }

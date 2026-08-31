@@ -516,6 +516,22 @@ pub enum Commands {
     /// writes lives in this node's own namespace, and there is no namespace
     /// without an id.
     PeerStatus,
+    /// Show fleet capacity: each node's total, free and what it is running.
+    ///
+    /// Reads `peer-status` capacity announcements and liveness the same way
+    /// claims do: a stale or unreachable peer reads as zero capacity rather
+    /// than its last known value, so work is never placed on a node that
+    /// stopped answering. Explains placement after the fact — which resource
+    /// was short on every node for a step that fits nowhere.
+    Peers {
+        /// Emit the same content as JSON, for consumption rather than reading.
+        #[arg(long)]
+        json: bool,
+        /// A peer to check liveness for, as `<node-id>=<path-to-its-plan-store>`.
+        /// Repeatable; unreachable peers are shown as zero capacity.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
     /// Run one CI step at one commit on this node, and say what it concluded.
     ///
     /// Deliberately stateless: `(sha, step, image)` in, a conclusion out. It

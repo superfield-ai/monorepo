@@ -23,7 +23,7 @@ pub const DEFAULT_PESSIMISTIC_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_PESSIMISTIC_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Raw host observations before headroom.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RawCapacity {
     pub cores_millicores: u64,
     pub memory_bytes: u64,
@@ -32,7 +32,7 @@ pub struct RawCapacity {
 }
 
 /// Usable after subtracting headroom.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsableCapacity {
     pub cores_millicores: u64,
     pub memory_bytes: u64,
@@ -101,7 +101,7 @@ impl JobEstimate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Reserved {
     pub cpu_millicores: u64,
     pub memory_bytes: u64,
@@ -389,6 +389,139 @@ pub fn reconcile_disk_reservations(disk_dir: &Path, log_root: &Path) {
             }
         }
     }
+}
+
+/// How many slots are currently held (flock'd).
+pub fn held_slot_count(slot_dir: &Path, total: usize) -> usize {
+    let mut held = 0;
+    for i in 0..total {
+        let path = slot_dir.join(format!("slot-{}", i));
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                }
+                Err(std::fs::TryLockError::WouldBlock) => held += 1,
+                Err(_) => continue,
+            }
+        }
+    }
+    held
+}
+
+/// Build a `CapacityAnnounce` from live host observations and slot files —
+/// the single computation `peer-status` and `ci capacity` both call, so the
+/// two never report different answers for the same host.
+pub fn current_capacity_announce(
+    config: &forge_core::config::Config,
+    now: u64,
+) -> forge_core::protocol::CapacityAnnounce {
+    let node_root = crate::log::node_root(config);
+    let slot_dir = node_root.join("slots");
+    let disk_dir = node_root.join("capacity").join("disk");
+    current_capacity_announce_in(
+        config,
+        &config.state_dir.value,
+        &node_root,
+        &slot_dir,
+        &disk_dir,
+        now,
+    )
+}
+
+/// Same as `current_capacity_announce` but with explicit directories, so
+/// `ci-worker`'s custom `--slot-dir` and harness tests can reuse it.
+pub fn current_capacity_announce_in(
+    config: &forge_core::config::Config,
+    state_dir: &Path,
+    work_root: &Path,
+    slot_dir: &Path,
+    disk_dir: &Path,
+    now: u64,
+) -> forge_core::protocol::CapacityAnnounce {
+    let raw = observe_raw(state_dir, work_root);
+    let usable = usable_from_raw(&raw, &headroom_from_config(config));
+    let reserved = current_reserved(slot_dir, disk_dir);
+    let (slots_total, which) = effective_slots(config, &raw);
+    let held = held_slot_count(slot_dir, slots_total);
+    let slots_free = slots_total.saturating_sub(held);
+    let free = Reserved {
+        cpu_millicores: usable
+            .cores_millicores
+            .saturating_sub(reserved.cpu_millicores),
+        memory_bytes: usable.memory_bytes.saturating_sub(reserved.memory_bytes),
+        disk_bytes: usable.disk_bytes.saturating_sub(reserved.disk_bytes),
+    };
+    let load = if slots_total == 0 {
+        0.0
+    } else {
+        held as f64 / slots_total as f64
+    };
+    forge_core::protocol::CapacityAnnounce {
+        slots_total,
+        slots_free,
+        slots_which: which.to_string(),
+        raw: forge_core::protocol::ResourceAmounts {
+            cpu_millicores: raw.cores_millicores,
+            memory_bytes: raw.memory_bytes,
+            disk_bytes: raw.disk_bytes,
+        },
+        usable: forge_core::protocol::ResourceAmounts {
+            cpu_millicores: usable.cores_millicores,
+            memory_bytes: usable.memory_bytes,
+            disk_bytes: usable.disk_bytes,
+        },
+        reserved: forge_core::protocol::ResourceAmounts {
+            cpu_millicores: reserved.cpu_millicores,
+            memory_bytes: reserved.memory_bytes,
+            disk_bytes: reserved.disk_bytes,
+        },
+        free: forge_core::protocol::ResourceAmounts {
+            cpu_millicores: free.cpu_millicores,
+            memory_bytes: free.memory_bytes,
+            disk_bytes: free.disk_bytes,
+        },
+        load,
+        updated_at: now,
+    }
+}
+
+/// Estimate a job's resource need, preferring measured p90 when history exists.
+pub fn estimate_for_job(
+    step: &forge_core::FlowStep,
+    config: &forge_core::config::Config,
+    log_root: &Path,
+) -> JobEstimate {
+    let key = crate::log::CostKey {
+        workflow: "ci".to_string(),
+        workflow_hash: String::new(),
+        step: step.id.clone(),
+        image: String::new(),
+    };
+    // Try to find a cost estimate for this step via logs; fall back to pessimistic.
+    let pessimistic = pessimistic_from_config(config);
+    if let Ok(report) = crate::log::costs(log_root, &step.id) {
+        if let Some(est) = report.estimates.iter().find(|e| e.key.step == step.id) {
+            if let (Some(cpu), Some(mem), Some(disk)) = (
+                est.average_cpu_millicores.as_ref().map(|m| m.p90),
+                est.peak_memory_bytes.as_ref().map(|m| m.p90),
+                est.disk_bytes.as_ref().map(|m| m.p90),
+            ) {
+                return JobEstimate {
+                    cpu_millicores: cpu,
+                    memory_bytes: mem,
+                    disk_bytes: disk,
+                };
+            }
+            // Partial history still better than pure pessimistic for the known dimensions.
+            let _ = key;
+        }
+    }
+    JobEstimate::pessimistic(&pessimistic)
 }
 
 #[cfg(test)]
