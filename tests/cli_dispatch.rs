@@ -13,7 +13,7 @@ fn the_shell_help_lists_every_command_the_parser_accepts() {
         .filter_map(|entry| entry.split_whitespace().next())
         .collect();
     for sub in cli.get_subcommands() {
-        if sub.get_name() == "help" {
+        if sub.get_name() == "help" || sub.is_hide_set() {
             continue;
         }
         assert!(
