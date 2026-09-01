@@ -70,7 +70,7 @@ function stateOf(f, nowSecs = Date.now() / 1000) {
 function groupStateOf(d, g, nowSecs = Date.now() / 1000) {
   if (g.n && g.done === g.n) return "done";
   const kids = g.kids.map((k) => d.features[k]).filter(Boolean);
-  if (kids.some((f) => stateOf(f, nowSecs) === "prog")) return "prog";
+  if (g.done > 0 || kids.some((f) => stateOf(f, nowSecs) === "prog")) return "prog";
   if (kids.some((f) => !DONE(f.status) && !f.archived && !SPECCED(f))) return "block";
   if (kids.some((f) => f.ready)) return "wait";
   return "queue";
