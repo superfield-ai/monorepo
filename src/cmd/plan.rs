@@ -601,7 +601,7 @@ pub(super) fn execute(
             );
             if archived > 0 {
                 println!(
-                    "  {} of those are archived and are not read by this view \
+                    "  {} of those are archived (fully completed groups are hidden from this view) \
                      — forgectl archive-status",
                     archived
                 );
