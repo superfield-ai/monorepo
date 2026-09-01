@@ -149,6 +149,11 @@ macro_rules! capability_families {
         #[allow(clippy::unneeded_struct_pattern)]
         pub fn required_capability(command: &Commands) -> Option<Capability> {
             match command {
+                Commands::Pr { command: pr_cmd } => match pr_cmd {
+                    crate::PrCommands::List => None,
+                    crate::PrCommands::Checks { .. } => None,
+                    crate::PrCommands::Merge { .. } => Some(Capability::Gate),
+                },
                 $($(Commands::$variant { .. } => $cap,)*)*
             }
         }

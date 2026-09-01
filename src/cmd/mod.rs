@@ -9,6 +9,7 @@ use crate::{CommandOutcome, Commands, Database};
 mod completion;
 mod feature;
 mod plan;
+mod pr;
 mod system;
 mod workflow;
 
@@ -23,6 +24,9 @@ pub(super) fn execute(
     }
     if plan::supports(&command) {
         return plan::execute(db, command, agent, now);
+    }
+    if pr::supports(&command) {
+        return pr::execute(db, command, agent, now);
     }
     if system::supports(&command) {
         return system::execute(db, command, agent, now);

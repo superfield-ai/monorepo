@@ -324,7 +324,7 @@ pub const INVENTORY: &[Entry] = &[
     },
     Entry {
         path: &["pr", "checks"],
-        classification: REDIRECT,
+        classification: Classification::Native,
     },
     Entry {
         path: &["pr", "close"],
@@ -348,7 +348,7 @@ pub const INVENTORY: &[Entry] = &[
     },
     Entry {
         path: &["pr", "list"],
-        classification: REDIRECT,
+        classification: Classification::Native,
     },
     Entry {
         path: &["pr", "lock"],
@@ -356,7 +356,7 @@ pub const INVENTORY: &[Entry] = &[
     },
     Entry {
         path: &["pr", "merge"],
-        classification: REDIRECT,
+        classification: Classification::Native,
     },
     Entry {
         path: &["pr", "ready"],
@@ -735,6 +735,11 @@ pub fn recognize(argv: &[String], canonical_roots: &[&str]) -> Option<Invocation
             rest.starts_with(&entry.path.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         })
         .max_by_key(|entry| entry.path.len())?;
+
+    if entry.classification == Classification::Native {
+        return None;
+    }
+
     Some(Invocation {
         entry,
         globals,

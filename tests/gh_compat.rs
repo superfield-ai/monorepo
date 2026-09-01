@@ -68,3 +68,34 @@ fn gh_map_renders_classifications_and_guidance() {
     // Check nested paths uniqueness in map
     assert!(stdout.contains("pr checkout [redirect] -> forgectl show-plan"));
 }
+
+#[test]
+fn native_pr_list_outputs_pr_shaped_lines() {
+    let out = forgectl(&["pr", "list"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("open features"));
+}
+
+#[test]
+fn native_pr_checks_fails_without_arguments() {
+    let out = forgectl(&["pr", "checks"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn native_pr_checks_reports_distinct_states() {
+    let out = forgectl(&["pr", "checks", "non-existent-feature"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Feature not found"));
+}
+
+#[test]
+fn native_pr_merge_obeys_gated_merge() {
+    std::env::set_var("FORGECTL_CAPS", "all");
+    let out = forgectl(&["pr", "merge", "non-existent-feature"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("feature-not-found"));
+}
