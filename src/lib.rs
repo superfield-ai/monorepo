@@ -755,6 +755,8 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
+    #[command(hide = true)]
+    GhMap,
     Shell,
 
     // --- Tier 1: Local sync ---

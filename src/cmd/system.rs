@@ -101,6 +101,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::CiExec { .. }
             | Commands::Export
             | Commands::Import { .. }
+            | Commands::GhMap
             | Commands::Shell
     )
 }
@@ -305,6 +306,23 @@ pub(super) fn execute(
                     CommandOutcome::failed()
                 }
             }
+        }
+
+        Commands::GhMap => {
+            for entry in ctl_compat::INVENTORY {
+                let class_str = match entry.classification {
+                    ctl_compat::Classification::Native => "native",
+                    ctl_compat::Classification::Redirect => "redirect",
+                };
+                let guidance = match entry.classification {
+                    ctl_compat::Classification::Native => "native command".to_string(),
+                    ctl_compat::Classification::Redirect => {
+                        ctl_compat::canonical_guidance(entry.path).to_string()
+                    }
+                };
+                println!("{} [{}] -> {}", entry.path.join(" "), class_str, guidance);
+            }
+            CommandOutcome::ok()
         }
 
         Commands::Shell => {
