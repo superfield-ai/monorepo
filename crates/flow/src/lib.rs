@@ -1,4 +1,5 @@
 pub mod conditions;
+pub mod discovery;
 pub mod executor;
 pub mod parse;
 pub mod scheduler;
