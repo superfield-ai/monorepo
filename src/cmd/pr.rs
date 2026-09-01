@@ -56,7 +56,7 @@ pub(super) fn execute(
             }
         }
         PrCommands::Merge { id, no_push } => {
-            super::workflow::execute(db, Commands::MergeFeature { id, no_push }, agent, now)
+            super::execute(db, Commands::MergeFeature { id, no_push }, agent, now)
         }
     }
 }

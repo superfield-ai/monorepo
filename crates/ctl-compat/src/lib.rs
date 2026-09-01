@@ -723,12 +723,6 @@ pub struct Invocation {
 pub fn recognize(argv: &[String], canonical_roots: &[&str]) -> Option<Invocation> {
     let (start, globals) = skip_globals(argv);
     let rest = &argv[start..];
-    if rest
-        .first()
-        .is_some_and(|word| canonical_roots.contains(&word.as_str()))
-    {
-        return None;
-    }
     let entry = INVENTORY
         .iter()
         .filter(|entry| {
@@ -737,6 +731,18 @@ pub fn recognize(argv: &[String], canonical_roots: &[&str]) -> Option<Invocation
         .max_by_key(|entry| entry.path.len())?;
 
     if entry.classification == Classification::Native {
+        return None;
+    }
+
+    // A canonical first word wins only when it is itself the whole pinned path.
+    // `pr` is both a canonical group (for its native subcommands) and a redirect
+    // prefix, so a deeper redirect path such as `pr create` must not be shadowed
+    // by the group's name alone.
+    if rest
+        .first()
+        .is_some_and(|word| canonical_roots.contains(&word.as_str()))
+        && entry.path.len() == 1
+    {
         return None;
     }
 
