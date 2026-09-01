@@ -198,6 +198,8 @@ async function snapshot() {
       behind: f.branch_behind ?? f.branchBehind ?? false,
       review: f.review_verdict ?? f.reviewVerdict ?? "None",
       mergeable: f.mergeable ?? false,
+      draft: f.draft ?? false,
+      reviewSha: f.review_head_sha ?? f.reviewHeadSha ?? null,
       // What forgectl recorded, versus what the stored log actually shows.
       collected: f.ci_tests_collected ?? f.ciTestsCollected ?? 0,
       executed: f.ci_tests_executed ?? f.ciTestsExecuted ?? 0,

@@ -191,20 +191,15 @@ function renderRail(d) {
           let styleAttr = "";
           let extraClasses = "";
           if (st === "prog") {
-             let total = 0;
+             let total = 5;
              let satisfied = 0;
-             const check = (list) => {
-               if (!list) return;
-               for (const item of list) {
-                 if (typeof item === 'string') {
-                   total++;
-                   if (item.includes('[x]') || item.includes('[X]')) satisfied++;
-                 }
-               }
-             };
-             check(f.criteria);
-             check(f.testPlan);
-             let p = total === 0 ? 0 : (satisfied / total) * 100;
+             if (f.criteria && f.criteria.length > 0) satisfied++;
+             if (f.ci.branchSha && !f.ci.draft) satisfied++;
+             if (!f.ci.behind && f.ci.mergeable) satisfied++;
+             if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
+             if (f.ci.review === "Pass" && f.ci.reviewSha === f.ci.branchSha) satisfied++;
+             
+             let p = (satisfied / total) * 100;
 
              let isStuck = false;
              if (f.branchTime) {
