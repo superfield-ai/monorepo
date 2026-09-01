@@ -217,6 +217,11 @@ mod tests {
             run: vec!["true".to_string()],
             needs: needs.iter().map(|s| s.to_string()).collect(),
             runs_on: runs_on.iter().map(|s| s.to_string()).collect(),
+            env: std::collections::BTreeMap::new(),
+            working_directory: None,
+            shell: None,
+            timeout_minutes: None,
+            container: None,
         }
     }
 
@@ -232,6 +237,11 @@ mod tests {
             run: Vec::new(),
             needs: Vec::new(),
             runs_on: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            working_directory: None,
+            shell: None,
+            timeout_minutes: None,
+            container: None,
         }
     }
 
@@ -240,6 +250,7 @@ mod tests {
             name: name.to_string(),
             steps,
             vendor: None,
+            triggers: Vec::new(),
         }
     }
 

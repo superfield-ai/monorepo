@@ -102,6 +102,7 @@ mod tests {
             run: run.iter().map(|c| c.to_string()).collect(),
             needs: Vec::new(),
             runs_on: Vec::new(),
+            ..Default::default()
         }
     }
 

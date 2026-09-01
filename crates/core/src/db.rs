@@ -1,5 +1,6 @@
 include!("db_header.rs");
 mod completion;
+mod triggers;
 
 impl Database {
     pub fn new() -> Self {
@@ -1244,6 +1245,8 @@ impl Database {
                 description: String::new(),
                 tags: Vec::new(),
                 vendor: None,
+                triggers: Vec::new(),
+                last_push_sha: None,
                 raw_yaml: String::new(),
                 live_version: 0,
                 versions: Vec::new(),

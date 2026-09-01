@@ -1,17 +1,22 @@
-use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep, FlowTrigger};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlowYaml {
     pub name: String,
     #[serde(default)]
     pub steps: Vec<StepYaml>,
     #[serde(default)]
     pub vendor: Option<String>,
+    #[serde(rename = "on", default)]
+    pub triggers: Option<TriggersYaml>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepYaml {
     pub id: String,
     /// `prompt:` — present on an inference step and absent on a `run:` one.
@@ -40,10 +45,84 @@ pub struct StepYaml {
     /// means routed: this step's turn is decided by whichever step's
     /// `branches:`/`default:` names it, exactly as before this field existed.
     #[serde(default)]
-    needs: Vec<String>,
+    needs: StringOrMany,
     /// `runs-on:` — labels this step requires of its executing node.
     #[serde(default, rename = "runs-on")]
-    runs_on: Vec<String>,
+    runs_on: StringOrMany,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default, rename = "working-directory")]
+    working_directory: Option<String>,
+    #[serde(default)]
+    shell: Option<String>,
+    #[serde(default, rename = "timeout-minutes")]
+    timeout_minutes: Option<u64>,
+    #[serde(default)]
+    container: Option<String>,
+    #[serde(default)]
+    strategy: Option<StrategyYaml>,
+}
+
+/// Actions accepts one dependency/label or a YAML sequence of them.
+#[derive(Debug, Default, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrMany {
+    #[default]
+    Empty,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrMany {
+    fn values(&self) -> Vec<String> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(value) => vec![value.clone()],
+            Self::Many(values) => values.clone(),
+        }
+    }
+    fn into_values(self) -> Vec<String> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+}
+
+/// The supported `on:` spellings. Named events may use YAML's null spelling
+/// (`push:`), but event configuration is rejected rather than silently
+/// dropping GitHub-only branch/path filters.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum TriggersYaml {
+    One(String),
+    Many(Vec<String>),
+    Named(BTreeMap<String, Option<serde::de::IgnoredAny>>),
+}
+
+impl TriggersYaml {
+    fn names(self) -> Result<Vec<String>, String> {
+        match self {
+            Self::One(one) => Ok(vec![one]),
+            Self::Many(many) => Ok(many),
+            Self::Named(named) => named
+                .into_iter()
+                .map(|(event, config)| match config {
+                    None => Ok(event),
+                    Some(_) => Err(format!(
+                        "unsupported on: configuration for '{event}' (event filters are not supported)"
+                    )),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyYaml {
+    matrix: BTreeMap<String, Vec<String>>,
 }
 
 /// `run:` accepts a string or a list of strings, and the list is what lets an
@@ -117,6 +196,7 @@ fn step_action(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BranchYaml {
     pub condition: String,
     pub goto: String,
@@ -169,8 +249,13 @@ impl TryFrom<FlowYaml> for Flow {
                     output: s.output,
                     if_condition: s.if_condition,
                     run,
-                    needs: s.needs,
-                    runs_on: s.runs_on,
+                    needs: s.needs.into_values(),
+                    runs_on: s.runs_on.into_values(),
+                    env: s.env,
+                    working_directory: s.working_directory,
+                    shell: s.shell,
+                    timeout_minutes: s.timeout_minutes,
+                    container: s.container,
                 })
             })
             .collect();
@@ -179,22 +264,32 @@ impl TryFrom<FlowYaml> for Flow {
             name: yaml.name,
             steps: steps?,
             vendor: yaml.vendor,
+            triggers: parse_triggers(yaml.triggers)?,
         })
     }
 }
 
-pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
+/// Parse a flow whose source is `path`.  Errors from this public boundary
+/// always identify the source file; serde-saphyr supplies the line/column for
+/// malformed YAML and unknown keys, while semantic errors get the step's
+/// source line from the lightweight locator below.
+pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String> {
     let parsed: FlowYaml =
-        serde_saphyr::from_str(yaml_text).map_err(|e| format!("YAML parse error: {}", e))?;
+        serde_saphyr::from_str(yaml_text).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
 
     if parsed.steps.is_empty() {
-        return Err("Flow must have at least one step".to_string());
+        return Err(format!("{path}:1: Flow must have at least one step"));
     }
 
     let mut seen = std::collections::HashSet::new();
     for step in &parsed.steps {
         if !seen.insert(step.id.clone()) {
-            return Err(format!("Duplicate step ID: {}", step.id));
+            return Err(at_step(
+                yaml_text,
+                path,
+                &step.id,
+                format!("Duplicate step ID: {}", step.id),
+            ));
         }
     }
 
@@ -202,25 +297,40 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     for step in &parsed.steps {
         for branch in &step.branches {
             if !step_ids.contains(branch.goto.as_str()) {
-                return Err(format!(
-                    "Step '{}' branch goto references unknown step: {}",
-                    step.id, branch.goto
+                return Err(at_step(
+                    yaml_text,
+                    path,
+                    &step.id,
+                    format!(
+                        "Step '{}' branch goto references unknown step: {}",
+                        step.id, branch.goto
+                    ),
                 ));
             }
         }
         if let Some(ref default) = step.default {
             if !step_ids.contains(default.as_str()) {
-                return Err(format!(
-                    "Step '{}' default references unknown step: {}",
-                    step.id, default
+                return Err(at_step(
+                    yaml_text,
+                    path,
+                    &step.id,
+                    format!(
+                        "Step '{}' default references unknown step: {}",
+                        step.id, default
+                    ),
                 ));
             }
         }
-        for need in &step.needs {
+        for need in step.needs.values() {
             if !step_ids.contains(need.as_str()) {
-                return Err(format!(
-                    "Step '{}' needs: references unknown step: {}",
-                    step.id, need
+                return Err(at_step(
+                    yaml_text,
+                    path,
+                    &step.id,
+                    format!(
+                        "Step '{}' needs: references unknown step: {}",
+                        step.id, need
+                    ),
                 ));
             }
         }
@@ -235,17 +345,22 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     // handoff calls the plausible mixed case "expressible as a nested flow
     // step, which may be the right answer permanently", not a bug to work
     // around by guessing.
-    if let Some(scheduled) = parsed.steps.iter().find(|s| !s.needs.is_empty()) {
+    if let Some(scheduled) = parsed.steps.iter().find(|s| !s.needs.values().is_empty()) {
         if let Some(routed) = parsed
             .steps
             .iter()
             .find(|s| !s.branches.is_empty() || s.default.is_some())
         {
-            return Err(format!(
-                "Flow '{}' mixes needs: (step '{}') with branches:/default: (step '{}') — v1 \
+            return Err(at_step(
+                yaml_text,
+                path,
+                &scheduled.id,
+                format!(
+                    "Flow '{}' mixes needs: (step '{}') with branches:/default: (step '{}') — v1 \
                  lints this rather than defining mixed semantics; a scheduled flow may still \
                  use if: to skip steps",
-                parsed.name, scheduled.id, routed.id
+                    parsed.name, scheduled.id, routed.id
+                ),
             ));
         }
     }
@@ -255,18 +370,23 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     // named prior mistake (`docs/technical/statemachine-dsl-unification.md`
     // §8) was exactly two copies of one graph algorithm drifting apart.
     for step in &parsed.steps {
-        for need in &step.needs {
-            if forge_core::has_cycle_via(&step.id, need, |id| {
+        for need in step.needs.values() {
+            if forge_core::has_cycle_via(&step.id, &need, |id| {
                 parsed
                     .steps
                     .iter()
                     .find(|s| &s.id == id)
-                    .map(|s| s.needs.clone())
+                    .map(|s| s.needs.values())
                     .unwrap_or_default()
             }) {
-                return Err(format!(
+                return Err(at_step(
+                    yaml_text,
+                    path,
+                    &step.id,
+                    format!(
                     "Step '{}' needs: {} creates a cycle in the scheduled flow's dependency graph",
                     step.id, need
+                ),
                 ));
             }
         }
@@ -284,20 +404,198 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     // author most likely to reach for the spelling the docs used to show.
     for step in &parsed.steps {
         for branch in &step.branches {
-            crate::check_condition(&branch.condition)
-                .map_err(|e| format!("Step '{}' branch condition: {}", step.id, e))?;
+            crate::check_condition(&branch.condition).map_err(|e| {
+                at_step(
+                    yaml_text,
+                    path,
+                    &step.id,
+                    format!("Step '{}' branch condition: {}", step.id, e),
+                )
+            })?;
         }
         // An `if:` gets the identical treatment, and for a sharper version of
         // the same reason: an unreadable branch condition falls through to
         // `default:`, but an unreadable `if:` evaluates false and *skips the
         // step altogether*. A typo would silently remove a step from the flow.
         if let Some(cond) = &step.if_condition {
-            crate::check_condition(cond)
-                .map_err(|e| format!("Step '{}' if: condition: {}", step.id, e))?;
+            crate::check_condition(cond).map_err(|e| {
+                at_step(
+                    yaml_text,
+                    path,
+                    &step.id,
+                    format!("Step '{}' if: condition: {}", step.id, e),
+                )
+            })?;
         }
     }
 
-    parsed.try_into()
+    let flow: Flow = parsed
+        .try_into()
+        .map_err(|e: String| format!("{path}:1: {e}"))?;
+    expand_matrices(flow, yaml_text, path)
+}
+
+/// Compatibility entry point for callers holding a string rather than a file.
+pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
+    parse_flow_yaml_named(yaml_text, "<flow>")
+}
+
+fn parse_triggers(raw: Option<TriggersYaml>) -> Result<Vec<FlowTrigger>, String> {
+    raw.map(TriggersYaml::names)
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|event| match event.as_str() {
+        "push" => Ok(FlowTrigger::Push),
+        "pull_request" => Ok(FlowTrigger::PullRequest),
+        "workflow_dispatch" => Ok(FlowTrigger::WorkflowDispatch),
+        _ => Err(format!("unsupported on: event '{event}' (supported: push, pull_request, workflow_dispatch)")),
+    })
+        .collect()
+}
+
+fn at_step(yaml: &str, path: &str, id: &str, message: String) -> String {
+    let needle = format!("id: {id}");
+    let line = yaml
+        .lines()
+        .position(|line| line.trim() == needle)
+        .map(|n| n + 1)
+        .unwrap_or(1);
+    format!("{path}:{line}: {message}")
+}
+
+/// Matrix values are expanded now, before the scheduler or ledger see a flow.
+/// The generated ids are stable and substitutions work in every supported
+/// string field, including `run`, `env`, and `working-directory`.
+fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
+    // Re-read just strategy from the already-valid YAML so it remains a parse
+    // surface concern and is never a scheduling-time surprise.
+    let parsed: FlowYaml =
+        serde_saphyr::from_str(yaml).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
+    let Flow {
+        name,
+        steps: original_steps,
+        vendor,
+        triggers,
+    } = flow;
+    let mut steps = Vec::new();
+    let mut expanded_ids = BTreeMap::<String, Vec<String>>::new();
+    for (step, source) in original_steps.into_iter().zip(parsed.steps) {
+        if step.kind() != forge_core::StepKind::Run
+            && (!source.env.is_empty()
+                || source.working_directory.is_some()
+                || source.shell.is_some()
+                || source.timeout_minutes.is_some()
+                || source.container.is_some()
+                || source.strategy.is_some())
+        {
+            return Err(at_step(
+                yaml,
+                path,
+                &step.id,
+                "Actions run options are supported only on run: steps".to_string(),
+            ));
+        }
+        let Some(strategy) = source.strategy else {
+            expanded_ids.insert(step.id.clone(), vec![step.id.clone()]);
+            steps.push(step);
+            continue;
+        };
+        if strategy.matrix.is_empty() {
+            return Err(at_step(
+                yaml,
+                path,
+                &step.id,
+                "strategy.matrix must name at least one axis".to_string(),
+            ));
+        }
+        let mut variants = vec![BTreeMap::new()];
+        for (key, values) in strategy.matrix {
+            if values.is_empty() {
+                return Err(at_step(
+                    yaml,
+                    path,
+                    &step.id,
+                    format!("strategy.matrix.{key} must not be empty"),
+                ));
+            }
+            let mut next = Vec::new();
+            for old in variants {
+                for value in &values {
+                    let mut v = old.clone();
+                    v.insert(key.clone(), value.clone());
+                    next.push(v);
+                }
+            }
+            variants = next;
+        }
+        for vars in variants {
+            let suffix = vars
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut expanded = step.clone();
+            expanded.id = format!("{}[{}]", expanded.id, suffix);
+            substitute_step(&mut expanded, &vars);
+            expanded_ids
+                .entry(step.id.clone())
+                .or_default()
+                .push(expanded.id.clone());
+            steps.push(expanded);
+        }
+    }
+    let mut result = Flow {
+        name,
+        steps,
+        vendor,
+        triggers,
+    };
+    // `needs: build` means every parse-time-expanded `build[...]` variant,
+    // not a phantom unexpanded id. This is done before the flow is exposed to
+    // the scheduler, so its graph is the visible graph.
+    for step in &mut result.steps {
+        step.needs = step
+            .needs
+            .iter()
+            .flat_map(|need| {
+                expanded_ids
+                    .get(need)
+                    .cloned()
+                    .unwrap_or_else(|| vec![need.clone()])
+            })
+            .collect();
+    }
+    let mut ids = std::collections::HashSet::new();
+    for step in &result.steps {
+        if !ids.insert(step.id.clone()) {
+            return Err(at_step(
+                yaml,
+                path,
+                &step.id,
+                format!("matrix expansion produces duplicate step ID: {}", step.id),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn substitute_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) {
+    let replace = |value: &str| {
+        vars.iter().fold(value.to_string(), |out, (key, val)| {
+            out.replace(&format!("${{{{ matrix.{key} }}}}"), val)
+        })
+    };
+    step.prompt = replace(&step.prompt);
+    step.run = step.run.iter().map(|value| replace(value)).collect();
+    step.env = step
+        .env
+        .iter()
+        .map(|(key, value)| (key.clone(), replace(value)))
+        .collect();
+    step.working_directory = step.working_directory.as_deref().map(replace);
+    step.shell = step.shell.as_deref().map(replace);
+    step.container = step.container.as_deref().map(replace);
 }
 
 #[cfg(test)]
@@ -595,6 +893,72 @@ mod tests {
             err.contains("if: condition"),
             "the refusal must name what it refused: {}",
             err
+        );
+    }
+
+    #[test]
+    fn actions_shaped_run_options_are_preserved() {
+        let flow = parse_flow_yaml("name: ci\non: [push, pull_request, workflow_dispatch]\nsteps:\n  - id: test\n    run: echo ok\n    env:\n      RUST_LOG: debug\n    working-directory: crates/flow\n    shell: bash\n    timeout-minutes: 3\n    container: rust:latest\n    runs-on: [linux]\n").unwrap();
+        assert_eq!(
+            flow.triggers,
+            vec![
+                FlowTrigger::Push,
+                FlowTrigger::PullRequest,
+                FlowTrigger::WorkflowDispatch
+            ]
+        );
+        let step = &flow.steps[0];
+        assert_eq!(step.env.get("RUST_LOG"), Some(&"debug".to_string()));
+        assert_eq!(step.working_directory.as_deref(), Some("crates/flow"));
+        assert_eq!(step.shell.as_deref(), Some("bash"));
+        assert_eq!(step.timeout_minutes, Some(3));
+        assert_eq!(step.container.as_deref(), Some("rust:latest"));
+    }
+
+    #[test]
+    fn unsupported_actions_syntax_is_loud_and_located() {
+        let err = parse_flow_yaml_named(
+            "name: ci\nsteps:\n  - id: test\n    run: true\n    uses: actions/checkout@v4\n",
+            "ci.yml",
+        )
+        .unwrap_err();
+        assert!(err.contains("ci.yml"), "{err}");
+        assert!(err.contains("uses"), "{err}");
+        assert!(err.contains("line") || err.contains(":5"), "{err}");
+        let err = parse_flow_yaml_named(
+            "name: ci\non: schedule\nsteps:\n  - id: test\n    run: echo ok\n",
+            "ci.yml",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("ci.yml:1") && err.contains("unsupported on: event 'schedule'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn matrix_is_expanded_during_parse_and_substituted() {
+        let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: test\n    run: echo ${{ matrix.os }} ${{ matrix.rust }}\n    env:\n      TARGET: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu, macos]\n        rust: ['1.80', stable]\n").unwrap();
+        assert_eq!(flow.steps.len(), 4);
+        assert_eq!(flow.steps[0].id, "test[os=ubuntu,rust=1.80]");
+        assert_eq!(flow.steps[0].run, vec!["echo ubuntu 1.80"]);
+        assert_eq!(flow.steps[3].id, "test[os=macos,rust=stable]");
+        assert_eq!(flow.steps[3].env.get("TARGET"), Some(&"macos".to_string()));
+    }
+
+    #[test]
+    fn scalar_actions_needs_and_runs_on_are_accepted() {
+        let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: build\n    run: echo build\n    runs-on: linux\n  - id: test\n    run: echo test\n    needs: build\n").unwrap();
+        assert_eq!(flow.steps[0].runs_on, vec!["linux"]);
+        assert_eq!(flow.steps[1].needs, vec!["build"]);
+    }
+
+    #[test]
+    fn a_need_on_a_matrix_step_expands_to_every_visible_variant() {
+        let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: build\n    run: echo ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [linux, macos]\n  - id: test\n    run: echo test\n    needs: build\n").unwrap();
+        assert_eq!(
+            flow.steps[2].needs,
+            vec!["build[os=linux]", "build[os=macos]"]
         );
     }
 }

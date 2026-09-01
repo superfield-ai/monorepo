@@ -66,6 +66,7 @@
             run: Vec::new(),
             needs: Vec::new(),
             runs_on: Vec::new(),
+            ..Default::default()
         }
     }
 

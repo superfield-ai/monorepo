@@ -11,6 +11,18 @@ answered under [Decisions at adoption](#decisions-at-adoption).
 
 ## Summary
 
+### Actions-shaped run vocabulary
+
+The YAML surface intentionally borrows familiar GitHub Actions spellings, but
+it is **Actions-shaped, not Actions-compatible**. The contract is exactly what
+`forge_flow::parse_flow_yaml` accepts: `env`, `working-directory`, `shell`,
+`timeout-minutes`, `container`, `needs`, `runs-on`, `if`, and
+`strategy.matrix` on a run step. `on: push`, `pull_request`, and
+`workflow_dispatch` map respectively to a changing branch SHA, being on a
+feature branch, and an explicit run. Other events and unknown keys are parse
+errors; they are never ignored. Matrix variants are expanded while parsing, so
+the resulting plan is inspectable before anything is scheduled.
+
 `workctl` already has a YAML state-machine DSL — flows: steps, routing on a
 step's result, variables, nested references, budgets, versioning, human
 feedback, agent-driven rewriting. The multimaster proposal added a second,
