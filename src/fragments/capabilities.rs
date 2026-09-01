@@ -262,6 +262,7 @@ capability_families! {
     // plan. Exhaustiveness turns that into a compile error, so the decision has
     // to be made rather than defaulted into.
     None => [
+        GhMap,
         SetStatus,
         SetBranch,
         ListFeatures,
