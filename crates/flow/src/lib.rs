@@ -1,3 +1,4 @@
+pub mod discovery;
 pub mod conditions;
 pub mod executor;
 pub mod parse;
