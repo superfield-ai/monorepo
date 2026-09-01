@@ -288,6 +288,7 @@ capability_families! {
         // fact about this node, not a reshaping of the plan, same family as
         // `node init`/`node show` right above.
         PeerStatus,
+        Peers,
         // Ungated because there is nothing for a capability to protect: it
         // never opens the plan store. The gate is checked before the store is
         // loaded and so before this command runs at all, which is the order

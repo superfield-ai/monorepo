@@ -95,6 +95,7 @@ pub(super) fn supports(command: &Commands) -> bool {
         Commands::Ci { .. }
             | Commands::Node { .. }
             | Commands::PeerStatus
+            | Commands::Peers { .. }
             | Commands::CiEnqueue { .. }
             | Commands::CiWorker { .. }
             | Commands::CiExec { .. }
@@ -115,7 +116,9 @@ pub(super) fn execute(
 
         Commands::Node { command } => run_node_command(db.config(), command, now),
 
-        Commands::PeerStatus => run_peer_status(db.config()),
+        Commands::PeerStatus => run_peer_status(db.config(), now),
+
+        Commands::Peers { json, peers } => run_peers(db.config(), json, &peers, now),
 
         Commands::CiEnqueue {
             sha,

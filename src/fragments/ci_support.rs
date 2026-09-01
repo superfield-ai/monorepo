@@ -601,7 +601,7 @@ fn run_node_command(
 /// namespace `announce`/`announce_labels` both write into — rather than a
 /// second command or a second channel for what is still "what this node
 /// is/can do".
-fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
+fn run_peer_status(config: &forge_core::config::Config, now: u64) -> CommandOutcome {
     let key_path = config.node_key_path.value.clone();
     let Some(self_node) = node_id_or_refuse(&key_path) else {
         return CommandOutcome::refused();
@@ -620,6 +620,12 @@ fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
         eprintln!("Error: {why}");
         return CommandOutcome::failed();
     }
+    // Measured capacity — same computation and same slot files `ci capacity` uses.
+    let capacity = forge_ci::capacity::current_capacity_announce(config, now);
+    if let Err(why) = forge_core::protocol::announce_capacity(&store, &self_node, &capacity) {
+        eprintln!("Error: {why}");
+        return CommandOutcome::failed();
+    }
     println!("Node id: {self_node}");
     println!(
         "Protocol version: {version} (this build accepts {}-{})",
@@ -630,6 +636,174 @@ fn run_peer_status(config: &forge_core::config::Config) -> CommandOutcome {
         println!("Labels: (none) \u{2014} set node.labels in the global config so a runs-on: step can be matched to this node");
     } else {
         println!("Labels: {}", labels.join(", "));
+    }
+    println!(
+        "Capacity: slots {}/{} {} (load {:.2}) raw {}m/{}B/{}B usable {}m/{}B/{}B reserved {}m/{}B/{}B free {}m/{}B/{}B",
+        capacity.slots_free,
+        capacity.slots_total,
+        capacity.slots_which,
+        capacity.load,
+        capacity.raw.cpu_millicores,
+        capacity.raw.memory_bytes,
+        capacity.raw.disk_bytes,
+        capacity.usable.cpu_millicores,
+        capacity.usable.memory_bytes,
+        capacity.usable.disk_bytes,
+        capacity.reserved.cpu_millicores,
+        capacity.reserved.memory_bytes,
+        capacity.reserved.disk_bytes,
+        capacity.free.cpu_millicores,
+        capacity.free.memory_bytes,
+        capacity.free.disk_bytes,
+    );
+    CommandOutcome::ok()
+}
+
+fn run_peers(
+    config: &forge_core::config::Config,
+    json: bool,
+    raw_peers: &[String],
+    now: u64,
+) -> CommandOutcome {
+    let Some(store) = config.store_path.clone() else {
+        println!("No plan store resolved for this invocation; nothing to list.");
+        return CommandOutcome::refused();
+    };
+    let self_node = match forge_core::node::load(&config.node_key_path.value) {
+        Ok(Some(id)) => Some(id.id),
+        _ => None,
+    };
+    // Parse --peer flags for liveness checks (same as ci-worker and node claim).
+    let peers = match parse_peers(raw_peers) {
+        Ok(p) => p,
+        Err(why) => {
+            println!("{why}");
+            return CommandOutcome::refused();
+        }
+    };
+    let peer_map: std::collections::HashMap<String, std::path::PathBuf> = peers
+        .into_iter()
+        .map(|p| (p.node_id, p.store))
+        .collect();
+    // Collect node ids: self plus roster entries plus any announced capacity plus explicit --peer ids.
+    let mut node_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(id) = self_node.clone() {
+        node_ids.insert(id);
+    }
+    for entry in forge_core::roster::list(&store) {
+        node_ids.insert(entry.id);
+    }
+    for id in peer_map.keys() {
+        node_ids.insert(id.clone());
+    }
+    // Also include any node that has a capacity announcement even if not in roster/self (harness case).
+    let output = forge_core::plan::git::run(&store, &["for-each-ref", "--format=%(refname)", "refs/forge/"]);
+    if output.ok {
+        for line in output.stdout.lines() {
+            if let Some(rest) = line.strip_prefix("refs/forge/") {
+                if let Some((node, _)) = rest.split_once('/') {
+                    node_ids.insert(node.to_string());
+                }
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for node_id in &node_ids {
+        let is_reachable = if Some(node_id.as_str()) == self_node.as_deref() {
+            true
+        } else if let Some(path) = peer_map.get(node_id) {
+            forge_core::plan::git::repo_reachable(path)
+        } else {
+            true
+        };
+        let capacity = if Some(node_id.as_str()) == self_node.as_deref() {
+            let cap = forge_core::protocol::effective_capacity(&store, node_id, true);
+            if cap.is_zero() {
+                forge_ci::capacity::current_capacity_announce(config, 0)
+            } else {
+                cap
+            }
+        } else if let Some(peer_store) = peer_map.get(node_id) {
+            if is_reachable {
+                forge_core::protocol::effective_capacity_at(peer_store, node_id, true, now)
+            } else {
+                forge_core::protocol::CapacityAnnounce::zero()
+            }
+        } else {
+            forge_core::protocol::effective_capacity_at(&store, node_id, is_reachable, now)
+        };
+        let labels = if let Some(peer_store) = peer_map.get(node_id) {
+            if is_reachable {
+                forge_core::protocol::read_announced_labels(peer_store, node_id)
+            } else {
+                Vec::new()
+            }
+        } else {
+            forge_core::protocol::read_announced_labels(&store, node_id)
+        };
+        // A readable ref is not enough: an old announcement is zero capacity
+        // by the same liveness policy the worker uses for a stopped peer.
+        let reachable_flag = if Some(node_id.as_str()) == self_node.as_deref() {
+            true
+        } else if peer_map.contains_key(node_id) {
+            is_reachable && !capacity.is_zero()
+        } else {
+            !capacity.is_zero()
+        };
+        entries.push(serde_json::json!({
+            "node": node_id,
+            "labels": labels,
+            "capacity": capacity,
+            "reachable": reachable_flag,
+        }));
+    }
+    if json {
+        return print_json(&serde_json::json!({ "peers": entries }));
+    }
+    if entries.is_empty() {
+        println!("No peers known.");
+        return CommandOutcome::ok();
+    }
+    for entry in &entries {
+        let node = entry["node"].as_str().unwrap_or("?");
+        let reachable = entry["reachable"].as_bool().unwrap_or(false);
+        let cap: forge_core::protocol::CapacityAnnounce = serde_json::from_value(entry["capacity"].clone()).unwrap_or_else(|_| forge_core::protocol::CapacityAnnounce::zero());
+        let labels = entry["labels"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        if !reachable {
+            println!("{} unreachable (capacity 0) labels: {}", node, if labels.is_empty() { "(none)".to_string() } else { labels });
+            continue;
+        }
+        println!(
+            "{} reachable slots {}/{} {} load {:.2} free {}m/{}B/{}B reserved {}m/{}B/{}B labels: {}",
+            node,
+            cap.slots_free,
+            cap.slots_total,
+            cap.slots_which,
+            cap.load,
+            cap.free.cpu_millicores,
+            cap.free.memory_bytes,
+            cap.free.disk_bytes,
+            cap.reserved.cpu_millicores,
+            cap.reserved.memory_bytes,
+            cap.reserved.disk_bytes,
+            if labels.is_empty() { "(none)".to_string() } else { labels }
+        );
+        if cap.running.is_empty() {
+            println!("  running: (none)");
+        } else {
+            println!("  running: {}", cap.running.join("; "));
+        }
+        // Per-resource explainability: if a pessimistic job wouldn't fit, say which resource is short.
+        let pessimistic = forge_ci::capacity::Pessimistic::default();
+        let est = forge_ci::capacity::JobEstimate::pessimistic(&pessimistic);
+        let estimate = forge_core::protocol::ResourceAmounts {
+            cpu_millicores: est.cpu_millicores,
+            memory_bytes: est.memory_bytes,
+            disk_bytes: est.disk_bytes,
+        };
+        if let Some(reason) = forge_core::protocol::capacity_short_reason(&cap, &estimate) {
+            println!("  would not fit pessimistic job: {}", reason);
+        }
     }
     CommandOutcome::ok()
 }
@@ -823,6 +997,8 @@ fn run_ci_worker(
         .clone()
         .unwrap_or_else(|| node_root.join("slots"));
 
+    let headroom = forge_ci::capacity::headroom_from_config(config);
+    let pessimistic = forge_ci::capacity::pessimistic_from_config(config);
     let request = forge_ci::worker::WorkerRequest {
         plan_store: &store,
         self_node: &self_node,
@@ -837,6 +1013,9 @@ fn run_ci_worker(
         now,
         ack_timeout_secs: args.ack_timeout_secs,
         lease_secs: args.lease_secs,
+        state_dir: &config.state_dir.value,
+        headroom,
+        pessimistic,
     };
 
     match forge_ci::worker::run_once(&request) {
@@ -868,6 +1047,20 @@ fn run_ci_worker(
                     "ci-worker: nothing to run ({considered} candidate(s) considered, none \
                      claimable)."
                 );
+            }
+            CommandOutcome::ok()
+        }
+        Ok(forge_ci::worker::WorkerOutcome::NoCapacity { considered, reasons }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ran": false, "capacity": false, "considered": considered, "reasons": reasons })
+                );
+            } else {
+                println!("ci-worker: {considered} candidate(s) fit this node's labels but none fit its current capacity:");
+                for reason in reasons {
+                    println!("  {reason}");
+                }
             }
             CommandOutcome::ok()
         }

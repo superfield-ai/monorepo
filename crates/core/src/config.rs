@@ -373,7 +373,9 @@ pub struct CiSection {
     #[serde(default)]
     pub require_test_evidence: bool,
     /// Fixed slot count overriding derived capacity. `None` means derived from
-    /// host capacity and pessimistic defaults.
+    /// host capacity and pessimistic defaults — the same derivation
+    /// `peer-status` announces, so the fleet and the host never disagree on
+    /// how full this node is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<usize>,
     /// Headroom fractions reserved for the operator (0.0-0.9). `None` means the
@@ -384,7 +386,10 @@ pub struct CiSection {
     pub memory_headroom: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_headroom: Option<f64>,
-    /// Pessimistic defaults for a step with no cost history.
+    /// Pessimistic defaults for a step with no cost history — used both for
+    /// local admission (`ci capacity`) and for the fleet's `peer-status`
+    /// snapshot, so a second node's placement decision matches what the
+    /// receiving node would have said locally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pessimistic_cpu_millicores: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

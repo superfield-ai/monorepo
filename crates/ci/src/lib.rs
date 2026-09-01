@@ -8,6 +8,9 @@ pub mod log;
 pub mod slots;
 pub mod worker;
 
+/// Re-export capacity snapshot helpers for `peer-status` and `peers`.
+pub use capacity::{current_capacity_announce, current_capacity_announce_in};
+
 /// The environment variable naming where a `ci_command` may write its
 /// evidence report — the structured contract this feature adds in place of
 /// sniffing test counts out of stdout/stderr (see [`CiEvidence`] and the doc

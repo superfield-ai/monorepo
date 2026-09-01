@@ -972,6 +972,20 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
 
     let pess = crate::capacity::Pessimistic::default();
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
+    // Local admission is authoritative: even a step placed by the fleet is
+    // still checked here, so a stale view can delay but never oversubscribe.
+    {
+        let disk_dir = request
+            .slot_dir
+            .parent()
+            .unwrap_or(request.slot_dir)
+            .join("capacity")
+            .join("disk");
+        let raw = crate::capacity::observe_raw(request.work_root, request.work_root);
+        let usable = crate::capacity::usable_from_raw(&raw, &crate::capacity::Headroom::default());
+        let reserved = crate::capacity::current_reserved(request.slot_dir, &disk_dir);
+        crate::capacity::can_admit(&est, &usable, &reserved)?;
+    }
     let slot = match crate::slots::acquire_with_reservation(
         request.slot_dir,
         request.slots,
