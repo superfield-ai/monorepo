@@ -87,8 +87,8 @@ fn native_pr_checks_fails_without_arguments() {
 fn native_pr_checks_reports_distinct_states() {
     let out = forgectl(&["pr", "checks", "non-existent-feature"]);
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Feature not found"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Feature not found"));
 }
 
 #[test]
