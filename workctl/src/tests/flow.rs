@@ -992,6 +992,30 @@ steps:
             "a spin-check after the completing step must not retroactively halt a successful run: {:?}", exec.halted);
     }
 
+    /// A deterministic `run:` step deliberately bypasses the model progress
+    /// judge. The shared engine receives that fact from workctl's executor;
+    /// without it, moving the loop would make this halt despite no model work.
+    #[test]
+    fn spin_check_does_not_run_after_a_run_step() {
+        let store = TempStore::new("spin-check-run-step");
+        let db_path = store.path();
+        let work = store.dir().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut db = Database::new();
+        register_yaml(&mut db, "gates", RUN_STEP_FLOW_YAML);
+        echo_vendor(&mut db, "judge", r#"{"progressing": false, "reason": "must not run"}"#);
+        let exec_id = db.flow_start_with_options("gates", StartOptions {
+            spin_check: Some(SpinCheckConfig { vendor_id: "judge".to_string(), every_n_steps: 1 }),
+            ..Default::default()
+        }).unwrap();
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &RunConfig {
+            max_steps: 10, cwd: Some(work), ..RunConfig::default()
+        }).unwrap();
+        let exec = &db.flow_executions[&exec_id];
+        assert!(exec.state.done);
+        assert!(exec.halted.is_none(), "run steps must not trigger the spin judge");
+    }
+
     /// Mirrors the "unknown {{feature.*}} placeholder is a hard error" rule
     /// (`resolve_feature_key`) — an unrecognized `{{target.*}}` key must abort
     /// before the agent is spawned and before anything is applied, not ship
@@ -1763,4 +1787,3 @@ steps:
     }
 
     // --- The autonomous loop ---
-
