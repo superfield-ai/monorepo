@@ -177,13 +177,13 @@ function renderStats(d) {
 }
 
 function renderRail(d) {
-  const showCompleted = document.getElementById("show-completed-groups")?.checked || false;
-  const topoSort = document.getElementById("topo-sort-groups")?.checked || false;
+  const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
+  const waterfallView = document.getElementById("waterfall-btn")?.getAttribute("aria-pressed") === "true";
   let groups = d.groups;
   if (!showCompleted) {
     groups = groups.filter((g) => !g.archived);
   }
-  if (topoSort) {
+  if (waterfallView) {
     groups = topoSortGroups(groups);
   }
   
@@ -794,27 +794,39 @@ function topoSortGroups(groups) {
 }
 
 function renderGroups(d) {
-  const showCompleted = document.getElementById("show-completed-groups")?.checked || false;
-  const topoSort = document.getElementById("topo-sort-groups")?.checked || false;
+  const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
+  const waterfallView = document.getElementById("waterfall-btn")?.getAttribute("aria-pressed") === "true";
   
   let groups = d.groups;
   if (!showCompleted) {
     groups = groups.filter((g) => !g.archived);
   }
-  if (topoSort) {
+  
+  const depths = new Map();
+  if (waterfallView) {
     groups = topoSortGroups(groups);
+    for (const g of groups) {
+      let maxDep = -1;
+      for (const depId of (g.deps || [])) {
+        if (depths.has(depId)) {
+          maxDep = Math.max(maxDep, depths.get(depId));
+        }
+      }
+      depths.set(g.id, maxDep + 1);
+    }
   }
   
   setHTML($("groups"), groups
     .map((g) => {
       const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
+      const depthStyle = waterfallView ? ` style="margin-left: ${depths.get(g.id) * 32}px; border-left-width: 4px; border-left-color: var(--s-prog);"` : "";
       const gst = groupStateOf(d, g);
       const gword = { done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs specs" }[gst];
       const names = g.blockedBy.map((b) => shortName(d.groups.find((x) => x.id === b) ?? { id: b, name: b }));
       const blocked = g.blockedBy.length
         ? `<div class="blockline">blocked by ${esc(names.join(", "))} — ${g.n} features unreachable</div>`
         : "";
-      return `<div class="grp">
+      return `<div class="grp"${depthStyle}>
       <div class="grp-head">
         <h3>${esc(g.name)}</h3>
         <span class="grp-id">${esc(g.id)}</span>
@@ -934,11 +946,11 @@ $("dag-toggle").addEventListener("click", (e) => {
   [...e.currentTarget.children].forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   renderDag(data);
 });
-document.getElementById("show-completed-groups")?.addEventListener("change", () => {
-  if (data) { renderGroups(data); renderRail(data); }
-  applyFilter();
-});
-document.getElementById("topo-sort-groups")?.addEventListener("change", () => {
+document.getElementById("ledger-toggles")?.addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const current = b.getAttribute("aria-pressed") === "true";
+  b.setAttribute("aria-pressed", String(!current));
   if (data) { renderGroups(data); renderRail(data); }
   applyFilter();
 });

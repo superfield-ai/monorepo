@@ -39,6 +39,8 @@ Two differences are the point of the thing rather than incidental.
 
 **It extends the queue backwards past the code.** A merge queue only ever orders *finished* work waiting to land. The same ordering machinery here runs from before the work exists — `select-next` hands out what to *build*, and `check-merge-ready` gates what may *land*, off one graph. `forgectl capture` is the on-ramp for work that got started without a queue entry at all; the [trunk guard](#trunk-hygiene) is the refusal to hand out a new entry while the last one is still loose in the working tree.
 
+**It is active, not a PR-review queue.** There is no draft-to-ready-for-review handoff and no default human approval pause. An agent is responsible for completing the feature's required checklist items and test criteria, recording the evidence, and refreshing the branch facts. `forgectl` is deliberately agnostic about how those obligations were satisfied: a checklist may require human review, but that is a feature requirement rather than a universal platform gate. Once the current, conflict-free branch has the required recorded CI and derived review facts, `check-merge-ready` is green and the queue merges it immediately. A claim, an agent's assertion, or a partially checked checklist never substitutes for those recorded merge facts.
+
 The practical consequence is that "worker lanes" and "merge queue" stop being two systems. A conventional setup needs a planner to decide what to work on and a merge queue to decide what may land, and the two share no state, so nothing prevents four agents being handed four features that all edit the same file. Here both answers are derived from one DAG, and `select_batch` fills a **speculative** slot only from features whose `expected_touchpoints` miss every pick already in the wave — so the parallelism it *volunteers* is parallelism the queue can absorb. Three limits, all real, none of them small enough to leave out:
 
 - **The head of the wave is not gated at all.** Plan order owns the primary pick, and `bump-now` can make that head several features at once; `select_batch_with_skips` builds it before the touchpoint loop runs, so two `bump-now` features that both declare `src/lib.rs` are still handed out together, with no `SKIP` line. Verified against the built binary, not inferred.
@@ -1541,3 +1543,13 @@ The proposal sketched a softer landing than what actually shipped, once it came 
 - **Versioned schema**: Bincode doesn't natively support schema migration. A version byte prefix would allow graceful upgrades.
 - **Server mode**: For multi-user concurrency, the in-memory model could be fronted by a TCP/WebSocket server.
 - **Query layer**: At scale (1000+ features), an in-memory index or SQLite cache would improve search performance over linear scans.
+## Hidden gh recovery aliases
+
+Canonical `forgectl` commands are the supported interface and are the only
+commands shown in normal and shell help. The root-level `ctl-compat` crate owns
+the pinned gh command inventory, permissive global/trailing argument capture,
+classification, and guidance. `forgectl` only intercepts a recognized path
+before Clap (including in `forgectl shell`) and renders that crate's result.
+Keeping the policy outside the low-level coordinator leaves it reusable by a
+higher-order agent component later, while preventing the compatibility surface
+from becoming an implied GitHub API contract.
