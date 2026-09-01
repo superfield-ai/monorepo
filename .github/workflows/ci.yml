@@ -1,73 +1,29 @@
+# This is a forgectl flow, deliberately kept at the conventional GitHub path
+# so an agent looking for CI finds the file it expects.  It uses only mounted
+# worktree/image-provided tools; a workflow needing a marketplace action can
+# run `act` as an ordinary `run:` command in an image that provides it.
 name: CI
+on: [push, pull_request]
+steps:
+  - id: fmt
+    run:
+      - rustc --version # the CI image supplies the Rust toolchain
+      - cargo fmt --all -- --check
 
-# The checks release-supply-chain-hygiene closed locally (fmt, clippy,
-# locked tests, dependency audit) — required here so they can't drift back
-# to the state that feature found: 12,700+ lines of fmt diff and a clippy
-# failure sitting unnoticed in a repo with no CI at all.
+  - id: clippy
+    run:
+      - rustc --version # the CI image supplies the Rust toolchain
+      - cargo clippy --workspace --all-targets -- -D warnings
 
-on:
-  push:
-    branches: [main]
-  pull_request:
+  - id: test
+    run:
+      - rustc --version # the CI image supplies the Rust toolchain
+      # --locked prevents CI from silently choosing different dependencies.
+      - cargo test --workspace --locked
 
-env:
-  CARGO_TERM_COLOR: always
+  - id: audit
+    run: cargo audit
 
-jobs:
-  fmt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # The suite includes a check that the plugin's committed content
-          # still matches the version it is published under, which is a
-          # question about history — the default single-commit clone cannot
-          # answer it, and this check refuses to guess.
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --locked: a Cargo.lock drifted from Cargo.toml should fail CI, not
-      # silently resolve to different dependency versions than a local build.
-      - run: cargo test --workspace --locked
-
-  audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-  plugin-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Establishing where the current version was set means reading back
-          # through that plugin.json's history. The check fails closed without
-          # it rather than reporting a green it cannot justify, so dropping
-          # this line breaks the build instead of silently disarming it.
-          fetch-depth: 0
-      # Also runs as part of `cargo test --workspace`, which is the local merge
-      # gate — this job is the backstop for a merge that skipped the gates, and
-      # the only place it runs against a clone rather than a worktree.
-      - run: scripts/check-plugin-version.sh
+  - id: plugin-version
+    # The worktree includes history, unlike Actions' default shallow clone.
+    run: scripts/check-plugin-version.sh

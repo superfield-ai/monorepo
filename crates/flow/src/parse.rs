@@ -28,6 +28,18 @@ pub struct StepYaml {
     /// `run:` — one shell command or a list of them.
     #[serde(default)]
     pub run: Option<RunYaml>,
+    /// `uses:` is deliberately a small, explicit compatibility surface.  It
+    /// is not a marketplace runner: [`action_shim`] either explains the
+    /// native operation or refuses the action while the author is still
+    /// looking at the workflow.
+    #[serde(default)]
+    pub uses: Option<String>,
+    /// Action inputs are accepted so a supported action can be imported from
+    /// an ordinary Actions file.  Shims do not consume them: setup is an image
+    /// assertion, checkout/cache are no-ops, and the audit command has no
+    /// GitHub token dependency.
+    #[serde(default)]
+    pub with: Option<serde::de::IgnoredAny>,
     #[serde(rename = "expect", default)]
     expect: Option<String>,
     #[serde(default)]
@@ -167,18 +179,23 @@ fn step_action(
     step_id: &str,
     prompt: Option<String>,
     run: Option<RunYaml>,
+    uses: Option<String>,
 ) -> Result<(String, Vec<String>), String> {
-    match (prompt, run) {
-        (Some(_), Some(_)) => Err(format!(
+    match (prompt, run, uses) {
+        (Some(_), Some(_), _) => Err(format!(
             "Step '{}' has both prompt: and run: — a step is one kind, and which key it carries is what says which",
             step_id
         )),
-        (None, None) => Err(format!(
+        (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => Err(format!(
+            "Step '{}' has uses: together with prompt: or run: — an action shim is itself the step's native operation",
+            step_id
+        )),
+        (None, None, None) => Err(format!(
             "Step '{}' has neither prompt: nor run: — one of them is what gives the step a kind",
             step_id
         )),
-        (Some(prompt), None) => Ok((prompt, Vec::new())),
-        (None, Some(run)) => {
+        (Some(prompt), None, None) => Ok((prompt, Vec::new())),
+        (None, Some(run), None) => {
             let commands = run.commands();
             if commands.is_empty() {
                 return Err(format!("Step '{}' has an empty run: list", step_id));
@@ -192,7 +209,40 @@ fn step_action(
             }
             Ok((String::new(), commands))
         }
+        (None, None, Some(action)) => Ok((String::new(), action_shim(&action)?)),
     }
+}
+
+/// Map the deliberately tiny Actions compatibility boundary to native `run:`
+/// commands.  Each entry is intentionally a one-line policy decision: this
+/// is documentation as well as parsing code, and anything absent is a hard
+/// error rather than an invisible no-op.
+fn action_shim(uses: &str) -> Result<Vec<String>, String> {
+    let action = uses.split('@').next().unwrap_or(uses);
+    let command = match action {
+        // The executor starts in the requested commit's mounted worktree.
+        "actions/checkout" => ": # checkout is already the mounted worktree",
+        // The CI image, not an Action, supplies Rust and its components.
+        "dtolnay/rust-toolchain" | "actions-rs/toolchain" => "rustc --version # image supplies the Rust toolchain",
+        // Cache persistence belongs to the executor/image, not the workflow.
+        "actions/cache" | "Swatinem/rust-cache" => ": # cache is managed outside the workflow",
+        // This action's useful operation is exactly the ordinary audit command.
+        "rustsec/audit-check" => "cargo audit # native equivalent of rustsec/audit-check",
+        // Setup actions only assert that the selected image already has the tool.
+        "actions/setup-node" => "node --version # image supplies Node",
+        "actions/setup-python" => "python --version # image supplies Python",
+        "actions/setup-go" => "go version # image supplies Go",
+        "actions/setup-java" => "java -version # image supplies Java",
+        "actions/setup-dotnet" => "dotnet --info # image supplies .NET",
+        _ if action.starts_with("actions/setup-") => {
+            let tool = action.trim_start_matches("actions/setup-");
+            return Ok(vec![format!("{tool} --version # image supplies {tool}")]);
+        }
+        _ => return Err(format!(
+            "unlisted uses: '{uses}' — forgectl does not run marketplace actions; use an ordinary run: step (for example, run act inside an image that provides it)"
+        )),
+    };
+    Ok(vec![command.to_string()])
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,7 +273,7 @@ impl TryFrom<FlowYaml> for Flow {
             .steps
             .into_iter()
             .map(|s| {
-                let (prompt, run) = step_action(&s.id, s.prompt, s.run)?;
+                let (prompt, run) = step_action(&s.id, s.prompt, s.run, s.uses)?;
                 let kind = if run.is_empty() {
                     forge_core::StepKind::Prompt
                 } else {
@@ -934,6 +984,98 @@ mod tests {
             err.contains("ci.yml:1") && err.contains("unsupported on: event 'schedule'"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn well_known_actions_desugar_to_their_native_operations() {
+        let cases = [
+            (
+                "actions/checkout@v4",
+                ": # checkout is already the mounted worktree",
+            ),
+            (
+                "dtolnay/rust-toolchain@stable",
+                "rustc --version # image supplies the Rust toolchain",
+            ),
+            (
+                "actions/cache@v4",
+                ": # cache is managed outside the workflow",
+            ),
+            (
+                "Swatinem/rust-cache@v2",
+                ": # cache is managed outside the workflow",
+            ),
+            (
+                "rustsec/audit-check@v2",
+                "cargo audit # native equivalent of rustsec/audit-check",
+            ),
+            (
+                "actions/setup-node@v4",
+                "node --version # image supplies Node",
+            ),
+            (
+                "actions/setup-python@v5",
+                "python --version # image supplies Python",
+            ),
+        ];
+        for (uses, expected) in cases {
+            let yaml = format!("name: ci\nsteps:\n  - id: shim\n    uses: {uses}\n    with:\n      ignored: input\n");
+            let flow = parse_flow_yaml(&yaml).unwrap_or_else(|err| panic!("{uses}: {err}"));
+            assert_eq!(flow.steps[0].run, vec![expected.to_string()], "{uses}");
+        }
+    }
+
+    #[test]
+    fn setup_actions_assert_the_image_provides_the_named_tool() {
+        let flow =
+            parse_flow_yaml("name: ci\nsteps:\n  - id: setup\n    uses: actions/setup-bun@v2\n")
+                .unwrap();
+        assert_eq!(
+            flow.steps[0].run,
+            vec!["bun --version # image supplies bun".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_unlisted_action_is_a_hard_parse_error_with_the_act_escape_hatch() {
+        let err = parse_flow_yaml_named(
+            "name: ci\nsteps:\n  - id: publish\n    uses: acme/publish@v1\n",
+            "ci.yml",
+        )
+        .unwrap_err();
+        assert!(err.contains("unlisted uses: 'acme/publish@v1'"), "{err}");
+        assert!(err.contains("run act inside an image"), "{err}");
+    }
+
+    #[test]
+    fn a_shim_cannot_be_silently_combined_with_a_run_or_prompt() {
+        let err = parse_flow_yaml(
+            "name: ci\nsteps:\n  - id: ambiguous\n    uses: actions/checkout@v4\n    run: echo unsafe\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("uses: together with prompt: or run:"), "{err}");
+    }
+
+    #[test]
+    fn the_repository_ci_file_is_a_forgectl_flow_without_marketplace_actions() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("uses:"),
+            "{} must not depend on Actions",
+            path.display()
+        );
+        let flow = parse_flow_yaml_named(&raw, &path.display().to_string())
+            .unwrap_or_else(|err| panic!("{} failed to parse: {err}", path.display()));
+        assert_eq!(flow.steps.len(), 5);
+        assert!(flow.steps.iter().any(|step| {
+            step.id == "test"
+                && step
+                    .run
+                    .iter()
+                    .any(|run| run == "cargo test --workspace --locked")
+        }));
     }
 
     #[test]
