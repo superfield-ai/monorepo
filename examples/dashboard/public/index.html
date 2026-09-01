@@ -383,9 +383,9 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     <span><i class="sw" style="background:transparent;border-color:var(--s-queue-line)"></i>queued behind the DAG</span>
     <span><i class="sw" style="background:var(--s-block);border-color:var(--s-block)"></i>needs a human — unspecced</span>
     </div>
-    <div style="display:flex; gap:16px; font-size:12px; color:var(--ink-2); align-items:center; font-family:'IBM Plex Mono',monospace;">
-      <label style="cursor:pointer;"><input type="checkbox" id="show-completed-groups"> Show completed groups</label>
-      <label style="cursor:pointer;"><input type="checkbox" id="topo-sort-groups"> Sort topologically</label>
+    <div class="filters" id="ledger-toggles" style="margin-left:auto;">
+      <button id="show-completed-btn" aria-pressed="false">completed groups</button>
+      <button id="topo-sort-btn" aria-pressed="false">topological sort</button>
     </div>
   </div>
 </div>

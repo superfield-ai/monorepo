@@ -177,8 +177,8 @@ function renderStats(d) {
 }
 
 function renderRail(d) {
-  const showCompleted = document.getElementById("show-completed-groups")?.checked || false;
-  const topoSort = document.getElementById("topo-sort-groups")?.checked || false;
+  const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
+  const topoSort = document.getElementById("topo-sort-btn")?.getAttribute("aria-pressed") === "true";
   let groups = d.groups;
   if (!showCompleted) {
     groups = groups.filter((g) => !g.archived);
@@ -794,8 +794,8 @@ function topoSortGroups(groups) {
 }
 
 function renderGroups(d) {
-  const showCompleted = document.getElementById("show-completed-groups")?.checked || false;
-  const topoSort = document.getElementById("topo-sort-groups")?.checked || false;
+  const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
+  const topoSort = document.getElementById("topo-sort-btn")?.getAttribute("aria-pressed") === "true";
   
   let groups = d.groups;
   if (!showCompleted) {
@@ -934,11 +934,11 @@ $("dag-toggle").addEventListener("click", (e) => {
   [...e.currentTarget.children].forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   renderDag(data);
 });
-document.getElementById("show-completed-groups")?.addEventListener("change", () => {
-  if (data) { renderGroups(data); renderRail(data); }
-  applyFilter();
-});
-document.getElementById("topo-sort-groups")?.addEventListener("change", () => {
+document.getElementById("ledger-toggles")?.addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const current = b.getAttribute("aria-pressed") === "true";
+  b.setAttribute("aria-pressed", String(!current));
   if (data) { renderGroups(data); renderRail(data); }
   applyFilter();
 });
