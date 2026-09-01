@@ -17,11 +17,19 @@ pub fn discover_flows(repo_root: &Path) -> HashMap<String, Flow> {
                 if path.is_file() {
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if ext == "yaml" || ext == "yml" {
-                        let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                        if id.is_empty() { continue; }
-                        
+                        let id = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if id.is_empty() {
+                            continue;
+                        }
+
                         if let Ok(text) = std::fs::read_to_string(&path) {
-                            if let Ok(flow) = parse_flow_yaml_named(&text, &path.display().to_string()) {
+                            if let Ok(flow) =
+                                parse_flow_yaml_named(&text, &path.display().to_string())
+                            {
                                 flows.insert(id, flow);
                             }
                         }
@@ -30,6 +38,6 @@ pub fn discover_flows(repo_root: &Path) -> HashMap<String, Flow> {
             }
         }
     }
-    
+
     flows
 }
