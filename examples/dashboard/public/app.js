@@ -177,8 +177,17 @@ function renderStats(d) {
 }
 
 function renderRail(d) {
-  setHTML($("rail"), d.groups
-    .filter((g) => !g.archived)
+  const showCompleted = document.getElementById("show-completed-groups")?.checked || false;
+  const topoSort = document.getElementById("topo-sort-groups")?.checked || false;
+  let groups = d.groups;
+  if (!showCompleted) {
+    groups = groups.filter((g) => !g.archived);
+  }
+  if (topoSort) {
+    groups = topoSortGroups(groups);
+  }
+  
+  setHTML($("rail"), groups
     .map(
       (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
       <div class="ticks">${g.kids
@@ -759,9 +768,44 @@ function featureRow(d, id) {
   </div>`;
 }
 
+function topoSortGroups(groups) {
+  const byId = new Map(groups.map(g => [g.id, g]));
+  const result = [];
+  const visited = new Set();
+  const temp = new Set();
+  
+  function visit(g) {
+    if (temp.has(g.id)) return;
+    if (visited.has(g.id)) return;
+    temp.add(g.id);
+    for (const depId of (g.deps || [])) {
+      const dep = byId.get(depId);
+      if (dep) visit(dep);
+    }
+    temp.delete(g.id);
+    visited.add(g.id);
+    result.push(g);
+  }
+  
+  for (const g of groups) {
+    visit(g);
+  }
+  return result;
+}
+
 function renderGroups(d) {
-  setHTML($("groups"), d.groups
-    .filter((g) => !g.archived)
+  const showCompleted = document.getElementById("show-completed-groups")?.checked || false;
+  const topoSort = document.getElementById("topo-sort-groups")?.checked || false;
+  
+  let groups = d.groups;
+  if (!showCompleted) {
+    groups = groups.filter((g) => !g.archived);
+  }
+  if (topoSort) {
+    groups = topoSortGroups(groups);
+  }
+  
+  setHTML($("groups"), groups
     .map((g) => {
       const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
       const gst = groupStateOf(d, g);
@@ -890,6 +934,15 @@ $("dag-toggle").addEventListener("click", (e) => {
   [...e.currentTarget.children].forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   renderDag(data);
 });
+document.getElementById("show-completed-groups")?.addEventListener("change", () => {
+  if (data) { renderGroups(data); renderRail(data); }
+  applyFilter();
+});
+document.getElementById("topo-sort-groups")?.addEventListener("change", () => {
+  if (data) { renderGroups(data); renderRail(data); }
+  applyFilter();
+});
+
 $("filters").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
