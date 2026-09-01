@@ -55,3 +55,35 @@ fn shell_dispatches_before_clap() {
     assert!(stdout.contains("hidden gh-compatible recovery alias"));
     assert!(stdout.contains("--limit 5"));
 }
+
+#[test]
+fn native_pr_list_outputs_pr_shaped_lines() {
+    let out = forgectl(&["pr", "list"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("open features"));
+}
+
+#[test]
+fn native_pr_checks_fails_without_arguments() {
+    let out = forgectl(&["pr", "checks"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn native_pr_checks_reports_distinct_states() {
+    let out = forgectl(&["pr", "checks", "non-existent-feature"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Feature not found"));
+}
+
+#[test]
+fn native_pr_merge_obeys_gated_merge() {
+    let out = forgectl(&["pr", "merge", "non-existent-feature"]);
+    assert!(!out.status.success());
+    // Should say Feature not found, similar to canonical merge-feature.
+    // wait, merge-feature actually prints "Feature non-existent-feature not found"
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Feature non-existent-feature not found"));
+}

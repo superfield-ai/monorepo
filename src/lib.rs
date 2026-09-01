@@ -1006,6 +1006,29 @@ pub enum Commands {
     ShowDefaultBranch,
     /// Show which capabilities this caller holds and what they unlock
     ShowCapabilities,
+    
+    /// Forge-native recovery alias for GitHub-trained agents.
+    #[command(hide = true)]
+    Pr {
+        #[command(subcommand)]
+        command: PrCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PrCommands {
+    /// Hidden forgectl pr list maps forge feature state to documented PR-shaped output.
+    List,
+    /// Hidden forgectl pr checks distinguishes green, failing, and unavailable recorded CI/review evidence.
+    Checks {
+        id: String,
+    },
+    /// Hidden forgectl pr merge invokes only the canonical gated merge workflow and never creates GitHub objects.
+    Merge {
+        id: String,
+        #[arg(long)]
+        no_push: bool,
+    },
 }
 
 /// The `forgectl ci` group: what this node's CI logs hold, and what may leave.
