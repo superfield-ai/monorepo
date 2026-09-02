@@ -1,4 +1,5 @@
 ---
+name: forgectl-workflow
 description: Use forgectl as the source of truth for planning and status in a repo that has adopted it instead of GitHub Issues/Projects for task tracking. Covers picking what to work on, recording progress, and merging finished work.
 when_to_use: the user asks what to work on next, wants a status/progress summary, wants to plan/add a feature or group, wants to write or update a feature's spec, wants to reprioritize or reorganize the feature DAG, wants to finish/merge a feature, or wants the whole plan driven rather than one item — work the backlog, run a wave of features at once, keep going until nothing is ready — in a repo that uses forgectl
 ---
