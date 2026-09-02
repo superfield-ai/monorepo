@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use forge_core::exit::{CommandOutcome, EXIT_NOT_APPLICABLE, EXIT_REFUSED};
 use forge_core::plan::schema;
 use forge_core::{dominant_skip_cause, ExplainedSkip};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -1077,6 +1078,30 @@ pub enum CiCommands {
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lint a GitHub Actions workflow file for constructs forgectl will not run.
+    ///
+    /// Reports every unsupported action, trigger, or construct with file and
+    /// line, and exits non-zero when any finding is not auto-rewritable. The
+    /// point is to answer "would this work" before committing to anything.
+    Lint {
+        /// Path to the workflow YAML file (e.g., .github/workflows/ci.yml).
+        file: PathBuf,
+        /// Emit findings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a GitHub Actions workflow file as a forgectl flow.
+    ///
+    /// Emits the equivalent forgectl flow YAML, or the list of reasons it
+    /// cannot be imported. Usable against a real .github/workflows file with
+    /// no forgectl-specific edits first.
+    Import {
+        /// Path to the workflow YAML file (e.g., .github/workflows/ci.yml).
+        file: PathBuf,
+        /// Emit the flow as JSON.
         #[arg(long)]
         json: bool,
     },

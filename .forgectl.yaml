@@ -5,7 +5,7 @@ plan_path: ''
 arbiter: ''
 peers: []
 ci:
-  command: 'cargo test --workspace && ci/write-test-report.sh'
+  command: 'cargo fetch --locked && cargo test --workspace && ci/write-test-report.sh'
   image: 'dockerfile:ci/Dockerfile:.'
   workflow: []
   required_checks: []
