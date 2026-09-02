@@ -1008,7 +1008,7 @@ pub enum Commands {
     ShowDefaultBranch,
     /// Show which capabilities this caller holds and what they unlock
     ShowCapabilities,
-    
+
     /// Forge-native recovery alias for GitHub-trained agents.
     #[command(hide = true)]
     Pr {
@@ -1022,9 +1022,7 @@ pub enum PrCommands {
     /// Hidden forgectl pr list maps forge feature state to documented PR-shaped output.
     List,
     /// Hidden forgectl pr checks distinguishes green, failing, and unavailable recorded CI/review evidence.
-    Checks {
-        id: String,
-    },
+    Checks { id: String },
     /// Hidden forgectl pr merge invokes only the canonical gated merge workflow and never creates GitHub objects.
     Merge {
         id: String,
@@ -1077,6 +1075,30 @@ pub enum CiCommands {
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lint a GitHub Actions workflow file for constructs forgectl will not run.
+    ///
+    /// Reports every unsupported action, trigger, or construct with file and
+    /// line, and exits non-zero when any finding is not auto-rewritable. The
+    /// point is to answer "would this work" before committing to anything.
+    Lint {
+        /// Path to the workflow YAML file (e.g., .github/workflows/ci.yml).
+        file: PathBuf,
+        /// Emit findings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a GitHub Actions workflow file as a forgectl flow.
+    ///
+    /// Emits the equivalent forgectl flow YAML, or the list of reasons it
+    /// cannot be imported. Usable against a real .github/workflows file with
+    /// no forgectl-specific edits first.
+    Import {
+        /// Path to the workflow YAML file (e.g., .github/workflows/ci.yml).
+        file: PathBuf,
+        /// Emit the flow as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1313,5 +1335,6 @@ pub fn execute_command(
 }
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
+include!("fragments/workflow_lint.rs");
 include!("fragments/view_support.rs");
 include!("fragments/runtime.rs");

@@ -1,3 +1,5 @@
+use forge_flow::parse::action_shim;
+
 /// Answer a `forgectl node` subcommand without dirtying the plan.
 fn run_node_command(
     config: &forge_core::config::Config,
@@ -1599,6 +1601,61 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
             let limit_which = if cfg.ci_max_concurrent.value.is_some() { "override (ci.max_concurrent)" } else { "derived" };
             println!("limit: {} slots ({})", total_slots, limit_which);
             CommandOutcome::ok()
+        }
+
+        CiCommands::Lint { file, json } => {
+            let result = lint_workflow_file(&file);
+            if json {
+                return print_json(&serde_json::json!({
+                    "file": file.display().to_string(),
+                    "supported": result.supported,
+                    "unsupported": result.unsupported,
+                    "errors": result.errors,
+                }));
+            }
+            if result.supported.is_empty() && result.unsupported.is_empty() && result.errors.is_empty() {
+                println!("ci lint {}: fully supported", file.display());
+            } else {
+                for finding in &result.supported {
+                    let rewrite = finding.rewrite.as_deref().unwrap_or("(no rewrite)");
+                    println!("{}:{} supported -> {}", finding.file, finding.line, rewrite);
+                }
+                for finding in &result.unsupported {
+                    println!("{}:{} UNSUPPORTED: {}", finding.file, finding.line, finding.reason);
+                }
+                for finding in &result.errors {
+                    println!("{}:{} ERROR: {}", finding.file, finding.line, finding.reason);
+                }
+            }
+            if result.errors.is_empty() && result.unsupported.is_empty() {
+                CommandOutcome::ok()
+            } else {
+                CommandOutcome::failed()
+            }
+        }
+
+        CiCommands::Import { file, json } => {
+            let result = import_workflow_file(&file);
+            if json {
+                return print_json(&serde_json::json!({
+                    "file": file.display().to_string(),
+                    "flow": result.flow,
+                    "errors": result.errors,
+                }));
+            }
+            if let Some(flow_yaml) = result.flow {
+                println!("{}", flow_yaml);
+            } else {
+                println!("Cannot import {}:", file.display());
+                for err in &result.errors {
+                    println!("  - {}", err);
+                }
+            }
+            if result.errors.is_empty() {
+                CommandOutcome::ok()
+            } else {
+                CommandOutcome::failed()
+            }
         }
     }
 }

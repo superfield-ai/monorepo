@@ -19,7 +19,11 @@ forge-core = { path = "crates/core" }
 forge-git = { path = "crates/git" }
 forge-ci = { path = "crates/ci" }
 forge-workflow = { path = "crates/workflow" }
+forge-flow = { path = "crates/flow" }
 ctl-compat = { path = "crates/ctl-compat" }
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+serde-saphyr = "1"
 shlex = "1"

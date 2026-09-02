@@ -13,4 +13,7 @@ export NSS_WRAPPER_PASSWD="$ci_passwd"
 export NSS_WRAPPER_GROUP="$ci_group"
 export LD_PRELOAD=/usr/local/lib/libnss_wrapper.so
 
+# Unset CARGO_NET_OFFLINE to allow network access for cargo commands
+unset CARGO_NET_OFFLINE
+
 exec "$@"

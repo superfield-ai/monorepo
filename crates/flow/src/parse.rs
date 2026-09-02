@@ -217,7 +217,7 @@ fn step_action(
 /// commands.  Each entry is intentionally a one-line policy decision: this
 /// is documentation as well as parsing code, and anything absent is a hard
 /// error rather than an invisible no-op.
-fn action_shim(uses: &str) -> Result<Vec<String>, String> {
+pub fn action_shim(uses: &str) -> Result<Vec<String>, String> {
     let action = uses.split('@').next().unwrap_or(uses);
     let command = match action {
         // The executor starts in the requested commit's mounted worktree.

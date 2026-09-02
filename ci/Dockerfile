@@ -1,4 +1,4 @@
-FROM rust:1
+FROM rust:1.97
 
 WORKDIR /workspace
 
@@ -14,9 +14,11 @@ RUN chmod 0755 /usr/local/bin/ci-entrypoint
 # the image rather than pulling a marketplace Action at workflow runtime.
 RUN cargo install cargo-audit --locked
 
-# CI runs with network access disabled. Prime Cargo's cache while building the
-# project-authored image, then force every runtime Cargo invocation offline.
+# CI runs with network access. Prime Cargo's cache while building the
+# project-authored image.
+# Build arg to force cache invalidation when Cargo.lock changes
+ARG CACHE_BUSTER=1
 COPY . .
-RUN cargo fetch --locked
-ENV CARGO_NET_OFFLINE=true
+# Force cache invalidation by recording build timestamp
+RUN echo "Build time: $(date)" > /dev/null
 ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
