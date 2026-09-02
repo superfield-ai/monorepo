@@ -61,10 +61,10 @@ fn gh_map_renders_classifications_and_guidance() {
     let out = forgectl(&["gh-map"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    
+
     // Check redirect
     assert!(stdout.contains("pr create [redirect] -> forgectl show-plan"));
-    
+
     // Check nested paths uniqueness in map
     assert!(stdout.contains("pr checkout [redirect] -> forgectl show-plan"));
 }

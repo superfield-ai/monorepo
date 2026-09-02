@@ -19,7 +19,7 @@ pub(super) fn execute(
         PrCommands::List => {
             println!("Showing {} open features in the plan", db.features.len());
             println!();
-            
+
             for (id, feature) in &db.features {
                 let problem_first_line = feature.problem.lines().next().unwrap_or("").trim();
                 let truncated = if problem_first_line.len() > 60 {
@@ -27,13 +27,17 @@ pub(super) fn execute(
                 } else {
                     problem_first_line.to_string()
                 };
-                println!("{}\t{}\t[{}]\t{}", id, truncated, feature.branch_name, feature.status);
+                println!(
+                    "{}\t{}\t[{}]\t{}",
+                    id, truncated, feature.branch_name, feature.status
+                );
             }
             CommandOutcome::ok()
         }
         PrCommands::Checks { id } => {
             if let Some(feature) = db.features.get(&id) {
-                let ci_status = if feature.ci_tests_executed == 0 && feature.ci_tests_collected == 0 {
+                let ci_status = if feature.ci_tests_executed == 0 && feature.ci_tests_collected == 0
+                {
                     "unavailable"
                 } else if feature.ci_checks_green {
                     "green"
