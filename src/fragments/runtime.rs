@@ -695,3 +695,160 @@ pub fn run() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_workflow(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn lint_flags_supported_and_unsupported_constructs() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-lint-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let file = write_workflow(
+            &dir,
+            "basic.yml",
+            "name: ci\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: true\n        if: github.ref == 'refs/heads/main'\n",
+        );
+        let result = lint_workflow_file(&file);
+        assert!(result.errors.is_empty(), "expected no errors: {:?}", result.errors);
+        assert!(
+            result
+                .supported
+                .iter()
+                .any(|f| f.reason.contains("actions/checkout") && f.line > 0),
+            "expected a supported finding for checkout: {:?}",
+            result.supported
+        );
+        assert!(
+            result
+                .unsupported
+                .iter()
+                .any(|f| f.reason.contains("condition expressions")),
+            "expected an unsupported finding for the if: condition: {:?}",
+            result.unsupported
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_reports_unlisted_actions_as_unsupported() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-lint-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let file = write_workflow(
+            &dir,
+            "unknown.yml",
+            "name: ci\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: some-vendor/action@v1\n",
+        );
+        let result = lint_workflow_file(&file);
+        assert!(
+            result
+                .unsupported
+                .iter()
+                .any(|f| f.reason.contains("unlisted uses")),
+            "expected an unsupported finding for an unlisted action: {:?}",
+            result.unsupported
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_reports_yaml_parse_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-lint-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let file = write_workflow(&dir, "broken.yml", "name: ci\njobs: [unclosed");
+        let result = lint_workflow_file(&file);
+        assert_eq!(result.errors.len(), 1, "expected a single YAML error: {:?}", result.errors);
+        assert!(result.errors[0].reason.contains("YAML"), "{:?}", result.errors[0].reason);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lint_flags_unsupported_triggers_and_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-lint-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let file = write_workflow(
+            &dir,
+            "triggers.yml",
+            "name: ci\non:\n  push:\n    branches: [main]\n  workflow_run: {}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n",
+        );
+        let result = lint_workflow_file(&file);
+        assert!(
+            result
+                .unsupported
+                .iter()
+                .any(|f| f.reason.contains("on.push.branches")),
+            "expected branch-filter finding: {:?}",
+            result.unsupported
+        );
+        assert!(
+            result
+                .unsupported
+                .iter()
+                .any(|f| f.reason.contains("workflow_run")),
+            "expected workflow_run trigger finding: {:?}",
+            result.unsupported
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_refuses_an_unsupported_workflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-import-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let file = write_workflow(
+            &dir,
+            "unsupported.yml",
+            "name: ci\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: some-vendor/action@v1\n",
+        );
+        let result = import_workflow_file(&file);
+        assert!(result.flow.is_none(), "expected no flow for an unsupported workflow");
+        assert!(!result.errors.is_empty(), "expected errors for an unsupported workflow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_produces_a_flow_for_a_supported_workflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgectl-import-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let file = write_workflow(
+            &dir,
+            "flow.yml",
+            "name: ci\non:\n  - push\nsteps:\n  - id: build\n    run: echo hi\n",
+        );
+        let result = import_workflow_file(&file);
+        assert!(result.errors.is_empty(), "expected no errors: {:?}", result.errors);
+        assert!(
+            result.flow.is_some(),
+            "expected a serialized flow for a flow-shaped workflow: {:?}",
+            result.errors
+        );
+        let flow = result.flow.unwrap();
+        assert!(flow.contains("build"), "expected the step to survive serialization: {flow}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
