@@ -1,5 +1,5 @@
 ---
-description: Push the trunk branch to origin now, as a manual backup (the normal path is automatic — see the forgectl-workflow skill)
+description: Push the trunk branch to origin now, as a manual backup (the normal path is automatic — see the /forgectl:loop command's binary-resolution rules)
 argument-hint: [branch]
 ---
 
