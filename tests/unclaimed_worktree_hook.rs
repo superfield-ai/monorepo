@@ -32,8 +32,7 @@ mod support;
 /// The script under test, resolved from this file: `cargo test` promises
 /// nothing about the directory it runs us from.
 fn hook() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("plugins/common/scripts/trunk-clean-check.sh")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/common/scripts/trunk-clean-check.sh")
 }
 
 /// A scratch root nothing else will touch. Pid-stamped because several test

@@ -85,11 +85,7 @@ fn repo_with_plugin(name: &str) -> PathBuf {
     git(&dir, &["config", "user.email", "test@example.invalid"]);
     git(&dir, &["config", "user.name", "test"]);
     write(&dir, "README.md", "unrelated\n");
-    write(
-        &dir,
-        "plugins/common/commands/probe.md",
-        "generation 1\n",
-    );
+    write(&dir, "plugins/common/commands/probe.md", "generation 1\n");
     write(
         &dir,
         "plugins/vendor/demo/.claude-plugin/plugin.json",
@@ -131,11 +127,7 @@ fn editing_content_without_bumping_fails() {
 #[test]
 fn editing_content_with_a_bump_passes() {
     let dir = repo_with_plugin("bumped");
-    write(
-        &dir,
-        "plugins/common/commands/probe.md",
-        "generation 2\n",
-    );
+    write(&dir, "plugins/common/commands/probe.md", "generation 2\n");
     write(
         &dir,
         "plugins/vendor/demo/commands/probe.md",
@@ -236,11 +228,7 @@ fn editing_a_shared_skill_requires_a_fresh_codex_cachebuster() {
 #[test]
 fn a_bump_in_a_later_commit_still_passes() {
     let dir = repo_with_plugin("late-bump");
-    write(
-        &dir,
-        "plugins/common/commands/probe.md",
-        "generation 2\n",
-    );
+    write(&dir, "plugins/common/commands/probe.md", "generation 2\n");
     write(
         &dir,
         "plugins/vendor/demo/commands/probe.md",
@@ -294,11 +282,7 @@ fn an_unbumped_edit_keeps_failing_after_unrelated_commits() {
 #[test]
 fn re_using_a_published_version_fails() {
     let dir = repo_with_plugin("reuse");
-    write(
-        &dir,
-        "plugins/common/commands/probe.md",
-        "generation 2\n",
-    );
+    write(&dir, "plugins/common/commands/probe.md", "generation 2\n");
     write(
         &dir,
         "plugins/vendor/demo/commands/probe.md",
@@ -310,11 +294,7 @@ fn re_using_a_published_version_fails() {
         &manifest("1.1.0"),
     );
     commit(&dir, "bump to 1.1.0");
-    write(
-        &dir,
-        "plugins/common/commands/probe.md",
-        "generation 3\n",
-    );
+    write(&dir, "plugins/common/commands/probe.md", "generation 3\n");
     write(
         &dir,
         "plugins/vendor/demo/commands/probe.md",
@@ -395,7 +375,11 @@ fn a_second_plugin_is_checked_against_its_own_version() {
 
     // Editing the second plugin must name the second plugin, and bumping the
     // first must not silence it.
-    write(&dir, "plugins/other/forgectl/commands/probe.md", "generation 2\n");
+    write(
+        &dir,
+        "plugins/other/forgectl/commands/probe.md",
+        "generation 2\n",
+    );
     write(
         &dir,
         "plugins/vendor/demo/.claude-plugin/plugin.json",
