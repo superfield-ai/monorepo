@@ -2,7 +2,6 @@ use clap::{Parser, Subcommand};
 use forge_core::exit::{CommandOutcome, EXIT_NOT_APPLICABLE, EXIT_REFUSED};
 use forge_core::plan::schema;
 use forge_core::{dominant_skip_cause, ExplainedSkip};
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -1009,7 +1008,7 @@ pub enum Commands {
     ShowDefaultBranch,
     /// Show which capabilities this caller holds and what they unlock
     ShowCapabilities,
-    
+
     /// Forge-native recovery alias for GitHub-trained agents.
     #[command(hide = true)]
     Pr {
@@ -1023,9 +1022,7 @@ pub enum PrCommands {
     /// Hidden forgectl pr list maps forge feature state to documented PR-shaped output.
     List,
     /// Hidden forgectl pr checks distinguishes green, failing, and unavailable recorded CI/review evidence.
-    Checks {
-        id: String,
-    },
+    Checks { id: String },
     /// Hidden forgectl pr merge invokes only the canonical gated merge workflow and never creates GitHub objects.
     Merge {
         id: String,
@@ -1338,5 +1335,6 @@ pub fn execute_command(
 }
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
+include!("fragments/workflow_lint.rs");
 include!("fragments/view_support.rs");
 include!("fragments/runtime.rs");
