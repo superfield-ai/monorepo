@@ -312,7 +312,7 @@ pub enum SaveOutcome {
 ///
 /// **Why 4 and 5, and not 1.** The codes `forgectl` already uses mean specific
 /// things and none of them is free. `1` is `tree-status`'s *dirty trunk* —
-/// `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches it exactly
+/// `plugins/common/scripts/trunk-clean-check.sh` matches it exactly
 /// and blocks the session on it — as well as the import and load failures.
 /// `2` is an unparseable `FORGECTL_CAPS`. `3` is a capability refusal, which
 /// the workflow skill documents by number. `128` is `tree-status`'s "the

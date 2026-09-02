@@ -808,8 +808,8 @@ pub fn features_claiming(features: &HashMap<String, Feature>, path: &str) -> Vec
 ///
 /// Containment is checked in both directions, because either side may be the
 /// broader declaration: a feature naming the directory
-/// `claude-plugin/forgectl/commands` collides with one naming the file
-/// `claude-plugin/forgectl/commands/next.md` whichever of the two is `a`. The
+/// `plugins/common/commands` collides with one naming the file
+/// `plugins/common/commands/next.md` whichever of the two is `a`. The
 /// path reported is the narrower of the pair — the thing actually shared —
 /// and the result is sorted and deduplicated so the message is stable.
 ///

@@ -821,11 +821,11 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
             "`wontfix` is a verdict, not a delete",
         ),
         (
-            "claude-plugin/forgectl/skills/forgectl-workflow/SKILL.md",
+            "plugins/common/skills/forgectl-workflow/SKILL.md",
             "`wontfix` is a verdict, not a delete",
         ),
         (
-            "claude-plugin/forgectl/commands/replan.md",
+            "plugins/common/commands/replan.md",
             "`wontfix` is not a substitute",
         ),
     ] {

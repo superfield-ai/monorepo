@@ -5,9 +5,9 @@
     #[test]
     fn select_batch_treats_a_directory_touchpoint_as_covering_files_under_it() {
         let (features, groups) = wave(&[
-            ("primary", &["claude-plugin/forgectl/commands"]),
-            ("under", &["claude-plugin/forgectl/commands/next.md"]),
-            ("sibling", &["claude-plugin/forgectl/commands-extra/x.md"]),
+            ("primary", &["plugins/common/commands"]),
+            ("under", &["plugins/common/commands/next.md"]),
+            ("sibling", &["plugins/common/commands-extra/x.md"]),
         ]);
         let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
         assert_eq!(
@@ -20,7 +20,7 @@
                 feature_id: "under".to_string(),
                 reason: SkipReason::Overlap {
                     with: "primary".to_string(),
-                    paths: vec!["claude-plugin/forgectl/commands/next.md".to_string()],
+                    paths: vec!["plugins/common/commands/next.md".to_string()],
                 },
             }],
             "the narrower path is the shared one, and it is what gets reported"
@@ -28,8 +28,8 @@
 
         // The other way round: the candidate holds the directory.
         let (features, groups) = wave(&[
-            ("primary", &["claude-plugin/forgectl/commands/next.md"]),
-            ("over", &["claude-plugin/forgectl/commands/"]),
+            ("primary", &["plugins/common/commands/next.md"]),
+            ("over", &["plugins/common/commands/"]),
         ]);
         let batch = select_batch_with_skips(&features, &groups, &[], None, 0, 2);
         assert_eq!(batch.picks, vec!["primary".to_string()]);
@@ -37,7 +37,7 @@
             batch.skipped[0].reason,
             SkipReason::Overlap {
                 with: "primary".to_string(),
-                paths: vec!["claude-plugin/forgectl/commands/next.md".to_string()],
+                paths: vec!["plugins/common/commands/next.md".to_string()],
             },
             "containment counts in both directions, trailing slash and all"
         );
@@ -470,11 +470,11 @@
     #[test]
     fn the_wave_check_and_the_dirty_path_attribution_use_the_same_rule() {
         let (features, groups) = wave(&[
-            ("primary", &["claude-plugin/forgectl/commands"]),
-            ("under", &["claude-plugin/forgectl/commands/next.md"]),
+            ("primary", &["plugins/common/commands"]),
+            ("under", &["plugins/common/commands/next.md"]),
         ]);
         assert_eq!(
-            features_claiming(&features, "claude-plugin/forgectl/commands/next.md"),
+            features_claiming(&features, "plugins/common/commands/next.md"),
             vec!["primary".to_string(), "under".to_string()],
             "check-clean attributes that file to both features"
         );
@@ -483,7 +483,7 @@
             "so the scheduler must not put both in one wave"
         );
         assert_eq!(
-            features_claiming(&features, "claude-plugin/forgectl/commands-extra/x.md"),
+            features_claiming(&features, "plugins/common/commands-extra/x.md"),
             Vec::<String>::new(),
             "and neither rule treats a sibling directory as covered"
         );

@@ -1,0 +1,1 @@
+../../plugins/common/commands/status.md

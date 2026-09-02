@@ -8,7 +8,7 @@
       "name": "forgectl",
       "source": {
         "source": "local",
-        "path": "./claude-plugin/forgectl"
+        "path": "./plugins/codex/forgectl"
       },
       "policy": {
         "installation": "AVAILABLE",

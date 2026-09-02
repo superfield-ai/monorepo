@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "forgectl",
-      "source": "./claude-plugin/forgectl",
+      "source": "./plugins/claude/forgectl",
       "description": "Local-first task planning for forgectl-managed repos: a skill that uses forgectl as the source of truth, plus status/next/done/backup commands."
     }
   ]

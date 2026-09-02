@@ -48,7 +48,7 @@ fail() {
   echo "Claude Code serves an installed plugin from"
   echo "  ~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/"
   echo "and a version it has already installed is never re-copied. See"
-  echo "'Version-keyed cache' in claude-plugin/forgectl/README.md."
+  echo "'Version-keyed cache' in plugins/common/README.md."
   exit 1
 }
 
@@ -67,17 +67,17 @@ if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
     "fetch-depth: 0 — and run this again."
 fi
 
-# Every directory under claude-plugin/ that carries a manifest is a plugin with
-# its own independent version, so each is checked against its own version and
-# its own subtree. The marketplace manifest declares `plugins` as an array, so
-# a second plugin is a shape this repo's format already anticipates; keying the
-# whole check off one hardcoded manifest would demand a bump to the wrong
+# Every directory under plugins/<vendor>/ that carries a manifest is a plugin
+# with its own independent version, so each is checked against its own version
+# and its own subtree. The marketplace manifest declares `plugins` as an array,
+# so a second plugin is a shape this repo's format already anticipates; keying
+# the whole check off one hardcoded manifest would demand a bump to the wrong
 # plugin the day one appears.
-manifests=$(git ls-tree -r --name-only "$rev" -- 'claude-plugin/' \
-  | grep -E '^claude-plugin/[^/]+/\.claude-plugin/plugin\.json$' || true)
+manifests=$(git ls-tree -r --name-only "$rev" -- 'plugins/' \
+  | grep -E '^plugins/[^/]+/[^/]+/\.claude-plugin/plugin\.json$' || true)
 
 if [ -z "$manifests" ]; then
-  fail "no plugin manifest found under claude-plugin/ at $rev." \
+  fail "no plugin manifest found under plugins/ at $rev." \
     "Either the plugin was removed, or its directory was renamed and this" \
     "check can no longer find it. A check that cannot find what it guards" \
     "must not report success."
@@ -87,8 +87,8 @@ checked=0
 while IFS= read -r manifest; do
   [ -n "$manifest" ] || continue
   plugin_dir="${manifest%/.claude-plugin/plugin.json}/"
-  name="${plugin_dir#claude-plugin/}"
-  name="${name%/}"
+  name="${manifest%/.claude-plugin/plugin.json}"
+  name="${name##*/}"
 
   current=$(version_at "$rev" "$manifest")
   if [ -z "$current" ]; then
@@ -165,13 +165,17 @@ while IFS= read -r manifest; do
     fi
   done
 
-  # A package that also declares a Codex manifest shares its skill directory
-  # between two independently cached plugin hosts. A Claude version bump alone
-  # cannot make Codex receive a changed workflow: Codex keys local refreshes on
-  # its own cachebuster. Host-specific Claude commands and hooks remain guarded
-  # by the check above; only `skills/` is common to both hosts.
-  codex_manifest="${plugin_dir}.codex-plugin/plugin.json"
+  # A package that also declares a Codex manifest materializes the same shared
+  # content for two independently cached plugin hosts. A Claude version bump
+  # alone cannot make Codex receive a changed workflow: Codex keys local
+  # refreshes on its own cachebuster. The Codex bundle lives in its own vendor
+  # directory — `plugins/claude/<name>/` for Claude, `plugins/codex/<name>/`
+  # for Codex — so the sibling manifest is resolved by swapping the vendor
+  # segment, not by appending next to the Claude manifest.
+  codex_dir=""
+  codex_manifest="plugins/codex/${plugin_dir#plugins/*/}.codex-plugin/plugin.json"
   if git cat-file -e "$rev:$codex_manifest" 2>/dev/null; then
+    codex_dir="plugins/codex/${plugin_dir#plugins/*/}"
     codex_current=$(version_at "$rev" "$codex_manifest")
     if [[ ! "$codex_current" =~ \+codex\.[^+]+$ ]]; then
       fail "$codex_manifest must carry a +codex.<cachebuster> version." \
@@ -203,9 +207,9 @@ while IFS= read -r manifest; do
       fi
     fi
 
-    changed=$(git diff --name-only "$codex_setter" "$rev" -- "${plugin_dir}skills/")
+    changed=$(git diff --name-only "$codex_setter" "$rev" -- "${codex_dir}skills/")
     if [ -n "$changed" ]; then
-      fail "${plugin_dir}skills/ changed after Codex version $codex_current was set." \
+      fail "${codex_dir}skills/ changed after Codex version $codex_current was set." \
         "Changed since $codex_setter:" \
         "  ${changed//$'\n'/$'\n'  }" \
         "" \
@@ -222,6 +226,31 @@ while IFS= read -r manifest; do
       fi
     done
   fi
+
+  # Vendor plugin installers copy the plugin directory into a version-keyed
+  # cache and do not follow symlinks, so plugins/common/ is the single source
+  # of truth and every vendor bundle must be a byte-identical materialization
+  # of it. Compare blob shas and paths as committed at the checked revision;
+  # anything that diverged means the vendor copy was hand-edited or the sync
+  # was never run, and the cache would serve stale content. `codex_dir` is set
+  # above only when the plugin has a Codex sibling; a Claude-only plugin has
+  # just its own bundle to check.
+  for vendor_dir in "$plugin_dir" "${codex_dir:-}"; do
+    [ -n "$vendor_dir" ] || continue
+    for sub in commands skills scripts; do
+      common=$(git ls-tree -r "$rev" "plugins/common/$sub/" \
+        | awk -v pre="plugins/common/$sub/" '{print $3 " " substr($4, length(pre) + 1)}')
+      vendor=$(git ls-tree -r "$rev" "${vendor_dir}${sub}/" \
+        | awk -v pre="${vendor_dir}${sub}/" '{print $3 " " substr($4, length(pre) + 1)}')
+      if [ "$common" != "$vendor" ]; then
+        fail "${vendor_dir}${sub}/ does not byte-match plugins/common/$sub/ at $rev." \
+          "The vendor bundle is materialized from plugins/common/ by" \
+          "scripts/sync-plugin-vendors.sh; hand-editing it or skipping the sync" \
+          "serves a different snapshot from the cache. Run" \
+          "scripts/sync-plugin-vendors.sh and commit the regenerated copies."
+      fi
+    done
+  done
 
   echo "plugin-version: OK — $name is at $current, set in $setter, unchanged since."
   checked=$((checked + 1))

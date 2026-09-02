@@ -68,7 +68,7 @@
 //! - **`check-clean` and `tree-status` predate this table** and keep the codes
 //!   their callers already match on: 1 for a dirty trunk, 128 for "not
 //!   forge-managed". A dirty trunk is a refusal in spirit, but
-//!   `claude-plugin/forgectl/scripts/trunk-clean-check.sh` matches 1 exactly
+//!   `plugins/common/scripts/trunk-clean-check.sh` matches 1 exactly
 //!   and blocks the session on it, so renumbering it would silently unblock
 //!   the hook it exists to drive. Both answer 128 for the three states in
 //!   which the question does not apply — not a git repository, a linked

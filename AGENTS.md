@@ -41,7 +41,7 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 - Everything above and below — which build gets promoted, when to rebuild it,
   how to tell it went stale — is a property of *this checkout*, and belongs in
   this file.
-- It does not belong in `claude-plugin/`. That plugin ships to repos that
+- It does not belong in `plugins/common/`. That plugin ships to repos that
   merely *use* forgectl: they have no `target/release` of their own, no
   release binary to promote, and no stake in which of two builds this repo is
   running. The plugin resolves a binary and says outright that it builds none;
@@ -89,7 +89,7 @@ git rev-parse --short HEAD
   `.git/refs` moves, so committing or discarding the changes afterwards does
   not clear it — only a rebuild does.
 - Different sha: the binary may still hold every line of Rust on trunk, since
-  `examples/`, `docs/` and `claude-plugin/` compile into nothing
+  `examples/`, `docs/` and `plugins/` compile into nothing
   (`git diff --stat <sha>..HEAD -- src crates workctl Cargo.toml Cargo.lock`
   is the question worth asking). Rebuild anyway: a banner naming a commit you
   are not on costs more than a build does.
@@ -130,8 +130,11 @@ git rev-parse --short HEAD
 
 ### The Claude Code plugin is served from a version-keyed cache
 
-- Editing anything under `claude-plugin/` **requires** bumping `version` in
-  `.claude-plugin/plugin.json`, to a number that plugin has never carried.
+- Editing anything under `plugins/common/` **requires** running
+  `scripts/sync-plugin-vendors.sh`, which regenerates the per-vendor copies
+  under `plugins/claude/forgectl/` and `plugins/codex/forgectl/` and bumps the
+  `version` in each vendor manifest — the Claude one to a number that plugin
+  has never carried, the Codex one to a fresh `+codex.<cachebuster>` key.
 - Without the bump the cache never turns over and your edits are invisible.
   Confirmed against the real CLI, not inferred: a changed plugin whose version
   stayed put survived a marketplace update, a plugin update and a reinstall
@@ -147,8 +150,8 @@ git rev-parse --short HEAD
   merging a plugin change, confirm the served copy is the merged one:
   ```sh
   diff -rq "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/superfield-forgectl/forgectl/$(
-    git show HEAD:claude-plugin/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
-  )" claude-plugin/forgectl
+    git show HEAD:plugins/claude/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
+  )" plugins/claude/forgectl
   ```
   Silence means the plugin driving your workflow is the plugin on trunk. A
   missing directory means the new version was never installed — that session
@@ -262,9 +265,9 @@ survived in a codebase whose docs describe confinement at length.
   a session while any feature worktree in the repo carries commits of its own
   that no live claim covers, and it looks from wherever the session stands —
   the trunk checkout that committed into `../wt-<id>` as much as the worktree
-  itself. See `claude-plugin/forgectl/scripts/trunk-clean-check.sh`.
+  itself. See `plugins/common/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
   The last step of finishing a feature is promoting it into the tools that run
   the next one: rebuild `target/release/forgectl`, and — if the feature touched
-  `claude-plugin/` — check that the bumped plugin is the one being served.
+  `plugins/common/` — check that the bumped plugin is the one being served.
   Both checks are two lines and are written out above.

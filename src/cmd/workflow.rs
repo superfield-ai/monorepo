@@ -300,7 +300,7 @@ pub(super) fn execute(
             }
             println!("Capture them with: forgectl capture <id> [-- <paths>]");
             // Still exit 1, and still exactly 1: this predates the outcome
-            // table and `claude-plugin/forgectl/scripts/trunk-clean-check.sh`
+            // table and `plugins/common/scripts/trunk-clean-check.sh`
             // matches the number. Renumbering a dirty trunk to the refusal
             // code would silently unblock the Stop hook it exists to drive.
             CommandOutcome::with_code(1)

@@ -12,7 +12,7 @@
 //! store by hand noticed.
 //!
 //! Shell-level on purpose. What is under test is
-//! `claude-plugin/forgectl/scripts/trunk-clean-check.sh` — a script Claude Code
+//! `plugins/common/scripts/trunk-clean-check.sh` — a script Claude Code
 //! runs, whose whole contract is an exit code — and the two `forgectl` commands it
 //! reads are only correct together with the strings the script matches on.
 //! Calling the Rust side directly would test neither the matching nor the
@@ -33,7 +33,7 @@ mod support;
 /// nothing about the directory it runs us from.
 fn hook() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("claude-plugin/forgectl/scripts/trunk-clean-check.sh")
+        .join("plugins/common/scripts/trunk-clean-check.sh")
 }
 
 /// A scratch root nothing else will touch. Pid-stamped because several test

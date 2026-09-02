@@ -4,7 +4,7 @@
 
 It bundles:
 
-- **A shared workflow skill** (`skills/forgectl-workflow`) that teaches Claude Code and Codex to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow. The two hosts load this one file through their own manifests in `.claude-plugin/` and `.codex-plugin/`; it is never copied between them.
+- **A shared workflow skill** (`skills/forgectl-workflow`) that teaches Claude Code and Codex to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow. Each host loads a materialized copy under its own vendor bundle (`plugins/claude/forgectl/` and `plugins/codex/forgectl/`), regenerated from this directory by `scripts/sync-plugin-vendors.sh` — the installers copy the plugin directory into a version-keyed cache and do not follow symlinks, so the copies are committed rather than linked.
 - **Claude Code commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup [branch]`. Codex uses the workflow skill directly; it has no equivalent command-file surface.
 - **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `forgectl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local, and `forgectl backup` is the same push run by hand — one code path, so the manual and automatic pushes cannot disagree about what pushing the trunk means. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the plan store itself (a sibling git repository with its own history, outside this one), are not covered by it.
 - **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `forgectl tree-status` and matches exit 1 exactly — the code that means "on trunk, in the main checkout, and dirty"; 0, 128 and anything else are all left alone — and, when trunk is dirty, asks Claude to `forgectl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. It never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
@@ -18,11 +18,11 @@ This plugin isn't listed anywhere — it's discovered through a private local ma
 /plugin marketplace add /path/to/superfield/ctl
 /plugin install forgectl@superfield-forgectl
 ```
-Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. Editing the source has no effect on an already-installed copy, and picking the edits up takes more than one step. Read *Version-keyed cache* below before you change anything under `claude-plugin/forgectl/`.
+Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. Editing the source has no effect on an already-installed copy, and picking the edits up takes more than one step. Read *Version-keyed cache* below before you change anything under `plugins/common/`.
 
 **Try it for one session without installing anything** (always reflects the current files, no update step needed) — the honest way to test a plugin edit:
 ```
-claude --plugin-dir claude-plugin/forgectl
+claude --plugin-dir plugins/claude/forgectl
 ```
 
 Either way, the repo you run Claude Code in needs a forgectl plan store — the sibling `<repo-root>.plan` directory, created by the first mutating `forgectl` command (see the root `architecture.md` for how `forgectl` itself is used) — and an `origin` git remote for `merge-feature`'s automatic push to have somewhere to go.
@@ -55,7 +55,7 @@ An installed plugin is served from
 ~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/
 ```
 
-The last path segment is the `version` field in `.claude-plugin/plugin.json`, and the directory is a byte-exact frozen copy of `claude-plugin/forgectl/` as it stood when that version was installed. **A local marketplace changes none of this.** The marketplace manifest is read in place from the repo, which makes it easy to assume the plugin is too; it isn't, and that gap is the whole trap.
+The last path segment is the `version` field in `.claude-plugin/plugin.json`, and the directory is a byte-exact frozen copy of `plugins/claude/forgectl/` as it stood when that version was installed. **A local marketplace changes none of this.** The marketplace manifest is read in place from the repo, which makes it easy to assume the plugin is too; it isn't, and that gap is the whole trap.
 
 So: **editing plugin content without bumping the version leaves the cache serving the old copy.** The version number is the only thing compared. That is measured, not inferred — see *What was actually tested*: a plugin whose files changed while its version stayed put came through a marketplace update, a plugin update and a reinstall completely unaltered, with a since-deleted script still sitting in the cache afterwards.
 
@@ -88,7 +88,7 @@ Then confirm it took, rather than trusting that it did:
 
 ```
 diff -rq ~/.claude/plugins/cache/superfield-forgectl/forgectl/<the-new-version>/ \
-         claude-plugin/forgectl/
+         plugins/claude/forgectl/
 ```
 
 Silence means the installed plugin is the source. Anything else means you are still running the snapshot.
