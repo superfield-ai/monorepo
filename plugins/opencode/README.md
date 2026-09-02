@@ -26,9 +26,10 @@ Three surfaces, and how this adapter wires each:
    `plugins/common/scripts/trunk-clean-check.sh` when the session goes idle and
    refuses to let it end with work stranded in the trunk working tree or
    committed under no live claim — same script, same exit-code contract. The
-   repo's own sessions pick it up by pointing opencode at `.opencode/plugins/`;
-   `install.sh` copies it (not symlinks it — the file bakes in its repo root,
-   see below) into `~/.config/opencode/plugins/` for global sessions.
+   repo's own sessions pick it up through the committed symlink
+   `.opencode/plugins/forgectl-trunk-check.ts`; `install.sh` copies it (not
+   symlinks it — the file bakes in its repo root, see below) into
+   `~/.config/opencode/plugins/` for global sessions.
 
 ## Install
 
@@ -62,13 +63,15 @@ load-bearing for workctl. The durable piece (structured wave dispatch via
 
 Two surfaces make opencode an executable host of that loop:
 
-1. **The agent definition** — `plugins/opencode/forgectl-loop.md` (installed as
-   a real file at `~/.config/opencode/agent/forgectl-loop.md` by `install.sh`).
-   It is the coordinator contract: one bounded reconciliation turn — re-read
+1. **The agent definition** — `plugins/opencode/forgectl-loop.md`, committed as
+   a symlink at `.opencode/agent/forgectl-loop.md` (and installed as a real
+   file at `~/.config/opencode/agent/forgectl-loop.md` by `install.sh`). It is
+   the coordinator contract: run the whole plan in one session — re-read
    forgectl state, claim the wave with named `FORGECTL_AGENT` identities,
    dispatch subagents per feature into their `../wt-<id>` worktrees, record
-   semantic checkpoints, merge only with `gate`, end in `WAIT` (reporting
-   `forgectl idle-work`), never STOP on idle.
+   semantic checkpoints, merge only with `gate`, and cycle until `show-ready`
+   has nothing and nothing is in flight, then report merged and blocked with
+   `forgectl idle-work`.
 2. **The loop command** — `/forgectl-loop`, a committed symlink in
    `.opencode/commands/` to the claude bundle's `commands/loop.md` (the
    canonical copy lives at `plugins/common/loop-command/loop.md`; the claude
@@ -76,34 +79,44 @@ Two surfaces make opencode an executable host of that loop:
    `plugins/common/commands/`, and codex has no command surface). opencode
    reads command files directly, so the symlink is live.
 
+Both agent and hook-plugin symlinks are committed under `.opencode/`, so this
+repo dogfoods the loop from its own tree without a global install; `install.sh`
+is only for sessions outside the repo.
+
 To start the stopgap loop headlessly:
 
 ```sh
-opencode run "/forgectl:loop"
+opencode run --command forgectl-loop
 ```
 
 or select the coordinator agent explicitly:
 
 ```sh
-opencode run --agent forgectl-loop "/forgectl:loop"
+opencode run --agent forgectl-loop --command forgectl-loop
 ```
 
-That invocation runs **one bounded turn** — when nothing is ready it reports
-`idle-work` and ends. The perpetuity comes from an OS scheduler re-invoking
-it, exactly like the Claude and Codex entries:
+That invocation runs **the whole plan in one session** — cycling reconcile →
+dispatch → collect → merge until `forgectl show-ready` has nothing and nothing
+is in flight, then reporting merged and blocked with `forgectl idle-work`.
+Wave size is forgectl's call: dispatch the whole touchpoint-approved wave
+(`select-batch --explain` is the deterministic concurrency boundary), never
+manufacture parallelism beyond it — in this repo `parallel_safe` is false on
+every feature, so waves are typically one feature at a time, widening
+automatically as the plan's parallel policy widens. A scheduler re-invocation
+is crash recovery only, never the loop's heartbeat; the recipes below are for
+that recovery, exactly like the Claude and Codex entries:
 
 ```sh
 # tmux session
-tmux new-session -d -s forgectl-loop 'while true; do opencode run "/forgectl:loop"; sleep 300; done'
+tmux new-session -d -s forgectl-loop 'while true; do opencode run --command forgectl-loop; sleep 300; done'
 
 # systemd timer (see the claude README's systemd unit for the shape)
 
 # cron, every 5 minutes
-*/5 * * * * cd /path/to/repo && opencode run "/forgectl:loop" >> /tmp/forgectl-loop.log 2>&1
+*/5 * * * * cd /path/to/repo && opencode run --command forgectl-loop >> /tmp/forgectl-loop.log 2>&1
 ```
 
-A bounded turn must never be expected to survive external termination. After
-any restart the new root rebuilds the worker pool from forgectl's durable
+After any restart the new root rebuilds the worker pool from forgectl's durable
 records — `forgectl show-plan`, `worktree-status`, `show-ready`, claims,
 branches, CI — never from the previous model's memory; claims survive because
 the lease runs 4 hours from `claimed_at` and is renewed by claiming again at a
