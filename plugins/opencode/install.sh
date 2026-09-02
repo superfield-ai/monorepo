@@ -6,11 +6,15 @@
 #   - skills/forgectl-workflow          symlink to plugins/common/skills/forgectl-workflow
 #   - plugins/forgectl-trunk-check.ts   copy (not symlink) of the session.idle
 #                                       hook plugin, with the repo root baked in
+#   - agent/forgectl-loop.md            copy (not symlink) of the continuous-loop
+#                                       agent definition
 #
 # opencode reads files from disk with no version-keyed cache, so symlinks to
 # the repo are live. The hook plugin is copied because it embeds the repo
 # root: a symlink would keep resolving the repo tree's neighbors, which is the
-# relocation the baked-in path exists to survive.
+# relocation the baked-in path exists to survive. The agent definition is
+# copied too, for the same reason the hook is: the config dir's agents should
+# be real files, not pointers into a repo tree that may move or vanish.
 #
 # Refuses (exit 2) to clobber anything it did not create, mirroring
 # install-vendor-adapter.sh: an existing symlink pointing elsewhere, or a real
@@ -59,4 +63,13 @@ if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
 fi
 sed "s#__REPO_ROOT__#${repo_root}#" \
   "$repo_root/plugins/opencode/forgectl-trunk-check.ts" > "$target"
+printf 'installed: %s\n' "$target"
+
+mkdir -p "$config/agent"
+target="$config/agent/forgectl-loop.md"
+if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
+  printf 'refusing to replace existing path: %s\n' "$target" >&2
+  exit 2
+fi
+cp "$repo_root/plugins/opencode/forgectl-loop.md" "$target"
 printf 'installed: %s\n' "$target"

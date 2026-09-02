@@ -57,6 +57,8 @@ If nothing resolves, say so, name the three positions that were tried, and stop.
 
 ### Continuous agent-driven mode without workctl
 
+**Interim scaffolding.** This mode exists because workctl is not yet dogfoodable on this repo. When `workctl-continuous-loop` and `workctl-resumable-workers` are dogfooded here, these vendor surfaces are retired and this section becomes a pointer to workctl (tracked as `plugin-loop-stopgap` in the plan). Nothing in this section is load-bearing for workctl — it is thin, forgectl-only scaffolding the vendor plugin surfaces execute per host.
+
 Use this only when the operator explicitly asks the session to stay alive and drive the plan. Forgectl remains the ledger and source of decisions; it is not the process supervisor or agent loop. Do not run `forgectl tick` or `forgectl auto-loop`: they cannot implement work or operate subagents, and leaving either in the foreground prevents the coordinator from alternating between selection and execution.
 
 Keep one main coordinator and a fixed-size worker pool when the host supports subagents; otherwise use the same protocol serially. Workers receive finite assignments and become idle when they report a terminal result. The coordinator owns this cycle:
@@ -67,9 +69,13 @@ Keep one main coordinator and a fixed-size worker pool when the host supports su
 4. Record semantic checkpoints rather than narration: the acknowledged claim records ownership; after a commit run `forgectl sync-branch <id>`; when the worker finishes run `forgectl sync-all <id>` from the main checkout, followed by `forgectl check-merge-ready <id>`. Chat messages alone never advance a feature.
 5. Merge a ready feature from the main checkout only when the caller already has `gate`. If it does not, print the exact `forgectl merge-feature <id>` command for the operator and continue reconciling other work; never grant yourself a capability.
 6. A failed worker affects only its feature. Keep its acknowledged claim while that worker remains responsible and wait for new evidence before resuming it; if the worker is abandoned, explicitly release the claim. Never release and immediately redispatch the same unchanged feature.
-7. After every completion, failure, or merge, start the cycle again from fresh forgectl output. When no feature is ready, run `forgectl idle-work` and enter `WAIT`: use the host's event or recurring-wait mechanism, then re-read forgectl. Do not shell-sleep or repeatedly mutate the plan just to remain alive.
+7. After every completion, failure, or merge, start the cycle again from fresh forgectl output. When no feature is ready, run `forgectl idle-work` and enter `WAIT`: the host's own headless loop entry — `claude -p "/forgectl:loop"`, `codex exec` with a resume/loop prompt (or the TUI equivalent), or `opencode run "/forgectl:loop"` — ends its bounded turn there, and an OS scheduler (a tmux session, a systemd timer, or cron) re-invokes it. The scheduler's restart *is* the perpetuity: a bounded turn must never be expected to survive external termination, and the re-invocation is what re-reads forgectl. Do not shell-sleep or repeatedly mutate the plan just to remain alive.
+
+**Restart reconstruction.** A new root — a fresh turn after external termination — must re-read `forgectl show-plan`, `worktree-status`, and `show-ready` and rebuild the worker pool from forgectl's durable records (claims, branches, CI), never from the previous model's memory. Claims survive a restart because the lease runs 4 hours from `claimed_at`; renew one by claiming again at a checkpoint, and hand back or force-release what a dead session left behind.
 
 Retry automatically only when a mutating forgectl command exits 4, at most three times for that checkpoint. Every other non-zero result becomes visible `NEEDS_OPERATOR` evidence for that operation while the coordinator continues any independent work it can safely perform. Continuous means restartable monitoring until explicit cancellation, not an unbounded retry of a failing mutation and not a promise that one model process can survive external termination.
+
+Forward note: when `forgectl lease-batch --json` lands, the claim-each-feature step in step 2 is replaced by a single atomic lease-batch call. Nothing above changes shape until then.
 
 ## Running several features at once
 

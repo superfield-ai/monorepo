@@ -21,19 +21,37 @@ cd "$(git rev-parse --show-toplevel)"
 
 slug="${1:-plugins-restructure}"
 
+# Compare before copying: the point of the check is whether the materialized
+# bundles are current, and a copy-then-compare would always see identical
+# trees and never bump. The claude commands/ comparison excludes loop.md,
+# which common/commands/ does not carry — that file is compared against its
+# canonical copy instead.
+changed=0
+for vendor in plugins/claude/forgectl plugins/codex/forgectl; do
+  for sub in commands skills scripts; do
+    if [ "$vendor" = plugins/claude/forgectl ] && [ "$sub" = commands ]; then
+      if ! diff -qr --exclude=loop.md "plugins/common/$sub" "$vendor/$sub" >/dev/null \
+         || ! cmp -s plugins/common/loop-command/loop.md "$vendor/commands/loop.md"; then
+        changed=1
+      fi
+    else
+      if ! diff -qr "plugins/common/$sub" "$vendor/$sub" >/dev/null; then
+        changed=1
+      fi
+    fi
+  done
+done
+
 for vendor in plugins/claude/forgectl plugins/codex/forgectl; do
   rm -rf "$vendor/commands" "$vendor/skills" "$vendor/scripts"
   cp -R plugins/common/commands plugins/common/skills plugins/common/scripts "$vendor/"
 done
 
-changed=0
-for vendor in plugins/claude/forgectl plugins/codex/forgectl; do
-  for sub in commands skills scripts; do
-    if ! diff -qr "plugins/common/$sub" "$vendor/$sub" >/dev/null; then
-      changed=1
-    fi
-  done
-done
+# The /forgectl:loop command is claude-only: its canonical copy lives at
+# plugins/common/loop-command/loop.md, outside the synced directories, and is
+# re-materialized into the claude bundle after the regeneration above wipes
+# commands/. Codex has no command-file surface, so no copy for it.
+cp plugins/common/loop-command/loop.md plugins/claude/forgectl/commands/loop.md
 
 claude_manifest=plugins/claude/forgectl/.claude-plugin/plugin.json
 claude_version=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$claude_manifest" \

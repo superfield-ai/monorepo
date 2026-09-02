@@ -1,0 +1,1 @@
+../../plugins/claude/forgectl/commands/loop.md

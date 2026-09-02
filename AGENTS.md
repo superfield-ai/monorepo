@@ -183,11 +183,13 @@ cargo fmt --all -- --check
   container gets none of the caller's environment unless a variable is named
   in `ci.env`, so `FORGECTL_AGENT=me forgectl sync-all <id>` and the same
   command under `env -u FORGECTL_AGENT` return the same verdict for the same
-  commit. That needs an image — `sandbox.image` or `ci.image` in
-  `.forgectl.yaml` — and this repo has not set either yet, so
-  `sync-all`/`run-ci` currently **refuse outright** here ("no CI image
-  configured...") rather than running the old unconfined path. Until an image
-  is configured, the gate loop is the three commands above run directly, not
+  commit. The image comes from `sandbox.image` or `ci.image` in
+  `.forgectl.yaml`; **this repo sets `ci.image: dockerfile:ci/Dockerfile:.`**,
+  so `sync-all`/`run-ci` confine through the CI image here, while
+  `sandbox.image` is still unset — agent sandboxing stays host-side until it
+  is. Until an image is configured, `sync-all`/`run-ci` refuse outright
+  ("no CI image configured...") rather than running the old unconfined path;
+  the gate loop here is the three commands above run directly, not
   `sync-all`/`run-ci`.
 
 ## What forgectl does not do
@@ -217,6 +219,9 @@ survived in a codebase whose docs describe confinement at length.
   `forge_ci::exec::RunExecutor::supports` is the boundary — it runs `run` steps
   and refuses `prompt` steps by name. It still links no `forge-agent` and no
   vendor code at all (`cargo tree -p forgectl | grep forge-agent` is empty).
+  The current owner of the continuous agent loop is the vendor plugin surfaces
+  (interim stopgap, `plugin-loop-stopgap` in the plan); workctl is the planned
+  replacement that retires them.
 - **It does not read your CI command's output for structure.** Exit code 0 is
   green and that is all. Parsing counts out of arbitrary output would mean
   hardcoding pytest/cargo assumptions, which is what making CI a user command
