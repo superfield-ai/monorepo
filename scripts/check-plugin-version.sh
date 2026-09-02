@@ -165,6 +165,64 @@ while IFS= read -r manifest; do
     fi
   done
 
+  # A package that also declares a Codex manifest shares its skill directory
+  # between two independently cached plugin hosts. A Claude version bump alone
+  # cannot make Codex receive a changed workflow: Codex keys local refreshes on
+  # its own cachebuster. Host-specific Claude commands and hooks remain guarded
+  # by the check above; only `skills/` is common to both hosts.
+  codex_manifest="${plugin_dir}.codex-plugin/plugin.json"
+  if git cat-file -e "$rev:$codex_manifest" 2>/dev/null; then
+    codex_current=$(version_at "$rev" "$codex_manifest")
+    if [[ ! "$codex_current" =~ \+codex\.[^+]+$ ]]; then
+      fail "$codex_manifest must carry a +codex.<cachebuster> version." \
+        "Codex refreshes its local plugin snapshot under that independent key." \
+        "Use update_plugin_cachebuster.py when the shared skill changes."
+    fi
+
+    mapfile -t codex_touched < <(git log --format=%H "$rev" -- "$codex_manifest")
+    codex_setter=""
+    for commit in "${codex_touched[@]}"; do
+      v=$(version_at "$commit" "$codex_manifest")
+      if [ "$v" = "$codex_current" ] && [ -z "${codex_setter_broken:-}" ]; then
+        codex_setter="$commit"
+      else
+        codex_setter_broken=1
+      fi
+    done
+    unset codex_setter_broken
+
+    if [ -z "$codex_setter" ]; then
+      fail "could not find the commit that set $name's Codex version $codex_current." \
+        "This means the Codex manifest's history is not reachable from $rev."
+    fi
+
+    if parent=$(git rev-parse -q --verify "$codex_setter^" 2>/dev/null); then
+      if [ "$(version_at "$parent" "$codex_manifest")" = "$codex_current" ]; then
+        fail "cannot tell where $name's Codex version $codex_current was set — history is truncated." \
+          "Fetch full history and run this again."
+      fi
+    fi
+
+    changed=$(git diff --name-only "$codex_setter" "$rev" -- "${plugin_dir}skills/")
+    if [ -n "$changed" ]; then
+      fail "${plugin_dir}skills/ changed after Codex version $codex_current was set." \
+        "Changed since $codex_setter:" \
+        "  ${changed//$'\n'/$'\n'  }" \
+        "" \
+        "Refresh the Codex cachebuster in $codex_manifest."
+    fi
+
+    for ((i = 0; i < ${#codex_touched[@]}; i++)); do
+      if [ "${codex_touched[$i]}" = "$codex_setter" ]; then break; fi
+    done
+    for ((j = i + 1; j < ${#codex_touched[@]}; j++)); do
+      if [ "$(version_at "${codex_touched[$j]}" "$codex_manifest")" = "$codex_current" ]; then
+        fail "$name's Codex version $codex_current was already published, at ${codex_touched[$j]}." \
+          "Choose a fresh Codex cachebuster rather than reusing a snapshot key."
+      fi
+    done
+  fi
+
   echo "plugin-version: OK — $name is at $current, set in $setter, unchanged since."
   checked=$((checked + 1))
 done <<< "$manifests"

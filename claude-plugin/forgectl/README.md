@@ -1,15 +1,15 @@
-# forgectl Claude Code plugin (private)
+# forgectl agent plugin (private)
 
-**Not published to any public marketplace** — discovered only through this repo's own private local marketplace (see Installing below). This is a plugin for repos that use `forgectl` (from this repo) as their local task-planning tool instead of GitHub Issues/Projects, and push directly to the trunk branch on GitHub purely as a backup mirror — no PR review workflow.
+**Not published to any public marketplace** — discovered only through this repo's own private local marketplaces (see Installing below). This is a plugin for repos that use `forgectl` (from this repo) as their local task-planning tool instead of GitHub Issues/Projects, and push directly to the trunk branch on GitHub purely as a backup mirror — no PR review workflow.
 
 It bundles:
 
-- **A skill** (`skills/forgectl-workflow`) that teaches Claude to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow.
-- **Commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup [branch]`.
+- **A shared workflow skill** (`skills/forgectl-workflow`) that teaches Claude Code and Codex to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow. The two hosts load this one file through their own manifests in `.claude-plugin/` and `.codex-plugin/`; it is never copied between them.
+- **Claude Code commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup [branch]`. Codex uses the workflow skill directly; it has no equivalent command-file surface.
 - **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `forgectl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local, and `forgectl backup` is the same push run by hand — one code path, so the manual and automatic pushes cannot disagree about what pushing the trunk means. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the plan store itself (a sibling git repository with its own history, outside this one), are not covered by it.
 - **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `forgectl tree-status` and matches exit 1 exactly — the code that means "on trunk, in the main checkout, and dirty"; 0, 128 and anything else are all left alone — and, when trunk is dirty, asks Claude to `forgectl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. It never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
 
-## Installing
+## Installing in Claude Code
 
 This plugin isn't listed anywhere — it's discovered through a private local marketplace that lives in this same repo (`.claude-plugin/marketplace.json` at the repo root, named `superfield-forgectl`), not published anywhere.
 
@@ -26,6 +26,26 @@ claude --plugin-dir claude-plugin/forgectl
 ```
 
 Either way, the repo you run Claude Code in needs a forgectl plan store — the sibling `<repo-root>.plan` directory, created by the first mutating `forgectl` command (see the root `architecture.md` for how `forgectl` itself is used) — and an `origin` git remote for `merge-feature`'s automatic push to have somewhere to go.
+
+## Installing in Codex
+
+The same package is available from the repository's Codex marketplace at
+`.agents/plugins/marketplace.json`; it points at this directory rather than a
+second copy of the skill:
+
+```
+codex plugin marketplace add /path/to/superfield/ctl
+codex plugin add forgectl@superfield-forgectl
+```
+
+Codex exposes `forgectl-workflow` as a skill. Claude-only `commands/`,
+`hooks/`, and `scripts/` stay in this package for Claude Code but are not
+declared in the Codex manifest, because Codex does not support those Claude
+extension points.
+
+When changing the shared workflow skill, bump both manifests: the Claude
+version and the Codex `+codex.<cachebuster>` build metadata. Reinstall the
+Codex plugin and begin a new thread before testing the changed skill.
 
 ## Version-keyed cache
 

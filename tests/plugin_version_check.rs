@@ -67,6 +67,10 @@ fn manifest(version: &str) -> String {
     format!("{{\n  \"name\": \"demo\",\n  \"version\": \"{version}\"\n}}\n")
 }
 
+fn codex_manifest(version: &str) -> String {
+    format!("{{\n  \"name\": \"demo\",\n  \"version\": \"{version}\"\n}}\n")
+}
+
 fn commit(dir: &Path, message: &str) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", message]);
@@ -135,6 +139,58 @@ fn editing_content_with_a_bump_passes() {
     let (ok, out) = check(&dir);
     assert!(ok, "an edit carrying a bump must pass:\n{out}");
     assert!(out.contains("demo is at 1.1.0"), "{out}");
+}
+
+#[test]
+fn editing_a_shared_skill_requires_a_fresh_codex_cachebuster() {
+    let dir = repo_with_plugin("shared-skill-cachebuster");
+    write(
+        &dir,
+        "claude-plugin/demo/.codex-plugin/plugin.json",
+        &codex_manifest("1.0.0+codex.initial"),
+    );
+    write(
+        &dir,
+        "claude-plugin/demo/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: generation 1\n---\n",
+    );
+    write(
+        &dir,
+        "claude-plugin/demo/.claude-plugin/plugin.json",
+        &manifest("1.1.0"),
+    );
+    commit(&dir, "add Codex manifest and shared skill");
+
+    write(
+        &dir,
+        "claude-plugin/demo/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: generation 2\n---\n",
+    );
+    write(
+        &dir,
+        "claude-plugin/demo/.claude-plugin/plugin.json",
+        &manifest("1.2.0"),
+    );
+    commit(&dir, "change the shared skill and bump only Claude");
+
+    let (ok, out) = check(&dir);
+    assert!(!ok, "the Codex cachebuster must move too:\n{out}");
+    assert!(out.contains("skills/ changed after Codex version"), "{out}");
+
+    write(
+        &dir,
+        "claude-plugin/demo/.codex-plugin/plugin.json",
+        &codex_manifest("1.0.0+codex.refreshed"),
+    );
+    write(
+        &dir,
+        "claude-plugin/demo/.claude-plugin/plugin.json",
+        &manifest("1.3.0"),
+    );
+    commit(&dir, "refresh both plugin cache keys");
+
+    let (ok, out) = check(&dir);
+    assert!(ok, "both plugin caches were refreshed:\n{out}");
 }
 
 /// The bump may land in a later commit than the edit. A feature branch that
