@@ -1,17 +1,120 @@
 # Architecture
 
-## Overview
+## Plan Repo
 
-The codebase ships **two binaries** with a deliberate split of concerns:
+This repository uses a single source-of-truth database `.forgectl.db` (bincode format, `SCHEMA_VERSION = 1`) that records the full plan: features, groups, dependencies, claims, and CI/test results. Every mutating command loads the database, mutates it, and atomically saves it (temp file, fsync, rename) — so the on-disk state is always consistent even across concurrent writes or crashes.
 
-| Binary | Role | Answers |
+## Per-File Format Versions
+
+The database file begins with the magic `FORGEDB\0` little-endian `u32` schema version followed by the bincode payload. `SCHEMA_VERSION` in `crates/core/src/db.rs` is a monotonic integer — increment it on every change to a persisted type (new field, changed type, renamed variant). Bincode is positional and not self-describing, so a build reading a mismatched file refuses to load: same version loads, newer version refuses with "Upgrade forgectl", older version refuses with "no migration exists yet", and no magic refuses with "layout unknown, would decode as garbage".
+
+## Write Lock
+
+Every save rewrites the whole file, so a process that loaded a database, worked for a while, and then saved would silently discard anything another process wrote in between — and `workctl loop` holds one open for minutes. `load` records the file's `(mtime, length)`; `save` refuses if that has changed, naming the reason. Readers are not blocked and no lock is held: the check turns a silent lost update into an error, which is what the "not meant to run concurrently" note previously left to good behaviour. A database that was never loaded, and a process saving repeatedly over its own writes, are both unaffected.
+
+The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one thin binary over it: `forgectl` (`src/main.rs`). It used to ship a second, `fctl` (`src/bin/fctl.rs`), as a short alias; retired once every self-description the tool emits — the version banner, clap's usage output, every capability refusal — turned out to already say `forgectl`, so the alias was teaching agents a name the binary did not actually answer to.
+
+## Two Binaries, Two Jobs
+
+- `target/debug/forgectl` — the build **under test**. Changes go here. Rebuilt by every `cargo build`.
+- `target/release/forgectl` — the build **you dogfood with**. Drives the plan. Rebuilt only when you decide the tree is good enough.
+
+Binary resolution order: `$FORGECTL_BIN`, then `<repo-root>/target/release/forgectl`, then `forgectl` on `PATH`. Never `target/debug`.
+
+## The DAG is a merge queue, extended backwards
+
+The closest existing thing to what `forgectl` does is a **merge queue** — GitHub's, or bors/Zuul/Graphite before it. A merge queue exists because two pull requests can each be green in isolation and broken once both land, so it refuses to trust a green check taken against a stale base: it serializes candidate merges, re-tests each against the trunk it will actually land on, admits them in order, and evicts the ones that fail.
+
+`forgectl` runs that same loop, and the pieces line up almost one to one:
+
+| Merge queue | forgectl | Where |
 |---|---|---|
-| `forgectl` (the **forge**) | Manages the plan: features, groups (recursive — a group's children are features or nested groups), dependencies, selection, gates, worktree lifecycle. **Inference-agnostic** — it knows nothing about agents or models. | "What should be worked on next?" "Is this feature merge-ready?" |
-| `workctl` (the **harness**) | Drives the inference agent by spawning headless agent CLIs as subprocesses. Owns flows, vendors, prompt injection, and supervision. A "skill" is just a flow, referenced by convention — see [Skills are flows](#skills-are-flows). | "What prompt do I send the agent now?" "What do I do with its response?" |
+| Queue of candidates | Ready features, in plan order | `dag::ready_features`, `dag::select_next` |
+| Admission gate ("is this landable?") | `check-merge-ready` reason codes | [Merge readiness checks](#merge-readiness-checks) |
+| Land the head of the queue | `merge-feature` | trunk from `show-default-branch` |
+| "Tested against a stale base" | `branch-behind` reason code | rebase before the gate passes |
+| Batching entries whose *declared* files don't overlap (speculative slots only) | `parallel_safe`, parallel groups, `expected_touchpoints` | `dag::select_batch` |
+| Priority insertion / queue jump | `bump-now` | overrides plan order, never dependencies |
+| Evicting an entry that keeps failing | Spin detection | `dag::is_spinning`, `SPIN_THRESHOLD` |
 
-`forgectl` tracks features and groups — modeling the Superfield planning and execution contract where 1 feature = 1 PR, groups are semantic human-readable groupings at any depth (what used to be the fixed "phase" and "release" levels are just two conventional depths of `Group` now — see [Generic grouping](#generic-grouping) below), and parallelization is derived from the dependency DAG.
+Two differences are the point of the thing rather than incidental.
 
-The boundary matters: anything that assumes an LLM is in the loop belongs in `workctl`. Keeping the forge inference-agnostic means the plan model stays usable by a human, a script, or a different harness entirely.
+**It is ordered by declared dependencies, not arrival order.** A merge queue is FIFO over whoever finished first, which makes the order an accident of timing. forgectl's order comes from the dependency DAG plus group plan order, so it is the same on every machine and every run, and it is knowable before any of the work starts. That is what makes it answerable without an LLM call: "what is next" is a graph query, not a judgement.
+
+**It extends the queue backwards past the code.** A merge queue only ever orders *finished* work waiting to land. The same ordering machinery here runs from before the work exists — `select-next` hands out what to *build*, and `check-merge-ready` gates what may *land*, off one graph. `forgectl capture` is the on-ramp for work that got started without a queue entry at all; the [trunk guard](#trunk-hygiene) is the refusal to hand out a new entry while the last one is still loose in the working tree.
+
+**It is active, not a PR-review queue.** There is no draft-to-ready-for-review handoff and no default human approval pause. An agent is responsible for completing the feature's required checklist items and test criteria, recording the evidence, and refreshing the branch facts. `forgectl` is deliberately agnostic about how those obligations were satisfied: a checklist may require human review, but that is a feature requirement rather than a universal platform gate. Once the current, conflict-free branch has the required recorded CI and derived review facts, `check-merge-ready` is green and the queue merges it immediately. A claim, an agent's assertion, or a partially checked checklist never substitutes for those recorded merge facts.
+
+## Usage modes
+
+The two binaries are loosely coupled, Unix-tool style: each is useful alone, and the only thing binding them at runtime is a shared file format (`.forgectl.db`) plus a handful of optional subprocess calls, not a compiled dependency in either direction (see [Dependency direction](#workspace) and [Coupling, precisely](#coupling-precisely) below). They can be adopted at three independent levels: **forgectl alone**, **workctl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, whether you just need a flow/vendor runner with your own notion of "what's next," or whether you want an unattended loop that owns the whole cycle.
+
+### forgectl standalone — home base is an existing harness
+
+If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
+
+- **a) Custom skills that shell out to `forgectl`.** A Claude Code skill's actions are just shell commands, so a skill can call `forgectl show-ready`, `forgectl select-next`, `forgectl set-status`, and so on to read and mutate the DAG as part of an ordinary session.
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next.
+- **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the interactive shell mode to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB.
+
+### workctl standalone — a flow/vendor harness with no forge involved
+
+workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent`, and — since `run:` steps landed — `forge-ci`, for the one type `forge_ci::exec::RunExecutor` and nothing else (see [Dependency direction](#workspace)) — never the `forgectl` crate — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
+
+What this gets you without forgectl:
+- **Flow and vendor management is untouched.** `workctl flow register/list/show/versions/approve/rollback`, `workctl flow start/advance/auto`, `workctl vendor add/list`, and `workctl sandbox` never reference the forge — they only read/write the tables above.
+- **`workctl work --feature <id>`** (an explicit `--feature`, and none of `--sync`/`--worktree`/`--merge`) skips `Database::select_next()` and every forge shell-out — it just needs *some* feature record already sitting in the shared DB. Nothing requires that record to have been put there by `forgectl`; anything that writes a valid `forge_core::Database` file works.
+
+What you give up by staying standalone: DAG-based work selection (`select_next()`, used when `--feature` is omitted), worktree isolation (`--worktree`), and git/CI-derived readiness (`--sync`, and merge gating via `--merge`) — all three are forge features, described under [forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness) above and in [Coupling, precisely](#coupling-precisely) below. Own that yourself, or reach for the next mode.
+
+### workctl + forgectl together — a headless supervisor closing the whole loop
+
+If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl pointed at a real forge. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor, and delegate work selection, worktrees, and readiness back to `forgectl`.
+
+> **Not yet dogfoodable here.** workctl is not yet in use on this repo. Until `workctl-continuous-loop` and `workctl-resumable-workers` land and pass dogfooding, the unattended loop is the interim stopgap described in the note on the "Why workctl on top of forgectl?" section: the vendor plugin surfaces (claude/codex/opencode entries, each a bounded turn re-invoked by an OS scheduler) driving forgectl primitives only. That is interim scaffolding tracked as `plugin-loop-stopgap` in the plan, retired when workctl passes dogfooding; nothing in it is load-bearing for workctl.
+
+## Coupling, precisely
+
+The earlier table still holds: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into, and standalone workctl treats the flow/vendor layer as usable with no notion of a forge at all. Put together, the coupling between them is intentionally thin and comes in two distinct forms, neither of which is a compiled dependency:
+
+- **Library-level**: both binaries link `forge-core` for the DB format, and both now link `forge-ci`. The harness links it for exactly one type — `RunExecutor`, which runs a `run:` step's commands (`grep -rn forge_ci workctl/src` is one line) — because the step engine is shared and reimplementing `run:` in the harness would be a second opinion about which kinds exist. Two consequences worth stating plainly: `workctl` reaches `forge-git` transitively through it, since spawning a command *is* `forge_git::run_in("sh", …)`; and it still names no `forge-git`, no `forge-workflow` and no `forgectl` dependency of its own, so it derives no readiness and no verdict. It's coupled to the shared, inference-agnostic data model plus that one deterministic executor — not to the forge binary, and not to anything that decides what is true.
+- **Process-level, and entirely opt-in**: `workctl work`/`loop` shell out to a binary named by `--forge` (default `"forgectl"`) for exactly three things — `ensure-worktree`/`find-worktree`/`cleanup-worktrees` behind `--worktree`, `sync-all` behind `--sync`, and `merge-feature` behind `--merge` — plus `select_next()` reading forge-populated `features`/`groups` when `--feature` is omitted. None of these run unless asked for; swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
+
+## Data flow between the binaries
+
+(Data flow diagram omitted for brevity)
+
+## Concurrent writers
+
+Every save rewrites the whole file, so a process that loaded a database, worked for a while, and then saved would silently discard anything another process wrote in between — and `workctl loop` holds one open for minutes.
+
+`load` records the file's (mtime, length); `save` refuses if that has changed, naming the reason. Readers are not blocked and no lock is held: the check turns a silent lost update into an error, which is what the "not meant to run concurrently" note previously left to good behaviour. A database that was never loaded, and a process saving repeatedly over its own writes, are both unaffected.
+
+## Persistence
+
+- **Format**: Bincode (binary, not human-readable), pinned to `=1.3.3`.
+- **File**: Single file, default `.forgectl.db`, configurable via `--db <path>`.
+- **Write strategy**: Every mutating command saves immediately after execution.
+- **Atomicity**: Writes go to a temp file (`<db>.tmp`), then `fsync`, then `rename` over the target. A crash mid-write leaves the old file intact.
+- **Read-only commands**: Do not touch the database file.
+- **Startup**: If the DB file exists, it is loaded. If it doesn't, a fresh empty database is created. A missing file is not an error.
+
+## Schema versioning
+
+Every saved file begins with the magic `FORGEDB\0` and a little-endian `u32` schema version, followed by the bincode payload.
+
+`SCHEMA_VERSION` in `crates/core/src/db.rs` is a **monotonic integer — increment it on every change to a persisted type**: a new field, a changed type, a renamed variant. Bincode is positional and not self-describing, so a build reading a mismatched file does not fail cleanly on its own; this integer is what makes it fail cleanly.
+
+| File | Result |
+|---|---|
+| Same version | Loads |
+| Newer version | Refused: "Upgrade forgectl" |
+| Older version | Refused: no migration exists yet |
+| No magic (pre-versioning) | Refused: layout unknown, would decode as garbage |
+
+Migrations are not implemented at the bincode layer. When one is needed there, dispatch on the version in `check_header` rather than refusing.
+
+**A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
 
 ## Motivation
 
