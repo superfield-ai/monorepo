@@ -205,7 +205,7 @@ trigger `plugin-loop-stopgap` wrote for itself: `workctl run` has driven at
 least one feature of this repo from claim to merge through flowd,
 unattended, and the run is named. Only then:
 
-- `plugins/common/commands/loop.md`'s continuous-mode section becomes a
+- `plugins/common/commands/demo-loop.md`'s continuous-mode section becomes a
   pointer to `workctl run`;
 - the per-host loop entries (claude command, codex skill entry, opencode
   loop agent and command) and every OS-scheduler restart recipe are

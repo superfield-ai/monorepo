@@ -821,7 +821,7 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
             "`wontfix` is a verdict, not a delete",
         ),
         (
-            "plugins/common/commands/loop.md",
+            "plugins/common/commands/demo-loop.md",
             "`wontfix` is a verdict, not a delete",
         ),
         (

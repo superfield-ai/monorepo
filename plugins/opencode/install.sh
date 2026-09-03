@@ -5,7 +5,7 @@
 #   - commands/forgectl-<name>.md       symlinks to plugins/common/commands/<name>.md
 #   - plugins/forgectl-trunk-check.ts   copy (not symlink) of the session.idle
 #                                       hook plugin, with the repo root baked in
-#   - agent/forgectl-loop.md            copy (not symlink) of the continuous-loop
+#   - agent/forgectl-demo-loop.md       copy (not symlink) of the demo-loop
 #                                       agent definition
 #
 # opencode reads files from disk with no version-keyed cache, so symlinks to
@@ -61,10 +61,10 @@ sed "s#__REPO_ROOT__#${repo_root}#" \
 printf 'installed: %s\n' "$target"
 
 mkdir -p "$config/agent"
-target="$config/agent/forgectl-loop.md"
+target="$config/agent/forgectl-demo-loop.md"
 if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
   printf 'refusing to replace existing path: %s\n' "$target" >&2
   exit 2
 fi
-cp "$repo_root/plugins/opencode/forgectl-loop.md" "$target"
+cp "$repo_root/plugins/opencode/forgectl-demo-loop.md" "$target"
 printf 'installed: %s\n' "$target"
