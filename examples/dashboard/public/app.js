@@ -1,14 +1,10 @@
 /* forgectl plan dashboard — renders entirely from the SSE payload. */
 
 const $ = (id) => document.getElementById(id);
-/* Writing innerHTML destroys and rebuilds the subtree, which drops :hover and
-   restarts CSS transitions. With several workers mutating the plan a patch can
-   land every few seconds, so every write is guarded: if the markup is byte
-   identical, leave the live nodes alone. */
 const setHTML = (el, html) => { if (el.innerHTML !== html) el.innerHTML = html; };
 const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
 
-const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&", "<": "<", ">": ">", '"': """ }[c]));
 const DONE = (s) => s === "Merged" || s === "Wontfix";
 const LABEL = { Merged: "merged", Wontfix: "won't fix", InProgress: "in progress", Specced: "specced", Proposed: "proposed" };
 
@@ -31,42 +27,23 @@ function formatDuration(secs) {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
-/* Agent ids are <64-character node fingerprint>/<agent name>. The fingerprint
-   remains in the payload; the UI only needs enough of it to distinguish nodes. */
 function shortAgentId(id) {
   const value = String(id ?? "");
   return value.replace(/^([0-9a-f]{64})(\/.+)$/i, (_, hash, agent) => `${hash.slice(0, 7)}${agent}`);
 }
 
-/* The state code, and the only thing allowed to pick a colour:
-     done  green   — complete
-     prog  blue    — being worked right now (active unexpired claim)
-     wait  filled  — unblocked and fully specced: an agent can start it today (or reclaim expired claim)
-     queue no colour — correctly waiting its turn behind the DAG. Nothing is
-                       wrong with these and nobody needs to look at them.
-     block orange  — an agent cannot start it, and no amount of upstream
-                     progress will change that. A person has to act.
-
-   `block` is deliberately narrow. Waiting on a dependency is not blocking:
-   the upstream work is on the plan and an agent will do it. What an agent
-   genuinely cannot get past is a feature with no acceptance criteria and no
-   test plan — the loop says "read its criteria and test plan, then implement",
-   and there is nothing to read. Writing them is a spec act, which the plan
-   withholds from agents behind FORGECTL_CAPS=replan. */
+/* State code: done green, prog blue, wait filled, queue no colour, block orange */
 const SPECCED = (f) => (f.criteria?.length ?? 0) > 0 && (f.testPlan?.length ?? 0) > 0;
 
 function stateOf(f, nowSecs = Date.now() / 1000) {
   if (!f) return "queue";
   if (DONE(f.status) || f.archived || f.archivedAt) return "done";
-  const claim = getClaimState(f, nowSecs);
+  const claim = getClaimState(f);
   if (claim.held) return "prog";
   if (!SPECCED(f)) return "block";
   return f.ready ? "wait" : "queue";
 }
 
-/* A group shows the most advanced thing happening inside it, except that
-   unspecced work outranks "queued": someone must write those specs whether or
-   not the group's turn has come. */
 function groupStateOf(d, g, nowSecs = Date.now() / 1000) {
   if (g.n && g.done === g.n) return "done";
   const kids = g.kids.map((k) => d.features[k]).filter(Boolean);
@@ -85,9 +62,6 @@ const TONE = {
   block: { line: "var(--s-block)",     fill: "var(--s-block)", ink: "var(--s-block)" },
 };
 
-/* Hand-authored layout: positions are deliberate, state is not. Any group the
-   plan grows that is missing here is drawn in an overflow row rather than
-   silently dropped. */
 const NODE_W = 152, NODE_H = 44;
 const LAYOUT = {
   "e0-truth":              { x: 20,   y: 70,  label: "E0 Ledger truth" },
@@ -105,6 +79,7 @@ const LAYOUT = {
   "trunk-hygiene":         { x: 536,  y: 320, label: "Trunk hygiene" },
   "fctl-defects":          { x: 708,  y: 320, label: "fctl defects" },
 };
+
 const EDGES = {
   "e0-truth->e2-storage":            "M 172 92 L 188 92",
   "e2-storage->e4-identity":         "M 344 92 L 360 92",
@@ -123,9 +98,7 @@ let filter = "all";
 let filterExplicit = false;
 let dagView = "groups";
 
-/* Open on what someone is actually doing. If nothing is in progress, open on
-   what an agent could start right now. Only fall back to everything when the
-   plan has neither. A filter the reader picks themselves always wins. */
+/* Default filter: prog if something in progress, wait if ready, all otherwise */
 function defaultFilter(d) {
   const active = Object.values(d.features).filter((f) => !f.archived);
   if (active.some((f) => stateOf(f) === "prog")) return "prog";
@@ -142,6 +115,7 @@ const riskCell = (r) =>
 
 const shortName = (g) => LAYOUT[g.id]?.label ?? g.name.split(":")[0].slice(0, 20);
 
+/* ---------- banner ---------- */
 function renderBanner(m) {
   const clean = m.trunkClean;
   setHTML($("banner"), [
@@ -153,12 +127,11 @@ function renderBanner(m) {
   ].map((h) => `<div>${h}</div>`).join(""));
 }
 
+/* ---------- stats ---------- */
 function renderStats(d) {
   const m = d.meta;
   const active = Object.values(d.features).filter((f) => !f.archived);
   const n = (st) => active.filter((f) => stateOf(f) === st).length;
-  // Prefer total counts (including archived) for the hero, matching `fctl show-plan`
-  // which reports 62/92. Fall back to active-only for older payloads.
   const totalDone = m.totalDone ?? (m.featuresDone + (m.featuresArchived ?? 0));
   const totalAll = m.allFeaturesTotal ?? m.featuresTotal;
   const totalMerged = m.totalMerged ?? m.merged;
@@ -176,6 +149,7 @@ function renderStats(d) {
     .join(""));
 }
 
+/* ---------- rail (groups) ---------- */
 function renderRail(d) {
   const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
   const waterfallView = document.getElementById("waterfall-btn")?.getAttribute("aria-pressed") === "true";
@@ -183,10 +157,7 @@ function renderRail(d) {
   if (!showCompleted) {
     groups = groups.filter((g) => !g.archived);
   }
-  if (waterfallView) {
-    groups = topoSortGroups(groups);
-  }
-  
+
   setHTML($("rail"), groups
     .map(
       (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
@@ -200,24 +171,21 @@ function renderRail(d) {
           let styleAttr = "";
           let extraClasses = "";
           if (st === "prog") {
-             let total = 5;
-             let satisfied = 0;
-             if (f.criteria && f.criteria.length > 0) satisfied++;
-             if (f.ci.branchSha && !f.ci.draft) satisfied++;
-             if (!f.ci.behind && f.ci.mergeable) satisfied++;
-             if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
-             if (f.ci.review === "Pass" && f.ci.reviewSha === f.ci.branchSha) satisfied++;
-             
-             let p = (satisfied / total) * 100;
-
-             let isStuck = false;
-             if (f.branchTime) {
-                const age = Date.now() / 1000 - f.branchTime;
-                if (age > 15 * 60) isStuck = true;
-             }
-             if (isStuck) extraClasses += " stuck";
-             
-             styleAttr = ` style="background: linear-gradient(to top, var(--s-prog) ${p}%, var(--s-prog-soft) ${p}%); border-color: var(--s-prog)"`;
+            let total = 5;
+            let satisfied = 0;
+            if (f.criteria && f.criteria.length > 0) satisfied++;
+            if (f.ci.branchSha && !f.ci.draft) satisfied++;
+            if (!f.ci.behind && f.ci.mergeable) satisfied++;
+            if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
+            if (f.ci.review === "Pass" && f.ci.reviewSha === f.ci.branchSha) satisfied++;
+            
+            let p = (satisfied / total) * 100;
+            if (f.branchTime) {
+              const age = Date.now() / 1000 - f.branchTime;
+              if (age > 15 * 60) styleAttr += ' class="stuck"';
+            }
+            
+            styleAttr = ` style="background: linear-gradient(to top, var(--s-prog) ${p}%, var(--s-prog-soft) ${p}%); border-color: var(--s-prog)"`;
           }
           const claimTitle = claim.held
             ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
@@ -233,8 +201,7 @@ function renderRail(d) {
     .join(""));
 }
 
-/* One detail view for every task. It was the "Next up" card; the next task is
-   just the first one you tend to want, not a different kind of thing. */
+/* ---------- detail view ---------- */
 let detailId = null;
 const dlg = () => $("detail");
 
@@ -255,8 +222,6 @@ function paintDetail() {
   const claim = getClaimState(f);
   const st = stateOf(f);
   const g = data.groups.find((x) => x.id === f.group);
-  // Calling a task "next up" while somebody is working it is the same
-  // confusion the activity panel exists to remove.
   const isNext = data.next?.id === f.id && st !== "prog";
   const ci = f.ci;
 
@@ -313,30 +278,21 @@ function paintDetail() {
       ${f.rank !== null && f.rank !== undefined ? cell("Pick order", `#${f.rank + 1}`) : ""}
       ${isNext && data.next.pos ? cell("Position", `${data.next.pos} of ${data.next.posOf} in group`) : ""}
     </div>
-    ${
-      st === "block"
-        ? `<div class="dsec"><h4>Needs a human</h4><div class="note-body">No acceptance criteria and no
-             test plan, so there is nothing for an agent to build against or verify. Writing them is a spec
-             act, which the plan withholds behind <code>FORGECTL_CAPS=replan</code>.</div></div>`
-        : ""
-    }
-    ${
-      claim.expired
-        ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code title="${esc(claim.holder)}">${esc(shortAgentId(claim.holder))}</code>, but its lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
-        : ""
-    }
+    ${st === "block"
+      ? `<div class="dsec"><h4>Needs a human</h4><div class="note-body">No acceptance criteria and no
+           test plan, so there is nothing for an agent to build against or verify. Writing them is a spec
+           act, which the plan withholds behind <code>FORGECTL_CAPS=replan</code>.</div></div>`
+      : ""}
+    ${claim.expired
+      ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code title="${esc(claim.holder)}">${esc(shortAgentId(claim.holder))}</code>, but its lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`
+      : ""}
     <div class="dsec"><h4>Touchpoints</h4><div class="note-body">${codes(f.touch)}</div></div>
     ${list(f.criteria) ? `<div class="dsec"><h4>Acceptance criteria — ${f.criteria.length}</h4><ol>${f.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ol></div>` : ""}
     ${list(f.testPlan) ? `<div class="dsec"><h4>Test plan — ${f.testPlan.length}</h4><ol>${f.testPlan.map((c) => `<li>${esc(c)}</li>`).join("")}</ol></div>` : ""}
-    ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""}`);
+    ${f.handoff ? `<div class="dsec"><h4>Agent handoff</h4><div class="note-body">${esc(f.handoff)}</div></div>` : ""});
 }
 
-/* What is actually happening, which is usually several things at once. forgectl's
-   NEXT names a single pick, and on a plan with several workers running that
-   reads as if one task were up next when five are already underway — so this
-   lists the work in flight, one full-width row each, and falls back to a
-   single next pick only when there genuinely is none. */
-/* The row shape both the in-progress and recently-done sections use. */
+/* ---------- activity ---------- */
 function taskRow(f, label, right) {
   const claim = getClaimState(f);
   const st = stateOf(f);
@@ -350,8 +306,7 @@ function taskRow(f, label, right) {
 }
 
 function renderActivity(d) {
-  const row = (f, label, right) =>
-    taskRow(f, label, right ?? `risk ${f.risk}${f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""} — open detail`);
+  const row = (f, label, right) => taskRow(f, label, right ?? `risk ${f.risk}${f.rank !== null && f.rank !== undefined ? ` · pick #${f.rank + 1}` : ""} — open detail`);
 
   const running = Object.values(d.features)
     .filter((f) => stateOf(f) === "prog")
@@ -360,7 +315,6 @@ function renderActivity(d) {
 
   if (running.length) {
     setText($("act-title"), `In progress · ${running.length}`);
-    // forgectl handing back a task somebody already holds is worth saying plainly.
     const clash = next && stateOf(next) === "prog";
     setHTML($("act-note"), clash
       ? `forgectl select-next returns ${esc(next.id)}, which is already claimed`
@@ -397,11 +351,7 @@ function renderActivity(d) {
   $("activity").style.display = "none";
 }
 
-/* Recently completed work, in the same row shape as what is in progress.
-
-   The window auto-selects the tightest one that has anything in it — 15
-   minutes, then an hour, then a day — so a quiet stretch widens the view
-   instead of showing an empty box. Choosing a window by hand pins it. */
+/* ---------- recently done ---------- */
 const WINDOWS = [
   { s: 900, label: "15 min" },
   { s: 3600, label: "1 hour" },
@@ -470,20 +420,30 @@ function renderRecent(d) {
   );
 }
 
-/* Transitive downstream: every group that cannot start until `id` completes. */
-function downstream(d, id) {
-  const out = new Set();
-  const queue = [id];
-  while (queue.length) {
-    const cur = queue.pop();
-    for (const g of d.groups) {
-      if (g.deps.includes(cur) && !out.has(g.id)) {
-        out.add(g.id);
-        queue.push(g.id);
-      }
+/* ---------- group DAG ---------- */
+function topoSortGroups(groups) {
+  const byId = new Map(groups.map(g => [g.id, g]));
+  const result = [];
+  const visited = new Set();
+  const temp = new Set();
+
+  function visit(g) {
+    if (temp.has(g.id)) return;
+    if (visited.has(g.id)) return;
+    temp.add(g.id);
+    for (const depId of (g.deps || [])) {
+      const dep = byId.get(depId);
+      if (dep) visit(dep);
     }
+    temp.delete(g.id);
+    visited.add(g.id);
+    result.push(g);
   }
-  return [...out].map((gid) => d.groups.find((g) => g.id === gid));
+
+  for (const g of groups) {
+    visit(g);
+  }
+  return result;
 }
 
 function renderGroupDag(d) {
@@ -502,7 +462,6 @@ function renderGroupDag(d) {
       <text x="${x + 11}" y="${y + 35}" font-size="9.5" fill="${t.ink}" opacity=".8">${g.done}/${g.n} · ${word}</text>`;
   };
 
-  // Only draw edges we have a hand-authored route for; report any we don't.
   const wanted = [];
   for (const g of d.groups) for (const dep of g.deps) wanted.push(`${dep}->${g.id}`);
   const drawn = wanted.filter((k) => EDGES[k]);
@@ -535,7 +494,6 @@ function renderGroupDag(d) {
       ${overflow}
     </g>`);
 
-  // Caption: name the real keystone rather than a remembered one.
   const candidates = d.groups
     .filter((g) => g.state !== "done")
     .map((g) => {
@@ -558,17 +516,14 @@ function renderGroupDag(d) {
     (missing.length ? ` <b>Note:</b> ${missing.length} dependency edge(s) have no route in the layout table: ${esc(missing.join(", "))}.` : "");
 }
 
-/* ---------------------------------------------------- feature-level graph */
-
+/* ---------- feature-level DAG ---------- */
 const F_W = 250, F_H = 26, F_COL = 290, F_ROW = 34, F_TOP = 56;
 
-/** Longest-path layering: a feature sits one column right of its deepest
- *  dependency, so every edge points strictly rightward. */
 function layerFeatures(d, nodes) {
   const depth = new Map();
   const visit = (id, seen) => {
     if (depth.has(id)) return depth.get(id);
-    if (seen.has(id)) return 0; // defensive: the plan DAG should be acyclic
+    if (seen.has(id)) return 0;
     seen.add(id);
     const ds = d.features[id].deps.filter((x) => nodes.has(x));
     const v = ds.length ? 1 + Math.max(...ds.map((x) => visit(x, seen))) : 0;
@@ -591,8 +546,6 @@ function renderFeatureDag(d) {
   const cols = [];
   for (let i = 0; i <= maxLayer; i++) cols.push([...nodes].filter((id) => depth.get(id) === i));
 
-  // Column 0 by group, then each later column by the mean row of its deps —
-  // a single barycentre pass, which is enough to keep 22 edges legible.
   const row = new Map();
   cols[0].sort((a, b) => (d.features[a].group ?? "").localeCompare(d.features[b].group ?? "") || a.localeCompare(b));
   cols[0].forEach((id, i) => row.set(id, i));
@@ -659,20 +612,7 @@ function renderFeatureDag(d) {
      can touch them. Arrows point from a dependency to the feature that needs it.`;
 }
 
-function renderDag(d) {
-  if (dagView === "features") renderFeatureDag(d);
-  else {
-    $("dag").style.minWidth = "940px";
-    renderGroupDag(d);
-  }
-}
-
-/* ------------------------------------------------------------------- CI */
-
-/* CI takes the same state code: green passing, orange needs a human, no
-   colour for a branch that has never been run. A verdict recorded against a
-   commit that is no longer the branch head is orange, not green — it is not
-   evidence about the branch as it stands. */
+/* ---------- CI ---------- */
 function ciState(ci) {
   if (!ci.ran) return "queue";
   if (!ci.green || ci.failed > 0) return "block";
@@ -694,7 +634,6 @@ function renderCi(d) {
     `tests <b>${c.passed}</b> passed${c.failed ? ` · <b>${c.failed}</b> failed` : ""} across ${c.suites} suites`,
   ].map((h) => `<div>${h}</div>`).join(""));
 
-  // --- distinct failures ---
   const f = d.ciFailures ?? [];
   if (!f.length) {
     setHTML($("ci-failures"), `<div class="empty"><b>No failures.</b> ${c.runs} recorded run${c.runs === 1 ? "" : "s"},
@@ -713,7 +652,6 @@ function renderCi(d) {
       </tr>`).join("")}</tbody></table></div>`);
   }
 
-  // --- the runs themselves ---
   const jobs = Object.values(d.features).filter((x) => x.ci.ran)
     .sort((a, b) => Number(ciState(a.ci) === "done") - Number(ciState(b.ci) === "done") || a.id.localeCompare(b.id));
   setHTML($("ci-jobs"), jobs.length
@@ -733,6 +671,7 @@ function renderCi(d) {
     : `<tr><td colspan="7" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`);
 }
 
+/* ---------- feature rows ---------- */
 function featureRow(d, id) {
   const f = d.features[id];
   if (!f) return "";
@@ -773,7 +712,7 @@ function topoSortGroups(groups) {
   const result = [];
   const visited = new Set();
   const temp = new Set();
-  
+
   function visit(g) {
     if (temp.has(g.id)) return;
     if (visited.has(g.id)) return;
@@ -786,7 +725,7 @@ function topoSortGroups(groups) {
     visited.add(g.id);
     result.push(g);
   }
-  
+
   for (const g of groups) {
     visit(g);
   }
@@ -796,12 +735,12 @@ function topoSortGroups(groups) {
 function renderGroups(d) {
   const showCompleted = document.getElementById("show-completed-btn")?.getAttribute("aria-pressed") === "true";
   const waterfallView = document.getElementById("waterfall-btn")?.getAttribute("aria-pressed") === "true";
-  
+
   let groups = d.groups;
   if (!showCompleted) {
     groups = groups.filter((g) => !g.archived);
   }
-  
+
   const depths = new Map();
   if (waterfallView) {
     groups = topoSortGroups(groups);
@@ -815,7 +754,7 @@ function renderGroups(d) {
       depths.set(g.id, maxDep + 1);
     }
   }
-  
+
   setHTML($("groups"), groups
     .map((g) => {
       const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
@@ -842,6 +781,7 @@ function renderGroups(d) {
     .join(""));
 }
 
+/* ---------- helpers ---------- */
 const TESTS = {
   all: () => true,
   done: (r) => r.dataset.state === "done",
@@ -881,8 +821,7 @@ function applyFilter() {
   });
 }
 
-/* --------------------------------------------------------------- rendering */
-
+/* ---------- rendering ---------- */
 function render(next) {
   prev = data;
   data = next;
@@ -903,10 +842,7 @@ function render(next) {
   setText($("foot-right"), `live from forgectl export · forgectl ${data.meta.version} (${data.meta.commit})`);
 }
 
-/* ------------------------------------------------------------ interaction */
-
-/* Anything that names a task opens the detail view: feature rows, CI job rows
-   and the next-up pointer. */
+/* ---------- interaction ---------- */
 function wireOpeners(root) {
   root.addEventListener("click", (e) => {
     const el = e.target.closest("[data-open], .frow");
@@ -929,7 +865,6 @@ wireOpeners($("recent-list"));
 
 $("detail-close").addEventListener("click", closeDetail);
 dlg().addEventListener("close", () => { detailId = null; });
-// Clicking the backdrop lands on the dialog element itself, not its content.
 dlg().addEventListener("click", (e) => { if (e.target === dlg()) closeDetail(); });
 
 $("recent-toggle").addEventListener("click", (e) => {
@@ -964,8 +899,7 @@ $("filters").addEventListener("click", (e) => {
   applyFilter();
 });
 
-/* ---------------------------------------------------------------- streaming */
-
+/* ---------- streaming ---------- */
 function setLive(state, text) {
   $("live").dataset.state = state;
   setText($("live-text"), text);
@@ -984,14 +918,12 @@ setInterval(() => {
   if (data) renderRecent(data);
 }, 1000);
 
-/* Some proxies (Cloudflare quick tunnels among them) buffer text/event-stream
-   and never flush the body. Rather than sit on a dead stream, give SSE a
-   deadline: if no frame lands, fall back to polling the same snapshot. */
 const SSE_DEADLINE_MS = 10_000;
 let mode = "sse";
 let gotFrame = false;
 let pollTimer = null;
 
+/* Start polling fallback if SSE goes dead */
 function startPolling(why) {
   if (mode === "poll") return;
   mode = "poll";
@@ -1015,8 +947,7 @@ function startPolling(why) {
   pollTimer = setInterval(tick, data?.meta?.pollMs ?? 5000);
 }
 
-/* Hydrate from the island the server embedded, so the first paint is the real
-   plan rather than an empty shell. */
+/* Hydrate from the island the server embedded */
 let bootstrapAt = 0;
 try {
   const island = $("plan-bootstrap")?.textContent?.trim();
@@ -1031,8 +962,7 @@ try {
   console.warn("bootstrap island unusable, waiting for the stream", err);
 }
 
-/* Merge a patch onto the current snapshot immutably, so `prev` stays intact
-   for the status-change diff that drives the row flash. */
+/* Apply a patch immutably so prev stays intact for the status-change diff */
 function applyPatch(p) {
   const merged = {
     generatedAt: p.generatedAt,
@@ -1048,8 +978,7 @@ function applyPatch(p) {
   return merged;
 }
 
-// Tell the server which version the island gave us, so it can open with a
-// patch — or nothing at all — instead of resending the whole plan.
+// Tell the server which version the island gave us, so it can open with a patch
 const es = new EventSource(`/events${bootstrapAt ? `?since=${bootstrapAt}` : ""}`);
 es.addEventListener("plan", (e) => {
   gotFrame = true;
@@ -1066,12 +995,11 @@ es.addEventListener("patch", (e) => {
   const p = JSON.parse(e.data);
   $("errbar").classList.remove("on");
   setLive("up", "live · just now");
-  if (!data) return; // nothing to merge onto; the stream will resend in full
+  if (!data) return;
   lastPush = Date.now();
   render(applyPatch(p));
 });
 
-// Already current — the island was up to date, so there was nothing to send.
 es.addEventListener("synced", () => {
   gotFrame = true;
   setLive("up", "live · just now");
