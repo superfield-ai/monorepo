@@ -158,47 +158,63 @@ function renderRail(d) {
     groups = groups.filter((g) => !g.archived);
   }
 
-  setHTML($("rail"), groups
-    .map(
-      (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
-      <div class="ticks">${g.kids
-        .map((k) => {
-          const f = d.features[k];
-          if (!f) return "";
-          const claim = getClaimState(f);
-          const st = stateOf(f);
-          
-          let styleAttr = "";
-          let extraClasses = "";
-          if (st === "prog") {
-            let total = 5;
-            let satisfied = 0;
-            if (f.criteria && f.criteria.length > 0) satisfied++;
-            if (f.ci.branchSha && !f.ci.draft) satisfied++;
-            if (!f.ci.behind && f.ci.mergeable) satisfied++;
-            if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
-            if (f.ci.review === "Pass" && f.ci.reviewSha === f.ci.branchSha) satisfied++;
-            
-            let p = (satisfied / total) * 100;
-            if (f.branchTime) {
-              const age = Date.now() / 1000 - f.branchTime;
-              if (age > 15 * 60) styleAttr += ' class="stuck"';
-            }
-            
-            styleAttr = ` style="background: linear-gradient(to top, var(--s-prog) ${p}%, var(--s-prog-soft) ${p}%); border-color: var(--s-prog)"`;
-          }
-          const claimTitle = claim.held
-            ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
-            : claim.expired
-              ? ` · claim by ${shortAgentId(claim.holder)} expired (reclaimable)`
-              : "";
-          return `<button class="tick st-${st}${f.status === "Wontfix" ? " wontfix" : ""}${extraClasses}" data-open="${esc(k)}"${styleAttr}
-            title="${esc(k)} — ${LABEL[f.status] || f.status}${claimTitle} — open detail"></button>`;
-        })
-        .join("")}</div>
-      <div class="cl">${esc(shortName(g))}</div></div>`,
-    )
-    .join(""));
+  // Features with no group live nowhere in the placed clusters; give them an
+  // overflow cluster of their own so claimed work is visible in the ledger.
+  const ungrouped = Object.values(d.features)
+    .filter((f) => !f.group && !f.archived)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (ungrouped.length) {
+    groups = [...groups, {
+      id: "unassigned",
+      name: "unassigned",
+      goal: "",
+      deps: [],
+      blockedBy: [],
+      kids: ungrouped.map((f) => f.id),
+      n: ungrouped.length,
+      done: ungrouped.filter((f) => DONE(f.status)).length,
+    }];
+  }
+
+  const tick = (k) => {
+    const f = d.features[k];
+    if (!f) return "";
+    const claim = getClaimState(f);
+    const st = stateOf(f);
+
+    let styleAttr = "";
+    let extraClasses = "";
+    if (st === "prog") {
+      let total = 5;
+      let satisfied = 0;
+      if (f.criteria && f.criteria.length > 0) satisfied++;
+      if (f.ci.branchSha && !f.ci.draft) satisfied++;
+      if (!f.ci.behind && f.ci.mergeable) satisfied++;
+      if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
+      if (f.ci.review === "Pass" && f.ci.reviewSha === f.ci.branchSha) satisfied++;
+
+      let p = (satisfied / total) * 100;
+      if (f.branchTime) {
+        const age = Date.now() / 1000 - f.branchTime;
+        if (age > 15 * 60) extraClasses += " stuck";
+      }
+
+      styleAttr = ` style="background: linear-gradient(to top, var(--s-prog) ${p}%, var(--s-prog-soft) ${p}%); border-color: var(--s-prog)"`;
+    }
+    const claimTitle = claim.held
+      ? ` · held by ${shortAgentId(claim.holder)} (${formatDuration(claim.secsRemaining)} left)`
+      : claim.expired
+        ? ` · claim by ${shortAgentId(claim.holder)} expired (reclaimable)`
+        : "";
+    return `<button class="tick st-${st}${f.status === "Wontfix" ? " wontfix" : ""}${extraClasses}" data-open="${esc(k)}"${styleAttr}
+      title="${esc(k)} — ${LABEL[f.status] || f.status}${claimTitle} — open detail"></button>`;
+  };
+
+  const cluster = (g) => `<div class="cluster" title="${esc(g.name)} — ${g.done}/${g.n} done">
+      <div class="ticks">${g.kids.map(tick).join("")}</div>
+      <div class="cl">${esc(shortName(g))}</div></div>`;
+
+  setHTML($("rail"), groups.map(cluster).join(""));
 }
 
 /* ---------- detail view ---------- */
@@ -764,6 +780,24 @@ function renderGroups(d) {
     groups = groups.filter((g) => !g.archived);
   }
 
+  // Same overflow card as the rail cluster: features with no group get their
+  // own card so they show up in the groups view (and survive applyFilter).
+  const ungrouped = Object.values(d.features)
+    .filter((f) => !f.group && !f.archived)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (ungrouped.length) {
+    groups = [...groups, {
+      id: "unassigned",
+      name: "unassigned",
+      goal: "",
+      deps: [],
+      blockedBy: [],
+      kids: ungrouped.map((f) => f.id),
+      n: ungrouped.length,
+      done: ungrouped.filter((f) => DONE(f.status)).length,
+    }];
+  }
+
   const depths = new Map();
   if (waterfallView) {
     groups = topoSortGroups(groups);
@@ -778,17 +812,16 @@ function renderGroups(d) {
     }
   }
 
-  setHTML($("groups"), groups
-    .map((g) => {
-      const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
-      const depthStyle = waterfallView ? ` style="margin-left: ${depths.get(g.id) * 32}px; border-left-width: 4px; border-left-color: var(--s-prog);"` : "";
-      const gst = groupStateOf(d, g);
-      const gword = { done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs specs" }[gst];
-      const names = g.blockedBy.map((b) => shortName(d.groups.find((x) => x.id === b) ?? { id: b, name: b }));
-      const blocked = g.blockedBy.length
-        ? `<div class="blockline">blocked by ${esc(names.join(", "))} — ${g.n} features unreachable</div>`
-        : "";
-      return `<div class="grp"${depthStyle}>
+  const groupCard = (g) => {
+    const pct = g.n ? Math.round((g.done / g.n) * 100) : 0;
+    const depthStyle = waterfallView ? ` style="margin-left: ${depths.get(g.id) * 32}px; border-left-width: 4px; border-left-color: var(--s-prog);"` : "";
+    const gst = groupStateOf(d, g);
+    const gword = { done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs specs" }[gst];
+    const names = g.blockedBy.map((b) => shortName(d.groups.find((x) => x.id === b) ?? { id: b, name: b }));
+    const blocked = g.blockedBy.length
+      ? `<div class="blockline">blocked by ${esc(names.join(", "))} — ${g.n} features unreachable</div>`
+      : "";
+    return `<div class="grp"${depthStyle}>
       <div class="grp-head">
         <h3>${esc(g.name)}</h3>
         <span class="grp-id">${esc(g.id)}</span>
@@ -800,8 +833,9 @@ function renderGroups(d) {
       ${blocked}
       <div>${g.kids.map((k) => featureRow(d, k)).join("")}</div>
     </div>`;
-    })
-    .join(""));
+  };
+
+  setHTML($("groups"), groups.map(groupCard).join(""));
 }
 
 /* ---------- helpers ---------- */
