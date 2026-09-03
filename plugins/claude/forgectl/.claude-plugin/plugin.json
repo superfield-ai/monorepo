@@ -1,7 +1,7 @@
 {
   "name": "forgectl",
   "displayName": "forgectl",
-  "version": "0.33.11",
+  "version": "0.33.12",
   "description": "Local-first task planning for forgectl-managed repos: a skill that uses forgectl as the source of truth, plus status/next/add/spec/replan/capture/done/backup commands, and a Stop hook that refuses to end a session with work the loop will not pick up \u2014 stranded in the trunk working tree, or committed in a feature worktree no live claim covers. Private plugin \u2014 only discoverable through this repo's own local marketplace, not published anywhere public.",
   "skills": "./skills/",
   "commands": [
