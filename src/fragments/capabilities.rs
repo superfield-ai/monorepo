@@ -216,6 +216,9 @@ capability_families! {
     Some(Capability::Plan) => [
         AddFeature,
         AddGroup,
+        SetGroupName,
+        SetGroupGoal,
+        SetGroupCompletion,
         GroupAddFeature,
         GroupAddChild,
         AdhocStart,

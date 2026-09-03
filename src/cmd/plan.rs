@@ -42,10 +42,35 @@ fn show_plan_feature_json(
     exported
 }
 
+/// Parse and validate a group's completion rule from `--completion`/
+/// `--n-of-m`, the one place this logic lives so `add-group` and
+/// `set-group-completion` cannot drift apart on what counts as valid.
+///
+/// `--n-of-m 0` is refused rather than accepted as `NOfM(0)`: that variant
+/// would read every group as complete before any child finishes, which is
+/// never what naming a threshold means.
+fn parse_completion_rule(completion: &str, n_of_m: Option<u32>) -> Result<CompletionRule, String> {
+    match n_of_m {
+        Some(0) => Err("--n-of-m must be at least 1".to_string()),
+        Some(n) => Ok(CompletionRule::NOfM(n)),
+        None => match completion {
+            "all" => Ok(CompletionRule::AllChildrenDone),
+            "any" => Ok(CompletionRule::AnyChildDone),
+            other => Err(format!(
+                "Unknown --completion '{}' (expected 'all' or 'any')",
+                other
+            )),
+        },
+    }
+}
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
         Commands::AddGroup { .. }
+            | Commands::SetGroupName { .. }
+            | Commands::SetGroupGoal { .. }
+            | Commands::SetGroupCompletion { .. }
             | Commands::GroupAddFeature { .. }
             | Commands::GroupRemoveFeature { .. }
             | Commands::GroupAddChild { .. }
@@ -87,16 +112,12 @@ pub(super) fn execute(
                 println!("{}", why);
                 return CommandOutcome::refused();
             }
-            let rule = match n_of_m {
-                Some(n) => CompletionRule::NOfM(n),
-                None => match completion.as_str() {
-                    "all" => CompletionRule::AllChildrenDone,
-                    "any" => CompletionRule::AnyChildDone,
-                    other => {
-                        println!("Unknown --completion '{}' (expected 'all' or 'any')", other);
-                        return CommandOutcome::refused();
-                    }
-                },
+            let rule = match parse_completion_rule(&completion, n_of_m) {
+                Ok(rule) => rule,
+                Err(why) => {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
             };
             db.add_group(Group {
                 id: id.clone(),
@@ -112,6 +133,58 @@ pub(super) fn execute(
                 scout_feature_id: None,
             });
             println!("Added group {}", id);
+            CommandOutcome::changed()
+        }
+
+        Commands::SetGroupName { id, name } => match db.get_group_mut(&id) {
+            Some(g) => {
+                g.name = name;
+                println!("Updated name for {}", id);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Group {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetGroupGoal { id, goal } => match db.get_group_mut(&id) {
+            Some(g) => {
+                g.goal = goal;
+                println!("Updated goal for {}", id);
+                CommandOutcome::changed()
+            }
+            None => {
+                println!("Group {} not found", id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetGroupCompletion {
+            id,
+            completion,
+            n_of_m,
+        } => {
+            // Checked first, same reason `set-problem` checks the id before
+            // the text it is handed: when both the id and the rule are
+            // wrong, naming the id is what saves the operator a second
+            // failed attempt.
+            if !db.groups.contains_key(&id) {
+                println!("Group {} not found", id);
+                return CommandOutcome::refused();
+            }
+            let rule = match parse_completion_rule(&completion, n_of_m) {
+                Ok(rule) => rule,
+                Err(why) => {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
+            };
+            let g = db
+                .get_group_mut(&id)
+                .expect("the group was found a few lines above");
+            g.completion = rule;
+            println!("Updated completion rule for {}", id);
             CommandOutcome::changed()
         }
 
