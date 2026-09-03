@@ -383,6 +383,16 @@ pub struct FlowStep {
     pub timeout_minutes: Option<u64>,
     #[serde(default)]
     pub container: Option<String>,
+    /// `capabilities:` — container capabilities this step is asking for
+    /// beyond the default confined sandbox, e.g. `network`. A *request*,
+    /// never a grant by itself: see `crate::container_capability`'s module
+    /// doc for the trust boundary and `forge_ci::exec::RunExecutor` for where
+    /// a request is checked against the operator's grants before it changes
+    /// anything the container gets. Empty is every step written before this
+    /// field existed, and means exactly what it always has: the default
+    /// confined sandbox, unchanged.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl Default for FlowStep {
@@ -403,6 +413,7 @@ impl Default for FlowStep {
             shell: None,
             timeout_minutes: None,
             container: None,
+            capabilities: Vec::new(),
         }
     }
 }

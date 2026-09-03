@@ -176,7 +176,16 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         let forge_flow::StepContext { db, db_path, exec_id, root_exec_id, step_number } = context;
         if step.kind() == forge_core::StepKind::Run {
             println!("\n=== [{}] step {}: {} (run) ===", exec_id, step_number, step.id);
-            let outcome = RunExecutor.execute(&StepRequest::new(step).in_dir(self.cfg.cwd.as_deref()))
+            // The operator's node-local grants (`~/.config/forgectl/config.yaml`,
+            // never `.forgectl.yaml` or an env var) — see
+            // `forge_core::container_capability`. A step declaring no
+            // `capabilities:` is unaffected whether or not any grant exists.
+            let capability_grants = db.config().capability_grants.value.clone();
+            let outcome = RunExecutor.execute(
+                &StepRequest::new(step)
+                    .in_dir(self.cfg.cwd.as_deref())
+                    .with_capability_grants(&capability_grants),
+            )
                 .map_err(RunError::Other)?;
             let reply = serde_json::to_string(&outcome.value).map_err(|e| RunError::Other(format!(
                 "[{}] step {}: its outcome would not serialise: {}", exec_id, step.id, e

@@ -3,6 +3,7 @@ pub mod ci_queue;
 pub mod claim_ack;
 mod conditions;
 pub mod config;
+pub mod container_capability;
 mod dag;
 mod db;
 pub mod exit;
@@ -16,6 +17,7 @@ pub mod step;
 mod types;
 
 pub use conditions::*;
+pub use container_capability::{CapabilityGrant, ContainerCapability, Granted};
 pub use dag::*;
 pub use db::*;
 pub use model::*;

@@ -39,6 +39,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use forge_core::container_capability::{self, CapabilityGrant, Granted};
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
 use forge_core::{FlowStep, StepConclusion, StepKind, StepOutcome};
@@ -671,7 +672,13 @@ impl StepExecutor for RunExecutor {
             ..SandboxConfig::default()
         });
         Ok(self
-            .run_full(request.step, request.dir, sandbox.as_ref())
+            .run_full_env_with_grants(
+                request.step,
+                request.dir,
+                sandbox.as_ref(),
+                &[],
+                request.capability_grants,
+            )
             .outcome())
     }
 }
@@ -685,6 +692,11 @@ impl RunExecutor {
     /// into its log. Both go through here so there is one place a run step is
     /// executed. `sandbox` is [`run_commands`]'s parameter of the same name,
     /// unchanged.
+    ///
+    /// Carries no capability grants — a step declaring `capabilities:` run
+    /// through this entry point is refused (see [`Self::run_full_env`]'s doc
+    /// comment); callers that hold an operator's grants use
+    /// [`Self::run_full_env_with_grants`] instead.
     pub fn run_full(
         &self,
         step: &FlowStep,
@@ -696,6 +708,14 @@ impl RunExecutor {
 
     /// [`run_full`](Self::run_full), plus extra environment variables set on
     /// the command — see [`run_commands_env`].
+    ///
+    /// No capability grants reach a step through this signature — it exists
+    /// so the many callers (mostly tests) that predate `capabilities:` keep
+    /// compiling unchanged, which is safe precisely because none of them ever
+    /// sets `step.capabilities`: [`container_capability::resolve`] against an
+    /// empty request list always succeeds with nothing granted, so this is
+    /// [`Self::run_full_env_with_grants`] with an empty grant list, not a
+    /// second code path.
     pub fn run_full_env(
         &self,
         step: &FlowStep,
@@ -703,6 +723,33 @@ impl RunExecutor {
         sandbox: Option<&SandboxConfig>,
         extra_env: &[(String, String)],
     ) -> RunOutput {
+        self.run_full_env_with_grants(step, dir, sandbox, extra_env, &[])
+    }
+
+    /// [`run_full_env`](Self::run_full_env), checking `step.capabilities`
+    /// against `capability_grants` before anything is spawned.
+    ///
+    /// This is the one place — for both `forgectl ci-exec` and workctl's flow
+    /// engine, which both fall through to this function — that a step's
+    /// capability *request* becomes (or does not become) something the
+    /// container actually gets; see `forge_core::container_capability`'s
+    /// module doc for the trust boundary. A request refused here never
+    /// reaches [`run_commands_env`] at all: no container is spawned, so
+    /// `--network=none` (or whatever the harness would otherwise have set) is
+    /// never even at risk of being bypassed by a command that ran anyway.
+    pub fn run_full_env_with_grants(
+        &self,
+        step: &FlowStep,
+        dir: Option<&Path>,
+        sandbox: Option<&SandboxConfig>,
+        extra_env: &[(String, String)],
+        capability_grants: &[CapabilityGrant],
+    ) -> RunOutput {
+        let granted =
+            match container_capability::resolve(&step.id, &step.capabilities, capability_grants) {
+                Ok(granted) => granted,
+                Err(reason) => return capability_refusal(reason),
+            };
         let mut env: Vec<(String, String)> = step
             .env
             .iter()
@@ -721,7 +768,23 @@ impl RunExecutor {
         // A step-level `container:` is the more specific declaration, so it
         // deliberately overrides the workflow/CI image instead of vanishing
         // whenever the project configured a default sandbox.
-        let step_sandbox = sandbox_for_step(step, sandbox);
+        let step_sandbox = sandbox_for_step(step, sandbox, &granted);
+        if !step.capabilities.is_empty() && step_sandbox.is_none() {
+            // A capability is a property of a *container* this step runs in;
+            // declaring one on a step that ends up unconfined (no `container:`
+            // on the step, and no image passed in by the caller) has nothing
+            // to grant it in. Refusing beats silently running unconfined with
+            // the request simply never checked, which is exactly the "silent
+            // fallback" the capability model exists to rule out.
+            return capability_refusal(format!(
+                "step '{}' declares capabilities [{}], but nothing confines it: add \
+                 `container: <image>` to the step, or run it where a CI/sandbox image is \
+                 already configured. A capability without a container has nothing to grant \
+                 it in.",
+                step.id,
+                step.capabilities.join(", ")
+            ));
+        }
         run_commands_env(
             &commands,
             working_dir.as_deref().or(dir),
@@ -731,14 +794,49 @@ impl RunExecutor {
     }
 }
 
-fn sandbox_for_step(step: &FlowStep, sandbox: Option<&SandboxConfig>) -> Option<SandboxConfig> {
-    step.container
+/// A step refused before anything was spawned — no commands run, so the cost
+/// fields are the same "never started" shape [`run_commands_env`] already
+/// uses for its own "run step has no commands" early exit.
+fn capability_refusal(reason: String) -> RunOutput {
+    RunOutput {
+        success: false,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: reason,
+        duration_secs: 0,
+        cost: RunCost::default(),
+        failed_command: None,
+    }
+}
+
+/// `granted`'s capabilities, applied on top of whichever `SandboxConfig` the
+/// step would otherwise run in. `network()` is the only one wired up today
+/// (`flow-ci-container-capabilities`): granting it moves the container off
+/// the harness's deny-by-default `--network=none` onto `bridge`, the same
+/// value `workctl sandbox set --network bridge` already uses for the agent
+/// sandbox — one vocabulary for "this container may reach the network,"
+/// whichever caller is asking for it.
+fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> SandboxConfig {
+    if granted.network() {
+        cfg.network = "bridge".to_string();
+    }
+    cfg
+}
+
+fn sandbox_for_step(
+    step: &FlowStep,
+    sandbox: Option<&SandboxConfig>,
+    granted: &Granted,
+) -> Option<SandboxConfig> {
+    let cfg = step
+        .container
         .as_ref()
         .map(|image| SandboxConfig {
             image: image.clone(),
             ..SandboxConfig::default()
         })
-        .or_else(|| sandbox.cloned())
+        .or_else(|| sandbox.cloned());
+    cfg.map(|cfg| apply_granted_capabilities(cfg, granted))
 }
 
 fn command_for_step(step: &FlowStep, command: &str) -> String {
@@ -784,6 +882,7 @@ pub fn ci_command_flow(command: &str) -> forge_flow::Flow {
             shell: None,
             timeout_minutes: None,
             container: None,
+            capabilities: Vec::new(),
         }],
         vendor: None,
         triggers: Vec::new(),
@@ -875,6 +974,11 @@ pub struct CiExec<'a> {
     pub workflow_hash: &'a str,
     pub step: &'a FlowStep,
     pub image: Option<&'a str>,
+    /// The operator's capability grants for this node — read off
+    /// `Config::capability_grants` by every caller that has a `Config`
+    /// (`ci-exec`'s own CLI arm, `forgectl ci-worker`); empty for a caller
+    /// that has none. See `forge_core::container_capability`.
+    pub capability_grants: &'a [CapabilityGrant],
     pub log_root: &'a Path,
     pub work_root: &'a Path,
     pub slot_dir: &'a Path,
@@ -965,6 +1069,19 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         ..SandboxConfig::default()
     };
 
+    // Same reasoning again, one guard later: a step whose declared
+    // `capabilities:` this node will not grant is refused here, before a
+    // slot or a worktree exists — [`RunExecutor::run_full_env_with_grants`]
+    // enforces the same check again (it is the shared function every caller
+    // of a run step goes through, including one with no early-refusal stage
+    // of its own), so this is a cost optimisation for `ci-exec` specifically,
+    // not the only place the rule is enforced.
+    container_capability::resolve(
+        &request.step.id,
+        &request.step.capabilities,
+        request.capability_grants,
+    )?;
+
     let repo = request
         .repo
         .to_str()
@@ -1024,7 +1141,13 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             Err(why) => (None, Some(format!("log unwritten: {}", why))),
         };
 
-    let output = executor.run_full(request.step, Some(&worktree), Some(&sandbox));
+    let output = executor.run_full_env_with_grants(
+        request.step,
+        Some(&worktree),
+        Some(&sandbox),
+        &[],
+        request.capability_grants,
+    );
     let ended = now_secs();
 
     let mut log_note = log_note;
@@ -1186,674 +1309,5 @@ fn remove_worktree(repo: &str, path: &Path) -> (bool, Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use forge_core::FlowExpect;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "forge-ci-exec-{}-{}-{:?}",
-            name,
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn run_step(id: &str, commands: &[&str]) -> FlowStep {
-        FlowStep {
-            id: id.to_string(),
-            prompt: String::new(),
-            expect: FlowExpect::Json,
-            branches: Vec::new(),
-            default: None,
-            output: None,
-            if_condition: None,
-            run: commands.iter().map(|c| c.to_string()).collect(),
-            needs: Vec::new(),
-            runs_on: Vec::new(),
-            ..Default::default()
-        }
-    }
-
-    fn prompt_step(id: &str) -> FlowStep {
-        FlowStep {
-            id: id.to_string(),
-            prompt: "what broke?".to_string(),
-            expect: FlowExpect::Text,
-            branches: Vec::new(),
-            default: None,
-            output: None,
-            if_condition: None,
-            run: Vec::new(),
-            needs: Vec::new(),
-            runs_on: Vec::new(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn actions_run_options_reach_the_command_executor() {
-        let root = scratch("actions-run-options");
-        let child = root.join("child");
-        std::fs::create_dir_all(&child).unwrap();
-        let mut step = run_step("options", &["printf '%s:%s' \"$MARK\" \"$0\""]);
-        step.env.insert("MARK".to_string(), "present".to_string());
-        step.working_directory = Some("child".to_string());
-        step.shell = Some("bash".to_string());
-        let output = RunExecutor.run_full(&step, Some(&root), None);
-        assert!(output.success, "{}", output.stderr);
-        assert_eq!(output.stdout, "present:bash");
-        assert!(command_for_step(
-            &FlowStep {
-                timeout_minutes: Some(2),
-                ..step
-            },
-            "true"
-        )
-        .starts_with("timeout 120s bash -c"));
-    }
-
-    #[test]
-    fn a_step_container_overrides_the_configured_ci_image() {
-        let mut step = run_step("container", &["true"]);
-        step.container = Some("step-image:1".to_string());
-        let configured = SandboxConfig {
-            image: "project-image:1".to_string(),
-            ..SandboxConfig::default()
-        };
-        assert_eq!(
-            sandbox_for_step(&step, Some(&configured)).unwrap().image,
-            "step-image:1"
-        );
-    }
-
-    /// A one-commit repository, so the worktree tests have a sha to check out.
-    struct Repo {
-        dir: PathBuf,
-    }
-
-    impl Repo {
-        fn new(name: &str) -> Repo {
-            let dir = scratch(name).join("repo");
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.to_str().unwrap();
-            for args in [
-                vec!["init", "-q", "."],
-                vec!["config", "user.email", "t@example.invalid"],
-                vec!["config", "user.name", "t"],
-            ] {
-                let r = forge_git::run_in("git", &args, Some(path));
-                assert!(r.exit_ok, "git {:?} failed: {}", args, r.stderr);
-            }
-            std::fs::write(dir.join("marker.txt"), "in the tree\n").unwrap();
-            for args in [vec!["add", "-A"], vec!["commit", "-qm", "init"]] {
-                let r = forge_git::run_in("git", &args, Some(path));
-                assert!(r.exit_ok, "git {:?} failed: {}", args, r.stderr);
-            }
-            Repo { dir }
-        }
-
-        fn head(&self) -> String {
-            forge_git::run_in(
-                "git",
-                &["rev-parse", "HEAD"],
-                Some(self.dir.to_str().unwrap()),
-            )
-            .stdout
-            .trim()
-            .to_string()
-        }
-
-        fn scratch_root(&self) -> PathBuf {
-            self.dir.parent().unwrap().to_path_buf()
-        }
-    }
-
-    impl Drop for Repo {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.scratch_root());
-        }
-    }
-
-    // --- the outcome a run step produces ---
-
-    /// Test-plan item 1: the outcome carries the exit code, whether it
-    /// succeeded, and the captured output within the existing bound.
-    ///
-    /// Two phases so the bound is proved rather than assumed: the whole of
-    /// what the command printed is on the `RunOutput`, and only the outcome
-    /// object — the copy that travels into a later prompt — is cut.
-    #[test]
-    fn a_run_outcome_carries_exit_code_success_and_bounded_output() {
-        let ok = run_commands(&["echo hello".to_string()], None, None);
-        assert!(ok.success);
-        assert_eq!(ok.exit_code, Some(0));
-        assert!(ok.stdout.contains("hello"), "{:?}", ok.stdout);
-        assert_eq!(ok.value()["success"], serde_json::json!(true));
-        assert_eq!(ok.value()["exit_code"], serde_json::json!(0));
-
-        let bad = run_commands(&["exit 3".to_string()], None, None);
-        assert!(!bad.success);
-        assert_eq!(bad.exit_code, Some(3));
-        assert_eq!(bad.value()["exit_code"], serde_json::json!(3));
-        assert_eq!(bad.value()["success"], serde_json::json!(false));
-
-        let big = run_commands(
-            &[format!("printf 'x%.0s' $(seq 1 {})", RUN_OUTPUT_LIMIT * 2)],
-            None,
-            None,
-        );
-        assert!(big.success, "{:?}", big.stderr);
-        assert_eq!(
-            big.stdout.chars().count(),
-            RUN_OUTPUT_LIMIT * 2,
-            "the capture itself is not what the outcome bound cuts"
-        );
-        assert_eq!(
-            big.value()["stdout"].as_str().unwrap().chars().count(),
-            RUN_OUTPUT_LIMIT,
-            "the outcome object is bounded, because it travels into a prompt"
-        );
-    }
-
-    /// Sequential and fail-fast, which is the whole of what a `run:` list
-    /// promises. The marker files are how the test can tell "did not run" from
-    /// "ran and printed nothing".
-    #[test]
-    fn commands_run_in_order_and_stop_at_the_first_failure() {
-        let dir = scratch("fail-fast");
-        let output = run_commands(
-            &[
-                "touch one".to_string(),
-                "exit 7".to_string(),
-                "touch three".to_string(),
-            ],
-            Some(&dir),
-            None,
-        );
-        assert!(!output.success);
-        assert_eq!(output.exit_code, Some(7));
-        assert_eq!(output.failed_command.as_deref(), Some("exit 7"));
-        assert!(dir.join("one").exists(), "the first command runs");
-        assert!(
-            !dir.join("three").exists(),
-            "nothing after the failure runs"
-        );
-
-        // And with nothing failing, every command runs, in order.
-        let output = run_commands(
-            &[
-                "echo first > order".to_string(),
-                "echo second >> order".to_string(),
-            ],
-            Some(&dir),
-            None,
-        );
-        assert!(output.success, "{:?}", output.stderr);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("order")).unwrap(),
-            "first\nsecond\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unconfined_cost_records_wall_and_worktree_but_not_container_metrics() {
-        let dir = scratch("unconfined-cost");
-        let output = run_commands(
-            &["dd if=/dev/zero of=left.bin bs=4096 count=1 2>/dev/null".to_string()],
-            Some(&dir),
-            None,
-        );
-        assert!(output.success, "{}", output.stderr);
-        assert!(output.cost.wall_time_ms.is_some());
-        assert!(output
-            .cost
-            .worktree_disk_bytes
-            .is_some_and(|bytes| bytes > 0));
-        assert_eq!(output.cost.disk_bytes, output.cost.worktree_disk_bytes);
-        assert_eq!(output.cost.cpu_time_usec, None);
-        assert_eq!(output.cost.average_cpu_millicores, None);
-        assert_eq!(output.cost.peak_memory_bytes, None);
-        assert_eq!(output.cost.container_disk_bytes, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn omitted_run_directory_uses_the_current_worktree_for_disk_accounting() {
-        assert_eq!(
-            effective_workdir(None),
-            std::env::current_dir().ok(),
-            "execution and both disk snapshots must resolve the same fallback"
-        );
-    }
-
-    #[test]
-    fn a_missing_cgroup_field_is_unknown_and_never_zero() {
-        let dir = scratch("missing-cgroup");
-        let report = dir.join("report");
-        std::fs::write(&report, "cpu_usage_usec=250\npeak_memory_bytes=\n").unwrap();
-        let cost = read_container_cost(&report);
-        assert_eq!(cost.cpu_time_usec, Some(250));
-        assert_eq!(cost.peak_memory_bytes, None);
-        assert_eq!(cost.disk_bytes, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `run_commands_env`'s whole reason to exist, at the unconfined
-    /// (`sandbox: None`) path: a variable named here reaches the command,
-    /// and `run_commands` (its zero-extra-env wrapper) does not leak it in
-    /// when nobody asked for it.
-    #[test]
-    fn run_commands_env_forwards_a_variable_to_the_command() {
-        const TEST_ENV: &str = "FORGECTL_TEST_EXTRA_ENV_7F0A";
-        let with = run_commands_env(
-            &[format!("echo -n \"${TEST_ENV}\"")],
-            None,
-            None,
-            &[(TEST_ENV.to_string(), "/tmp/report.json".to_string())],
-        );
-        assert!(with.success);
-        assert_eq!(with.stdout, "/tmp/report.json");
-
-        let without = run_commands(&[format!("echo -n \"${TEST_ENV}\"")], None, None);
-        assert!(without.success);
-        assert_eq!(without.stdout, "");
-    }
-
-    /// The confined half of the same guarantee, against real Docker: a
-    /// container gets none of the caller's environment except what is
-    /// explicitly named (`ci-runs-unconfined`), so `extra_env` has to be
-    /// spliced into `docker_args` as a literal `-e NAME=value` rather than
-    /// relying on `cfg.env`'s "forward the host's value" mechanism — see
-    /// `run_confined`'s doc comment. This is the test that would fail if that
-    /// splice were dropped and `extra_env` silently only worked unconfined.
-    #[test]
-    fn run_commands_env_forwards_a_variable_into_a_confined_command() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let dir = scratch("ci-confined-env");
-        let sandbox = SandboxConfig {
-            image: "alpine:3".to_string(),
-            ..Default::default()
-        };
-        let output = run_commands_env(
-            &["echo -n \"$FORGECTL_CI_REPORT\" > report-seen.txt".to_string()],
-            Some(&dir),
-            Some(&sandbox),
-            &[(
-                "FORGECTL_CI_REPORT".to_string(),
-                "/work/report.json".to_string(),
-            )],
-        );
-        assert!(output.success, "{:?}", output.stderr);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("report-seen.txt")).unwrap(),
-            "/work/report.json",
-            "the container never saw the variable this call named"
-        );
-        assert!(output.cost.wall_time_ms.is_some());
-        assert!(output.cost.cpu_time_usec.is_some());
-        assert!(output.cost.average_cpu_millicores.is_some());
-        assert!(output.cost.peak_memory_bytes.is_some());
-        assert!(output.cost.container_disk_bytes.is_some());
-        assert!(output.cost.disk_bytes.is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn confined_cost_combines_multi_container_cpu_memory_and_disk() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let dir = scratch("ci-confined-cost");
-        let sandbox = SandboxConfig {
-            image: "alpine:3".to_string(),
-            memory: "64m".to_string(),
-            ..Default::default()
-        };
-        let output = run_commands(
-            &[
-                "dd if=/dev/zero of=/dev/shm/first bs=1M count=8 2>/dev/null; dd if=/dev/zero of=worktree.bin bs=1M count=1 2>/dev/null".to_string(),
-                "dd if=/dev/zero of=/tmp/layer.bin bs=1M count=1 2>/dev/null".to_string(),
-            ],
-            Some(&dir),
-            Some(&sandbox),
-        );
-        assert!(output.success, "{}", output.stderr);
-        let cost = output.cost;
-        assert!(
-            cost.cpu_time_usec.is_some_and(|value| value > 0),
-            "{:?}",
-            cost
-        );
-        assert!(
-            cost.peak_memory_bytes
-                .is_some_and(|value| (8 * 1024 * 1024..=64 * 1024 * 1024).contains(&value)),
-            "the cgroup peak must include the tmpfs allocation and stay under the ceiling: {:?}",
-            cost
-        );
-        assert!(
-            cost.worktree_disk_bytes
-                .is_some_and(|value| value >= 1024 * 1024),
-            "{:?}",
-            cost
-        );
-        assert!(
-            cost.container_disk_bytes.is_some_and(|value| value > 0),
-            "both stopped containers must be inspectable before cleanup: {:?}",
-            cost
-        );
-        assert_eq!(
-            cost.disk_bytes,
-            Some(
-                cost.worktree_disk_bytes
-                    .unwrap()
-                    .saturating_add(cost.container_disk_bytes.unwrap())
-            )
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn retained_container_is_removed_after_accounting() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let dir = scratch("ci-container-cleanup");
-        let sandbox = SandboxConfig {
-            image: "alpine:3".to_string(),
-            ..Default::default()
-        };
-        let (result, cost) = run_confined(&sandbox, Some(&dir), "true", &[]);
-        assert!(result.exit_ok, "{}", result.stderr);
-        assert_eq!(cost.cleaned_up, Some(true), "{}", result.stderr);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Criterion 2, forgectl's half: the executor runs `run:` and refuses
-    /// `prompt:`. Two-phase — the run step going through is what makes the
-    /// refusal mean "this kind, specifically".
-    #[test]
-    fn forgectl_runs_a_run_step_and_refuses_a_prompt_step() {
-        let outcome = RunExecutor
-            .execute(&StepRequest::new(&run_step("gates", &["true"])))
-            .expect("a run step is forgectl's kind");
-        assert_eq!(outcome.conclusion, StepConclusion::Success);
-
-        let err = RunExecutor
-            .execute(&StepRequest::new(&prompt_step("ask")))
-            .expect_err("a prompt step is not forgectl's kind");
-        assert!(err.contains("prompt"), "{}", err);
-        assert!(
-            err.contains("workctl"),
-            "the refusal must say where the kind does live: {}",
-            err
-        );
-    }
-
-    // --- ci_command, desugared ---
-
-    /// Criterion 5: the existing `ci_command` is a one-step run flow, and the
-    /// step's single command is the string that was configured.
-    #[test]
-    fn ci_command_desugars_to_a_one_step_run_flow() {
-        let flow = ci_command_flow("cargo test --workspace");
-        assert_eq!(flow.name, CI_COMMAND_FLOW_NAME);
-        assert_eq!(flow.steps.len(), 1, "one step, not a workflow");
-
-        let step = ci_command_step("cargo test --workspace");
-        assert_eq!(step.id, CI_COMMAND_STEP_ID);
-        assert_eq!(step.kind(), StepKind::Run);
-        assert_eq!(step.run, vec!["cargo test --workspace".to_string()]);
-        assert!(
-            step.prompt.is_empty(),
-            "a desugared ci_command is never an inference step"
-        );
-    }
-
-    /// `ci-exec` runs one step. A caller who hands it a whole workflow is told
-    /// so rather than quietly having four of five steps dropped.
-    #[test]
-    fn a_step_definition_with_more_than_one_step_is_refused() {
-        let one = parse_step_yaml("name: ci\nsteps:\n  - id: t\n    run: cargo test\n").unwrap();
-        assert_eq!(one.workflow, "ci");
-        assert_eq!(one.step.id, "t");
-        assert_eq!(one.step.run, vec!["cargo test".to_string()]);
-        assert_eq!(
-            one.workflow_hash,
-            cost_workflow_hash(&one.step, &[], &[]).unwrap()
-        );
-        assert_ne!(
-            one.workflow_hash,
-            cost_workflow_hash(&one.step, &["TOKEN".to_string()], &[]).unwrap()
-        );
-
-        let err = parse_step_yaml(
-            "name: ci\nsteps:\n  - id: a\n    run: cargo test\n  - id: b\n    run: cargo fmt\n",
-        )
-        .unwrap_err();
-        assert!(err.contains("one step"), "{}", err);
-        assert!(err.contains('2'), "the refusal must say how many: {}", err);
-    }
-
-    // --- the stateless executor ---
-
-    fn request<'a>(
-        repo: &'a Repo,
-        sha: &'a str,
-        step: &'a FlowStep,
-        roots: &'a (PathBuf, PathBuf, PathBuf),
-        slots: usize,
-    ) -> CiExec<'a> {
-        CiExec {
-            repo: &repo.dir,
-            sha,
-            workflow: "ci",
-            workflow_hash: "test-hash",
-            step,
-            image: Some(TEST_IMAGE),
-            log_root: &roots.0,
-            work_root: &roots.1,
-            slot_dir: &roots.2,
-            slots,
-            now: 1_700_000_000,
-        }
-    }
-
-    /// This host is documented to have Docker (the test plan asks for real
-    /// integration tests, not stubs) and `alpine:3` is small and already
-    /// local wherever this suite has run before, so `ci_exec`'s tests confine
-    /// their steps in a real container rather than a mocked one.
-    const TEST_IMAGE: &str = "alpine:3";
-
-    fn roots(repo: &Repo) -> (PathBuf, PathBuf, PathBuf) {
-        let base = repo.scratch_root();
-        (base.join("logs"), base.join("work"), base.join("slots"))
-    }
-
-    /// Criterion 3, end to end and with no plan anywhere in it: the sha is
-    /// checked out, the commands run *in that worktree*, a JSONL log is
-    /// written, the conclusion comes back, and the worktree is gone again.
-    #[test]
-    fn ci_exec_runs_the_step_in_a_worktree_at_the_sha_logs_it_and_cleans_up() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let repo = Repo::new("end-to-end");
-        let head = repo.head();
-        let roots = roots(&repo);
-        // `marker.txt` is committed, so finding it proves the commands ran in a
-        // checkout of the sha and not in the caller's directory, and `pwd` on
-        // stdout says which checkout that was.
-        let step = run_step("gates", &["test -f marker.txt", "pwd"]);
-
-        let report = match ci_exec(&request(&repo, &head, &step, &roots, 2)).unwrap() {
-            CiExecResult::Ran(report) => report,
-            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
-        };
-        assert_eq!(report.conclusion, StepConclusion::Success);
-        assert_eq!(report.conclusion_label(), "success");
-        assert_eq!(report.exit_code, Some(0));
-
-        let ran_in = report.outcome["stdout"]
-            .as_str()
-            .unwrap()
-            .trim()
-            .to_string();
-        assert!(
-            ran_in.starts_with(roots.1.to_str().unwrap()),
-            "the step ran in {} rather than under the work root {}",
-            ran_in,
-            roots.1.display()
-        );
-        assert!(
-            !std::path::Path::new(&ran_in).exists(),
-            "the throwaway worktree is gone again"
-        );
-        assert!(report.cleaned_up, "{:?}", report.cleanup_note);
-
-        let log = report.log.as_ref().expect("a log was written");
-        let text = std::fs::read_to_string(log).unwrap();
-        assert!(text.contains("\"kind\":\"run_start\""), "{}", text);
-        assert!(text.contains("\"kind\":\"run_end\""), "{}", text);
-        assert!(text.contains("\"kind\":\"ci_cost\""), "{}", text);
-        assert!(text.contains("\"workflow\":\"ci\""), "{}", text);
-        assert!(text.contains("\"workflow_hash\":\"test-hash\""), "{}", text);
-        assert!(report.cost.cpu_time_usec.is_some(), "{:?}", report.cost);
-        assert!(report.cost.peak_memory_bytes.is_some(), "{:?}", report.cost);
-        assert!(report.cost.disk_bytes.is_some(), "{:?}", report.cost);
-        assert!(text.contains(&head), "the log names the sha: {}", text);
-        assert!(text.contains(TEST_IMAGE), "the image is recorded: {}", text);
-
-        // A failing step is a conclusion, not an error.
-        let bad = run_step("gates", &["exit 5"]);
-        let report = match ci_exec(&request(&repo, &head, &bad, &roots, 2)).unwrap() {
-            CiExecResult::Ran(report) => report,
-            CiExecResult::Busy { .. } => panic!("the node is idle again"),
-        };
-        assert_eq!(report.conclusion, StepConclusion::Failure);
-        assert_eq!(report.conclusion_label(), "failure");
-        assert_eq!(report.exit_code, Some(5));
-        let failed_log = std::fs::read_to_string(report.log.as_ref().unwrap()).unwrap();
-        let failed_cost: serde_json::Value = failed_log
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .find(|event: &serde_json::Value| event["kind"] == "ci_cost")
-            .expect("a failed command still records what it consumed");
-        assert_eq!(failed_cost["conclusion"], "failure");
-        assert!(failed_cost["cost"]["wall_time_ms"].as_u64().is_some());
-    }
-
-    /// Criterion 4 as the executor sees it: with the node's only slot held,
-    /// `ci-exec` answers busy and does nothing — no worktree, no log — so the
-    /// caller can turn to another node.
-    ///
-    /// Two-phase: the same request runs once the slot is released, which is
-    /// what stops "busy" from also being the answer to "this never worked".
-    #[test]
-    fn ci_exec_answers_busy_without_making_a_worktree_when_the_node_is_full() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let repo = Repo::new("busy");
-        let head = repo.head();
-        let roots = roots(&repo);
-        let step = run_step("gates", &["true"]);
-
-        let held = match crate::slots::acquire(&roots.2, 1).unwrap() {
-            crate::slots::Acquired::Slot(slot) => slot,
-            crate::slots::Acquired::Busy { .. } => panic!("an empty node hands out its slot"),
-        };
-
-        match ci_exec(&request(&repo, &head, &step, &roots, 1)).unwrap() {
-            CiExecResult::Busy { total } => assert_eq!(total, 1),
-            CiExecResult::Ran(_) => panic!("a full node ran the step anyway"),
-        }
-        assert!(
-            !roots.0.exists(),
-            "a busy answer writes no log: {}",
-            roots.0.display()
-        );
-        assert!(
-            !roots.1.exists(),
-            "a busy answer makes no worktree: {}",
-            roots.1.display()
-        );
-
-        drop(held);
-        match ci_exec(&request(&repo, &head, &step, &roots, 1)).unwrap() {
-            CiExecResult::Ran(report) => assert_eq!(report.conclusion, StepConclusion::Success),
-            CiExecResult::Busy { .. } => panic!("the released slot must be takeable"),
-        }
-    }
-
-    /// The refusal costs the node nothing: it happens before the slot, the
-    /// worktree and the log, which is why a step definition somebody wrote by
-    /// hand cannot make forgectl do inference work to find that out.
-    #[test]
-    fn ci_exec_refuses_a_prompt_step_before_it_takes_a_slot() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let repo = Repo::new("refuse");
-        let head = repo.head();
-        let roots = roots(&repo);
-        let step = prompt_step("ask");
-
-        let err = ci_exec(&request(&repo, &head, &step, &roots, 1)).unwrap_err();
-        assert!(err.contains("prompt"), "{}", err);
-        assert!(!roots.2.exists(), "no slot directory was even created");
-        assert!(!roots.1.exists(), "no worktree was made");
-        assert!(!roots.0.exists(), "no log was written");
-
-        // And the node is untouched: a run step still goes through.
-        let ran = ci_exec(&request(
-            &repo,
-            &head,
-            &run_step("gates", &["true"]),
-            &roots,
-            1,
-        ))
-        .unwrap();
-        assert!(matches!(ran, CiExecResult::Ran(_)));
-    }
-
-    /// A sha the repository does not have is a refusal with the slot given
-    /// back, not a slot held for the life of the process.
-    #[test]
-    fn an_unknown_sha_is_refused_and_the_slot_comes_back() {
-        if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
-            return;
-        }
-        let repo = Repo::new("unknown-sha");
-        let roots = roots(&repo);
-        let step = run_step("gates", &["true"]);
-
-        let err = ci_exec(&request(
-            &repo,
-            "0000000000000000000000000000000000000000",
-            &step,
-            &roots,
-            1,
-        ))
-        .unwrap_err();
-        assert!(err.contains("cannot check"), "{}", err);
-
-        let head = repo.head();
-        match ci_exec(&request(&repo, &head, &step, &roots, 1)).unwrap() {
-            CiExecResult::Ran(report) => assert_eq!(report.conclusion, StepConclusion::Success),
-            CiExecResult::Busy { .. } => panic!("the failed run left its slot held"),
-        }
-    }
+    include!("exec_tests.rs");
 }
