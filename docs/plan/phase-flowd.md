@@ -10,13 +10,25 @@ document is stale — fix it, don't argue with it.
 
 The phase has four parts and one exit:
 
-| | Part | Proves |
-|---|---|---|
-| A | Create flowd | A daemon under its own uid answers the socket, holds the grants, and can refuse |
-| B | Wire forgectl through flowd | This repo's own CI gate runs confined through flowd; trunk moves only through flowd's ledger and key |
-| C | Wire workctl through flowd | The agent loop confines run steps and merges without granting itself anything |
-| D | Finish workctl to dogfooding | `workctl run` drives this repo unattended, restart-safe, hermetically tested |
-| — | **Exit** | The plugin stopgap loop is deleted, because workctl has replaced it on this repo |
+| | Part | forgectl group | Proves |
+|---|---|---|---|
+| A | Create flowd | `flowd-create` | A daemon under its own uid answers the socket, holds the grants, and can refuse |
+| B | Wire forgectl through flowd | `flowd-forgectl-wiring` | This repo's own CI gate runs confined through flowd; trunk moves only through flowd's ledger and key |
+| C | Wire workctl through flowd | `flowd-workctl-wiring` | The agent loop confines run steps and merges without granting itself anything |
+| D | Finish workctl to dogfooding | `workctl-dev-loop` | `workctl run` drives this repo unattended, restart-safe, hermetically tested |
+| — | **Exit** | `flowd-phase-close` | The plugin stopgap loop is deleted, because workctl has replaced it on this repo |
+
+All five are children of the `phase-flowd` group, which is where to start:
+
+```
+forgectl show-group phase-flowd     # the phase and its five parts
+forgectl show-waterfall             # every phase, group and feature, with what blocks what
+```
+
+Group dependencies enforce the ordering above: B is blocked by A, C by B,
+and the exit by B, C and D together. Phase D runs concurrently with A and B
+until `eng-plan-integration`, which additionally waits on
+`flowd-gate-authority`.
 
 ## Where we stand
 
@@ -63,6 +75,8 @@ contract and that contract is flowd's.
 
 ## A — Create flowd
 
+*Group: `flowd-create`*
+
 **`flowd-bound-scaffold`** (risk 3). A new binary crate `crates/flowd`
 hosting the resolution logic moved out of
 `crates/core/src/container_capability.rs`, a unix-socket skeleton that
@@ -78,6 +92,8 @@ the daemon-side logic; `systemctl is-active flowd`; a `run_step` for an
 ungranted capability returns `refused` with the exact config to add.
 
 ## B — Wire forgectl through flowd
+
+*Group: `flowd-forgectl-wiring`*
 
 **B1 — `flowd-switch-run-executor`** (risk 7). The one seam.
 `RunExecutor::run_full_env_with_grants` sends `run_step`; flowd resolves,
@@ -122,6 +138,8 @@ policy, merges and writes the audit line.
 
 ## C — Wire workctl through flowd
 
+*Group: `flowd-workctl-wiring`*
+
 Mostly falls out of B, which is the design working as intended; two things
 are workctl's own.
 
@@ -148,6 +166,8 @@ feature under flowd policy with the self-grant gone (asserted by
 
 ## D — Finish workctl to dogfooding
 
+*Group: `workctl-dev-loop`*
+
 - **`workctl-resumable-workers`** (risk 8, in progress) — durable
   claim/attempt/execution correspondence, three recovery states,
   exactly-once dispatch. Independent of flowd.
@@ -169,6 +189,8 @@ the gate that guards merges. *Exit:* `eng-plan-integration`'s defeat run
 
 ## Exit — retire the stopgap
 
+*Group: `flowd-phase-close`*
+
 **`stopgap-retirement`** (risk 4). Depends on `workctl-resumable-workers`,
 `eng-plan-integration`, `flowd-gate-authority`. Its first criterion is the
 trigger `plugin-loop-stopgap` wrote for itself: `workctl run` has driven at
@@ -184,10 +206,17 @@ unattended, and the run is named. Only then:
   `tests/plugin_command_surface.rs` passes, plugin versions bump;
 - `architecture.md` and `AGENTS.md` describe one loop.
 
-`workctl-engineering-plan` (umbrella) completes when this does;
-`flowd-adoption` (umbrella) completes when every `flowd-*` and the dry-run
-feature do, and owns the last documentation pass (`flowd.md` status,
-`architecture.md` §Capabilities and §Sandboxing, README).
+`flowd-adoption` completes when every `flowd-*` and the dry-run feature do,
+and owns the last documentation pass (`flowd.md` status, `architecture.md`
+§Capabilities and §Sandboxing, README). It sits in `flowd-phase-close`
+beside `stopgap-retirement`.
+
+Track A coordination is the `workctl-dev-loop` group, not a feature. The
+`workctl-engineering-plan` feature that used to hold it is `wontfix`: its
+whole content was a dependency list on the five `eng-plan-*` features, which
+the group already carries and the ledger already enforces, and as a feature
+it would have needed a branch, CI and a review to merge no code. Groups
+coordinate here; features are work.
 
 ## Working this plan
 
