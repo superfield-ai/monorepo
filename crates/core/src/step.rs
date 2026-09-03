@@ -16,6 +16,7 @@
 //! `workctl/src/flow_engine.rs`. `forge-core` stays zero-I/O: nothing in this
 //! file runs anything.
 
+use crate::container_capability::CapabilityGrant;
 use crate::types::{FlowStep, StepKind, StepOutcome};
 use std::path::Path;
 
@@ -31,6 +32,13 @@ pub struct StepRequest<'a> {
     /// own working directory.
     pub dir: Option<&'a Path>,
     pub image: Option<&'a str>,
+    /// The operator's capability grants for this node — see
+    /// `crate::container_capability`. Empty (the default `StepRequest::new`
+    /// builds) is what every caller had before this field existed: a step
+    /// declaring no `capabilities:` is unaffected either way, and a step that
+    /// does declare some is refused rather than silently ignored — see
+    /// `forge_ci::exec::RunExecutor::run_full_env`.
+    pub capability_grants: &'a [CapabilityGrant],
 }
 
 impl<'a> StepRequest<'a> {
@@ -39,6 +47,7 @@ impl<'a> StepRequest<'a> {
             step,
             dir: None,
             image: None,
+            capability_grants: &[],
         }
     }
 
@@ -49,6 +58,11 @@ impl<'a> StepRequest<'a> {
 
     pub fn with_image(mut self, image: Option<&'a str>) -> Self {
         self.image = image;
+        self
+    }
+
+    pub fn with_capability_grants(mut self, grants: &'a [CapabilityGrant]) -> Self {
+        self.capability_grants = grants;
         self
     }
 }

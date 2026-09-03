@@ -1042,6 +1042,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                     if let Some(v) = &flow.vendor {
                         println!("Default vendor (when nest-run): {}", v);
                     }
+                    let capability_grants = db.config().capability_grants.value.clone();
                     for step in &flow.steps {
                         println!("\n  Step: {}", step.id);
                         println!("    expect: {:?}", step.expect);
@@ -1053,6 +1054,20 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                         }
                         if let Some(ref default) = step.default {
                             println!("    default: {}", default);
+                        }
+                        // Requested vs granted, so an operator can audit a
+                        // step's container capabilities without reading the
+                        // flow's YAML or ~/.config/forgectl/config.yaml —
+                        // see forge_core::container_capability's module doc.
+                        if !step.capabilities.is_empty() {
+                            println!("    capabilities:");
+                            for line in forge_core::container_capability::describe_lines(
+                                &step.id,
+                                &step.capabilities,
+                                &capability_grants,
+                            ) {
+                                println!("    {}", line);
+                            }
                         }
                     }
                 }
