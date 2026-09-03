@@ -6,7 +6,7 @@
 //! candidate it dropped and which path the two features both declared, or the
 //! caller sees a short wave and no reason and goes back to comparing
 //! `show-feature` output by hand — which is the state
-//! `plugins/common/commands/loop.md` used to
+//! `plugins/common/commands/demo-loop.md` used to
 //! document as the only option.
 
 use std::path::{Path, PathBuf};
@@ -239,7 +239,7 @@ fn select_batch_says_a_candidate_was_dropped_for_declaring_no_files() {
 /// `tick` reports the narrowing too, not only `select-batch`.
 ///
 /// `tick` is the surface `auto-loop` drives and the one
-/// `plugins/common/commands/loop.md` and
+/// `plugins/common/commands/demo-loop.md` and
 /// `plugins/common/commands/next.md` both promise a `SKIP` line from.
 /// It builds its own report from `select_batch_with_skips` rather than calling
 /// `select-batch`, so a `SKIP` block present in one and absent in the other is
