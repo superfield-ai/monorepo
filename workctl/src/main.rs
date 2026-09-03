@@ -1,5 +1,6 @@
 include!("harness.rs");
 include!("sandbox.rs");
+include!("forge_binary.rs");
 include!("governance.rs");
 fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
@@ -57,4 +58,5 @@ mod tests {
     include!("tests/loop_and_sandbox.rs");
     include!("tests/import_and_config.rs");
     include!("tests/outcomes.rs");
+    include!("tests/forge_binary.rs");
 }
