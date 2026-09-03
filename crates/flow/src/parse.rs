@@ -71,6 +71,12 @@ pub struct StepYaml {
     timeout_minutes: Option<u64>,
     #[serde(default)]
     container: Option<String>,
+    /// `capabilities:` — container capabilities this step requests beyond
+    /// the default confined sandbox; see
+    /// `forge_core::container_capability`'s module doc for what a request
+    /// does and does not grant by itself.
+    #[serde(default)]
+    capabilities: StringOrMany,
     #[serde(default)]
     strategy: Option<StrategyYaml>,
 }
@@ -98,6 +104,13 @@ impl StringOrMany {
             Self::Empty => Vec::new(),
             Self::One(value) => vec![value],
             Self::Many(values) => values,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(values) => values.is_empty(),
         }
     }
 }
@@ -283,6 +296,26 @@ impl TryFrom<FlowYaml> for Flow {
                     Some(ref written) => FlowExpect::from_str(written)?,
                     None => FlowExpect::from_str(default_expect(kind))?,
                 };
+                let capabilities = s.capabilities.into_values();
+                if !capabilities.is_empty() && kind == forge_core::StepKind::Prompt {
+                    return Err(format!(
+                        "Step '{}' declares capabilities: on a prompt step — capabilities \
+                         are for the container a run: step is confined in, and a prompt step \
+                         has no container of its own here",
+                        s.id
+                    ));
+                }
+                for name in &capabilities {
+                    if forge_core::ContainerCapability::parse(name).is_none() {
+                        return Err(format!(
+                            "Step '{}' declares capability '{}', which forgectl does not know \
+                             (known: {}).",
+                            s.id,
+                            name,
+                            forge_core::container_capability::known_capability_names()
+                        ));
+                    }
+                }
                 Ok::<FlowStep, String>(FlowStep {
                     id: s.id,
                     prompt,
@@ -306,6 +339,7 @@ impl TryFrom<FlowYaml> for Flow {
                     shell: s.shell,
                     timeout_minutes: s.timeout_minutes,
                     container: s.container,
+                    capabilities,
                 })
             })
             .collect();
@@ -537,6 +571,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 || source.shell.is_some()
                 || source.timeout_minutes.is_some()
                 || source.container.is_some()
+                || !source.capabilities.is_empty()
                 || source.strategy.is_some())
         {
             return Err(at_step(

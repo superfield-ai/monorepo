@@ -235,37 +235,21 @@ while IFS= read -r manifest; do
   # was never run, and the cache would serve stale content. `codex_dir` is set
   # above only when the plugin has a Codex sibling; a Claude-only plugin has
   # just its own bundle to check.
-  #
-  # One deliberate exception: the Claude bundle's commands/ carries one file
-  # common/commands/ does not — loop.md, the claude-only /forgectl:loop
-  # command, whose canonical copy lives at plugins/common/loop-command/loop.md
-  # (outside the synced directories). The sync script re-materializes it into
-  # the claude bundle after regenerating commands/, so it is compared against
-  # that canonical copy instead of against common/commands/ — drift between
-  # the two still fails here. The Codex bundle has no command surface and
-  # stays a strict byte-match.
   for vendor_dir in "$plugin_dir" "${codex_dir:-}"; do
     [ -n "$vendor_dir" ] || continue
     for sub in commands skills scripts; do
+      # A shared subdirectory that no longer exists in plugins/common/ (e.g.
+      # skills/ since the loop-command consolidation) is absent from the
+      # vendor bundles too, and comparing two empty lists would pass; skip it
+      # explicitly rather than letting the loop mean something different for
+      # a missing directory.
+      if ! git ls-tree -r "$rev" "plugins/common/$sub/" | grep -q .; then
+        continue
+      fi
       common=$(git ls-tree -r "$rev" "plugins/common/$sub/" \
         | awk -v pre="plugins/common/$sub/" '{print $3 " " substr($4, length(pre) + 1)}')
       vendor=$(git ls-tree -r "$rev" "${vendor_dir}${sub}/" \
         | awk -v pre="${vendor_dir}${sub}/" '{print $3 " " substr($4, length(pre) + 1)}')
-      if [ "$sub" = commands ] && [ "$vendor_dir" = "$plugin_dir" ]; then
-        vendor=$(printf '%s\n' "$vendor" | grep -v ' loop\.md$' || true)
-        loop_common=$(git ls-tree -r "$rev" "plugins/common/loop-command/" \
-          | awk -v pre="plugins/common/loop-command/" '{print $3 " " substr($4, length(pre) + 1)}')
-        loop_vendor=$(git ls-tree -r "$rev" "${vendor_dir}commands/" \
-          | awk -v pre="${vendor_dir}commands/" '{print $3 " " substr($4, length(pre) + 1)}' \
-          | grep ' loop\.md$' || true)
-        if [ "$loop_common" != "$loop_vendor" ]; then
-          fail "${vendor_dir}commands/loop.md does not byte-match plugins/common/loop-command/loop.md at $rev." \
-            "The /forgectl:loop command is claude-only; the sync script copies" \
-            "it from plugins/common/loop-command/ after regenerating the" \
-            "bundles. Edit the canonical copy and run" \
-            "scripts/sync-plugin-vendors.sh."
-        fi
-      fi
       if [ "$common" != "$vendor" ]; then
         fail "${vendor_dir}${sub}/ does not byte-match plugins/common/$sub/ at $rev." \
           "The vendor bundle is materialized from plugins/common/ by" \

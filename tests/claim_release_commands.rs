@@ -636,7 +636,7 @@ fn find_archived_yaml(dir: &Path, name: &str) -> Option<PathBuf> {
 fn the_plugin_does_not_tell_agents_the_lease_is_the_only_way_out_of_a_claim() {
     for rel in [
         "plugins/common/commands/next.md",
-        "plugins/common/skills/forgectl-workflow/SKILL.md",
+        "plugins/common/commands/loop.md",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         let text = std::fs::read_to_string(&path)

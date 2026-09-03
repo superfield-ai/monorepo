@@ -59,6 +59,10 @@ pub struct FlowStep {
     pub timeout_minutes: Option<u64>,
     #[serde(default)]
     pub container: Option<String>,
+    /// `capabilities:` — same field, same meaning, as
+    /// [`forge_core::FlowStep::capabilities`].
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl FlowStep {
@@ -137,6 +141,7 @@ impl From<FlowStep> for forge_core::FlowStep {
             shell: step.shell,
             timeout_minutes: step.timeout_minutes,
             container: step.container,
+            capabilities: step.capabilities,
         }
     }
 }

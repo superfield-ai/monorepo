@@ -122,6 +122,41 @@
         });
     }
 
+    /// [`set_ci_command`], plus the two-file split `ci-command-network-grant`
+    /// adds: `capabilities` is the project layer's `ci.capabilities` (what
+    /// the desugared `ci.command` step requests) and `grants` is the
+    /// operator's node-local `capability_grants` (what this node actually
+    /// grants it). A real repository carries these in `.forgectl.yaml` and
+    /// `~/.config/forgectl/config.yaml` respectively; `Config` is the
+    /// already-resolved view `run_ci` reads regardless of which file a
+    /// value came from, so a test can set both at once here.
+    fn set_ci_command_with_capabilities(
+        db: &mut Database,
+        command: &str,
+        capabilities: &[&str],
+        grants: Vec<forge_core::CapabilityGrant>,
+    ) {
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: command.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ci_capabilities: forge_core::config::Resolved {
+                value: capabilities.iter().map(|c| c.to_string()).collect(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            capability_grants: forge_core::config::Resolved {
+                value: grants,
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+    }
+
     /// Build a repo on `main` plus a worktree holding `feature/x`, and return
     /// the repo root. The caller must run from inside it.
     ///
@@ -185,6 +220,111 @@
         assert!(db.features["x"].ci_checks_green);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// `ci-command-network-grant`'s whole reason to exist, proven against the
+    /// real path `forgectl run-ci`/`sync-all` actually take for a plain
+    /// `ci.command` — not the synthetic `FlowStep` `forge_ci::exec`'s own
+    /// tests build by hand for `ci.workflow`/`ci-exec`. Same host
+    /// (`index.crates.io`), same real confined Docker container, same
+    /// `container_capability::resolve` machinery
+    /// `flow-ci-container-capabilities` built — but reached this time from
+    /// `run_ci` through `ci.command`, which is the gap this feature closes:
+    /// before this feature `ci_command_step` hardcoded `capabilities:
+    /// Vec::new()`, so no operator grant could ever reach a plain
+    /// `ci.command`, however it was configured.
+    ///
+    /// Three runs, same probe command
+    /// (`wget … https://index.crates.io/config.json`, the literal host this
+    /// repository's own `cargo fetch --locked` gate fails to reach):
+    /// - `ci.capabilities: [network]` declared, nothing granted — refused
+    ///   before anything is spawned, same all-or-nothing rule a `ci.workflow`
+    ///   step already gets.
+    /// - Nothing declared at all — today's behaviour, unchanged: the
+    ///   confined container has no network, so the same command fails on
+    ///   DNS, exactly as it always has. This is the "no silent behaviour
+    ///   change for an operator who has not opted in" half of the
+    ///   acceptance criteria.
+    /// - `ci.capabilities: [network]` declared, and a matching operator
+    ///   `capability_grants` entry — the command actually reaches the host
+    ///   and goes green. This is the fix.
+    #[test]
+    fn a_network_grant_reaches_the_desugared_ci_command_and_ungranted_still_fails_confined() {
+        if skip_without_docker() {
+            return;
+        }
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-command-network-grant-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let probe = "wget -q -O- --timeout=5 https://index.crates.io/config.json";
+
+        // Declared but not granted: refused before anything runs.
+        let mut db_refused = Database::new();
+        db_refused.add_feature(feature("x", "feature/x"));
+        set_ci_command_with_capabilities(&mut db_refused, probe, &["network"], Vec::new());
+        let refused_msg = run_ci(&mut db_refused, "x").unwrap();
+
+        // Undeclared entirely: exactly today's behaviour. The confined
+        // container really has no network, so the same probe fails on DNS —
+        // proof this feature does not weaken the default for anyone who has
+        // not opted in.
+        let mut db_confined = Database::new();
+        db_confined.add_feature(feature("x", "feature/x"));
+        set_ci_command(&mut db_confined, probe);
+        let confined_msg = run_ci(&mut db_confined, "x").unwrap();
+
+        // Declared, and granted: the fix. The operator's `network` grant
+        // reaches the desugared `ci.command` step and the fetch actually
+        // succeeds inside the real confined container.
+        let mut db_granted = Database::new();
+        db_granted.add_feature(feature("x", "feature/x"));
+        let grants = vec![forge_core::CapabilityGrant {
+            capability: "network".to_string(),
+            step: String::new(),
+        }];
+        set_ci_command_with_capabilities(&mut db_granted, probe, &["network"], grants);
+        let granted_msg = run_ci(&mut db_granted, "x").unwrap();
+        let granted_green = db_granted.features["x"].ci_checks_green;
+
+        std::env::set_current_dir(&previous).unwrap();
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+
+        assert!(
+            refused_msg.contains("ci=FAIL"),
+            "a declared-but-ungranted capability must refuse the run: {}",
+            refused_msg
+        );
+        assert!(
+            refused_msg.contains("capability_grants"),
+            "the refusal must name the config key that would grant it: {}",
+            refused_msg
+        );
+        assert!(
+            !refused_msg.to_uppercase().contains("FORGECTL_CAPS"),
+            "must point at the node-local grant file, not the self-settable env var: {}",
+            refused_msg
+        );
+
+        assert!(
+            confined_msg.contains("ci=FAIL"),
+            "no capability declared and none granted must still fail confined: {}",
+            confined_msg
+        );
+        assert!(
+            confined_msg.contains("index.crates.io") || confined_msg.contains("bad address"),
+            "must fail on DNS/resolution, the signature of --network=none, not something \
+             else: {}",
+            confined_msg
+        );
+
+        assert!(
+            granted_msg.contains("ci=PASS"),
+            "a matching network grant must let the desugared ci.command reach the host: {}",
+            granted_msg
+        );
+        assert!(granted_green);
     }
 
     /// Test-plan item 1, and the regression this whole feature exists to make

@@ -248,6 +248,25 @@ problems at different paths and line numbers:
 bun test examples/dashboard
 ```
 
+The same command also runs `browser.test.ts`, a Playwright test that drives
+the served page in a real browser: it loads the page and asserts no console
+errors, injects a mutated plan snapshot into `window.render` to prove
+ungrouped in-progress features get visible blue ticks (with the stuck marker)
+in the ledger, guards the `renderDag`/`downstream` helpers, and injects
+synthetic multi-layer group and feature fixtures — well past the old
+14-group hand-tuned table's ceiling, with edges that deliberately skip
+several layers — to assert geometrically, from the rendered SVG, that
+`dag-layout.js`'s layout never overlaps a node with another node or routes
+an edge through one. It needs a
+dashboard server running (it talks to `DASHBOARD_URL`, default
+`http://localhost:8787`), Playwright resolvable at `PLAYWRIGHT_PATH` (falling
+back to the hermes agent install), and browsers already in
+`~/.cache/ms-playwright`. With the server up in one shell:
+
+```sh
+bun test examples/dashboard/browser.test.ts
+```
+
 **One thing the section surfaces that the tool does not.** A CI verdict bound to
 a commit that is no longer the branch head is shown as `stale`, not `passed` —
 it is not evidence about the branch as it stands, which is the
@@ -295,13 +314,25 @@ something no other target needs. A Bun script stays out of the Rust build
 entirely, which is the same argument as the rest of this file: the observer
 should cost the observed nothing.
 
-The dependency graph has two views. **Groups** is hand-laid-out — the positions
-encode the shape of the roadmap and are worth placing by hand. **Features** is
-laid out automatically: longest-path layering so every edge points rightward,
-then one barycentre pass to order each column. Only features that carry a
-dependency edge are drawn, and the caption says how many were left out.
+The dependency graph has two views, **groups** and **features**, and both are
+laid out by the same algorithm in `public/dag-layout.js`: a layered
+(Sugiyama-style) DAG layout, computed from the plan's actual dependency edges
+rather than a hand-maintained coordinate table. Nodes are assigned to layers
+by longest-path depth, ordered within each layer by iterated barycentre
+passes to cut down edge crossings, and edges that skip more than one layer
+get a chain of dummy waypoints so they route through the gap between nodes
+instead of over them. That last part is a structural guarantee, not a side
+effect of the crossing-minimisation heuristic: every row in every layer
+belongs to exactly one occupant, so an edge segment only ever travels at the
+y of a row it owns, and it can never cut through an unrelated node's box.
 
-If the plan ever grows a group, add it to `LAYOUT` and `EDGES` in
-`public/app.js`. Until then it is drawn in a "not placed" row and any unrouted
-dependency edge is named in the figure caption, so a missing entry is visible
-rather than silent.
+This replaced an earlier version where group positions and edge routes were a
+hand-maintained table (`LAYOUT`/`EDGES` in `public/app.js`) tuned for the
+~14 groups the plan had at the time. It stopped scaling well before the plan
+reached today's 20+ groups and 100+ features: every new group needed someone
+to re-tune the table by hand to keep the picture legible, and features were
+never in the table at all. A new group or feature now just works — it is
+placed and routed from the dependency graph with no layout edits.
+
+Only features that carry a dependency edge are drawn in the features view,
+and the caption says how many were left out.
