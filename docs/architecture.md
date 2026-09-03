@@ -2,15 +2,15 @@
 
 ## Plan Repo
 
-This repository uses a single source-of-truth database `.forgectl.db` (bincode format, `SCHEMA_VERSION = 1`) that records the full plan: features, groups, dependencies, claims, and CI/test results. Every mutating command loads the database, mutates it, and atomically saves it (temp file, fsync, rename) — so the on-disk state is always consistent even across concurrent writes or crashes.
+The plan is not a single opaque database file. It lives in a **plan repo** — a directory (`<store>`, `<code-repo-stem>.plan` by default, a sibling of the code repo; `.forgectl.plan` outside a git repo; anywhere `--db <path>` names) that is a linked git **worktree**, checked out on a dedicated `plan` branch, of a bare repository at `<store>.git`. `plan.yaml` holds project-wide settings, and every feature, group and roster entry is its own YAML file (`features/<id>.yaml`, `groups/<id>.yaml`, `peers/<node-id>.yaml`), moved into `archive/<YYYY>/<MM>/` once it reaches `merged` or `wontfix`. `--db` still names *the store*, exactly as it always named `.forgectl.db` — it just names a directory now. See `crates/core/src/plan/paths.rs` for the full resolution table (including the `.plan`/`.plan.git` handling for a shell standing inside the store itself) and `crates/core/src/plan/mod.rs` for the module overview.
 
 ## Per-File Format Versions
 
-The database file begins with the magic `FORGEDB\0` little-endian `u32` schema version followed by the bincode payload. `SCHEMA_VERSION` in `crates/core/src/db.rs` is a monotonic integer — increment it on every change to a persisted type (new field, changed type, renamed variant). Bincode is positional and not self-describing, so a build reading a mismatched file refuses to load: same version loads, newer version refuses with "Upgrade forgectl", older version refuses with "no migration exists yet", and no magic refuses with "layout unknown, would decode as garbage".
+Every plan file stamps a `format_version` — `PLAN_FORMAT_VERSION` (currently `2`, in `crates/core/src/plan/schema.rs`), a **per-file** version distinct from the old whole-database `SCHEMA_VERSION`. A file at the current version reads with the current reader; an older one (or one with the key absent) reads with the ancestor shape and upgrades forward; a newer one still loads with the current reader — unknown keys ignored, missing keys defaulted — but is not eligible to be rewritten by this build until it knows the new shape. A version bump therefore never refuses to load, which is the specific failure this replaces: `SCHEMA_VERSION` (`crates/core/src/db_header.rs`) still exists, but now names only the `export`/`import` JSON envelope version (see [Schema versioning](#schema-versioning) below) — nothing on disk carries it, and it gates nothing on the load path.
 
 ## Write Lock
 
-Every save rewrites the whole file, so a process that loaded a database, worked for a while, and then saved would silently discard anything another process wrote in between — and `workctl loop` holds one open for minutes. `load` records the file's `(mtime, length)`; `save` refuses if that has changed, naming the reason. Readers are not blocked and no lock is held: the check turns a silent lost update into an error, which is what the "not meant to run concurrently" note previously left to good behaviour. A database that was never loaded, and a process saving repeatedly over its own writes, are both unaffected.
+A save holds an `flock` on `<store>.write-lock` for the whole of its work, so two `forgectl`/`workctl` processes never interleave inside one store — the second waits for the first and runs against what it left behind. That lock is advisory: it excludes only builds of this tool, not a human editing a file in the checkout by hand or an older binary on the same machine. Underneath it, per-entity guards do the work the old whole-file `(mtime, length)` stamp check used to do at one coarse grain: `Inspection::of` re-reads every plan file a save means to touch and refuses to write over one that changed since load, naming it as contested; `still_as_inspected` repeats that check immediately before each file's `rename`, closing the gap between the two; and the plan branch itself is the final arbiter — a save publishes with a compare-and-swap on the branch tip it built on, and one that lands after a genuine conflicting write is refused by name, with a retryable exit code, rather than silently overwritten. The two node-local sidecars (`derived.json`, `local.json`, living in `<store>.git/forgectl/`, on no ref — see [Persistence](#persistence) below) get a fourth guard instead of the branch: written, then read back, with any entry that reverted to its pre-write value re-applied. This is the same lost-update guarantee the old stamp check gave, restored at per-file granularity, plus a compare-and-swap the whole-file design never had; `crates/core/src/plan/mod.rs`'s module doc spells out exactly what each guard closes and what it does not.
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one thin binary over it: `forgectl` (`src/main.rs`). It used to ship a second, `fctl` (`src/bin/fctl.rs`), as a short alias; retired once every self-description the tool emits — the version banner, clap's usage output, every capability refusal — turned out to already say `forgectl`, so the alias was teaching agents a name the binary did not actually answer to.
 
@@ -20,101 +20,6 @@ The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one t
 - `target/release/forgectl` — the build **you dogfood with**. Drives the plan. Rebuilt only when you decide the tree is good enough.
 
 Binary resolution order: `$FORGECTL_BIN`, then `<repo-root>/target/release/forgectl`, then `forgectl` on `PATH`. Never `target/debug`.
-
-## The DAG is a merge queue, extended backwards
-
-The closest existing thing to what `forgectl` does is a **merge queue** — GitHub's, or bors/Zuul/Graphite before it. A merge queue exists because two pull requests can each be green in isolation and broken once both land, so it refuses to trust a green check taken against a stale base: it serializes candidate merges, re-tests each against the trunk it will actually land on, admits them in order, and evicts the ones that fail.
-
-`forgectl` runs that same loop, and the pieces line up almost one to one:
-
-| Merge queue | forgectl | Where |
-|---|---|---|
-| Queue of candidates | Ready features, in plan order | `dag::ready_features`, `dag::select_next` |
-| Admission gate ("is this landable?") | `check-merge-ready` reason codes | [Merge readiness checks](#merge-readiness-checks) |
-| Land the head of the queue | `merge-feature` | trunk from `show-default-branch` |
-| "Tested against a stale base" | `branch-behind` reason code | rebase before the gate passes |
-| Batching entries whose *declared* files don't overlap (speculative slots only) | `parallel_safe`, parallel groups, `expected_touchpoints` | `dag::select_batch` |
-| Priority insertion / queue jump | `bump-now` | overrides plan order, never dependencies |
-| Evicting an entry that keeps failing | Spin detection | `dag::is_spinning`, `SPIN_THRESHOLD` |
-
-Two differences are the point of the thing rather than incidental.
-
-**It is ordered by declared dependencies, not arrival order.** A merge queue is FIFO over whoever finished first, which makes the order an accident of timing. forgectl's order comes from the dependency DAG plus group plan order, so it is the same on every machine and every run, and it is knowable before any of the work starts. That is what makes it answerable without an LLM call: "what is next" is a graph query, not a judgement.
-
-**It extends the queue backwards past the code.** A merge queue only ever orders *finished* work waiting to land. The same ordering machinery here runs from before the work exists — `select-next` hands out what to *build*, and `check-merge-ready` gates what may *land*, off one graph. `forgectl capture` is the on-ramp for work that got started without a queue entry at all; the [trunk guard](#trunk-hygiene) is the refusal to hand out a new entry while the last one is still loose in the working tree.
-
-**It is active, not a PR-review queue.** There is no draft-to-ready-for-review handoff and no default human approval pause. An agent is responsible for completing the feature's required checklist items and test criteria, recording the evidence, and refreshing the branch facts. `forgectl` is deliberately agnostic about how those obligations were satisfied: a checklist may require human review, but that is a feature requirement rather than a universal platform gate. Once the current, conflict-free branch has the required recorded CI and derived review facts, `check-merge-ready` is green and the queue merges it immediately. A claim, an agent's assertion, or a partially checked checklist never substitutes for those recorded merge facts.
-
-## Usage modes
-
-The two binaries are loosely coupled, Unix-tool style: each is useful alone, and the only thing binding them at runtime is a shared file format (`.forgectl.db`) plus a handful of optional subprocess calls, not a compiled dependency in either direction (see [Dependency direction](#workspace) and [Coupling, precisely](#coupling-precisely) below). They can be adopted at three independent levels: **forgectl alone**, **workctl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, whether you just need a flow/vendor runner with your own notion of "what's next," or whether you want an unattended loop that owns the whole cycle.
-
-### forgectl standalone — home base is an existing harness
-
-If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
-
-- **a) Custom skills that shell out to `forgectl`.** A Claude Code skill's actions are just shell commands, so a skill can call `forgectl show-ready`, `forgectl select-next`, `forgectl set-status`, and so on to read and mutate the DAG as part of an ordinary session.
-- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next.
-- **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the interactive shell mode to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB.
-
-### workctl standalone — a flow/vendor harness with no forge involved
-
-workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent`, and — since `run:` steps landed — `forge-ci`, for the one type `forge_ci::exec::RunExecutor` and nothing else (see [Dependency direction](#workspace)) — never the `forgectl` crate — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
-
-What this gets you without forgectl:
-- **Flow and vendor management is untouched.** `workctl flow register/list/show/versions/approve/rollback`, `workctl flow start/advance/auto`, `workctl vendor add/list`, and `workctl sandbox` never reference the forge — they only read/write the tables above.
-- **`workctl work --feature <id>`** (an explicit `--feature`, and none of `--sync`/`--worktree`/`--merge`) skips `Database::select_next()` and every forge shell-out — it just needs *some* feature record already sitting in the shared DB. Nothing requires that record to have been put there by `forgectl`; anything that writes a valid `forge_core::Database` file works.
-
-What you give up by staying standalone: DAG-based work selection (`select_next()`, used when `--feature` is omitted), worktree isolation (`--worktree`), and git/CI-derived readiness (`--sync`, and merge gating via `--merge`) — all three are forge features, described under [forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness) above and in [Coupling, precisely](#coupling-precisely) below. Own that yourself, or reach for the next mode.
-
-### workctl + forgectl together — a headless supervisor closing the whole loop
-
-If the goal is unattended, end-to-end automation — a loop that selects work, drives an agent, and verifies the result with no human in it, rather than "Claude Code with forge state on the side" — that's workctl pointed at a real forge. `workctl work`/`workctl loop` (below) delegate the actual coding to a headless agent CLI, which can be Claude Code itself (via the `claude` vendor preset) or another registered vendor, and delegate work selection, worktrees, and readiness back to `forgectl`.
-
-> **Not yet dogfoodable here.** workctl is not yet in use on this repo. Until `workctl-continuous-loop` and `workctl-resumable-workers` land and pass dogfooding, the unattended loop is the interim stopgap described in the note on the "Why workctl on top of forgectl?" section: the vendor plugin surfaces (claude/codex/opencode entries, each a bounded turn re-invoked by an OS scheduler) driving forgectl primitives only. That is interim scaffolding tracked as `plugin-loop-stopgap` in the plan, retired when workctl passes dogfooding; nothing in it is load-bearing for workctl.
-
-## Coupling, precisely
-
-The earlier table still holds: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into, and standalone workctl treats the flow/vendor layer as usable with no notion of a forge at all. Put together, the coupling between them is intentionally thin and comes in two distinct forms, neither of which is a compiled dependency:
-
-- **Library-level**: both binaries link `forge-core` for the DB format, and both now link `forge-ci`. The harness links it for exactly one type — `RunExecutor`, which runs a `run:` step's commands (`grep -rn forge_ci workctl/src` is one line) — because the step engine is shared and reimplementing `run:` in the harness would be a second opinion about which kinds exist. Two consequences worth stating plainly: `workctl` reaches `forge-git` transitively through it, since spawning a command *is* `forge_git::run_in("sh", …)`; and it still names no `forge-git`, no `forge-workflow` and no `forgectl` dependency of its own, so it derives no readiness and no verdict. It's coupled to the shared, inference-agnostic data model plus that one deterministic executor — not to the forge binary, and not to anything that decides what is true.
-- **Process-level, and entirely opt-in**: `workctl work`/`loop` shell out to a binary named by `--forge` (default `"forgectl"`) for exactly three things — `ensure-worktree`/`find-worktree`/`cleanup-worktrees` behind `--worktree`, `sync-all` behind `--sync`, and `merge-feature` behind `--merge` — plus `select_next()` reading forge-populated `features`/`groups` when `--feature` is omitted. None of these run unless asked for; swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
-
-## Data flow between the binaries
-
-(Data flow diagram omitted for brevity)
-
-## Concurrent writers
-
-Every save rewrites the whole file, so a process that loaded a database, worked for a while, and then saved would silently discard anything another process wrote in between — and `workctl loop` holds one open for minutes.
-
-`load` records the file's (mtime, length); `save` refuses if that has changed, naming the reason. Readers are not blocked and no lock is held: the check turns a silent lost update into an error, which is what the "not meant to run concurrently" note previously left to good behaviour. A database that was never loaded, and a process saving repeatedly over its own writes, are both unaffected.
-
-## Persistence
-
-- **Format**: Bincode (binary, not human-readable), pinned to `=1.3.3`.
-- **File**: Single file, default `.forgectl.db`, configurable via `--db <path>`.
-- **Write strategy**: Every mutating command saves immediately after execution.
-- **Atomicity**: Writes go to a temp file (`<db>.tmp`), then `fsync`, then `rename` over the target. A crash mid-write leaves the old file intact.
-- **Read-only commands**: Do not touch the database file.
-- **Startup**: If the DB file exists, it is loaded. If it doesn't, a fresh empty database is created. A missing file is not an error.
-
-## Schema versioning
-
-Every saved file begins with the magic `FORGEDB\0` and a little-endian `u32` schema version, followed by the bincode payload.
-
-`SCHEMA_VERSION` in `crates/core/src/db.rs` is a **monotonic integer — increment it on every change to a persisted type**: a new field, a changed type, a renamed variant. Bincode is positional and not self-describing, so a build reading a mismatched file does not fail cleanly on its own; this integer is what makes it fail cleanly.
-
-| File | Result |
-|---|---|
-| Same version | Loads |
-| Newer version | Refused: "Upgrade forgectl" |
-| Older version | Refused: no migration exists yet |
-| No magic (pre-versioning) | Refused: layout unknown, would decode as garbage |
-
-Migrations are not implemented at the bincode layer. When one is needed there, dispatch on the version in `check_header` rather than refusing.
-
-**A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
 
 ## Motivation
 
@@ -158,15 +63,15 @@ Where the scheduler can act on blindness it refuses rather than assumes: a candi
 
 ## Usage modes
 
-The two binaries are loosely coupled, Unix-tool style: each is useful alone, and the only thing binding them at runtime is a shared file format (`.forgectl.db`) plus a handful of optional subprocess calls, not a compiled dependency in either direction (see [Dependency direction](#workspace) and [Coupling, precisely](#coupling-precisely) below). They can be adopted at three independent levels: **forgectl alone**, **workctl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, whether you just need a flow/vendor runner with your own notion of "what's next," or whether you want an unattended loop that owns the whole cycle.
+The two binaries are loosely coupled, Unix-tool style: each is useful alone, and the only thing binding them at runtime is a shared store format (the plan repo — see [Plan Repo](#plan-repo) above) plus a handful of optional subprocess calls, not a compiled dependency in either direction (see [Dependency direction](#workspace) and [Coupling, precisely](#coupling-precisely) below). They can be adopted at three independent levels: **forgectl alone**, **workctl alone**, or **forgectl plus workctl**. Which one fits depends on whether an existing agent harness (Claude Code, say) is already your home base, whether you just need a flow/vendor runner with your own notion of "what's next," or whether you want an unattended loop that owns the whole cycle.
 
 ### forgectl standalone — home base is an existing harness
 
 If Claude Code (or another agent harness) is already how work gets organized, forgectl can be adopted purely as its plan/state layer, with no workctl involved at all. Three ways this shows up:
 
 - **a) Custom skills that shell out to `forgectl`.** A Claude Code skill's actions are just shell commands, so a skill can call `forgectl show-ready`, `forgectl select-next`, `forgectl set-status`, and so on to read and mutate the DAG as part of an ordinary session. This is a skill *file* (markdown + instructions read by Claude Code), which is a different mechanism from a workctl "skill" (a registered flow, run — not spliced as text — wherever another flow references it) — see [Skills are flows](#skills-are-flows) below.
-- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats `.forgectl.db` as the source of truth for what to build next. Built at [`plugins/claude/forgectl`](plugins/claude/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review) and `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup`/`loop` commands (`loop` runs one bounded turn of the interim continuous loop, see the note on workctl below). `merge-feature` itself pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` after a successful merge (opt out with `--no-push`), so GitHub stays a backup mirror rather than a review gate — this used to be a separate plugin `PostToolUse` hook, folded into `merge-feature` so it fires for every caller (including `workctl` subprocesses), not just Bash commands Claude runs directly. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
-- **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one `.forgectl.db` without either needing to know about the other — they just can't write concurrently (see [Data flow between the binaries](#data-flow-between-the-binaries)).
+- **b) A Claude Code plugin that designates forgectl as the way to organize work.** Instead of one bespoke skill, a plugin can register forgectl-aware commands project-wide, so any session in a repo with the plugin installed treats the plan store as the source of truth for what to build next. Built at [`plugins/claude/forgectl`](plugins/claude/forgectl) — a private plugin, discoverable only through this repo's own local marketplace (`.claude-plugin/marketplace.json` at the repo root, not published anywhere; see the plugin's README for `/plugin marketplace add`/`--plugin-dir` install options) — bundling a skill that teaches the forgectl loop (pick work, record git/CI reality, check merge-readiness, merge — no PRs, no GitHub-side review) and `/forgectl:status`/`next`/`add`/`spec`/`replan`/`done`/`backup`/`loop` commands (`loop` runs one bounded turn of the interim continuous loop, see the note on workctl below). `merge-feature` itself pushes forgectl's configured trunk branch (`show-default-branch`) to `origin` after a successful merge (opt out with `--no-push`), so GitHub stays a backup mirror rather than a review gate — this used to be a separate plugin `PostToolUse` hook, folded into `merge-feature` so it fires for every caller (including `workctl` subprocesses), not just Bash commands Claude runs directly. Support for vendors other than Claude Code here is a later step — the plugin mechanism itself is Claude-Code-specific, unlike the vendor-agnostic [Agent vendors](#agent-vendors) below.
+- **c) Adhoc REPL work against `forgectl shell`.** A human, or an agent in an interactive session, can use the [interactive shell mode](#interactive-shell-mode) to sort, reorder, annotate, and add to forge state by hand, while a separate autonomous loop — `workctl loop`, or something else entirely — drives the actual feature work elsewhere against the same DB. Because forgectl doesn't know or care what's on the other end, this kind of adhoc curation and an unrelated automated loop can share one plan store without either needing to know about the other — see [Write Lock](#write-lock) above for how concurrent writers are actually handled.
 
 ### workctl standalone — a flow/vendor harness with no forge involved
 
@@ -224,19 +129,15 @@ Two of those arrows are newer than the rest, and both follow from `run:` being a
 
 ### Data flow between the binaries
 
-### Concurrent writers
+Both binaries read and write the **same plan store** (`<code-repo-stem>.plan` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `vendors`, `flows`, and `flow_executions` tables — held in the store's node-local `local.json` sidecar, not committed (there is no separate `skills` table — a skill is just a flow, see [Skills are flows](#skills-are-flows)).
 
-Every save rewrites the whole file, so a process that loaded a database, worked for a while, and then saved would silently discard anything another process wrote in between — and `workctl loop` holds one open for minutes.
-
-`load` records the file's (mtime, length); `save` refuses if that has changed, naming the reason. Readers are not blocked and no lock is held: the check turns a silent lost update into an error, which is what the "not meant to run concurrently" note previously left to good behaviour. A database that was never loaded, and a process saving repeatedly over its own writes, are both unaffected.
-
-Both binaries read and write the **same database file** (`.forgectl.db` by default, overridable with `--db`) via `forge_core::Database::load`/`save`. `forgectl` owns the schema; `workctl` calls `forge-core` directly rather than shelling out, and confines itself to the `vendors`, `flows`, and `flow_executions` tables (there is no separate `skills` table — a skill is just a flow, see [Skills are flows](#skills-are-flows)). Because each process loads, mutates, and saves the whole DB, the two are not meant to run concurrently against one file.
+Concurrent writers are an ordinary, expected case, not something the two binaries avoid: `workctl loop` holds a database open for minutes while its own child `forgectl` processes commit to the same store, several worktrees' agents save in parallel, and a sync fans out across features. [Write Lock](#write-lock) above is what makes that safe — the `flock`, the per-entity `Inspection` guards, and the plan-branch compare-and-swap all exist precisely because "the two run concurrently against one store" is the normal case here, not an edge case to be refused.
 
 ```
         ┌──────────┐   plan state    ┌──────────┐
         │ forgectl │ ───────────────▶│          │
-        │ (forge)  │◀─────────────── │ .forgectl│
-        └──────────┘  features,      │   .db    │
+        │ (forge)  │◀─────────────── │   plan   │
+        └──────────┘  features,      │  store   │
                       groups, gates  │          │
         ┌──────────┐                 │(forge-   │
         │ workctl  │ ───────────────▶│  core)   │
@@ -251,7 +152,7 @@ Both binaries read and write the **same database file** (`.forgectl.db` by defau
 `forge-core` contains four modules:
 - `model` — enums: `FeatureStatus`, `GateVerdict`, `FeatureKind`
 - `types` — structs: `Feature`, `Group` (recursive: children are `Feature`s or nested `Group`s, done-ness via a `CompletionRule`), `GroupChild`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, `RegisteredFlow`, `FlowVersion`, `FlowExecution`), governance types (`Budget`, `Spend`, `SpinCheckConfig`, `HaltReason`), `HumanFeedback`
-- `db` — `Database` struct, CRUD methods, persistence (bincode), sync bridge methods
+- `db` — `Database` struct, CRUD methods, persistence via the plan store (`crates/core/src/plan`), sync bridge methods
 - `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
 - `conditions` — deterministic condition evaluation for flow branching, and the only implementation of it in the workspace (`forge-flow` re-exports this one)
 
@@ -498,7 +399,20 @@ Per `docs/technical/multimaster-forge.md` §7. A node's identity is **one Ed2551
 
 **Signing is attribution, not defense.** This is the property most easily assumed the other way round, so it is stated here, in `crates/core/src/node.rs`'s module docs, in `node::SIGNING_IS_ATTRIBUTION`, and in `forgectl node show`'s own output. A signature records *which node* produced a plan or CI commit. It does not decide whether that record is believed: per §10, a CI result from a peer is trusted exactly as much as a local one, and the only gate is **admission** — an operator pairing a node into the fleet. Nothing verifies one: `git verify-commit`, `--verify-signature`, `%G?` and `gpg.ssh.allowedSignersFile` are greppable in the workspace only where this paragraph, `node.rs`'s module docs and one plan-store test comment name them in order to say they are unused. Exactly one function reads a signature back at all — `node::signature_carries_key`, which is `cfg(test)` and answers *which key signed*, so that the plan-store test can tell this node's signature from any other node's. A signature that cannot be made therefore costs the attribution and nothing else: `record_one_commit` retries the commit unsigned and says so on stderr, rather than failing the save.
 
-Admission and discovery — `node pair`, `node join`, the roster, the `git-serve` forced command — are §7's other half and are not implemented. `forgectl node` ships `init` and `show` only.
+### Admission and the roster
+
+§7's other half is implemented too: `forgectl node` ships `init`, `show`, `pair`, `join`, `list`, `remove` and `reconcile-keys`, not just the first two.
+
+- **Pairing admits a node into the fleet.** `forgectl node pair` opens a one-time listener — loopback-only unless `--listen` opts into more, a ten-minute TTL by default, one claim and then closed — and prints a code. `forgectl node join <addr> --code <code>` presents it and, on success, both sides learn about each other from the one exchange: the pairing node commits `peers/<joiner-id>.yaml` to its own plan store and reconciles its `authorized_keys`, and the joiner does the same for the pairing node — trust is symmetric, not something a second step has to complete separately. A `cluster.secret_env`-backed **unattended door** (`node pair --allow-unattended`, `node join --unattended`) admits with a shared secret read from an environment variable instead of an interactive code, for cloud-init and fleet automation. Implementation: `crates/core/src/pairing.rs`.
+- **The roster is an ordinary tracked file per node.** `peers/<node-id>.yaml` in the plan repo (`crates/core/src/roster.rs`) — committed the same way any other plan file is, so "gossip" needs no protocol of its own: it is whatever the plan store's own sync already does. `forgectl node list` prints the committed roster and classifies this project's `.forgectl.yaml` bootstrap seeds (`peers: <node-id>=<location>`, "enough to find the fleet from a fresh clone") against it — a seed naming an id the roster has never heard of is refused, the same shape as an unrecognized `known_hosts` entry. `forgectl node remove <id>` revokes by removing the roster entry and committing the removal; that fact spreads with no further human step, but turning it into a live `authorized_keys` change on every *other* node is a second, separate action each of them must still run — `forgectl node reconcile-keys` — since there is no sync daemon in this workspace yet. `git-serve` and `reconcile-keys` are `crates/core/src/access.rs`.
+- **`forgectl git-serve` is the forced command an admitted peer's `authorized_keys` line names.** It restricts that ssh session to `git upload-pack`/`git receive-pack` against forge repos, and a `receive-pack` gets a `pre-receive` hook that confines writes to `refs/forge/<that peer's node id>/*`. This is namespace ownership for multi-writer-ref correctness among peers who are already trusted, per the [signing paragraph above](#node-identity) — not a suspicion check.
+- **The roster is not yet wired into the peer-acknowledged claim protocol.** `forgectl node claim <task> --peer <node-id>=<path>` (`crates/core/src/claim_ack.rs`) is the multi-node counterpart to the single-store `claim`/`release-claim` documented under [Claims and leases](#claims-and-leases) above — it writes this node's own `refs/forge/<node-id>/claim/<task>`, asks every named peer, and holds only once every peer that answered has acknowledged, so the loser of a race never starts work it was refused. Today it still takes peers by explicit `--peer`/`--peer-repo` rather than reading them off the roster `node list` now knows about, so admission and discovery exist without yet giving this one caller automatic peer discovery — a real gap, not a documentation one.
+
+### Protocol version
+
+A project's committed `.forgectl.yaml` declares `forge_protocol_version` — not a data format version like `format_version` or `SCHEMA_VERSION` above, but a version of the *conversation* between two nodes: ref layout, claim-ack semantics, outcome shape, merge rules. Two nodes on different `forgectl` builds can silently disagree about that even when every file either one writes parses fine on its own, which is what this closes. `PROTOCOL_VERSION` (currently `1`) is the newest protocol a build speaks; `MIN_COMPATIBLE_PROTOCOL_VERSION` (currently `1` as well, so the window has had only one value so far) is the oldest it will still sync with — a peer whose declared version falls anywhere in that closed range is accepted, so a release that only widens the window never needs a whole fleet upgraded in lockstep before any two nodes can talk again; one outside it, in either direction, is refused. Implementation: `crates/core/src/protocol.rs`.
+
+`forgectl node peer-status` writes this node's resolved protocol version into its own plan store, at `refs/forge/<node-id>/protocol-version`, and prints it alongside the compatible range; `forgectl node sync-plan` is what reads that ref back out of a peer's store. It is named to match `docs/technical/multimaster-forge.md`'s own `ssh <peer> forgectl peer-status`, though nothing here dials ssh yet — the ref stands in for that channel today, announcing this node's own version into its own store rather than reaching out live, the same interim shape [`claim_ack`](#claims-and-leases)'s `--peer` takes above.
 
 ### Dependency cycles
 
@@ -510,46 +424,27 @@ There is no stored parent pointer (no `Phase.release_id` equivalent). A group's 
 
 ## Persistence
 
-- **Format**: Bincode (binary, not human-readable), pinned to `=1.3.3`.
-- **File**: Single file, default `.forgectl.db`, configurable via `--db <path>`.
-- **Write strategy**: Every mutating command saves immediately after execution.
-- **Atomicity**: Writes go to a temp file (`<db>.tmp`), then `fsync`, then `rename` over the target. A crash mid-write leaves the old file intact.
-- **Read-only commands**: Do not touch the database file.
-- **Startup**: If the DB file exists, it is loaded. If it doesn't, a fresh empty database is created. A missing file is not an error.
+- **Format**: One human-readable YAML file per feature, group and roster entry, plus `plan.yaml`, inside the plan repo — see [Plan Repo](#plan-repo) above. Not a single binary blob.
+- **Store**: default `<code-repo-stem>.plan`, a sibling of the code repo; configurable via `--db <path>`. `crates/core/src/plan/paths.rs` has the exact resolution rules.
+- **Write strategy**: every mutating command computes a full projection of the database, diffs it against what it loaded, and writes and commits only the files that actually changed — one plan-branch commit per save with a non-empty diff. A save whose diff is empty (most `sync-*` calls, a claim refresh that changed nothing) still persists the two node-local sidecars but makes no commit at all.
+- **Atomicity**: each changed file is written to a fresh temporary, hashed and staged into git's index directly (`update-index --cacheinfo`, never `git add` against the checkout), and the whole set is published by one compare-and-swap on the plan branch tip. See [Write Lock](#write-lock) above for what guards this against another writer.
+- **Read-only commands**: never touch the store.
+- **Startup**: a store that does not exist yet loads as an empty `Database` and creates nothing; the first *mutating* save bootstraps the bare repo and its checkout. A missing store is not an error.
 
 ### Schema versioning
 
-Every saved file begins with the magic `FORGEDB\0` and a little-endian `u32` schema version, followed by the bincode payload.
+Every plan file's own `format_version` — not a whole-store version — decides how it is read; see [Per-File Format Versions](#per-file-format-versions) above for the same/older/newer dispatch table. `SCHEMA_VERSION` (`crates/core/src/db_header.rs`) is a different, narrower thing now: the version of the **export envelope**, `{"schema_version": N, "db": {...}}`, that `export` writes and `import` reads. It used to be the on-disk schema version, stamped into a positional bincode blob that could not fail cleanly on a mismatch on its own; the plan store retired that failure mode, so this integer no longer gates anything on the ordinary load path.
 
-`SCHEMA_VERSION` in `crates/core/src/db.rs` is a **monotonic integer — increment it on every change to a persisted type**: a new field, a changed type, a renamed variant. Bincode is positional and not self-describing, so a build reading a mismatched file does not fail cleanly on its own; this integer is what makes it fail cleanly.
-
-| File | Result |
-|---|---|
-| Same version | Loads |
-| Newer version | Refused: "Upgrade forgectl" |
-| Older version | Refused: no migration exists yet |
-| No magic (pre-versioning) | Refused: layout unknown, would decode as garbage |
-
-Migrations are not implemented at the bincode layer. When one is needed there, dispatch on the version in `check_header` rather than refusing.
-
-**A load failure is fatal, by design.** A *missing* file already loads as an empty database, so an error always means the file exists and cannot be read. Both binaries exit non-zero rather than continuing — otherwise the next mutating command would save an empty database straight over the user's real one.
-
-**`export`/`import` is the practical way around a version bump**, and does not need a bincode migration to work. `export` writes `{"schema_version": N, "db": {...}}` as JSON. `import <file>` (or stdin) parses that back into a `Database` and saves it in the *current* binary's bincode format — `import` runs before the normal database load in `run()`, specifically so it still works when the on-disk file is the wrong version to load normally. The feature entries also carry the additive completion contract described above: `completed_at`, `completion_outcome`, `completion_source`, and `completion_resolution`. Import retains those facts when they are present and still accepts an older envelope that has only `archived_at`. A schema-version mismatch between the export and the running binary is not a hard refusal: JSON, unlike bincode, tolerates a field-removal bump on its own (extra keys are ignored), and a field-addition bump succeeds as long as the new field carries `#[serde(default)]` — which is why every field added *after* `claimed_by`/`claimed_at`/`ci_head_sha` should carry it too, going forward. Deserialization failure is the actual arbiter; a version mismatch just gets a printed note, not a refusal. `import` still refuses to silently clobber an existing file without `--force`.
-
-### Schema constraint: no self-describing types
-
-Bincode is **not self-describing** — it cannot deserialize types whose `Deserialize` impl calls `deserialize_any`. The practical consequence: **never put a `serde_json::Value` (or any similarly dynamic type) in a persisted struct.** It serializes without complaint and then fails on the *next* load with `Bincode does not support the serde::Deserializer::deserialize_any method`, taking the entire database with it — every table, not just the offending field.
-
-Store dynamic JSON as a `String` of raw JSON text and re-parse on demand. `FlowExecutedStep::parsed` does exactly this, and `persistence_roundtrip_after_json_flow_step` in `crates/core/src/db.rs` guards against a regression.
+**`export`/`import` is still the practical way to move or restore a whole plan.** `export` writes every feature and group as JSON, including the completion facts on done ones (`completed_at`, `completion_outcome`, `completion_source`, `completion_resolution`; an older envelope with only `archived_at` is still accepted on the way in). `import <file>` (or stdin) parses that JSON into a `Database` and saves it — through the same plan-store save path any other mutation uses, not a separate bincode writer. A `schema_version` mismatch between the export and the running binary is not a hard refusal: JSON tolerates a field-removal bump on its own (extra keys are ignored) and a field-addition bump as long as the new field carries `#[serde(default)]`, so a version mismatch prints a note rather than refusing. Deserialization failure is the actual arbiter. `import --force` adopts the store's current contents as the database's baseline before overwriting, so restoring a backup taken after a feature was deleted brings that feature back rather than leaving it stranded; without `--force`, `import` refuses to clobber an existing store.
 
 ### Crash safety
 
 | Scenario | Data loss |
 |---|---|
 | Clean exit | None |
-| SIGINT (Ctrl+C) | None (last mutation was saved) |
-| SIGKILL / OOM kill | None (last mutation was saved) |
-| Crash during write | None (atomic rename) |
+| SIGINT (Ctrl+C) | None (last committed save survives; an interrupted save is refused or reconciled on the next load, never left half-written — see [Write Lock](#write-lock)) |
+| SIGKILL / OOM kill | Same as above |
+| Crash during write | None: a save publishes by moving the plan branch ref last, after every file is staged, so a crash before that leaves the checkout and the branch in agreement on the old state |
 
 ## Configuration
 
@@ -653,13 +548,15 @@ Three states, deliberately distinct:
 
 An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAPS=re-plan` failing loudly beats it quietly granting nothing and refusing everything downstream for a reason nobody can see. A refusal exits 3 and names the command, the required capability, what the caller currently holds, and the `FORGECTL_CAPS` value that would fix it — preserving the existing grants rather than telling the caller to overwrite them with the one missing capability.
 
-The gate runs in `run()` **before the database is loaded**, so a refused command cannot create or touch `.forgectl.db`. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
+The gate runs in `run()` **before the plan store is loaded**, so a refused command cannot create or touch it. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
 
 Never gated: every read-only query, and everything that records what git or CI actually did without also declaring a verdict on it (`sync-*`, `set-branch`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
 
 `set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` moved out of that ungated set in `gate-sha-binding`: a gate verdict is mutable, hand-settable state, and stamping one — or merging on the strength of one, or moving what a verdict is even about, or replacing the whole store `import --force` can — is a stronger claim than recording what git/CI did. They now need the `gate` capability, not granted by default, listed in the table above.
 
 `FORGECTL_AGENT`, if set, names the caller in refusal messages. It grants nothing — it is a label for the log, not an identity check.
+
+**Identity is separate from capability, on purpose.** [Node identity](#node-identity) and [admission](#admission-and-the-roster) above answer *who this is* — a known Ed25519 key, a roster entry, a peer an operator chose to pair in. `FORGECTL_CAPS` answers a different question, *what this process may do right now*, and the two are computed independently and never consulted against each other: the caller's capabilities come from parsing the `FORGECTL_CAPS` environment variable alone, before the node's identity is even resolved, and the resolved node id is threaded into `check_capability` only to name the caller in a refusal message — the same read-only role `FORGECTL_AGENT` plays. So a node this fleet has admitted — one whose key is in the roster, whose commits and CI results this project already trusts per [Signing is attribution, not defense](#node-identity) — can still run a process with `FORGECTL_CAPS` unset or narrowed, and that process is refused `replan`/`gate` exactly as a stranger's would be: admission decides whether a peer is trusted, not what one specific invocation is allowed to rewrite. Implementation: `src/fragments/capabilities.rs` computes `granted` from the environment; `src/fragments/runtime.rs` resolves node identity afterward, for the message only.
 
 `show-capabilities` reports the caller's grants and what each one unlocks. Like the gate itself it runs before the database load, so it still answers in a repo whose database is missing or unreadable.
 
@@ -806,7 +703,9 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 
 ## Flow control
 
-`forge-flow` provides YAML-based control flow for stochastic/inference steps. The user defines a flow as YAML; `workctl` handles routing between steps; the inference agent simply responds to prompts. These commands live in `workctl`, not `forgectl`.
+`forge-flow` provides YAML-based control flow for a flow's steps — and a flow's steps are no longer only inference. A step has one of **two kinds**, read off which key it sets (`FlowStep` in `crates/flow/src/types.rs`): a `prompt:` step, unchanged from before — sent to an inference agent, routed on the parsed reply — and a `run:` step, one or more shell commands, deterministic, the same step shape [CI and review](#ci-and-review) above runs through `forgectl ci-exec`/`RunExecutor`. A flow also runs in one of **two scheduling modes**: **routed**, today's model, where `goto`/`branches`/`default` pick one next step at a time off what the model just said, natural for agent flows; or **scheduled**, where steps declare `needs:` and the engine runs the resulting DAG, fanning independent steps out in parallel (and, across a fleet, via the `ci-worker` pull loop above). A flow mixing `needs:` with `goto`/`branches` is refused at registration — the two modes don't compose within one flow, though a routed flow may still call a scheduled one as a nested `@skill:` reference. Both modes are the same engine underneath: a routed flow is, formally, the scheduled flow where every step needs the one before it — `crates/flow/src/scheduler.rs`'s own module doc makes exactly this claim, over the one `forge_core::dag::ready_among` call that both `Database::flow_advance` and `Scheduler::ready` share.
+
+**Which binary runs which kind.** `workctl` drives the routed, prompt-carrying path end to end (`flow start`/`advance`/`auto`, below) and composes in `forge-ci`'s `RunExecutor` for any `run:` step it meets along the way, rather than reimplementing `run:` itself. `forgectl` runs the other side: `ci-exec`/`run-ci` execute a `run:` step and refuse a `prompt:` step by name — the inference-agnostic boundary this project has kept since `forge-core` was first split out survives a shared engine because it's enforced at the executor trait (`RunExecutor::supports`), not by which crate happens to link what.
 
 A skill is just a flow, referenced by convention — see [Skills are flows](#skills-are-flows) below. There is no separate skill type, table, or command tree.
 
@@ -1013,7 +912,9 @@ YAML file → parse_flow_yaml → Flow { steps[] }
               flow_advance(response) → evaluate conditions → route
 ```
 
-`workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt. (`crates/flow::FlowExecutor` implements the same step/prompt/advance cycle as a standalone type, but nothing in `forgectl` or `workctl` currently drives it — the production path is `forge_core::Database`'s `flow_*` methods plus `workctl`'s `flow_engine`, described above.)
+`workctl` is the control plane — it evaluates conditions and routes between steps. The inference agent is the data plane — it just replies to each prompt.
+
+This used to be two implementations of the same cycle, and it is down to one now with one genuine leftover. `crates/flow::run_to_completion` (`crates/flow/src/executor.rs`) — not `forge_core::Database`'s `flow_*` methods directly — is the shared driver: `workctl/src/flow_engine.rs` calls it, plugging in `WorkctlPromptExecutor` as the `StepRunner` that supplies prompt replies, and `workctl`'s own earlier hand-rolled loop is retired (left commented out, by name, in the same file) rather than still running alongside it. What remains genuinely dead is `FlowExecutor` itself — a self-contained struct in that same `executor.rs`, offering the same step/prompt/advance cycle as an alternative, standalone driver to `run_to_completion`. Nothing in `forgectl` or `workctl` constructs one; it survives only inside `crates/flow`'s own test module, as the thing that proves routed and scheduled execution share one `Scheduler`. Removing it is still open work, tracked in `docs/technical/statemachine-dsl-unification.md`'s own phasing as the unfinished half of its consolidation phase — a real, small, named leftover, not a second production path.
 
 ## Dependencies
 
@@ -1036,24 +937,46 @@ YAML file → parse_flow_yaml → Flow { steps[] }
 | Crate | Used by | Purpose |
 |---|---|---|
 | clap (4) | `forgectl`, `workctl` | CLI argument parsing, derive-based |
-| serde (1) | `forge-core`, `forge-flow`, `forge-supervisor` | Serialization framework |
-| bincode (=1.3.3) | `forge-core` | Binary serialization of the database |
-| serde_json (1) | `forge-git`, `forge-ci`, `forge-core`, `workctl` | JSON parsing (workctl: parsing a spin-check judge's verdict) |
-| serde_yaml (0.9) | `forge-flow`, `forge-supervisor` | YAML parsing for flow definitions |
+| serde (1) | `forge-core`, `forge-flow`, `forge-supervisor`, `forge-ci` | Serialization framework |
+| serde_json (1) | `forge-git`, `forge-ci`, `forge-core`, `forge-agent`, `forge-supervisor`, `workctl` | JSON parsing (workctl: parsing a spin-check judge's verdict; `forge-core`: the plan store's node-local sidecars, `derived.json`/`local.json`) |
+| serde-saphyr (1) | `forge-core`, `forge-flow` | YAML parsing — for `forge-core` this is the plan store's own file format (see [Plan Repo](#plan-repo)); `serde_yaml` was retired workspace-wide after upstream archived it in 2024 |
 | shlex (1) | `forgectl` | Shell-style quoting for interactive input |
 
 No third-party C libraries: every crate above is pure Rust, so the binaries link nothing beyond the platform's own — `ldd target/release/forgectl` prints `libc`, `libgcc_s` and the loader, and that is the whole list. They are not static builds and do not claim to be. What they do depend on at run time is programs on `PATH` — `git` throughout, `docker` and (inside the container it starts) `sh -c` for the CI command, and `ssh-keygen` for `forgectl node init` (and for `node show` on a key whose `.pub` is missing). A host with no `docker` on `PATH` is refused by name rather than falling back to running the CI command directly (`ci-runs-unconfined`; `forge_sandbox::refuse_without_docker`). Reading a node key needs no subprocess: `crates/core/src/node.rs` computes the fingerprint itself, which is why it carries its own SHA-256 and base64.
 
 ## CI and review
 
-CI is not hardcoded to any language, framework, or tool. The user defines a **shell command** that forgectl executes on the feature's branch. Exit code 0 = green, non-zero = fail. stdout/stderr are captured for reporting.
+CI is not hardcoded to any language, framework, or tool. The unit of CI work is a **run step** — a step definition in the same flow-YAML dialect [Flow control](#flow-control) below uses, with `run:` as one or more shell commands. A project's single configured `ci.command` is not a separate mechanism; it desugars into exactly this shape, a one-step flow whose one step is that string (`ci_command_flow`/`ci_command_step`, `crates/ci/src/exec.rs`) — so everything below applies to it too, not just to a project that has written its own multi-step workflow.
 
 ### How it works
 
 1. User sets the CI command: `forgectl set-ci-command "cargo test"`. That writes `ci.command` into the committed `.forgectl.yaml` at the code repo root — not into the plan store — so a second host cloning the repo runs the same CI without being told (see [Configuration](#configuration)). The edit is left uncommitted for review, like any other change to the working tree.
 2. User names an image the command runs in — `ci.image` in the same file (a local image, a remote reference, or `dockerfile:<path>` naming a Dockerfile the harness builds), or nothing at all, in which case `sandbox.image` (the agent's) is used (see [Sandboxing](#sandboxing) and "Why Docker only" below). With neither set, `run-ci`/`ci-exec` refuse by name rather than falling back to the host.
-3. `run-ci <feature>` checks out the feature branch, confines `sh -c "<ci_command>"` inside a container built from the resolved image — mounting *only* the worktree, forwarding *no* ambient environment variable that `ci.env` does not name — records the exit code, switches back to main.
-4. The CI command can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. It cannot itself start containers (see "Docker-in-Docker" below) and it cannot reach a binary, a file, or an environment variable the image and the mount do not already provide.
+3. `run-ci <feature>` checks out the feature branch, confines the step's commands inside a container built from the resolved image — mounting *only* the worktree, forwarding *no* ambient environment variable that `ci.env` does not name — records the conclusion, switches back to main. This is the push path: one node, run in place, against one feature's branch.
+4. The step's commands can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. They cannot themselves start containers (see "Docker-in-Docker" below) and cannot reach a binary, a file, or an environment variable the image and the mount do not already provide.
+
+`.forgectl.yaml`'s own `ci.workflow: [{name, run}, ...]` — a list of named steps at the *project config* level, for when one command is not enough — parses and round-trips but nothing executes it yet; it is not the run-step mechanism below, which lives in the flow YAML a step is written in, not in this list.
+
+### Running one step anywhere: `ci-exec`
+
+`forgectl ci-exec --sha <sha> --step <step.yaml|-> --image <image>` is the stateless executor underneath `run-ci`: given a commit, a step definition, and an image, it makes a throwaway worktree, runs the step confined the same way, and reports the conclusion — reading no plan and accepting no `--db` (refused if passed), so it can be dispatched anywhere a shell can reach, including over ssh: `ssh builder 'cd /srv/ctl && forgectl ci-exec --sha <sha> --step -' < step.yaml`. `run-ci` and `ci-exec` share the one `RunExecutor` (`crates/ci/src/exec.rs`) that knows how to run a `run` step and refuses a `prompt` step by name — the same executor/step-kind split described under [Flow control](#flow-control) below.
+
+### Pulling work across a fleet: `ci-enqueue` and `ci-worker`
+
+Beyond running one step on one node, a step can be **queued** for any capable node to claim, rather than dispatched to a specific one — the pull side of `docs/technical/multimaster-forge.md` §6:
+
+- `forgectl ci-enqueue --sha <sha> --step <step.yaml> --image <image> [--workflow <name>] [--peer-repo <node-id>=<path>]...` publishes a job. Every named peer's *code* repository is pushed the commit first, and only once every push has succeeded is the queue entry written (`forge_core::ci_queue::enqueue`) — reversing that order is exactly the "job visible but its tree unreachable" race this ordering exists to prevent.
+- `forgectl ci-worker [--peer <node-id>=<path-to-its-plan-store>]... [--slots N]` is one pass of the pull loop: it folds candidate jobs from this node's own store and every named peer's, keeps the ones whose `runs-on` labels this node satisfies and for which it has a free slot, races for the earliest unclaimed one via the same peer-acknowledged claim protocol `forgectl node claim` uses (the job id standing in for the task), and on winning runs it through the identical `ci_exec` internals `ci-exec` itself calls. An operator keeps capacity fed with a loop around it (`while true; do forgectl ci-worker …; done`) — the command itself is one pass, the same short-lived shape every other forgectl command has.
+
+### Importing a GitHub Actions workflow
+
+`forgectl ci lint <file>` reads an existing `.github/workflows/*.yml` and reports, per construct, whether it maps onto a `run:` step or not — a third-party `uses:` gets checked against a small shim table (`actions/checkout` and `actions/cache`/`Swatinem/rust-cache` are no-ops here, `setup-*`/`dtolnay/rust-toolchain` are checked against what the image already provides, `rustsec/audit-check` maps to `cargo audit`; anything else is reported unsupported, never silently dropped — `forge_flow::parse::action_shim`). `forgectl ci import <file>` emits the equivalent flow YAML, or the same list of reasons it could not. Coverage is partial and honestly reported as such: `strategy`/`matrix` (no expansion yet), per-step `timeout-minutes`, `services`, job-level `needs`, an array `runs-on`, and top-level `env`/`permissions` are all still flagged unsupported by the importer today, even though a `run:` step written directly (not imported) already has its own `timeout-minutes`/`env`/`container`/`working-directory` fields — the gap is in what the importer maps, not in what a hand-written step can express.
+
+### Results keyed by configuration
+
+A step's result is not read off `ci_command`/`ci_head_sha` alone once more than one workflow exists. Every result is stored as a plan-repo YAML file, keyed by `ResultKey { sha, workflow, workflow_hash, image }` (`crates/core/src/plan/results.rs`), at `ci/<sha>/<workflow>-<hash of (workflow_hash, image)>/<step>.yaml`, written and committed through the same compare-and-swap every other plan-store write uses (see [Write Lock](#write-lock) above) — never a plain `git commit`. Reading a result under a key that never ran, or ran under a *different* configuration, both come back as absent by construction, not as an explicit comparison a caller could get wrong. `run-ci`'s own write and `ci-worker`'s own "already done, don't re-claim" check both go through this one store and key. `WORKFLOW_NAME = "ci"` is the one workflow name a plain `ci.command`/`run-ci` run ever produces; the legacy `ci_checks_green`/`ci_head_sha` fields remain the verdict of record for a project that has declared no `required_checks`, and the generalized predicate that reads the keyed store lives beside them (`forge_core::required_steps_not_successful` — see [Step results](#step-results) below).
+
+This is a different store from the **cost-log** key below, deliberately: a step result is a plan-store fact keyed *with* a sha because "did this exact commit pass" is the question a merge gate asks; a cost sample is a node-local performance observation keyed *without* one, because "how expensive does this step tend to be" should survive the feature that first produced it.
 
 ### Cost accounting
 
@@ -1612,7 +1535,7 @@ The vendor is spawned into its own new process group (`spawn`, via std's `proces
 
 **`memory_limit_bytes` is enforced, reactively.** `wait_for` polls the vendor's whole process group's RSS (summed across every process sharing its pgid, via `ps -eo pid,pgid,rss` — not just the tracked pid, since `sh -c "$ci_command"` runs the actual command as a real child with its own footprint that the wrapper shell's own RSS would never show) and kills the group once the total exceeds the limit. Deliberately not `setrlimit`/cgroups, which would mean a `libc` dependency; the trade-off is a poll-interval delay between the limit being crossed and the kill landing, and no enforcement if the `ps` invocation fails.
 
-Vendor stdout/stderr (`forge-agent`) and the git/CI wrapper (`forge-git`, which `forge-ci` shells the configured CI command through) both cap how much output they read into memory — 16MB each, past which the pipe is still drained (avoiding the deadlock a partially-read pipe would cause) but the excess is discarded rather than held. Flow step responses persisted to the database (`Database::flow_advance`) are capped at 4000 characters for the same reason `forge-workflow` already caps CI output: retained for audit/history, not re-parsed, so truncating costs nothing functional — the value actually used for prompt interpolation is captured separately, before the cap runs. Measured against this repo's own `.forgectl.db` (62KB, 28 features): a full-database rewrite on every save is not a real cost at realistic sizes, so incremental checkpointing was not built — the response cap above was the actual unbounded-growth vector, and it is now bounded.
+Vendor stdout/stderr (`forge-agent`) and the git/CI wrapper (`forge-git`, which `forge-ci` shells the configured CI command through) both cap how much output they read into memory — 16MB each, past which the pipe is still drained (avoiding the deadlock a partially-read pipe would cause) but the excess is discarded rather than held. Flow step responses persisted to the plan store (`Database::flow_advance`) are capped at 4000 characters for the same reason `forge-workflow` already caps CI output: retained for audit/history, not re-parsed, so truncating costs nothing functional — the value actually used for prompt interpolation is captured separately, before the cap runs. The plan store's own save already writes only the files that changed rather than rewriting everything on every save (see [Persistence](#persistence) above), so the response cap above is the real unbounded-growth vector this project has had to bound, not a whole-store rewrite cost.
 
 ## Generic grouping
 
@@ -1647,7 +1570,6 @@ The proposal sketched a softer landing than what actually shipped, once it came 
 
 ## Future considerations
 
-- **Versioned schema**: Bincode doesn't natively support schema migration. A version byte prefix would allow graceful upgrades.
 - **Server mode**: For multi-user concurrency, the in-memory model could be fronted by a TCP/WebSocket server.
 - **Query layer**: At scale (1000+ features), an in-memory index or SQLite cache would improve search performance over linear scans.
 ## Hidden gh recovery aliases

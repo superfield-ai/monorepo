@@ -1,11 +1,22 @@
 # Multimaster forge: the plan as a git repo, nodes as peers
 
-**Status: adopted 2026-08-22.** Written 2026-08-21 after a design discussion
-and one review pass, and accepted in full the following day; groups E2 through
-E7 of the plan proceed on this basis. Nothing here is implemented yet — adoption
-commits to the design, not to a delivery date. Every question that gated later
-work is answered under [Decisions at adoption](#decisions-at-adoption) below.
-Companion:
+**Status: adopted 2026-08-22, and substantially shipped since.** Written
+2026-08-21 after a design discussion and one review pass, and accepted in full
+the following day; groups E2 through E7 of the plan proceed on this basis.
+**This document is the design rationale, not a description of the current
+system** — read [`../architecture.md`](../architecture.md) for what actually
+shipped: the plan repo and per-node ref namespaces (§1, §2), sync/merge/claims
+(§3, §5), CI fan-out via `ci-exec`/`ci-enqueue`/`ci-worker` (§6), node
+identity, pairing and the roster (§7), and the protocol-version check (§8) are
+all implemented, not proposed. Two gaps are honestly still open, so a reader
+should not assume every sentence below is current: the peer-acknowledged claim
+protocol (`forgectl node claim`) still takes peers by explicit
+`--peer`/`--peer-repo` rather than discovering them from the roster `node
+pair`/`node join` now populate, and `node peer-status`/`node sync-plan` still
+carry the protocol-version check through the shared plan-store git repository
+rather than dialing ssh directly, the way §5's "same direct ssh channel" and
+§7 both describe. Every question that gated later work is answered under
+[Decisions at adoption](#decisions-at-adoption) below. Companion:
 [`statemachine-dsl-unification.md`](statemachine-dsl-unification.md), which
 decides what *drives* the state this document decides where to *keep*.
 

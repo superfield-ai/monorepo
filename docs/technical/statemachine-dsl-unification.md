@@ -1,12 +1,40 @@
 # One state machine: unifying agent flows and CI workflows
 
-**Status: adopted 2026-08-22.** Written 2026-08-21, accepted with
-[`multimaster-forge.md`](multimaster-forge.md) — which decides *where* state
-lives, where this decides *what drives it*. Groups E3 and E7 proceed on this
-basis. Adoption committed to the design, not to a delivery date; the only part
-built so far is the single condition evaluator from phase 1, and it landed in
-`forge-core` rather than `forge-flow` — see [Consolidation](#8-consolidation).
-Everything else below is still a proposal. Questions that gated later work are
+**Status: adopted 2026-08-22, and most of it shipped since.** Written
+2026-08-21, accepted with [`multimaster-forge.md`](multimaster-forge.md) —
+which decides *where* state lives, where this decides *what drives it*.
+Groups E3 and E7 proceed on this basis. **Read
+[`../architecture.md`](../architecture.md) for the current description**,
+specifically its [Flow control](../architecture.md#flow-control) and
+[CI and review](../architecture.md#ci-and-review) sections — most of phases 1
+through 3 below have landed: the single condition evaluator (phase 1, still in
+`forge-core` re-exported from `forge-flow` — see
+[Consolidation](#8-consolidation)); the outcome model and `run` steps, with
+`ci_command` desugaring into a one-step flow (phase 2); and scheduled mode —
+`needs:`, the DAG scheduler, the lint against mixing it with `goto`/`branches`,
+`runs-on` labels, and `check-merge-ready` reading per-step conclusions (phase
+3). Phase 5 (workctl driving the shared engine) has also landed:
+`workctl`'s `flow_engine` calls `forge_flow::run_to_completion` rather than
+running its own loop. Phase 4, the Actions-shaped surface, is **partial**: the
+third-party `uses:` shim table exists (`forge_flow::parse::action_shim` —
+`actions/checkout` and `actions/cache`/`Swatinem/rust-cache` as no-ops,
+`setup-*`/`dtolnay/rust-toolchain` checked against the image, `rustsec/audit-check`
+mapped to `cargo audit`, anything else a hard parse-time error) and is usable
+both from a native flow step's own `uses:` key and from `forgectl ci lint`/`ci
+import`, which do exist and do read a real `.github/workflows/*.yml` file. But
+the importer still reports several Actions constructs — `strategy`/`matrix`
+(no expansion), per-step `timeout-minutes`, `services`, job-level `needs`, a
+`runs-on` array, top-level `env`/`permissions` — as unsupported rather than
+mapping them, even though a *native* `run:` step written directly against the
+flow YAML already has `timeout-minutes`/`env`/`container`/`working-directory`
+fields of its own; closing that gap is the importer catching up to what the
+step type can already express, not new step-type work. What is honestly still
+wholly unbuilt: phase 1's own leftover, deleting the dead `FlowExecutor`
+struct (see the diagram at the end of
+[Flow control](../architecture.md#flow-control) in the main document); and
+phase 6, moving flow definitions out of the database and into files under
+`.forgectl/flows/` — `workctl flow register` still copies YAML into the plan
+store's local sidecar, as it always did. Questions that gated later work are
 answered under [Decisions at adoption](#decisions-at-adoption).
 
 ## Summary
