@@ -122,3 +122,83 @@ matter to the loop working at all:
   `ci-zero-tests-blocks-merge`, adopted separately. The two together decide what
   a green gate asserts: this one what the command may touch, that one what its
   output has to prove.
+
+## Per-step capability grants
+
+**Status: adopted 2026-09, implemented by `flow-ci-container-capabilities`.**
+"One policy" does not mean "one policy for every step forever." A step that
+genuinely needs more than the default confined sandbox — a package-fetch step
+needing network, most concretely — used to force a choice between weakening
+confinement for the whole run and hand-editing `docker_args` around it. This
+section is the third option, and it is deliberately narrow: it changes *what
+one step's container is confined by*, never the deny-by-default policy
+itself.
+
+**The trust boundary, stated once.** A `FlowStep` (`workctl`) or a `CiStep`
+(`ci.workflow`) may carry `capabilities: [network]` — but both are committed,
+untrusted-author content in a shared repository, the same class of input this
+whole document exists to confine. So a declaration is only ever a *request*.
+It changes what a container actually gets only when this node's own operator
+has separately allow-listed it, in `capability_grants:` under
+`~/.config/forgectl/config.yaml` — a file this node's own operator controls,
+never a project's `.forgectl.yaml` and never an environment variable. Both of
+those alternatives were considered and rejected on purpose:
+
+- **Not `.forgectl.yaml`.** That file is exactly the untrusted input a
+  capability request comes from; letting it also grant itself the request
+  would defeat the boundary in one step. `crate::config`'s two-layer split —
+  `PROJECT_SECTIONS` vs. `GLOBAL_SECTIONS`, the same split that already keeps
+  `SandboxConfig`'s docker arguments out of committed config — is what
+  refuses a project file that tries to set `capability_grants:`, by name, at
+  parse time.
+- **Not an environment variable.** `FORGECTL_CAPS` (`src/fragments/capabilities.rs`)
+  already gates forgectl's *own* subcommands this way, and it is a known
+  weak spot precisely because it is read from the calling process's own
+  environment — trivially self-settable by whatever is doing the calling.
+  A grant that decides what a *confined, untrusted* step's container gets
+  must not be reachable the same way; a config key an operator writes to a
+  file on disk is.
+
+A request with no matching grant fails the step with a clear, actionable
+reason — naming the capability, the step, and the exact `capability_grants:`
+stanza that would grant it — before anything is spawned. There is no silent
+fallback to confined-as-usual (a `run:` step's declared-but-ungranted request
+is a fatal, spelled-out refusal, not a container that quietly keeps running
+without it) and no silent escalation (an unrecognized capability name is
+refused at config-parse time, for the same reason an unrecognized top-level
+key is: a name nobody reads is a setting that silently does nothing).
+
+**One implementation, both callers.** `forge_core::container_capability::resolve`
+is the only function that turns a request plus a grant list into a decision,
+and `forge_ci::exec::RunExecutor::run_full_env_with_grants` is the only place
+that decision is applied to a step's `SandboxConfig` — the same shared
+executor `forgectl ci-exec` and `workctl`'s flow engine already both funnel
+every `run:` step through (see that module's own doc comment, "one place a
+run step is executed"). `network`, granted, moves the container from
+`--network=none` to `--network=bridge` — the same vocabulary
+`workctl sandbox set --network bridge` already uses for the agent sandbox.
+
+**Only `network` is wired up today.** The mechanism — a closed, named
+vocabulary of capabilities, a request on the step, a node-local grant, one
+resolver — is built to extend to a docker-args, image-override, or
+resource-limit capability later without redesign, but this feature lands
+exactly one, fully wired: declaration, grant, enforcement, and a real
+confined-vs-granted proof (`crates/ci/src/exec.rs`'s
+`a_declared_capability_with_no_grant_is_refused_and_the_network_stays_confined`
+and `a_declared_capability_with_a_matching_grant_reaches_the_network` — both
+run against real Docker, against the actual host this repository's own CI
+command failed to reach: `index.crates.io`, the same `cargo fetch --locked`
+dependency this feature exists to unblock).
+
+**Introspection.** `workctl flow show <id>` lists, per step, every declared
+capability and whether this node's `capability_grants:` cover it —
+`forge_core::container_capability::describe`/`describe_lines` is what
+computes that, so an operator can audit a flow's capability requests without
+reading its YAML or writing the request out by hand. `ci.workflow` has no
+introspection surface yet — it has no execution surface at all yet, either
+(`CiSection::workflow`'s own doc comment); this feature declares the field
+and enforces it the moment something runs a `CiStep`-derived step (which
+`forgectl ci-exec` already does, converting a parsed step definition into
+exactly the shared `FlowStep`/`RunExecutor` path above), but a `ci.workflow`
+describe command is left to whichever feature adds `ci.workflow` execution
+itself.

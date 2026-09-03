@@ -1,6 +1,7 @@
     use super::*;
 
     use crate::plan::test_support::{lock_process_env, scratch_name};
+    use crate::CapabilityGrant;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(scratch_name(name));
@@ -53,10 +54,12 @@
                     CiStep {
                         name: "lint".to_string(),
                         run: "cargo clippy --workspace".to_string(),
+                        capabilities: Vec::new(),
                     },
                     CiStep {
                         name: "test".to_string(),
                         run: "cargo test --workspace".to_string(),
+                        capabilities: vec!["network".to_string()],
                     },
                 ],
                 required_checks: vec!["test".to_string()],
@@ -96,6 +99,10 @@
                 grep_horizon_days: 14,
                 compress_beyond_horizon: true,
             },
+            capability_grants: vec![CapabilityGrant {
+                capability: "network".to_string(),
+                step: "fetch".to_string(),
+            }],
         }
     }
 
@@ -240,6 +247,7 @@
             value: vec![CiStep {
                 name: "test".to_string(),
                 run: "cargo test".to_string(),
+                capabilities: Vec::new(),
             }],
             layer: Layer::Project,
         };
