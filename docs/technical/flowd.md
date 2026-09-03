@@ -1,7 +1,9 @@
 # flowd: sealed capability and secret resolution for step execution
 
-**Status: adopted as a daemon, 2026-09-03 — see
-[Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon).**
+**Status: adopted as a daemon, 2026-09-03. The definitive specification is
+[`daemon.md`](daemon.md); this document is the design rationale.** See
+[Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon) for
+what changed and why.
 Companions: [`statemachine-dsl-unification.md`](statemachine-dsl-unification.md)
 (what drives a step), [`multimaster-forge.md`](multimaster-forge.md) (where
 state lives), and [`capability-grants.md`](capability-grants.md) (the CLI
