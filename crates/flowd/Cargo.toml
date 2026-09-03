@@ -1,0 +1,30 @@
+[package]
+name = "forge-flowd"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "forge_flowd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flowd"
+path = "src/main.rs"
+
+[dependencies]
+# For `SandboxConfig` — the caller-supplied container config `Bound`'s
+# construction (§6.3 of docs/technical/daemon.md) starts from. Nothing else
+# from forge-core is needed yet: the daemon-side capability vocabulary is its
+# own copy (see src/capability.rs's doc comment for why it is not the
+# `crates/core/src/container_capability.rs` type).
+forge-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# config.yaml/policy.yaml are YAML, parsed the same way the rest of the repo
+# parses YAML (crates/flow/src/parse.rs) — serde_yaml is archived upstream.
+serde-saphyr = "1"
+# `SO_PEERCRED` (crates/flowd/src/peercred.rs): std's `UnixStream::peer_cred`
+# is unstable (`peer_credentials_unix_socket`, rust-lang/rust#42839), so this
+# reaches it directly via `getsockopt`/`libc::ucred`. Already present in this
+# machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
+libc = "0.2"

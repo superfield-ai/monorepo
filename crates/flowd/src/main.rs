@@ -1,0 +1,145 @@
+//! `flowd` — the per-node daemon (`docs/technical/daemon.md`).
+//! `flowd-bound-scaffold`: self-check, then a `run_step`-only socket server.
+//! No container is spawned yet (criterion 1); `flowd-switch-run-executor`
+//! adds that.
+
+use forge_flowd::config::load_flowd_config;
+use forge_flowd::selfcheck::{real_paths, self_check};
+use forge_flowd::server;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
+
+fn main() -> ExitCode {
+    let config_path = parse_config_path(std::env::args().skip(1));
+
+    // policy.yaml is config.yaml's sibling — see
+    // `forge_flowd::selfcheck`'s doc comment on why this is derived rather
+    // than a second hardcoded constant.
+    let policy_path = config_path
+        .parent()
+        .map(|dir| dir.join("policy.yaml"))
+        .unwrap_or_else(|| PathBuf::from("/etc/flowd/policy.yaml"));
+
+    // The self-check's path table needs cache_root/log_root, which live in
+    // config.yaml — so config.yaml must parse before the table can even be
+    // built. `self_check` (called below) re-parses it as part of its own
+    // "config parses" check; this first parse exists only to read those two
+    // fields, and a parse failure here is reported the same way a parse
+    // failure inside `self_check` would be.
+    let config = match load_flowd_config(&config_path) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
+    // on every start, owned by the unit's `Group=flowd` — not the
+    // `flowd-clients` group §3 lists, since `RuntimeDirectory=` has no
+    // separate group knob (`man systemd.exec`). flowd corrects it itself,
+    // before the self-check reads it, so a fresh boot does not spuriously
+    // refuse to start over ownership only flowd itself (a member of both
+    // groups once `scripts/install-flowd.sh` has run) can fix. Best effort:
+    // if it fails, the self-check below reports the real, current state —
+    // including this one still being wrong — by name.
+    let run_dir = config
+        .run_root
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/run/flowd"));
+    forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
+
+    let entries = match real_paths(
+        &config_path,
+        &config.cache_root,
+        &config.run_root,
+        &config.log_root,
+    ) {
+        Ok(entries) => entries,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(failure) = self_check(&config_path, &policy_path, &entries) {
+        eprintln!("flowd: refusing to start: {failure}");
+        return ExitCode::FAILURE;
+    }
+
+    let listener = match server::bind(&config.socket) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!(
+                "flowd: refusing to start: could not bind {}: {e}",
+                config.socket.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!("flowd: listening on {}", config.socket.display());
+    // §5.2's "re-read from disk on every request" — applied to
+    // `capability_grants` here too, so a live grant edit takes effect on
+    // the next connection without a restart.
+    server::serve(&listener, move || {
+        load_flowd_config(&config_path)
+            .map(|c| c.capability_grants)
+            .unwrap_or_else(|e| {
+                eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
+                Vec::new()
+            })
+    });
+}
+
+/// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other
+/// flags — a socket-path override belongs to config.yaml, not the CLI
+/// (criterion 2's "configuration, not a constant" applies to flowd's own
+/// side too).
+fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            if let Some(path) = args.next() {
+                return PathBuf::from(path);
+            }
+        } else if let Some(path) = arg.strip_prefix("--config=") {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from(DEFAULT_CONFIG_PATH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_the_standard_config_path() {
+        let path = parse_config_path(std::iter::empty());
+        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG_PATH));
+    }
+
+    #[test]
+    fn accepts_space_separated_config_flag() {
+        let path = parse_config_path(
+            vec![
+                "--config".to_string(),
+                "/scratch/etc/flowd/config.yaml".to_string(),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
+    }
+
+    #[test]
+    fn accepts_equals_form_config_flag() {
+        let path = parse_config_path(
+            vec!["--config=/scratch/etc/flowd/config.yaml".to_string()].into_iter(),
+        );
+        assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
+    }
+}

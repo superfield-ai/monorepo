@@ -1,0 +1,186 @@
+//! `/etc/flowd/config.yaml` and `/etc/flowd/policy.yaml`
+//! (`docs/technical/daemon.md` §5.1, §5.2).
+//!
+//! Only the fields `flowd-bound-scaffold` actually acts on are typed
+//! strictly; the sections owned by later ledger features (`network_grants`,
+//! `secret_grants`, `push`, and all of `policy.yaml`'s `gate` entries) are
+//! accepted as opaque JSON so that an operator who has already written the
+//! full §5.1/§5.2 example (this feature ships no caller that reads those
+//! sections yet, but the config *file* is the one artifact every later
+//! flowd feature shares) does not get an "unparseable config" refusal for
+//! content this step simply does not act on yet. `capability_grants` is the
+//! one section this step both parses *and* enforces, so it alone is closed
+//! and typed (`crate::capability::CapabilityGrant`), matching
+//! `container_capability`'s own "unknown key is an error, not a silent
+//! miss" rule for the section that actually gates anything.
+
+use crate::capability::CapabilityGrant;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+fn default_socket() -> PathBuf {
+    PathBuf::from("/run/flowd/flowd.sock")
+}
+
+fn default_cache_root() -> PathBuf {
+    PathBuf::from("/var/lib/flowd/cache")
+}
+
+fn default_run_root() -> PathBuf {
+    PathBuf::from("/run/flowd/runs")
+}
+
+fn default_log_root() -> PathBuf {
+    PathBuf::from("/var/log/flowd")
+}
+
+/// `/etc/flowd/config.yaml`. The socket path is read from here — never a
+/// constant — matching criterion 2's requirement on the client side
+/// (`crates/core/src/bound.rs`): the two ends of the same socket must not be
+/// able to drift by one being configurable and the other hardcoded.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FlowdConfig {
+    #[serde(default = "default_socket")]
+    pub socket: PathBuf,
+    #[serde(default)]
+    pub egress_network: Option<String>,
+    #[serde(default = "default_cache_root")]
+    pub cache_root: PathBuf,
+    #[serde(default = "default_run_root")]
+    pub run_root: PathBuf,
+    #[serde(default = "default_log_root")]
+    pub log_root: PathBuf,
+    #[serde(default)]
+    pub capability_grants: Vec<CapabilityGrant>,
+    /// `flowd-network-egress` owns this; accepted-but-unused here so a
+    /// fuller config.yaml still parses.
+    #[serde(default)]
+    pub network_grants: Vec<serde_json::Value>,
+    /// `flowd-secrets` owns this; accepted-but-unused here, same reasoning.
+    #[serde(default)]
+    pub secret_grants: Vec<serde_json::Value>,
+    /// `flowd-gate-authority` owns this; accepted-but-unused here.
+    #[serde(default)]
+    pub push: Option<serde_json::Value>,
+}
+
+/// `/etc/flowd/policy.yaml`. Nothing in `flowd-bound-scaffold` reads
+/// `gate` — the `Gate` request kind is `flowd-gate-authority` — but the
+/// self-check (criterion 6) must still confirm the file parses as YAML, so
+/// it is typed loosely rather than not read at all.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub gate: Vec<serde_json::Value>,
+}
+
+/// Read and parse `path` as [`FlowdConfig`]. The one error string names the
+/// path — every self-check/config failure in this crate does, matching
+/// `daemon.md` §3's "a failed self-check prints one line naming the path".
+pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_saphyr::from_str(&text).map_err(|e| format!("{}: YAML parse error: {e}", path.display()))
+}
+
+/// Read and parse `path` as [`PolicyConfig`].
+pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_saphyr::from_str(&text).map_err(|e| format!("{}: YAML parse error: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_section_5_1_example_parses() {
+        let yaml = r#"
+socket: /run/flowd/flowd.sock
+egress_network: forgectl-egress
+cache_root: /var/lib/flowd/cache
+run_root: /run/flowd/runs
+log_root: /var/log/flowd
+capability_grants:
+  - capability: network
+    step: ""
+  - capability: { image: "ci-deploy:latest" }
+    step: push-image
+  - capability: { docker_arg: "--ulimit=nofile=65536" }
+    step: ""
+network_grants:
+  - step: ""
+    proxy: "http://forgectl-egress-proxy:3128"
+    allow: ["index.crates.io", "static.crates.io"]
+secret_grants:
+  - name: registry-token
+    project: ctl
+    step: push-image
+    source: { file: /etc/flowd/secrets/registry-token }
+push:
+  remote: arbiter
+  key: /etc/flowd/push-key
+  git_identity: "flowd <flowd@node-e691333>"
+"#;
+        let config: FlowdConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(config.socket, PathBuf::from("/run/flowd/flowd.sock"));
+        assert_eq!(config.capability_grants.len(), 3);
+        assert_eq!(config.egress_network.as_deref(), Some("forgectl-egress"));
+    }
+
+    #[test]
+    fn defaults_apply_when_only_capability_grants_is_given() {
+        let config: FlowdConfig = serde_saphyr::from_str("capability_grants: []\n").unwrap();
+        assert_eq!(config.socket, default_socket());
+        assert_eq!(config.cache_root, default_cache_root());
+        assert_eq!(config.run_root, default_run_root());
+        assert_eq!(config.log_root, default_log_root());
+    }
+
+    #[test]
+    fn section_5_2_policy_example_parses() {
+        let yaml = r#"
+gate:
+  - uid: 1000
+    project: ctl
+    commands: [merge-feature, set-ci, set-review]
+    expires_at: 2026-09-05T18:00:00Z
+    features: ["*"]
+"#;
+        let policy: PolicyConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(policy.gate.len(), 1);
+    }
+
+    #[test]
+    fn unparseable_config_is_a_named_error() {
+        let dir = tempdir();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "capability_grants: [this is not valid: yaml: at all\n",
+        )
+        .unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{}", err);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_config_file_is_a_named_error() {
+        let path = Path::new("/nonexistent/definitely/not/here/config.yaml");
+        let err = load_flowd_config(path).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{}", err);
+    }
+
+    fn tempdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flowd-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
