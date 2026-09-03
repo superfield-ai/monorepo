@@ -580,6 +580,13 @@ claim/lease work, the re-verify-at-merge and configuration-digest halves of
   dir — now resolving to the plan repo's checkout.
 - The README's "no server" stance: no daemon, no API. `sshd` was already
   there; the forced command is a restriction on it, not a service.
+  *Amended 2026-09-03:* one per-node daemon now exists, `flowd`
+  ([`flowd.md`](flowd.md), revision section). It is node-local, holds no
+  cross-node state and answers no remote query, so every property this
+  document derives from isomorphic, coordinator-free nodes is unchanged;
+  only the literal "no daemon" is no longer true. "No API" survives in the
+  sense meant here: flowd exposes no status or query surface, only
+  `RunStep` and `Gate` requests over a local unix socket.
 
 ## Phasing
 

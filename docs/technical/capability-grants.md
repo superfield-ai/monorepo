@@ -338,6 +338,15 @@ So a future reader does not re-propose these:
 
 ## Status / next step
 
+**Decided 2026-09-03: Option 3.** The operator chose the daemon-mediated
+check, and resolved its prerequisite by making `flowd` itself the per-node
+daemon — see [`flowd.md`](flowd.md), *Revision: flowd is a daemon*. The
+blocker described under Option 3 above ("there is no daemon today") is
+therefore no longer true; the implementation is the `flowd-gate-authority`
+feature, and the design it builds against is flowd.md's revision section
+rather than anything added to this document. The text below is the original
+undecided status, kept as written.
+
 This document does not make the pick. It lays out three options — two
 buildable inside forgectl today (Options 1 and 2), one that only becomes
 buildable once a `flowd`-shaped process boundary exists *and* someone
