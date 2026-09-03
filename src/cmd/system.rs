@@ -355,6 +355,7 @@ mod tests {
             status: FeatureStatus::Specced,
             archived_at: None,
             acceptance_criteria: vec!["criterion".to_string()],
+            checklist: Vec::new(),
             test_plan: vec!["test".to_string()],
             agent_handoff: String::new(),
             dependencies: Vec::new(),

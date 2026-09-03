@@ -1122,6 +1122,7 @@ impl Database {
             status: FeatureStatus::InProgress,
             archived_at: None,
             acceptance_criteria: Vec::new(),
+            checklist: Vec::new(),
             test_plan: Vec::new(),
             agent_handoff: String::new(),
             dependencies: Vec::new(),

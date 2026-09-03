@@ -13,6 +13,7 @@ pub fn make_feature(id: &str) -> Feature {
         branch_name: format!("feature/{}", id),
         status: FeatureStatus::Proposed,
         acceptance_criteria: vec!["crit 1".to_string()],
+        checklist: Vec::new(),
         test_plan: vec!["test 1".to_string()],
         agent_handoff: "do stuff".to_string(),
         dependencies: Vec::new(),
@@ -457,6 +458,18 @@ pub fn every_gated_command() -> Vec<Commands> {
         Commands::SetTestSurfaces {
             id: "a".into(),
             surfaces: vec!["unit".into()],
+        },
+        Commands::AddChecklistGroup {
+            feature_id: "a".into(),
+            group_id: "g".into(),
+            title: "Ship checklist".into(),
+            ordering: ChecklistOrdering::Unordered,
+        },
+        Commands::AddChecklistItem {
+            feature_id: "a".into(),
+            group_id: "g".into(),
+            item_id: "i".into(),
+            text: "do the thing".into(),
         },
         Commands::SetCi {
             id: "a".into(),

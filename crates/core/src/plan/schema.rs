@@ -52,10 +52,14 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::dag;
 use crate::db::Database;
-use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
+use crate::model::{
+    ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureStatus, GateVerdict,
+};
 use crate::plan::yaml;
 use crate::plan::{git, Dormancy, StoreState};
-use crate::types::{CompletionRule, Feature, Group, GroupChild, ParallelGroup};
+use crate::types::{
+    ChecklistGroup, ChecklistItem, CompletionRule, Feature, Group, GroupChild, ParallelGroup,
+};
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -159,6 +163,18 @@ pub struct FeatureFileV1 {
     pub dependencies: Vec<String>,
     #[serde(serialize_with = "yaml::prose_list")]
     pub acceptance_criteria: Vec<String>,
+    /// The structured checklist groups belonging to this feature — see
+    /// [`crate::types::ChecklistGroup`]. `#[serde(default)]` on the ancestor
+    /// ([`FeatureFileV0`]) is what lets a file written before this key
+    /// existed still parse; a current-version file that predates the
+    /// checklist feature falls into the same default, since the key is
+    /// simply absent. Neither case loses anything a reader would notice:
+    /// [`crate::types::Feature::effective_checklist`] synthesizes the legacy
+    /// default group from `acceptance_criteria` on demand whenever this comes
+    /// back empty — see [`FeatureFileV1::into_feature`]'s doc comment for why
+    /// that synthesis is deliberately *not* done here, at load.
+    #[serde(default)]
+    pub checklist: Vec<ChecklistGroupFile>,
     #[serde(serialize_with = "yaml::prose_list")]
     pub test_plan: Vec<String>,
     #[serde(serialize_with = "yaml::prose")]
@@ -213,6 +229,8 @@ pub struct FeatureFileV0 {
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
     #[serde(default)]
+    pub checklist: Vec<ChecklistGroupFile>,
+    #[serde(default)]
     pub test_plan: Vec<String>,
     #[serde(default)]
     pub agent_handoff: String,
@@ -248,6 +266,7 @@ impl FeatureFileV0 {
             parallel_group: self.parallel_group,
             dependencies: self.dependencies,
             acceptance_criteria: self.acceptance_criteria,
+            checklist: self.checklist,
             test_plan: self.test_plan,
             agent_handoff: self.agent_handoff,
             expected_touchpoints: self.expected_touchpoints,
@@ -311,6 +330,11 @@ impl FeatureFileV1 {
             parallel_group: feature.parallel_group.clone(),
             dependencies: feature.dependencies.clone(),
             acceptance_criteria: feature.acceptance_criteria.clone(),
+            checklist: feature
+                .checklist
+                .iter()
+                .map(ChecklistGroupFile::from_group)
+                .collect(),
             test_plan: feature.test_plan.clone(),
             agent_handoff: feature.agent_handoff.clone(),
             expected_touchpoints: feature.expected_touchpoints.clone(),
@@ -347,6 +371,33 @@ impl FeatureFileV1 {
             Some(other) => status_from_outcome(other)
                 .ok_or_else(|| format!("plan file for '{}': {}", file_id, outcome_error(other)))?,
         };
+        let mut checklist = Vec::with_capacity(self.checklist.len());
+        for group in self.checklist {
+            checklist.push(
+                group
+                    .into_group()
+                    .map_err(|e| format!("plan file for '{}': {}", file_id, e))?,
+            );
+        }
+        // Deliberately *not* migrated here. A plan file that predates the
+        // checklist model — or one that has simply never had a group added —
+        // comes back with `checklist` genuinely empty, and stays that way
+        // until something actually acts on it. Synthesizing the legacy
+        // default group at every load and handing it straight back would
+        // make `checklist` differ from what is on disk the instant a file is
+        // read, so an idle load-then-save (`a_no_op_save_is_ok_and_commits_nothing`
+        // and its siblings — reopen, archive, sync with nothing to sync) would
+        // stop being a no-op: the very first save after upgrading to this
+        // feature would rewrite and commit every feature file that has any
+        // acceptance criteria at all, for a change nobody asked for. Reading a
+        // feature's checklist — display, `show-feature`, `show-checklist`,
+        // the dashboard — goes through [`Feature::effective_checklist`]
+        // instead, which computes the same synthesized view on demand without
+        // storing it; storing it happens only when a checklist command
+        // actually mutates the feature (see
+        // `Feature::require_checklist_group_mut`'s handling of
+        // [`crate::types::LEGACY_CHECKLIST_GROUP_ID`]), which is already a
+        // real, save-worthy change.
         Ok(Feature {
             id: self.id,
             problem: self.problem,
@@ -357,6 +408,7 @@ impl FeatureFileV1 {
             // into a different month by the save that follows.
             archived_at: self.completed_at,
             acceptance_criteria: self.acceptance_criteria,
+            checklist,
             test_plan: self.test_plan,
             agent_handoff: self.agent_handoff,
             dependencies: self.dependencies,
@@ -391,6 +443,110 @@ impl FeatureFileV1 {
     /// Where this file belongs, relative to the plan checkout.
     pub fn path(&self) -> PathBuf {
         entity_path("features", &self.id, self.completed_at)
+    }
+}
+
+// --- checklists (nested inside features/<id>.yaml) ---
+
+/// One checklist item, as it is written down.
+///
+/// `state` is a plain `pending`/`completed` string rather than the domain
+/// [`crate::model::ChecklistItemState`] serialized directly, for the same
+/// reason [`CompletionSpec::rule`] is a `String` and not `CompletionRule`
+/// itself: a plan file is read by humans, and a Rust variant name is not the
+/// spelling one types.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChecklistItemFile {
+    pub id: String,
+    #[serde(serialize_with = "yaml::prose")]
+    pub text: String,
+    /// `pending` | `completed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "prose_opt"
+    )]
+    pub evidence: Option<String>,
+}
+
+impl ChecklistItemFile {
+    fn from_item(item: &ChecklistItem) -> Self {
+        ChecklistItemFile {
+            id: item.id.clone(),
+            text: item.text.clone(),
+            state: item.state.as_str().to_string(),
+            completed_by: item.completed_by.clone(),
+            completed_at: item.completed_at,
+            evidence: item.evidence.clone(),
+        }
+    }
+
+    fn into_item(self) -> Result<ChecklistItem, String> {
+        let state: ChecklistItemState = self
+            .state
+            .parse()
+            .map_err(|e| format!("checklist item '{}': {}", self.id, e))?;
+        Ok(ChecklistItem {
+            id: self.id,
+            text: self.text,
+            state,
+            completed_by: self.completed_by,
+            completed_at: self.completed_at,
+            evidence: self.evidence,
+        })
+    }
+}
+
+/// One checklist group, as it is written down. See
+/// [`crate::types::ChecklistGroup`] for the stateful domain shape this
+/// converts to and from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChecklistGroupFile {
+    pub id: String,
+    #[serde(serialize_with = "yaml::prose")]
+    pub title: String,
+    /// `ordered` | `unordered`.
+    pub ordering: String,
+    pub items: Vec<ChecklistItemFile>,
+}
+
+impl ChecklistGroupFile {
+    fn from_group(group: &ChecklistGroup) -> Self {
+        ChecklistGroupFile {
+            id: group.id.clone(),
+            title: group.title.clone(),
+            ordering: group.ordering.as_str().to_string(),
+            items: group
+                .items
+                .iter()
+                .map(ChecklistItemFile::from_item)
+                .collect(),
+        }
+    }
+
+    fn into_group(self) -> Result<ChecklistGroup, String> {
+        let ordering: ChecklistOrdering = self
+            .ordering
+            .parse()
+            .map_err(|e| format!("checklist group '{}': {}", self.id, e))?;
+        let mut items = Vec::with_capacity(self.items.len());
+        for item in self.items {
+            items.push(
+                item.into_item()
+                    .map_err(|e| format!("checklist group '{}': {}", self.id, e))?,
+            );
+        }
+        Ok(ChecklistGroup {
+            id: self.id,
+            title: self.title,
+            ordering,
+            items,
+        })
     }
 }
 

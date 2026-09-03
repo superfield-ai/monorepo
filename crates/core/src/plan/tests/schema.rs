@@ -24,6 +24,44 @@
                  comes from completed_at rather than from the clock"
                     .to_string(),
             ],
+            checklist: vec![
+                ChecklistGroup {
+                    id: "ordered-group".to_string(),
+                    title: "Ship checklist".to_string(),
+                    ordering: ChecklistOrdering::Ordered,
+                    items: vec![
+                        ChecklistItem {
+                            id: "write-tests".to_string(),
+                            text: "Write the round-trip tests\nboth directions".to_string(),
+                            state: ChecklistItemState::Completed,
+                            completed_by: Some("checklist-agent-a".to_string()),
+                            completed_at: Some(1_755_820_800),
+                            evidence: Some("crates/core/src/plan/tests/schema.rs".to_string()),
+                        },
+                        ChecklistItem {
+                            id: "update-docs".to_string(),
+                            text: "Update docs/architecture.md".to_string(),
+                            state: ChecklistItemState::Pending,
+                            completed_by: None,
+                            completed_at: None,
+                            evidence: None,
+                        },
+                    ],
+                },
+                ChecklistGroup {
+                    id: "legacy-acceptance-criteria".to_string(),
+                    title: "Acceptance Criteria (legacy)".to_string(),
+                    ordering: ChecklistOrdering::Unordered,
+                    items: vec![ChecklistItem {
+                        id: "legacy-1".to_string(),
+                        text: "  indented so the leading space is part of the value".to_string(),
+                        state: ChecklistItemState::Completed,
+                        completed_by: Some("checklist-agent-b".to_string()),
+                        completed_at: Some(1_755_900_000),
+                        evidence: Some("See PR #42\nand the linked test run.".to_string()),
+                    }],
+                },
+            ],
             test_plan: vec![
                 "cargo test -p forge-core plan::".to_string(),
                 "A round trip over a fully populated feature\nis byte-stable both ways".to_string(),

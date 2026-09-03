@@ -167,3 +167,115 @@ impl std::str::FromStr for FeatureKind {
             })
     }
 }
+
+/// Whether a checklist group's items may be completed in any order, or must
+/// be completed strictly in list order.
+///
+/// `Copy` and small, like `FeatureKind`, and the same `as_str`/`FromStr` split
+/// for the same reason: the plan file stores the spelling a human typed
+/// (`ordered`/`unordered`), not this enum's Rust variant name — see
+/// `crate::plan::schema::ChecklistGroupFile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChecklistOrdering {
+    /// Items are completed in list order: an item may not be completed while
+    /// an earlier item in the same group is still pending.
+    Ordered,
+    /// Items may be completed independently, in any order.
+    Unordered,
+}
+
+impl ChecklistOrdering {
+    pub const ALL: [ChecklistOrdering; 2] =
+        [ChecklistOrdering::Ordered, ChecklistOrdering::Unordered];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChecklistOrdering::Ordered => "ordered",
+            ChecklistOrdering::Unordered => "unordered",
+        }
+    }
+
+    pub fn value_list(separator: &str) -> String {
+        ChecklistOrdering::ALL
+            .map(|ordering| ordering.as_str())
+            .join(separator)
+    }
+}
+
+impl std::fmt::Display for ChecklistOrdering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl std::str::FromStr for ChecklistOrdering {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ChecklistOrdering::ALL
+            .into_iter()
+            .find(|ordering| ordering.as_str() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown checklist ordering: {} (valid values: {})",
+                    s,
+                    ChecklistOrdering::value_list(", ")
+                )
+            })
+    }
+}
+
+/// Whether one checklist item is still open or has been completed.
+///
+/// Deliberately two states, not three: an item is either pending or
+/// completed, and `reopen-checklist-item` is what moves it back — there is no
+/// separate "in progress" because nothing in the checklist model tracks
+/// partial work on a single item, only which items are done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChecklistItemState {
+    Pending,
+    Completed,
+}
+
+impl ChecklistItemState {
+    pub const ALL: [ChecklistItemState; 2] =
+        [ChecklistItemState::Pending, ChecklistItemState::Completed];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChecklistItemState::Pending => "pending",
+            ChecklistItemState::Completed => "completed",
+        }
+    }
+
+    pub fn value_list(separator: &str) -> String {
+        ChecklistItemState::ALL
+            .map(|state| state.as_str())
+            .join(separator)
+    }
+
+    pub fn is_complete(self) -> bool {
+        matches!(self, ChecklistItemState::Completed)
+    }
+}
+
+impl std::fmt::Display for ChecklistItemState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl std::str::FromStr for ChecklistItemState {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ChecklistItemState::ALL
+            .into_iter()
+            .find(|state| state.as_str() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown checklist item state: {} (valid values: {})",
+                    s,
+                    ChecklistItemState::value_list(", ")
+                )
+            })
+    }
+}

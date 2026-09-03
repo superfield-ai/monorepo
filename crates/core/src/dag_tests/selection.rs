@@ -19,6 +19,7 @@
             branch_name: format!("feature/{}", id),
             status: crate::model::FeatureStatus::Proposed,
             acceptance_criteria: vec!["crit 1".to_string()],
+            checklist: Vec::new(),
             test_plan: vec!["test 1".to_string()],
             agent_handoff: "do stuff".to_string(),
             dependencies: Vec::new(),

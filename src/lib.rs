@@ -13,6 +13,7 @@ pub use forge_core::config::{Layer, ProjectConfig};
 pub use forge_core::exit;
 pub use forge_core::plan;
 pub use forge_core::{
+    ChecklistError, ChecklistGroup, ChecklistItem, ChecklistItemState, ChecklistOrdering,
     ClaimState, CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group,
     GroupChild, ParallelGroup, SCHEMA_VERSION,
 };
@@ -225,6 +226,17 @@ fn kind_value_parser() -> impl clap::builder::TypedValueParser<Value = FeatureKi
     })
 }
 
+fn ordering_value_parser() -> impl clap::builder::TypedValueParser<Value = ChecklistOrdering> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(
+        ChecklistOrdering::ALL.map(|ordering| ordering.as_str()),
+    )
+    .map(|s| {
+        s.parse::<ChecklistOrdering>()
+            .expect("clap yields only the possible values, all of which parse")
+    })
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     // --- Feature commands ---
@@ -371,6 +383,77 @@ pub enum Commands {
     },
     ListFeatures,
     ShowFeature {
+        id: String,
+    },
+
+    // --- Checklist commands ---
+    //
+    // The structured, stateful replacement for `acceptance_criteria` prose:
+    // named groups of individually completable items. See
+    // `docs/architecture.md`'s "Checklists" section for the model and
+    // `forge_core::types::ChecklistGroup` for the implementation. Creating a
+    // group or item reshapes the spec, so it needs `spec`, same as
+    // `set-criteria`; completing, reopening and attaching evidence record an
+    // agent's or operator's own account of its progress rather than
+    // reshaping anything, so — like `set-branch` and the `sync-*` family —
+    // they are ungated.
+    /// Create a checklist group on a feature. `--ordering unordered` (the
+    /// default) lets any pending item complete independently; `ordered`
+    /// permits completion only in list order.
+    AddChecklistGroup {
+        feature_id: String,
+        group_id: String,
+        #[arg(long, allow_hyphen_values = true)]
+        title: String,
+        #[arg(long, default_value = "unordered", value_parser = ordering_value_parser())]
+        ordering: forge_core::ChecklistOrdering,
+    },
+    /// Append a new, pending item to a checklist group, at the end of its
+    /// list — the position that decides completion order in an `ordered`
+    /// group.
+    AddChecklistItem {
+        feature_id: String,
+        group_id: String,
+        item_id: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Mark a checklist item complete, recording the caller (`$FORGECTL_AGENT`
+    /// or a per-process generated name, the same identity `claim` records) and
+    /// the current time. Refused for an item already complete, or — in an
+    /// `ordered` group — for any item before which an earlier one is still
+    /// pending; either refusal names what to do instead.
+    CompleteChecklistItem {
+        feature_id: String,
+        group_id: String,
+        item_id: String,
+        /// A reference to what proves this item done — a PR url, a test
+        /// name, a log path, free text.
+        #[arg(long, allow_hyphen_values = true)]
+        evidence: Option<String>,
+    },
+    /// Move a completed checklist item back to pending, clearing who
+    /// completed it and when. In an `ordered` group this also reopens every
+    /// later item that is complete, since it could only have been completed
+    /// because this one was.
+    ReopenChecklistItem {
+        feature_id: String,
+        group_id: String,
+        item_id: String,
+    },
+    /// Attach or replace a checklist item's evidence, independent of its
+    /// completion state — before, at, or after the item is marked complete.
+    SetChecklistEvidence {
+        feature_id: String,
+        group_id: String,
+        item_id: String,
+        #[arg(allow_hyphen_values = true)]
+        evidence: String,
+    },
+    /// Show every checklist group on a feature: ordering mode, each item's
+    /// state, actor, timestamp and evidence, and — for an `ordered` group —
+    /// the next item that may be completed.
+    ShowChecklist {
         id: String,
     },
 

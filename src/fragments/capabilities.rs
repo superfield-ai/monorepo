@@ -224,6 +224,16 @@ capability_families! {
     ],
 
     // --- Specifying work already in the plan ---
+    //
+    // `add-checklist-group`/`add-checklist-item` sit here rather than in the
+    // ungated set below because they reshape the spec — a new obligation
+    // exists that did not before — the same reason `set-criteria` (the field
+    // they replace) and `set-test-plan` are `spec`. Completing, reopening and
+    // attaching evidence are a different kind of act: an agent recording its
+    // own account of progress against obligations that already exist, never
+    // adding or removing one, so they are ungated instead — see the
+    // "Ungated" block below for why that is the same reasoning `set-branch`
+    // and the `sync-*` family get.
     Some(Capability::Spec) => [
         SetCriteria,
         SetTestPlan,
@@ -234,6 +244,8 @@ capability_families! {
         SetSpecQuality,
         SetTouchpoints,
         SetTestSurfaces,
+        AddChecklistGroup,
+        AddChecklistItem,
     ],
 
     // --- Declaring a verdict binding, and acting on it ---
@@ -272,6 +284,16 @@ capability_families! {
         SetBranch,
         ListFeatures,
         ShowFeature,
+        // Recording an agent's or operator's own account of checklist
+        // progress — not a reshaping of the spec, the same family
+        // `set-branch` and `sync-*` are ungated for. Never wired into
+        // merge-readiness, so there is nothing here for a capability to
+        // protect: see `dag::check_merge_ready` and the defeat test
+        // `defeat_checklist_completion_does_not_grant_merge_readiness`.
+        CompleteChecklistItem,
+        ReopenChecklistItem,
+        SetChecklistEvidence,
+        ShowChecklist,
         ListGroups,
         ShowGroup,
         ShowReady,

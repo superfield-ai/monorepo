@@ -20,6 +20,8 @@ fn the_spec_capability_lists_every_spec_setter_and_only_those() {
             "set-spec-quality",
             "set-touchpoints",
             "set-test-surfaces",
+            "add-checklist-group",
+            "add-checklist-item",
         ]
     );
 }

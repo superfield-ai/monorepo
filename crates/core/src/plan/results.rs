@@ -587,6 +587,7 @@ mod tests {
             branch_name: format!("feature/{id}"),
             status: crate::model::FeatureStatus::Specced,
             acceptance_criteria: Vec::new(),
+            checklist: Vec::new(),
             test_plan: Vec::new(),
             agent_handoff: String::new(),
             dependencies: Vec::new(),
