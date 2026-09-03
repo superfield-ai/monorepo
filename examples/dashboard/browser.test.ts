@@ -52,6 +52,21 @@ beforeAll(async () => {
     );
   }
   if (!res.ok) throw new Error(`dashboard server at ${BASE} answered ${res.status}`);
+  // A server reachable at BASE is not necessarily *this* checkout's server —
+  // a stray dashboard process left running from another worktree/repo (same
+  // default port 8787) answers 200 too, just with a different public/*.js.
+  // That silently replaces every DAG assertion below with a test of someone
+  // else's code. Fail loudly and specifically instead.
+  const html = await res.text();
+  if (!html.includes("/dag-layout.js")) {
+    throw new Error(
+      `dashboard server at ${BASE} is not serving this checkout's public/index.html ` +
+        `(missing the dag-layout.js script tag) — it's likely a stray server left running ` +
+        `from a different worktree squatting on the same port. Kill it and start ` +
+        `\`bun run examples/dashboard/server.ts\` from this checkout, or point DASHBOARD_URL ` +
+        `at a fresh port.`,
+    );
+  }
   const { chromium } = await loadPlaywright();
   browser = await chromium.launch({ headless: true });
 });
