@@ -77,8 +77,37 @@ pub struct StepYaml {
     /// does and does not grant by itself.
     #[serde(default)]
     capabilities: StringOrMany,
+    /// `cache:` — named build/dependency caches this step wants
+    /// restored/saved; see `forge_core::cache`'s module doc for the
+    /// mechanism.
+    #[serde(default)]
+    cache: Vec<CacheMountYaml>,
     #[serde(default)]
     strategy: Option<StrategyYaml>,
+}
+
+/// One `cache:` entry, exactly [`forge_core::CacheMount`]'s shape on the
+/// wire — a separate YAML-facing type only because `#[serde(deny_unknown_fields)]`
+/// belongs at the parse surface (catching a typo'd key) and not on the type
+/// every other crate constructs and passes around.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheMountYaml {
+    pub name: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+impl From<CacheMountYaml> for forge_core::CacheMount {
+    fn from(raw: CacheMountYaml) -> Self {
+        forge_core::CacheMount {
+            name: raw.name,
+            key: raw.key,
+            paths: raw.paths,
+        }
+    }
 }
 
 /// Actions accepts one dependency/label or a YAML sequence of them.
@@ -316,6 +345,18 @@ impl TryFrom<FlowYaml> for Flow {
                         ));
                     }
                 }
+                let cache: Vec<forge_core::CacheMount> =
+                    s.cache.into_iter().map(Into::into).collect();
+                if !cache.is_empty() && kind == forge_core::StepKind::Prompt {
+                    return Err(format!(
+                        "Step '{}' declares cache: on a prompt step — a cache mount is for the \
+                         container a run: step is confined in, and a prompt step has no \
+                         container of its own here",
+                        s.id
+                    ));
+                }
+                forge_core::cache::validate_mounts(&cache)
+                    .map_err(|why| format!("Step '{}': {}", s.id, why))?;
                 Ok::<FlowStep, String>(FlowStep {
                     id: s.id,
                     prompt,
@@ -340,6 +381,7 @@ impl TryFrom<FlowYaml> for Flow {
                     timeout_minutes: s.timeout_minutes,
                     container: s.container,
                     capabilities,
+                    cache,
                 })
             })
             .collect();
@@ -572,6 +614,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 || source.timeout_minutes.is_some()
                 || source.container.is_some()
                 || !source.capabilities.is_empty()
+                || !source.cache.is_empty()
                 || source.strategy.is_some())
         {
             return Err(at_step(
@@ -681,6 +724,15 @@ fn substitute_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) {
     step.working_directory = step.working_directory.as_deref().map(replace);
     step.shell = step.shell.as_deref().map(replace);
     step.container = step.container.as_deref().map(replace);
+    step.cache = step
+        .cache
+        .iter()
+        .map(|c| forge_core::CacheMount {
+            name: replace(&c.name),
+            key: replace(&c.key),
+            paths: c.paths.iter().map(|p| replace(p)).collect(),
+        })
+        .collect();
 }
 
 #[cfg(test)]

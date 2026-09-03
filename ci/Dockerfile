@@ -1,7 +1,5 @@
 FROM rust:1.97
 
-WORKDIR /workspace
-
 # The sandbox runs with the invoking host user's numeric UID/GID. Give tools
 # such as ssh-keygen a passwd/group identity without baking in one host's IDs.
 RUN apt-get update \
@@ -23,11 +21,13 @@ RUN chmod 0755 /usr/local/bin/ci-entrypoint
 RUN cargo install cargo-audit --locked \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
 
-# CI runs with network access. Prime Cargo's cache while building the
-# project-authored image.
-# Build arg to force cache invalidation when Cargo.lock changes
-ARG CACHE_BUSTER=1
-COPY . .
-# Force cache invalidation by recording build timestamp
-RUN echo "Build time: $(date)" > /dev/null
+# There is deliberately no `COPY . .`/dependency-fetch step here. A layer
+# placed after one always gets invalidated on every commit (this image used
+# to carry exactly that, and — because building it has no route back to a
+# network-denied confined run to refetch into — it stopped actually priming
+# anything long before this comment was written). The source arrives as the
+# per-run bind mount `forge_sandbox::docker_argv` already makes, at the same
+# absolute host path, and a persistent dependency cache is a per-step bind
+# mount too: see `docs/technical/universal-isolation.md`, "Per-step build
+# caches."
 ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]

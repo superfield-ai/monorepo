@@ -157,6 +157,48 @@
         });
     }
 
+    /// [`set_ci_command_with_capabilities`], plus `ci.cache` — the desugared
+    /// `ci.command` step's own persistent-cache declaration (`CiSection::cache`).
+    /// `cache_root` is not set here: `run_ci` always derives it as
+    /// `<node_root>/cache`, and `node_root` is anchored on `state_dir`, which
+    /// every caller of this helper leaves at its relative default —
+    /// `.forgectl.state` under whatever the process's cwd is when `run_ci`
+    /// runs, which is `repo` for every test in this file. Two `run_ci` calls
+    /// made without changing directory in between therefore share one cache
+    /// root, which is exactly the "populate, then read back" shape the cache
+    /// tests below need.
+    fn set_ci_command_with_cache(
+        db: &mut Database,
+        command: &str,
+        capabilities: &[&str],
+        grants: Vec<forge_core::CapabilityGrant>,
+        cache: Vec<forge_core::CacheMount>,
+    ) {
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: command.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ci_capabilities: forge_core::config::Resolved {
+                value: capabilities.iter().map(|c| c.to_string()).collect(),
+                layer: forge_core::config::Layer::Project,
+            },
+            ci_cache: forge_core::config::Resolved {
+                value: cache,
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: TEST_CI_IMAGE.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            capability_grants: forge_core::config::Resolved {
+                value: grants,
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+    }
+
     /// Build a repo on `main` plus a worktree holding `feature/x`, and return
     /// the repo root. The caller must run from inside it.
     ///
@@ -325,6 +367,83 @@
             granted_msg
         );
         assert!(granted_green);
+    }
+
+    /// `ci-build-cache-capability`'s own flagship proof, through the real
+    /// `forgectl run-ci`/`sync-all` path (`forge_workflow::run_ci`) rather
+    /// than the lower-level `ci_exec` `crates/ci/src/exec_tests.rs` already
+    /// covers for `ci.workflow` steps — this is the gap that mattered before
+    /// this feature, since `ci.command` is what almost every real project
+    /// (including this one) actually configures.
+    ///
+    /// Two `run_ci` calls, same repo, same `ci.cache` declaration, no cwd
+    /// change in between (see [`set_ci_command_with_cache`]): the first,
+    /// granted network, fetches a real file from `index.crates.io` into the
+    /// declared cache path; the second, with no capabilities declared at
+    /// all — fully confined, `--network=none` — reads it back and goes
+    /// green. If `ci.cache` reached nothing (the plumbing this test exists to
+    /// prove; the mount mechanism itself is `exec_tests.rs`'s job), the
+    /// second run's `/cache` would be empty inside a fresh container and
+    /// this would fail the exact way this repository's own `cargo fetch
+    /// --locked` gate fails without it.
+    #[test]
+    fn ci_cache_reaches_the_desugared_ci_command_and_survives_a_confined_run() {
+        if skip_without_docker() {
+            return;
+        }
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-cache-test");
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&repo).unwrap();
+
+        let cache = vec![forge_core::CacheMount {
+            name: "registry".to_string(),
+            key: "v1".to_string(),
+            paths: vec!["/cache".to_string()],
+        }];
+
+        let mut db_populate = Database::new();
+        db_populate.add_feature(feature("x", "feature/x"));
+        let grants = vec![forge_core::CapabilityGrant {
+            capability: "network".to_string(),
+            step: String::new(),
+        }];
+        set_ci_command_with_cache(
+            &mut db_populate,
+            "wget -q -O /cache/config.json --timeout=5 https://index.crates.io/config.json",
+            &["network"],
+            grants,
+            cache.clone(),
+        );
+        let populate_msg = run_ci(&mut db_populate, "x").unwrap();
+
+        let mut db_read = Database::new();
+        db_read.add_feature(feature("x", "feature/x"));
+        set_ci_command_with_cache(
+            &mut db_read,
+            "test -s /cache/config.json",
+            &[],
+            Vec::new(),
+            cache,
+        );
+        let read_msg = run_ci(&mut db_read, "x").unwrap();
+        let read_green = db_read.features["x"].ci_checks_green;
+
+        std::env::set_current_dir(&previous).unwrap();
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+
+        assert!(
+            populate_msg.contains("ci=PASS"),
+            "the networked populate run must succeed: {}",
+            populate_msg
+        );
+        assert!(
+            read_msg.contains("ci=PASS"),
+            "a fully confined run must read what the earlier networked run cached via \
+             ci.cache: {}",
+            read_msg
+        );
+        assert!(read_green);
     }
 
     /// Test-plan item 1, and the regression this whole feature exists to make

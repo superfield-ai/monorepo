@@ -393,6 +393,15 @@ pub struct FlowStep {
     /// confined sandbox, unchanged.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// `cache:` — named build/dependency caches this step wants restored
+    /// before it runs and saved as it runs. See `crate::cache`'s module doc
+    /// for the mechanism and `docs/technical/universal-isolation.md`,
+    /// "Per-step build caches," for why this is a separate mechanism from
+    /// `capabilities` rather than one more capability under that grant
+    /// model. Empty is every step written before this field existed, and
+    /// means exactly what it always has: no persistent cache, unchanged.
+    #[serde(default)]
+    pub cache: Vec<crate::cache::CacheMount>,
 }
 
 impl Default for FlowStep {
@@ -414,6 +423,7 @@ impl Default for FlowStep {
             timeout_minutes: None,
             container: None,
             capabilities: Vec::new(),
+            cache: Vec::new(),
         }
     }
 }

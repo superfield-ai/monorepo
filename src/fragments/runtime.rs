@@ -592,6 +592,7 @@ pub fn run() {
         log_root,
         work_root,
         slot_dir,
+        cache_root,
         json,
     } = &cli.command
     {
@@ -604,6 +605,7 @@ pub fn run() {
             log_root: log_root.clone(),
             work_root: work_root.clone(),
             slot_dir: slot_dir.clone(),
+            cache_root: cache_root.clone(),
             json: *json,
         };
         let outcome = run_ci_exec(&config, &args, cli.db.is_some(), now_secs());

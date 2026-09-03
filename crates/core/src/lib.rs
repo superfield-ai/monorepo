@@ -1,8 +1,10 @@
 pub mod access;
+pub mod cache;
 pub mod ci_queue;
 pub mod claim_ack;
 mod conditions;
 pub mod config;
+mod config_keys;
 pub mod container_capability;
 mod dag;
 mod db;
@@ -17,6 +19,7 @@ pub mod roster;
 pub mod step;
 mod types;
 
+pub use cache::CacheMount;
 pub use conditions::*;
 pub use container_capability::{CapabilityGrant, ContainerCapability, Granted};
 pub use dag::*;
