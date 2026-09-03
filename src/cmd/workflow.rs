@@ -16,6 +16,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::TreeStatus { .. }
             | Commands::SelectNext { .. }
             | Commands::SelectBatch { .. }
+            | Commands::LeaseBatch { .. }
             | Commands::Claim { .. }
             | Commands::ReleaseClaim { .. }
             | Commands::PlanPosition { .. }
@@ -428,6 +429,35 @@ pub(super) fn execute(
             }
         }
 
+        Commands::LeaseBatch {
+            capacity,
+            allow_dirty,
+            json,
+        } => {
+            if refuse_on_dirty_trunk(db, allow_dirty, "lease-batch") {
+                return CommandOutcome::refused();
+            }
+            let caller = caller_of(agent);
+            let result = db.lease_batch(caller, now, capacity);
+            if json {
+                println!("{}", lease_batch_json(&result));
+            } else {
+                print_lease_batch_report(&result);
+            }
+            // Every mutation this operation can make — a new claim, a
+            // renewed lease, or a reconciled status — lands in one of these
+            // three lists; nothing else touches the database. A run that
+            // filled none of them read, claimed and changed nothing.
+            if result.assignments.is_empty()
+                && result.renewed.is_empty()
+                && result.merge_ready.is_empty()
+            {
+                CommandOutcome::ok()
+            } else {
+                CommandOutcome::changed()
+            }
+        }
+
         Commands::Claim { id } => {
             let caller = caller_of(agent);
             // Read the record before judging it. An archived feature loads as
@@ -650,5 +680,128 @@ pub(super) fn execute(
             CommandOutcome::ok()
         }
         _ => unreachable!("workflow command dispatcher called for another domain"),
+    }
+}
+
+/// `lease-batch --json`'s whole output: one object naming the overall
+/// outcome plus every list that fed it, so a caller does not have to
+/// re-derive `outcome` from the arrays to trust it and does not lose detail
+/// (a merge-ready claim sitting alongside a fresh dispatch, say) to whichever
+/// single label `outcome` collapsed to.
+///
+/// Built by hand with `serde_json::json!`, the way `show-plan --json` builds
+/// its own per-feature objects (`show_plan_feature_json`, `plan.rs`), rather
+/// than deriving `Serialize` on `forge_core::LeaseBatchResult` itself: the
+/// enums there (`FeatureStatus` included, elsewhere in this crate) derive
+/// `Serialize` in PascalCase for their on-disk bincode encoding, which is not
+/// the wire shape this flag promises — `"dispatch"`, not `"Dispatch"`.
+fn lease_batch_json(result: &forge_core::LeaseBatchResult) -> String {
+    let outcome = match result.outcome {
+        forge_core::LeaseOutcome::Dispatch => "dispatch",
+        forge_core::LeaseOutcome::MergeReady => "merge-ready",
+        forge_core::LeaseOutcome::Wait => "wait",
+        forge_core::LeaseOutcome::NeedsOperator => "needs-operator",
+    };
+    let assignments: Vec<serde_json::Value> = result
+        .assignments
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "feature_id": a.feature_id,
+                "role": match a.role {
+                    forge_core::AssignmentRole::Primary => "primary",
+                    forge_core::AssignmentRole::Speculative => "speculative",
+                },
+                "branch_name": a.branch_name,
+                "problem": a.problem,
+                "risk": a.risk,
+                "lease_expires_at": a.lease_expires_at,
+            })
+        })
+        .collect();
+    let merge_ready: Vec<serde_json::Value> = result
+        .merge_ready
+        .iter()
+        .map(|m| serde_json::json!({"feature_id": m.feature_id, "branch_name": m.branch_name}))
+        .collect();
+    let renewed: Vec<serde_json::Value> = result
+        .renewed
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "feature_id": r.feature_id,
+                "lease_expires_at": r.lease_expires_at,
+            })
+        })
+        .collect();
+    let blockers: Vec<serde_json::Value> = result
+        .blockers
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "feature_id": b.feature_id,
+                "reason": b.reason,
+                "retry_after_secs": b.retry_after_secs,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "outcome": outcome,
+        "assignments": assignments,
+        "merge_ready": merge_ready,
+        "renewed": renewed,
+        "blockers": blockers,
+        "retry_after_secs": result.retry_after_secs,
+    })
+    .to_string()
+}
+
+/// `lease-batch`'s plain-text report — one line naming the outcome, then a
+/// line per fact that fed it. Deliberately terser than `select-batch`/`tick`:
+/// this command's real audience is `--json`, and the plain form exists so a
+/// human running it by hand is not left reading raw JSON.
+fn print_lease_batch_report(result: &forge_core::LeaseBatchResult) {
+    let outcome = match result.outcome {
+        forge_core::LeaseOutcome::Dispatch => "DISPATCH",
+        forge_core::LeaseOutcome::MergeReady => "MERGE-READY",
+        forge_core::LeaseOutcome::Wait => "WAIT",
+        forge_core::LeaseOutcome::NeedsOperator => "NEEDS-OPERATOR",
+    };
+    println!("{}", outcome);
+    for a in &result.assignments {
+        let role = match a.role {
+            forge_core::AssignmentRole::Primary => "PRIMARY",
+            forge_core::AssignmentRole::Speculative => "SPEC",
+        };
+        println!(
+            "  {} {} {} (risk={})",
+            role,
+            a.feature_id,
+            one_line(&a.problem),
+            a.risk
+        );
+    }
+    for m in &result.merge_ready {
+        println!("  MERGE-READY {} ({})", m.feature_id, m.branch_name);
+    }
+    for r in &result.renewed {
+        println!(
+            "  RENEWED {} (lease runs to {})",
+            r.feature_id, r.lease_expires_at
+        );
+    }
+    for b in &result.blockers {
+        match b.retry_after_secs {
+            Some(s) => println!(
+                "  BLOCKED {}: {} (retry in {})",
+                b.feature_id,
+                b.reason,
+                human_duration(s)
+            ),
+            None => println!("  BLOCKED {}: {}", b.feature_id, b.reason),
+        }
+    }
+    if let Some(s) = result.retry_after_secs {
+        println!("Retry after {}.", human_duration(s));
     }
 }
