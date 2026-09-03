@@ -403,6 +403,14 @@ pub struct CiSection {
 pub struct CiStep {
     pub name: String,
     pub run: String,
+    /// Container capabilities this step requests beyond the default confined
+    /// sandbox — e.g. `network`. A *request*, never a grant: see
+    /// `crate::container_capability`'s module doc. `ci.workflow` is committed,
+    /// untrusted-author content, the same as everything else in this section,
+    /// so a request here only takes effect against a matching
+    /// `GlobalConfig::capability_grants` entry on the node that runs it.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// The sandbox image, and only the image.
@@ -443,6 +451,18 @@ pub struct GlobalConfig {
     pub cluster: ClusterSection,
     #[serde(default)]
     pub logs: LogsSection,
+    /// The operator's allow-list for per-step container capability requests
+    /// (`FlowStep`/`CiStep`'s `capabilities:`) — see
+    /// `crate::container_capability`'s module doc.
+    ///
+    /// Global-only, deliberately: this is the one key `PROJECT_SECTIONS`
+    /// does not also list for `sandbox`'s pattern of "valid in both files".
+    /// A committed `.forgectl.yaml` that named `capability_grants:` would be
+    /// a project granting itself the very thing this mechanism exists to
+    /// keep out of project hands, so `check_layer_keys` refuses it by name
+    /// before this field is ever read for that layer.
+    #[serde(default)]
+    pub capability_grants: Vec<crate::container_capability::CapabilityGrant>,
 }
 
 impl Default for GlobalConfig {
@@ -456,6 +476,7 @@ impl Default for GlobalConfig {
             credentials: CredentialsSection::default(),
             cluster: ClusterSection::default(),
             logs: LogsSection::default(),
+            capability_grants: Vec::new(),
         }
     }
 }
@@ -573,8 +594,16 @@ const PROJECT_KEYS: &[&str] = &[
 ];
 
 /// The top-level keys the global config may hold.
+///
+/// `capability_grants` is deliberately absent from [`PROJECT_KEYS`]: it is
+/// the operator's allow-list for per-step container capability requests
+/// (`crate::container_capability`), and a project file naming it would be a
+/// committed file granting itself the very thing that mechanism exists to
+/// keep out of committed hands. `check_layer_keys` is what turns "absent from
+/// the other layer's inventory" into an actual refusal.
 const GLOBAL_KEYS: &[&str] = &[
     "agent_name",
+    "capability_grants",
     "cluster",
     "credentials",
     "format_version",
@@ -613,12 +642,13 @@ const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "workflow",
         ],
     ),
-    ("ci.workflow[]", &["name", "run"]),
+    ("ci.workflow[]", &["capabilities", "name", "run"]),
     ("sandbox", &["image"]),
 ];
 
 /// The same, for the global file.
 const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
+    ("capability_grants[]", &["capability", "step"]),
     ("cluster", &["secret_env"]),
     ("credentials", &["env"]),
     (
@@ -723,6 +753,20 @@ impl ProjectConfig {
                      green, so both halves are mandatory.",
                     file
                 ));
+            }
+            for capability in &step.capabilities {
+                if crate::container_capability::ContainerCapability::parse(capability).is_none() {
+                    return Err(format!(
+                        "{} step '{}' declares capability '{}', which forgectl does not know \
+                         (known: {}). Declaring one here is only ever a request — see \
+                         ~/.config/forgectl/config.yaml's 'capability_grants', which is where \
+                         an operator grants it.",
+                        file,
+                        step.name,
+                        capability,
+                        crate::container_capability::known_capability_names()
+                    ));
+                }
             }
         }
         if !self.ci.command.is_empty() && !self.ci.workflow.is_empty() {
@@ -831,6 +875,19 @@ impl GlobalConfig {
         no_empty_entries(&self.credentials.env, "credentials.env", file)?;
         for name in &self.credentials.env {
             validate_env_pointer(name, "credential pointer", file)?;
+        }
+        for grant in &self.capability_grants {
+            if crate::container_capability::ContainerCapability::parse(&grant.capability).is_none()
+            {
+                return Err(format!(
+                    "{} grants capability '{}' under 'capability_grants', which forgectl \
+                     does not know (known: {}). An unrecognized name here grants nothing, \
+                     silently — refused so a typo cannot read as a working grant.",
+                    file,
+                    grant.capability,
+                    crate::container_capability::known_capability_names()
+                ));
+            }
         }
         if !self.cluster.secret_env.is_empty() {
             validate_env_pointer(&self.cluster.secret_env, "'cluster.secret_env'", file)?;
@@ -1294,6 +1351,11 @@ pub struct Config {
     pub log_retention_days: Resolved<u32>,
     pub log_grep_horizon_days: Resolved<u32>,
     pub log_compress_beyond_horizon: Resolved<bool>,
+    /// The operator's allow-list for per-step container capability requests
+    /// — global-only, by construction: [`apply_project`] never touches this
+    /// field, so a project layer cannot set it however this `Config` was
+    /// built. See [`GlobalConfig::capability_grants`].
+    pub capability_grants: Resolved<Vec<crate::container_capability::CapabilityGrant>>,
     // Facts about the resolution rather than keys of it.
     pub project_root: Option<PathBuf>,
     pub project_file: Option<PathBuf>,
@@ -1352,6 +1414,7 @@ impl Default for Config {
             log_retention_days: Resolved::default_of(0),
             log_grep_horizon_days: Resolved::default_of(default_grep_horizon_days()),
             log_compress_beyond_horizon: Resolved::default_of(false),
+            capability_grants: Resolved::default_of(Vec::new()),
             project_root: None,
             project_file: None,
             global_file: None,
@@ -1623,6 +1686,11 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
     set_list(
         &mut config.credential_env,
         &global.credentials.env,
+        Layer::Global,
+    );
+    set_list(
+        &mut config.capability_grants,
+        &global.capability_grants,
         Layer::Global,
     );
     // The log numbers are the one place where "set" cannot be read off the

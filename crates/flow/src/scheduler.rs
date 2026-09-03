@@ -222,6 +222,7 @@ mod tests {
             shell: None,
             timeout_minutes: None,
             container: None,
+            capabilities: Vec::new(),
         }
     }
 
@@ -242,6 +243,7 @@ mod tests {
             shell: None,
             timeout_minutes: None,
             container: None,
+            capabilities: Vec::new(),
         }
     }
 
