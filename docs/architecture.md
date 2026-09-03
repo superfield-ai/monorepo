@@ -557,8 +557,8 @@ Settings are **files, not database writes** — split in two along the line betw
 
 | File | Scope | Committed | Holds |
 |---|---|---|---|
-| `.forgectl.yaml` at the code repo root | project | **yes** | `trunk`, `ci.command` / `ci.workflow` / `ci.required_checks` / `ci.image` / `ci.env` / `ci.docker_args`, `sandbox.image`, `peers`, `arbiter`, `forge_protocol_version`, `plan_path` |
-| `$XDG_CONFIG_HOME/forgectl/config.yaml` (`~/.config/...`) | operator + node | never | `node.key_path` / `node.label`, `agent_name`, `sandbox.image`, `state_dir`, `credentials.env`, `cluster.secret_env`, `logs.*` |
+| `.forgectl.yaml` at the code repo root | project | **yes** | `trunk`, `ci.command` / `ci.capabilities` / `ci.workflow` / `ci.required_checks` / `ci.image` / `ci.env` / `ci.docker_args`, `sandbox.image`, `peers`, `arbiter`, `forge_protocol_version`, `plan_path` |
+| `$XDG_CONFIG_HOME/forgectl/config.yaml` (`~/.config/...`) | operator + node | never | `node.key_path` / `node.label`, `agent_name`, `sandbox.image`, `state_dir`, `credentials.env`, `cluster.secret_env`, `logs.*`, `capability_grants` |
 
 The project file is committed rather than local because the requirement is multi-host: a fresh clone on a new node has to find the same trunk, the same image and the same peers without being told separately. Log retention (`logs.retention_days`, `logs.grep_horizon_days`, `logs.compress_beyond_horizon`) is operator-scoped because it describes this node's disk, not the project.
 
@@ -760,6 +760,7 @@ Selection and [merge readiness](#merge-readiness-checks) are the two halves of o
 |---|---|---|
 | `select-next [--allow-dirty] [--claim]` | with `--claim` | Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
 | `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
+| `lease-batch [--capacity N] [--allow-dirty] [--json]` | yes, unless nothing was owned and nothing was claimed | Atomically reconcile the caller's existing claims, renew whatever leases it still owns, select a `select-batch`-equivalent wave, and claim every feature the wave returns (primary and speculative alike); `--json` reports assignments/merge-ready/renewed/blockers and one overall outcome (`dispatch`/`merge-ready`/`wait`/`needs-operator`), the last two carrying retry timing where a live claim explains the wait |
 | `claim <id>` | yes | Claim the feature named, rather than the one the selectors would pick; refuses a live claim held by anyone else |
 | `release-claim <id> [--force]` | yes | Give up a claim without merging or waiting out the lease; `--force` is needed for any live claim whose agent id is not the caller's, which for an unnamed caller includes its own |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
@@ -1370,6 +1371,16 @@ The cost is real and worth stating: **the image must contain whatever the comman
 ### Docker-in-Docker is not supported
 
 A `ci_command` cannot start a container. `docker_argv` never emits a `/var/run/docker.sock` mount by default, and while `ci.docker_args` *can* add arbitrary flags — including that mount — doing so hands the confined process the daemon's own access to the host, which is everything this section's other guarantees rest on; using it to run Docker-in-Docker is a project opting itself out of those guarantees, not a hole the harness leaves open by default. There is no supported path to it and none is planned — see "What it costs, stated up front" in [`technical/universal-isolation.md`](technical/universal-isolation.md) — and a project whose own tests need to start containers needs a different CI runner than this one, not a wider hole in this one.
+
+### Per-step capability grants
+
+A `FlowStep` (`workctl`) or a `CiStep` (`ci.workflow`) may declare `capabilities: [network]` — a single step asking for more than the deny-by-default sandbox above, rather than the whole run being confined more loosely just for that one step's sake. `network` is the only capability wired up today; see [`technical/universal-isolation.md`](technical/universal-isolation.md#per-step-capability-grants) for why (the mechanism generalises, this feature lands one capability fully).
+
+**The declaration alone grants nothing.** Both `FlowStep` and `CiStep` are committed, untrusted-author content, so a request is checked against `capability_grants:` in `~/.config/forgectl/config.yaml` — an operator's own node-local file, never `.forgectl.yaml` (refused there at parse time, by name, the same way a global-only key always has been — see [Configuration](#configuration) above) and never an environment variable (unlike `FORGECTL_CAPS`, which gates forgectl's own subcommands and is deliberately not reused here). An ungranted request refuses the step outright, before anything is spawned, naming what was asked for and the exact stanza that would grant it; an unrecognized capability name is refused the same way `.forgectl.yaml`'s other unknown keys are.
+
+One function decides this for both callers — `forge_core::container_capability::resolve` — applied inside `forge_ci::exec::RunExecutor::run_full_env_with_grants`, the same shared executor row 2 of the table above already funnels every `run:` step through. Granting `network` moves that step's container from `--network=none` to `--network=bridge`, the same value `workctl sandbox set --network bridge` sets for the agent sandbox above. `workctl flow show <id>` lists each step's declared capabilities and whether this node grants them — `forge_core::container_capability::describe`/`describe_lines` — so an operator can audit a flow without reading its YAML; `ci.workflow` has no such surface yet because it has no execution surface yet at all (`CiSection::workflow`'s own doc comment says so), a gap this feature does not close.
+
+**`ci.command` gets the same request, on its own key.** Most projects — this one included — configure CI as the plain `ci.command` string rather than `ci.workflow`'s named steps, and that string has no step object of its own to carry a `capabilities:` key on. `ci.capabilities` (`CiSection::capabilities`, a sibling of `ci.command`, not nested under it) is that request for the one-step special case: `forge_ci::exec::ci_command_step` reads it into the synthetic step's `capabilities` instead of the empty list it used to hardcode, so it reaches exactly the same `resolve`/`run_full_env_with_grants` machinery above once `run-ci`/`sync-all` calls `forge_ci::run_ci_script_in_with_grants` rather than the grant-blind `run_ci_script_in`. See [`technical/universal-isolation.md`](technical/universal-isolation.md#cicommand-capability-grants) for the config an operator writes and the real-sandbox proof this closed this repository's own `cargo fetch --locked` failure.
 
 ### What gets mounted
 
