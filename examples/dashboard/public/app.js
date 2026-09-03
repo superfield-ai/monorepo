@@ -63,35 +63,6 @@ const TONE = {
 };
 
 const NODE_W = 152, NODE_H = 44;
-const LAYOUT = {
-  "e0-truth":              { x: 20,   y: 70,  label: "E0 Ledger truth" },
-  "e2-storage":            { x: 192,  y: 70,  label: "E2 Storage" },
-  "e4-identity":           { x: 364,  y: 70,  label: "E4 Identity" },
-  "e5-sync":               { x: 536,  y: 70,  label: "E5 Peer sync" },
-  "e6-distributed-ci":     { x: 708,  y: 70,  label: "E6 Distributed CI" },
-  "e7-dsl-surface":        { x: 880,  y: 70,  label: "E7 DSL surface" },
-  "e9-docs":               { x: 1052, y: 70,  label: "E9 Docs" },
-  "gh-compat":             { x: 364,  y: 146, label: "gh compat" },
-  "e3-dsl-core":           { x: 192,  y: 225, label: "E3 DSL core" },
-  "e1-foundations":        { x: 20,   y: 320, label: "E1 Foundations" },
-  "external-review-codex": { x: 192,  y: 320, label: "Codex review" },
-  "gate-model":            { x: 364,  y: 320, label: "Merge gates" },
-  "trunk-hygiene":         { x: 536,  y: 320, label: "Trunk hygiene" },
-  "fctl-defects":          { x: 708,  y: 320, label: "fctl defects" },
-};
-
-const EDGES = {
-  "e0-truth->e2-storage":            "M 172 92 L 188 92",
-  "e2-storage->e4-identity":         "M 344 92 L 360 92",
-  "e4-identity->e5-sync":            "M 516 92 L 532 92",
-  "e5-sync->e6-distributed-ci":      "M 688 92 L 704 92",
-  "e6-distributed-ci->e7-dsl-surface":"M 860 92 L 876 92",
-  "e7-dsl-surface->e9-docs":         "M 1032 92 L 1048 92",
-  "e2-storage->gh-compat":           "M 268 114 L 268 132 L 440 132 L 440 146",
-  "e0-truth->e3-dsl-core":           "M 96 114 L 96 247 L 188 247",
-  "e3-dsl-core->e6-distributed-ci":  "M 344 247 L 784 247 L 784 118",
-  "trunk-hygiene->fctl-defects":     "M 688 342 L 704 342",
-};
 
 let data = null, prev = null;
 let filter = "all";
@@ -113,7 +84,7 @@ const riskCell = (r) =>
   `<div class="riskcell"><span class="riskn">${r}</span>
    <span class="riskbar${r >= 7 ? " hi" : ""}"><i style="width:${r * 10}%"></i></span></div>`;
 
-const shortName = (g) => LAYOUT[g.id]?.label ?? g.name.split(":")[0].slice(0, 20);
+const shortName = (g) => g.name.split(":")[0].slice(0, 20);
 
 /* ---------- banner ---------- */
 function renderBanner(m) {
@@ -477,13 +448,37 @@ function downstream(d, id) {
   return [...out].map((gid) => d.groups.find((g) => g.id === gid));
 }
 
-function renderGroupDag(d) {
-  const byId = new Map(d.groups.map((g) => [g.id, g]));
-  const placed = d.groups.filter((g) => LAYOUT[g.id]);
-  const unplaced = d.groups.filter((g) => !LAYOUT[g.id]);
+function groupDagArrow() {
+  return `<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
+    </marker>`;
+}
 
-  const node = (g, x, y) => {
-    const lbl = LAYOUT[g.id]?.label ?? shortName(g);
+/** Cap minWidth at the container's usual size, but never demand more room
+ *  than the diagram actually needs — same rule for both DAG views. */
+function setDagMinWidth(w) {
+  $("dag").style.minWidth = w > 940 ? "940px" : `${w}px`;
+}
+
+function renderGroupDag(d) {
+  const nodeIds = d.groups.map((g) => g.id);
+  const known = new Set(nodeIds);
+  const edges = [];
+  const missing = [];
+  for (const g of d.groups) {
+    for (const dep of g.deps) {
+      if (known.has(dep)) edges.push({ from: dep, to: g.id });
+      else missing.push(`${dep}->${g.id}`);
+    }
+  }
+
+  const layout = computeDagLayout(nodeIds, edges, {
+    nodeWidth: NODE_W, nodeHeight: NODE_H, colGap: 46, rowGap: 14, originX: 20, originY: 40,
+  });
+
+  const node = (g) => {
+    const { x, y } = layout.positions.get(g.id);
+    const lbl = shortName(g);
     const st = groupStateOf(d, g);
     const t = TONE[st];
     const word = { done: "complete", prog: "in progress", wait: "ready", queue: "queued", block: "needs specs" }[st];
@@ -493,36 +488,18 @@ function renderGroupDag(d) {
       <text x="${x + 11}" y="${y + 35}" font-size="9.5" fill="${t.ink}" opacity=".8">${g.done}/${g.n} · ${word}</text>`;
   };
 
-  const wanted = [];
-  for (const g of d.groups) for (const dep of g.deps) wanted.push(`${dep}->${g.id}`);
-  const drawn = wanted.filter((k) => EDGES[k]);
-  const missing = wanted.filter((k) => !EDGES[k]);
+  const edgePaths = edges.map((e) => layout.edgePath(e.from, e.to)).filter(Boolean);
 
-  let overflow = "";
-  if (unplaced.length) {
-    overflow =
-      `<line x1="20" y1="388" x2="1204" y2="388" stroke="currentColor" opacity=".18"></line>` +
-      `<text x="20" y="409" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">NOT PLACED IN LAYOUT</text>` +
-      unplaced.map((g, i) => node(g, 20 + i * 172, 420)).join("");
-  }
-  const height = unplaced.length ? 500 : 400;
-
-  $("dag").setAttribute("viewBox", `0 0 1224 ${height}`);
+  $("dag").setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+  setDagMinWidth(layout.width);
   setHTML($("dag"), `
-    <defs>
-      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-        <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
-      </marker>
-    </defs>
-    <text x="20" y="26" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">THE CRITICAL PATH — E-SERIES</text>
+    <defs>${groupDagArrow()}</defs>
+    <text x="20" y="20" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">GROUP DEPENDENCY GRAPH — ${d.groups.length} GROUPS</text>
     <g stroke="currentColor" stroke-width="1.3" opacity=".55" marker-end="url(#ar)" fill="none">
-      ${drawn.map((k) => `<path d="${EDGES[k]}"></path>`).join("")}
+      ${edgePaths.map((p) => `<path d="${p}"></path>`).join("")}
     </g>
-    <line x1="20" y1="288" x2="1204" y2="288" stroke="currentColor" opacity=".18"></line>
-    <text x="20" y="309" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="1.4" fill="currentColor" opacity=".65">NO UPSTREAM DEPENDENCY</text>
     <g font-family="IBM Plex Mono, monospace">
-      ${placed.map((g) => node(g, LAYOUT[g.id].x, LAYOUT[g.id].y)).join("")}
-      ${overflow}
+      ${d.groups.map(node).join("")}
     </g>`);
 
   const candidates = d.groups
@@ -543,69 +520,37 @@ function renderGroupDag(d) {
       : "") +
     `Uncoloured groups are queued behind the DAG — correct, and needing nobody. Orange marks the
      ${d.groups.filter((g) => groupStateOf(d, g) === "block").length} holding unspecced work, which no
-     amount of upstream progress will clear.` +
-    (missing.length ? ` <b>Note:</b> ${missing.length} dependency edge(s) have no route in the layout table: ${esc(missing.join(", "))}.` : "");
+     amount of upstream progress will clear. Positions and routes are computed from the dependency
+     graph, not hand-placed, so a new group needs no layout edits to stay legible.` +
+    (missing.length ? ` <b>Note:</b> ${missing.length} dependency edge(s) reference a group not in this plan: ${esc(missing.join(", "))}.` : "");
 }
 
 /* ---------- feature-level DAG ---------- */
 const F_W = 250, F_H = 26, F_COL = 290, F_ROW = 34, F_TOP = 56;
 
-function layerFeatures(d, nodes) {
-  const depth = new Map();
-  const visit = (id, seen) => {
-    if (depth.has(id)) return depth.get(id);
-    if (seen.has(id)) return 0;
-    seen.add(id);
-    const ds = d.features[id].deps.filter((x) => nodes.has(x));
-    const v = ds.length ? 1 + Math.max(...ds.map((x) => visit(x, seen))) : 0;
-    seen.delete(id);
-    depth.set(id, v);
-    return v;
-  };
-  for (const id of nodes) visit(id, new Set());
-  return depth;
-}
-
 function renderDag(d) {
   if (dagView === "features") renderFeatureDag(d);
-  else {
-    $("dag").style.minWidth = "940px";
-    renderGroupDag(d);
-  }
+  else renderGroupDag(d);
 }
 
 function renderFeatureDag(d) {
   const targets = new Set();
   for (const f of Object.values(d.features)) f.deps.forEach((x) => targets.add(x));
-  const nodes = new Set(Object.keys(d.features).filter((id) => d.features[id].deps.length || targets.has(id)));
-  const isolated = Object.keys(d.features).length - nodes.size;
+  const nodeIds = Object.keys(d.features).filter((id) => d.features[id].deps.length || targets.has(id));
+  const isolated = Object.keys(d.features).length - nodeIds.length;
 
-  const depth = layerFeatures(d, nodes);
-  const maxLayer = Math.max(0, ...depth.values());
-  const cols = [];
-  for (let i = 0; i <= maxLayer; i++) cols.push([...nodes].filter((id) => depth.get(id) === i));
+  const edges = [];
+  for (const id of nodeIds) for (const dep of d.features[id].deps) edges.push({ from: dep, to: id });
 
-  const row = new Map();
-  cols[0].sort((a, b) => (d.features[a].group ?? "").localeCompare(d.features[b].group ?? "") || a.localeCompare(b));
-  cols[0].forEach((id, i) => row.set(id, i));
-  for (let i = 1; i < cols.length; i++) {
-    const bary = (id) => {
-      const ds = d.features[id].deps.filter((x) => row.has(x));
-      return ds.length ? ds.reduce((a, x) => a + row.get(x), 0) / ds.length : 99;
-    };
-    cols[i].sort((a, b) => bary(a) - bary(b) || a.localeCompare(b));
-    cols[i].forEach((id, j) => row.set(id, j));
-  }
-
-  const pos = new Map();
-  cols.forEach((col, i) => col.forEach((id, j) => pos.set(id, { x: 20 + i * F_COL, y: F_TOP + j * F_ROW })));
-
-  const tallest = Math.max(...cols.map((c) => c.length));
-  const W = 20 + maxLayer * F_COL + F_W + 20;
-  const H = F_TOP + tallest * F_ROW + 24;
+  const layout = computeDagLayout(nodeIds, edges, {
+    nodeWidth: F_W, nodeHeight: F_H, colGap: F_COL - F_W, rowGap: F_ROW - F_H, originX: 20, originY: F_TOP,
+    // Cluster the root layer by group first, same tie-break the hand-rolled
+    // version used, so unrelated roots don't interleave arbitrarily.
+    initialCompare: (a, b) => (d.features[a]?.group ?? "").localeCompare(d.features[b]?.group ?? "") || a.localeCompare(b),
+  });
 
   const node = (id) => {
-    const f = d.features[id], { x, y } = pos.get(id), st = stateOf(f), t = TONE[st];
+    const f = d.features[id], { x, y } = layout.positions.get(id), st = stateOf(f), t = TONE[st];
     return `<rect x="${x}" y="${y}" width="${F_W}" height="${F_H}" rx="3"
         fill="${t.fill}" stroke="${t.line}" stroke-width="${st === "wait" ? 1 : 1.3}"></rect>
       <text x="${x + 10}" y="${y + 17}" font-size="10" fill="${t.ink}">${GLYPH[st]}</text>
@@ -613,38 +558,25 @@ function renderFeatureDag(d) {
       <text x="${x + F_W - 10}" y="${y + 17}" font-size="9" text-anchor="end" fill="${t.ink}" opacity=".65">r${f.risk}</text>`;
   };
 
-  const edges = [];
-  for (const id of nodes) {
-    for (const dep of d.features[id].deps) {
-      if (!pos.has(dep)) continue;
-      const a = pos.get(dep), b = pos.get(id);
-      const x1 = a.x + F_W, y1 = a.y + F_H / 2, x2 = b.x - 3, y2 = b.y + F_H / 2;
-      const mid = x1 + (x2 - x1) / 2;
-      edges.push(`<path d="M ${x1} ${y1} H ${mid} V ${y2} H ${x2}"></path>`);
-    }
-  }
+  const edgePaths = edges.map((e) => layout.edgePath(e.from, e.to)).filter(Boolean);
 
-  $("dag").setAttribute("viewBox", `0 0 ${W} ${H}`);
-  $("dag").style.minWidth = W > 940 ? "940px" : `${W}px`;
+  $("dag").setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+  setDagMinWidth(layout.width);
   setHTML($("dag"), `
-    <defs>
-      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-        <path d="M 0 1 L 9 5 L 0 9 z" fill="currentColor" opacity=".55"></path>
-      </marker>
-    </defs>
-    ${cols
+    <defs>${groupDagArrow()}</defs>
+    ${layout.layers
       .map((c, i) => `<text x="${20 + i * F_COL}" y="34" font-family="IBM Plex Mono, monospace" font-size="10" letter-spacing="1.2" fill="currentColor" opacity=".6">${
         i === 0 ? "NO DEPENDENCIES" : `DEPTH ${i}`
       } · ${c.length}</text>`)
       .join("")}
-    <g stroke="currentColor" stroke-width="1.1" opacity=".45" marker-end="url(#ar)" fill="none">${edges.join("")}</g>
-    <g font-family="IBM Plex Mono, monospace">${[...nodes].map(node).join("")}</g>`);
+    <g stroke="currentColor" stroke-width="1.1" opacity=".45" marker-end="url(#ar)" fill="none">${edgePaths.map((p) => `<path d="${p}"></path>`).join("")}</g>
+    <g font-family="IBM Plex Mono, monospace">${nodeIds.map(node).join("")}</g>`);
 
-  const needsHuman = [...nodes].filter((id) => stateOf(d.features[id]) === "block").length;
-  const queued = [...nodes].filter((id) => stateOf(d.features[id]) === "queue").length;
+  const needsHuman = nodeIds.filter((id) => stateOf(d.features[id]) === "block").length;
+  const queued = nodeIds.filter((id) => stateOf(d.features[id]) === "queue").length;
 
   $("dag-caption").innerHTML =
-    `<b>${nodes.size} of ${d.meta.featuresTotal} features carry a dependency edge</b> — the other ${isolated} are
+    `<b>${nodeIds.length} of ${d.meta.featuresTotal} features carry a dependency edge</b> — the other ${isolated} are
      independent and not drawn, which is why so much of the plan can run in parallel once a group opens.
      Columns are longest-path depth. Of the drawn features ${queued} are simply queued behind upstream
      work — no colour, nothing to do — and ${needsHuman} need a person to write a spec before any agent
