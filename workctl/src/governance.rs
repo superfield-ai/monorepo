@@ -83,6 +83,12 @@ fn run_batch(
                 Ok(path) => Some(path),
                 Err(e) => {
                     eprintln!("[batch] skipping {}: {}", id, e);
+                    // `run_loop` already claimed and saved every id in this
+                    // batch before calling here (see its own comment on
+                    // that), so a feature whose worktree never materialized
+                    // is holding a claim no agent is about to justify.
+                    // Released rather than left to expire — criterion 4.
+                    release_claim_and_save(db, db_path, id);
                     failures += 1;
                     continue;
                 }
@@ -604,6 +610,26 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         return CommandOutcome::refused();
     }
 
+    // Resolved once, before selection ever runs — so a missing forge is
+    // refused before this call can claim anything, not after (criterion 2 /
+    // 4 of `eng-plan-standalone`). Only checked when this invocation could
+    // actually reach forgectl: `--feature <id> --no-worktree` with no
+    // `--sync` never shells out at all, and must keep working with no
+    // forgectl on the machine (criterion 3) — see `docs/architecture.md`'s
+    // "Coupling, precisely" section.
+    let mut needs_forge: Vec<ForgeOp> = Vec::new();
+    if args.worktree {
+        needs_forge.extend([ForgeOp::EnsureWorktree, ForgeOp::FindWorktree]);
+    }
+    if args.sync {
+        needs_forge.push(ForgeOp::SyncAll);
+    }
+    if !needs_forge.is_empty() {
+        if let Err(outcome) = require_forge(&args.forge, "--forge", &needs_forge) {
+            return outcome;
+        }
+    }
+
     // Selection: explicit feature, else ask the forge.
     let feature_id = match args.feature {
         Some(id) => {
@@ -686,6 +712,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
             }
             Err(e) => {
                 println!("Could not prepare a worktree for {}: {}", feature.id, e);
+                // The claim just taken above never got to justify itself — no
+                // agent ran — so it must not sit there until its lease
+                // expires (criterion 4). See `release_claim_and_save`'s doc
+                // comment for why this is the one place in `run_work` that
+                // does this.
+                release_claim_and_save(db, db_path, &feature.id);
                 return CommandOutcome::failed();
             }
         }
@@ -852,6 +884,27 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
     if db.flow_get(&args.flow).is_none() {
         println!("Flow not found: {}. Run `workctl flow list`.", args.flow);
         return CommandOutcome::refused();
+    }
+
+    // Resolved once, up front — before this run's first selection, let alone
+    // its first claim (criterion 2 / 4). Unlike `run_work`, `loop` has no
+    // no-forge mode to preserve: `forge_sync` below runs unconditionally on
+    // anything a round works, regardless of `--worktree`/`--merge`, so this
+    // command always needs a real forge to do anything but sit idle. That
+    // makes checking unconditional a genuine simplification rather than a
+    // guess — see `docs/architecture.md`'s "Coupling, precisely" section.
+    if let Err(outcome) = require_forge(
+        &args.forge,
+        "--forge",
+        &[
+            ForgeOp::EnsureWorktree,
+            ForgeOp::FindWorktree,
+            ForgeOp::SyncAll,
+            ForgeOp::MergeFeature,
+            ForgeOp::CleanupWorktrees,
+        ],
+    ) {
+        return outcome;
     }
 
     let mut stalls: HashMap<String, u32> = HashMap::new();

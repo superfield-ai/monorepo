@@ -189,8 +189,11 @@ enum Commands {
         initial_backoff: u64,
         #[arg(long, default_value = "600")]
         tick_timeout: u64,
-        /// The forge binary to supervise
-        #[arg(long, default_value = "forgectl")]
+        /// The forge binary to supervise. Aliased as --forge: this is the
+        /// same "which forgectl" question `work`/`loop` answer with that
+        /// flag, and the alias keeps the two commands' vocabulary the same
+        /// rather than making an operator remember `run` calls it `vendor`.
+        #[arg(long, alias = "forge", default_value = "forgectl")]
         vendor: String,
         /// Stop after N forge ticks instead of running until interrupted
         #[arg(long, default_value = "0")]
@@ -590,6 +593,16 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             max_ticks,
             dry_run,
         } => {
+            // `run` exists to supervise `forgectl auto-loop`; there is
+            // nothing else for it to do. Checked before spawning anything —
+            // a missing forge here would otherwise burn the restart budget
+            // on a condition no restart can fix (criterion 2), the exact
+            // shape `EXIT_REFUSED`'s own module doc already calls out for a
+            // refusal in general.
+            if let Err(outcome) = require_forge(&vendor, "--forge (or --vendor)", &[ForgeOp::AutoLoop])
+            {
+                return outcome;
+            }
             let config = forge_supervisor::SupervisorConfig {
                 max_restarts,
                 initial_backoff_secs: initial_backoff,
