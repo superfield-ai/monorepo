@@ -446,6 +446,21 @@ function topoSortGroups(groups) {
   return result;
 }
 
+function downstream(d, id) {
+  const out = new Set();
+  const queue = [id];
+  while (queue.length) {
+    const cur = queue.pop();
+    for (const g of d.groups) {
+      if (g.deps.includes(cur) && !out.has(g.id)) {
+        out.add(g.id);
+        queue.push(g.id);
+      }
+    }
+  }
+  return [...out].map((gid) => d.groups.find((g) => g.id === gid));
+}
+
 function renderGroupDag(d) {
   const byId = new Map(d.groups.map((g) => [g.id, g]));
   const placed = d.groups.filter((g) => LAYOUT[g.id]);
@@ -533,6 +548,14 @@ function layerFeatures(d, nodes) {
   };
   for (const id of nodes) visit(id, new Set());
   return depth;
+}
+
+function renderDag(d) {
+  if (dagView === "features") renderFeatureDag(d);
+  else {
+    $("dag").style.minWidth = "940px";
+    renderGroupDag(d);
+  }
 }
 
 function renderFeatureDag(d) {
