@@ -472,11 +472,11 @@ use forge_core::FlowExpect;
     /// step's single command is the string that was configured.
     #[test]
     fn ci_command_desugars_to_a_one_step_run_flow() {
-        let flow = ci_command_flow("cargo test --workspace");
+        let flow = ci_command_flow("cargo test --workspace", &[]);
         assert_eq!(flow.name, CI_COMMAND_FLOW_NAME);
         assert_eq!(flow.steps.len(), 1, "one step, not a workflow");
 
-        let step = ci_command_step("cargo test --workspace");
+        let step = ci_command_step("cargo test --workspace", &[]);
         assert_eq!(step.id, CI_COMMAND_STEP_ID);
         assert_eq!(step.kind(), StepKind::Run);
         assert_eq!(step.run, vec!["cargo test --workspace".to_string()]);
@@ -484,6 +484,25 @@ use forge_core::FlowExpect;
             step.prompt.is_empty(),
             "a desugared ci_command is never an inference step"
         );
+        assert!(
+            step.capabilities.is_empty(),
+            "no ci.capabilities configured means no capabilities requested"
+        );
+    }
+
+    /// The gap this feature closes: `ci.capabilities` (`CiSection::capabilities`)
+    /// reaches the desugared step's own `capabilities`, the same field
+    /// `container_capability::resolve`/`run_full_env_with_grants` already
+    /// check for a `ci.workflow` step — so an operator's `network` grant can
+    /// reach a plain `ci.command`, not only a named `CiStep`.
+    #[test]
+    fn ci_capabilities_reach_the_desugared_step() {
+        let capabilities = vec!["network".to_string()];
+        let flow = ci_command_flow("cargo fetch --locked", &capabilities);
+        assert_eq!(flow.steps[0].capabilities, capabilities);
+
+        let step = ci_command_step("cargo fetch --locked", &capabilities);
+        assert_eq!(step.capabilities, capabilities);
     }
 
     /// `ci-exec` runs one step. A caller who hands it a whole workflow is told

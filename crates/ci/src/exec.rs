@@ -863,7 +863,16 @@ fn shell_quote(value: &str) -> String {
 /// and the verdict is the same one — the command still reaches
 /// `sh -c` through [`run_commands`], which is the same call `run_ci_script_in`
 /// made directly before this existed.
-pub fn ci_command_flow(command: &str) -> forge_flow::Flow {
+///
+/// `capabilities` desugars from `ci.capabilities` (`CiSection::capabilities`)
+/// the same way `command` desugars from `ci.command` — empty for a project
+/// that has never set it, which is what keeps this step running exactly as
+/// confined as before for everyone who has not opted in. A project that has
+/// set it gets a step whose `capabilities` a caller holding matching
+/// `capability_grants` (`run_full_env_with_grants`) can actually grant —
+/// see `docs/technical/universal-isolation.md`'s "Per-step capability
+/// grants" section.
+pub fn ci_command_flow(command: &str, capabilities: &[String]) -> forge_flow::Flow {
     forge_flow::Flow {
         name: CI_COMMAND_FLOW_NAME.to_string(),
         steps: vec![forge_flow::FlowStep {
@@ -882,7 +891,7 @@ pub fn ci_command_flow(command: &str) -> forge_flow::Flow {
             shell: None,
             timeout_minutes: None,
             container: None,
-            capabilities: Vec::new(),
+            capabilities: capabilities.to_vec(),
         }],
         vendor: None,
         triggers: Vec::new(),
@@ -890,8 +899,8 @@ pub fn ci_command_flow(command: &str) -> forge_flow::Flow {
 }
 
 /// The single step of [`ci_command_flow`], as the engine's step type.
-pub fn ci_command_step(command: &str) -> FlowStep {
-    ci_command_flow(command)
+pub fn ci_command_step(command: &str, capabilities: &[String]) -> FlowStep {
+    ci_command_flow(command, capabilities)
         .steps
         .into_iter()
         .next()
