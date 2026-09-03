@@ -52,15 +52,23 @@ longer reachable from the repo tree. A symlink would resolve its target's
 neighbors — the repo tree — which is exactly the relocation the baked-in path
 exists to survive.
 
-## Continuous loop
+## Two loop entry points, and which one this is
 
-The continuous agent-driven mode from the `/loop` command is **interim stopgap
-scaffolding** (tracked as `plugin-loop-stopgap` in the plan): it exists because
-workctl is not yet dogfoodable, it drives the loop with forgectl primitives
-only, and it is retired when `workctl-continuous-loop` and
-`workctl-resumable-workers` are dogfooded on this repo. Nothing in it is
-load-bearing for workctl. The durable piece (structured wave dispatch via
-`forgectl lease-batch`) is planned separately, not implemented here.
+The agent-driven mode from the `/loop` command is **the plugin stopgap
+loop**: one bounded turn per invocation, an OS scheduler re-invoking it is
+what makes it continuous, tracked as `plugin-loop-stopgap` in the plan. It is
+distinct from `workctl run`'s continuous loop, which waits for future work
+(sleeps and rechecks on no ready work rather than exiting) and runs until an
+explicit bound or SIGTERM — see "The continuous loop: `workctl run`" in the
+root `docs/architecture.md`. `workctl-continuous-loop` has already landed —
+`workctl run` is real, not a stub — but this repo does not yet dogfood its own
+unattended work through it, since `workctl-resumable-workers` (durable
+claim/execution correspondence across a supervisor restart) has not landed;
+this stopgap is retained alongside `workctl run`, not deleted by its landing,
+and is retired only once both are dogfooded here. It drives the loop with
+forgectl primitives only, and nothing in it is load-bearing for workctl. The
+durable piece (structured wave dispatch via `forgectl lease-batch`) is planned
+separately, not implemented here.
 
 The single surface is **the loop command** — `/forgectl-loop`, a committed
 symlink in `.opencode/commands/` to the canonical copy at

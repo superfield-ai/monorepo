@@ -1,6 +1,6 @@
 {
   "name": "forgectl",
-  "version": "0.33.7+codex.multinode-workflow-docs",
+  "version": "0.33.8+codex.eng-plan-vendors",
   "description": "Local-first task planning for forgectl-managed repositories.",
   "author": {
     "name": "superfield"

@@ -13,6 +13,25 @@
 # copy actually changed — running the sync again after it is already current
 # must not invent a fresh version out of nothing.
 #
+# plugins/opencode/ is deliberately NOT one of the vendors this script
+# touches. opencode reads plugins/common/ from disk at startup — no
+# version-keyed cache, nothing to refresh — so commands/*.md are consumed
+# live via committed symlinks (.opencode/commands/) rather than copied, and
+# scripts/trunk-clean-check.sh is invoked by its plugins/common/ path
+# directly from forgectl-trunk-check.ts. Editing plugins/common/commands/ or
+# plugins/common/scripts/ therefore needs no action here for opencode to pick
+# it up. The one piece that is NOT auto-current: plugins/opencode/forgectl-loop.md,
+# opencode's coordinator *agent* definition (its analogue of a command file
+# that also carries the loop's operating contract, since opencode has no
+# single mechanism that is both). It is a hand-authored restatement of the
+# protocol in plugins/common/commands/loop.md for opencode's agent-file
+# shape, not a copy of it — so a change to loop.md's protocol (steps added,
+# reordered, or their meaning changed) must be reflected in
+# plugins/opencode/forgectl-loop.md by hand, in the same change, or the two
+# hosts' loops silently diverge. See plugins/common/README.md and
+# plugins/opencode/README.md for the full account of what opencode does and
+# does not need materialized.
+#
 # Usage: sync-plugin-vendors.sh [cachebuster-slug]     (default: plugins-restructure)
 
 set -euo pipefail
