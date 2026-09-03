@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::container_capability;
 use crate::plan::yaml;
 
 /// Version of the configuration file format, stamped into both files.
@@ -320,6 +321,9 @@ pub struct CiSection {
     /// The one-step special case, and the only form anything runs today.
     #[serde(default)]
     pub command: String,
+    /// The `ci.command` twin of [`CiStep::capabilities`].
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     /// Named steps, for when one command is not enough. Nothing executes these yet.
     #[serde(default)]
     pub workflow: Vec<CiStep>,
@@ -626,6 +630,7 @@ const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
     (
         "ci",
         &[
+            "capabilities",
             "command",
             "cpu_headroom",
             "disk_headroom",
@@ -754,20 +759,7 @@ impl ProjectConfig {
                     file
                 ));
             }
-            for capability in &step.capabilities {
-                if crate::container_capability::ContainerCapability::parse(capability).is_none() {
-                    return Err(format!(
-                        "{} step '{}' declares capability '{}', which forgectl does not know \
-                         (known: {}). Declaring one here is only ever a request — see \
-                         ~/.config/forgectl/config.yaml's 'capability_grants', which is where \
-                         an operator grants it.",
-                        file,
-                        step.name,
-                        capability,
-                        crate::container_capability::known_capability_names()
-                    ));
-                }
-            }
+            container_capability::validate_names(&step.capabilities, file, Some(&step.name))?;
         }
         if !self.ci.command.is_empty() && !self.ci.workflow.is_empty() {
             return Err(format!(
@@ -779,6 +771,7 @@ impl ProjectConfig {
                 quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
             ));
         }
+        container_capability::validate_names(&self.ci.capabilities, file, None)?;
         for check in &self.ci.required_checks {
             let declared_in_workflow = self.ci.workflow.iter().any(|step| &step.name == check);
             // `"ci"` is satisfiable without any `ci.workflow` step: it is the
@@ -1309,6 +1302,7 @@ pub struct Config {
     // Project-sourced.
     pub trunk: Resolved<String>,
     pub ci_command: Resolved<String>,
+    pub ci_capabilities: Resolved<Vec<String>>,
     pub ci_workflow: Resolved<Vec<CiStep>>,
     pub required_checks: Resolved<Vec<String>>,
     /// Image `run-ci`/`ci-exec` confine the CI command in. Empty means "fall
@@ -1386,6 +1380,7 @@ impl Default for Config {
         Config {
             trunk: Resolved::default_of("main".to_string()),
             ci_command: Resolved::default_of(String::new()),
+            ci_capabilities: Resolved::default_of(Vec::new()),
             ci_workflow: Resolved::default_of(Vec::new()),
             required_checks: Resolved::default_of(Vec::new()),
             ci_image: Resolved::default_of(String::new()),
@@ -1466,6 +1461,10 @@ impl Config {
         let mut bytes = Vec::new();
         bytes.extend(self.ci_command.value.as_bytes());
         bytes.push(0);
+        for capability in &self.ci_capabilities.value {
+            bytes.extend(capability.as_bytes());
+            bytes.push(0);
+        }
         for step in &self.ci_workflow.value {
             bytes.extend(step.name.as_bytes());
             bytes.push(0);
@@ -1717,6 +1716,11 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
 fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Path>) {
     set_str(&mut config.trunk, &project.trunk, Layer::Project);
     set_str(&mut config.ci_command, &project.ci.command, Layer::Project);
+    set_list(
+        &mut config.ci_capabilities,
+        &project.ci.capabilities,
+        Layer::Project,
+    );
     set_list(
         &mut config.ci_workflow,
         &project.ci.workflow,

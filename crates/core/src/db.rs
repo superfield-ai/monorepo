@@ -95,6 +95,15 @@ impl Database {
         &self.config.ci_docker_args.value
     }
 
+    /// Container capabilities the desugared `ci.command` step requests
+    /// beyond the default confined sandbox (`ci.capabilities`); empty by
+    /// default, which is what keeps a project that has not opted in running
+    /// exactly as confined as it always has — see
+    /// [`crate::config::CiSection::capabilities`].
+    pub fn ci_capabilities(&self) -> &[String] {
+        &self.config.ci_capabilities.value
+    }
+
     pub fn add_feature(&mut self, feature: Feature) {
         self.features.insert(feature.id.clone(), feature);
     }

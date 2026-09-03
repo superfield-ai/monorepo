@@ -196,7 +196,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ..Default::default()
     };
     let cost_workflow_hash = forge_ci::exec::cost_workflow_hash(
-        &forge_ci::exec::ci_command_step(&ci_command),
+        &forge_ci::exec::ci_command_step(&ci_command, db.ci_capabilities()),
         db.ci_env_names(),
         db.ci_docker_args(),
     )?;
@@ -277,13 +277,27 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // approach failed for exactly the features being actively worked on — and
     // the gate silently never ran.
     let worktree = forge_git::git_worktree_for_branch(&branch);
+    let capabilities = db.ci_capabilities().to_vec();
+    let capability_grants = db.config().capability_grants.value.clone();
     let ci = match &worktree {
-        Some(dir) => forge_ci::run_ci_script_in(&ci_command, Some(dir), Some(&sandbox)),
+        Some(dir) => forge_ci::run_ci_script_in_with_grants(
+            &ci_command,
+            Some(dir),
+            Some(&sandbox),
+            &capabilities,
+            &capability_grants,
+        ),
         None => {
             if !forge_git::git_checkout(&branch) {
                 return Err(format!("failed to checkout {}", branch));
             }
-            let ci = forge_ci::run_ci_script(&ci_command, Some(&sandbox));
+            let ci = forge_ci::run_ci_script_in_with_grants(
+                &ci_command,
+                None,
+                Some(&sandbox),
+                &capabilities,
+                &capability_grants,
+            );
             let _ = forge_git::git_checkout(&trunk);
             ci
         }

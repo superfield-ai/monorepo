@@ -615,6 +615,7 @@
              peers: []\n\
              ci:\n  \
              command: ''\n  \
+             capabilities: []\n  \
              workflow: []\n  \
              required_checks: []\n  \
              image: ''\n  \

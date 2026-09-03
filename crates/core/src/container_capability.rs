@@ -93,6 +93,34 @@ pub fn known_capability_names() -> String {
         .join(", ")
 }
 
+/// Shared by `crate::config`'s `ci.workflow[].capabilities` and
+/// `ci.capabilities` validation: an unrecognized capability name is refused
+/// at parse time, by name, the same way an unrecognized top-level key is.
+/// `step` is `Some(name)` for a `ci.workflow` step's own capabilities, `None`
+/// for the desugared `ci.command` step's `ci.capabilities` — so both callers
+/// share one message shape without either building it themselves.
+pub fn validate_names(
+    capabilities: &[String],
+    file: &str,
+    step: Option<&str>,
+) -> Result<(), String> {
+    for capability in capabilities {
+        if ContainerCapability::parse(capability).is_none() {
+            let context = match step {
+                Some(name) => format!("step '{name}'"),
+                None => "'ci.capabilities'".to_string(),
+            };
+            return Err(format!(
+                "{file} {context} declares capability '{capability}', which forgectl does not \
+                 know (known: {}). This is only ever a request — see \
+                 ~/.config/forgectl/config.yaml's 'capability_grants'.",
+                known_capability_names()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One operator-configured grant.
 ///
 /// Lives in `~/.config/forgectl/config.yaml` — `GlobalConfig::capability_grants`
