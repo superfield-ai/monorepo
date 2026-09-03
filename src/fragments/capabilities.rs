@@ -337,9 +337,12 @@ capability_families! {
         // Ungated for the same reason `select-next --claim` is: a claim is a
         // fact about who is working, not a reshaping of the plan, and the
         // caller told to record one is by definition the one holding no
-        // capability grant worth the name.
+        // capability grant worth the name. `lease-batch` claims every pick
+        // in its wave rather than only the primary, but it is the same fact
+        // recorded more than once, not a different kind of fact.
         Claim,
         ReleaseClaim,
+        LeaseBatch,
         PlanPosition,
         StatusSummary,
         Backup,

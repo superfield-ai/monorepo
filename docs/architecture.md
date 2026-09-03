@@ -760,6 +760,7 @@ Selection and [merge readiness](#merge-readiness-checks) are the two halves of o
 |---|---|---|
 | `select-next [--allow-dirty] [--claim]` | with `--claim` | Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
 | `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
+| `lease-batch [--capacity N] [--allow-dirty] [--json]` | yes, unless nothing was owned and nothing was claimed | Atomically reconcile the caller's existing claims, renew whatever leases it still owns, select a `select-batch`-equivalent wave, and claim every feature the wave returns (primary and speculative alike); `--json` reports assignments/merge-ready/renewed/blockers and one overall outcome (`dispatch`/`merge-ready`/`wait`/`needs-operator`), the last two carrying retry timing where a live claim explains the wait |
 | `claim <id>` | yes | Claim the feature named, rather than the one the selectors would pick; refuses a live claim held by anyone else |
 | `release-claim <id> [--force]` | yes | Give up a claim without merging or waiting out the lease; `--force` is needed for any live claim whose agent id is not the caller's, which for an unnamed caller includes its own |
 | `plan-position <id>` | no | Show where a feature sits in the execution queue |
