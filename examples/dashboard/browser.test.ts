@@ -213,3 +213,203 @@ describe("dashboard browser", () => {
     await page.close();
   });
 });
+
+/**
+ * The group and feature dependency graphs used to place nodes from a
+ * hand-maintained coordinate table (public/app.js's old `LAYOUT`/`EDGES`
+ * consts) and route every edge as a fixed path. That worked for the ~14
+ * groups it was tuned for, but with more groups (or any feature-level
+ * fixture, which was never in the table at all) edges increasingly crossed
+ * through unrelated node boxes, and every new group needed someone to
+ * re-tune the table by hand to keep the picture legible.
+ *
+ * public/dag-layout.js replaces that with an algorithmic layered (Sugiyama-
+ * style) layout: longest-path layering, dummy waypoints for edges spanning
+ * more than one layer, and iterated barycenter ordering to cut down edge
+ * crossings. These tests inject synthetic fixtures well past the old
+ * table's 14-group ceiling — including edges that deliberately skip several
+ * layers, the exact shape that used to cut through other nodes — and assert
+ * geometrically, from the rendered SVG, that no node overlaps another node
+ * and no edge segment crosses through the interior of any node's box.
+ */
+describe("layered DAG layout has no overlap", () => {
+  type Box = { x1: number; y1: number; x2: number; y2: number };
+  type Seg = [[number, number], [number, number]];
+
+  function segmentsFromPath(d: string): Seg[] {
+    const toks = d.trim().split(/\s+/);
+    let cx = Number(toks[1]), cy = Number(toks[2]);
+    const pts: [number, number][] = [[cx, cy]];
+    let i = 3;
+    while (i < toks.length) {
+      const cmd = toks[i], v = Number(toks[i + 1]);
+      if (cmd === "H") cx = v;
+      else if (cmd === "V") cy = v;
+      pts.push([cx, cy]);
+      i += 2;
+    }
+    const segs: Seg[] = [];
+    for (let k = 0; k < pts.length - 1; k++) segs.push([pts[k], pts[k + 1]]);
+    return segs;
+  }
+
+  // Only the *interior* of a box counts — a segment's own endpoint is
+  // expected to touch the box it connects to (that's the node it enters or
+  // leaves), so a mere boundary touch is not an overlap.
+  function segCrossesBoxInterior(seg: Seg, box: Box): boolean {
+    const [[x1, y1], [x2, y2]] = seg;
+    if (y1 === y2) {
+      if (y1 <= box.y1 || y1 >= box.y2) return false;
+      const lo = Math.min(x1, x2), hi = Math.max(x1, x2);
+      return hi > box.x1 && lo < box.x2;
+    }
+    if (x1 <= box.x1 || x1 >= box.x2) return false;
+    const lo = Math.min(y1, y2), hi = Math.max(y1, y2);
+    return hi > box.y1 && lo < box.y2;
+  }
+
+  function boxesOverlap(a: Box, b: Box): boolean {
+    const ox = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+    const oy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+    return ox > 0 && oy > 0;
+  }
+
+  async function extractDag(page: any): Promise<{ rects: Box[]; paths: string[] }> {
+    const raw = await page.evaluate(() => {
+      const svg = document.getElementById("dag")!;
+      const rects = [...svg.querySelectorAll("rect")].map((r) => ({
+        x: Number(r.getAttribute("x")),
+        y: Number(r.getAttribute("y")),
+        w: Number(r.getAttribute("width")),
+        h: Number(r.getAttribute("height")),
+      }));
+      const paths = [...svg.querySelectorAll("g[marker-end] > path")].map((p) => p.getAttribute("d") ?? "");
+      return { rects, paths };
+    });
+    return { rects: raw.rects.map((r: any) => ({ x1: r.x, y1: r.y, x2: r.x + r.w, y2: r.y + r.h })), paths: raw.paths };
+  }
+
+  function assertNoOverlap(rects: Box[], paths: string[], label: string) {
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        expect(boxesOverlap(rects[i], rects[j]), `${label}: node ${i} overlaps node ${j}`).toBe(false);
+      }
+    }
+    for (const d of paths) {
+      for (const seg of segmentsFromPath(d)) {
+        for (const box of rects) {
+          expect(segCrossesBoxInterior(seg, box), `${label}: an edge segment (${JSON.stringify(seg)}) crosses through a node box`).toBe(false);
+        }
+      }
+    }
+  }
+
+  test("group DAG: dense multi-layer fixture has no node/edge overlap", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    expect(res.ok).toBe(true);
+    const base = await res.json();
+
+    const page = await openPage();
+    const ok = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const template = snap.groups[0];
+      const mk = (id: string, deps: string[]) => ({
+        ...template,
+        id,
+        name: `Synthetic ${id}`,
+        goal: "",
+        deps,
+        kids: [],
+        n: 0,
+        done: 0,
+        archived: false,
+        archivedAt: null,
+        blockedBy: [],
+        state: "open",
+      });
+
+      // 28 synthetic groups: a 7-long spine, a dozen diamonds fanning off
+      // it, a second wave feeding off those, and one edge spanning nearly
+      // the whole graph — well past the old table's 14-group ceiling, and
+      // shaped so several edges must skip multiple layers.
+      const synth: any[] = [];
+      synth.push(mk("s0", []));
+      for (let i = 1; i <= 6; i++) synth.push(mk(`s${i}`, [`s${i - 1}`]));
+      for (let i = 0; i < 12; i++) synth.push(mk(`d${i}`, [`s${i % 6}`, `s${(i + 2) % 6}`]));
+      for (let i = 0; i < 8; i++) synth.push(mk(`f${i}`, [`d${i % 12}`, "s6"]));
+      synth.push(mk("far", ["s0", "f0", "f7"]));
+
+      snap.groups = synth;
+      snap.generatedAt = Date.now();
+      (window as any).render(snap);
+      return true;
+    }, base);
+    expect(ok).toBe(true);
+
+    const { rects, paths } = await extractDag(page);
+    expect(rects.length).toBeGreaterThan(20);
+    expect(paths.length).toBeGreaterThan(15);
+    assertNoOverlap(rects, paths, "group DAG");
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+
+  test("feature DAG: dense multi-layer fixture has no node/edge overlap", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    expect(res.ok).toBe(true);
+    const base = await res.json();
+
+    const page = await openPage();
+    const ok = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const ids = Object.keys(snap.features);
+      const template = snap.features[ids[0]];
+      const mk = (id: string, deps: string[]) => ({
+        ...template,
+        id,
+        deps,
+        group: null,
+        problem: `synthetic ${id}`,
+        criteria: [],
+        testPlan: [],
+        status: "Proposed",
+        rank: null,
+      });
+
+      // 8 layers of 6 features each, where a node depends on two nodes a
+      // few layers back rather than always the one directly upstream — the
+      // shape that forces edges to skip past unrelated nodes.
+      const synth: Record<string, any> = {};
+      const layers: string[][] = [];
+      for (let l = 0; l < 8; l++) {
+        const layer: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          const id = `synth-l${l}-n${i}`;
+          const deps: string[] = [];
+          if (l > 0) {
+            const back = layers[Math.max(0, l - 1 - (i % 3))];
+            deps.push(back[i % back.length]);
+            if (back.length > 1) deps.push(back[(i + 2) % back.length]);
+          }
+          synth[id] = mk(id, deps);
+          layer.push(id);
+        }
+        layers.push(layer);
+      }
+
+      snap.features = synth;
+      snap.generatedAt = Date.now();
+      (document.querySelector('#dag-toggle button[data-v="features"]') as HTMLElement)?.click();
+      (window as any).render(snap);
+      return true;
+    }, base);
+    expect(ok).toBe(true);
+    await page.waitForTimeout(100);
+
+    const { rects, paths } = await extractDag(page);
+    expect(rects.length).toBeGreaterThan(20);
+    assertNoOverlap(rects, paths, "feature DAG");
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+});
