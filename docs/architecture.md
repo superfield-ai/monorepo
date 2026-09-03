@@ -533,7 +533,7 @@ Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space
 
 | Capability | Gates |
 |---|---|
-| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality` |
+| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality`, `add-checklist-group`, `add-checklist-item` |
 | `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
 | `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` |
 | `gate` | `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import` |
@@ -550,7 +550,7 @@ An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAP
 
 The gate runs in `run()` **before the plan store is loaded**, so a refused command cannot create or touch it. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
 
-Never gated: every read-only query, and everything that records what git or CI actually did without also declaring a verdict on it (`sync-*`, `set-branch`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand.
+Never gated: every read-only query, and everything that records what git or CI actually did without also declaring a verdict on it (`sync-*`, `set-branch`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand. `complete-checklist-item`, `reopen-checklist-item` and `set-checklist-evidence` sit in the same ungated set for an adjacent reason: they record an agent's own account of its progress against obligations that already exist, never add or remove one — see [Checklists](#checklists) below. `add-checklist-group`/`add-checklist-item` do add an obligation, so those two are `spec`.
 
 `set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` moved out of that ungated set in `gate-sha-binding`: a gate verdict is mutable, hand-settable state, and stamping one — or merging on the strength of one, or moving what a verdict is even about, or replacing the whole store `import --force` can — is a stronger claim than recording what git/CI did. They now need the `gate` capability, not granted by default, listed in the table above.
 
@@ -585,7 +585,35 @@ Never gated: every read-only query, and everything that records what git or CI a
 | `set-touchpoints <id> <t1,t2,...>` | yes | Set expected touchpoints |
 | `set-test-surfaces <id> <s1,s2,...>` | yes | Set test surfaces |
 | `list-features` | no | List all features with status |
-| `show-feature <id>` | no | Show full feature details |
+| `show-feature <id>` | no | Show full feature details, including its checklist |
+
+### Checklists
+
+`acceptance_criteria` is prose: a list of strings nothing can mark done. `checklist` is its structured, stateful counterpart — see `crates/core/src/types.rs`'s `ChecklistGroup`/`ChecklistItem`. A feature holds zero or more named groups; each group holds an ordered list of items; each item is `pending` or `completed`, and a completed item carries who completed it, when, and an optional evidence reference (a PR url, a test name, a log path, free text).
+
+**Ordering.** A group is `ordered` or `unordered` at creation and never changes:
+
+- `unordered` — any pending item may be completed independently of the others.
+- `ordered` — an item may be completed only once every item *before* it in the group's own list order is already complete. `complete-checklist-item` refuses out-of-order completion and names the earliest pending item that is actually blocking it; `show-checklist`/`show-feature` name the same item as "next required".
+
+A group's own completion is derived, never a stored flag: `is_complete` holds when the group has at least one item and every item is complete. An empty group is never "complete" — the same reasoning `Group::completion` in the plan DAG applies to a group with no children.
+
+**Reopening.** `reopen-checklist-item` moves a completed item back to pending, clearing who completed it and when. In an `ordered` group this cascades forward: every later item that is also complete is reopened too, since it could only have been completed because the reopened one was. Evidence is left untouched either way — it is a reference to what was looked at, not a claim that lives or dies with completion.
+
+**Migration from `acceptance_criteria`.** A feature whose `checklist` has never been touched — every plan written before this feature existed, and every feature nobody has run a checklist command against since — reads its `acceptance_criteria` as a single synthesized `unordered` group instead: one pending item per criterion, in order, with the criterion's full text preserved verbatim as the item's text, under the fixed id `legacy-acceptance-criteria`. This is computed on demand by `Feature::effective_checklist` (what `show-feature`, `show-checklist` and the dashboard export all read) and is **not** written back to the plan file merely by loading and re-saving it — an idle load-then-save of an old plan stays byte-identical, so upgrading to this feature does not rewrite every feature file that happens to have acceptance criteria. The synthesized group is materialized into the real, persisted `checklist` the first time a checklist command actually acts on it — e.g. `complete-checklist-item <id> legacy-acceptance-criteria legacy-1` — which is already a real, save-worthy mutation. No criterion text is ever lost or reworded by this migration, and no item is ever fabricated as already complete.
+
+**The boundary with merge-readiness.** Checklist completion is a record of an agent's or operator's own account of its progress. It is never consulted by `check-merge-ready`, `sync-*`, or `dag::recompute_status`: merge-readiness continues to come only from real git/CI/review facts (branch linked, CI green, review passed, not behind trunk) exactly as it always has. Completing every item in every checklist group does not make a feature merge-ready, and does not change its derived `status`. (`acceptance_criteria` being *non-empty* is still one of `check-merge-ready`'s existing reasons — `acceptance-criteria-empty` — because that is a fact about whether the spec says anything at all, not about checklist completion; this feature does not touch that check.)
+
+**CLI.** `add-checklist-group`/`add-checklist-item` reshape the spec and need the `spec` capability, like `set-criteria`. `complete-checklist-item`/`reopen-checklist-item`/`set-checklist-evidence` are ungated — see the note in [Capabilities](#capabilities) above. `show-checklist` is a read-only query, ungated like `show-feature`.
+
+| Command | Mutates | Description |
+|---|---|---|
+| `add-checklist-group <feature-id> <group-id> --title <t> [--ordering ordered\|unordered]` | yes | Create a checklist group (default `unordered`). Refused if the group id already exists on the feature |
+| `add-checklist-item <feature-id> <group-id> <item-id> <text>` | yes | Append a new, pending item to a group, at the end of its list — the position that decides completion order in an `ordered` group |
+| `complete-checklist-item <feature-id> <group-id> <item-id> [--evidence <text>]` | yes | Mark an item complete, recording the caller (`$FORGECTL_AGENT` or a generated name, the same identity `claim` records) and the current time. Refused if already complete, or — in an `ordered` group — out of order, naming the item actually blocking it |
+| `reopen-checklist-item <feature-id> <group-id> <item-id>` | yes | Move a completed item back to pending, clearing its actor and timestamp (cascades forward in an `ordered` group) |
+| `set-checklist-evidence <feature-id> <group-id> <item-id> <evidence>` | yes | Attach or replace an item's evidence, independent of completion state |
+| `show-checklist <id>` | no | List every checklist group on a feature: ordering, item state, actor, timestamp, evidence, and the next required item for an `ordered` group |
 
 ### Priority management
 

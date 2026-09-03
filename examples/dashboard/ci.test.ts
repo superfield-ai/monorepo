@@ -17,6 +17,8 @@ import {
   shortAgentId,
   completionFromExport,
   completionAtForRecent,
+  checklistFromExport,
+  LEGACY_CHECKLIST_GROUP_ID,
 } from "./ci.ts";
 import completionFixture from "./fixtures/completion-export.json";
 
@@ -187,6 +189,117 @@ describe("claimFromExport", () => {
     expect(() => claimFromExport({ claimed_by: "legacy-worker" })).toThrow(
       "missing a valid claim_state",
     );
+  });
+});
+
+describe("checklistFromExport", () => {
+  test("normalizes a real checklist, computing progress and next-required", () => {
+    const groups = checklistFromExport({
+      checklist: [
+        {
+          id: "ship",
+          title: "Ship checklist",
+          ordering: "Ordered",
+          items: [
+            {
+              id: "write-tests",
+              text: "write the tests",
+              state: "Completed",
+              completed_by: "agent-a",
+              completed_at: 100,
+              evidence: "PR #7",
+            },
+            { id: "update-docs", text: "update the docs", state: "Pending" },
+          ],
+        },
+      ],
+    });
+    expect(groups).toEqual([
+      {
+        id: "ship",
+        title: "Ship checklist",
+        ordering: "Ordered",
+        items: [
+          {
+            id: "write-tests",
+            text: "write the tests",
+            state: "Completed",
+            completed_by: "agent-a",
+            completed_at: 100,
+            evidence: "PR #7",
+          },
+          { id: "update-docs", text: "update the docs", state: "Pending" },
+        ],
+        done: 1,
+        total: 2,
+        complete: false,
+        nextRequired: "update-docs",
+      },
+    ]);
+  });
+
+  test("an unordered group never reports a next-required item", () => {
+    const groups = checklistFromExport({
+      checklist: [
+        {
+          id: "misc",
+          title: "Misc",
+          ordering: "Unordered",
+          items: [{ id: "a", text: "do a", state: "Pending" }],
+        },
+      ],
+    });
+    expect(groups[0].nextRequired).toBeNull();
+  });
+
+  test("a fully complete group reports no next-required item and complete: true", () => {
+    const groups = checklistFromExport({
+      checklist: [
+        {
+          id: "ship",
+          title: "Ship",
+          ordering: "Ordered",
+          items: [
+            { id: "a", text: "a", state: "Completed", completed_by: "x", completed_at: 1 },
+          ],
+        },
+      ],
+    });
+    expect(groups[0]).toMatchObject({ complete: true, nextRequired: null });
+  });
+
+  test("a feature with no checklist reads its legacy acceptance_criteria as one pending group", () => {
+    const groups = checklistFromExport({
+      checklist: [],
+      acceptance_criteria: ["first criterion", "second criterion"],
+    });
+    expect(groups).toEqual([
+      {
+        id: LEGACY_CHECKLIST_GROUP_ID,
+        title: "Acceptance Criteria (legacy)",
+        ordering: "Unordered",
+        items: [
+          { id: "legacy-1", text: "first criterion", state: "Pending" },
+          { id: "legacy-2", text: "second criterion", state: "Pending" },
+        ],
+        done: 0,
+        total: 2,
+        complete: false,
+        nextRequired: null,
+      },
+    ]);
+  });
+
+  test("a real checklist is never overridden by legacy criteria", () => {
+    const groups = checklistFromExport({
+      checklist: [{ id: "real", title: "Real", ordering: "Unordered", items: [] }],
+      acceptance_criteria: ["ignored"],
+    });
+    expect(groups.map((g) => g.id)).toEqual(["real"]);
+  });
+
+  test("a feature with neither a checklist nor criteria has no groups", () => {
+    expect(checklistFromExport({})).toEqual([]);
   });
 });
 

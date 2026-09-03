@@ -35,6 +35,59 @@ fn export_then_import_round_trips_a_feature_and_group() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Criterion 2: checklist item state — completion, an actor, a timestamp and
+/// evidence — survives a full export/import round trip through both a JSON
+/// envelope and the on-disk YAML store `import_database` writes and
+/// `Database::load` reads back.
+#[test]
+fn export_then_import_round_trips_a_checklist_group() {
+    let path = import_test_path("checklist-round-trip");
+
+    let mut db = Database::new();
+    let mut f = make_feature("x");
+    f.add_checklist_group("ship", "Ship checklist", ChecklistOrdering::Ordered)
+        .unwrap();
+    f.add_checklist_item("ship", "write-tests", "write the tests")
+        .unwrap();
+    f.add_checklist_item("ship", "update-docs", "update the docs")
+        .unwrap();
+    f.complete_checklist_item(
+        "ship",
+        "write-tests",
+        "agent-nine",
+        1_700_000_000,
+        Some("PR #7".to_string()),
+    )
+    .unwrap();
+    db.add_feature(f);
+
+    let envelope = serde_json::json!({ "schema_version": SCHEMA_VERSION, "db": &db });
+    let raw = serde_json::to_string(&envelope).unwrap();
+    let (features, _groups, _version) = import_database(&path, &raw, false).unwrap();
+    assert_eq!(features, 1);
+
+    let loaded = Database::load(&path).unwrap();
+    let group = loaded.features["x"].checklist_group("ship").unwrap();
+    assert_eq!(group.ordering, ChecklistOrdering::Ordered);
+    assert_eq!(group.items.len(), 2);
+
+    let done = group.find_item("write-tests").unwrap();
+    assert!(done.is_complete());
+    assert_eq!(done.completed_by.as_deref(), Some("agent-nine"));
+    assert_eq!(done.completed_at, Some(1_700_000_000));
+    assert_eq!(done.evidence.as_deref(), Some("PR #7"));
+
+    let pending = loaded.features["x"]
+        .checklist_group("ship")
+        .unwrap()
+        .find_item("update-docs")
+        .unwrap();
+    assert!(!pending.is_complete());
+    assert_eq!(pending.completed_by, None);
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 #[test]
 fn export_command_carries_claim_verdicts_and_active_membership() {
     let path = import_test_path("claim-surface");

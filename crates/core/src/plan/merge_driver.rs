@@ -1052,6 +1052,135 @@ mod tests {
         );
     }
 
+    fn pending_item(id: &str, text: &str) -> ChecklistItemFile {
+        ChecklistItemFile {
+            id: id.to_string(),
+            text: text.to_string(),
+            state: "pending".to_string(),
+            completed_by: None,
+            completed_at: None,
+            evidence: None,
+        }
+    }
+
+    fn completed_item(id: &str, text: &str, by: &str, at: u64) -> ChecklistItemFile {
+        ChecklistItemFile {
+            id: id.to_string(),
+            text: text.to_string(),
+            state: "completed".to_string(),
+            completed_by: Some(by.to_string()),
+            completed_at: Some(at),
+            evidence: None,
+        }
+    }
+
+    fn group(id: &str, ordering: &str, items: Vec<ChecklistItemFile>) -> ChecklistGroupFile {
+        ChecklistGroupFile {
+            id: id.to_string(),
+            title: format!("Group {id}"),
+            ordering: ordering.to_string(),
+            items,
+        }
+    }
+
+    /// A group added on only one side survives the merge, add-wins like any
+    /// other list — criterion 2's "concurrent plan edits" for the simplest
+    /// case, two agents each adding a *different* group to the same feature.
+    #[test]
+    fn checklist_groups_added_on_only_one_side_both_survive() {
+        let ancestor: Vec<ChecklistGroupFile> = vec![];
+        let ours = vec![group("a", "unordered", vec![pending_item("1", "do a")])];
+        let theirs = vec![group("b", "unordered", vec![pending_item("1", "do b")])];
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        let ids: Vec<&str> = merged.iter().map(|g| g.id.as_str()).collect();
+        assert!(ids.contains(&"a"), "{ids:?}");
+        assert!(ids.contains(&"b"), "{ids:?}");
+    }
+
+    /// The real case this exists for: one agent completes an item while
+    /// another, in a concurrent edit to the *same* group, adds a new item.
+    /// Both changes must survive — a completion is not clobbered by an
+    /// unrelated addition to the same group, and vice versa.
+    #[test]
+    fn a_completion_on_one_side_and_a_new_item_on_the_other_both_survive() {
+        let ancestor = vec![group(
+            "ship",
+            "unordered",
+            vec![pending_item("write-tests", "write the tests")],
+        )];
+        let ours = vec![group(
+            "ship",
+            "unordered",
+            vec![completed_item(
+                "write-tests",
+                "write the tests",
+                "agent-a",
+                100,
+            )],
+        )];
+        let theirs = vec![group(
+            "ship",
+            "unordered",
+            vec![
+                pending_item("write-tests", "write the tests"),
+                pending_item("update-docs", "update the docs"),
+            ],
+        )];
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        assert_eq!(merged.len(), 1);
+        let items = &merged[0].items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let write_tests = items.iter().find(|i| i.id == "write-tests").unwrap();
+        assert_eq!(
+            write_tests.state, "completed",
+            "the completion recorded on 'ours' must not be lost"
+        );
+        assert_eq!(write_tests.completed_by.as_deref(), Some("agent-a"));
+        let update_docs = items.iter().find(|i| i.id == "update-docs").unwrap();
+        assert_eq!(
+            update_docs.state, "pending",
+            "the item added on 'theirs' must not be lost"
+        );
+    }
+
+    /// A genuine conflict — the same item completed by two different actors
+    /// on both sides — resolves every one of its fields (state, actor,
+    /// timestamp) to the *same* winning side, never a hybrid of the two
+    /// completions.
+    #[test]
+    fn the_same_item_completed_on_both_sides_resolves_to_one_whole_completion() {
+        let ancestor = vec![group(
+            "ship",
+            "unordered",
+            vec![pending_item("a", "do the thing")],
+        )];
+        let ours = vec![group(
+            "ship",
+            "unordered",
+            vec![completed_item("a", "do the thing", "agent-a", 100)],
+        )];
+        let theirs = vec![group(
+            "ship",
+            "unordered",
+            vec![completed_item("a", "do the thing", "agent-b", 200)],
+        )];
+        // theirs is later, so theirs wins the tiebreak.
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        let item = &merged[0].items[0];
+        assert_eq!(item.completed_by.as_deref(), Some("agent-b"));
+        assert_eq!(item.completed_at, Some(200));
+
+        // The other direction picks the other side, consistently.
+        let c = ctx(2, "y", 1, "x"); // now ours is later
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        let item = &merged[0].items[0];
+        assert_eq!(item.completed_by.as_deref(), Some("agent-a"));
+        assert_eq!(item.completed_at, Some(100));
+    }
+
     #[test]
     fn dependencies_reject_a_self_cycle() {
         let ours = vec!["b".to_string()];

@@ -17,6 +17,7 @@ import {
   claimFromExport,
   completionFromExport,
   completionAtForRecent,
+  checklistFromExport,
 } from "./ci.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
@@ -231,6 +232,7 @@ async function snapshot() {
       doneAt: completionAtForRecent(completion),
       mergeCommit: f.merge_commit ?? f.mergeCommit ?? null,
       criteria: f.acceptance_criteria ?? f.criteria ?? [],
+      checklist: checklistFromExport(f),
       testPlan: f.test_plan ?? f.testPlan ?? [],
       handoff: f.agent_handoff ?? f.handoff ?? null,
       spec: f.spec_quality ?? f.specQuality ?? null,

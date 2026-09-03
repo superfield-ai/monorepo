@@ -1467,3 +1467,8 @@ pub struct RegisteredVendor {
     pub created_at: u64,
     pub updated_at: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    include!("types_tests/checklist.rs");
+}

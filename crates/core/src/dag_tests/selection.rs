@@ -875,6 +875,57 @@
         assert!(reasons.contains(&"acceptance-criteria-empty"));
     }
 
+    /// **Defeat test.** Merge-readiness must come only from real git/CI/review
+    /// facts, never from checklist completion — criterion 7 of
+    /// `structured-feature-checklists`, and the one invariant every mutation
+    /// in `crate::types`'s checklist model has to respect. This test proves
+    /// that: it completes *every* checklist item on a feature that has none
+    /// of the real facts `check_merge_ready` actually looks at (no branch, no
+    /// green CI, no review pass), and asserts the feature is still refused.
+    ///
+    /// It is proven to bite, not just to pass: delete the "completing every
+    /// item does nothing" property — e.g. by having `check_merge_ready` (or
+    /// `dag::recompute_status`) short-circuit on `Feature::checklist` being
+    /// fully complete — and this test starts failing, because `reasons` would
+    /// come back empty despite `draft`/`ci_checks_green`/`review_verdict`
+    /// still being exactly as unready as they started. Nothing here is a
+    /// no-op assertion: every reason asserted below is a fact this feature
+    /// genuinely has not established.
+    #[test]
+    fn defeat_checklist_completion_does_not_grant_merge_readiness() {
+        let mut features = HashMap::new();
+        let mut f = make_feature("a"); // draft, no branch, no CI, no review.
+        f.add_checklist_group("ship", "Ship checklist", crate::model::ChecklistOrdering::Ordered)
+            .unwrap();
+        f.add_checklist_item("ship", "write-tests", "write the tests")
+            .unwrap();
+        f.add_checklist_item("ship", "update-docs", "update the docs")
+            .unwrap();
+        f.complete_checklist_item("ship", "write-tests", "agent-a", 100, None)
+            .unwrap();
+        f.complete_checklist_item("ship", "update-docs", "agent-a", 200, None)
+            .unwrap();
+        assert!(
+            f.checklist[0].is_complete(),
+            "the checklist must actually be fully complete for this test to mean anything"
+        );
+        features.insert("a".to_string(), f);
+
+        let reasons = check_merge_ready(&features, "a", false, &[], &[]);
+        assert!(
+            !reasons.is_empty(),
+            "a feature with a fully complete checklist and no real git/CI/review facts \
+             must still be refused merge-readiness, but check_merge_ready returned no reasons"
+        );
+        // Named explicitly, not just "non-empty": these are the real facts
+        // that make this feature unready, and none of them moved because a
+        // checklist got completed.
+        assert!(reasons.contains(&"branch-has-no-commits"));
+        assert!(reasons.contains(&"checks-not-green"));
+        assert!(reasons.contains(&"review-fail"));
+        assert!(reasons.contains(&"no-branch"));
+    }
+
     #[test]
     fn check_merge_ready_branch_behind() {
         let mut features = HashMap::new();
