@@ -74,13 +74,13 @@
 //! silent one.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::roster::RosterEntry;
 
 use super::git as plan_git;
-use super::schema::{self, FeatureFileV1, FileRead};
+use super::schema::{self, ChecklistGroupFile, ChecklistItemFile, FeatureFileV1, FileRead};
 use super::yaml;
 
 /// The one driver name every conflict-capable plan path is attributed to.
@@ -410,6 +410,167 @@ fn resolve_list(ours: &[String], theirs: &[String], ctx: &MergeContext) -> Vec<S
     merged
 }
 
+/// Checklist groups: union by group id, add-wins like [`resolve_list`] — a
+/// group either side added survives. A group id present on *both* sides with
+/// different content (concurrent items, or a concurrently completed item)
+/// merges field by field instead of picking one side wholesale, via
+/// [`resolve_checklist_group`], which is what lets criterion 2's "item state
+/// survives... concurrent plan edits" hold for the case that actually
+/// happens in this project's operating model — two agents working the same
+/// feature branch, one checking off an item while the other adds a new one
+/// to the same group.
+fn resolve_checklist(
+    ancestor: Option<&[ChecklistGroupFile]>,
+    ours: &[ChecklistGroupFile],
+    theirs: &[ChecklistGroupFile],
+    ctx: &MergeContext,
+) -> Vec<ChecklistGroupFile> {
+    if ours == theirs {
+        return ours.to_vec();
+    }
+    let ancestor_by_id: BTreeMap<&str, &ChecklistGroupFile> = ancestor
+        .unwrap_or(&[])
+        .iter()
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    let ours_by_id: BTreeMap<&str, &ChecklistGroupFile> =
+        ours.iter().map(|g| (g.id.as_str(), g)).collect();
+    let theirs_by_id: BTreeMap<&str, &ChecklistGroupFile> =
+        theirs.iter().map(|g| (g.id.as_str(), g)).collect();
+
+    // Add-wins union order: the later writer's groups first, in their own
+    // order, then whatever the earlier writer added that is not already
+    // present — [`resolve_list`]'s own convention.
+    let (first, second) = if ours_wins(ctx) {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut merged = Vec::new();
+    for group in first.iter().chain(second.iter()) {
+        if !seen.insert(group.id.as_str()) {
+            continue;
+        }
+        let resolved = match (
+            ours_by_id.get(group.id.as_str()),
+            theirs_by_id.get(group.id.as_str()),
+        ) {
+            (Some(o), Some(t)) if o != t => {
+                resolve_checklist_group(ancestor_by_id.get(group.id.as_str()).copied(), o, t, ctx)
+            }
+            (Some(o), Some(_)) => (*o).clone(),
+            (Some(o), None) => (*o).clone(),
+            (None, Some(t)) => (*t).clone(),
+            (None, None) => unreachable!("group came from ours or theirs"),
+        };
+        merged.push(resolved);
+    }
+    merged
+}
+
+/// One checklist group present, with different content, on both sides:
+/// `title`/`ordering` resolve like any other scalar field, and `items`
+/// unions by item id the same way [`resolve_checklist`] unions groups —
+/// recursing into [`resolve_checklist_item`] for an item both sides changed.
+fn resolve_checklist_group(
+    ancestor: Option<&ChecklistGroupFile>,
+    ours: &ChecklistGroupFile,
+    theirs: &ChecklistGroupFile,
+    ctx: &MergeContext,
+) -> ChecklistGroupFile {
+    let title = resolve_scalar(ancestor.map(|a| &a.title), &ours.title, &theirs.title, ctx);
+    let ordering = resolve_scalar(
+        ancestor.map(|a| &a.ordering),
+        &ours.ordering,
+        &theirs.ordering,
+        ctx,
+    );
+    let ancestor_items_by_id: BTreeMap<&str, &ChecklistItemFile> = ancestor
+        .map(|a| a.items.iter().map(|i| (i.id.as_str(), i)).collect())
+        .unwrap_or_default();
+    let ours_items_by_id: BTreeMap<&str, &ChecklistItemFile> =
+        ours.items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let theirs_items_by_id: BTreeMap<&str, &ChecklistItemFile> =
+        theirs.items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let (first, second) = if ours_wins(ctx) {
+        (&ours.items, &theirs.items)
+    } else {
+        (&theirs.items, &ours.items)
+    };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut items = Vec::new();
+    for item in first.iter().chain(second.iter()) {
+        if !seen.insert(item.id.as_str()) {
+            continue;
+        }
+        let resolved = match (
+            ours_items_by_id.get(item.id.as_str()),
+            theirs_items_by_id.get(item.id.as_str()),
+        ) {
+            (Some(o), Some(t)) if o != t => resolve_checklist_item(
+                ancestor_items_by_id.get(item.id.as_str()).copied(),
+                o,
+                t,
+                ctx,
+            ),
+            (Some(o), Some(_)) => (*o).clone(),
+            (Some(o), None) => (*o).clone(),
+            (None, Some(t)) => (*t).clone(),
+            (None, None) => unreachable!("item came from ours or theirs"),
+        };
+        items.push(resolved);
+    }
+    ChecklistGroupFile {
+        id: ours.id.clone(),
+        title,
+        ordering,
+        items,
+    }
+}
+
+/// One checklist item both sides changed: each field resolves independently,
+/// three-way-then-last-writer-wins, exactly like [`resolve_scalar`] resolves
+/// any other scalar. This is what keeps a completion recorded on one side —
+/// `state`, `completed_by`, `completed_at` and `evidence` all changing
+/// together, away from a shared ancestor value the other side left untouched
+/// — internally consistent after the merge: every one of those fields sees
+/// "only one side changed it" and takes that side's value, so the merged
+/// item is either fully the ancestor's, fully one side's completion, or (a
+/// real conflict, both sides completed the same item) fully one side's
+/// completion chosen by the same commit-time/node tiebreak for every field,
+/// never a hybrid of the two completions.
+fn resolve_checklist_item(
+    ancestor: Option<&ChecklistItemFile>,
+    ours: &ChecklistItemFile,
+    theirs: &ChecklistItemFile,
+    ctx: &MergeContext,
+) -> ChecklistItemFile {
+    ChecklistItemFile {
+        id: ours.id.clone(),
+        text: resolve_scalar(ancestor.map(|a| &a.text), &ours.text, &theirs.text, ctx),
+        state: resolve_scalar(ancestor.map(|a| &a.state), &ours.state, &theirs.state, ctx),
+        completed_by: resolve_scalar(
+            ancestor.map(|a| &a.completed_by),
+            &ours.completed_by,
+            &theirs.completed_by,
+            ctx,
+        ),
+        completed_at: resolve_scalar(
+            ancestor.map(|a| &a.completed_at),
+            &ours.completed_at,
+            &theirs.completed_at,
+            ctx,
+        ),
+        evidence: resolve_scalar(
+            ancestor.map(|a| &a.evidence),
+            &ours.evidence,
+            &theirs.evidence,
+            ctx,
+        ),
+    }
+}
+
 /// Dependencies: union like any other list, but a merge that would leave a
 /// feature depending on itself is refused and named rather than silently
 /// written — the local half of criterion 6. See the module docs for why the
@@ -631,6 +792,12 @@ fn merge_feature(
         acceptance_criteria: resolve_list(
             &ours.acceptance_criteria,
             &theirs.acceptance_criteria,
+            ctx,
+        ),
+        checklist: resolve_checklist(
+            ancestor.as_ref().map(|a| a.checklist.as_slice()),
+            &ours.checklist,
+            &theirs.checklist,
             ctx,
         ),
         test_plan: resolve_list(&ours.test_plan, &theirs.test_plan, ctx),
@@ -883,6 +1050,135 @@ mod tests {
             vec!["a", "c", "b"],
             "later writer's order first, then the addition it lacks"
         );
+    }
+
+    fn pending_item(id: &str, text: &str) -> ChecklistItemFile {
+        ChecklistItemFile {
+            id: id.to_string(),
+            text: text.to_string(),
+            state: "pending".to_string(),
+            completed_by: None,
+            completed_at: None,
+            evidence: None,
+        }
+    }
+
+    fn completed_item(id: &str, text: &str, by: &str, at: u64) -> ChecklistItemFile {
+        ChecklistItemFile {
+            id: id.to_string(),
+            text: text.to_string(),
+            state: "completed".to_string(),
+            completed_by: Some(by.to_string()),
+            completed_at: Some(at),
+            evidence: None,
+        }
+    }
+
+    fn group(id: &str, ordering: &str, items: Vec<ChecklistItemFile>) -> ChecklistGroupFile {
+        ChecklistGroupFile {
+            id: id.to_string(),
+            title: format!("Group {id}"),
+            ordering: ordering.to_string(),
+            items,
+        }
+    }
+
+    /// A group added on only one side survives the merge, add-wins like any
+    /// other list — criterion 2's "concurrent plan edits" for the simplest
+    /// case, two agents each adding a *different* group to the same feature.
+    #[test]
+    fn checklist_groups_added_on_only_one_side_both_survive() {
+        let ancestor: Vec<ChecklistGroupFile> = vec![];
+        let ours = vec![group("a", "unordered", vec![pending_item("1", "do a")])];
+        let theirs = vec![group("b", "unordered", vec![pending_item("1", "do b")])];
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        let ids: Vec<&str> = merged.iter().map(|g| g.id.as_str()).collect();
+        assert!(ids.contains(&"a"), "{ids:?}");
+        assert!(ids.contains(&"b"), "{ids:?}");
+    }
+
+    /// The real case this exists for: one agent completes an item while
+    /// another, in a concurrent edit to the *same* group, adds a new item.
+    /// Both changes must survive — a completion is not clobbered by an
+    /// unrelated addition to the same group, and vice versa.
+    #[test]
+    fn a_completion_on_one_side_and_a_new_item_on_the_other_both_survive() {
+        let ancestor = vec![group(
+            "ship",
+            "unordered",
+            vec![pending_item("write-tests", "write the tests")],
+        )];
+        let ours = vec![group(
+            "ship",
+            "unordered",
+            vec![completed_item(
+                "write-tests",
+                "write the tests",
+                "agent-a",
+                100,
+            )],
+        )];
+        let theirs = vec![group(
+            "ship",
+            "unordered",
+            vec![
+                pending_item("write-tests", "write the tests"),
+                pending_item("update-docs", "update the docs"),
+            ],
+        )];
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        assert_eq!(merged.len(), 1);
+        let items = &merged[0].items;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let write_tests = items.iter().find(|i| i.id == "write-tests").unwrap();
+        assert_eq!(
+            write_tests.state, "completed",
+            "the completion recorded on 'ours' must not be lost"
+        );
+        assert_eq!(write_tests.completed_by.as_deref(), Some("agent-a"));
+        let update_docs = items.iter().find(|i| i.id == "update-docs").unwrap();
+        assert_eq!(
+            update_docs.state, "pending",
+            "the item added on 'theirs' must not be lost"
+        );
+    }
+
+    /// A genuine conflict — the same item completed by two different actors
+    /// on both sides — resolves every one of its fields (state, actor,
+    /// timestamp) to the *same* winning side, never a hybrid of the two
+    /// completions.
+    #[test]
+    fn the_same_item_completed_on_both_sides_resolves_to_one_whole_completion() {
+        let ancestor = vec![group(
+            "ship",
+            "unordered",
+            vec![pending_item("a", "do the thing")],
+        )];
+        let ours = vec![group(
+            "ship",
+            "unordered",
+            vec![completed_item("a", "do the thing", "agent-a", 100)],
+        )];
+        let theirs = vec![group(
+            "ship",
+            "unordered",
+            vec![completed_item("a", "do the thing", "agent-b", 200)],
+        )];
+        // theirs is later, so theirs wins the tiebreak.
+        let c = ctx(1, "x", 2, "y");
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        let item = &merged[0].items[0];
+        assert_eq!(item.completed_by.as_deref(), Some("agent-b"));
+        assert_eq!(item.completed_at, Some(200));
+
+        // The other direction picks the other side, consistently.
+        let c = ctx(2, "y", 1, "x"); // now ours is later
+        let merged = resolve_checklist(Some(&ancestor), &ours, &theirs, &c);
+        let item = &merged[0].items[0];
+        assert_eq!(item.completed_by.as_deref(), Some("agent-a"));
+        assert_eq!(item.completed_at, Some(100));
     }
 
     #[test]

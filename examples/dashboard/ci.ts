@@ -148,6 +148,109 @@ export function completionAtForRecent(fact: CompletionFact | null): number | nul
   return fact?.resolution === "exact" ? fact.at : null;
 }
 
+// ------------------------------------------------------------------ checklist
+
+/**
+ * A feature's structured checklist, as `forgectl export` carries it and as
+ * the dashboard renders it. See `crates/core/src/types.rs`'s
+ * `ChecklistGroup`/`ChecklistItem` — this is that shape, snake_case straight
+ * off serde, plus the two things this client computes rather than forgectl:
+ * `progress` and `nextRequired` for an `ordered` group. Neither is a fact
+ * forgectl withholds; both are one pass over `items` and are cheaper to do
+ * here than to add to every export.
+ */
+export type ChecklistItemState = "Pending" | "Completed";
+export type ChecklistOrdering = "Ordered" | "Unordered";
+
+export interface ExportedChecklistItem {
+  id: string;
+  text: string;
+  state: ChecklistItemState;
+  completed_by?: string | null;
+  completed_at?: number | null;
+  evidence?: string | null;
+}
+
+export interface ExportedChecklistGroup {
+  id: string;
+  title: string;
+  ordering: ChecklistOrdering;
+  items: ExportedChecklistItem[];
+}
+
+export interface ChecklistGroupView {
+  id: string;
+  title: string;
+  ordering: ChecklistOrdering;
+  items: ExportedChecklistItem[];
+  done: number;
+  total: number;
+  complete: boolean;
+  /** Only meaningful for an `Ordered` group: the id of the one item
+   *  `complete-checklist-item` will currently accept, or `null` once every
+   *  item is complete. */
+  nextRequired: string | null;
+}
+
+export interface ExportedChecklistInput {
+  checklist?: ExportedChecklistGroup[] | null;
+  acceptance_criteria?: string[] | null;
+}
+
+/** The fixed group id forgectl's own `legacy_checklist_group` synthesizes
+ *  under — `crates/core/src/types.rs::LEGACY_CHECKLIST_GROUP_ID`. Kept in
+ *  step by `ci.test.ts` asserting against the same literal forgectl's own
+ *  fixtures use. */
+export const LEGACY_CHECKLIST_GROUP_ID = "legacy-acceptance-criteria";
+
+/**
+ * A feature's checklist for display: `checklist` verbatim, normalized with
+ * per-group progress and next-required-item, or — while `checklist` is
+ * empty and `acceptance_criteria` is not — the same synthesized default
+ * `Unordered` group forgectl's `Feature::effective_checklist` computes on
+ * demand. Mirrored here rather than exported pre-computed because forgectl
+ * deliberately does not persist that synthesis until an agent actually acts
+ * on it (see `FeatureFileV1::into_feature`'s doc comment) — an idle load
+ * must not rewrite every feature file with acceptance criteria — and the
+ * export is a snapshot of exactly what is on disk.
+ */
+export function checklistFromExport(f: ExportedChecklistInput): ChecklistGroupView[] {
+  const raw = f.checklist ?? [];
+  const groups: ExportedChecklistGroup[] =
+    raw.length > 0
+      ? raw
+      : (f.acceptance_criteria ?? []).length > 0
+        ? [
+            {
+              id: LEGACY_CHECKLIST_GROUP_ID,
+              title: "Acceptance Criteria (legacy)",
+              ordering: "Unordered",
+              items: (f.acceptance_criteria ?? []).map((text, i) => ({
+                id: `legacy-${i + 1}`,
+                text,
+                state: "Pending" as const,
+              })),
+            },
+          ]
+        : [];
+
+  return groups.map((g) => {
+    const done = g.items.filter((i) => i.state === "Completed").length;
+    const total = g.items.length;
+    const nextPending = g.items.find((i) => i.state !== "Completed") ?? null;
+    return {
+      id: g.id,
+      title: g.title,
+      ordering: g.ordering,
+      items: g.items,
+      done,
+      total,
+      complete: total > 0 && done === total,
+      nextRequired: g.ordering === "Ordered" ? (nextPending?.id ?? null) : null,
+    };
+  });
+}
+
 /** Read forgectl's verdict without copying the lease rules into the client. */
 export function claimFromExport(f: ExportedClaimInput): ClaimStateResult {
   const kind = f.claim_state;

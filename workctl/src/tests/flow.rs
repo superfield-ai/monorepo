@@ -1297,6 +1297,7 @@ steps:
             branch_name: "feature/auth".to_string(),
             status: forge_core::FeatureStatus::Specced,
             acceptance_criteria: vec!["login works".into(), "logout works".into()],
+            checklist: Vec::new(),
             test_plan: vec!["integration test".into()],
             agent_handoff: "start with the session store".to_string(),
             dependencies: vec!["scout".into()],

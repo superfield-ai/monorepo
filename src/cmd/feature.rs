@@ -25,13 +25,19 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::SetTestPlan { .. }
             | Commands::ListFeatures
             | Commands::ShowFeature { .. }
+            | Commands::AddChecklistGroup { .. }
+            | Commands::AddChecklistItem { .. }
+            | Commands::CompleteChecklistItem { .. }
+            | Commands::ReopenChecklistItem { .. }
+            | Commands::SetChecklistEvidence { .. }
+            | Commands::ShowChecklist { .. }
     )
 }
 
 pub(super) fn execute(
     db: &mut Database,
     command: Commands,
-    _agent: Option<&str>,
+    agent: Option<&str>,
     now: u64,
 ) -> CommandOutcome {
     match command {
@@ -77,6 +83,8 @@ pub(super) fn execute(
                 println!("Feature {} already exists", id);
                 return CommandOutcome::refused();
             }
+            let checklist =
+                forge_core::checklist_with_legacy_migration(Vec::new(), &acceptance_criteria);
             let feature = Feature {
                 id: id.clone(),
                 problem,
@@ -84,6 +92,7 @@ pub(super) fn execute(
                 status,
                 archived_at: None,
                 acceptance_criteria,
+                checklist,
                 test_plan,
                 agent_handoff,
                 dependencies: Vec::new(),
@@ -427,6 +436,17 @@ pub(super) fn execute(
         Commands::SetCriteria { id, criteria } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.acceptance_criteria = criteria;
+                // Keep the checklist model in step with the legacy field it
+                // migrates from: a feature whose checklist has never been
+                // touched still shows its prose criteria as a checklist
+                // immediately, with no save-and-reload round trip required.
+                // A feature with a real checklist of its own is untouched —
+                // `checklist_with_legacy_migration` is a no-op once
+                // `checklist` is non-empty.
+                f.checklist = forge_core::checklist_with_legacy_migration(
+                    std::mem::take(&mut f.checklist),
+                    &f.acceptance_criteria,
+                );
                 println!(
                     "Updated acceptance criteria for {} ({} item(s))",
                     id,
@@ -538,6 +558,11 @@ pub(super) fn execute(
                             println!("    - {}", c);
                         }
                     }
+                    let checklist = f.effective_checklist();
+                    if !checklist.is_empty() {
+                        println!("  Checklist:");
+                        print_checklist(&checklist, "    ");
+                    }
                     if !f.test_plan.is_empty() {
                         println!("  Test Plan:");
                         for t in &f.test_plan {
@@ -593,6 +618,192 @@ pub(super) fn execute(
                 }
             }
         }
+
+        Commands::AddChecklistGroup {
+            feature_id,
+            group_id,
+            title,
+            ordering,
+        } => match db.get_feature_mut(&feature_id) {
+            Some(f) => match f.add_checklist_group(group_id.clone(), title, ordering) {
+                Ok(()) => {
+                    println!(
+                        "Added checklist group {} to {} ({})",
+                        group_id, feature_id, ordering
+                    );
+                    CommandOutcome::changed()
+                }
+                Err(why) => {
+                    println!("{}", why);
+                    CommandOutcome::refused()
+                }
+            },
+            None => {
+                println!("Feature {} not found", feature_id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::AddChecklistItem {
+            feature_id,
+            group_id,
+            item_id,
+            text,
+        } => match db.get_feature_mut(&feature_id) {
+            Some(f) => match f.add_checklist_item(&group_id, item_id.clone(), text) {
+                Ok(()) => {
+                    println!(
+                        "Added checklist item {} to {}/{}",
+                        item_id, feature_id, group_id
+                    );
+                    CommandOutcome::changed()
+                }
+                Err(why) => {
+                    println!("{}", why);
+                    CommandOutcome::refused()
+                }
+            },
+            None => {
+                println!("Feature {} not found", feature_id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::CompleteChecklistItem {
+            feature_id,
+            group_id,
+            item_id,
+            evidence,
+        } => match db.get_feature_mut(&feature_id) {
+            Some(f) => {
+                let caller = caller_of(agent).to_string();
+                match f.complete_checklist_item(&group_id, &item_id, &caller, now, evidence) {
+                    Ok(()) => {
+                        println!(
+                            "Completed checklist item {} in {}/{} (by {})",
+                            item_id, feature_id, group_id, caller
+                        );
+                        CommandOutcome::changed()
+                    }
+                    Err(why) => {
+                        println!("{}", why);
+                        CommandOutcome::refused()
+                    }
+                }
+            }
+            None => {
+                println!("Feature {} not found", feature_id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::ReopenChecklistItem {
+            feature_id,
+            group_id,
+            item_id,
+        } => match db.get_feature_mut(&feature_id) {
+            Some(f) => match f.reopen_checklist_item(&group_id, &item_id) {
+                Ok(()) => {
+                    println!(
+                        "Reopened checklist item {} in {}/{}",
+                        item_id, feature_id, group_id
+                    );
+                    CommandOutcome::changed()
+                }
+                Err(why) => {
+                    println!("{}", why);
+                    CommandOutcome::refused()
+                }
+            },
+            None => {
+                println!("Feature {} not found", feature_id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::SetChecklistEvidence {
+            feature_id,
+            group_id,
+            item_id,
+            evidence,
+        } => match db.get_feature_mut(&feature_id) {
+            Some(f) => match f.set_checklist_item_evidence(&group_id, &item_id, Some(evidence)) {
+                Ok(()) => {
+                    println!(
+                        "Updated evidence for checklist item {} in {}/{}",
+                        item_id, feature_id, group_id
+                    );
+                    CommandOutcome::changed()
+                }
+                Err(why) => {
+                    println!("{}", why);
+                    CommandOutcome::refused()
+                }
+            },
+            None => {
+                println!("Feature {} not found", feature_id);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::ShowChecklist { id } => {
+            if let Err(why) = db.thaw_feature(&id) {
+                println!("{}", why);
+                return CommandOutcome::failed();
+            }
+            match db.features.get(&id) {
+                Some(f) => {
+                    let checklist = f.effective_checklist();
+                    if checklist.is_empty() {
+                        println!("{} has no checklist groups.", id);
+                        return CommandOutcome::ok();
+                    }
+                    println!("Checklist for {}:", id);
+                    print_checklist(&checklist, "  ");
+                    CommandOutcome::ok()
+                }
+                None => {
+                    println!("Feature {} not found", id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
         _ => unreachable!("feature command dispatcher called for another domain"),
+    }
+}
+
+/// Render every group in `checklist`, one line per group and one per item,
+/// each line under `indent`. Shared by `show-feature`'s "Checklist:" section
+/// and `show-checklist`'s dedicated listing, so the two surfaces can never
+/// describe the same feature's progress differently.
+fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
+    for group in checklist {
+        let (done, total) = group.progress();
+        println!(
+            "{}[{}] {} ({}) — {}/{} complete",
+            indent, group.id, group.title, group.ordering, done, total
+        );
+        let item_indent = format!("{}  ", indent);
+        for item in &group.items {
+            let marker = if item.is_complete() { "x" } else { " " };
+            print!("{}[{}] {} — {}", item_indent, marker, item.id, item.text);
+            if let Some(by) = &item.completed_by {
+                print!(" (by {}", by);
+                if let Some(at) = item.completed_at {
+                    print!(" at {}", forge_core::plan::schema::instant_label(at));
+                }
+                print!(")");
+            }
+            if let Some(evidence) = &item.evidence {
+                print!(" [evidence: {}]", evidence);
+            }
+            println!();
+        }
+        if group.ordering == forge_core::ChecklistOrdering::Ordered {
+            match group.next_actionable() {
+                Some(next) => println!("{}next required: {}", item_indent, next.id),
+                None => println!("{}next required: none — group complete", item_indent),
+            }
+        }
     }
 }

@@ -24,6 +24,44 @@
                  comes from completed_at rather than from the clock"
                     .to_string(),
             ],
+            checklist: vec![
+                ChecklistGroup {
+                    id: "ordered-group".to_string(),
+                    title: "Ship checklist".to_string(),
+                    ordering: ChecklistOrdering::Ordered,
+                    items: vec![
+                        ChecklistItem {
+                            id: "write-tests".to_string(),
+                            text: "Write the round-trip tests\nboth directions".to_string(),
+                            state: ChecklistItemState::Completed,
+                            completed_by: Some("checklist-agent-a".to_string()),
+                            completed_at: Some(1_755_820_800),
+                            evidence: Some("crates/core/src/plan/tests/schema.rs".to_string()),
+                        },
+                        ChecklistItem {
+                            id: "update-docs".to_string(),
+                            text: "Update docs/architecture.md".to_string(),
+                            state: ChecklistItemState::Pending,
+                            completed_by: None,
+                            completed_at: None,
+                            evidence: None,
+                        },
+                    ],
+                },
+                ChecklistGroup {
+                    id: "legacy-acceptance-criteria".to_string(),
+                    title: "Acceptance Criteria (legacy)".to_string(),
+                    ordering: ChecklistOrdering::Unordered,
+                    items: vec![ChecklistItem {
+                        id: "legacy-1".to_string(),
+                        text: "  indented so the leading space is part of the value".to_string(),
+                        state: ChecklistItemState::Completed,
+                        completed_by: Some("checklist-agent-b".to_string()),
+                        completed_at: Some(1_755_900_000),
+                        evidence: Some("See PR #42\nand the linked test run.".to_string()),
+                    }],
+                },
+            ],
             test_plan: vec![
                 "cargo test -p forge-core plan::".to_string(),
                 "A round trip over a fully populated feature\nis byte-stable both ways".to_string(),
@@ -131,6 +169,7 @@
         let back = parsed.into_feature("plan-file-format").unwrap();
         assert_eq!(back.problem, feature.problem);
         assert_eq!(back.acceptance_criteria, feature.acceptance_criteria);
+        assert_eq!(back.checklist, feature.checklist);
         assert_eq!(back.test_plan, feature.test_plan);
         assert_eq!(back.agent_handoff, feature.agent_handoff);
         assert_eq!(back.kind, feature.kind);
@@ -614,6 +653,95 @@
         assert_eq!(group.completion, CompletionRule::AllChildrenDone);
         assert!(group.children.is_empty());
         assert!(group.parallel_groups.is_empty());
+    }
+
+    /// Criterion 4: a plan file that predates the checklist model — the v0
+    /// ancestor here, carrying `acceptance_criteria` and no `checklist` key
+    /// at all — still loads, and its prose criteria read as a checklist
+    /// (one default `Unordered` group, one pending item per criterion,
+    /// verbatim text) the moment something asks
+    /// [`Feature::effective_checklist`] for it. `checklist` on the loaded
+    /// `Feature` itself stays empty: see [`FeatureFileV1::into_feature`]'s
+    /// doc comment for why the synthesis is on-demand rather than written
+    /// back at load.
+    #[test]
+    fn a_v0_feature_files_prose_criteria_read_as_a_default_checklist() {
+        let text = "id: 'old-feature'\n\
+                    problem: 'written before the checklist model existed'\n\
+                    branch_name: 'feature/old-feature'\n\
+                    risk: 3\n\
+                    acceptance_criteria:\n\
+                    - 'first criterion'\n\
+                    - 'second criterion'\n";
+        let file = match read_feature_file(text).unwrap() {
+            FileRead::Upgraded(f) => f,
+            other => panic!("a file with no format_version is v0: {:?}", other),
+        };
+        assert!(
+            file.checklist.is_empty(),
+            "a v0 file has no checklist key to read"
+        );
+        let feature = file.into_feature("old-feature").unwrap();
+        assert!(
+            feature.checklist.is_empty(),
+            "the raw field stays empty until a checklist command actually acts on it"
+        );
+
+        let effective = feature.effective_checklist();
+        assert_eq!(effective.len(), 1);
+        let group = &effective[0];
+        assert_eq!(group.id, crate::types::LEGACY_CHECKLIST_GROUP_ID);
+        assert_eq!(group.ordering, ChecklistOrdering::Unordered);
+        assert_eq!(
+            group
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first criterion", "second criterion"],
+            "no criterion text is lost or reworded"
+        );
+        assert!(
+            group.items.iter().all(|i| !i.is_complete()),
+            "nothing is fabricated as already done"
+        );
+    }
+
+    /// The same guarantee for a file already at the *current* format
+    /// version, which is the ordinary case right after upgrading to this
+    /// feature: every existing feature file has `format_version: 2` already
+    /// and simply has never had a `checklist:` key written. `#[serde(default)]`
+    /// on [`FeatureFileV1::checklist`] is what makes this parse as
+    /// `FileRead::Current` rather than falling back to the v0 ancestor.
+    #[test]
+    fn a_current_version_file_with_no_checklist_key_still_reads_its_criteria() {
+        let text = "format_version: 2\n\
+                    id: 'old-feature'\n\
+                    problem: 'a feature that predates the checklist key'\n\
+                    branch_name: 'feature/old-feature'\n\
+                    kind: 'feature'\n\
+                    risk: 3\n\
+                    spec_quality: null\n\
+                    adhoc: false\n\
+                    bumped_now: false\n\
+                    parallel_safe: false\n\
+                    parallel_group: null\n\
+                    dependencies: []\n\
+                    acceptance_criteria:\n\
+                    - 'only criterion'\n\
+                    test_plan: []\n\
+                    agent_handoff: ''\n\
+                    expected_touchpoints: []\n\
+                    test_surfaces: []\n";
+        let file = match read_feature_file(text).unwrap() {
+            FileRead::Current(f) => f,
+            other => panic!("a format_version 2 file is current: {:?}", other),
+        };
+        assert!(file.checklist.is_empty());
+        let feature = file.into_feature("old-feature").unwrap();
+        let effective = feature.effective_checklist();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].items[0].text, "only criterion");
     }
 
     /// A newer file loads. That is criterion 7 in one test: a version bump

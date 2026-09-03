@@ -731,6 +731,7 @@
             branch_name: format!("feature/{}", id),
             status: FeatureStatus::Specced,
             acceptance_criteria: vec!["it works".to_string()],
+            checklist: Vec::new(),
             test_plan: vec!["a test".to_string()],
             agent_handoff: String::new(),
             dependencies: Vec::new(),

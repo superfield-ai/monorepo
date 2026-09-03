@@ -20,6 +20,8 @@ fn the_spec_capability_lists_every_spec_setter_and_only_those() {
             "set-spec-quality",
             "set-touchpoints",
             "set-test-surfaces",
+            "add-checklist-group",
+            "add-checklist-item",
         ]
     );
 }
@@ -334,6 +336,24 @@ fn caps_plan_and_spec_commands_pass_by_default() {
 
             problem: "p".into(),
         },
+        Commands::AddChecklistGroup {
+            feature_id: "a".into(),
+
+            group_id: "g".into(),
+
+            title: "Ship".into(),
+
+            ordering: ChecklistOrdering::Unordered,
+        },
+        Commands::AddChecklistItem {
+            feature_id: "a".into(),
+
+            group_id: "g".into(),
+
+            item_id: "i".into(),
+
+            text: "do it".into(),
+        },
     ];
 
     for cmd in &cmds {
@@ -425,6 +445,34 @@ fn caps_queries_and_reality_recording_are_ungated() {
         Commands::Ci {
             command: CiCommands::Prune { dry_run: true },
         },
+        // Recording an agent's own checklist progress, not reshaping the
+        // plan — see src/fragments/capabilities.rs's comment on the family.
+        Commands::CompleteChecklistItem {
+            feature_id: "a".into(),
+
+            group_id: "g".into(),
+
+            item_id: "i".into(),
+
+            evidence: None,
+        },
+        Commands::ReopenChecklistItem {
+            feature_id: "a".into(),
+
+            group_id: "g".into(),
+
+            item_id: "i".into(),
+        },
+        Commands::SetChecklistEvidence {
+            feature_id: "a".into(),
+
+            group_id: "g".into(),
+
+            item_id: "i".into(),
+
+            evidence: "PR #1".into(),
+        },
+        Commands::ShowChecklist { id: "a".into() },
     ];
 
     for cmd in &ungated {
