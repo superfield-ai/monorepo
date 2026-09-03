@@ -4,14 +4,14 @@
 
 It bundles:
 
-- **A shared workflow skill** (`skills/forgectl-workflow`) that teaches Claude Code and Codex to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow. Each host loads a materialized copy under its own vendor bundle (`plugins/claude/forgectl/` and `plugins/codex/forgectl/`), regenerated from this directory by `scripts/sync-plugin-vendors.sh` — the installers copy the plugin directory into a version-keyed cache and do not follow symlinks, so the copies are committed rather than linked.
-- **Claude Code commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup [branch]`, and the claude-only `/forgectl:loop` (runs the whole plan in one session, cycling until it is exhausted — see *Interim loop* below). Codex uses the workflow skill directly; it has no equivalent command-file surface.
+- **A shared workflow command** (`commands/loop.md`) that teaches every host to use `forgectl` as the source of truth for "what should I work on", to record progress via `sync-all`/`set-branch` rather than guessing, to check `check-merge-ready` before merging, and to not propose a PR-based workflow — and that doubles as the continuous loop's protocol (see *Interim loop* below). Each host loads a materialized copy under its own vendor bundle (`plugins/claude/forgectl/` and `plugins/codex/forgectl/`), regenerated from this directory by `scripts/sync-plugin-vendors.sh` — the installers copy the plugin directory into a version-keyed cache and do not follow symlinks, so the copies are committed rather than linked; opencode reads `plugins/common/commands/` live and needs no copy.
+- **Commands**: `/forgectl:status`, `/forgectl:next [feature-id]`, `/forgectl:add <id> [problem]`, `/forgectl:spec <id>`, `/forgectl:replan [change]`, `/forgectl:capture <id>`, `/forgectl:done <feature-id>`, `/forgectl:backup [branch]`, and `/forgectl:loop` (the continuous loop — see *Interim loop* below).
 - **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `forgectl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local, and `forgectl backup` is the same push run by hand — one code path, so the manual and automatic pushes cannot disagree about what pushing the trunk means. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the plan store itself (a sibling git repository with its own history, outside this one), are not covered by it.
 - **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `forgectl tree-status` and matches exit 1 exactly — the code that means "on trunk, in the main checkout, and dirty"; 0, 128 and anything else are all left alone — and, when trunk is dirty, asks Claude to `forgectl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. It never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
 
 ## Interim loop
 
-The continuous agent-driven mode (the "Continuous agent-driven mode without workctl" section of the shared skill, plus the per-host loop entries: the claude bundle's `/forgectl:loop`, the opencode agent + `/forgectl-loop` command) is **stopgap scaffolding** — tracked as `plugin-loop-stopgap` in the plan. It exists because workctl is not yet dogfoodable on this repo; it is thin and forgectl-only, it is retired when `workctl-continuous-loop` and `workctl-resumable-workers` are dogfooded, and nothing in it is load-bearing for workctl. The loop command's canonical copy lives at `plugins/common/loop-command/loop.md` and is materialized into the claude bundle by the sync script — it is claude-bundle-owned because the sync regenerates `commands/` from `plugins/common/commands/`, and codex has no command surface to carry it.
+The continuous agent-driven mode (the loop protocol inside `commands/loop.md`, plus the per-host loop entries: the claude bundle's `/forgectl:loop`, the opencode agent + `/forgectl-loop` command, and the codex loop prompt) is **stopgap scaffolding** — tracked as `plugin-loop-stopgap` in the plan. It exists because workctl is not yet dogfoodable on this repo; it is thin and forgectl-only, it is retired when `workctl-continuous-loop` and `workctl-resumable-workers` are dogfooded, and nothing in it is load-bearing for workctl. The loop command's canonical copy lives at `plugins/common/commands/loop.md` and is materialized into both vendor bundles by the sync script — the loop never stops, bounded per host invocation, cycling reconcile → dispatch → collect → merge and spawning a subagent per claimed feature, ending only when the operator cancels; the scheduler's re-invocation is what continues it.
 
 ## Installing in Claude Code
 
@@ -35,21 +35,23 @@ Either way, the repo you run Claude Code in needs a forgectl plan store — the 
 
 The same package is available from the repository's Codex marketplace at
 `.agents/plugins/marketplace.json`; it points at this directory rather than a
-second copy of the skill:
+second copy of the shared command:
 
 ```
 codex plugin marketplace add /path/to/superfield/ctl
 codex plugin add forgectl@superfield-forgectl
 ```
 
-Codex exposes `forgectl-workflow` as a skill. Claude-only `commands/`,
-`hooks/`, and `scripts/` stay in this package for Claude Code but are not
-declared in the Codex manifest, because Codex does not support those Claude
-extension points.
+Codex exposes the same command files as Claude: the sync script materializes
+`commands/` (including `loop.md`) into the Codex bundle too, but the Codex
+manifest declares only the skills surface, so `commands/`, `hooks/`, and
+`scripts/` stay inert in this package for Codex — they exist because the
+materialization is shared, not because Codex loads them.
 
-When changing the shared workflow skill, bump both manifests: the Claude
-version and the Codex `+codex.<cachebuster>` build metadata. Reinstall the
-Codex plugin and begin a new thread before testing the changed skill.
+When changing the shared workflow command (`commands/loop.md`), bump both
+manifests: the Claude version and the Codex `+codex.<cachebuster>` build
+metadata. Reinstall the Codex plugin and begin a new thread before testing the
+changed command.
 
 ## Version-keyed cache
 
@@ -141,7 +143,7 @@ Grant it for a single command, deliberately:
 FORGECTL_CAPS=all forgectl add-dependency f12 --depends-on f7
 ```
 
-`forgectl show-capabilities` reports what the current caller holds. The full model — `spec`/`plan`/`replan`, the three states of `FORGECTL_CAPS`, and why this is a guardrail rather than a security boundary — is documented under *Capabilities* in the root `architecture.md`. The plugin's own rule is in the skill: **an agent that hits the gate writes up the commands and hands them to the user rather than granting itself the capability.**
+`forgectl show-capabilities` reports what the current caller holds. The full model — `spec`/`plan`/`replan`, the three states of `FORGECTL_CAPS`, and why this is a guardrail rather than a security boundary — is documented under *Capabilities* in the root `architecture.md`. The plugin's own rule is in the loop command: **an agent that hits the gate writes up the commands and hands them to the user rather than granting itself the capability.**
 
 ## Scope
 

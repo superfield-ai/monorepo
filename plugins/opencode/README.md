@@ -3,25 +3,22 @@
 opencode is the third surface this repo's plugin serves, alongside the
 [Claude Code](../claude/forgectl/README.md) and Codex bundles. Unlike those
 two, opencode gets **no materialized copy**: opencode reads the project tree
-live — commands, skills and plugins are loaded from files on disk at startup,
-with no version-keyed cache and nothing to refresh — so it can consume
+live — commands and plugins are loaded from files on disk at startup, with no
+version-keyed cache and nothing to refresh — so it can consume
 `plugins/common/` directly. There is no opencode bundle under `plugins/` to
 regenerate and no opencode version to bump.
 
 Three surfaces, and how this adapter wires each:
 
 1. **Commands** — opencode command names come from filenames, and the shared
-   commands are named `status.md`, `next.md`, `add.md`, `done.md`, …  — bare
-   names that would collide with other tools' `/status`, `/add`, `/done`,
-   `/next` and so on. They are therefore exposed as `forgectl-<name>.md`
-   (`/forgectl-status`, `/forgectl-next`, …). The repo-level `.opencode/commands/`
+   commands are named `status.md`, `next.md`, `add.md`, `done.md`, `loop.md`,
+   … — bare names that would collide with other tools' `/status`, `/add`,
+   `/done`, `/next` and so on. They are therefore exposed as
+   `forgectl-<name>.md` (`/forgectl-status`, `/forgectl-next`, …), with the
+   continuous loop at `/forgectl-loop`. The repo-level `.opencode/commands/`
    symlinks are committed; `install.sh` mirrors the same links into
    `~/.config/opencode/commands/`.
-2. **Skills** — opencode loads skills from `plugins/common/skills` via the
-   repo's `opencode.json` (`"skills": {"paths": ["plugins/common/skills"]}`),
-   and `install.sh` links `~/.config/opencode/skills/forgectl-workflow` at the
-   shared skill for sessions outside the repo.
-3. **Hook plugin** — the closest opencode analog of the Claude Stop hook is a
+2. **Hook plugin** — the closest opencode analog of the Claude Stop hook is a
    plugin listening on `session.idle`. `forgectl-trunk-check.ts` runs
    `plugins/common/scripts/trunk-clean-check.sh` when the session goes idle and
    refuses to let it end with work stranded in the trunk working tree or
@@ -30,6 +27,10 @@ Three surfaces, and how this adapter wires each:
    `.opencode/plugins/forgectl-trunk-check.ts`; `install.sh` copies it (not
    symlinks it — the file bakes in its repo root, see below) into
    `~/.config/opencode/plugins/` for global sessions.
+3. **Agent definition** — `plugins/opencode/forgectl-loop.md` is the opencode
+   coordinator contract for the continuous loop, committed as a symlink at
+   `.opencode/agent/forgectl-loop.md` and installed as a real file at
+   `~/.config/opencode/agent/forgectl-loop.md` by `install.sh`.
 
 ## Install
 
@@ -53,7 +54,7 @@ exists to survive.
 
 ## Continuous loop
 
-The continuous agent-driven mode from the shared skill is **interim stopgap
+The continuous agent-driven mode from the `/loop` command is **interim stopgap
 scaffolding** (tracked as `plugin-loop-stopgap` in the plan): it exists because
 workctl is not yet dogfoodable, it drives the loop with forgectl primitives
 only, and it is retired when `workctl-continuous-loop` and
@@ -61,25 +62,17 @@ only, and it is retired when `workctl-continuous-loop` and
 load-bearing for workctl. The durable piece (structured wave dispatch via
 `forgectl lease-batch`) is planned separately, not implemented here.
 
-Two surfaces make opencode an executable host of that loop:
+The single surface is **the loop command** — `/forgectl-loop`, a committed
+symlink in `.opencode/commands/` to the canonical copy at
+`plugins/common/commands/loop.md` (the same file the sync script materializes
+into both vendor bundles, so every host runs the same protocol). opencode reads
+command files directly, so the symlink is live. The agent definition above is
+the coordinator contract that executes that command: re-read forgectl state,
+claim the wave with named `FORGECTL_AGENT` identities, spawn a subagent (Task)
+per claimed feature into its `../wt-<id>` worktree, record semantic
+checkpoints, merge only with `gate`, and cycle until the operator cancels.
 
-1. **The agent definition** — `plugins/opencode/forgectl-loop.md`, committed as
-   a symlink at `.opencode/agent/forgectl-loop.md` (and installed as a real
-   file at `~/.config/opencode/agent/forgectl-loop.md` by `install.sh`). It is
-   the coordinator contract: run the whole plan in one session — re-read
-   forgectl state, claim the wave with named `FORGECTL_AGENT` identities,
-   dispatch subagents per feature into their `../wt-<id>` worktrees, record
-   semantic checkpoints, merge only with `gate`, and cycle until `show-ready`
-   has nothing and nothing is in flight, then report merged and blocked with
-   `forgectl idle-work`.
-2. **The loop command** — `/forgectl-loop`, a committed symlink in
-   `.opencode/commands/` to the claude bundle's `commands/loop.md` (the
-   canonical copy lives at `plugins/common/loop-command/loop.md`; the claude
-   bundle owns it because the sync script regenerates `commands/` from
-   `plugins/common/commands/`, and codex has no command surface). opencode
-   reads command files directly, so the symlink is live.
-
-Both agent and hook-plugin symlinks are committed under `.opencode/`, so this
+The agent and hook-plugin symlinks are committed under `.opencode/`, so this
 repo dogfoods the loop from its own tree without a global install; `install.sh`
 is only for sessions outside the repo.
 
@@ -95,16 +88,16 @@ or select the coordinator agent explicitly:
 opencode run --agent forgectl-loop --command forgectl-loop
 ```
 
-That invocation runs **the whole plan in one session** — cycling reconcile →
-dispatch → collect → merge until `forgectl show-ready` has nothing and nothing
-is in flight, then reporting merged and blocked with `forgectl idle-work`.
-Wave size is forgectl's call: dispatch the whole touchpoint-approved wave
+Each invocation runs **one bounded turn** — cycling reconcile → dispatch →
+collect → merge, spawning a subagent per claimed feature, ending only when the
+operator cancels — and an OS scheduler's re-invocation is what continues the
+loop. Wave size is forgectl's call: dispatch the whole touchpoint-approved wave
 (`select-batch --explain` is the deterministic concurrency boundary), never
 manufacture parallelism beyond it — in this repo `parallel_safe` is false on
 every feature, so waves are typically one feature at a time, widening
-automatically as the plan's parallel policy widens. A scheduler re-invocation
-is crash recovery only, never the loop's heartbeat; the recipes below are for
-that recovery, exactly like the Claude and Codex entries:
+automatically as the plan's parallel policy widens. The recipes below are the
+scheduler entries for that continuation, exactly like the Claude and Codex
+entries:
 
 ```sh
 # tmux session

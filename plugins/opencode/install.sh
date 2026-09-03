@@ -3,7 +3,6 @@
 # Wire the forgectl plugin's opencode surfaces into ~/.config/opencode:
 #
 #   - commands/forgectl-<name>.md       symlinks to plugins/common/commands/<name>.md
-#   - skills/forgectl-workflow          symlink to plugins/common/skills/forgectl-workflow
 #   - plugins/forgectl-trunk-check.ts   copy (not symlink) of the session.idle
 #                                       hook plugin, with the repo root baked in
 #   - agent/forgectl-loop.md            copy (not symlink) of the continuous-loop
@@ -50,10 +49,6 @@ for command in "$repo_root"/plugins/common/commands/*.md; do
   name="$(basename "$command")"
   link_path "$command" "$config/commands/forgectl-$name"
 done
-
-link_path \
-  "$repo_root/plugins/common/skills/forgectl-workflow" \
-  "$config/skills/forgectl-workflow"
 
 mkdir -p "$config/plugins"
 target="$config/plugins/forgectl-trunk-check.ts"

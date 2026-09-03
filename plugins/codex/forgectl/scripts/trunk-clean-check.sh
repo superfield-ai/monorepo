@@ -77,7 +77,7 @@ esac
 
 cd "${CLAUDE_PROJECT_DIR:-$PWD}" 2>/dev/null || exit 0
 
-# Resolution matches the forgectl-workflow skill exactly: $FORGECTL_BIN, then
+# Resolution matches the /forgectl:loop command exactly: $FORGECTL_BIN, then
 # <repo-root>/target/release/forgectl, then forgectl on PATH. The release path
 # is a probe, not an assumption that the host repo is cargo-built — if it is
 # absent, resolution just falls through. target/debug is excluded at every

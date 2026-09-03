@@ -199,7 +199,7 @@ fn the_retirement_check_actually_scans_the_known_historical_files() {
     );
     let root = repo_root();
     let known_mentions = [
-        "plugins/common/skills/forgectl-workflow/SKILL.md",
+        "plugins/common/commands/loop.md",
         "plugins/common/scripts/trunk-clean-check.sh",
         "docs/architecture.md",
     ];
