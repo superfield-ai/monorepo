@@ -5,8 +5,17 @@ and the exit criteria for one phase of work. It decides nothing:
 [`daemon.md`](../technical/daemon.md) is the specification,
 [`flowd.md`](../technical/flowd.md) the rationale, and the forgectl ledger
 (`forgectl show-plan`) the source of truth for status and dependencies.
-Where this document and the ledger disagree, the ledger is right and this
-document is stale — fix it, don't argue with it.
+
+Two kinds of disagreement between this document and the ledger, settled
+differently. **Status, ordering and dependencies:** the ledger is right and
+this document is stale — fix the document, don't argue with it. **Scope —
+what a feature must deliver:** neither side wins automatically. A
+requirement in one and not the other means the two have drifted, and the
+answer is to reconcile them deliberately: either the criterion belongs in
+the ledger, where the builder reading `forgectl show-feature` will actually
+see it, or it does not belong in this document either. What a feature has
+to deliver lives in its criteria; a paragraph here is a summary of them and
+never a substitute.
 
 The phase has four parts and one exit:
 
@@ -65,8 +74,7 @@ D   workctl-resumable-workers  (in progress, claimed)
         └── eng-plan-integration  ← also needs flowd-gate-authority
                 └── eng-plan-tests  ← also needs eng-plan-vendors (merged)
 EXIT stopgap-retirement  ← resumable-workers, eng-plan-integration, gate-authority
-        └── workctl-engineering-plan  (umbrella, Track A)
-     flowd-adoption  (umbrella, Track B: everything flowd-*, plus dry-run)
+     flowd-adoption       ← everything flowd-*, plus the dry-run feature
 ```
 
 D runs concurrently with A and B until `eng-plan-integration`, which waits
