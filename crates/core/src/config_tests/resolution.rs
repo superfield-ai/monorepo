@@ -1,5 +1,6 @@
     use super::*;
 
+    use crate::config_keys::PROJECT_KEYS;
     use crate::plan::test_support::{lock_process_env, scratch_name};
     use crate::CapabilityGrant;
 
@@ -55,11 +56,17 @@
                         name: "lint".to_string(),
                         run: "cargo clippy --workspace".to_string(),
                         capabilities: Vec::new(),
+                        cache: Vec::new(),
                     },
                     CiStep {
                         name: "test".to_string(),
                         run: "cargo test --workspace".to_string(),
                         capabilities: vec!["network".to_string()],
+                        cache: vec![crate::cache::CacheMount {
+                            name: "registry".to_string(),
+                            key: "v1".to_string(),
+                            paths: vec!["/cache".to_string()],
+                        }],
                     },
                 ],
                 required_checks: vec!["test".to_string()],
@@ -248,6 +255,7 @@
                 name: "test".to_string(),
                 run: "cargo test".to_string(),
                 capabilities: Vec::new(),
+                cache: Vec::new(),
             }],
             layer: Layer::Project,
         };
@@ -616,6 +624,7 @@
              ci:\n  \
              command: ''\n  \
              capabilities: []\n  \
+             cache: []\n  \
              workflow: []\n  \
              required_checks: []\n  \
              image: ''\n  \

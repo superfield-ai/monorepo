@@ -152,6 +152,7 @@ pub(super) fn execute(
             log_root,
             work_root,
             slot_dir,
+            cache_root,
             json,
         } => run_ci_worker(
             db.config(),
@@ -164,6 +165,7 @@ pub(super) fn execute(
                 log_root,
                 work_root,
                 slot_dir,
+                cache_root,
                 json,
             },
             now,
@@ -183,6 +185,7 @@ pub(super) fn execute(
             log_root,
             work_root,
             slot_dir,
+            cache_root,
             json,
         } => run_ci_exec(
             db.config(),
@@ -195,6 +198,7 @@ pub(super) fn execute(
                 log_root,
                 work_root,
                 slot_dir,
+                cache_root,
                 json,
             },
             false,

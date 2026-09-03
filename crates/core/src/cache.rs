@@ -1,0 +1,438 @@
+//! Per-step build/dependency caches — a bind-mounted, host-persisted
+//! directory a `run:` step's container gets, restored before the step runs
+//! and saved as the step's own writes land on it, without the step needing
+//! any network access to reach it at all.
+//!
+//! See `docs/technical/universal-isolation.md`, "Per-step build caches," for
+//! the design rationale (BuildKit's `--mount=type=cache` model, not GitHub
+//! Actions' `actions/cache` remote-blob-store model) and for why this is a
+//! genuinely separate mechanism from `crate::container_capability`'s
+//! operator-grant model rather than one more capability under it.
+//!
+//! ## What lives here, and what does not
+//!
+//! [`CacheMount`] is the declaration a step author writes (`cache:` on a
+//! `FlowStep`/`CiStep`, `ci.cache` for the desugared `ci.command` step) — a
+//! name, an optional key template, and the container paths to persist.
+//! [`prepare_mounts`] is what a caller actually executing a step turns that
+//! into: `-v host:container` `docker run` flags, plus the host-side
+//! directories those flags name, created if they were not there already. It
+//! is called from exactly one place, `forge_ci::exec::RunExecutor` — the same
+//! "one place a run step is executed" `container_capability`'s module doc
+//! already establishes for capability grants — so a cache is restored and
+//! saved identically whichever binary reaches a step.
+//!
+//! Nothing here spawns a process, reaches the network, or decides whether a
+//! step is confined at all: a step with no confining container gets no cache
+//! mount either (there is nowhere to bind it), and that is a no-op, never a
+//! refusal — see [`prepare_mounts`]'s doc comment and criterion 5 ("a cache
+//! key miss degrades to a clean cold run rather than failing the step
+//! outright"), which this module treats as the load-bearing rule it is: not
+//! one function's happy path, but the reason nothing in this file returns an
+//! `Err` that could fail a step over a caching problem.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// One named cache a `run:` step asks the harness to persist across runs.
+///
+/// `name` scopes the on-disk cache directory so two differently-purposed
+/// caches on the same step (a registry cache and a build-output cache, say)
+/// never collide even if their `key`s ever do — it is never itself part of
+/// the key, and never compared to anything; it exists purely for
+/// disambiguation, like a map key.
+///
+/// `key` is resolved once per run, by [`resolve_key`], against the step's
+/// working directory — literal text, plus any `${{ hashFiles('path', …) }}`
+/// tokens it contains (see that function's doc comment for exactly how much
+/// of GitHub Actions' expression syntax this recognises, and why only that
+/// much). An empty `key` — the field's default — is not an error: it makes
+/// the cache unconditional, the same "one persistent directory, never
+/// automatically invalidated" behaviour BuildKit's `--mount=type=cache` gives
+/// a mount with no `id`. A non-empty key is what makes a mount behave like
+/// `actions/cache` instead: a changed key names a different, empty directory
+/// — "cold", not "wrong" — rather than reusing what an old dependency set
+/// left behind.
+///
+/// `paths` are the paths *inside the container* this cache's data should
+/// appear at (`/root/.cargo/registry`, `target`, …) — never a host path: the
+/// host side of every mount is entirely computed by this module from
+/// `cache_root`/the step id/`name`/the resolved key, so a step author can
+/// choose where in its own container the data lands but never what host
+/// directory backs it. That is what keeps a cache declaration from being a
+/// path-traversal or host-escape surface: the container already has full
+/// control of its own filesystem, so naming a container path grants nothing
+/// it did not already have, and the host path is never under the step
+/// author's control at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheMount {
+    pub name: String,
+    #[serde(default)]
+    pub key: String,
+    pub paths: Vec<String>,
+}
+
+/// A `cache:` list is well-formed: every mount has a name, at least one
+/// path, no path is blank, and no two mounts on the same step share a name
+/// (which would make them the same host directory under two different
+/// declarations, silently). This is a parse-time shape check, the same kind
+/// `crate::container_capability::validate_names` is for `capabilities:` —
+/// callers prefix the returned message with whatever "file"/"step" context
+/// they have, because a plan-config caller and a flow-parse caller each name
+/// that context differently.
+pub fn validate_mounts(mounts: &[CacheMount]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for mount in mounts {
+        if mount.name.is_empty() {
+            return Err("a cache mount has no 'name'".to_string());
+        }
+        if !seen.insert(mount.name.as_str()) {
+            return Err(format!(
+                "cache '{}' is declared more than once on the same step",
+                mount.name
+            ));
+        }
+        if mount.paths.is_empty() {
+            return Err(format!(
+                "cache '{}' declares no 'paths' to persist",
+                mount.name
+            ));
+        }
+        if mount.paths.iter().any(|p| p.trim().is_empty()) {
+            return Err(format!("cache '{}' declares an empty path", mount.name));
+        }
+    }
+    Ok(())
+}
+
+/// Expand every `${{ hashFiles('a', 'b', …) }}` token in `template` into a
+/// hex digest of the named files' contents, read relative to `workdir`;
+/// everything else in `template` passes through unchanged.
+///
+/// This is deliberately a narrow, literal parse of one Actions expression
+/// idiom — not a general `${{ }}` evaluator, and not a glob engine (each
+/// argument is a literal path, relative to `workdir`, not a pattern). The
+/// point of borrowing the syntax at all is recognisability for anyone who has
+/// written an `actions/cache` step, exactly the same "one line, done
+/// properly" restraint `flow-ci-container-capabilities` used for landing one
+/// capability fully wired rather than three half-wired — see
+/// `docs/technical/universal-isolation.md`. Wildcard support is a documented
+/// scope cut, not an oversight; it can be added here later without touching
+/// any caller, because every caller only ever sees the resolved string.
+///
+/// A named file that does not exist contributes nothing but its own name to
+/// the hash, rather than failing resolution — a key must always resolve to
+/// *something*, because nothing downstream of it is allowed to refuse a step
+/// over a caching problem (criterion 5), and "the file does not exist yet"
+/// is the ordinary reason a key differs from the last run, not an error.
+pub fn resolve_key(template: &str, workdir: &Path) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("${{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("}}") else {
+            // An unterminated token: keep the rest of the template literal
+            // rather than silently eating it — a key that fails to close its
+            // own token should look broken, not vanish.
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let expr = after[..end].trim();
+        out.push_str(&resolve_expr(expr, workdir));
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_expr(expr: &str, workdir: &Path) -> String {
+    let Some(inner) = expr
+        .strip_prefix("hashFiles(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        // Not the one recognised function. Left as literal text rather than
+        // dropped: it still changes the resolved key when the step author
+        // edits it (a key is a string to compare, not something this module
+        // claims to understand), and it is a visible clue in a printed key
+        // rather than a silently missing chunk.
+        return format!("${{{{ {} }}}}", expr);
+    };
+    let mut input = Vec::new();
+    for raw in inner.split(',') {
+        let name = raw.trim().trim_matches(['\'', '"']);
+        if name.is_empty() {
+            continue;
+        }
+        input.extend(name.as_bytes());
+        input.push(0);
+        if let Ok(bytes) = std::fs::read(workdir.join(name)) {
+            input.extend(bytes);
+        }
+        input.push(0);
+    }
+    crate::config::fnv1a_hex(&input)
+}
+
+/// The host directory one cache mount's data lives under, for one step, one
+/// mount name and one already-[`resolve_key`]d key.
+///
+/// Scoped by all three — step id first, so two steps declaring the same
+/// cache `name` (a common `cargo` cache on two different steps, say) do not
+/// collide unless a step author says so by construction (they cannot: there
+/// is no way to opt out of the step-id scope). A changed resolved key names
+/// a different path under this same tree rather than a different tree
+/// entirely, which is only ever a bookkeeping detail — nothing reads sibling
+/// directories, and nothing here ever removes one, so an old key's data
+/// simply becomes unreachable rather than being an eviction this module has
+/// to get right.
+pub fn host_dir(cache_root: &Path, step_id: &str, mount_name: &str, resolved_key: &str) -> PathBuf {
+    cache_root
+        .join(sanitize(step_id))
+        .join(sanitize(mount_name))
+        .join(sanitize(resolved_key))
+}
+
+fn sanitize(segment: &str) -> String {
+    let cleaned: String = segment
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "_".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// `mounts`, resolved against `workdir` and turned into `-v host:container`
+/// `docker run` flags — plus a warning for any mount this could not prepare.
+///
+/// **Never fails.** A host directory that cannot be created (a read-only
+/// cache root, a full disk) means that one mount is skipped — the step runs
+/// without it, exactly as though its cache were cold — rather than the whole
+/// step refusing to run over a caching problem; see criterion 5 and this
+/// module's own doc comment. The returned warnings are not diagnostics a
+/// caller has to act on, only ones it may choose to surface (`RunExecutor`
+/// appends them to the step's own stderr, the same way a retained
+/// container's cleanup failure is surfaced today).
+///
+/// Each `paths` entry gets its own bind mount, at `<host_dir>/p<index>` —
+/// `index`, not the container path itself, so this never has to make an
+/// arbitrary container path (`/root/.cargo/registry`) into a safe host
+/// directory name.
+pub fn prepare_mounts(
+    cache_root: &Path,
+    step_id: &str,
+    mounts: &[CacheMount],
+    workdir: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let mut docker_args = Vec::new();
+    let mut warnings = Vec::new();
+    for mount in mounts {
+        let resolved_key = resolve_key(&mount.key, workdir);
+        let base = host_dir(cache_root, step_id, &mount.name, &resolved_key);
+        for (index, container_path) in mount.paths.iter().enumerate() {
+            let host_path = base.join(format!("p{index}"));
+            if let Err(e) = std::fs::create_dir_all(&host_path) {
+                warnings.push(format!(
+                    "cache '{}' path '{}' could not be prepared ({}): running without it",
+                    mount.name, container_path, e
+                ));
+                continue;
+            }
+            docker_args.push("-v".to_string());
+            docker_args.push(format!("{}:{}", host_path.display(), container_path));
+        }
+    }
+    (docker_args, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mount(name: &str, key: &str, paths: &[&str]) -> CacheMount {
+        CacheMount {
+            name: name.to_string(),
+            key: key.to_string(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_literal_key_with_no_hashfiles_token_resolves_unchanged() {
+        assert_eq!(resolve_key("cargo-v1", Path::new("/nowhere")), "cargo-v1");
+        assert_eq!(resolve_key("", Path::new("/nowhere")), "");
+    }
+
+    #[test]
+    fn hash_files_changes_when_the_named_files_content_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-core-cache-hashfiles-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("Cargo.lock");
+        std::fs::write(&lock, "version 1").unwrap();
+
+        let key_a = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir);
+        assert!(key_a.starts_with("cargo-"));
+        assert_ne!(
+            key_a, "cargo-",
+            "the token must actually expand to something"
+        );
+
+        // Same content, same key: this is what makes an unchanged
+        // Cargo.lock reuse the same cache directory run after run.
+        let key_again = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir);
+        assert_eq!(key_a, key_again);
+
+        std::fs::write(&lock, "version 2").unwrap();
+        let key_b = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir);
+        assert_ne!(
+            key_a, key_b,
+            "changing the hashed file's content must change the resolved key"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_hashed_file_still_resolves_rather_than_failing() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-core-cache-hashfiles-missing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = resolve_key("cargo-${{ hashFiles('nope.lock') }}", &dir);
+        assert!(key.starts_with("cargo-"), "{}", key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_dir_is_scoped_by_step_name_and_key_so_none_of_the_three_can_collide() {
+        let root = Path::new("/state/cache");
+        let a = host_dir(root, "fetch", "registry", "k1");
+        let b = host_dir(root, "fetch", "registry", "k2");
+        let c = host_dir(root, "fetch", "other", "k1");
+        let d = host_dir(root, "build", "registry", "k1");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert!(a.starts_with(root));
+    }
+
+    #[test]
+    fn validate_mounts_refuses_an_empty_name_no_paths_and_a_duplicate_name() {
+        assert!(validate_mounts(&[mount("", "k", &["/x"])])
+            .unwrap_err()
+            .contains("name"));
+        assert!(validate_mounts(&[mount("cargo", "k", &[])])
+            .unwrap_err()
+            .contains("paths"));
+        assert!(validate_mounts(&[mount("cargo", "k", &["  "])])
+            .unwrap_err()
+            .contains("empty path"));
+        let dup = validate_mounts(&[mount("cargo", "a", &["/x"]), mount("cargo", "b", &["/y"])])
+            .unwrap_err();
+        assert!(dup.contains("cargo"), "{}", dup);
+        assert!(validate_mounts(&[mount("cargo", "k", &["/x"])]).is_ok());
+    }
+
+    #[test]
+    fn prepare_mounts_creates_one_host_directory_per_declared_path_and_returns_no_warnings() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-core-cache-prepare-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let workdir = std::env::temp_dir();
+        let mounts = vec![mount(
+            "registry",
+            "v1",
+            &["/root/.cargo/registry", "/target"],
+        )];
+
+        let (args, warnings) = prepare_mounts(&root, "fetch", &mounts, &workdir);
+        assert!(warnings.is_empty(), "{:?}", warnings);
+        assert_eq!(args.len(), 4, "two -v flags, two values: {:?}", args);
+        assert_eq!(args[0], "-v");
+        assert!(args[1].ends_with(":/root/.cargo/registry"), "{}", args[1]);
+        assert_eq!(args[2], "-v");
+        assert!(args[3].ends_with(":/target"), "{}", args[3]);
+        let host_side = args[1].rsplit_once(':').unwrap().0;
+        assert!(
+            Path::new(host_side).is_dir(),
+            "the host directory must actually exist now"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Criterion 5's mechanism, at the unit level: a mount whose host
+    /// directory cannot be created is skipped — reported, not fatal — so a
+    /// caller further up never has a reason to fail a step over this.
+    #[test]
+    fn a_cache_root_that_is_actually_a_file_produces_a_warning_and_no_docker_arg() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-core-cache-blocked-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::write(&root, b"not a directory").unwrap();
+        let mounts = vec![mount("registry", "v1", &["/cache"])];
+
+        let (args, warnings) = prepare_mounts(&root, "fetch", &mounts, Path::new("/"));
+        assert!(args.is_empty(), "{:?}", args);
+        assert_eq!(warnings.len(), 1, "{:?}", warnings);
+        assert!(warnings[0].contains("registry"), "{}", warnings[0]);
+
+        let _ = std::fs::remove_file(&root);
+    }
+
+    /// Two `prepare_mounts` calls with different keys must never resolve to
+    /// the same host directory — the property `run_full_env_with_grants`'s
+    /// own confined-cache tests exercise end to end, pinned here at the level
+    /// that actually decides it.
+    #[test]
+    fn changing_the_key_changes_which_host_directory_a_mount_uses() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-core-cache-key-change-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let workdir = std::env::temp_dir();
+
+        let v1 = prepare_mounts(
+            &root,
+            "fetch",
+            &[mount("data", "v1", &["/cache"])],
+            &workdir,
+        )
+        .0;
+        let v2 = prepare_mounts(
+            &root,
+            "fetch",
+            &[mount("data", "v2", &["/cache"])],
+            &workdir,
+        )
+        .0;
+        assert_ne!(v1[1], v2[1]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

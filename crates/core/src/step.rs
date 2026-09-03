@@ -39,6 +39,12 @@ pub struct StepRequest<'a> {
     /// does declare some is refused rather than silently ignored — see
     /// `forge_ci::exec::RunExecutor::run_full_env`.
     pub capability_grants: &'a [CapabilityGrant],
+    /// Where this node keeps persistent step caches (`crate::cache`); `None`
+    /// is what every caller had before this field existed — a step declaring
+    /// `cache:` is unaffected either way, it simply runs without one (see
+    /// `crate::cache::prepare_mounts`'s "never fails" contract), the same
+    /// graceful-miss rule a bad key already gets.
+    pub cache_root: Option<&'a Path>,
 }
 
 impl<'a> StepRequest<'a> {
@@ -48,6 +54,7 @@ impl<'a> StepRequest<'a> {
             dir: None,
             image: None,
             capability_grants: &[],
+            cache_root: None,
         }
     }
 
@@ -63,6 +70,11 @@ impl<'a> StepRequest<'a> {
 
     pub fn with_capability_grants(mut self, grants: &'a [CapabilityGrant]) -> Self {
         self.capability_grants = grants;
+        self
+    }
+
+    pub fn with_cache_root(mut self, cache_root: Option<&'a Path>) -> Self {
+        self.cache_root = cache_root;
         self
     }
 }

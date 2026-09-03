@@ -98,7 +98,7 @@ use forge_core::FlowExpect;
         let mut step = run_step("fetch", &["true"]);
         step.container = Some("alpine:3".to_string());
         step.capabilities = vec!["network".to_string()];
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[]);
+        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[], None);
         assert!(!output.success);
         assert!(output.stderr.contains("network"), "{}", output.stderr);
         assert!(
@@ -120,7 +120,7 @@ use forge_core::FlowExpect;
             capability: "network".to_string(),
             step: String::new(),
         }];
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &grants);
+        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &grants, None);
         assert!(!output.success);
         assert!(output.stderr.contains("container"), "{}", output.stderr);
     }
@@ -133,7 +133,7 @@ use forge_core::FlowExpect;
     fn a_step_with_no_declared_capabilities_is_unaffected_by_empty_grants() {
         let step = run_step("plain", &["true"]);
         assert!(step.capabilities.is_empty());
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[]);
+        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[], None);
         assert!(output.success, "{}", output.stderr);
     }
 
@@ -472,11 +472,11 @@ use forge_core::FlowExpect;
     /// step's single command is the string that was configured.
     #[test]
     fn ci_command_desugars_to_a_one_step_run_flow() {
-        let flow = ci_command_flow("cargo test --workspace", &[]);
+        let flow = ci_command_flow("cargo test --workspace", &[], &[]);
         assert_eq!(flow.name, CI_COMMAND_FLOW_NAME);
         assert_eq!(flow.steps.len(), 1, "one step, not a workflow");
 
-        let step = ci_command_step("cargo test --workspace", &[]);
+        let step = ci_command_step("cargo test --workspace", &[], &[]);
         assert_eq!(step.id, CI_COMMAND_STEP_ID);
         assert_eq!(step.kind(), StepKind::Run);
         assert_eq!(step.run, vec!["cargo test --workspace".to_string()]);
@@ -488,6 +488,10 @@ use forge_core::FlowExpect;
             step.capabilities.is_empty(),
             "no ci.capabilities configured means no capabilities requested"
         );
+        assert!(
+            step.cache.is_empty(),
+            "no ci.cache configured means no cache declared"
+        );
     }
 
     /// The gap this feature closes: `ci.capabilities` (`CiSection::capabilities`)
@@ -498,11 +502,27 @@ use forge_core::FlowExpect;
     #[test]
     fn ci_capabilities_reach_the_desugared_step() {
         let capabilities = vec!["network".to_string()];
-        let flow = ci_command_flow("cargo fetch --locked", &capabilities);
+        let flow = ci_command_flow("cargo fetch --locked", &capabilities, &[]);
         assert_eq!(flow.steps[0].capabilities, capabilities);
 
-        let step = ci_command_step("cargo fetch --locked", &capabilities);
+        let step = ci_command_step("cargo fetch --locked", &capabilities, &[]);
         assert_eq!(step.capabilities, capabilities);
+    }
+
+    /// The same gap, for `ci.cache`: it reaches the desugared step's own
+    /// `cache`, the field [`apply_cache_mounts`] reads.
+    #[test]
+    fn ci_cache_reaches_the_desugared_step() {
+        let cache = vec![CacheMount {
+            name: "registry".to_string(),
+            key: "v1".to_string(),
+            paths: vec!["/root/.cargo/registry".to_string()],
+        }];
+        let flow = ci_command_flow("cargo fetch --locked", &[], &cache);
+        assert_eq!(flow.steps[0].cache, cache);
+
+        let step = ci_command_step("cargo fetch --locked", &[], &cache);
+        assert_eq!(step.cache, cache);
     }
 
     /// `ci-exec` runs one step. A caller who hands it a whole workflow is told
@@ -536,7 +556,7 @@ use forge_core::FlowExpect;
         repo: &'a Repo,
         sha: &'a str,
         step: &'a FlowStep,
-        roots: &'a (PathBuf, PathBuf, PathBuf),
+        roots: &'a Roots,
         slots: usize,
     ) -> CiExec<'a> {
         request_with_grants(repo, sha, step, roots, slots, &[])
@@ -546,7 +566,7 @@ use forge_core::FlowExpect;
         repo: &'a Repo,
         sha: &'a str,
         step: &'a FlowStep,
-        roots: &'a (PathBuf, PathBuf, PathBuf),
+        roots: &'a Roots,
         slots: usize,
         capability_grants: &'a [CapabilityGrant],
     ) -> CiExec<'a> {
@@ -558,9 +578,10 @@ use forge_core::FlowExpect;
             step,
             image: Some(TEST_IMAGE),
             capability_grants,
-            log_root: &roots.0,
-            work_root: &roots.1,
-            slot_dir: &roots.2,
+            cache_root: &roots.cache,
+            log_root: &roots.log,
+            work_root: &roots.work,
+            slot_dir: &roots.slot,
             slots,
             now: 1_700_000_000,
         }
@@ -572,9 +593,26 @@ use forge_core::FlowExpect;
     /// their steps in a real container rather than a mocked one.
     const TEST_IMAGE: &str = "alpine:3";
 
-    fn roots(repo: &Repo) -> (PathBuf, PathBuf, PathBuf) {
+    /// The scratch directories one `ci_exec` invocation is given — a named
+    /// struct rather than the tuple this used to be, once a fourth root
+    /// (`cache`) needed adding: a positional `roots.3` next to `.0`/`.1`/`.2`
+    /// would say nothing about which was which at any call site that only
+    /// touches one of them.
+    struct Roots {
+        log: PathBuf,
+        work: PathBuf,
+        slot: PathBuf,
+        cache: PathBuf,
+    }
+
+    fn roots(repo: &Repo) -> Roots {
         let base = repo.scratch_root();
-        (base.join("logs"), base.join("work"), base.join("slots"))
+        Roots {
+            log: base.join("logs"),
+            work: base.join("work"),
+            slot: base.join("slots"),
+            cache: base.join("cache"),
+        }
     }
 
     /// Criterion 3, end to end and with no plan anywhere in it: the sha is
@@ -608,10 +646,10 @@ use forge_core::FlowExpect;
             .trim()
             .to_string();
         assert!(
-            ran_in.starts_with(roots.1.to_str().unwrap()),
+            ran_in.starts_with(roots.work.to_str().unwrap()),
             "the step ran in {} rather than under the work root {}",
             ran_in,
-            roots.1.display()
+            roots.work.display()
         );
         assert!(
             !std::path::Path::new(&ran_in).exists(),
@@ -668,7 +706,7 @@ use forge_core::FlowExpect;
         let roots = roots(&repo);
         let step = run_step("gates", &["true"]);
 
-        let held = match crate::slots::acquire(&roots.2, 1).unwrap() {
+        let held = match crate::slots::acquire(&roots.slot, 1).unwrap() {
             crate::slots::Acquired::Slot(slot) => slot,
             crate::slots::Acquired::Busy { .. } => panic!("an empty node hands out its slot"),
         };
@@ -678,14 +716,14 @@ use forge_core::FlowExpect;
             CiExecResult::Ran(_) => panic!("a full node ran the step anyway"),
         }
         assert!(
-            !roots.0.exists(),
+            !roots.log.exists(),
             "a busy answer writes no log: {}",
-            roots.0.display()
+            roots.log.display()
         );
         assert!(
-            !roots.1.exists(),
+            !roots.work.exists(),
             "a busy answer makes no worktree: {}",
-            roots.1.display()
+            roots.work.display()
         );
 
         drop(held);
@@ -711,9 +749,9 @@ use forge_core::FlowExpect;
 
         let err = ci_exec(&request(&repo, &head, &step, &roots, 1)).unwrap_err();
         assert!(err.contains("prompt"), "{}", err);
-        assert!(!roots.2.exists(), "no slot directory was even created");
-        assert!(!roots.1.exists(), "no worktree was made");
-        assert!(!roots.0.exists(), "no log was written");
+        assert!(!roots.slot.exists(), "no slot directory was even created");
+        assert!(!roots.work.exists(), "no worktree was made");
+        assert!(!roots.log.exists(), "no log was written");
 
         // And the node is untouched: a run step still goes through.
         let ran = ci_exec(&request(
@@ -803,8 +841,8 @@ use forge_core::FlowExpect;
             "must point at the node-local grant file, not the self-settable env var: {}",
             err
         );
-        assert!(!roots.1.exists(), "a refused request makes no worktree");
-        assert!(!roots.0.exists(), "a refused request writes no log");
+        assert!(!roots.work.exists(), "a refused request makes no worktree");
+        assert!(!roots.log.exists(), "a refused request writes no log");
 
         // The same command, undeclared, is exactly today's behaviour: it
         // still runs — confined, no capability involved — and fails for the
@@ -878,4 +916,188 @@ use forge_core::FlowExpect;
         ))
         .unwrap_err();
         assert!(err.contains("fetch"), "{}", err);
+    }
+
+    // --- cache mounts, end to end through `ci_exec` ---
+    //
+    // `ci-build-cache-capability`'s own flagship proof, built the same way
+    // the capability tests above are: real Docker, and the same motivating
+    // failure (`cargo fetch --locked` failing to resolve `index.crates.io`
+    // inside a `--network=none` container). There, the fix was letting one
+    // step reach the network. Here, the step reaches nothing: an earlier,
+    // *networked* run of the same step id populates a declared cache path,
+    // and a later, fully confined run of that step reads it back — the
+    // cache is what stood in for the network, exactly this feature's job.
+
+    /// Criterion 2 and test-plan item 1, and the test that would fail if
+    /// caching were silently disabled: if `step.cache` were ignored (no `-v`
+    /// ever added to the container), the second, confined run's `/cache`
+    /// would be empty inside a fresh container and `test -s` would fail —
+    /// there is no other way for this assertion to pass.
+    #[test]
+    fn a_confined_step_reads_what_an_earlier_networked_run_of_it_cached() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let repo = Repo::new("cache-confined-read");
+        let head = repo.head();
+        let roots = roots(&repo);
+        let cache = vec![CacheMount {
+            name: "registry".to_string(),
+            key: "v1".to_string(),
+            paths: vec!["/cache".to_string()],
+        }];
+
+        // Run 1: granted network, fetches a real file from the same host
+        // `cargo fetch --locked` needs, into the declared cache path.
+        let mut populate = run_step(
+            "fetch",
+            &["wget -q -O /cache/config.json --timeout=5 https://index.crates.io/config.json"],
+        );
+        populate.capabilities = vec!["network".to_string()];
+        populate.cache = cache.clone();
+        let grants = vec![CapabilityGrant {
+            capability: "network".to_string(),
+            step: String::new(),
+        }];
+        let populated = match ci_exec(&request_with_grants(
+            &repo, &head, &populate, &roots, 1, &grants,
+        ))
+        .unwrap()
+        {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
+        };
+        assert_eq!(
+            populated.conclusion,
+            StepConclusion::Success,
+            "the networked populate run must succeed: {:?}",
+            populated.outcome
+        );
+
+        // Run 2: the same step id and the same cache name/key, but no
+        // `capabilities:` at all — `--network=none`, the harness default.
+        let mut read_back = run_step(
+            "fetch",
+            &["test -s /cache/config.json && wc -c < /cache/config.json"],
+        );
+        read_back.cache = cache;
+        assert!(
+            read_back.capabilities.is_empty(),
+            "this run must be fully confined, not merely undeclared"
+        );
+        let report = match ci_exec(&request(&repo, &head, &read_back, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
+        };
+        assert_eq!(
+            report.conclusion,
+            StepConclusion::Success,
+            "a confined run must read what the earlier networked run cached: {:?}",
+            report.outcome
+        );
+        let bytes: u64 = report.outcome["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(
+            bytes > 0,
+            "the cached file must be non-empty: {:?}",
+            report.outcome
+        );
+    }
+
+    /// Test-plan item 2: a changed key is a cold, empty cache — never a
+    /// refusal, and never yesterday's data leaking through under a key that
+    /// no longer describes it — while the *original* key's data survives
+    /// untouched, because a different key names a different host directory
+    /// rather than overwriting the one before it.
+    #[test]
+    fn changing_the_cache_key_is_a_cold_miss_not_stale_reuse_and_the_old_key_survives() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let repo = Repo::new("cache-key-change");
+        let head = repo.head();
+        let roots = roots(&repo);
+        let cache_with_key = |key: &str| {
+            vec![CacheMount {
+                name: "data".to_string(),
+                key: key.to_string(),
+                paths: vec!["/cache".to_string()],
+            }]
+        };
+
+        let mut write_v1 = run_step("build", &["echo -n v1-data > /cache/data.txt"]);
+        write_v1.cache = cache_with_key("v1");
+        let ran = match ci_exec(&request(&repo, &head, &write_v1, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
+        };
+        assert_eq!(ran.conclusion, StepConclusion::Success, "{:?}", ran.outcome);
+
+        // A different key: `/cache` must be freshly empty, not `v1`'s data
+        // under a new name — the command itself fails because the file is
+        // not there, but `ci_exec` still *ran* it rather than refusing.
+        let mut read_v2 = run_step("build", &["test -f /cache/data.txt"]);
+        read_v2.cache = cache_with_key("v2");
+        let cold = match ci_exec(&request(&repo, &head, &read_v2, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("a key miss must still run the step, not refuse it"),
+        };
+        assert_eq!(
+            cold.conclusion,
+            StepConclusion::Failure,
+            "a fresh key must mount an empty directory, not v1's stale data: {:?}",
+            cold.outcome
+        );
+
+        // The original key, read again: still there, untouched by the `v2`
+        // run in between.
+        let mut read_v1 = run_step("build", &["cat /cache/data.txt"]);
+        read_v1.cache = cache_with_key("v1");
+        let warm = match ci_exec(&request(&repo, &head, &read_v1, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
+        };
+        assert_eq!(warm.conclusion, StepConclusion::Success, "{:?}", warm.outcome);
+        assert_eq!(
+            warm.outcome["stdout"].as_str().unwrap_or_default(),
+            "v1-data",
+            "the original key's data must survive a run under a different key"
+        );
+    }
+
+    /// Criterion 5's "never fails" half, at the unit level rather than
+    /// through Docker: a step declaring `cache:` with no confining container
+    /// at all — no `container:`, no image passed in — is not refused the way
+    /// the same shape refuses a declared *capability* (see
+    /// `a_declared_capability_with_no_container_at_all_is_refused` above).
+    /// This is what makes a cache mount a genuinely separate mechanism from
+    /// a capability request rather than one more capability under that grant
+    /// model: see `docs/technical/universal-isolation.md`, "Per-step build
+    /// caches."
+    #[test]
+    fn a_declared_cache_with_no_container_at_all_still_runs_the_step() {
+        let mut step = run_step("plain", &["true"]);
+        step.cache = vec![CacheMount {
+            name: "registry".to_string(),
+            key: "v1".to_string(),
+            paths: vec!["/cache".to_string()],
+        }];
+        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[], None);
+        assert!(
+            output.success,
+            "a cache mount must never fail a step: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("registry"),
+            "a warning should still name what could not be cached: {}",
+            output.stderr
+        );
     }

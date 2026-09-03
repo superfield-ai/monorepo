@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use forge_core::{GateVerdict, SandboxConfig};
+use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 
 pub mod capacity;
 pub mod exec;
@@ -86,17 +86,21 @@ pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult
 }
 
 /// [`run_ci_script_in`], granted `capabilities` the desugared step may
-/// request and `capability_grants` an operator has configured for this node
-/// — the `ci.command` counterpart of
-/// [`exec::RunExecutor::run_full_env_with_grants`]. Both empty is exactly
-/// [`run_ci_script_in`]'s behaviour, which is what keeps every caller of
-/// that unchanged signature running exactly as confined as before.
+/// request, `capability_grants` an operator has configured for this node,
+/// `cache` the desugared step wants restored/saved, and `cache_root` naming
+/// where this node keeps that persistent state — the `ci.command`
+/// counterpart of [`exec::RunExecutor::run_full_env_with_grants`]. All empty
+/// (or `None`) is exactly [`run_ci_script_in`]'s behaviour, which is what
+/// keeps every caller of that unchanged signature running exactly as
+/// confined, and with exactly as little persistent cache, as before.
 pub fn run_ci_script_in_with_grants(
     command: &str,
     dir: Option<&str>,
     sandbox: Option<&SandboxConfig>,
     capabilities: &[String],
     capability_grants: &[forge_core::CapabilityGrant],
+    cache: &[CacheMount],
+    cache_root: Option<&Path>,
 ) -> CiResult {
     if command.is_empty() {
         return CiResult {
@@ -119,13 +123,14 @@ pub fn run_ci_script_in_with_grants(
     let report_path = unique_report_path(&base_dir);
     let extra_env = vec![(CI_REPORT_ENV.to_string(), report_path.display().to_string())];
 
-    let step = exec::ci_command_step(command, capabilities);
+    let step = exec::ci_command_step(command, capabilities, cache);
     let output = exec::RunExecutor.run_full_env_with_grants(
         &step,
         dir.map(std::path::Path::new),
         sandbox,
         &extra_env,
         capability_grants,
+        cache_root,
     );
 
     let evidence = read_ci_report(&report_path).unwrap_or_default();
@@ -166,17 +171,18 @@ pub fn run_ci_script_in_with_grants(
 /// `tests_executed` at `0`, exactly the "unknown" reading `run_review` and
 /// `check_merge_ready` already give that value.
 ///
-/// Takes no `ci.capabilities` and no capability grants — this signature
-/// predates both and every existing caller of it (mostly tests) keeps
-/// compiling and running exactly as before. [`run_ci_script_in_with_grants`]
-/// is the entry point that carries both; this is that function called with
-/// both empty, not a second code path.
+/// Takes no `ci.capabilities`, no capability grants, no `ci.cache` and no
+/// cache root — this signature predates all four and every existing caller
+/// of it (mostly tests) keeps compiling and running exactly as before.
+/// [`run_ci_script_in_with_grants`] is the entry point that carries all of
+/// them; this is that function called with everything empty/`None`, not a
+/// second code path.
 pub fn run_ci_script_in(
     command: &str,
     dir: Option<&str>,
     sandbox: Option<&SandboxConfig>,
 ) -> CiResult {
-    run_ci_script_in_with_grants(command, dir, sandbox, &[], &[])
+    run_ci_script_in_with_grants(command, dir, sandbox, &[], &[], &[], None)
 }
 
 /// Judge a feature's test signal.
@@ -382,7 +388,7 @@ mod tests {
     #[test]
     fn ci_command_goes_through_the_one_step_run_flow_and_keeps_its_verdict() {
         for command in ["echo hello", "exit 1", "test -f definitely-not-here"] {
-            let flow = exec::ci_command_flow(command, &[]);
+            let flow = exec::ci_command_flow(command, &[], &[]);
             assert_eq!(flow.steps.len(), 1, "one step for {:?}", command);
             assert_eq!(flow.steps[0].run, vec![command.to_string()]);
 
@@ -395,7 +401,7 @@ mod tests {
                 command
             );
 
-            let step = exec::ci_command_step(command, &[]);
+            let step = exec::ci_command_step(command, &[], &[]);
             let through_the_step = exec::RunExecutor.run_full(&step, None, None);
             assert_eq!(
                 through_run_ci.green, through_the_step.success,
