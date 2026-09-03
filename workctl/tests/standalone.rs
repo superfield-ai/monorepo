@@ -399,24 +399,21 @@ fn loop_refuses_before_claiming_anything() {
 #[test]
 fn run_refuses_before_spawning_anything() {
     let fx = Fixture::new("run");
-    // `run` has no feature-claiming path of its own — it supervises
-    // `forgectl auto-loop`, which does the claiming — so this only checks
-    // the refusal shape, not a claim.
-    let out = fx.workctl_no_forge(&["run", "--forge", nonexistent_forge(&fx).to_str().unwrap()]);
-    assert_eq!(
-        out.status.code(),
-        Some(forge_core::exit::EXIT_REFUSED),
-        "stdout:\n{}\nstderr:\n{}",
-        stdout_of(&out),
-        stderr_of(&out)
-    );
-    let stderr = stderr_of(&out);
-    assert!(stderr.contains("no-such-forgectl"), "{}", stderr);
-    assert!(
-        stderr.contains("--forge") || stderr.contains("--vendor"),
-        "{}",
-        stderr
-    );
+    fx.register_vendor_and_flow();
+    fx.add_feature("demo");
+    // `run_continuous`'s upfront `require_forge` check runs before its first
+    // reload/select/claim, exactly like `loop`'s — see
+    // `loop_refuses_before_claiming_anything` above.
+    let out = fx.workctl_no_forge(&[
+        "run",
+        "--vendor",
+        "echo",
+        "--flow",
+        "noop",
+        "--forge",
+        nonexistent_forge(&fx).to_str().unwrap(),
+    ]);
+    assert_refused_cleanly(&fx, &out, "demo", "--forge");
 }
 
 /// The scenario the whole feature is about, end to end: a `loop` run against

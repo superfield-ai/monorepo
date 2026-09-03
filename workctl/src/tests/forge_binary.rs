@@ -75,8 +75,9 @@
                 "sync-all",
                 "merge-feature",
                 "cleanup-worktrees",
-                "auto-loop",
-            ]
+            ],
+            "`auto-loop` is gone as of `workctl-continuous-loop`: `workctl run` no \
+             longer shells out to `forgectl auto-loop` at all — see `continuous.rs`"
         );
     }
 

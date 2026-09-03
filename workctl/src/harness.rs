@@ -181,24 +181,73 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
-    /// Start the supervised auto-loop over the forge
+    /// Supervise workctl's own agent loop continuously: WAIT on no ready
+    /// work instead of exiting, retry a transient infra failure with capped
+    /// backoff, isolate a stuck or refused feature from the rest, and run
+    /// until an explicit `--limit`/`--max-idle` bound or SIGTERM.
+    ///
+    /// Never shells out to `forgectl auto-loop` — that was this command's
+    /// old design (`forge-supervisor` supervising a forge child process);
+    /// `workctl-continuous-loop` replaced it with workctl driving its own
+    /// `run_batch` in-process. See `docs/architecture.md`'s "The continuous
+    /// loop: `workctl run`" section.
     Run {
-        #[arg(long, default_value = "5")]
-        max_restarts: u32,
-        #[arg(long, default_value = "2")]
-        initial_backoff: u64,
-        #[arg(long, default_value = "600")]
-        tick_timeout: u64,
-        /// The forge binary to supervise. Aliased as --forge: this is the
-        /// same "which forgectl" question `work`/`loop` answer with that
-        /// flag, and the alias keeps the two commands' vocabulary the same
-        /// rather than making an operator remember `run` calls it `vendor`.
-        #[arg(long, alias = "forge", default_value = "forgectl")]
+        /// Agent vendor to drive, same meaning as `loop --vendor`.
+        #[arg(long)]
         vendor: String,
-        /// Stop after N forge ticks instead of running until interrupted
-        #[arg(long, default_value = "0")]
-        max_ticks: u32,
-        /// Print the command that would be supervised, then exit
+        #[arg(long)]
+        flow: String,
+        #[arg(long, default_value = "forgectl")]
+        forge: String,
+        /// Merge features once the forge certifies every gate has passed.
+        /// Needs the operator to have granted the `gate` capability on their
+        /// own environment (`FORGECTL_CAPS=...,gate` or `=all`) — workctl
+        /// never grants this to itself. Off by default.
+        #[arg(long)]
+        merge: bool,
+        #[arg(long)]
+        no_worktree: bool,
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Consecutive no-progress attempts (including per-unit timeouts)
+        /// before a feature is marked needs-operator and the loop moves on.
+        #[arg(long, default_value = "2")]
+        max_stalls: u32,
+        #[arg(long, default_value = "25")]
+        max_steps: u32,
+        /// Per-agent-call timeout in seconds.
+        #[arg(long, default_value = "300")]
+        timeout: u64,
+        #[arg(long)]
+        verbose: bool,
+        /// Seconds to wait, once idle, before rechecking for ready work.
+        #[arg(long, default_value = "30")]
+        idle_timeout: u64,
+        /// Wall-clock budget, in seconds, for one unit of work — exceeding
+        /// it marks that feature stalled and the loop moves on.
+        #[arg(long, default_value = "300")]
+        work_timeout: u64,
+        /// Bounded one-shot mode: stop after this many units of work.
+        /// Omit to run continuously.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Bounded one-shot mode: stop after this many consecutive idle
+        /// cycles (no ready work). Omit to wait indefinitely.
+        #[arg(long)]
+        max_idle: Option<u32>,
+        /// Backoff before the first retry of a transient infra failure.
+        #[arg(long, default_value = "5")]
+        backoff_initial: u64,
+        /// Backoff cap — the schedule doubles from `--backoff-initial` up to
+        /// this value.
+        #[arg(long, default_value = "80")]
+        backoff_cap: u64,
+        /// Retries of a transient failure before it becomes a permanent,
+        /// needs-operator refusal.
+        #[arg(long, default_value = "5")]
+        backoff_max_attempts: u32,
+        /// Print the resolved configuration, then exit without dispatching
+        /// anything.
         #[arg(long)]
         dry_run: bool,
     },
@@ -582,40 +631,82 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 max_steps,
                 timeout,
                 verbose,
+                granted_gate: forgectl_caps_grants_gate(env_forgectl_caps().as_deref()),
             },
             &caller_identity(),
         ),
         Commands::Run {
-            max_restarts,
-            initial_backoff,
-            tick_timeout,
             vendor,
-            max_ticks,
+            flow,
+            forge,
+            merge,
+            no_worktree,
+            no_sandbox,
+            max_stalls,
+            max_steps,
+            timeout,
+            verbose,
+            idle_timeout,
+            work_timeout,
+            limit,
+            max_idle,
+            backoff_initial,
+            backoff_cap,
+            backoff_max_attempts,
             dry_run,
         } => {
-            // `run` exists to supervise `forgectl auto-loop`; there is
-            // nothing else for it to do. Checked before spawning anything —
-            // a missing forge here would otherwise burn the restart budget
-            // on a condition no restart can fix (criterion 2), the exact
-            // shape `EXIT_REFUSED`'s own module doc already calls out for a
-            // refusal in general.
-            if let Err(outcome) = require_forge(&vendor, "--forge (or --vendor)", &[ForgeOp::AutoLoop])
-            {
-                return outcome;
-            }
-            let config = forge_supervisor::SupervisorConfig {
-                max_restarts,
-                initial_backoff_secs: initial_backoff,
-                tick_timeout_secs: tick_timeout,
-                vendor_binary: vendor,
-                vendor_args: vec![
-                    "auto-loop".to_string(),
-                    "--max".to_string(),
-                    max_ticks.to_string(),
-                ],
-                ..Default::default()
+            let cfg = ContinuousConfig {
+                vendor,
+                flow,
+                forge,
+                merge,
+                worktree: !no_worktree,
+                allow_unsandboxed: no_sandbox,
+                max_steps,
+                timeout,
+                verbose,
+                max_stalls,
+                idle_timeout: Duration::from_secs(idle_timeout),
+                work_timeout: Duration::from_secs(work_timeout),
+                limit,
+                max_idle,
+                backoff: BackoffPolicy {
+                    initial_secs: backoff_initial,
+                    cap_secs: backoff_cap,
+                    max_attempts: backoff_max_attempts,
+                },
+                granted_gate: forgectl_caps_grants_gate(env_forgectl_caps().as_deref()),
             };
-            run_supervised(config, db_path, dry_run)
+            if dry_run {
+                println!("=== workctl run (continuous), dry run ===");
+                println!("vendor: {}   flow: {}   forge: {}", cfg.vendor, cfg.flow, cfg.forge);
+                println!(
+                    "merge: {}   worktree: {}   sandboxed: {}",
+                    cfg.merge, cfg.worktree, !cfg.allow_unsandboxed
+                );
+                println!(
+                    "idle-timeout: {}s   work-timeout: {}s   max-stalls: {}",
+                    cfg.idle_timeout.as_secs(),
+                    cfg.work_timeout.as_secs(),
+                    cfg.max_stalls
+                );
+                println!(
+                    "limit: {}   max-idle: {}",
+                    cfg.limit.map(|n| n.to_string()).unwrap_or_else(|| "none (continuous)".to_string()),
+                    cfg.max_idle.map(|n| n.to_string()).unwrap_or_else(|| "none (waits indefinitely)".to_string()),
+                );
+                println!(
+                    "backoff: {}s, doubling, capped at {}s, {} attempt(s) before needs-operator",
+                    cfg.backoff.initial_secs, cfg.backoff.cap_secs, cfg.backoff.max_attempts
+                );
+                println!(
+                    "gate capability granted by the operator: {}",
+                    cfg.granted_gate
+                );
+                return CommandOutcome::ok();
+            }
+            let shutdown = install_sigterm_handler();
+            run_continuous(db, db_path, cfg, &caller_identity(), shutdown, print_continuous_event)
         }
     }
 }

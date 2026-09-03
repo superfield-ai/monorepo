@@ -1,0 +1,783 @@
+// --- The continuous supervisor loop: `workctl run` ---
+//
+// `workctl run` used to supervise `forgectl auto-loop` as a child process
+// (`run_supervised`, `forge_supervisor::Supervisor` — see the crate's own
+// history). That conflated two things that turned out to want different
+// lifetimes: `workctl` already has its own agent-driving loop (`run_work`/
+// `run_batch` above), and supervising a *second*, forge-owned loop on top of
+// it was a leftover from before that loop existed. This module is workctl's
+// own continuous loop instead — it drives features through `run_batch`
+// directly, in-process, and never shells out to `forgectl auto-loop`.
+//
+// The state machine, in one paragraph: each cycle, reload the plan from disk
+// (so work another process just added becomes visible without a restart),
+// pick an eligible feature, and dispatch it with an outer timeout. No ready
+// work is WAIT, not termination — log "no ready work", sleep the configured
+// idle timeout (interruptibly), and recheck. A feature whose dispatch fails
+// for an infra reason (the forge binary is not runnable right now) is
+// retried with capped exponential backoff; exhausting the retry budget, or a
+// refusal that retrying identically cannot fix (a missing capability grant,
+// a real merge refusal), marks that one feature needs-operator and the loop
+// moves on to the next eligible feature — a bad feature never stops the
+// loop. `--limit`/`--max-idle` are the only ways this exits on its own
+// otherwise; absent both, it runs until SIGTERM.
+
+/// How often the supervisor polls for a stop signal or a dispatch result —
+/// the same interval `forge-supervisor` polls a child at, for the same
+/// reason: fine enough to be indistinguishable from instant, coarse enough
+/// not to spin.
+const CONTINUOUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// One feature's outstanding backoff state, kept in memory only — a process
+/// restart forgets it, which is fine: the feature is simply re-tried from
+/// attempt zero, and a forge that is still down fails fast again.
+#[derive(Debug, Clone, Copy, Default)]
+struct RetryState {
+    /// Consecutive transient failures for this feature, this process.
+    attempts: u32,
+    /// Not eligible for selection again until `now_secs()` reaches this.
+    retry_after: u64,
+}
+
+/// Capped exponential backoff: `initial_secs`, doubling, capped at
+/// `cap_secs`, for at most `max_attempts` retries before a transient failure
+/// is treated as permanent. The defaults are criterion 4 of
+/// `workctl-continuous-loop`, spelled out rather than derived, so a reader
+/// (and `default_backoff_schedule_matches_the_plan` in
+/// `tests/continuous.rs`) can check them against the plan directly: 5s,
+/// 10s, 20s, 40s, 80s, then give up.
+#[derive(Debug, Clone, Copy)]
+struct BackoffPolicy {
+    initial_secs: u64,
+    cap_secs: u64,
+    max_attempts: u32,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        BackoffPolicy {
+            initial_secs: 5,
+            cap_secs: 80,
+            max_attempts: 5,
+        }
+    }
+}
+
+impl BackoffPolicy {
+    /// The delay before retry number `attempt` (1-based): `initial_secs *
+    /// 2^(attempt-1)`, capped. `attempt` is expected to be `>= 1`; `0` is
+    /// treated the same as `1` rather than underflowing.
+    fn delay_for(&self, attempt: u32) -> std::time::Duration {
+        let shift = attempt.saturating_sub(1).min(63);
+        let secs = self.initial_secs.saturating_mul(1u64 << shift);
+        std::time::Duration::from_secs(secs.min(self.cap_secs))
+    }
+}
+
+/// Settings for one `workctl run` invocation — the continuous-loop analogue
+/// of `LoopArgs`, plus the knobs that only make sense for a loop meant to
+/// outlive any one iteration.
+struct ContinuousConfig {
+    vendor: String,
+    flow: String,
+    forge: String,
+    merge: bool,
+    worktree: bool,
+    allow_unsandboxed: bool,
+    max_steps: u32,
+    /// Per-agent-call timeout, same meaning as `LoopArgs::timeout`.
+    timeout: u64,
+    verbose: bool,
+    /// Consecutive no-progress attempts before a feature is marked
+    /// needs-operator. Also how many consecutive per-unit timeouts (criterion
+    /// 7) it takes, since a hang and a stall are both "this attempt did not
+    /// move the feature forward" from the loop's point of view.
+    max_stalls: u32,
+    /// How long to wait, once idle, before rechecking for ready work
+    /// (criterion 2). Default 30s.
+    idle_timeout: std::time::Duration,
+    /// Wall-clock budget for one unit of work (criterion 7). Default 5m.
+    work_timeout: std::time::Duration,
+    /// Bounded mode: stop after this many units of work (criterion 3).
+    limit: Option<u32>,
+    /// Bounded mode: stop after this many consecutive idle cycles (criterion 3).
+    max_idle: Option<u32>,
+    backoff: BackoffPolicy,
+    /// Whether the operator has granted the `gate` capability on their own
+    /// environment — see `merge_feature`'s doc comment. Read once, at
+    /// startup, from `$FORGECTL_CAPS`; never set by workctl itself
+    /// (criterion 9).
+    granted_gate: bool,
+}
+
+/// What one attempted unit of work amounted to, for the loop's bookkeeping.
+/// Distinct from `BatchReport`'s per-round accounting: this is the verdict
+/// on *one feature*, after everything `dispatch_one_unit` tried on it —
+/// worktree, agent round, sync, and (if ready and asked for) merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DispatchOutcome {
+    /// Something the forge can observe changed, or the feature merged.
+    Progressed,
+    /// Ran, but nothing moved — a candidate for the no-progress counter, not
+    /// for backoff: retrying identically might still work once whatever the
+    /// agent is stuck on changes.
+    NoProgress(String),
+    /// An infra-shaped failure — the forge binary was not runnable, a save
+    /// failed, the plan could not be reloaded. Worth retrying with backoff:
+    /// the same failure next time promotes it to `Permanent` on its own
+    /// (see `BackoffPolicy`).
+    Transient(String),
+    /// Retrying this identically will not help without an operator: a
+    /// missing capability grant, or the forge refusing a merge outright.
+    Permanent(String),
+    /// Selected optimistically, but a live claim from someone else showed up
+    /// on reload — not this feature's fault, and not this run's to report;
+    /// just skip it this cycle.
+    TakenByAnother,
+}
+
+/// Everything `dispatch_one_unit` needs, owned rather than borrowed — it
+/// runs on a spawned thread (see `run_with_timeout`) against its own fresh
+/// `Database::load`, not the caller's, so nothing here may borrow from the
+/// outer loop's state.
+#[derive(Clone)]
+struct DispatchConfig {
+    vendor: String,
+    flow: String,
+    forge: String,
+    merge: bool,
+    worktree: bool,
+    allow_unsandboxed: bool,
+    max_steps: u32,
+    timeout: u64,
+    verbose: bool,
+    granted_gate: bool,
+}
+
+impl DispatchConfig {
+    fn from_continuous(cfg: &ContinuousConfig) -> Self {
+        DispatchConfig {
+            vendor: cfg.vendor.clone(),
+            flow: cfg.flow.clone(),
+            forge: cfg.forge.clone(),
+            merge: cfg.merge,
+            worktree: cfg.worktree,
+            allow_unsandboxed: cfg.allow_unsandboxed,
+            max_steps: cfg.max_steps,
+            timeout: cfg.timeout,
+            verbose: cfg.verbose,
+            granted_gate: cfg.granted_gate,
+        }
+    }
+}
+
+/// Drive `feature_id` as far as one unit of work goes: straight to a merge
+/// attempt if the forge already calls it ready, otherwise a full agent round
+/// (worktree, flow to completion, sync) followed by a merge attempt if that
+/// round left it ready and `--merge` was asked for.
+///
+/// Owns its own `Database` — reloaded fresh from `db_path` rather than
+/// sharing the caller's, since this runs on a spawned thread under
+/// `run_with_timeout` and a timed-out call leaves that thread running in the
+/// background with no safe way to hand a borrowed `&mut Database` back.
+/// Reloading here also means a feature another process has since claimed is
+/// caught before this call touches it (`TakenByAnother`), rather than only
+/// at whatever staleness the outer loop's own last reload happened to have.
+fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: DispatchConfig, caller: String) -> DispatchOutcome {
+    let mut db = match Database::load(&db_path) {
+        Ok(d) => d,
+        Err(e) => return DispatchOutcome::Transient(format!("could not load the plan: {}", e)),
+    };
+    let now = now_secs();
+
+    let Some(feature) = db.features.get(&feature_id) else {
+        return DispatchOutcome::Permanent(format!("{} is no longer in the plan", feature_id));
+    };
+    let state = forge_core::claim_state(feature, now);
+    if let Some(holder) = state.holder() {
+        if holder != caller && !state.is_reclaimable() {
+            return DispatchOutcome::TakenByAnother;
+        }
+    }
+
+    if db.check_merge_ready(&feature_id).is_empty() {
+        return attempt_merge_only(&cfg, &db_path, &feature_id);
+    }
+
+    if let Err(e) = probe_forge_binary(&cfg.forge) {
+        return DispatchOutcome::Transient(format!("forge binary {} is not runnable: {}", cfg.forge, e));
+    }
+
+    claim_feature(&mut db, &feature_id, &caller, now);
+    if let Err(e) = db.save(&db_path) {
+        return DispatchOutcome::Transient(format!("could not save the claim on {}: {}", feature_id, e));
+    }
+
+    let before = progress_of(&db, &feature_id);
+    let loop_args = LoopArgs {
+        vendor: cfg.vendor.clone(),
+        flow: cfg.flow.clone(),
+        forge: cfg.forge.clone(),
+        // Merging is handled explicitly below, once, with the capability
+        // preflight `attempt_merge_only`/`attempt_merge` apply — `run_batch`
+        // itself never merges anything.
+        merge: false,
+        max_iterations: 0,
+        worktree: cfg.worktree,
+        max_steps: cfg.max_steps,
+        timeout: cfg.timeout,
+        verbose: cfg.verbose,
+        max_stalls: 0,
+        parallel: 1,
+        allow_unsandboxed: cfg.allow_unsandboxed,
+        granted_gate: cfg.granted_gate,
+    };
+    let round = run_batch(&mut db, &db_path, &loop_args, std::slice::from_ref(&feature_id));
+    if !round.worked.contains(&feature_id) {
+        return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
+    }
+
+    let synced = forge_sync(&mut db, &db_path, &cfg.forge, &feature_id);
+    if !synced.succeeded() {
+        return DispatchOutcome::Transient(format!(
+            "{} could not be re-observed after the round",
+            feature_id
+        ));
+    }
+
+    if cfg.merge && db.check_merge_ready(&feature_id).is_empty() {
+        return match attempt_merge(&cfg, &db_path, &feature_id) {
+            Ok(()) => DispatchOutcome::Progressed,
+            Err(outcome) => outcome,
+        };
+    }
+
+    let after = progress_of(&db, &feature_id);
+    if before != after {
+        DispatchOutcome::Progressed
+    } else {
+        DispatchOutcome::NoProgress(
+            "no observable progress (status/branch/CI/review unchanged)".to_string(),
+        )
+    }
+}
+
+/// A feature the forge already calls ready when it is selected: nothing an
+/// agent round would add, so this either merges it (if asked to) or reports
+/// why it did not, without touching a worktree or spending an agent call.
+fn attempt_merge_only(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> DispatchOutcome {
+    if !cfg.merge {
+        return DispatchOutcome::NoProgress(
+            "already ready to merge, but this run was not started with --merge".to_string(),
+        );
+    }
+    match attempt_merge(cfg, db_path, feature_id) {
+        Ok(()) => DispatchOutcome::Progressed,
+        Err(outcome) => outcome,
+    }
+}
+
+/// Try the merge itself, classifying a failure the way the rest of this
+/// module's retry/needs-operator split expects: a spawn failure ("could not
+/// run <forge>: ...") is infra-shaped and worth retrying, everything else —
+/// including a missing capability grant, which `merge_feature` itself
+/// refuses before spawning anything (criterion 9) — is not.
+fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Result<(), DispatchOutcome> {
+    match merge_feature(&cfg.forge, db_path, feature_id, cfg.granted_gate) {
+        Ok(_) => Ok(()),
+        Err(e) if e.starts_with("could not run ") => Err(DispatchOutcome::Transient(e)),
+        Err(e) => Err(DispatchOutcome::Permanent(e)),
+    }
+}
+
+/// Whether the operator has granted `workctl` the `gate` capability on its
+/// own environment — read once, from `$FORGECTL_CAPS`, exactly as
+/// `forgectl`'s own gate parses it (`Capability::parse`/`parse_caps` in
+/// `src/fragments/capabilities.rs`, duplicated minimally here for the same
+/// reason `caller_identity` duplicates `$FORGECTL_AGENT` handling instead of
+/// linking `forgectl` as a library — see `forge_binary.rs`'s module doc on
+/// the subprocess boundary this binary deliberately keeps).
+///
+/// Unset means the default grant, which is `spec`+`plan` — never `gate` — so
+/// unset reads as `false` here, not as "ungranted is unknown". `all` and an
+/// explicit `gate` both grant it. This is read exactly once, at the CLI
+/// dispatch boundary (`execute_command`), and threaded down as a plain
+/// `bool` from there — never read again inside a function a unit test
+/// exercises directly, for the same race-with-parallel-tests reason
+/// `caller_identity`'s doc comment gives for `$FORGECTL_AGENT`.
+fn forgectl_caps_grants_gate(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    raw.split([',', ' ', '\t'])
+        .map(|t| t.trim().to_ascii_lowercase())
+        .any(|t| t == "gate" || t == "all")
+}
+
+/// What happened to the timed call `run_with_timeout` made.
+enum TimeoutOutcome<T> {
+    /// The work finished within the timeout.
+    Done(T),
+    /// It did not — the spawned thread is still running in the background.
+    /// Rust has no portable way to force a thread to stop; the caller treats
+    /// this as "move on", not "it is gone", and the thread is left to finish
+    /// (or not) on its own. Its eventual result, if any, is sent into a
+    /// channel nobody is listening to any more and simply dropped.
+    TimedOut,
+    /// `shutdown` was set while waiting — the caller should stop, not retry.
+    Interrupted,
+}
+
+/// Run `f` on its own thread and wait up to `timeout` for it, polling
+/// `shutdown` every `CONTINUOUS_POLL_INTERVAL` so a SIGTERM that arrives
+/// mid-wait is noticed promptly rather than only once the full timeout (up
+/// to `work_timeout`, minutes by default) elapses.
+///
+/// This is the mechanism behind criterion 7 (a stuck unit of work must not
+/// block the loop) — see `TimeoutOutcome::TimedOut`'s doc comment for what
+/// it does and does not guarantee about the abandoned thread.
+fn run_with_timeout<T: Send + 'static>(
+    timeout: std::time::Duration,
+    shutdown: &std::sync::atomic::AtomicBool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> TimeoutOutcome<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return TimeoutOutcome::TimedOut;
+        }
+        let poll = remaining.min(CONTINUOUS_POLL_INTERVAL);
+        match rx.recv_timeout(poll) {
+            Ok(v) => return TimeoutOutcome::Done(v),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // The worker thread panicked without sending — treated the
+                // same as a plain failure, not specially: `dispatch_one_unit`
+                // has no `panic!` in its own body, so this would mean a bug
+                // in something it calls, and it is exactly the kind of
+                // single-feature failure this loop must survive.
+                return TimeoutOutcome::TimedOut;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    return TimeoutOutcome::Interrupted;
+                }
+            }
+        }
+    }
+}
+
+/// Sleep up to `duration`, polling `shutdown` the same way `run_with_timeout`
+/// does, so the idle WAIT state (criterion 2) responds to SIGTERM within
+/// `CONTINUOUS_POLL_INTERVAL` instead of sleeping the full idle timeout.
+/// Returns whether the sleep ran to completion (`false` means interrupted).
+fn interruptible_sleep(duration: std::time::Duration, shutdown: &std::sync::atomic::AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(CONTINUOUS_POLL_INTERVAL));
+    }
+}
+
+/// The process-wide SIGTERM flag `install_sigterm_handler` sets, and the one
+/// `workctl run`'s real CLI entry point passes into `run_continuous`. Tests
+/// build their own `AtomicBool` instead of touching this one — see
+/// `install_sigterm_handler`'s doc comment.
+static SIGTERM_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The raw signal number for SIGTERM on every platform this project ships
+/// for (Linux, the Docker images, `scripts/e2e.sh`) — POSIX fixes it at 15,
+/// so this is not worth a `libc` dependency to look up.
+const SIGTERM: std::os::raw::c_int = 15;
+
+extern "C" fn record_sigterm(_signum: std::os::raw::c_int) {
+    // `store` is async-signal-safe; nothing else in this handler is, which is
+    // why it is the only thing here. The loop's own polling notices the flag
+    // from ordinary (non-signal) context.
+    SIGTERM_RECEIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Install a process-wide SIGTERM handler and return the flag it sets.
+///
+/// Raw `extern "C"` FFI against libc's `signal(2)` rather than a
+/// signal-handling crate — `forge-supervisor`'s module doc already commits
+/// this workspace to "no signal-handling or process crates", and every Rust
+/// binary already links libc on the platforms this ships for, so declaring
+/// the one function needed adds no dependency. `run_continuous`'s CLI entry
+/// point calls this exactly once per process; unit tests never call it —
+/// installing a real process-wide signal handler from a test would affect
+/// every other test in the same binary, running in parallel, which is
+/// exactly the ambient-global trap `caller_identity`'s doc comment already
+/// warns about for `$FORGECTL_AGENT`. Tests instead construct their own
+/// `AtomicBool` and pass it to `run_continuous` directly, pre-set to `true`
+/// to exercise "already shutting down" or left `false` and never signaled.
+#[cfg(unix)]
+fn install_sigterm_handler() -> &'static std::sync::atomic::AtomicBool {
+    unsafe {
+        extern "C" {
+            fn signal(
+                signum: std::os::raw::c_int,
+                handler: extern "C" fn(std::os::raw::c_int),
+            ) -> usize;
+        }
+        signal(SIGTERM, record_sigterm);
+    }
+    &SIGTERM_RECEIVED
+}
+
+#[cfg(not(unix))]
+fn install_sigterm_handler() -> &'static std::sync::atomic::AtomicBool {
+    // No SIGTERM to catch; the flag simply never gets set, so the loop only
+    // ever stops via --limit/--max-idle or a process kill.
+    &SIGTERM_RECEIVED
+}
+
+/// Progress reported as the continuous loop runs, so the caller (the real
+/// CLI entry point, or a test) owns all output — the same split
+/// `forge_supervisor::SupervisorEvent` uses for the same reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContinuousEvent {
+    NoReadyWork,
+    Waiting { secs: u64 },
+    Dispatching { id: String },
+    Progressed { id: String },
+    NoProgress { id: String, count: u32, max: u32, reason: String },
+    TransientFailure { id: String, attempt: u32, reason: String },
+    RetryScheduled { id: String, delay_secs: u64 },
+    Stalled { id: String, timeout_secs: u64 },
+    NeedsOperator { id: String, reason: String },
+    LimitReached { limit: u32 },
+    MaxIdleReached { max_idle: u32 },
+    ShuttingDown,
+}
+
+/// One eligible candidate: the primary pick from `select_next`, widened with
+/// `select_batch` when that primary is excluded by this run's own
+/// backoff/needs-operator bookkeeping — bookkeeping `select_next` itself
+/// knows nothing about, since it is local to this process.
+fn pick_candidate(
+    db: &Database,
+    caller: &str,
+    now: u64,
+    needs_operator: &HashMap<String, String>,
+    retry_state: &HashMap<String, RetryState>,
+) -> Option<String> {
+    let eligible = |id: &str| -> bool {
+        if needs_operator.contains_key(id) {
+            return false;
+        }
+        match retry_state.get(id) {
+            Some(state) => now >= state.retry_after,
+            None => true,
+        }
+    };
+    if let Some(id) = db.select_next(Some(caller), now) {
+        if eligible(&id) {
+            return Some(id);
+        }
+    }
+    // A small width: this is only reached to route around this run's own
+    // exclusions, not to replicate `select_batch`'s speculative-parallelism
+    // job (that stays `loop --parallel`'s).
+    db.select_batch(Some(caller), now, 8)
+        .into_iter()
+        .find(|id| eligible(id))
+}
+
+/// Drive `db_path`'s plan continuously: WAIT on no ready work instead of
+/// exiting, isolate one feature's failure from every other, and stop only on
+/// an explicit bound (`--limit`/`--max-idle`) or `shutdown` being set. See
+/// this module's doc comment for the state machine as a whole.
+fn run_continuous(
+    db: &mut Database,
+    db_path: &Path,
+    cfg: ContinuousConfig,
+    caller: &str,
+    shutdown: &std::sync::atomic::AtomicBool,
+    mut on_event: impl FnMut(&ContinuousEvent),
+) -> CommandOutcome {
+    if db.vendor_get(&cfg.vendor).is_none() {
+        println!("Vendor not found: {}. Run `workctl vendor list`.", cfg.vendor);
+        return CommandOutcome::refused();
+    }
+    if db.flow_get(&cfg.flow).is_none() {
+        println!("Flow not found: {}. Run `workctl flow list`.", cfg.flow);
+        return CommandOutcome::refused();
+    }
+    // Fail fast if the forge is not even configured to run at all — a
+    // condition no retry loop below can fix, unlike the transient failures
+    // that loop exists for (criterion 2/4 of `eng-plan-standalone`, applied
+    // the same way `run_loop` already applies it).
+    if let Err(outcome) = require_forge(
+        &cfg.forge,
+        "--forge",
+        &[
+            ForgeOp::EnsureWorktree,
+            ForgeOp::FindWorktree,
+            ForgeOp::SyncAll,
+            ForgeOp::MergeFeature,
+            ForgeOp::CleanupWorktrees,
+        ],
+    ) {
+        return outcome;
+    }
+
+    let pid_path = pid_file_path(db_path);
+    let own_pid = std::process::id();
+    write_pid_file(
+        &pid_path,
+        &SupervisorPids {
+            supervisor: own_pid,
+            supervisor_started: process_start_time(own_pid),
+            vendor: None,
+            vendor_started: None,
+        },
+    );
+
+    let dispatch_cfg = DispatchConfig::from_continuous(&cfg);
+    let mut retry_state: HashMap<String, RetryState> = HashMap::new();
+    let mut needs_operator: HashMap<String, String> = HashMap::new();
+    let mut no_progress: HashMap<String, u32> = HashMap::new();
+    let mut units_done: u32 = 0;
+    let mut idle_cycles: u32 = 0;
+    let mut trouble = CommandOutcome::ok();
+
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            on_event(&ContinuousEvent::ShuttingDown);
+            break;
+        }
+        if let Some(limit) = cfg.limit {
+            if units_done >= limit {
+                on_event(&ContinuousEvent::LimitReached { limit });
+                break;
+            }
+        }
+
+        // Reload so work another process added, or a claim it released,
+        // becomes visible without restarting this one (test 1's whole
+        // point). The in-memory retry/needs-operator bookkeeping above is
+        // this process's own and survives the reload untouched.
+        match Database::load(db_path) {
+            Ok(fresh) => *db = fresh,
+            Err(e) => {
+                eprintln!("[run] could not reload the plan: {}", e);
+                if !interruptible_sleep(std::time::Duration::from_secs(5), shutdown) {
+                    on_event(&ContinuousEvent::ShuttingDown);
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let now = now_secs();
+        let Some(feature_id) = pick_candidate(db, caller, now, &needs_operator, &retry_state) else {
+            on_event(&ContinuousEvent::NoReadyWork);
+            idle_cycles += 1;
+            if let Some(max_idle) = cfg.max_idle {
+                if idle_cycles >= max_idle {
+                    on_event(&ContinuousEvent::MaxIdleReached { max_idle });
+                    break;
+                }
+            }
+            on_event(&ContinuousEvent::Waiting {
+                secs: cfg.idle_timeout.as_secs(),
+            });
+            if !interruptible_sleep(cfg.idle_timeout, shutdown) {
+                on_event(&ContinuousEvent::ShuttingDown);
+                break;
+            }
+            continue;
+        };
+        idle_cycles = 0;
+        units_done += 1;
+
+        on_event(&ContinuousEvent::Dispatching {
+            id: feature_id.clone(),
+        });
+        let db_path_owned = db_path.to_path_buf();
+        let unit_cfg = dispatch_cfg.clone();
+        let unit_id = feature_id.clone();
+        let unit_caller = caller.to_string();
+        let result = run_with_timeout(cfg.work_timeout, shutdown, move || {
+            dispatch_one_unit(db_path_owned, unit_id, unit_cfg, unit_caller)
+        });
+
+        match result {
+            TimeoutOutcome::Interrupted => {
+                on_event(&ContinuousEvent::ShuttingDown);
+                break;
+            }
+            TimeoutOutcome::TimedOut => {
+                on_event(&ContinuousEvent::Stalled {
+                    id: feature_id.clone(),
+                    timeout_secs: cfg.work_timeout.as_secs(),
+                });
+                record_no_progress(
+                    &feature_id,
+                    "exceeded the per-unit-of-work timeout".to_string(),
+                    &mut no_progress,
+                    &mut needs_operator,
+                    cfg.max_stalls,
+                    &mut on_event,
+                );
+            }
+            TimeoutOutcome::Done(DispatchOutcome::TakenByAnother) => {
+                // Not a failure of this process — another caller's claim
+                // simply beat this one to it — so it must not count toward
+                // backoff or needs-operator. Left with no cooldown at all,
+                // though, the same feature would be reselected and reloaded
+                // every cycle for as long as the other caller holds it (up
+                // to a full claim lease), spinning tight rather than trying
+                // something else meanwhile — a short, fixed pause using the
+                // idle-recheck cadence is enough to make that a non-issue
+                // without inventing a second timing knob.
+                let state = retry_state.entry(feature_id.clone()).or_default();
+                state.retry_after = now_secs() + cfg.idle_timeout.as_secs().max(1);
+            }
+            TimeoutOutcome::Done(DispatchOutcome::Progressed) => {
+                retry_state.remove(&feature_id);
+                no_progress.remove(&feature_id);
+                on_event(&ContinuousEvent::Progressed {
+                    id: feature_id.clone(),
+                });
+            }
+            TimeoutOutcome::Done(DispatchOutcome::NoProgress(reason)) => {
+                record_no_progress(
+                    &feature_id,
+                    reason,
+                    &mut no_progress,
+                    &mut needs_operator,
+                    cfg.max_stalls,
+                    &mut on_event,
+                );
+            }
+            TimeoutOutcome::Done(DispatchOutcome::Transient(reason)) => {
+                let state = retry_state.entry(feature_id.clone()).or_default();
+                state.attempts += 1;
+                on_event(&ContinuousEvent::TransientFailure {
+                    id: feature_id.clone(),
+                    attempt: state.attempts,
+                    reason: reason.clone(),
+                });
+                if state.attempts > cfg.backoff.max_attempts {
+                    retry_state.remove(&feature_id);
+                    let msg = format!(
+                        "transient failure retried {} time(s) without succeeding: {}",
+                        cfg.backoff.max_attempts, reason
+                    );
+                    on_event(&ContinuousEvent::NeedsOperator {
+                        id: feature_id.clone(),
+                        reason: msg.clone(),
+                    });
+                    needs_operator.insert(feature_id.clone(), msg);
+                } else {
+                    let delay = cfg.backoff.delay_for(state.attempts);
+                    state.retry_after = now_secs() + delay.as_secs();
+                    on_event(&ContinuousEvent::RetryScheduled {
+                        id: feature_id.clone(),
+                        delay_secs: delay.as_secs(),
+                    });
+                }
+            }
+            TimeoutOutcome::Done(DispatchOutcome::Permanent(reason)) => {
+                retry_state.remove(&feature_id);
+                no_progress.remove(&feature_id);
+                on_event(&ContinuousEvent::NeedsOperator {
+                    id: feature_id.clone(),
+                    reason: reason.clone(),
+                });
+                needs_operator.insert(feature_id.clone(), reason);
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&pid_path);
+
+    if !needs_operator.is_empty() {
+        println!("\nFeatures needing an operator:");
+        for (id, reason) in &needs_operator {
+            println!("  {}: {}", id, reason);
+        }
+        trouble = trouble.then(CommandOutcome::failed());
+    }
+
+    trouble
+}
+
+/// Shared by the `NoProgress` and per-unit-timeout paths: both count against
+/// the same `max_stalls` budget before a feature becomes needs-operator,
+/// since from the loop's point of view a hang and a stall are the same
+/// event — this attempt did not move the feature forward.
+fn record_no_progress(
+    feature_id: &str,
+    reason: String,
+    no_progress: &mut HashMap<String, u32>,
+    needs_operator: &mut HashMap<String, String>,
+    max_stalls: u32,
+    on_event: &mut impl FnMut(&ContinuousEvent),
+) {
+    let count = no_progress.entry(feature_id.to_string()).or_insert(0);
+    *count += 1;
+    on_event(&ContinuousEvent::NoProgress {
+        id: feature_id.to_string(),
+        count: *count,
+        max: max_stalls,
+        reason: reason.clone(),
+    });
+    if max_stalls > 0 && *count >= max_stalls {
+        let msg = format!("no progress after {} attempt(s): {}", count, reason);
+        no_progress.remove(feature_id);
+        on_event(&ContinuousEvent::NeedsOperator {
+            id: feature_id.to_string(),
+            reason: msg.clone(),
+        });
+        needs_operator.insert(feature_id.to_string(), msg);
+    }
+}
+
+/// Render one `ContinuousEvent` the way `workctl run`'s real CLI prints it —
+/// split out from `run_continuous` so a test can drive the state machine
+/// with a `Vec`-collecting closure instead, the same event/print split
+/// `forge_supervisor::SupervisorEvent` used for the process-supervision
+/// design this module replaced.
+fn print_continuous_event(event: &ContinuousEvent) {
+    match event {
+        ContinuousEvent::NoReadyWork => println!("[run] no ready work"),
+        ContinuousEvent::Waiting { secs } => println!("[run] waiting {}s before rechecking", secs),
+        ContinuousEvent::Dispatching { id } => println!("[run] dispatching {}", id),
+        ContinuousEvent::Progressed { id } => println!("[run] {} progressed", id),
+        ContinuousEvent::NoProgress { id, count, max, reason } => {
+            println!("[run] {} made no progress ({}/{}): {}", id, count, max, reason)
+        }
+        ContinuousEvent::TransientFailure { id, attempt, reason } => {
+            println!("[run] {} transient failure (attempt {}): {}", id, attempt, reason)
+        }
+        ContinuousEvent::RetryScheduled { id, delay_secs } => {
+            println!("[run] {} retrying in {}s", id, delay_secs)
+        }
+        ContinuousEvent::Stalled { id, timeout_secs } => {
+            println!("[run] {} exceeded its {}s timeout — stalled, moving on", id, timeout_secs)
+        }
+        ContinuousEvent::NeedsOperator { id, reason } => {
+            println!("[run] {} needs an operator: {}", id, reason)
+        }
+        ContinuousEvent::LimitReached { limit } => {
+            println!("\n=== stopped: reached --limit {} ===", limit)
+        }
+        ContinuousEvent::MaxIdleReached { max_idle } => {
+            println!("\n=== stopped: reached --max-idle {} ===", max_idle)
+        }
+        ContinuousEvent::ShuttingDown => println!("[run] shutting down"),
+    }
+}

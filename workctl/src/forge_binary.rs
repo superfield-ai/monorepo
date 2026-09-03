@@ -43,9 +43,6 @@ enum ForgeOp {
     MergeFeature,
     /// `cleanup-worktrees` — remove the worktrees of features that are done.
     CleanupWorktrees,
-    /// `auto-loop` — the forge's own continuous loop, which `workctl run`
-    /// supervises as a child process rather than reimplementing.
-    AutoLoop,
 }
 
 impl ForgeOp {
@@ -57,7 +54,6 @@ impl ForgeOp {
             ForgeOp::SyncAll => "sync-all",
             ForgeOp::MergeFeature => "merge-feature",
             ForgeOp::CleanupWorktrees => "cleanup-worktrees",
-            ForgeOp::AutoLoop => "auto-loop",
         }
     }
 }
@@ -68,6 +64,14 @@ impl ForgeOp {
 /// exists so the answer to "what could workctl possibly shell out to
 /// forgectl for" is one array, checkable at a glance, rather than something
 /// a reader has to reconstruct by grepping `Command::new(forge`.
+///
+/// `auto-loop` used to be here: `workctl run` supervised it as a child
+/// process. `workctl-continuous-loop` replaced that with workctl's own
+/// in-process continuous loop (`continuous.rs`), so `workctl` no longer has
+/// any reason to invoke `forgectl auto-loop` at all — removed rather than
+/// left dead, since a registry that still claims a call workctl can no
+/// longer make is exactly the kind of drift this registry exists to
+/// prevent.
 #[cfg_attr(not(test), allow(dead_code))]
 const FORGE_OPS: &[ForgeOp] = &[
     ForgeOp::EnsureWorktree,
@@ -75,7 +79,6 @@ const FORGE_OPS: &[ForgeOp] = &[
     ForgeOp::SyncAll,
     ForgeOp::MergeFeature,
     ForgeOp::CleanupWorktrees,
-    ForgeOp::AutoLoop,
 ];
 
 /// Whether `forge` can actually be executed, without touching the plan.
