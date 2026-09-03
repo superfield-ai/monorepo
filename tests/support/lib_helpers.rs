@@ -400,6 +400,19 @@ pub fn every_gated_command() -> Vec<Commands> {
             completion: "all".into(),
             n_of_m: None,
         },
+        Commands::SetGroupName {
+            id: "g".into(),
+            name: "G2".into(),
+        },
+        Commands::SetGroupGoal {
+            id: "g".into(),
+            goal: "goal2".into(),
+        },
+        Commands::SetGroupCompletion {
+            id: "g".into(),
+            completion: "all".into(),
+            n_of_m: None,
+        },
         Commands::GroupAddFeature {
             group_id: "g".into(),
             feature_id: "a".into(),

@@ -472,6 +472,36 @@ pub enum Commands {
         #[arg(long)]
         n_of_m: Option<u32>,
     },
+    /// Update a group's display name in place, mirroring `set-problem`'s
+    /// shape for features: the id is checked, the name is replaced, nothing
+    /// else on the group — children, depends_on, parallel_groups, completion
+    /// — is touched.
+    SetGroupName {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
+    /// Update a group's goal text in place. Same shape as `set-group-name`,
+    /// for the field beside it — this is the fix for a goal that has gone
+    /// stale without disturbing the group's wiring.
+    SetGroupGoal {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        goal: String,
+    },
+    /// Update a group's completion rule in place: `--completion all|any`, or
+    /// `--n-of-m <N>` for "at least N children done" (overrides
+    /// `--completion`, same as `add-group`). Reuses `add-group`'s own
+    /// parsing and validation of these two flags rather than duplicating it,
+    /// so an unknown `--completion` value or `--n-of-m 0` is refused the
+    /// same way `add-group` refuses it.
+    SetGroupCompletion {
+        id: String,
+        #[arg(long, default_value = "all")]
+        completion: String,
+        #[arg(long)]
+        n_of_m: Option<u32>,
+    },
     GroupAddFeature {
         group_id: String,
         feature_id: String,
