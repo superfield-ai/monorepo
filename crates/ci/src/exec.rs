@@ -39,10 +39,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use forge_core::cache;
 use forge_core::container_capability::{self, CapabilityGrant, Granted};
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
-use forge_core::{FlowStep, StepConclusion, StepKind, StepOutcome};
+use forge_core::{CacheMount, FlowStep, StepConclusion, StepKind, StepOutcome};
 
 /// How much of a run step's captured output survives into its outcome.
 ///
@@ -678,6 +679,7 @@ impl StepExecutor for RunExecutor {
                 sandbox.as_ref(),
                 &[],
                 request.capability_grants,
+                request.cache_root,
             )
             .outcome())
     }
@@ -709,13 +711,15 @@ impl RunExecutor {
     /// [`run_full`](Self::run_full), plus extra environment variables set on
     /// the command — see [`run_commands_env`].
     ///
-    /// No capability grants reach a step through this signature — it exists
-    /// so the many callers (mostly tests) that predate `capabilities:` keep
-    /// compiling unchanged, which is safe precisely because none of them ever
-    /// sets `step.capabilities`: [`container_capability::resolve`] against an
-    /// empty request list always succeeds with nothing granted, so this is
-    /// [`Self::run_full_env_with_grants`] with an empty grant list, not a
-    /// second code path.
+    /// No capability grants and no cache root reach a step through this
+    /// signature — it exists so the many callers (mostly tests) that predate
+    /// `capabilities:`/`cache:` keep compiling unchanged, which is safe
+    /// precisely because none of them ever sets `step.capabilities`/
+    /// `step.cache`: [`container_capability::resolve`] against an empty
+    /// request list always succeeds with nothing granted, and
+    /// [`cache::prepare_mounts`] against an empty `cache:` list is never even
+    /// called, so this is [`Self::run_full_env_with_grants`] with an empty
+    /// grant list and no cache root, not a second code path.
     pub fn run_full_env(
         &self,
         step: &FlowStep,
@@ -723,11 +727,13 @@ impl RunExecutor {
         sandbox: Option<&SandboxConfig>,
         extra_env: &[(String, String)],
     ) -> RunOutput {
-        self.run_full_env_with_grants(step, dir, sandbox, extra_env, &[])
+        self.run_full_env_with_grants(step, dir, sandbox, extra_env, &[], None)
     }
 
     /// [`run_full_env`](Self::run_full_env), checking `step.capabilities`
-    /// against `capability_grants` before anything is spawned.
+    /// against `capability_grants` before anything is spawned, and — when
+    /// `cache_root` is given — restoring/saving `step.cache` as a bind mount
+    /// into the same container.
     ///
     /// This is the one place — for both `forgectl ci-exec` and workctl's flow
     /// engine, which both fall through to this function — that a step's
@@ -737,6 +743,14 @@ impl RunExecutor {
     /// reaches [`run_commands_env`] at all: no container is spawned, so
     /// `--network=none` (or whatever the harness would otherwise have set) is
     /// never even at risk of being bypassed by a command that ran anyway.
+    ///
+    /// `cache_root`, unlike `capability_grants`, is never a trust boundary —
+    /// see `forge_core::cache`'s module doc and
+    /// `docs/technical/universal-isolation.md`, "Per-step build caches": a
+    /// step declaring `cache:` is never refused over it, whether or not this
+    /// caller passed a `cache_root` at all. `None` (every caller before this
+    /// parameter existed) simply runs the step with no persistent cache,
+    /// exactly the same as an empty `step.cache`.
     pub fn run_full_env_with_grants(
         &self,
         step: &FlowStep,
@@ -744,6 +758,7 @@ impl RunExecutor {
         sandbox: Option<&SandboxConfig>,
         extra_env: &[(String, String)],
         capability_grants: &[CapabilityGrant],
+        cache_root: Option<&Path>,
     ) -> RunOutput {
         let granted =
             match container_capability::resolve(&step.id, &step.capabilities, capability_grants) {
@@ -785,13 +800,76 @@ impl RunExecutor {
                 step.capabilities.join(", ")
             ));
         }
-        run_commands_env(
-            &commands,
-            working_dir.as_deref().or(dir),
-            step_sandbox.as_ref(),
-            &env,
-        )
+        let run_dir = working_dir.as_deref().or(dir);
+        let (step_sandbox, cache_warning) =
+            apply_cache_mounts(step, step_sandbox, cache_root, run_dir);
+        let mut output = run_commands_env(&commands, run_dir, step_sandbox.as_ref(), &env);
+        if let Some(warning) = cache_warning {
+            append_warning(&mut output.stderr, &warning);
+        }
+        output
     }
+}
+
+/// [`RunExecutor::run_full_env_with_grants`]'s cache half: bind-mount
+/// `step.cache` into `sandbox`'s container, when there is a container to
+/// mount into and a `cache_root` to mount from.
+///
+/// Deliberately never refuses. A cache mount is always an optimisation
+/// layered onto a confinement decision this function did not make and does
+/// not revisit — unlike `apply_granted_capabilities`, which changes whether
+/// the container has network, this only ever adds bind mounts to a container
+/// that was already going to run. When there is nothing to mount into
+/// (`sandbox` is `None`, the same "no container" case the capability check
+/// above refuses on) or nowhere configured to mount from (`cache_root` is
+/// `None`, true for every caller that predates this parameter), the step
+/// still runs — without a persistent cache, exactly as though every declared
+/// mount had missed — and a warning is returned for the caller to surface,
+/// not to act on.
+fn apply_cache_mounts(
+    step: &FlowStep,
+    sandbox: Option<SandboxConfig>,
+    cache_root: Option<&Path>,
+    workdir: Option<&Path>,
+) -> (Option<SandboxConfig>, Option<String>) {
+    if step.cache.is_empty() {
+        return (sandbox, None);
+    }
+    match (sandbox, cache_root) {
+        (Some(mut cfg), Some(root)) => {
+            let effective_workdir = workdir.unwrap_or_else(|| Path::new("."));
+            let (mounts, warnings) =
+                cache::prepare_mounts(root, &step.id, &step.cache, effective_workdir);
+            cfg.docker_args.extend(mounts);
+            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+            (Some(cfg), warning)
+        }
+        (sandbox, _) => (
+            sandbox,
+            Some(format!(
+                "step '{}' declares cache: [{}] but has no confining container or no cache \
+                 directory configured for this run \u{2014} running without a persistent \
+                 cache, not refused: a cache is never load-bearing for correctness",
+                step.id,
+                step.cache
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        ),
+    }
+}
+
+/// Append a non-fatal note to a command's captured stderr — the same pattern
+/// `run_confined`'s retained-container cleanup failure already uses, so a
+/// cache that could not be prepared shows up next to the command's own
+/// output rather than only in a caller's log.
+fn append_warning(target: &mut String, warning: &str) {
+    if !target.is_empty() && !target.ends_with('\n') {
+        target.push('\n');
+    }
+    target.push_str(&format!("warning: {}\n", warning));
 }
 
 /// A step refused before anything was spawned — no commands run, so the cost
@@ -872,7 +950,15 @@ fn shell_quote(value: &str) -> String {
 /// `capability_grants` (`run_full_env_with_grants`) can actually grant —
 /// see `docs/technical/universal-isolation.md`'s "Per-step capability
 /// grants" section.
-pub fn ci_command_flow(command: &str, capabilities: &[String]) -> forge_flow::Flow {
+///
+/// `cache` desugars from `ci.cache` (`CiSection::cache`) the same way —
+/// empty for a project that has never set it, and never checked against
+/// anything an operator has to grant: see `forge_core::cache`'s module doc.
+pub fn ci_command_flow(
+    command: &str,
+    capabilities: &[String],
+    cache: &[CacheMount],
+) -> forge_flow::Flow {
     forge_flow::Flow {
         name: CI_COMMAND_FLOW_NAME.to_string(),
         steps: vec![forge_flow::FlowStep {
@@ -892,6 +978,7 @@ pub fn ci_command_flow(command: &str, capabilities: &[String]) -> forge_flow::Fl
             timeout_minutes: None,
             container: None,
             capabilities: capabilities.to_vec(),
+            cache: cache.to_vec(),
         }],
         vendor: None,
         triggers: Vec::new(),
@@ -899,8 +986,8 @@ pub fn ci_command_flow(command: &str, capabilities: &[String]) -> forge_flow::Fl
 }
 
 /// The single step of [`ci_command_flow`], as the engine's step type.
-pub fn ci_command_step(command: &str, capabilities: &[String]) -> FlowStep {
-    ci_command_flow(command, capabilities)
+pub fn ci_command_step(command: &str, capabilities: &[String], cache: &[CacheMount]) -> FlowStep {
+    ci_command_flow(command, capabilities, cache)
         .steps
         .into_iter()
         .next()
@@ -988,6 +1075,14 @@ pub struct CiExec<'a> {
     /// (`ci-exec`'s own CLI arm, `forgectl ci-worker`); empty for a caller
     /// that has none. See `forge_core::container_capability`.
     pub capability_grants: &'a [CapabilityGrant],
+    /// Where this node keeps persistent step caches — `<node_root>/cache` for
+    /// every real caller (`forgectl ci-exec`'s CLI arm, `forgectl ci-worker`),
+    /// the same `node_root` `log_root`/`work_root`/`slot_dir` are already
+    /// derived from. Required, unlike `capability_grants`: a cache is never a
+    /// trust boundary a caller might deliberately withhold, only a directory
+    /// a caller might not have anywhere useful to put — and every real caller
+    /// does. See `forge_core::cache`'s module doc.
+    pub cache_root: &'a Path,
     pub log_root: &'a Path,
     pub work_root: &'a Path,
     pub slot_dir: &'a Path,
@@ -1173,6 +1268,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         Some(&sandbox),
         &[],
         request.capability_grants,
+        Some(request.cache_root),
     );
     let ended = now_secs();
 

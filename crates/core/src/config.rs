@@ -324,6 +324,9 @@ pub struct CiSection {
     /// The `ci.command` twin of [`CiStep::capabilities`].
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The `ci.command` twin of [`CiStep::cache`]. See `crate::cache`.
+    #[serde(default)]
+    pub cache: Vec<crate::cache::CacheMount>,
     /// Named steps, for when one command is not enough. Nothing executes these yet.
     #[serde(default)]
     pub workflow: Vec<CiStep>,
@@ -415,6 +418,10 @@ pub struct CiStep {
     /// `GlobalConfig::capability_grants` entry on the node that runs it.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Caches this step wants restored/saved — never a capability request;
+    /// see `crate::cache` for why it is a separate mechanism.
+    #[serde(default)]
+    pub cache: Vec<crate::cache::CacheMount>,
 }
 
 /// The sandbox image, and only the image.
@@ -581,124 +588,11 @@ fn default_grep_horizon_days() -> u32 {
 }
 
 // --- Which keys belong to which layer ---
-
-/// The top-level keys `.forgectl.yaml` may hold.
-///
-/// Sorted, because it is printed in the unknown-key message and because both
-/// inventories are searched by `contains`.
-const PROJECT_KEYS: &[&str] = &[
-    "arbiter",
-    "ci",
-    "forge_protocol_version",
-    "format_version",
-    "peers",
-    "plan_path",
-    "sandbox",
-    "trunk",
-];
-
-/// The top-level keys the global config may hold.
-///
-/// `capability_grants` is deliberately absent from [`PROJECT_KEYS`]: it is
-/// the operator's allow-list for per-step container capability requests
-/// (`crate::container_capability`), and a project file naming it would be a
-/// committed file granting itself the very thing that mechanism exists to
-/// keep out of committed hands. `check_layer_keys` is what turns "absent from
-/// the other layer's inventory" into an actual refusal.
-const GLOBAL_KEYS: &[&str] = &[
-    "agent_name",
-    "capability_grants",
-    "cluster",
-    "credentials",
-    "format_version",
-    "logs",
-    "node",
-    "sandbox",
-    "state_dir",
-];
-
-/// The keys each *nested* mapping may hold, addressed by the dotted path a
-/// diagnostic prints.
-///
-/// The two inventories above cover the top level, which is where the layer
-/// split lives; these cover everything below it, which is where the typos
-/// live. `ci.workflow[]` is one element of the list under `ci.workflow`,
-/// spelled with the brackets so a reader is told which thing to go and look
-/// at. A mapping with no entry here — an element of `peers`, say — is not
-/// checked, because nothing is known about its keys.
-const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
-    (
-        "ci",
-        &[
-            "capabilities",
-            "command",
-            "cpu_headroom",
-            "disk_headroom",
-            "docker_args",
-            "env",
-            "image",
-            "max_concurrent",
-            "memory_headroom",
-            "pessimistic_cpu_millicores",
-            "pessimistic_disk_bytes",
-            "pessimistic_memory_bytes",
-            "require_test_evidence",
-            "required_checks",
-            "workflow",
-        ],
-    ),
-    ("ci.workflow[]", &["capabilities", "name", "run"]),
-    ("sandbox", &["image"]),
-];
-
-/// The same, for the global file.
-const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
-    ("capability_grants[]", &["capability", "step"]),
-    ("cluster", &["secret_env"]),
-    ("credentials", &["env"]),
-    (
-        "logs",
-        &[
-            "compress_beyond_horizon",
-            "grep_horizon_days",
-            "retention_days",
-        ],
-    ),
-    ("node", &["key_path", "label", "labels"]),
-    ("sandbox", &["image"]),
-];
-
-/// Which file a key came out of, for the two refusal messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Which {
-    Project,
-    Global,
-}
-
-impl Which {
-    /// The top-level inventory of this layer, and of the other one.
-    fn inventories(self) -> (&'static [&'static str], &'static [&'static str]) {
-        match self {
-            Which::Project => (PROJECT_KEYS, GLOBAL_KEYS),
-            Which::Global => (GLOBAL_KEYS, PROJECT_KEYS),
-        }
-    }
-
-    fn sections(self) -> &'static [(&'static str, &'static [&'static str])] {
-        match self {
-            Which::Project => PROJECT_SECTIONS,
-            Which::Global => GLOBAL_SECTIONS,
-        }
-    }
-
-    /// How this layer names itself in the unknown-key message.
-    fn word(self) -> &'static str {
-        match self {
-            Which::Project => "project",
-            Which::Global => "global",
-        }
-    }
-}
+//
+// The inventories and the `Which` enum live in `crate::config_keys` — a pure
+// data-and-enum extraction with no behaviour moved, made purely to stay under
+// this workspace's per-file navigation ceiling (`tests/source_layout.rs`).
+use crate::config_keys::Which;
 
 // --- Reading a file ---
 
@@ -760,6 +654,8 @@ impl ProjectConfig {
                 ));
             }
             container_capability::validate_names(&step.capabilities, file, Some(&step.name))?;
+            crate::cache::validate_mounts(&step.cache)
+                .map_err(|why| format!("{} ci.workflow step '{}': {}", file, step.name, why))?;
         }
         if !self.ci.command.is_empty() && !self.ci.workflow.is_empty() {
             return Err(format!(
@@ -772,6 +668,8 @@ impl ProjectConfig {
             ));
         }
         container_capability::validate_names(&self.ci.capabilities, file, None)?;
+        crate::cache::validate_mounts(&self.ci.cache)
+            .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
             let declared_in_workflow = self.ci.workflow.iter().any(|step| &step.name == check);
             // `"ci"` is satisfiable without any `ci.workflow` step: it is the
@@ -1303,6 +1201,8 @@ pub struct Config {
     pub trunk: Resolved<String>,
     pub ci_command: Resolved<String>,
     pub ci_capabilities: Resolved<Vec<String>>,
+    /// See [`CiSection::cache`].
+    pub ci_cache: Resolved<Vec<crate::cache::CacheMount>>,
     pub ci_workflow: Resolved<Vec<CiStep>>,
     pub required_checks: Resolved<Vec<String>>,
     /// Image `run-ci`/`ci-exec` confine the CI command in. Empty means "fall
@@ -1381,6 +1281,7 @@ impl Default for Config {
             trunk: Resolved::default_of("main".to_string()),
             ci_command: Resolved::default_of(String::new()),
             ci_capabilities: Resolved::default_of(Vec::new()),
+            ci_cache: Resolved::default_of(Vec::new()),
             ci_workflow: Resolved::default_of(Vec::new()),
             required_checks: Resolved::default_of(Vec::new()),
             ci_image: Resolved::default_of(String::new()),
@@ -1721,6 +1622,7 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
         &project.ci.capabilities,
         Layer::Project,
     );
+    set_list(&mut config.ci_cache, &project.ci.cache, Layer::Project);
     set_list(
         &mut config.ci_workflow,
         &project.ci.workflow,

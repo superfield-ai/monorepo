@@ -950,6 +950,7 @@ pub struct CiWorkerArgs {
     log_root: Option<PathBuf>,
     work_root: Option<PathBuf>,
     slot_dir: Option<PathBuf>,
+    cache_root: Option<PathBuf>,
     json: bool,
 }
 
@@ -998,6 +999,10 @@ fn run_ci_worker(
         .slot_dir
         .clone()
         .unwrap_or_else(|| node_root.join("slots"));
+    let cache_root = args
+        .cache_root
+        .clone()
+        .unwrap_or_else(|| node_root.join("cache"));
 
     let headroom = forge_ci::capacity::headroom_from_config(config);
     let pessimistic = forge_ci::capacity::pessimistic_from_config(config);
@@ -1009,6 +1014,7 @@ fn run_ci_worker(
         peers: &peers,
         labels: &labels,
         capability_grants: &config.capability_grants.value,
+        cache_root: &cache_root,
         slots: args.slots,
         slot_dir: &slot_dir,
         work_root: &work_root,
@@ -1278,6 +1284,7 @@ pub struct CiExecArgs {
     pub log_root: Option<PathBuf>,
     pub work_root: Option<PathBuf>,
     pub slot_dir: Option<PathBuf>,
+    pub cache_root: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -1351,6 +1358,10 @@ fn run_ci_exec(
         .slot_dir
         .clone()
         .unwrap_or_else(|| node_root.join("slots"));
+    let cache_root = args
+        .cache_root
+        .clone()
+        .unwrap_or_else(|| node_root.join("cache"));
 
     let request = forge_ci::exec::CiExec {
         repo: &repo,
@@ -1360,6 +1371,7 @@ fn run_ci_exec(
         step: &parsed.step,
         image: args.image.as_deref(),
         capability_grants: &config.capability_grants.value,
+        cache_root: &cache_root,
         log_root: &log_root,
         work_root: &work_root,
         slot_dir: &slot_dir,

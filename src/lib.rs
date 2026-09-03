@@ -587,6 +587,14 @@ pub enum Commands {
         /// directory. Two callers sharing a node must share this.
         #[arg(long)]
         slot_dir: Option<PathBuf>,
+        /// Where this node keeps persistent step caches (`cache:`/
+        /// `ci.cache`), restored before a step runs and saved as it runs —
+        /// see `forge_core::cache`'s module doc and
+        /// `docs/technical/universal-isolation.md`, "Per-step build caches".
+        /// Defaults to this node's scratch directory, alongside `--work-root`
+        /// and `--slot-dir`.
+        #[arg(long)]
+        cache_root: Option<PathBuf>,
         /// Emit the report as JSON, for consumption rather than reading.
         #[arg(long)]
         json: bool,
@@ -692,6 +700,12 @@ pub enum Commands {
         /// each believing it owns the whole of it.
         #[arg(long)]
         slot_dir: Option<PathBuf>,
+        /// Where this node keeps persistent step caches — the same default
+        /// (and the same directory) `ci-exec --cache-root` uses, so a queued
+        /// job's cache survives whether it lands on the worker loop or a
+        /// manual `ci-exec` on this node.
+        #[arg(long)]
+        cache_root: Option<PathBuf>,
         /// Emit the report as JSON.
         #[arg(long)]
         json: bool,
