@@ -196,7 +196,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ..Default::default()
     };
     let cost_workflow_hash = forge_ci::exec::cost_workflow_hash(
-        &forge_ci::exec::ci_command_step(&ci_command, db.ci_capabilities()),
+        &forge_ci::exec::ci_command_step(&ci_command, db.ci_capabilities(), db.ci_cache()),
         db.ci_env_names(),
         db.ci_docker_args(),
     )?;
@@ -205,6 +205,14 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let cfg = db.config().clone();
     let node_root = forge_ci::log::node_root(&cfg);
     let slot_dir = node_root.join("slots");
+    // Persistent build/dependency caches (`ci.cache`) — see
+    // `forge_core::cache`'s module doc and
+    // `docs/technical/universal-isolation.md`, "Per-step build caches".
+    // Alongside `slot_dir`/`disk_dir` under this same per-repository
+    // `node_root`, so a cache survives across `run-ci`/`sync-all`
+    // invocations the same way this node's CI logs and slot files already
+    // do.
+    let cache_root = node_root.join("cache");
     let disk_dir = node_root.join("capacity").join("disk");
     let raw = forge_ci::capacity::observe_raw(&cfg.state_dir.value, &node_root);
     let usable =
@@ -304,6 +312,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let capabilities = db.ci_capabilities().to_vec();
     let capability_grants = db.config().capability_grants.value.clone();
+    let cache = db.ci_cache().to_vec();
     let ci = match &worktree {
         Some(dir) => {
             let sandbox = with_override(sandbox.clone(), Some(dir.as_str()));
@@ -313,6 +322,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 Some(&sandbox),
                 &capabilities,
                 &capability_grants,
+                &cache,
+                Some(&cache_root),
             )
         }
         None => {
@@ -326,6 +337,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 Some(&sandbox),
                 &capabilities,
                 &capability_grants,
+                &cache,
+                Some(&cache_root),
             );
             let _ = forge_git::git_checkout(&trunk);
             ci

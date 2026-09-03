@@ -104,6 +104,15 @@ impl Database {
         &self.config.ci_capabilities.value
     }
 
+    /// Named build/dependency caches the desugared `ci.command` step wants
+    /// restored/saved (`ci.cache`); empty by default, which is what keeps a
+    /// project that has not opted in running with no persistent cache,
+    /// unchanged — see [`crate::config::CiSection::cache`] and
+    /// `crate::cache`'s module doc.
+    pub fn ci_cache(&self) -> &[crate::cache::CacheMount] {
+        &self.config.ci_cache.value
+    }
+
     pub fn add_feature(&mut self, feature: Feature) {
         self.features.insert(feature.id.clone(), feature);
     }

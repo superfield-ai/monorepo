@@ -282,3 +282,203 @@ own `Cargo.lock`, through this same `run_ci` path: ungranted, it failed with
 `Could not resolve host: index.crates.io` — the exact error this repository's
 gate has been hitting; granted, `cargo` updated the crates.io index and
 downloaded the workspace's dependencies.
+
+## Per-step build caches
+
+**Status: adopted 2026-09, implemented by `ci-build-cache-capability`.** The
+network capability above answers "how does a step reach the network at all,"
+but the actual gate this repository has been failing on —
+`cargo fetch --locked` inside a `--network=none` container — has a cheaper
+answer than granting network to every run: don't fetch every run. Baking the
+fetch into the CI image was tried first (`ci-image-primes-cargo-cache`,
+wontfix'd) and failed for a structural reason, not an incidental one: a
+`docker build` step run after `COPY . .` is invalidated by that same `COPY`
+on every commit, so a `RUN cargo fetch --locked` placed after it re-fetches,
+over the network, on every single build — which is either not cached at all,
+or (the state the wontfix left `ci/Dockerfile` in) quietly never actually
+runs. Nothing about confinement was wrong; the cache just lived in the wrong
+place; a container's own filesystem is exactly as ephemeral as the container.
+
+### Research: three prior-art models, and which one fits
+
+- **GitHub Actions' `actions/cache`.** A key, one or more paths, and an
+  explicit restore-then-run-then-upload lifecycle against a remote blob
+  store — necessary on Actions because a hosted runner is a fresh VM with no
+  disk continuity between runs, so "persist across runs" can only mean
+  "persist somewhere off the runner." That precondition does not hold here:
+  `forgectl`'s CI containers are ephemeral, but the *node* that starts them
+  is not — the same host disk is there on the next run. A remote store would
+  be solving a problem this architecture does not have, at the cost of the
+  one thing every other mechanism in `docs/architecture.md`'s confinement
+  table protects: a network egress path out of a container that is supposed
+  to have none.
+- **sccache.** A compiler-wrapper that intercepts individual compilation
+  units and caches their objects, locally or against a remote store of its
+  own. It solves a real problem (finer-grained reuse than a whole-directory
+  cache), but it is a second cache mechanism with its own protocol, and nothing
+  about the confined-container problem needs that granularity: what is
+  missing is any persistence at all, not the sub-command-level reuse sccache
+  adds on top of persistence that already exists. Out of scope for the same
+  reason a docker-args escape hatch was already the documented answer for an
+  operator who wants exactly this (`CiSection::docker_args`'s own doc
+  comment, predating this feature: "this is the escape hatch a cache mount
+  needs").
+- **BuildKit's `--mount=type=cache`.** A named, host-persisted directory
+  bind-mounted into a build step for its duration and left exactly as the
+  step's own writes leave it — no restore/upload round trip, because the
+  "store" is already local disk BuildKit's daemon has full-time access to.
+  This is the shape that actually matches `forge-sandbox`: `docker_argv`
+  already bind-mounts the one thing a confined container needs (the
+  worktree) straight off host disk, at a path the harness computes; a cache
+  mount is the same mechanism, one more bind mount, computed the same way.
+
+**Decision: BuildKit's model, implemented as more of what `forge-sandbox`
+already does.** A cache is a host directory this node's own `ci-exec`/
+`ci-worker`/`run-ci` maintains under its own state dir (`<node_root>/cache`,
+alongside the `logs`/`slots` directories `forge_ci::log::node_root` already
+names), bind-mounted read-write into the step's container at a path the step
+declares. Nothing fetches or pushes anything: the mount *is* the persistence,
+so "restored before the step runs" and "saved after it runs" are the same
+fact — the container's own writes — rather than two operations that could
+disagree. No new network path exists anywhere in this design; the phrase
+"populate the cache" always means "an earlier confined container's bind
+mount had this directory, and wrote to it," never a fetch this mechanism
+performs on the step's behalf.
+
+### The mechanism
+
+`crate::cache::CacheMount` (`crates/core/src/cache.rs`) is the declaration:
+a `name` (disambiguates two caches on one step), an optional `key` template,
+and the container-side `paths` to persist. It is a field on `FlowStep`
+(`crates/core/src/types.rs`, `crates/flow/src/types.rs`) and on `CiStep`/
+`CiSection` (`crates/core/src/config.rs`, as `cache:`/`ci.cache`) — the same
+two surfaces `capabilities:`/`ci.capabilities` already reach, following
+`ci-command-network-grant`'s own lesson that a mechanism which only reaches
+`ci.workflow` and not the plain `ci.command` almost every real project
+(including this one) actually configures has not really reached CI at all.
+
+`key` resolution (`cache::resolve_key`) recognises exactly one Actions
+expression idiom, `${{ hashFiles('path', …) }}` — a deliberate, narrow scope
+cut in the same spirit as `flow-ci-container-capabilities` landing one fully
+wired capability rather than three half-wired ones: enough to key a cache on
+`Cargo.lock`'s content, not a general expression evaluator or a glob engine.
+A `key` with no `hashFiles()` token at all is not an error; leaving `key`
+unset entirely gives a mount BuildKit's own unconditional "one persistent
+directory, no invalidation" behaviour, so both prior-art shapes — an
+`actions/cache`-style keyed cache and a `--mount=type=cache`-style bare one —
+are the same field with or without one optional token.
+
+`cache::prepare_mounts`, called from the one place `flow-ci-container-capabilities`
+already established as "where a step's declared request becomes something
+its container gets" (`forge_ci::exec::RunExecutor::run_full_env_with_grants`),
+turns a step's `cache:` into `-v <host-dir>:<container-path>` entries appended
+to that step's own `SandboxConfig.docker_args` — the same escape hatch that
+doc comment already named, now populated by the harness instead of by hand.
+The host-side directory is entirely computed by `cache::host_dir` from the
+node's cache root, the step id, the mount's `name`, and the *resolved* key —
+never from anything else the step declares. That is criterion 3's mechanism,
+stated precisely: a step can choose where in its own container the data
+lands, and it can influence which host directory that is (by changing its
+`key`), but it can never choose the host path itself, so a cache declaration
+grants nothing beyond what a bind mount of a harness-owned, empty-by-default
+directory always grants — no more reach into the host than the worktree bind
+mount every confined step already gets.
+
+### A key miss is cold, not a refusal
+
+`prepare_mounts` never returns an `Err`. A resolved key that has never been
+seen names a host directory that does not exist yet; `std::fs::create_dir_all`
+makes it, empty, and the step's container mounts an empty directory — cold,
+exactly as a first run would be, never a stale one, because a *different*
+key is structurally a *different* directory rather than an overwrite of the
+old one. A host directory that cannot be created at all (a read-only cache
+root, a full disk) is not fatal either: that one mount is skipped and a
+warning is appended to the step's own stderr, the same non-fatal pattern
+`run_confined`'s retained-container cleanup failure already uses — the step
+still runs, exactly as though its cache were cold, because nothing about a
+caching problem is allowed to be the reason a CI step fails. Proven at both
+the unit level (`crates/core/src/cache.rs`'s own tests) and end to end,
+through real Docker, in `crates/ci/src/exec_tests.rs`'s
+`changing_the_cache_key_is_a_cold_miss_not_stale_reuse_and_the_old_key_survives`.
+
+### Relationship to `flow-ci-container-capabilities`: a separate mechanism, not one more capability
+
+**Decided: cache access is not a `ContainerCapability`, and does not go
+through `container_capability::resolve` or an operator's `capability_grants`
+at all.** Two reasons, one architectural and one that turned out to be load-
+bearing for criterion 5 specifically:
+
+- **The capability model exists for a different kind of crossing.** Every
+  member of `ContainerCapability` (today, just `network`) is something that
+  hands a step reach *outside* what the harness would otherwise confine it
+  to — the network, and (per that module's own doc comment) a future
+  `docker_args`/image/resource-limit escalation. A cache mount crosses
+  nothing: the host directory it bind-mounts is one this node's own harness
+  created, is scoped to be unreachable by any other step/name/key
+  combination, and starts empty. It is the same *kind* of grant the worktree
+  bind mount already is — the harness handing a confined container a
+  resource it manages — not a widening of the container's reach into
+  anything the operator would need to separately authorize the way network
+  egress or an image override needs authorizing.
+- **The two models' failure semantics are actually incompatible, not just
+  differently flavoured.** `container_capability::resolve` is deliberately
+  all-or-nothing-and-loud: an ungranted request refuses the step outright,
+  named, before anything spawns — because a silent fallback to
+  confined-as-usual is exactly the failure mode that model exists to rule
+  out (see "Per-step capability grants" above). Criterion 5 asks for the
+  opposite of that for a cache: a miss must degrade to a clean cold run, not
+  fail the step. Bolting cache onto the capability model would force a
+  choice between the two mechanisms actively contradicting themselves,
+  either by giving cache a refusal a whole different acceptance criterion
+  forbids, or by giving a capability request a silent no-op the *other*
+  criterion (`flow-ci-container-capabilities`'s own "no silent fallback")
+  forbids. Keeping them separate is what lets each mechanism keep its own,
+  correct failure rule.
+
+One consequence of this is worth stating rather than discovering later:
+because a cache mount needs no operator grant, `cache:` is available to any
+project the moment it upgrades — there is no `capability_grants:`-shaped
+opt-in gate on it the way `network` has one. That is a deliberate reading of
+the trust boundary above, not an oversight: nothing a cache declaration can
+do reaches further than the harness-owned, per-step-scoped directory it was
+always going to bind-mount, so there is nothing here for a node operator to
+withhold. What *is* worth an operator's attention, and is recorded here
+rather than left implicit, is the property this design does not claim: a
+cache directory is not thrown away between runs the way a worktree is, so
+(unlike the network capability's already-solved cross-run persistence
+problem) a compromised dependency could in principle plant something in a
+cache directory for a later run of the same step to pick up. Nothing in this
+feature defends against that specifically — it is the same "not a security
+boundary against a determined co-resident agent" caveat
+`capability-grant-redesign`'s own handoff already states for a different
+mechanism, restated here because it applies for the same underlying reason:
+this system's confinement is about what a step can reach outward, not about
+treating one run's own untrusted output as trusted input to the next.
+
+### Proof
+
+`crates/ci/src/exec_tests.rs`'s
+`a_confined_step_reads_what_an_earlier_networked_run_of_it_cached` is the
+literal acceptance-criterion-1 scenario, against real Docker: a step granted
+`network` fetches a real file from `index.crates.io` into a declared cache
+path, and a *second*, fully confined run of the same step id — no
+capabilities declared, `--network=none` — reads that file back and succeeds.
+Delete the mount logic and this fails exactly the way this repository's own
+`cargo fetch --locked` gate has been failing: an empty, freshly-mounted
+`/cache` inside a container with no route to repopulate it. The same file's
+`changing_the_cache_key_is_a_cold_miss_not_stale_reuse_and_the_old_key_survives`
+covers test-plan item 2, and `a_declared_cache_with_no_container_at_all_still_runs_the_step`
+is the negative proof for the "separate mechanism" decision above — the one
+case that refuses under `capabilities:` (`a_declared_capability_with_no_container_at_all_is_refused`)
+does not refuse under `cache:`. `crates/workflow/src/tests/sync.rs`'s
+`ci_cache_reaches_the_desugared_ci_command_and_survives_a_confined_run` is
+the same populate/read-back proof again, but through `forge_workflow::run_ci`
+itself — the actual function `forgectl run-ci`/`sync-all` call — rather than
+the lower-level `ci_exec`, closing the same `ci.command`-vs-`ci.workflow` gap
+`ci-command-network-grant` closed for the network capability.
+
+`ci/Dockerfile`'s `COPY . .`/cache-buster block — the code this whole
+feature exists instead of relying on — is removed as part of this feature:
+it never actually primed a cargo cache (no `cargo fetch` has run there since
+`3c4ba44`), and keeping it around read as a second, competing answer to the
+same question this document now answers once.

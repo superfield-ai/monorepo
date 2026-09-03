@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 // redeclared here. A second copy of an enum is how this crate ended up with a
 // second copy of the condition evaluator, and that cost a precedence bug that
 // survived in both — see `crate::conditions`.
-pub use forge_core::{FlowTrigger, StepConclusion, StepKind, StepOutcome, StepStatus};
+pub use forge_core::{CacheMount, FlowTrigger, StepConclusion, StepKind, StepOutcome, StepStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
@@ -63,6 +63,13 @@ pub struct FlowStep {
     /// [`forge_core::FlowStep::capabilities`].
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// `cache:` — same field, same meaning, as
+    /// [`forge_core::FlowStep::cache`]. The type itself is
+    /// [`forge_core::CacheMount`], re-exported above, rather than a second
+    /// copy of the struct — the same reasoning `FlowTrigger`/`StepOutcome`
+    /// already follow in this re-export.
+    #[serde(default)]
+    pub cache: Vec<CacheMount>,
 }
 
 impl FlowStep {
@@ -142,6 +149,7 @@ impl From<FlowStep> for forge_core::FlowStep {
             timeout_minutes: step.timeout_minutes,
             container: step.container,
             capabilities: step.capabilities,
+            cache: step.cache,
         }
     }
 }
