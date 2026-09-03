@@ -75,14 +75,14 @@ If Claude Code (or another agent harness) is already how work gets organized, fo
 
 ### workctl standalone — a flow/vendor harness with no forge involved
 
-workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-supervisor`, `forge-agent`, and — since `run:` steps landed — `forge-ci`, for the one type `forge_ci::exec::RunExecutor` and nothing else (see [Dependency direction](#workspace)) — never the `forgectl` crate — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
+workctl can run with no `forgectl` binary on the machine at all. At the Cargo level `workctl` links `forge-core`, `forge-flow`, `forge-agent`, and — since `run:` steps landed — `forge-ci`, for the one type `forge_ci::exec::RunExecutor` and nothing else (see [Dependency direction](#workspace)) — never the `forgectl` crate, and no longer `forge-supervisor` either (`workctl-continuous-loop` moved `run`'s supervision in-process, see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) — and confines its DB use to the `vendors`, `flows`, and `flow_executions` tables. A missing `--db` file just loads as an empty `Database`, so there's nothing to run first to bootstrap one.
 
 What this gets you without forgectl:
 
 - **Flow and vendor management is untouched.** `workctl flow register/list/show/versions/approve/rollback`, `workctl flow start/advance/auto`, `workctl vendor add/list`, `workctl sandbox`, and `workctl supervisor status`/`stop` never reference the forge — they only read/write the tables above (`supervisor stop` shells out to `kill`, not to `forgectl`).
 - **`workctl work --feature <id> --no-worktree`** (an explicit `--feature`, `--no-worktree`, and no `--sync`) skips `Database::select_next()` and every forge shell-out — it just needs *some* feature record already sitting in the shared DB. Nothing requires that record to have been put there by `forgectl`; anything that writes a valid `forge_core::Database` file works. `workctl/tests/standalone.rs` runs exactly this list — including a `forgectl`-requiring shape alongside it — with `forgectl` unreachable, so the claim is checked rather than aspirational.
 
-What you give up by staying standalone: DAG-based work selection (`select_next()`, used when `--feature` is omitted), worktree isolation (`--worktree`, on by default for `work`), git/CI-derived readiness (`--sync`, and `loop`'s always-on per-round sync), merge gating (`--merge`), and the supervised auto-loop (`workctl run`, which exists only to run `forgectl auto-loop`) — all of them forge features, described under [forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness) above and in [Coupling, precisely](#coupling-precisely) below, which also covers what happens when one of these is asked for and no forge can be found: a loud, immediate refusal rather than a crash partway through. Own that yourself, or reach for the next mode.
+What you give up by staying standalone: DAG-based work selection (`select_next()`, used when `--feature` is omitted), worktree isolation (`--worktree`, on by default for `work`), git/CI-derived readiness (`--sync`, and `loop`'s/`run`'s always-on per-round sync), merge gating (`--merge`), and `workctl run` outright — like `loop`, it always needs a real forge (its round-end sync runs unconditionally on anything it works, the same reasoning `loop` documents in [Coupling, precisely](#coupling-precisely)) and refuses immediately, before its first reload, if `--forge` cannot be run. All of this is described under [forgectl standalone](#forgectl-standalone--home-base-is-an-existing-harness) above and in [Coupling, precisely](#coupling-precisely) below, which also covers what happens when one of these is asked for and no forge can be found: a loud, immediate refusal rather than a crash partway through. Own that yourself, or reach for the next mode.
 
 ### workctl + forgectl together — a headless supervisor closing the whole loop
 
@@ -100,11 +100,11 @@ Adopting this combined mode is a different integration shape than either standal
 The earlier table still holds: standalone forgectl treats the forge as a library/CLI that any harness — including a human typing into a shell — can call into, and standalone workctl treats the flow/vendor layer as usable with no notion of a forge at all. Put together, the coupling between them is intentionally thin and comes in two distinct forms, neither of which is a compiled dependency:
 
 - **Library-level**: both binaries link `forge-core` for the DB format, and both now link `forge-ci`. The harness links it for exactly one type — `RunExecutor`, which runs a `run:` step's commands (`grep -rn forge_ci workctl/src` is one line) — because the step engine is shared and reimplementing `run:` in the harness would be a second opinion about which kinds exist. Two consequences worth stating plainly: `workctl` reaches `forge-git` transitively through it, since spawning a command *is* `forge_git::run_in("sh", …)`; and it still names no `forge-git`, no `forge-workflow` and no `forgectl` dependency of its own, so it derives no readiness and no verdict. It's coupled to the shared, inference-agnostic data model plus that one deterministic executor — not to the forge binary, and not to anything that decides what is true.
-- **Process-level, and entirely opt-in**: `workctl work`/`loop`/`run` shell out to a binary named by `--forge` (`work`/`loop`; default `"forgectl"`) or `--vendor`/`--forge` (`run` — the same flag, aliased, so the two commands don't make an operator learn two names for one question) for six things, named once as the `ForgeOp` registry in `workctl/src/forge_binary.rs`: `ensure-worktree`/`find-worktree` and `cleanup-worktrees` behind `--worktree`/`--merge`, `sync-all` behind `--sync` (and, for `loop`, always — see below), `merge-feature` behind `--merge`, and `auto-loop` for `run`, which exists to supervise it. Plus `select_next()` reading forge-populated `features`/`groups` when `--feature` is omitted. Swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking.
+- **Process-level, and entirely opt-in**: `workctl work`/`loop`/`run` shell out to a binary named by `--forge` (default `"forgectl"` for all three, since `workctl-continuous-loop` retired `run`'s old `--vendor`/`--forge` alias along with the child process it used to name) for five things, named once as the `ForgeOp` registry in `workctl/src/forge_binary.rs`: `ensure-worktree`/`find-worktree` and `cleanup-worktrees` behind `--worktree`/`--merge`, `sync-all` behind `--sync` (and, for `loop`/`run`, always — see below), and `merge-feature` behind `--merge`. Plus `select_next()`/`select_batch()` reading forge-populated `features`/`groups` when `--feature` is omitted. Swapping `--forge` to point at anything that implements the same handful of subcommands works exactly as well, which is the point of shelling out instead of linking. `run` no longer shells out to `forgectl auto-loop` at all — see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run).
 
-  **Which commands need it, and which never do.** `workctl vendor *`, `workctl flow *`, `workctl sandbox *`, and `workctl supervisor status`/`stop` never touch a forge binary at all — they only read/write the `vendors`/`flows`/`flow_executions` tables (`supervisor stop` shells out to `kill`, not `forgectl`). `workctl work --feature <id> --no-worktree` with no `--sync` is the same: an explicit `--feature` skips `select_next()`, and neither flag being set means neither `ensure-worktree` nor `sync-all` ever runs. Every other shape of `work`, and `loop` and `run` outright, do need a real forge: `work`'s default is worktree mode, `loop`'s round-end `sync-all` runs on anything it works regardless of `--worktree`/`--merge`, and `run` exists solely to supervise `forgectl auto-loop`.
+  **Which commands need it, and which never do.** `workctl vendor *`, `workctl flow *`, `workctl sandbox *`, and `workctl supervisor status`/`stop` never touch a forge binary at all — they only read/write the `vendors`/`flows`/`flow_executions` tables (`supervisor stop` shells out to `kill`, not `forgectl`). `workctl work --feature <id> --no-worktree` with no `--sync` is the same: an explicit `--feature` skips `select_next()`, and neither flag being set means neither `ensure-worktree` nor `sync-all` ever runs. Every other shape of `work`, and `loop` and `run` outright, do need a real forge: `work`'s default is worktree mode, and `loop`'s/`run`'s round-end `sync-all` runs on anything either works regardless of `--worktree`/`--merge`.
 
-  **The preflight, and what it buys.** Every command above that *might* shell out resolves `--forge` exactly once, via `require_forge` — spawns `<forge> --version` (cheap and side-effect-free: clap's `--version` handling returns before any subcommand runs) — before `work`/`loop` take their first claim and before `run` spawns anything. A binary that can't be spawned is `EXIT_REFUSED` (6), with a message naming the binary, the flag, and which operations needed it — not the bare "No such file or directory" a `Command::new(forge)...output()` deep inside a run used to surface after a claim had already landed on disk. The two `ensure-worktree` call sites that can still fail *after* that check — a real race, or a forgectl that refuses on its own terms (a dirty trunk, say) — release the claim they were taken under (`release_claim_and_save`) rather than leaving it to sit for a full lease (`ClaimState::lease_secs`, four hours); once an agent has actually started, nothing un-claims automatically, since the worktree may hold a real, if incomplete, attempt. None of this makes `workctl` standalone in the sense of reimplementing what `forgectl` does — no `forge-git` dependency was added, and worktree/merge/sync logic stays exactly where it was — it only makes the boundary an honest, loud refusal instead of a crash that also happens to have already staked a claim.
+  **The preflight, and what it buys.** Every command above that *might* shell out resolves `--forge` exactly once, via `require_forge` — spawns `<forge> --version` (cheap and side-effect-free: clap's `--version` handling returns before any subcommand runs) — before `work`/`loop` take their first claim and before `run` reloads the plan for its first cycle. A binary that can't be spawned is `EXIT_REFUSED` (6), with a message naming the binary, the flag, and which operations needed it — not the bare "No such file or directory" a `Command::new(forge)...output()` deep inside a run used to surface after a claim had already landed on disk. The two `ensure-worktree` call sites that can still fail *after* that check — a real race, or a forgectl that refuses on its own terms (a dirty trunk, say) — release the claim they were taken under (`release_claim_and_save`) rather than leaving it to sit for a full lease (`ClaimState::lease_secs`, four hours); once an agent has actually started, nothing un-claims automatically, since the worktree may hold a real, if incomplete, attempt. `run`'s own dispatch loop (`dispatch_one_unit`) re-probes `--forge` on every cycle past that initial check too — a forge that stops answering mid-run is a transient failure it retries with backoff, not a crash — see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run). None of this makes `workctl` standalone in the sense of reimplementing what `forgectl` does — no `forge-git` dependency was added, and worktree/merge/sync logic stays exactly where it was — it only makes the boundary an honest, loud refusal instead of a crash that also happens to have already staked a claim.
 
 ## Workspace
 
@@ -117,14 +117,14 @@ The codebase is a Cargo workspace (root `[workspace]` with `members = ["crates/*
 | `forge-ci` | `crates/ci` | CI suite, review checks — shells out to user command |
 | `forge-workflow` | `crates/workflow` | Orchestration: syncs feature state from git + CI into DB |
 | `forge-flow` | `crates/flow` | YAML flow definitions, step execution (control plane); branch conditions re-exported from `forge-core` |
-| `forge-supervisor` | `crates/supervisor` | Supervises the auto-loop: spawn, backoff restart, tick timeout |
+| `forge-supervisor` | `crates/supervisor` | Generic subprocess supervision: spawn, backoff restart, tick timeout. No longer a `workctl` dependency as of `workctl-continuous-loop` — `workctl run` drives its own in-process loop now (see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) — but the crate is still a real, tested, self-contained utility, kept rather than deleted |
 | `forge-agent` | `crates/agent` | Spawns headless agent CLIs (Claude Code, Codex, …) and extracts replies |
 | `forgectl` | `src/lib.rs` | Forge CLI: features, groups, CI, selection, worktrees, tick |
 | `workctl` | `workctl/src/main.rs` | Harness CLI: flows (skills included — see [Flow control](#flow-control)), vendors, supervisor |
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one thin binary over it: `forgectl` (`src/main.rs`). It used to ship a second, `fctl` (`src/bin/fctl.rs`), as a short alias; retired once every self-description the tool emits — the version banner, clap's usage output, every capability refusal — turned out to already say `forgectl`, so the alias was teaching agents a name the binary did not actually answer to.
 
-**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`, `flow ← ci`, `ci ← workctl`. `core ← flow ← workctl`, `core ← agent ← workctl`, `core ← supervisor ← workctl`. No circular dependencies.
+**Dependency direction**: `core ← git`, `ci ← workflow ← forgectl`, `flow ← ci`, `ci ← workctl`. `core ← flow ← workctl`, `core ← agent ← workctl`. No circular dependencies. (`core ← supervisor` still exists — the crate itself is untouched — but nothing depends on `supervisor` any more: `workctl-continuous-loop` dropped `workctl`'s dependency on it, described above.)
 
 Two of those arrows are newer than the rest, and both follow from `run:` being a step kind `forgectl` executes. What this replaced was a flat "`forgectl` does not depend on `forge-flow`, `workctl` does not depend on `forge-ci`" — true until a deterministic step kind existed, and false the moment one did, so what each arrow does and does not buy is written out instead:
 
@@ -521,7 +521,7 @@ Two deliberate asymmetries, both long-standing:
 - A push that fails **after** the work already landed locally is exit 0 for the command that landed it: `merge-feature` (the merge happened, and it has to stay happened regardless of network state) and `capture --push` (the commit is on the branch either way). It is exit 1 for `backup`, whose entire job is the push. `forgectl backup` is the retry for all three.
 - `check-clean` and `tree-status` predate this table and keep the numbers their callers already match on (1 for a dirty trunk, 128 for "not forge-managed"). `plugins/common/scripts/trunk-clean-check.sh` matches 1 exactly and blocks the session on it. Both answer 128 for all three states in which the question does not apply — not a git repository, a linked worktree, or a HEAD that is not on the trunk — because "clean" and "never looked" are the two answers a caller must never confuse. `check-clean` used to print `<trunk> is clean.` and exit 0 for every one of them.
 
-**A refusal is not a crash, and a supervisor must not treat it as one.** `forge-supervisor` restarts a vendor that failed, with exponential backoff, up to `--max-restarts`. Restarting a vendor that *refused* spends that budget on a condition re-running cannot change, and then reports it as "Forge failed N times in a row" — so 6 ends the supervision instead, and `workctl run` hands the code straight back. The loop that is meant to outlive the condition is the vendor's own: `forgectl auto-loop --max 0` — the supervisor's default argv, and the daemon shape — keeps ticking through a refusal rather than exiting on it, because a trunk somebody cleans a minute from now is exactly what the next tick should pick up. A *bounded* `auto-loop --max N` stops and reports: it was asked for N ticks and a refusal means there is nothing left for them to do.
+**A refusal is not a crash, and a supervisor must not treat it as one.** `workctl run` makes exactly this split for a feature that refuses to merge or hits a transient infra failure: a refusal that retrying identically cannot fix (a missing capability grant, a real merge conflict) is needs-operator immediately, never retried with backoff — spending the retry budget on a condition re-running cannot change would just relabel a deterministic "no" as "failed N times in a row" — while an infra hiccup (the forge binary briefly unreachable) *is* retried, capped, exactly because it might resolve on its own. See [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run). The retired process-supervision design (`forge-supervisor`, spawning `forgectl auto-loop` as a child) drew the identical line at the process-exit-code level: `EXIT_REFUSED` (6) ended the supervision without spending a restart, rather than backing off five times and reporting "Forge failed 6 times in a row" for a vendor that checked a precondition and correctly said no.
 
 **`sync-all` and `sync-all-features` report a gate that could not run**, the way their single-gate siblings (`sync-branch`, `run-ci`, `sync-review`) always have. A gate that *ran* and said no — CI red, a review fail, a branch that does not exist yet — is exit 0: that is the answer, and it is now on the feature. The difference is load-bearing rather than tidy: `workctl`'s loop shells out to `sync-all` and refuses to merge a feature whose refresh did not happen, since `check-merge-ready` would otherwise be answering from state the harness already knows is stale.
 
@@ -963,7 +963,7 @@ This used to be two implementations of the same cycle, and it is down to one now
 | `forge-supervisor` | `serde`, `serde_yaml` |
 | `forge-agent` | `forge-core`, `serde_json` |
 | `forgectl` | `forge-core`, `forge-git`, `forge-ci`, `forge-workflow` (and `forge-flow` transitively, through `forge-ci`) |
-| `workctl` | `forge-core`, `forge-flow`, `forge-ci`, `forge-supervisor`, `forge-agent`, `serde_json` |
+| `workctl` | `forge-core`, `forge-flow`, `forge-ci`, `forge-agent`, `serde_json` (no longer `forge-supervisor` — see [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run)) |
 
 ### External crates
 
@@ -1236,7 +1236,7 @@ With `--merge`, a feature the forge certifies as ready is merged and its worktre
 
 The harness never decides readiness. It asks `check_merge_ready`, and shells out to `forgectl merge-feature`, which re-checks readiness itself — so a harness bug cannot talk the forge into merging something unready, and an agent claiming success has no influence at all.
 
-`merge-feature` needs the `gate` capability (see [Capabilities](#capabilities)), which is not part of `FORGECTL_CAPS`'s default grant. Since this shell-out is the one unattended, automated caller of `merge-feature` in the whole system — the case the capability model calls "an agent running with nobody watching" — `workctl` sets `FORGECTL_CAPS=gate` on this one subprocess itself rather than expecting the operator's ambient environment to carry it. Nothing else `--merge`/`--worktree`/`--sync` shell out to needs any capability: `ensure-worktree`, `find-worktree`, `cleanup-worktrees` and `sync-all` are all ungated.
+`merge-feature` needs the `gate` capability (see [Capabilities](#capabilities)), which is not part of `FORGECTL_CAPS`'s default grant. `workctl` never grants this to itself — see [Merge capability: never self-granted](#merge-capability-never-self-granted) under [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run), which covers `loop --merge` and `run --merge` both (they read the same operator-set grant, the same way). Nothing else `--merge`/`--worktree`/`--sync` shell out to needs any capability: `ensure-worktree`, `find-worktree`, `cleanup-worktrees` and `sync-all` are all ungated.
 
 ### Stall detection
 
@@ -1532,53 +1532,167 @@ Found by these tests, and not by anything else. A container defaults to **root**
 
 An arbitrary uid has no passwd entry, so `HOME` would land somewhere unwritable; the wrapper sets `HOME=/tmp`. Deliberately not the worktree — the agent commits from there with `git add -A`, and config droppings would end up in the commit.
 
-## Supervisor
+## The continuous loop: `workctl run`
 
-The `forge-supervisor` crate provides process management for the auto-loop. It spawns the vendor binary (`forgectl auto-loop` by default), restarts it on crash with exponential backoff up to a cap, and kills any run that exceeds the tick timeout. `workctl` owns this surface, since supervising an agent loop is a harness concern.
+`workctl run` supervises workctl's **own** agent-driving loop — the same
+`run_batch` machinery `workctl loop` uses — in-process. It never shells out
+to `forgectl auto-loop`: that was the design before
+`workctl-continuous-loop` (a `forge-supervisor`-managed child process, kept
+below for history), retired because it conflated two loops that turned out
+to want different lifetimes. `workctl` already has its own agent-driving
+loop; supervising a *second*, forge-owned one on top of it was leftover
+scaffolding from before that loop existed. `docs/architecture.md`'s "Two
+Binaries, Two Jobs" split still holds: the forge decides what is true, and
+`workctl run` is the harness continuing to decide what to try next, forever,
+rather than a fixed batch.
 
 ```
-workctl run --max-restarts 5 --initial-backoff 2 --tick-timeout 600
-workctl run --dry-run                 # print the command that would be supervised
-workctl run --vendor ./target/debug/forgectl --max-ticks 3
+workctl run --vendor claude --flow ship-it --forge forgectl
+workctl run --vendor claude --flow ship-it --merge          # merge, once granted (see below)
+workctl run --vendor claude --flow ship-it --limit 20       # bounded: stop after 20 units of work
+workctl run --vendor claude --flow ship-it --max-idle 3     # bounded: stop after 3 idle cycles
+workctl run --vendor claude --flow ship-it --dry-run        # print the resolved config, then exit
 workctl supervisor status
 workctl supervisor stop
 ```
 
-`workctl run` appends `--db <path>` to the vendor args, so the supervised forge always targets the same database as the harness. `--vendor` is aliased as `--forge`, the name `work`/`loop` use for the same "which forgectl" question — `run`'s only job is supervising `forgectl auto-loop`, so before spawning anything it resolves that binary once (`require_forge`, see [Coupling, precisely](#coupling-precisely)) and exits `EXIT_REFUSED` (6) if it can't be run, rather than spending the restart budget on a binary that was never going to start.
+Like `loop`, `run` resolves `--forge` once, up front, via `require_forge`
+(see [Coupling, precisely](#coupling-precisely)) and exits `EXIT_REFUSED`
+(6) before its first reload if the forge cannot be run at all — a condition
+no amount of the retrying below can fix. Past that point it runs until an
+explicit bound (`--limit`/`--max-idle`) or `workctl supervisor stop`
+(SIGTERM).
 
-### Restart policy
+### The state machine
 
-| Event | Behavior |
+Each cycle: reload the plan from disk (so work another process just added,
+or a claim it released, becomes visible without restarting this one),
+select the best eligible feature, and dispatch it with a wall-clock timeout.
+"Eligible" excludes anything this run has itself put in backoff or marked
+needs-operator (below) — bookkeeping local to this process, forgotten on
+restart, which is fine: a forge that is still down fails fast again from
+attempt zero.
+
+| Result of dispatching one feature | What happens |
 |---|---|
-| Vendor exits 0 | Supervisor stops — `Completed` |
-| Vendor exits non-zero | Restart after backoff |
-| Vendor exceeds `tick_timeout_secs` | Killed, counted as a crash, restart after backoff |
-| Restart budget exhausted | Supervisor stops — `RestartsExhausted` |
+| Progress (something the forge can observe changed, or it merged) | Move on; its backoff/no-progress state, if any, is cleared |
+| No ready work at all | Log "no ready work", sleep `--idle-timeout` (default 30s, interruptibly), recheck — **WAIT, not termination** |
+| No observable progress (agent round completed but changed nothing) | Counts toward `--max-stalls`; past it, needs-operator |
+| Exceeds `--work-timeout` (default 5m) | Marked stalled, counts the same as no-progress, loop moves on |
+| Infra-shaped failure (the forge binary is not runnable right now) | Capped exponential backoff — 5s, 10s, 20s, 40s, 80s, doubling from `--backoff-initial` up to `--backoff-cap` — for `--backoff-max-attempts` (default 5) retries |
+| Backoff budget exhausted, or a refusal retrying identically cannot fix (a missing capability grant, a real merge refusal) | **Needs-operator**: reported with the reason, excluded from selection for the rest of this run, and the loop moves on to the next eligible feature |
 
-Backoff starts at `initial_backoff_secs` and doubles per restart, capped at `max_backoff_secs`. A `tick_timeout_secs` of 0 disables the timeout. The supervisor reports progress through a `SupervisorEvent` callback rather than printing, so `workctl` owns all output.
+A merge-ready feature (the forge already calls it ready when it is
+selected) skips the agent round entirely and goes straight to a merge
+attempt if `--merge` was given — no worktree, no agent call, for something
+an agent round could not usefully add to.
+
+**Bounded one-shot modes are explicit opt-ins**, mirroring `loop
+--max-iterations`'s existing shape: `--limit N` stops after `N` units of
+work (dispatch attempts, whether or not they succeeded) and `--max-idle N`
+stops after `N` consecutive idle (no-ready-work) cycles. Neither set means
+continuous: the loop runs until SIGTERM, and a feature stalling or a
+transient failure occurring never terminates it or blocks any other
+eligible feature — see `dispatch_one_unit`/`run_continuous` in
+`workctl/src/continuous.rs`.
+
+**The per-unit timeout is enforced by racing a spawned thread against a
+poll loop, not by killing it.** Rust has no portable way to force a native
+thread to stop; `run_with_timeout` spawns the unit of work on its own
+thread and polls a channel every 100ms, up to `--work-timeout`, so a SIGTERM
+mid-wait is noticed within that interval rather than only once the full
+timeout elapses. A unit that times out leaves its thread running in the
+background — harmless, since the actual work underneath is itself bounded
+(the per-agent-call `--timeout`, or a forge subprocess call that eventually
+returns) — and the loop proceeds to its next cycle rather than waiting on it.
+
+### Merge capability: never self-granted
+
+`merge-feature` needs the `gate` capability (see [Capabilities](#capabilities)).
+The design before `workctl-continuous-loop` had `workctl` grant itself
+`FORGECTL_CAPS=gate` on the `merge-feature` subprocess, reasoning that this
+harness *is* the unattended "agent running with nobody watching" the
+capability model is about. That made the gate decorative for the one caller
+most in need of it meaning something: an operator revoking the grant had
+nothing to revoke, since `workctl` handed it to itself on every call.
+
+`workctl` now reads whether the *operator* granted `gate` — from
+`$FORGECTL_CAPS` set on the environment `workctl` itself runs in, parsed
+once at CLI dispatch (`forgectl_caps_grants_gate`, mirroring
+`Capability::parse`/`parse_caps` in `src/fragments/capabilities.rs`) — and
+sets nothing on the subprocess itself, which simply inherits whatever the
+operator's own environment carries. Without a grant, `merge_feature` refuses
+immediately, naming the fix, before it ever spawns anything:
+
+```
+$ FORGECTL_CAPS=spec,plan workctl run --vendor claude --flow ship-it --merge
+[run] ready needs an operator: the operator has not granted the 'gate' capability
+for merges — set FORGECTL_CAPS=...,gate (or FORGECTL_CAPS=all) in the
+environment workctl runs in; workctl will not grant this to itself
+```
+
+`workctl loop --merge` reads the same grant the same way (a `granted_gate`
+field on `LoopArgs`, computed once by `execute_command` rather than read
+again inside `merge_feature`/`merge_if_ready` — the same reason
+`caller_identity`'s doc comment gives for reading `$FORGECTL_AGENT` once
+rather than inside a unit-tested function).
 
 ### Process tracking
 
-`workctl run` runs in the foreground, so `status` and `stop` in another terminal read a PID file written beside the DB (`<db>.supervisor.pid`). It holds `pid:started` for the supervisor on line 1 and, once one has spawned, the current vendor child on line 2 — `started` is that process's start time as `ps -o lstart=` reports it, an opaque identity token rather than a parsed timestamp. Rewritten on each restart.
+`workctl run` runs in the foreground, so `supervisor status`/`stop` in
+another terminal read a PID file written beside the DB
+(`<db>.supervisor.pid`) — one line, `pid:started`, `started` being the
+supervisor's start time as `ps -o lstart=` reports it, an opaque identity
+token rather than a parsed timestamp. There is no second "vendor child"
+line to track any more: agent and forge subprocesses are ordinary, short-
+lived calls this process makes and waits on directly, not a single
+long-lived child worth tracking separately.
 
-`stop` terminates the vendor **before** the supervisor, so killing the supervisor cannot orphan a forge process. Liveness checks and signals shell out to `kill`, which avoids a `libc` dependency and matches how `forge-git` and `forge-ci` already invoke external tools.
+`stop` sends SIGTERM to the recorded PID, which `workctl run` catches
+itself (a process-wide handler installed once, via raw `extern "C"` FFI
+against libc's `signal(2)` rather than a signal-handling crate — this
+workspace already commits to "no signal-handling or process crates" for the
+same reason in the retired `forge-supervisor` design below) and turns into
+the same clean stop as an exhausted `--limit`/`--max-idle`: the loop notices
+the flag within one `CONTINUOUS_POLL_INTERVAL` (100ms), stops selecting new
+work, and exits — no claim is taken without being saved first, so nothing is
+left half-reserved by the shutdown itself. Liveness checks and signals for
+`status`/`stop` still shell out to `kill`, matching how `forge-git` and
+`forge-ci` invoke external tools.
 
-**A live PID is not on its own proof of identity.** The OS reuses PIDs, and on a long-running host a stale record's PID can end up pointing at some unrelated process. Before signaling, `process_matches` checks the live process's current start time against what was recorded — a mismatch means "alive, but not the process we tracked," and both `status` and `stop` refuse to treat it as the real supervisor/vendor rather than silently signaling whatever now holds that number. A record with no start time (written before this check existed, or from a host where `ps` was unavailable) falls back to the plain aliveness check, since there is nothing to verify against.
+**A live PID is not on its own proof of identity.** The OS reuses PIDs, and
+on a long-running host a stale record's PID can end up pointing at some
+unrelated process. Before signaling, `process_matches` checks the live
+process's current start time against what was recorded — a mismatch means
+"alive, but not the process we tracked," and `status`/`stop` refuse to treat
+it as the real supervisor rather than silently signaling whatever now holds
+that number. A record with no start time falls back to the plain aliveness
+check, since there is nothing to verify against.
 
-Because SIGTERM kills the supervisor without unwinding, a stopped supervisor leaves its PID file behind. `status` detects that the recorded process is gone (or no longer matches) and removes the stale file.
+Vendor stdout/stderr (`forge-agent`) and the git/CI wrapper (`forge-git`,
+which `forge-ci` shells the configured CI command through) both cap how
+much output they read into memory — 16MB each, past which the pipe is still
+drained (avoiding the deadlock a partially-read pipe would cause) but the
+excess is discarded rather than held. Flow step responses persisted to the
+plan store (`Database::flow_advance`) are capped at 4000 characters for the
+same reason `forge-workflow` already caps CI output: retained for
+audit/history, not re-parsed, so truncating costs nothing functional — the
+value actually used for prompt interpolation is captured separately, before
+the cap runs.
 
-**A refusal is not a crash.** `wait_for` reads exit 6 ([`forge_core::exit::EXIT_REFUSED`]) as `RunOutcome::Refused` rather than `Failed`, and `run` returns `SupervisorOutcome::Refused` from it without spending a restart. The vendor did not break — it checked a precondition, said no, and will say the same to every restart until something outside the process changes — so backing off five times and then reporting "Forge failed 6 times in a row" turns a self-healing condition into a permanent stop. `workctl run` hands the code straight back. Waiting the condition out is the vendor's own job: `forgectl auto-loop --max 0`, the default argv here, keeps ticking through a refusal.
+### Retired: supervising `forgectl auto-loop` as a child process
 
-### Resource limits
-
-The vendor is spawned into its own new process group (`spawn`, via std's `process_group`, not a new dependency) rather than sharing the supervisor's. Two things follow from that:
-
-- **A tick-timeout or memory-limit kill reaps the whole subtree.** `kill_process_group` signals `-<pid>` — the group, not just the tracked pid — so a CI command the vendor shelled out to gets killed with it instead of orphaned. Confirmed by hand this is not automatic: `kill -KILL -<pid>` with no `--` separator silently exits 0 and signals nothing on at least procps-ng's `kill`; `kill -KILL -- -<pid>` is the form that actually works, and is what both this and `workctl supervisor stop` use.
-- **No signal handler, so no Ctrl+C forwarding.** With no signal crate available, there is no way to catch Ctrl+C and relay it to a vendor in a different process group. `workctl supervisor stop` is the supported way to stop both. A supervisor killed outright (SIGKILL, uncatchable) still leaves its child running.
-
-**`memory_limit_bytes` is enforced, reactively.** `wait_for` polls the vendor's whole process group's RSS (summed across every process sharing its pgid, via `ps -eo pid,pgid,rss` — not just the tracked pid, since `sh -c "$ci_command"` runs the actual command as a real child with its own footprint that the wrapper shell's own RSS would never show) and kills the group once the total exceeds the limit. Deliberately not `setrlimit`/cgroups, which would mean a `libc` dependency; the trade-off is a poll-interval delay between the limit being crossed and the kill landing, and no enforcement if the `ps` invocation fails.
-
-Vendor stdout/stderr (`forge-agent`) and the git/CI wrapper (`forge-git`, which `forge-ci` shells the configured CI command through) both cap how much output they read into memory — 16MB each, past which the pipe is still drained (avoiding the deadlock a partially-read pipe would cause) but the excess is discarded rather than held. Flow step responses persisted to the plan store (`Database::flow_advance`) are capped at 4000 characters for the same reason `forge-workflow` already caps CI output: retained for audit/history, not re-parsed, so truncating costs nothing functional — the value actually used for prompt interpolation is captured separately, before the cap runs. The plan store's own save already writes only the files that changed rather than rewriting everything on every save (see [Persistence](#persistence) above), so the response cap above is the real unbounded-growth vector this project has had to bound, not a whole-store rewrite cost.
+Before `workctl-continuous-loop`, `workctl run` supervised `forgectl
+auto-loop` as a child process via the `forge-supervisor` crate: spawn,
+restart on crash with exponential backoff up to a cap, kill on tick
+timeout, enforce a memory budget by polling the child's process group RSS.
+That crate (`crates/supervisor`) still exists, still tested, and is a
+perfectly generic "supervise a subprocess with backoff" utility — `workctl`
+simply no longer depends on it, since there is no longer a second loop for
+it to supervise. Its restart/refusal split (a refusal is not a crash and
+must not spend a restart) is the same distinction `workctl run`'s own
+needs-operator/backoff split makes now, just applied to one in-process unit
+of work instead of one child process's exit code.
 
 ## Generic grouping
 

@@ -219,7 +219,7 @@
             "echo \"auth: NOT ready — checks-not-green\"; exit 0",
         );
 
-        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
             .expect_err("a refusal must not come back as Ok");
         assert!(
             err.contains("without reporting a merge"),
@@ -239,7 +239,7 @@
             "echo \"auth: NOT ready — checks-not-green\" >&2; exit 6",
         );
 
-        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
             .expect_err("exit 6 is a refusal");
         assert!(err.contains("exit 6"), "got: {}", err);
         assert!(err.contains("checks-not-green"), "got: {}", err);
@@ -256,44 +256,63 @@
              Branch deleted.\";; esac",
         );
 
-        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
             .expect("a reported merge must be accepted");
         assert!(said.contains("Merged auth"), "got: {}", said);
     }
 
-    /// `merge_feature` must grant itself the `gate` capability on the
-    /// subprocess it spawns, rather than depending on whatever
-    /// `FORGECTL_CAPS` happens to be set in the environment `workctl` itself
-    /// is running under (unset, for the unattended loop, by default).
-    ///
-    /// The fake forge here plays the part of a real `forgectl merge-feature`
-    /// that enforces the `gate-sha-binding` capability check: it merges only
-    /// when it is handed `FORGECTL_CAPS=gate`, and otherwise refuses the way
-    /// the real gate does. This is deliberately independent of this test
-    /// binary's own ambient environment — `merge_feature` sets the variable
-    /// on the child via `.env(...)`, which overrides whatever the parent
-    /// process does or does not have, so this passes or fails on that one
-    /// line regardless of how the suite itself is invoked.
+    /// `workctl-continuous-loop` (criterion 9): `merge_feature` must never
+    /// grant itself the `gate` capability on the subprocess it spawns.
+    /// Merge authority has to come from the operator's own configuration —
+    /// `granted_gate` says whether the operator granted it, computed once
+    /// from `$FORGECTL_CAPS` at the CLI dispatch boundary
+    /// (`forgectl_caps_grants_gate`) — and `merge_feature` must refuse
+    /// before it ever spawns anything when that grant is absent, rather
+    /// than silently lacking authority or crashing on `forgectl`'s own
+    /// capability refusal deep inside a run.
     #[test]
-    fn merge_feature_grants_itself_the_gate_capability() {
-        let store = TempStore::new("merge-grants-gate");
+    fn merge_feature_refuses_without_a_call_when_the_operator_has_not_granted_gate() {
+        let store = TempStore::new("merge-ungranted-gate");
+        // A forge that would merge *anything* it is asked — if this ever ran,
+        // the test would pass for the wrong reason, so the fixture is built
+        // to make "the subprocess was never spawned" the only way to pass.
+        let forge = fake_forge(
+            &store,
+            "forge",
+            "echo \"Merged auth (feature/auth) into main. Branch deleted.\"",
+        );
+
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", false)
+            .expect_err("without an operator grant, merge_feature must refuse on its own");
+        assert!(
+            err.contains("FORGECTL_CAPS"),
+            "the refusal has to name the fix: {}",
+            err
+        );
+        assert!(
+            !err.contains("Merged auth"),
+            "and must not have run the forge to get it: {}",
+            err
+        );
+    }
+
+    /// The other half: with the operator's own grant present (`granted_gate:
+    /// true`, standing in for an ambient `$FORGECTL_CAPS=gate` the operator
+    /// set), `merge_feature` proceeds — and sets no `FORGECTL_CAPS` of its
+    /// own on the child, unlike the self-granting version this replaced.
+    #[test]
+    fn merge_feature_proceeds_once_the_operator_has_granted_gate() {
+        let store = TempStore::new("merge-granted-gate");
         let forge = fake_forge(
             &store,
             "forge",
             "case \"$1\" in merge-feature) \
-               if [ \"$FORGECTL_CAPS\" = \"gate\" ]; then \
-                 echo \"Merged auth (feature/auth) into main. Branch deleted.\"; \
-               else \
-                 echo \"auth: NOT ready — requires the 'gate' capability\" >&2; \
-                 exit 3; \
-               fi;; \
+               echo \"Merged auth (feature/auth) into main. Branch deleted.\";; \
              esac",
         );
 
-        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth").expect(
-            "merge_feature must grant itself FORGECTL_CAPS=gate on the subprocess it \
-             spawns; without it every unattended merge-feature call would be refused",
-        );
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
+            .expect("an operator-granted gate must let the merge through");
         assert!(said.contains("Merged auth"), "got: {}", said);
     }
 
@@ -332,7 +351,7 @@
             db.check_merge_ready("auth")
         );
 
-        let keep_going = merge_if_ready(&mut db, &store.path(), forge.to_str().unwrap(), "auth");
+        let keep_going = merge_if_ready(&mut db, &store.path(), forge.to_str().unwrap(), "auth", true);
         assert!(
             !keep_going,
             "a merge the forge refused must take the feature out of the retry set"
@@ -416,7 +435,7 @@
              esac",
         );
 
-        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
             .expect("a cleanup failure must not undo a merge that happened");
         assert!(said.contains("Merged auth"), "got: {}", said);
 

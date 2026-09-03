@@ -15,6 +15,12 @@
             parallel: 1,
             // These tests cover scheduling and agent behaviour, not confinement.
             allow_unsandboxed: true,
+            // None of these tests reach an actual merge attempt (merge:
+            // false above), so this never matters to them — false rather
+            // than true so a test that started reaching `merge_feature`
+            // would fail loudly instead of silently passing on a grant
+            // nothing here actually configured.
+            granted_gate: false,
         }
     }
 

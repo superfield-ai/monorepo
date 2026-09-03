@@ -14,7 +14,6 @@ forge-flow = { path = "../crates/flow" }
 # executes both kinds of step, so it composes forgectl's executor with the
 # vendor call rather than reimplementing `run:`.
 forge-ci = { path = "../crates/ci" }
-forge-supervisor = { path = "../crates/supervisor" }
 forge-agent = { path = "../crates/agent" }
 # For `docker_argv` and its supporting helpers: the confinement mechanism this
 # crate used to own alone, now shared with `forge-ci` — see
