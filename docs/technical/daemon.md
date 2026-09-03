@@ -96,6 +96,7 @@ cannot alter):
 | `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
 | `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
 | `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
+| `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
 | `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
 | `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
 | `/var/log/flowd/ci/<date>/<run-id>.jsonl` | `flowd:flowd-clients` | `0640` | Per-run scrubbed output log |
@@ -527,6 +528,7 @@ is-active flowd` is the health check.
 | §5.1 `network_grants`/`egress_network`, §6.3 network branch | `flowd-network-egress` |
 | `crates/ci/src/workflow.rs` walking `ci.workflow` through the same `run_step` path | `flowd-ci-workflow-executor` |
 | §5.2, §7 in full, §10 gate changes in forgectl and workctl, `FORGECTL_CAPS=gate` retired | `flowd-gate-authority` |
+| §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
 
 ## 13. Open questions
