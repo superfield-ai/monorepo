@@ -842,6 +842,34 @@ pub enum Commands {
         #[arg(long)]
         explain: bool,
     },
+    /// Reconcile this caller's existing claims, renew whatever leases it
+    /// still owns, select a touchpoint-safe wave (the same computation
+    /// `select-batch` uses), and claim every feature the wave returns —
+    /// primary and speculative alike, atomically, with nothing claimed
+    /// unless the whole wave is.
+    ///
+    /// A thin wrapper over `forge_core::Database::lease_batch`, kept for the
+    /// plugin-loop-stopgap's wave dispatch: `select-batch --claim` claims
+    /// only the primary, so a caller that wants every speculative pick too
+    /// had to fan out into `claim <id>` per feature, racing every other
+    /// caller doing the same over the same wave. `workctl` links the same
+    /// forge-core operation directly rather than shelling out to this.
+    LeaseBatch {
+        /// The most features this run may newly claim, primary included.
+        /// `0` runs the reconcile/renew half only, selecting and claiming
+        /// nothing new — a read-only peek at what the caller already holds.
+        #[arg(long, default_value = "2")]
+        capacity: usize,
+        /// Hand out work even though trunk has uncommitted changes.
+        #[arg(long)]
+        allow_dirty: bool,
+        /// Emit the result as structured JSON — assignments, merge-ready and
+        /// renewed leases, blockers with retry timing, and the overall
+        /// outcome (`dispatch`, `merge-ready`, `wait` or `needs-operator`) —
+        /// instead of the human-readable report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Take the claim on the feature named here, rather than on whatever the
     /// selectors would have picked.
     ///
