@@ -1,0 +1,24 @@
+[Unit]
+Description=flowd — operator grants, confinement and gate authority for forgectl/workctl
+Requires=docker.service
+After=docker.service
+
+[Service]
+User=flowd
+Group=flowd
+SupplementaryGroups=docker
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=no
+EnvironmentFile=-/etc/flowd/env          # 0600 flowd:flowd; EnvVar secret sources
+ExecStart=/usr/local/bin/flowd --config /etc/flowd/config.yaml
+Restart=no                                # a failed self-check is for the operator to see
+KillMode=mixed
+TimeoutStopSec=900                        # let a running step finish
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/flowd /var/log/flowd /run/flowd
+ProtectHome=read-only                     # worktrees under /home are bind-mounted by dockerd, not read by flowd
+
+[Install]
+WantedBy=multi-user.target
