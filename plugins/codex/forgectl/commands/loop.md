@@ -120,6 +120,10 @@ git -C "$ROOT.plan" checkout <commit> -- .      # then re-run the forgectl comma
 
 Don't propose opening a pull request, requesting a GitHub review, or waiting on GitHub status checks as a gate — none of that is part of this workflow. CI and review gates are whatever `forgectl check-merge-ready` reports, evaluated locally.
 
+### Recovery only: if `gh` muscle memory takes over
+
+Everything above is the actual workflow — plan with `forgectl`, not `gh`. If a `gh` command still slips out of habit from another repo, `forgectl` recognizes a pinned set of `gh` command paths (`pr create`, `issue list`, `repo view`, and the like) ahead of its own argument parsing and answers with one line naming the canonical `forgectl` command or doc to use instead — it exists purely as a recovery net for that mistake, not as a second, gh-shaped way to run this workflow, and it's never surfaced in `--help`. A few of those paths (`pr list`, `pr checks`, `pr merge`) answer directly from forgectl's own plan/CI/merge data instead of just printing a pointer, but they still never touch GitHub — go back to the canonical commands above rather than lean on any of this. `forgectl gh-map` (also hidden) lists everything this recovery layer currently recognizes, if you want to check; it's a fixed, reviewed list, not live coverage of all of `gh` — anything outside it just hits forgectl's ordinary "unrecognized" error.
+
 ## Explicit commands
 
 For direct control instead of conversational flow, this plugin provides:

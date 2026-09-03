@@ -1583,13 +1583,87 @@ The proposal sketched a softer landing than what actually shipped, once it came 
 
 - **Server mode**: For multi-user concurrency, the in-memory model could be fronted by a TCP/WebSocket server.
 - **Query layer**: At scale (1000+ features), an in-memory index or SQLite cache would improve search performance over linear scans.
+
 ## Hidden gh recovery aliases
 
-Canonical `forgectl` commands are the supported interface and are the only
-commands shown in normal and shell help. The root-level `ctl-compat` crate owns
-the pinned gh command inventory, permissive global/trailing argument capture,
-classification, and guidance. `forgectl` only intercepts a recognized path
-before Clap (including in `forgectl shell`) and renders that crate's result.
-Keeping the policy outside the low-level coordinator leaves it reusable by a
-higher-order agent component later, while preventing the compatibility surface
-from becoming an implied GitHub API contract.
+Canonical `forgectl` commands are the supported interface: they are the only
+commands clap lists in `--help` and in `forgectl shell`'s help, and the only
+ones described elsewhere in this document. Every gh-shaped command
+(`pr create`, `issue list`, `repo view`, …) is a **hidden recovery alias**
+for an agent that reflexively types a `gh` command out of habit from another
+repo — not a parallel, promoted way to do the same work, and it is never
+advertised as one.
+
+### `ctl-compat`: a root-level, dependency-free policy crate
+
+The recognition inventory, permissive global/trailing argument capture,
+classification, and guidance text all live in `crates/ctl-compat` — a
+root-level workspace crate (a sibling of `crates/core`, `crates/git`, etc.,
+not a submodule of either) with no dependencies of its own. It is kept
+deliberately outside both the `forgectl` binary crate's clap tree and
+`crates/core`'s domain logic. `forgectl` is currently its only consumer, but
+the separation is intentional rather than incidental: a higher-order
+component — a supervisor, a different front end, `workctl` itself — can
+depend on `ctl-compat` later and reuse the same pinned inventory and
+guidance without inheriting `forgectl`'s command parsing, and without gh
+compatibility policy leaking into the plan's own domain logic.
+
+`forgectl` calls `ctl_compat::recognize` **before** `Cli::parse()` runs, and
+`forgectl shell` calls it again per line before its own parsing — both
+deliberately ahead of clap, because the pinned inventory holds whole command
+*paths* (`pr create`, `issue list`, …) while clap can only ever complain
+about the first word it doesn't recognize.
+
+### What an unsupported invocation returns
+
+Every path in the pinned inventory (`ctl_compat::INVENTORY`) is classified
+one of two ways, and either way GitHub is never contacted — an unsupported
+gh-shaped invocation never does anything GitHub-API-shaped, it only
+redirects:
+
+- **Redirect** (the large majority of the inventory): `recognize` matches
+  the path, and `forgectl` prints one line — `ctl_compat::guidance` — naming
+  the canonical `forgectl` command(s) to use instead, or "forgectl --help
+  and the project documentation" when there isn't one single obvious
+  target, followed by the captured global and trailing arguments so nothing
+  typed is silently dropped. Nothing else happens: no plan mutation, no
+  GitHub call, no other side effect.
+- **Native**: three paths — `pr list`, `pr checks`, `pr merge` — are wired
+  to a real, hidden `forgectl pr …` subcommand (`#[command(hide = true)]`,
+  implemented in `src/cmd/pr.rs`) that answers the gh-shaped question
+  directly from forgectl's own data instead of printing guidance: `pr list`
+  prints one line per plan feature, `pr checks` reports the feature's
+  recorded CI/review verdicts (green/failing/unavailable), and `pr merge`
+  delegates straight into the canonical, capability-gated `merge-feature`.
+  These still never talk to GitHub — they're a forge-native answer wearing
+  gh's shape — and `recognize` returns `None` for a Native path, so it falls
+  through to normal clap dispatch rather than the guidance-printing path.
+
+So a gh-shaped command yields one of exactly three things: canonical-command
+guidance, documentation guidance, or a forge-native answer built from data
+forgectl already has. It never does something GitHub-API-shaped.
+
+### `gh-map`: on-demand discovery, not an advertised surface
+
+`forgectl gh-map` is itself a hidden command (`#[command(hide = true)]`,
+absent from `--help`) that prints the whole pinned inventory — one line per
+path, its classification, and its guidance. It exists for on-demand
+discovery of what this compatibility layer actually covers; nothing in the
+normal workflow points an agent at it unprompted, and it is not part of
+`forgectl`'s documented command surface.
+
+### The inventory is pinned, not a live mirror of `gh`
+
+`ctl_compat::INVENTORY` is a fixed, hand-reviewed list — currently just over
+170 command paths — covering `gh`'s established subcommand groups (`pr`,
+`issue`, `repo`, `release`, `workflow`, `run`, `secret`, `gist`, `codespace`,
+…) plus a handful of top-level surfaces from newer `gh` releases pinned as
+bare prefixes (e.g. `copilot`, `discussion`, `agent-task`, `skill`). Adding
+coverage for a new `gh` subcommand is an explicit, reviewed inventory edit,
+never automatic detection: an `inventory_coverage_test` in
+`crates/ctl-compat/src/lib.rs` keeps `INVENTORY` and the guidance
+`DISPATCHER` table in exact lockstep so neither can drift ahead of the
+other. A `gh` invocation outside this pinned list — real or invented — is
+not recognized at all: it falls straight through to `Cli::parse()` and gets
+forgectl's ordinary "unrecognized argument/subcommand" error, the same as
+any other typo.
