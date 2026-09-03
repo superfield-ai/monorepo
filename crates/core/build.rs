@@ -9,21 +9,44 @@
 
 use std::process::Command;
 
+/// Set by a caller that already knows the real commit from *outside* this
+/// build — a confined CI container, whose bind-mounted worktree carries a
+/// `.git` file pointing at a gitdir the container cannot see, so the `git`
+/// calls below fail there even though `git` itself is installed (verified:
+/// `git rev-parse` inside such a container exits with "fatal: not a git
+/// repository", pointing at the host-side gitdir path baked into the
+/// worktree's `.git` file). The value is computed the same way — `git
+/// rev-parse --short` + `git status --porcelain`, formatted identically —
+/// just run where git can actually reach the repository
+/// (`forge_git::git_describe_short_in` / `git_rev_parse_short_in`, called
+/// from `forge_workflow::run_ci` and `forge_ci::exec::ci_exec` before the
+/// container starts). `tests/binary_version_stamp.rs` reads the same
+/// variable for the same reason, so the built binary and the test that
+/// checks it agree on where the answer came from.
+const OVERRIDE_VAR: &str = "FORGE_GIT_COMMIT_OVERRIDE";
+
 fn main() {
     // Without this, the recorded commit is whatever it was when the crate was
     // last compiled for some other reason — which is worse than no commit at
     // all, because it looks authoritative.
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs");
+    println!("cargo:rerun-if-env-changed={}", OVERRIDE_VAR);
 
     println!("cargo:rustc-env=FORGE_GIT_COMMIT={}", describe_commit());
 }
 
 /// Short commit, suffixed `-dirty` when the tree had uncommitted changes, or
-/// `unknown` when this is not a checkout (a published crate, a tarball) or git
-/// is unavailable. Never fails the build: a missing commit is a cosmetic loss,
-/// not a reason to be unable to compile.
+/// `unknown` when this is not a checkout (a published crate, a tarball), git
+/// is unavailable, and no [`OVERRIDE_VAR`] was supplied either. Never fails
+/// the build: a missing commit is a cosmetic loss, not a reason to be unable
+/// to compile.
 fn describe_commit() -> String {
+    if let Ok(over) = std::env::var(OVERRIDE_VAR) {
+        if !over.is_empty() {
+            return over;
+        }
+    }
     let Some(sha) = git(&["rev-parse", "--short", "HEAD"]) else {
         return "unknown".to_string();
     };

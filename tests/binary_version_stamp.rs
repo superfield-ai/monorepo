@@ -16,6 +16,25 @@
 //! needs no plan store, no env setup, and exits 0 deterministically — the
 //! banner is exercised elsewhere (`build_identity_tests` in
 //! `crates/core/src/lib.rs`) at the unit level.
+//!
+//! `expected_sha` prefers `FORGE_GIT_COMMIT_OVERRIDE` when it is set, falling
+//! back to a live `git` shell-out otherwise. The override exists because a
+//! confined CI container cannot run this test's `git rev-parse` at all: its
+//! bind-mounted worktree carries a `.git` file pointing at a gitdir on the
+//! host the container cannot see (`fatal: not a git repository`), and
+//! `crates/core/build.rs`'s own live `git` call inside that same container
+//! fails identically — before this fix, a CI-built binary silently stamped
+//! `unknown` rather than a real sha, and this test could not even run to
+//! notice, since its own `git` shell-out crashed first. The override does
+//! not weaken the check: `forge_workflow::run_ci` / `forge_ci::exec::ci_exec`
+//! compute it with the *same* `git rev-parse --short` / `git status
+//! --porcelain` pair, just run on the host where the repository is actually
+//! reachable, before the container starts (`forge_git::git_describe_short_in`
+//! / `git_rev_parse_short_in`) — so this is still comparing the binary's
+//! self-reported version against an independently derived value, never
+//! against `forge_core::GIT_COMMIT` itself. Outside a container with the
+//! override set (plain `cargo test`), this still runs `git` live, so nothing
+//! changes for a host run or a developer's own machine.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,11 +58,22 @@ fn workctl() -> PathBuf {
     path
 }
 
-/// The sha `build.rs` should have stamped, computed fresh rather than via
-/// `forge_core::GIT_COMMIT` — reading the crate's own constant would only
-/// prove the constant agrees with itself, not that the binary on disk
+/// The sha `build.rs` should have stamped, computed independently rather
+/// than via `forge_core::GIT_COMMIT` — reading the crate's own constant would
+/// only prove the constant agrees with itself, not that the binary on disk
 /// matches the actual repository.
+///
+/// `FORGE_GIT_COMMIT_OVERRIDE`, when set, is itself independently derived —
+/// see the module doc comment — so preferring it here does not fall back to
+/// trusting the binary's own claim; it only moves *where* the live `git`
+/// check ran, from inside this process (which a confined CI container
+/// cannot do) to the host that started the container.
 fn expected_sha() -> String {
+    if let Ok(over) = std::env::var("FORGE_GIT_COMMIT_OVERRIDE") {
+        if !over.is_empty() {
+            return over;
+        }
+    }
     let sha = run_git(&["rev-parse", "--short", "HEAD"]);
     let dirty = !run_git(&["status", "--porcelain"]).is_empty();
     if dirty {

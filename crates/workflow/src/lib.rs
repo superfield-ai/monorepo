@@ -277,20 +277,49 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // approach failed for exactly the features being actively worked on — and
     // the gate silently never ran.
     let worktree = forge_git::git_worktree_for_branch(&branch);
+
+    // The confined container is about to build/test whatever `worktree` (or,
+    // absent one, this checkout after `git_checkout(&branch)` below) holds,
+    // but it cannot compute its own sha: a bind-mounted worktree's `.git`
+    // file points at a gitdir on the host the container cannot see, so both
+    // `crates/core/build.rs`'s own live `git` call and
+    // `tests/binary_version_stamp.rs`'s independent check would fail inside
+    // it. Hand down the same answer computed out here — where the checkout
+    // is actually reachable — instead: same `git rev-parse --short HEAD` /
+    // `git status --porcelain` pair, just run on the host before the
+    // container starts. See `FORGE_GIT_COMMIT_OVERRIDE` in both. Computed
+    // per-arm below, not here: the `None` arm's checkout has not happened yet
+    // at this point, so `dir: None` (this process's own cwd) would still
+    // describe whatever branch was checked out *before* this call, not
+    // `branch`.
+    let with_override = |mut sandbox: forge_core::SandboxConfig, dir: Option<&str>| {
+        if let Some(sha) = forge_git::git_describe_short_in(dir) {
+            sandbox.docker_args.push("-e".to_string());
+            sandbox
+                .docker_args
+                .push(format!("FORGE_GIT_COMMIT_OVERRIDE={}", sha));
+        }
+        sandbox
+    };
+
     let capabilities = db.ci_capabilities().to_vec();
     let capability_grants = db.config().capability_grants.value.clone();
     let ci = match &worktree {
-        Some(dir) => forge_ci::run_ci_script_in_with_grants(
-            &ci_command,
-            Some(dir),
-            Some(&sandbox),
-            &capabilities,
-            &capability_grants,
-        ),
+        Some(dir) => {
+            let sandbox = with_override(sandbox.clone(), Some(dir.as_str()));
+            forge_ci::run_ci_script_in_with_grants(
+                &ci_command,
+                Some(dir),
+                Some(&sandbox),
+                &capabilities,
+                &capability_grants,
+            )
+        }
         None => {
             if !forge_git::git_checkout(&branch) {
                 return Err(format!("failed to checkout {}", branch));
             }
+            let sandbox = with_override(sandbox.clone(), None);
             let ci = forge_ci::run_ci_script_in_with_grants(
                 &ci_command,
                 None,
