@@ -535,6 +535,14 @@ function layerFeatures(d, nodes) {
   return depth;
 }
 
+function renderDag(d) {
+  if (dagView === "features") renderFeatureDag(d);
+  else {
+    $("dag").style.minWidth = "940px";
+    renderGroupDag(d);
+  }
+}
+
 function renderFeatureDag(d) {
   const targets = new Set();
   for (const f of Object.values(d.features)) f.deps.forEach((x) => targets.add(x));
