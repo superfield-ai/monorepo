@@ -1,6 +1,6 @@
 {
   "name": "forgectl",
-  "version": "0.33.11+codex.plugins-restructure",
+  "version": "0.33.12+codex.capability-posture-autonomous-loop",
   "description": "Local-first task planning for forgectl-managed repositories.",
   "author": {
     "name": "superfield"
