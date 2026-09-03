@@ -248,6 +248,20 @@ problems at different paths and line numbers:
 bun test examples/dashboard
 ```
 
+The same command also runs `browser.test.ts`, a Playwright test that drives
+the served page in a real browser: it loads the page and asserts no console
+errors, injects a mutated plan snapshot into `window.render` to prove
+ungrouped in-progress features get visible blue ticks (with the stuck marker)
+in the ledger, and guards the `renderDag`/`downstream` helpers. It needs a
+dashboard server running (it talks to `DASHBOARD_URL`, default
+`http://localhost:8787`), Playwright resolvable at `PLAYWRIGHT_PATH` (falling
+back to the hermes agent install), and browsers already in
+`~/.cache/ms-playwright`. With the server up in one shell:
+
+```sh
+bun test examples/dashboard/browser.test.ts
+```
+
 **One thing the section surfaces that the tool does not.** A CI verdict bound to
 a commit that is no longer the branch head is shown as `stale`, not `passed` —
 it is not evidence about the branch as it stands, which is the
