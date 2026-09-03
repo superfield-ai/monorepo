@@ -12,12 +12,17 @@ name = "flowd"
 path = "src/main.rs"
 
 [dependencies]
-# For `SandboxConfig` — the caller-supplied container config `Bound`'s
-# construction (§6.3 of docs/technical/daemon.md) starts from. Nothing else
-# from forge-core is needed yet: the daemon-side capability vocabulary is its
-# own copy (see src/capability.rs's doc comment for why it is not the
-# `crates/core/src/container_capability.rs` type).
+# For `SandboxConfig`/`CacheMount`/`bound::wire` — the wire types this crate
+# shares with `crates/core/src/bound.rs`, and `cache::prepare_mounts` for
+# applying a run step's `cache:` mounts (`flowd-switch-run-executor` reuses
+# the existing cache-mount mechanism rather than a daemon-side copy of it).
 forge-core = { path = "../core" }
+# `docker_argv`/`confine_retained`/`resolve_image`/`refuse_without_docker` —
+# the one confinement mechanism `crates/ci` and `crates/agent` shared before
+# this feature moved the CI half of it into flowd's own uid
+# (`docs/technical/daemon.md` §6, §10). Not deleted from `crates/sandbox`:
+# flowd links it, per this feature's handoff notes.
+forge-sandbox = { path = "../sandbox" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # config.yaml/policy.yaml are YAML, parsed the same way the rest of the repo

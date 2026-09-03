@@ -1013,7 +1013,7 @@ fn run_ci_worker(
         repo: &repo,
         peers: &peers,
         labels: &labels,
-        capability_grants: &config.capability_grants.value,
+        flowd_socket: &config.flowd_socket.value,
         cache_root: &cache_root,
         slots: args.slots,
         slot_dir: &slot_dir,
@@ -1370,7 +1370,11 @@ fn run_ci_exec(
         workflow_hash: &parsed.workflow_hash,
         step: &parsed.step,
         image: args.image.as_deref(),
-        capability_grants: &config.capability_grants.value,
+        flowd_socket: &config.flowd_socket.value,
+        // `ci-exec` is deliberately stateless and holds no plan (see the
+        // refusal above for `--db`) — there is no project id to attach to
+        // the run ledger here.
+        project: "",
         cache_root: &cache_root,
         log_root: &log_root,
         work_root: &work_root,

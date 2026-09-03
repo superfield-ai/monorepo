@@ -311,7 +311,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     };
 
     let capabilities = db.ci_capabilities().to_vec();
-    let capability_grants = db.config().capability_grants.value.clone();
+    let flowd_socket = db.config().flowd_socket.value.clone();
     let cache = db.ci_cache().to_vec();
     let ci = match &worktree {
         Some(dir) => {
@@ -321,7 +321,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 Some(dir),
                 Some(&sandbox),
                 &capabilities,
-                &capability_grants,
+                &flowd_socket,
                 &cache,
                 Some(&cache_root),
             )
@@ -336,7 +336,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 None,
                 Some(&sandbox),
                 &capabilities,
-                &capability_grants,
+                &flowd_socket,
                 &cache,
                 Some(&cache_root),
             );

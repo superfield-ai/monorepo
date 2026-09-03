@@ -6,6 +6,8 @@ pub mod capacity;
 pub mod exec;
 pub mod log;
 pub mod slots;
+#[cfg(test)]
+pub(crate) mod test_flowd;
 pub mod worker;
 
 /// Re-export capacity snapshot helpers for `peer-status` and `peers`.
@@ -86,19 +88,20 @@ pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult
 }
 
 /// [`run_ci_script_in`], granted `capabilities` the desugared step may
-/// request, `capability_grants` an operator has configured for this node,
-/// `cache` the desugared step wants restored/saved, and `cache_root` naming
-/// where this node keeps that persistent state — the `ci.command`
-/// counterpart of [`exec::RunExecutor::run_full_env_with_grants`]. All empty
-/// (or `None`) is exactly [`run_ci_script_in`]'s behaviour, which is what
-/// keeps every caller of that unchanged signature running exactly as
-/// confined, and with exactly as little persistent cache, as before.
+/// request against `flowd_socket`'s grants, `cache` the desugared step wants
+/// restored/saved, and `cache_root` naming where this node keeps that
+/// persistent state — the `ci.command` counterpart of
+/// [`exec::RunExecutor::run_full_env_with_grants`]. All empty (or `None`) is
+/// exactly [`run_ci_script_in`]'s behaviour, which is what keeps every caller
+/// of that unchanged signature running exactly as confined, and with exactly
+/// as little persistent cache, as before.
+#[allow(clippy::too_many_arguments)]
 pub fn run_ci_script_in_with_grants(
     command: &str,
     dir: Option<&str>,
     sandbox: Option<&SandboxConfig>,
     capabilities: &[String],
-    capability_grants: &[forge_core::CapabilityGrant],
+    flowd_socket: &Path,
     cache: &[CacheMount],
     cache_root: Option<&Path>,
 ) -> CiResult {
@@ -129,8 +132,9 @@ pub fn run_ci_script_in_with_grants(
         dir.map(std::path::Path::new),
         sandbox,
         &extra_env,
-        capability_grants,
+        flowd_socket,
         cache_root,
+        &exec::RunLedgerContext::default(),
     );
 
     let evidence = read_ci_report(&report_path).unwrap_or_default();
@@ -182,7 +186,7 @@ pub fn run_ci_script_in(
     dir: Option<&str>,
     sandbox: Option<&SandboxConfig>,
 ) -> CiResult {
-    run_ci_script_in_with_grants(command, dir, sandbox, &[], &[], &[], None)
+    run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), &[], None)
 }
 
 /// Judge a feature's test signal.

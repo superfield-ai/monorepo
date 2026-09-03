@@ -22,6 +22,41 @@ use multinode::{build, Node};
 
 const TEST_IMAGE: &str = "alpine:3";
 
+/// `ci-worker` confines every step it runs, and since
+/// `flowd-switch-run-executor` that means a real flowd on the other end of
+/// `Config::flowd_socket` — a scratch one, per node, in-process, reached
+/// through a scratch `XDG_CONFIG_HOME` this file (not `support/multinode.rs`,
+/// which sixteen other test binaries share) owns.
+fn scratch_flowd_xdg_config_home(node: &Node) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "ci-worker-pull-loop-test-flowd-{}-{}",
+        std::process::id(),
+        node.name
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("flowd.sock");
+    let listener = forge_flowd::server::bind(&socket_path).unwrap();
+    let roots = forge_flowd::server::ServerRoots {
+        run_root: dir.join("run"),
+        cache_root: dir.join("cache"),
+        log_root: dir.join("log"),
+    };
+    std::thread::spawn(move || {
+        forge_flowd::server::serve(&listener, &roots, Vec::new);
+    });
+
+    let xdg_config_home = dir.join("xdg-config");
+    let config_dir = xdg_config_home.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket_path.display()),
+    )
+    .unwrap();
+    xdg_config_home
+}
+
 fn skip_without_docker() -> bool {
     !Command::new("docker")
         .args(["version", "--format", "{{.Server.Version}}"])
@@ -183,7 +218,9 @@ fn worker_pass_with_lease(
         args.push(lease_arg);
     }
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let out = on.forgectl(&arg_refs);
+    let xdg_config_home = scratch_flowd_xdg_config_home(on);
+    let xdg_value = xdg_config_home.display().to_string();
+    let out = on.forgectl_with_env(&arg_refs, &[("XDG_CONFIG_HOME", xdg_value.as_str())]);
     // Exit 6 (refused) is a legitimate answer — busy or nacked-into-idle both
     // exit non-zero-but-not-crashed territory for some callers; here `ci
     // -worker` exits 0 for Idle/Ran and 6 only for Busy/ClaimedButCouldNotRun,
@@ -504,6 +541,7 @@ fn ci_worker_scratch_args(on: &Node) -> Vec<String> {
 }
 
 fn drain_one_node_with_peers(node: &Node, peer_flags: &[String]) {
+    let xdg_config_home = scratch_flowd_xdg_config_home(node);
     loop {
         let mut args = ci_worker_scratch_args(node);
         for p in peer_flags {
@@ -511,7 +549,8 @@ fn drain_one_node_with_peers(node: &Node, peer_flags: &[String]) {
             args.push(p.clone());
         }
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let out = node.forgectl(&arg_refs);
+        let xdg_value = xdg_config_home.display().to_string();
+        let out = node.forgectl_with_env(&arg_refs, &[("XDG_CONFIG_HOME", xdg_value.as_str())]);
         let printed = stdout(&out);
         let value: serde_json::Value = serde_json::from_str(&printed).unwrap_or_else(|e| {
             panic!(

@@ -886,7 +886,7 @@ pub struct FlowStep {
     pub container: Option<String>,
     /// `capabilities:` — container capabilities this step is asking for
     /// beyond the default confined sandbox, e.g. `network`. A *request*,
-    /// never a grant by itself: see `crate::container_capability`'s module
+    /// never a grant by itself: see `crate::capability_names`'s module
     /// doc for the trust boundary and `forge_ci::exec::RunExecutor` for where
     /// a request is checked against the operator's grants before it changes
     /// anything the container gets. Empty is every step written before this

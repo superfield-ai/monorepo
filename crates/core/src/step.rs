@@ -16,9 +16,17 @@
 //! `workctl/src/flow_engine.rs`. `forge-core` stays zero-I/O: nothing in this
 //! file runs anything.
 
-use crate::container_capability::CapabilityGrant;
 use crate::types::{FlowStep, StepKind, StepOutcome};
 use std::path::Path;
+
+/// A `StepRequest` that has never called [`StepRequest::with_flowd_socket`]:
+/// a request that will only ever be refused (`supports` returns `false`), or
+/// a confined `run:` step reaching `RunExecutor` with no socket configured —
+/// which is itself a refusal, per `docs/technical/daemon.md` §4's "no
+/// fallback to an in-process path." Never a real socket path, so a caller
+/// that forgets to configure one fails loudly (`ENOENT`/refusal) rather than
+/// silently reaching some other machine's flowd.
+const UNCONFIGURED_FLOWD_SOCKET: &str = "/nonexistent/flowd-socket-not-configured/flowd.sock";
 
 /// One step, and the context an executor needs to run it.
 ///
@@ -32,13 +40,18 @@ pub struct StepRequest<'a> {
     /// own working directory.
     pub dir: Option<&'a Path>,
     pub image: Option<&'a str>,
-    /// The operator's capability grants for this node — see
-    /// `crate::container_capability`. Empty (the default `StepRequest::new`
-    /// builds) is what every caller had before this field existed: a step
-    /// declaring no `capabilities:` is unaffected either way, and a step that
-    /// does declare some is refused rather than silently ignored — see
-    /// `forge_ci::exec::RunExecutor::run_full_env`.
-    pub capability_grants: &'a [CapabilityGrant],
+    /// Where flowd's unix socket lives, per `Config::flowd_socket`
+    /// (`docs/technical/daemon.md` §4) — replaces the pre-`flowd-switch-run-executor`
+    /// `capability_grants` field: grant resolution no longer happens
+    /// in-process at all, so what this struct has to carry is not the
+    /// operator's grants but where to ask. Defaults to a path that cannot
+    /// exist (see [`UNCONFIGURED_FLOWD_SOCKET`]) — a step declaring no
+    /// `capabilities:` and running unconfined never touches this field
+    /// (`forge_ci::exec::RunExecutor`'s host-exec fallback), and a step that
+    /// does need a container is refused by the same "socket unreachable"
+    /// path a real, unresponsive flowd would produce, rather than silently
+    /// resolving nothing.
+    pub flowd_socket: &'a Path,
     /// Where this node keeps persistent step caches (`crate::cache`); `None`
     /// is what every caller had before this field existed — a step declaring
     /// `cache:` is unaffected either way, it simply runs without one (see
@@ -53,7 +66,7 @@ impl<'a> StepRequest<'a> {
             step,
             dir: None,
             image: None,
-            capability_grants: &[],
+            flowd_socket: Path::new(UNCONFIGURED_FLOWD_SOCKET),
             cache_root: None,
         }
     }
@@ -68,8 +81,8 @@ impl<'a> StepRequest<'a> {
         self
     }
 
-    pub fn with_capability_grants(mut self, grants: &'a [CapabilityGrant]) -> Self {
-        self.capability_grants = grants;
+    pub fn with_flowd_socket(mut self, socket: &'a Path) -> Self {
+        self.flowd_socket = socket;
         self
     }
 

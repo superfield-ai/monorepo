@@ -1,23 +1,23 @@
-//! Capability resolution — flowd's copy, ported from
-//! `crates/core/src/container_capability.rs` per `flowd-bound-scaffold`
-//! (`docs/technical/daemon.md` §5.1, §6.2-§6.3; `docs/technical/flowd.md`'s
-//! phased-migration step 1).
+//! Capability resolution — flowd's own copy (`flowd-bound-scaffold`,
+//! `docs/technical/daemon.md` §5.1, §6.2-§6.3; `docs/technical/flowd.md`'s
+//! phased-migration step 1), originally ported from forgectl's in-process
+//! resolver.
 //!
-//! ## Why this is a port, not a shared dependency, yet
+//! ## Why this was a port, not a shared dependency, at first
 //!
-//! `crates/core/src/container_capability.rs` stays exactly as it is today —
-//! `RunExecutor::run_full_env_with_grants` (`crates/ci/src/exec.rs`) keeps
-//! calling it, unchanged, until `flowd-switch-run-executor` deletes the
-//! in-process copy (`docs/technical/flowd.md`'s phased-migration list, step
-//! 2; this feature's handoff notes). Until that caller moves off it, the two
-//! copies necessarily coexist: this module is where the vocabulary actually
-//! grows (`Image`, `DockerArg`, criterion 3), which the old copy must not,
-//! since growing it would be a behavior change on a file this feature is
-//! required to leave alone (criterion 7).
+//! Until `flowd-switch-run-executor`, forgectl's own in-process resolver
+//! (deleted by that feature; `RunExecutor::run_full_env_with_grants`,
+//! `crates/ci/src/exec.rs`, called it unchanged) and this module necessarily
+//! coexisted: this module is where the vocabulary actually grows (`Image`,
+//! `DockerArg`, criterion 3 of `flowd-bound-scaffold`), which the old
+//! in-process copy could not, since growing it would have been a behavior
+//! change on a file that feature was required to leave alone. Now that the
+//! in-process copy is gone, this module is the only capability resolver in
+//! the workspace.
 //!
-//! ## What's different from the ported original
+//! ## What's different from the original it was ported from
 //!
-//! `Network` carries no data, so `container_capability::CapabilityGrant`
+//! `Network` carries no data, so a bare `CapabilityGrant`
 //! could match a request by comparing a bare capability *name* (`"network"`)
 //! against a bare grant name. `Image`/`DockerArg` carry a value — the image
 //! reference, the docker arg — and per `daemon.md` §6.3 ("`image` granted →
@@ -37,8 +37,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// A capability a step may request beyond the default confined sandbox.
 ///
 /// `Image`/`DockerArg` are `flowd-bound-scaffold`'s addition (criterion 3) to
-/// the single `Network` member `container_capability::ContainerCapability`
-/// still has. The `String` payload is meaningful only on the *grant* side —
+/// the single `Network` member the pre-`flowd-bound-scaffold` in-process
+/// resolver's `ContainerCapability` had. The `String` payload is meaningful only on the *grant* side —
 /// see the module doc comment — so a *parsed request* variant always carries
 /// an empty string; nothing reads it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,8 +69,8 @@ impl ContainerCapability {
     }
 
     /// `None` for anything not in [`Self::ALL`] — an unrecognized name is a
-    /// refusal at the caller, never a silent non-match (ported rationale,
-    /// `container_capability`'s module doc comment).
+    /// refusal at the caller, never a silent non-match (this module's own
+    /// doc comment).
     pub fn parse(token: &str) -> Option<Self> {
         match token {
             "network" => Some(ContainerCapability::Network),
@@ -204,7 +204,8 @@ impl Granted {
 
 /// Check `step_id`'s `requested` capability names against `grants`.
 ///
-/// All-or-nothing, ported unchanged from `container_capability::resolve`: a
+/// All-or-nothing, the same rule the pre-`flowd-bound-scaffold` in-process
+/// resolver used: a
 /// step that asked for two capabilities and had only one granted gets
 /// neither. The `Err` names exactly what was missing and how to grant it —
 /// `/etc/flowd/config.yaml`, never `~/.config/forgectl/config.yaml` (that
@@ -239,8 +240,8 @@ pub fn resolve(
     Ok(Granted { capabilities })
 }
 
-/// One requested capability's audit status — ported unchanged in shape from
-/// `container_capability::RequestedCapability`.
+/// One requested capability's audit status — unchanged in shape from the
+/// pre-`flowd-bound-scaffold` in-process resolver's equivalent type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestedCapability {
     pub name: String,
@@ -302,8 +303,9 @@ pub fn describe_lines(
 mod tests {
     use super::*;
 
-    // --- Ported verbatim from crates/core/src/container_capability.rs
-    // (criterion 4): every existing test, run here in-process, no socket. ---
+    // --- Ported verbatim from the pre-`flowd-bound-scaffold` in-process
+    // resolver (criterion 4): every existing test, run here in-process, no
+    // socket. ---
 
     #[test]
     fn an_unrequested_step_is_granted_nothing_and_never_refused() {
