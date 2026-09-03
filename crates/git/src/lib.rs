@@ -198,6 +198,69 @@ pub fn git_worktree_prune_in(repo: &str) {
     let _ = run_in("git", &["worktree", "prune"], Some(repo));
 }
 
+/// The short form of `rev`, resolved in `repo` — which has full access to
+/// the object database and refs, unlike a confined CI container whose
+/// bind-mounted worktree carries a `.git` file pointing at a gitdir the
+/// container cannot see (`git rev-parse` fails there with "not a git
+/// repository").
+///
+/// No dirty check: callers using this (`forge_ci::exec::ci_exec`) resolve a
+/// specific already-committed `rev` for a throwaway worktree that does not
+/// exist yet — freshly checked out from that exact commit, before any build
+/// step runs, so it is clean by construction and there is nothing to check.
+/// `None` on any git failure — a caller with nothing trustworthy to hand down
+/// should hand down nothing, not a fabricated guess.
+pub fn git_rev_parse_short_in(repo: &str, rev: &str) -> Option<String> {
+    let short = run_in("git", &["rev-parse", "--short", rev], Some(repo));
+    if !short.exit_ok {
+        return None;
+    }
+    let sha = short.stdout.trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
+/// The short sha `crates/core/build.rs` would stamp for the checkout at
+/// `dir` — `git rev-parse --short HEAD` there, suffixed `-dirty` if `git
+/// status --porcelain` there is non-empty. Same two commands, same
+/// formatting, as build.rs's own `describe_commit` and
+/// `tests/binary_version_stamp.rs`'s own `expected_sha`, just run here
+/// (where `dir` is a real, reachable checkout) instead of inside a confined
+/// CI container, whose bind-mounted worktree carries a `.git` file pointing
+/// at a gitdir the container cannot see.
+///
+/// This is how a caller building the CI sandbox (`forge_workflow::run_ci`)
+/// hands the container's own `cargo build`/`cargo test` an externally
+/// derived equivalent of the live check they would otherwise run for
+/// themselves — see `FORGE_GIT_COMMIT_OVERRIDE` in both. `None` on any git
+/// failure.
+///
+/// `dir: None` runs in this process's own current directory, same as
+/// [`run_in`] — for the branch that runs CI in place (no separate worktree
+/// for the feature branch) rather than in a named checkout.
+pub fn git_describe_short_in(dir: Option<&str>) -> Option<String> {
+    let head = run_in("git", &["rev-parse", "--short", "HEAD"], dir);
+    if !head.exit_ok {
+        return None;
+    }
+    let sha = head.stdout.trim().to_string();
+    if sha.is_empty() {
+        return None;
+    }
+    let status = run_in("git", &["status", "--porcelain"], dir);
+    if !status.exit_ok {
+        return None;
+    }
+    if status.stdout.trim().is_empty() {
+        Some(sha)
+    } else {
+        Some(format!("{sha}-dirty"))
+    }
+}
+
 pub fn git_branch_exists(branch: &str) -> bool {
     run("git", &["rev-parse", "--verify", branch]).exit_ok
 }

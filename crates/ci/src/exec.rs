@@ -1073,8 +1073,30 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     };
     forge_sandbox::refuse_without_docker()?;
     let image = forge_sandbox::resolve_image(image_spec)?;
+
+    let repo = request
+        .repo
+        .to_str()
+        .ok_or_else(|| format!("repository path is not utf-8: {}", request.repo.display()))?;
+
+    // The confined container is about to build/test the source it will be
+    // handed at `request.sha`, but it cannot compute that sha itself: its
+    // bind-mounted worktree carries a `.git` file pointing at a gitdir on the
+    // host it cannot see, so both `crates/core/build.rs`'s own live `git`
+    // call and `tests/binary_version_stamp.rs`'s independent check would fail
+    // inside it. Hand down the same answer computed out here, where `repo`
+    // has real access to the object database — see `FORGE_GIT_COMMIT_OVERRIDE`
+    // in both. No dirty suffix: `request.sha` names an exact, already
+    // committed commit that `make_worktree` below checks out fresh, before
+    // any build step runs, so it is clean by construction.
+    let mut docker_args = Vec::new();
+    if let Some(sha) = forge_git::git_rev_parse_short_in(repo, request.sha) {
+        docker_args.push("-e".to_string());
+        docker_args.push(format!("FORGE_GIT_COMMIT_OVERRIDE={}", sha));
+    }
     let sandbox = SandboxConfig {
         image: image.clone(),
+        docker_args,
         ..SandboxConfig::default()
     };
 
@@ -1090,11 +1112,6 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         &request.step.capabilities,
         request.capability_grants,
     )?;
-
-    let repo = request
-        .repo
-        .to_str()
-        .ok_or_else(|| format!("repository path is not utf-8: {}", request.repo.display()))?;
 
     let pess = crate::capacity::Pessimistic::default();
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
