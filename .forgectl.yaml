@@ -9,6 +9,6 @@ ci:
   image: 'dockerfile:ci/Dockerfile:.'
   workflow: []
   required_checks: []
-  capabilities: ['network', 'nested_containers']
+  capabilities: ['network']
 sandbox:
   image: ''

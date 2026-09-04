@@ -329,12 +329,14 @@ field serves three callers, but only one of them gets Docker-specific help:
   storage under `/var/lib/forge-dind`, a readiness wait, `DOCKER_HOST`
   pointed at it before the CI command runs. This is committed image content,
   not `forge_sandbox` code — `forge_sandbox` itself never starts anything.
-  Reached the same way "`ci.command` capability grants" above already
-  describes: `.forgectl.yaml`'s `ci.capabilities` requests
+  It is reached the same way "`ci.command` capability grants" above already
+  describes: `.forgectl.yaml`'s `ci.capabilities` would request
   `nested_containers` alongside `network`, a node-local
-  `capability_grants:` entry grants it, and
+  `capability_grants:` entry would grant it, and
   `crates/ci/src/exec.rs::apply_granted_capabilities` sets the field on the
-  same `SandboxConfig` `ci/Dockerfile` runs in.
+  same `SandboxConfig` `ci/Dockerfile` runs in — **this project's own
+  `.forgectl.yaml` does not request it**, deliberately, for the reason in
+  "Known limitation" below.
 - **`forge_ci`'s per-repo `ci-exec`/`ci-worker` steps, and workctl's agent
   execution sandbox** both run arbitrary, user-supplied images. For these,
   `nested_containers` is a generic capability grant only — `forge_sandbox`
@@ -374,7 +376,35 @@ replaced by a fresh one (ephemeral, not persisted); a nested service
 container is reachable from the confined step's own primary process over the
 inner network and is gone once the step tears it down (the GitHub-Actions
 `services:` shape); and, without the grant (the default), `docker` refuses
-inside the container exactly as it always has.
+inside the container exactly as it always has. All of the above was run as a
+single, unlimited (no `--cpus`/`--memory`) nested spawn — see the limitation
+below for what changes when a *second* level of nesting also carries resource
+limits.
+
+**Known limitation: a resource-limited container spawned from inside an
+already-nested container can fail on this host's kernel/cgroup setup.**
+`docker_argv` applies `--cpus`/`--memory` (cgroup v2's "domain" controllers)
+to every confined spawn by default. Nesting a *third* level — a
+`nested_containers`-granted container whose own inner daemon spawns a
+resource-limited container, which is exactly what this repo's own
+`ci-exec`/agent-sandbox confinement tests do when run through `run-ci`'s
+own `nested_containers`-granted image — hits `cannot enter cgroupv2
+"/sys/fs/cgroup/..." with domain controllers -- it is in an invalid/threaded
+state` from `runc`, reproducibly, on this host. Isolated to exactly two
+flags: adding `--cpus` or `--memory` to a doubly-nested spawn reproduces it;
+`--pids-limit` and `--cap-drop=ALL` do not. This is a host cgroup-delegation
+limitation, not a `forge_sandbox` bug — `--exec-opt
+native.cgroupdriver=cgroupfs` on the inner `dockerd` was tried and did not
+resolve it, and it reproduces identically serial or concurrent. Until this is
+resolved (likely needs host-level cgroup delegation work, or dropping
+resource limits specifically on doubly-nested spawns — a real product
+tradeoff, not decided here), **this project's own `.forgectl.yaml` does not
+request `nested_containers`**, and anything that itself spawns a
+resource-limited confined container from inside a `nested_containers` grant
+(this repo's own CI included) should expect the same failure until it is.
+Single-level nesting (a confined container spawning containers of its own,
+resource-limited or not) is unaffected — only a *third* level with resource
+limits on the innermost spawn is.
 
 ## Per-step build caches
 

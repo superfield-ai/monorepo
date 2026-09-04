@@ -1345,8 +1345,14 @@ caller — `forge_ci`'s per-repo `ci-exec`/`ci-worker` steps, and `workctl
 sandbox set --nested-containers` for the agent sandbox — gets the privilege
 grant only: those run arbitrary, user-supplied images, so `forge_sandbox`
 never assumes Docker and never manages a daemon's lifecycle on their behalf.
-See [`technical/universal-isolation.md`](technical/universal-isolation.md#nested-containers)
-for the full split and the real-Docker proof.
+
+This project's own `.forgectl.yaml` does not currently request
+`nested_containers` for its own CI, despite having the machinery to: a
+resource-limited container spawned from *inside* an already-nested container
+hits a reproducible cgroup v2 controller-delegation failure on this host's
+kernel, which is exactly what this repo's own confinement tests do. See
+[`technical/universal-isolation.md`](technical/universal-isolation.md#nested-containers)
+for the full split, the real-Docker proof, and that limitation in detail.
 
 ### Per-step capability grants
 
