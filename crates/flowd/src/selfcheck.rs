@@ -392,11 +392,20 @@ mod tests {
         let scratch = Scratch::new("owner-mismatch");
         let (uid, gid) = my_ids();
         let path = scratch.file("config.yaml", 0o600);
+        // Any uid this test process does not itself run as. This used to be
+        // a hardcoded 0 (root) on the reasoning that root is never the test
+        // runner's uid in this sandbox's CI use — true until
+        // `nested_containers` (sandbox-nested-cgroup-limitation) started
+        // running this repo's own CI as root (one of the three hardening
+        // defaults that grant deliberately relaxes, see `docker_argv`'s
+        // module doc), which made `expected_uid: 0` equal the real uid and
+        // silently turned this into a same-uid, not a mismatched-uid, case.
+        // A wrapping offset from the real uid is guaranteed to differ from
+        // it regardless of what that uid is, root included.
+        let mismatched_uid = uid.wrapping_add(1);
         let entries = vec![ExpectedPath {
             path: path.clone(),
-            // Any uid this test process does not itself run as — 0 (root)
-            // is never the test runner's uid in this sandbox's CI use.
-            expected_uid: 0,
+            expected_uid: mismatched_uid,
             expected_gid: gid,
             max_mode: 0o600,
             label: "/etc/flowd/config.yaml",
