@@ -548,6 +548,16 @@ enum SandboxCommands {
         /// `docker run --pids-limit` value, or `unlimited`
         #[arg(long)]
         pids: Option<String>,
+        /// Grant the agent's confined container the underlying privilege a
+        /// nested container engine needs to run containers of its own.
+        /// Relaxes `--cap-drop=ALL`, `no-new-privileges` and the non-root
+        /// `--user` default for this container only — never mounts or
+        /// proxies the host's docker socket. The agent's own image is
+        /// responsible for including or self-bootstrapping whichever
+        /// container tool it wants and running that tool's own daemon
+        /// itself.
+        #[arg(long)]
+        nested_containers: bool,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {

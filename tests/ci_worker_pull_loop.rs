@@ -27,10 +27,23 @@ const TEST_IMAGE: &str = "alpine:3";
 /// `Config::flowd_socket` — a scratch one, per node, in-process, reached
 /// through a scratch `XDG_CONFIG_HOME` this file (not `support/multinode.rs`,
 /// which sixteen other test binaries share) owns.
+///
+/// `node.name` alone is not unique across this *file*: three tests here each
+/// build a two-node cluster named `["alice", "bob"]`, and `cargo test` runs
+/// them concurrently in one process — same pid, same node names — so a bare
+/// `pid`-`name` scratch dir lets one test's `remove_dir_all` race another's
+/// `create_dir_all`/`bind()` for the identical path (surfaced as a spurious
+/// `bind` `ENOENT` only once something slow enough — a nested-container CI
+/// run, `sandbox-docker-in-docker`/`sandbox-nested-cgroup-limitation` —
+/// widened the timing window enough to actually hit it). Thread id
+/// disambiguates: `cargo test`'s own concurrency model gives each test its
+/// own thread for its whole body, the same fix `crate::exec_tests::scratch`
+/// already uses for the identical reason.
 fn scratch_flowd_xdg_config_home(node: &Node) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "ci-worker-pull-loop-test-flowd-{}-{}",
+        "ci-worker-pull-loop-test-flowd-{}-{:?}-{}",
         std::process::id(),
+        std::thread::current().id(),
         node.name
     ));
     let _ = std::fs::remove_dir_all(&dir);

@@ -1498,6 +1498,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
             cpus,
             memory,
             pids,
+            nested_containers,
         } => {
             // Storing a secret in the database would persist it in plaintext and
             // leak it to anyone who can read the file. Names only.
@@ -1517,6 +1518,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 cpus: cpus.unwrap_or_default(),
                 memory: memory.unwrap_or_default(),
                 pids: pids.unwrap_or_default(),
+                nested_containers,
             };
             // A credential in a container that cannot reach anything is a
             // credential the agent can read for nothing. Refusing the pair

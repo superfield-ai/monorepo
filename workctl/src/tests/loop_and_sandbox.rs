@@ -1257,6 +1257,7 @@
                 cpus: None,
                 memory: None,
                 pids: None,
+                nested_containers: false,
             },
         )
         .is_dirty();
@@ -1276,6 +1277,36 @@
         let note = credential_exposure_note(&stranded).join("\n");
         assert!(note.contains("no network"), "got: {}", note);
         assert!(!note.contains("(set with --arg)"), "got: {}", note);
+    }
+
+    /// `workctl sandbox set --nested-containers` (`sandbox-docker-in-docker`)
+    /// is the agent-sandbox path's own opt-in — the operator's own local
+    /// config, not something a committed file could request, since there is
+    /// no untrusted-author trust boundary for the agent sandbox the way
+    /// there is for a `ci.capabilities` step. Confirm it reaches
+    /// `db.sandbox` and is visible in the printed summary.
+    #[test]
+    fn sandbox_set_nested_containers_flows_to_the_stored_config_and_summary() {
+        let mut db = Database::new();
+        let dirty = execute_sandbox(
+            &mut db,
+            SandboxCommands::Set {
+                image: "agent:1".into(),
+                docker_args: Vec::new(),
+                env: Vec::new(),
+                network: None,
+                cpus: None,
+                memory: None,
+                pids: None,
+                nested_containers: true,
+            },
+        )
+        .is_dirty();
+        assert!(dirty);
+        assert!(db.sandbox.nested_containers);
+        let summary = sandbox_summary(&db.sandbox);
+        assert!(summary.contains("nested containers"), "{}", summary);
+        assert!(summary.contains("GRANTED"), "{}", summary);
     }
 
     /// `--cap-drop=ALL --cap-add=SYS_PTRACE` is docker's own idiom for "one

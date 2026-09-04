@@ -1,7 +1,7 @@
 //! The fixed vocabulary of container-capability names a step's
-//! `capabilities:` list may use — `network`, `image`, `docker_arg` — checked
-//! at parse/config time so a typo is a load-time error rather than a
-//! silently-never-granted request.
+//! `capabilities:` list may use — `network`, `image`, `docker_arg`,
+//! `nested_containers` — checked at parse/config time so a typo is a
+//! load-time error rather than a silently-never-granted request.
 //!
 //! ## Why this exists, separate from flowd
 //!
@@ -29,7 +29,8 @@
 /// the two lists cannot share a type across the forgectl/flowd process
 /// boundary, so this is the one place the client-side vocabulary is written
 /// down.
-pub const KNOWN_CAPABILITY_NAMES: &[&str] = &["network", "image", "docker_arg"];
+pub const KNOWN_CAPABILITY_NAMES: &[&str] =
+    &["network", "image", "docker_arg", "nested_containers"];
 
 pub fn is_known_capability(name: &str) -> bool {
     KNOWN_CAPABILITY_NAMES.contains(&name)
@@ -79,6 +80,7 @@ mod tests {
         assert!(is_known_capability("network"));
         assert!(is_known_capability("image"));
         assert!(is_known_capability("docker_arg"));
+        assert!(is_known_capability("nested_containers"));
         assert!(!is_known_capability("telepathy"));
     }
 
@@ -97,7 +99,8 @@ mod tests {
             &[
                 "network".to_string(),
                 "image".to_string(),
-                "docker_arg".to_string()
+                "docker_arg".to_string(),
+                "nested_containers".to_string()
             ],
             "flow.yaml",
             None

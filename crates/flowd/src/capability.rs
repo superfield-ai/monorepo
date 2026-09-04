@@ -46,6 +46,16 @@ pub enum ContainerCapability {
     Network,
     Image(String),
     DockerArg(String),
+    /// `sandbox-docker-in-docker`'s addition, ported here (from the
+    /// now-deleted `crates/core/src/container_capability.rs`) by
+    /// `flowd-switch-run-executor`: a boolean grant, no payload, resolved
+    /// the same way `Network` is. Requests
+    /// [`forge_core::SandboxConfig::nested_containers`] — the underlying
+    /// kernel privilege a nested container engine needs — so a step that
+    /// wants to run containers of its own inside its confined container
+    /// asks for it here, and only runs privileged when this node's operator
+    /// has separately, out of band, granted it.
+    NestedContainers,
 }
 
 impl ContainerCapability {
@@ -58,6 +68,7 @@ impl ContainerCapability {
         ContainerCapability::Network,
         ContainerCapability::Image(String::new()),
         ContainerCapability::DockerArg(String::new()),
+        ContainerCapability::NestedContainers,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -65,6 +76,7 @@ impl ContainerCapability {
             ContainerCapability::Network => "network",
             ContainerCapability::Image(_) => "image",
             ContainerCapability::DockerArg(_) => "docker_arg",
+            ContainerCapability::NestedContainers => "nested_containers",
         }
     }
 
@@ -76,6 +88,7 @@ impl ContainerCapability {
             "network" => Some(ContainerCapability::Network),
             "image" => Some(ContainerCapability::Image(String::new())),
             "docker_arg" => Some(ContainerCapability::DockerArg(String::new())),
+            "nested_containers" => Some(ContainerCapability::NestedContainers),
             _ => None,
         }
     }
@@ -104,6 +117,7 @@ impl Serialize for ContainerCapability {
         use serde::ser::SerializeMap;
         match self {
             ContainerCapability::Network => serializer.serialize_str("network"),
+            ContainerCapability::NestedContainers => serializer.serialize_str("nested_containers"),
             ContainerCapability::Image(image) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("image", image)?;
@@ -129,6 +143,9 @@ impl<'de> Deserialize<'de> for ContainerCapability {
         }
         match Repr::deserialize(deserializer)? {
             Repr::Name(name) if name == "network" => Ok(ContainerCapability::Network),
+            Repr::Name(name) if name == "nested_containers" => {
+                Ok(ContainerCapability::NestedContainers)
+            }
             Repr::Name(name) => Err(serde::de::Error::custom(format!(
                 "unknown capability '{name}' (known: {})",
                 known_capability_names()
@@ -178,6 +195,15 @@ impl Granted {
         self.capabilities
             .iter()
             .any(|c| matches!(c, ContainerCapability::Network))
+    }
+
+    /// Whether `nested_containers` was requested and granted — the caller
+    /// applies this onto a `SandboxConfig` the same way it applies
+    /// [`Self::network`]; see `forge_core::SandboxConfig::nested_containers`.
+    pub fn nested_containers(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| matches!(c, ContainerCapability::NestedContainers))
     }
 
     /// The granted image, if any. `daemon.md` §6.3: "`image` granted →
@@ -473,10 +499,51 @@ mod tests {
         assert!(err.contains("other-step"), "{}", err);
     }
 
+    // --- New: `sandbox-docker-in-docker`'s `NestedContainers`, ported here
+    // (from the now-deleted `crates/core/src/container_capability.rs`) by
+    // `flowd-switch-run-executor` — a boolean grant resolved the same way
+    // `Network` is. ---
+
+    #[test]
+    fn a_nested_containers_grant_resolves_like_network() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::NestedContainers,
+            step: String::new(),
+        }];
+        let granted = resolve("build", &["nested_containers".to_string()], &grants).unwrap();
+        assert!(granted.nested_containers());
+        assert!(!granted.network());
+    }
+
+    #[test]
+    fn a_nested_containers_request_with_no_matching_grant_is_refused() {
+        let err = resolve("build", &["nested_containers".to_string()], &[]).unwrap_err();
+        assert!(err.contains("build"), "{}", err);
+        assert!(err.contains("nested_containers"), "{}", err);
+        assert!(err.contains("capability_grants"), "{}", err);
+    }
+
+    #[test]
+    fn nested_containers_is_scoped_by_step_like_network() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::NestedContainers,
+            step: "build".to_string(),
+        }];
+        assert!(
+            resolve("build", &["nested_containers".to_string()], &grants)
+                .unwrap()
+                .nested_containers()
+        );
+        let err = resolve("other", &["nested_containers".to_string()], &grants).unwrap_err();
+        assert!(err.contains("other"), "{}", err);
+    }
+
     #[test]
     fn config_yaml_capability_grants_shape_matches_daemon_md_section_5_1() {
         // The exact §5.1 example: a bare-string `network` grant, a mapped
-        // `{image: ...}` grant, a mapped `{docker_arg: ...}` grant.
+        // `{image: ...}` grant, a mapped `{docker_arg: ...}` grant, and a
+        // bare-string `nested_containers` grant (`sandbox-docker-in-docker`,
+        // ported here by `flowd-switch-run-executor`).
         let yaml = r#"
 - capability: network
   step: ""
@@ -484,9 +551,11 @@ mod tests {
   step: push-image
 - capability: { docker_arg: "--ulimit=nofile=65536" }
   step: ""
+- capability: nested_containers
+  step: ""
 "#;
         let grants: Vec<CapabilityGrant> = serde_saphyr::from_str(yaml).unwrap();
-        assert_eq!(grants.len(), 3);
+        assert_eq!(grants.len(), 4);
         assert_eq!(grants[0].capability, ContainerCapability::Network);
         assert_eq!(
             grants[1].capability,
@@ -496,6 +565,7 @@ mod tests {
             grants[2].capability,
             ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string())
         );
+        assert_eq!(grants[3].capability, ContainerCapability::NestedContainers);
     }
 
     #[test]

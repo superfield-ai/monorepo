@@ -250,6 +250,7 @@
             cpus: None,
             memory: None,
             pids: None,
+            nested_containers: false,
         }
     }
 
@@ -319,6 +320,7 @@
             cpus: "1".into(),
             memory: "512m".into(),
             pids: "64".into(),
+            nested_containers: true,
         };
         db.save(&db_path).unwrap();
 
@@ -326,11 +328,13 @@
         assert_eq!(loaded.sandbox.image, "agent:1");
         assert_eq!(loaded.sandbox.docker_args, vec!["--shm-size", "2g"]);
         assert_eq!(loaded.sandbox.env, vec!["ANTHROPIC_API_KEY"]);
+        assert!(loaded.sandbox.nested_containers);
         // A confinement setting that did not survive the round trip would be
         // silently replaced by the default on the next run.
         assert_eq!(
             sandbox_summary(&loaded.sandbox),
-            "network bridge, cpus 1, memory 512m, pids 64"
+            "network bridge, cpus 1, memory 512m, pids 64, nested containers: GRANTED \
+             (privileged, no-new-privileges off, runs as image default user)"
         );
     }
 

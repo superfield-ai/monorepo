@@ -230,7 +230,24 @@ pub fn node_root(config: &Config) -> PathBuf {
     } else {
         match config.project_root.as_deref() {
             Some(root) => root.join(state),
-            None => state.clone(),
+            // No project root to anchor to (every real caller has one by
+            // this point — see the doc comment above) — fall back to the
+            // process's own cwd, so the path this function *returns* is
+            // always absolute rather than merely "relative, so cwd-anchored
+            // whenever something downstream eventually uses it." Those are
+            // the same directory today, but not the same guarantee: a
+            // caller that hands this path to another program — `docker run
+            // -v <path>:...` among them (`sandbox-nested-cgroup-limitation`
+            // found this the hard way: a bind mount built from a still-
+            // relative `node_root`/`cache_root` only worked by accident, on
+            // a `docker` CLI new enough to resolve a relative `-v` source
+            // against its own cwd — older `docker-cli` builds, this
+            // project's own CI image's included, refuse it outright as an
+            // invalid volume name) — must not depend on *its* cwd still
+            // matching the one this function saw.
+            None => std::env::current_dir()
+                .map(|cwd| cwd.join(state))
+                .unwrap_or_else(|_| state.clone()),
         }
     };
     base.join(repo_segment(config))

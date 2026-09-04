@@ -324,10 +324,12 @@ fn resolve_run_step(
 
 /// §6.3, ported from `crates/ci/src/exec.rs`'s `apply_granted_capabilities`:
 /// `network` granted flips `network` to `bridge`; `image` granted replaces
-/// `image`; `docker_arg` granted appends to `docker_args`. The egress-proxy
-/// `docker_args` additions §6.3 also describes belong to
-/// `flowd-network-egress` (no `network_grants` enforcement exists yet, per
-/// this module's doc comment).
+/// `image`; `docker_arg` granted appends to `docker_args`; `nested_containers`
+/// granted (`sandbox-docker-in-docker`, ported into `capability.rs` by
+/// `flowd-switch-run-executor`) sets `SandboxConfig::nested_containers`, the
+/// same one-field flip `network` gets. The egress-proxy `docker_args`
+/// additions §6.3 also describes belong to `flowd-network-egress` (no
+/// `network_grants` enforcement exists yet, per this module's doc comment).
 fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> SandboxConfig {
     if granted.network() {
         cfg.network = "bridge".to_string();
@@ -337,6 +339,9 @@ fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> Sand
     }
     for arg in granted.docker_args() {
         cfg.docker_args.push(arg.to_string());
+    }
+    if granted.nested_containers() {
+        cfg.nested_containers = true;
     }
     cfg
 }
@@ -446,6 +451,24 @@ mod tests {
                 "--ulimit=nofile=65536".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::NestedContainers,
+            step: String::new(),
+        }];
+        let granted =
+            capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
+        let cfg = apply_granted_capabilities(
+            SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            },
+            &granted,
+        );
+        assert!(cfg.nested_containers);
     }
 
     #[test]

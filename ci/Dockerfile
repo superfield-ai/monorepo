@@ -6,6 +6,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libnss-wrapper \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/lib/x86_64-linux-gnu/libnss_wrapper.so /usr/local/lib/libnss_wrapper.so
+# This project has chosen Docker as its own CI's process-isolation tool
+# (`sandbox-docker-in-docker`), so this image — and only this image;
+# `forge_sandbox` itself never installs or starts a container engine on any
+# caller's behalf — carries a real `dockerd`/`docker` so
+# `ci/docker-entrypoint.sh` can bootstrap an inner, isolated daemon whenever
+# `forge_core::SandboxConfig::nested_containers` was granted for this run.
+# `iptables` is dockerd's own bridge-networking dependency.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends docker.io docker-cli iptables \
+    && rm -rf /var/lib/apt/lists/*
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint
 # `rustsec/audit-check` desugars to `cargo audit`; install that native tool in

@@ -161,6 +161,34 @@
         });
     }
 
+    /// [`set_ci_command`], but with an explicit `image` (e.g. a `dockerfile:`
+    /// spec) in place of the plain [`TEST_CI_IMAGE`] reference — for tests
+    /// that need `run_ci` to actually build a Dockerfile rather than pull an
+    /// already-built one. `flowd-switch-run-executor` routes the confined
+    /// `ci.command` run itself through flowd (`RunExecutor::run_full_env_with_grants`),
+    /// so this also points `flowd_socket` at a real, no-grants, in-process
+    /// flowd (see [`test_flowd_no_grants`]) — a `dockerfile:` image build
+    /// still happens locally (`forge_sandbox::resolve_image_in`, unaffected
+    /// by that switch), but the run itself now needs something listening on
+    /// the other end.
+    fn set_ci_command_with_image(db: &mut Database, command: &str, image: &str) {
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: command.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: image.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+    }
+
     /// [`set_ci_command`], plus the two-file split `ci-command-network-grant`
     /// adds: `capabilities` is the project layer's `ci.capabilities` (what
     /// the desugared `ci.command` step requests) and `flowd_socket` names a
@@ -297,6 +325,68 @@
         assert!(
             msg.contains("in="),
             "should report where it ran, got: {}",
+            msg
+        );
+        assert!(db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// Regression for `run-ci-dockerfile-cwd-resolution`: `run_ci` used to
+    /// resolve a `dockerfile:` image spec via `forge_sandbox::resolve_image`
+    /// *before* branching on where the feature's branch actually lives, so
+    /// the Dockerfile was read relative to the *calling process's* CWD —
+    /// commonly the main checkout, the documented, normal place to invoke
+    /// `run-ci` from — rather than the feature's own worktree, even though
+    /// `ci_command` itself correctly runs inside that worktree. A feature
+    /// that edits `ci/Dockerfile` on its own branch therefore got silently
+    /// built from whatever `ci/Dockerfile` main happened to have, not its
+    /// own — exactly the false-positive `sandbox-docker-in-docker` hit.
+    ///
+    /// main and `feature/x` each carry a *different* `ci/Dockerfile` at the
+    /// same path — main's builds a plain image, feature/x's additionally
+    /// bakes `/feature-marker.txt` into it — and `ci_command` checks for
+    /// that marker. `run_ci` is invoked with the process CWD set to `repo`
+    /// (main), never `../wt-x`, so this fails against the pre-fix code
+    /// (image built from main's Dockerfile, no marker, `ci=FAIL`) and
+    /// passes against the fix (image built from feature/x's Dockerfile via
+    /// the worktree, marker present, `ci=PASS`) — proving image resolution
+    /// and command execution agree on which directory's content they use.
+    #[test]
+    fn run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd() {
+        if skip_without_docker() {
+            return;
+        }
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-dockerfile-cwd-test");
+        let previous = std::env::current_dir().unwrap();
+
+        // main's ci/Dockerfile: builds, but never bakes the marker in.
+        sh(
+            &repo,
+            "mkdir -p ci && printf 'FROM alpine:3\\n' > ci/Dockerfile && \
+             git add -A && git commit -qm 'main dockerfile'",
+        );
+        // feature/x's ci/Dockerfile, committed only in the worktree: same
+        // path, different content — the marker `ci_command` looks for.
+        sh(
+            &repo.join("../wt-x"),
+            "mkdir -p ci && printf 'FROM alpine:3\\nRUN touch /feature-marker.txt\\n' \
+             > ci/Dockerfile && git add -A && git commit -qm 'feature dockerfile'",
+        );
+
+        std::env::set_current_dir(&repo).unwrap();
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        set_ci_command_with_image(&mut db, "test -f /feature-marker.txt", "dockerfile:ci/Dockerfile");
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            msg.contains("ci=PASS"),
+            "CI should have built the image from feature/x's own worktree \
+             Dockerfile (which bakes in /feature-marker.txt), not main's — got: {}",
             msg
         );
         assert!(db.features["x"].ci_checks_green);
