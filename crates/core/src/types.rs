@@ -1404,6 +1404,41 @@ pub struct SandboxConfig {
     /// `unlimited` emits no flag.
     #[serde(default)]
     pub pids: String,
+    /// Grants the confined container the underlying kernel privilege a
+    /// nested container engine needs to run containers of its own — its own
+    /// isolated, ephemeral namespace/cgroup capability. Serde default
+    /// `false`, so an existing `local.json`/`.forgectl.yaml` with no opinion
+    /// here keeps today's guarantee that nothing inside a confined container
+    /// can start a container of its own (`sandbox-docker-in-docker`).
+    ///
+    /// Never grants, mounts, or proxies the host's `/var/run/docker.sock`,
+    /// and never makes the host daemon reachable from inside the container —
+    /// that guarantee holds identically whether this is `false` or `true`,
+    /// because it comes entirely from what `forge_sandbox` never wires up,
+    /// not from this flag. See `forge_sandbox::docker_argv`'s module doc for
+    /// exactly what setting this relaxes.
+    ///
+    /// A generic capability grant only — privileged mode / the raw
+    /// namespace-cgroup capability a nested engine needs, full stop. It does
+    /// not choose, install, or manage a container engine for the caller.
+    /// `forge_workflow::run_ci`'s own trusted test-suite container is the
+    /// one caller that also concretely bootstraps and manages an inner
+    /// `dockerd` on top of this grant (`ci/docker-entrypoint.sh`), because
+    /// the operator has chosen Docker as this project's own CI isolation
+    /// tool — that bootstrap lives entirely in that image's own entrypoint,
+    /// not in `forge_sandbox`. Every other caller that can set this —
+    /// `forge_ci`'s per-repo `ci-exec`/`ci-worker` steps (requested via the
+    /// `nested_containers` capability and operator-granted the same way
+    /// `network` is, see `crate::container_capability`) and `workctl
+    /// sandbox set --nested-containers` for the agent execution sandbox —
+    /// runs an arbitrary, user-supplied image: `forge_sandbox` never assumes
+    /// Docker specifically for those two paths, and the image is entirely
+    /// responsible for including or self-bootstrapping whichever container
+    /// tool it wants (Docker, Podman, or anything else) and for
+    /// running/managing that tool's own daemon or engine itself, inside its
+    /// own entrypoint.
+    #[serde(default)]
+    pub nested_containers: bool,
 }
 
 impl SandboxConfig {

@@ -888,15 +888,28 @@ fn capability_refusal(reason: String) -> RunOutput {
 }
 
 /// `granted`'s capabilities, applied on top of whichever `SandboxConfig` the
-/// step would otherwise run in. `network()` is the only one wired up today
-/// (`flow-ci-container-capabilities`): granting it moves the container off
+/// step would otherwise run in. `network()` grants moved the container off
 /// the harness's deny-by-default `--network=none` onto `bridge`, the same
 /// value `workctl sandbox set --network bridge` already uses for the agent
 /// sandbox — one vocabulary for "this container may reach the network,"
-/// whichever caller is asking for it.
+/// whichever caller is asking for it. `nested_containers()`
+/// (`sandbox-docker-in-docker`) is the same pattern for
+/// `SandboxConfig::nested_containers`: granting it lets `forge_sandbox`
+/// relax exactly the hardening a nested container engine cannot run under
+/// (see `forge_sandbox::docker_argv`'s module doc) — this function only ever
+/// sets the field; it is never the thing that starts an inner daemon.
+/// Whichever image the step names is entirely responsible for including or
+/// self-bootstrapping whichever container engine it wants and running that
+/// engine's own daemon itself — the one exception is
+/// `forge_workflow::run_ci`'s own trusted `ci/Dockerfile` image, whose own
+/// entrypoint (not this function) concretely bootstraps an inner `dockerd`
+/// on top of the grant this function sets.
 fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> SandboxConfig {
     if granted.network() {
         cfg.network = "bridge".to_string();
+    }
+    if granted.nested_containers() {
+        cfg.nested_containers = true;
     }
     cfg
 }
