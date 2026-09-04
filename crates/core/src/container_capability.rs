@@ -43,27 +43,37 @@ use serde::{Deserialize, Serialize};
 /// (`--network=none`, the harness's default resource limits, and the image
 /// the workflow/project already named).
 ///
-/// `Network` is the only member today, deliberately
-/// (`flow-ci-container-capabilities`): the acceptance criteria this feature
-/// answers to name docker_args/image/resource grants as things a capability
-/// *could* eventually cover, not things this feature has to wire up. Landing
-/// one capability fully wired — declaration, operator grant, enforcement, a
-/// real confined-vs-granted test — is the more auditable choice over landing
-/// three half-wired ones; see this feature's handoff notes.
+/// `Network` was the only member for a while, deliberately
+/// (`flow-ci-container-capabilities`): the acceptance criteria that feature
+/// answered to named docker_args/image/resource grants as things a
+/// capability *could* eventually cover, not things that feature had to wire
+/// up. `NestedContainers` (`sandbox-docker-in-docker`) is the second: it
+/// requests [`crate::SandboxConfig::nested_containers`] — the
+/// underlying kernel privilege a nested container engine needs — the same
+/// request/grant shape `Network` already uses, so a step or project that
+/// wants to run containers of its own inside its confined container asks
+/// for it here, and only runs privileged when this node's operator has
+/// separately, out of band, granted it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ContainerCapability {
     #[serde(rename = "network")]
     Network,
+    #[serde(rename = "nested_containers")]
+    NestedContainers,
 }
 
 impl ContainerCapability {
     /// Every name a step or a grant may spell, in the order
     /// [`resolve`]'s refusal lists them.
-    pub const ALL: &'static [ContainerCapability] = &[ContainerCapability::Network];
+    pub const ALL: &'static [ContainerCapability] = &[
+        ContainerCapability::Network,
+        ContainerCapability::NestedContainers,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             ContainerCapability::Network => "network",
+            ContainerCapability::NestedContainers => "nested_containers",
         }
     }
 
@@ -72,6 +82,7 @@ impl ContainerCapability {
     pub fn parse(token: &str) -> Option<Self> {
         match token {
             "network" => Some(ContainerCapability::Network),
+            "nested_containers" => Some(ContainerCapability::NestedContainers),
             _ => None,
         }
     }
@@ -161,6 +172,14 @@ pub struct Granted {
 impl Granted {
     pub fn network(&self) -> bool {
         self.capabilities.contains(&ContainerCapability::Network)
+    }
+
+    /// Whether `nested_containers` was requested and granted — the caller
+    /// applies this onto a `SandboxConfig` the same way it applies
+    /// [`Self::network`]; see `crate::SandboxConfig::nested_containers`.
+    pub fn nested_containers(&self) -> bool {
+        self.capabilities
+            .contains(&ContainerCapability::NestedContainers)
     }
 }
 

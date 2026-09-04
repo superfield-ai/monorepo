@@ -986,7 +986,7 @@ CI is not hardcoded to any language, framework, or tool. The unit of CI work is 
 1. User sets the CI command: `forgectl set-ci-command "cargo test"`. That writes `ci.command` into the committed `.forgectl.yaml` at the code repo root — not into the plan store — so a second host cloning the repo runs the same CI without being told (see [Configuration](#configuration)). The edit is left uncommitted for review, like any other change to the working tree.
 2. User names an image the command runs in — `ci.image` in the same file (a local image, a remote reference, or `dockerfile:<path>` naming a Dockerfile the harness builds), or nothing at all, in which case `sandbox.image` (the agent's) is used (see [Sandboxing](#sandboxing) and "Why Docker only" below). With neither set, `run-ci`/`ci-exec` refuse by name rather than falling back to the host.
 3. `run-ci <feature>` checks out the feature branch, confines the step's commands inside a container built from the resolved image — mounting *only* the worktree, forwarding *no* ambient environment variable that `ci.env` does not name — records the conclusion, switches back to main. This is the push path: one node, run in place, against one feature's branch.
-4. The step's commands can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. They cannot themselves start containers (see "Docker-in-Docker" below) and cannot reach a binary, a file, or an environment variable the image and the mount do not already provide.
+4. The step's commands can be anything a plain `sh -c` inside that image can run: `cargo test`, `make ci`, a project's own test runner. They cannot reach a binary, a file, or an environment variable the image and the mount do not already provide, and they cannot start containers of their own unless the step explicitly opted into `nested_containers` (see "Nested containers" below).
 
 `.forgectl.yaml`'s own `ci.workflow: [{name, run}, ...]` — a list of named steps at the *project config* level, for when one command is not enough — parses and round-trips but nothing executes it yet; it is not the run-step mechanism below, which lives in the flow YAML a step is written in, not in this list.
 
@@ -1065,11 +1065,10 @@ ci:
   image: 'rust:1'   # omit to fall back to sandbox.image
 ```
 
-Docker-in-Docker — a CI script that itself runs `docker`, `docker compose`, or
-mounts `/var/run/docker.sock` — is **not supported**. Mounting the host's
-docker socket into a confined container hands back everything confinement took
-away, so there is no flag or config key that grants it; a `ci_command` that
-tries reaches a daemon the container cannot see. See "Docker-in-Docker" below.
+A `ci_command` that itself runs `docker`, `docker compose`, or the like needs
+the `nested_containers` capability — nothing does this by default, and
+mounting the host's docker socket is never how it works, however it is
+requested. See "Nested containers" below.
 
 ## Agent vendors
 
@@ -1323,13 +1322,41 @@ Note what this choice used *not* to rest on. Before `ci-runs-unconfined`, the CI
 
 The cost is real and worth stating: **the image must contain whatever the command needs.** A CI image needs the project's own toolchain (`cargo`, `pytest`, `make`, …), exactly as an agent image needs the agent CLI's runtime, `node_modules`, and credentials — a host-installed binary will not run inside a stock image. `ci.image`/`sandbox.image` naming a project's own toolchain image, rather than each `ci_command` reaching for whatever the host happened to have installed, is what makes a green gate portable across machines. A cache mount for that toolchain's dependencies (Cargo's registry, `node_modules`, pip's wheel cache) is not optional ergonomics — see "What it costs" in [`technical/universal-isolation.md`](technical/universal-isolation.md) — and `ci.docker_args` in `.forgectl.yaml` is the escape hatch to add one: extra `docker run` flags inserted before the image, the CI-side twin of the agent sandbox's `--arg` below.
 
-### Docker-in-Docker is not supported
+### Nested containers
 
-A `ci_command` cannot start a container. `docker_argv` never emits a `/var/run/docker.sock` mount by default, and while `ci.docker_args` *can* add arbitrary flags — including that mount — doing so hands the confined process the daemon's own access to the host, which is everything this section's other guarantees rest on; using it to run Docker-in-Docker is a project opting itself out of those guarantees, not a hole the harness leaves open by default. There is no supported path to it and none is planned — see "What it costs, stated up front" in [`technical/universal-isolation.md`](technical/universal-isolation.md) — and a project whose own tests need to start containers needs a different CI runner than this one, not a wider hole in this one.
+`docker_argv` never emits a `/var/run/docker.sock` mount, for any caller, opted
+in or not — that guarantee does not move. A step or an agent sandbox that
+genuinely needs to run containers of its own instead requests
+`forge_core::SandboxConfig::nested_containers` (serde default `false`): the
+underlying kernel privilege a nested container engine needs, granted the same
+way `network` already is (`capabilities: [nested_containers]`, checked
+against a node-local `capability_grants:` entry — see "Per-step capability
+grants" below), never a mount or a proxy back to the host daemon. Granting it
+relaxes exactly three of this document's own hardening defaults for that one
+container — `--cap-drop=ALL` becomes `--privileged`, `no-new-privileges` is
+not applied, and the container is not forced onto the non-root `--user`
+default — and nothing else.
+
+The split matters: `forge_workflow::run_ci`'s own trusted `ci/Dockerfile`
+image is the one place that also concretely bootstraps and manages a real
+inner `dockerd` on top of the grant (`ci/docker-entrypoint.sh`), because this
+project has chosen Docker as its own CI's isolation tool. Every other
+caller — `forge_ci`'s per-repo `ci-exec`/`ci-worker` steps, and `workctl
+sandbox set --nested-containers` for the agent sandbox — gets the privilege
+grant only: those run arbitrary, user-supplied images, so `forge_sandbox`
+never assumes Docker and never manages a daemon's lifecycle on their behalf.
+
+This project's own `.forgectl.yaml` does not currently request
+`nested_containers` for its own CI, despite having the machinery to: a
+resource-limited container spawned from *inside* an already-nested container
+hits a reproducible cgroup v2 controller-delegation failure on this host's
+kernel, which is exactly what this repo's own confinement tests do. See
+[`technical/universal-isolation.md`](technical/universal-isolation.md#nested-containers)
+for the full split, the real-Docker proof, and that limitation in detail.
 
 ### Per-step capability grants
 
-A `FlowStep` (`workctl`) or a `CiStep` (`ci.workflow`) may declare `capabilities: [network]` — a single step asking for more than the deny-by-default sandbox above, rather than the whole run being confined more loosely just for that one step's sake. `network` is the only capability wired up today; see [`technical/universal-isolation.md`](technical/universal-isolation.md#per-step-capability-grants) for why (the mechanism generalises, this feature lands one capability fully).
+A `FlowStep` (`workctl`) or a `CiStep` (`ci.workflow`) may declare `capabilities: [network]` and/or `capabilities: [nested_containers]` — a single step asking for more than the deny-by-default sandbox above, rather than the whole run being confined more loosely just for that one step's sake. `network` and `nested_containers` (see "Nested containers" above) are the two capabilities wired up today; see [`technical/universal-isolation.md`](technical/universal-isolation.md#per-step-capability-grants) for why the mechanism is built to generalise further.
 
 **The declaration alone grants nothing.** Both `FlowStep` and `CiStep` are committed, untrusted-author content, so a request is checked against `capability_grants:` in `~/.config/forgectl/config.yaml` — an operator's own node-local file, never `.forgectl.yaml` (refused there at parse time, by name, the same way a global-only key always has been — see [Configuration](#configuration) above) and never an environment variable (unlike `FORGECTL_CAPS`, which gates forgectl's own subcommands and is deliberately not reused here). An ungranted request refuses the step outright, before anything is spawned, naming what was asked for and the exact stanza that would grant it; an unrecognized capability name is refused the same way `.forgectl.yaml`'s other unknown keys are.
 

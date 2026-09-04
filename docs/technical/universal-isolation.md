@@ -78,11 +78,15 @@ policy like this quietly stops being followed.
   refusal has to name that plainly rather than falling back to the host, since
   a fallback that silently unconfines is worse than no policy: it makes the
   gate's meaning depend on the machine that ran it.
-- **Docker-in-Docker gets harder**, and the current examples show exactly that
-  — a CI script mounting `/var/run/docker.sock`. Mounting the host's docker
-  socket into a confined container hands back everything the container took
-  away. That case needs an answer, and "not supported" is an acceptable one as
-  long as it is written down here rather than discovered.
+- **Nested containers are an explicit, narrow opt-in, not a default.**
+  Mounting the host's `/var/run/docker.sock` into a confined container hands
+  back everything the container took away, so nothing ever does that, opted
+  in or not (see "Nested containers" below). A step or an agent sandbox that
+  genuinely needs to run containers of its own asks for the underlying
+  privilege instead, and that privilege necessarily relaxes some of this
+  document's own hardening (`--cap-drop=ALL`, `no-new-privileges`, the
+  non-root `--user` default) for that one container — the cost is real, and
+  it is confined to whichever container asked for it.
 - **`ci_command` stays opaque.** Confining the command does not mean parsing
   it. forgectl deliberately does not read the command's output for structure
   (`crates/ci/src/lib.rs`), and that stays true; this decision is about what
@@ -282,6 +286,125 @@ own `Cargo.lock`, through this same `run_ci` path: ungranted, it failed with
 `Could not resolve host: index.crates.io` — the exact error this repository's
 gate has been hitting; granted, `cargo` updated the crates.io index and
 downloaded the workspace's dependencies.
+
+## Nested containers
+
+**Status: adopted 2026-09, implemented by `sandbox-docker-in-docker`.**
+`crates/sandbox/src/lib.rs` used to record "Docker-in-Docker is not
+supported" as a deliberate non-goal: a `ci_command` that itself started
+containers had no supported path, because the only mechanism anyone reached
+for was mounting `/var/run/docker.sock` — which hands back everything
+confinement took away. That blocked a real, recurring need: a step or an
+agent that has to prove something about a container it spawns (a platform's
+own "run a build, then run and query a service container" flow — the same
+shape GitHub Actions' own docker-in-docker/services model covers) had nothing
+to opt into.
+
+**The guarantee never moved; a new opt-in sits beside it.**
+`forge_core::SandboxConfig::nested_containers` (serde default `false`) grants
+a confined container the underlying kernel privilege a nested container
+engine needs to run containers of its own — its own isolated, ephemeral
+namespace/cgroup capability. It never grants, mounts, or proxies the host's
+`/var/run/docker.sock`, and never makes the host daemon reachable from inside
+the container: that is unconditional, identical whether the field is `false`
+or `true`, because it comes entirely from what `forge_sandbox` never wires
+up. Setting it relaxes exactly three of this document's own hardening
+defaults, and only for the one container that opted in:
+`--cap-drop=ALL` becomes `--privileged`, `--security-opt=no-new-privileges`
+is not applied, and the container is not forced onto the mounted directory's
+owning `--user`. `docker_argv_with_lifecycle` also forwards
+`FORGE_NESTED_CONTAINERS=1` — a literal value, not a forwarded name — so an
+image can tell it has the grant; `sandbox_summary` (`workctl sandbox show`,
+`run-ci`'s own banner) always names the grant when present, so it is never
+silently different from what an operator reads.
+
+**The split, by caller — this is the one thing to get right.** The same
+field serves three callers, but only one of them gets Docker-specific help:
+
+- **`forge_workflow::run_ci`'s own trusted test-suite container**
+  (`ci/Dockerfile`, `ci/docker-entrypoint.sh`) is this project's own CI, and
+  the operator has chosen Docker as this project's own process-isolation
+  tool. For this caller alone, `ci/docker-entrypoint.sh` concretely
+  bootstraps and manages a real inner `dockerd` on top of the grant: its own
+  storage under `/var/lib/forge-dind`, a readiness wait, `DOCKER_HOST`
+  pointed at it before the CI command runs. This is committed image content,
+  not `forge_sandbox` code — `forge_sandbox` itself never starts anything.
+  It is reached the same way "`ci.command` capability grants" above already
+  describes: `.forgectl.yaml`'s `ci.capabilities` would request
+  `nested_containers` alongside `network`, a node-local
+  `capability_grants:` entry would grant it, and
+  `crates/ci/src/exec.rs::apply_granted_capabilities` sets the field on the
+  same `SandboxConfig` `ci/Dockerfile` runs in — **this project's own
+  `.forgectl.yaml` does not request it**, deliberately, for the reason in
+  "Known limitation" below.
+- **`forge_ci`'s per-repo `ci-exec`/`ci-worker` steps, and workctl's agent
+  execution sandbox** both run arbitrary, user-supplied images. For these,
+  `nested_containers` is a generic capability grant only — `forge_sandbox`
+  never assumes Docker specifically and never manages an inner daemon's
+  lifecycle on the caller's behalf. The image is entirely responsible for
+  including or self-bootstrapping whichever container tool it wants (Docker,
+  Podman, or anything else) and for running/managing that tool's own daemon
+  or engine itself, inside its own entrypoint. A `ci.workflow`/`FlowStep`
+  step requests it the same way it requests `network` (`capabilities:
+  [nested_containers]`, resolved against the same node-local
+  `capability_grants:`); the agent sandbox has no untrusted-author step to
+  distrust, so `workctl sandbox set --nested-containers` sets the field
+  directly, the operator's own local choice, the same way
+  `workctl sandbox set --network bridge` already works.
+
+**Proof.** `crates/sandbox/src/lib.rs`'s
+`nested_containers_defaults_to_false_and_changes_nothing` and
+`nested_containers_grants_privilege_and_relaxes_only_those_three_defaults`
+are the argv-level defeat/opt-in pair. `crates/ci/src/exec_tests.rs`'s
+`nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine`
+is the real-Docker, end-to-end proof for the generic-grant callers: a scratch
+Alpine image that installs Docker and starts its own inner `dockerd`
+unconditionally, in its own entrypoint, without reading anything
+forgectl-specific — proving the grant alone is sufficient — actually runs
+`docker run hello-world` against its own nested daemon when granted, and is
+refused before anything spawns when it is not. Manual verification against
+`ci/Dockerfile`+`ci/docker-entrypoint.sh` (the `run_ci`-specific path) ran a
+real `docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1` container
+built from that Dockerfile and confirmed, against real Docker: a nested
+`hello-world` run succeeds; the host's `/var/run/docker.sock` is absent
+inside the container and a container started on the actual host is invisible
+to the inner daemon's own `docker ps`; two such confined containers started
+concurrently each spawn a container with the same name and port with no
+conflict (separate inner daemons, not a shared one); a marker written into a
+nested container's storage does not survive the outer `--rm` container being
+replaced by a fresh one (ephemeral, not persisted); a nested service
+container is reachable from the confined step's own primary process over the
+inner network and is gone once the step tears it down (the GitHub-Actions
+`services:` shape); and, without the grant (the default), `docker` refuses
+inside the container exactly as it always has. All of the above was run as a
+single, unlimited (no `--cpus`/`--memory`) nested spawn — see the limitation
+below for what changes when a *second* level of nesting also carries resource
+limits.
+
+**Known limitation: a resource-limited container spawned from inside an
+already-nested container can fail on this host's kernel/cgroup setup.**
+`docker_argv` applies `--cpus`/`--memory` (cgroup v2's "domain" controllers)
+to every confined spawn by default. Nesting a *third* level — a
+`nested_containers`-granted container whose own inner daemon spawns a
+resource-limited container, which is exactly what this repo's own
+`ci-exec`/agent-sandbox confinement tests do when run through `run-ci`'s
+own `nested_containers`-granted image — hits `cannot enter cgroupv2
+"/sys/fs/cgroup/..." with domain controllers -- it is in an invalid/threaded
+state` from `runc`, reproducibly, on this host. Isolated to exactly two
+flags: adding `--cpus` or `--memory` to a doubly-nested spawn reproduces it;
+`--pids-limit` and `--cap-drop=ALL` do not. This is a host cgroup-delegation
+limitation, not a `forge_sandbox` bug — `--exec-opt
+native.cgroupdriver=cgroupfs` on the inner `dockerd` was tried and did not
+resolve it, and it reproduces identically serial or concurrent. Until this is
+resolved (likely needs host-level cgroup delegation work, or dropping
+resource limits specifically on doubly-nested spawns — a real product
+tradeoff, not decided here), **this project's own `.forgectl.yaml` does not
+request `nested_containers`**, and anything that itself spawns a
+resource-limited confined container from inside a `nested_containers` grant
+(this repo's own CI included) should expect the same failure until it is.
+Single-level nesting (a confined container spawning containers of its own,
+resource-limited or not) is unaffected — only a *third* level with resource
+limits on the innermost spawn is.
 
 ## Per-step build caches
 

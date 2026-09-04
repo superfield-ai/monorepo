@@ -228,6 +228,7 @@
             cpus: "2".to_string(),
             memory: "2g".to_string(),
             pids: "512".to_string(),
+            ..Default::default()
         };
 
         db.select_history.push(SelectRecord {

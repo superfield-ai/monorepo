@@ -918,6 +918,129 @@ use forge_core::FlowExpect;
         assert!(err.contains("fetch"), "{}", err);
     }
 
+    // --- nested_containers, end to end through a real Docker step ---
+    //
+    // `sandbox-docker-in-docker`'s second caller: `forge_ci`'s per-repo
+    // `ci-exec`/`ci-worker` steps run an *arbitrary, user-supplied* image, so
+    // this suite deliberately never gives that image anything
+    // forgectl-specific to look for. The scratch image below installs Docker
+    // and starts its own inner dockerd, unconditionally, in its own
+    // entrypoint — it does not read `FORGE_NESTED_CONTAINERS` and does not
+    // know forgectl exists. What it needs from `forge_ci`/`forge_sandbox` is
+    // exactly one thing: the underlying privilege (`--privileged`, no
+    // `--cap-drop=ALL`, no `no-new-privileges`, no forced non-root `--user`)
+    // that lets its own `dockerd` start at all. Proving *that* alone is
+    // enough proves the split: nothing here is Docker-aware on forgectl's
+    // side.
+    fn write_self_bootstrapping_dind_image(dir: &std::path::Path) -> String {
+        std::fs::write(
+            dir.join("Dockerfile"),
+            "FROM alpine:3\n\
+             RUN apk add --no-cache docker\n\
+             COPY entrypoint.sh /entrypoint.sh\n\
+             RUN chmod +x /entrypoint.sh\n\
+             ENTRYPOINT [\"/entrypoint.sh\"]\n",
+        )
+        .unwrap();
+        // Entirely the image's own business, not forge_sandbox's: its own
+        // storage, its own readiness wait, its own decision to run dockerd at
+        // all. `forge_sandbox` never wrote a line of this.
+        std::fs::write(
+            dir.join("entrypoint.sh"),
+            "#!/bin/sh\n\
+             set -eu\n\
+             dockerd --data-root=/var/lib/scratch-dind --storage-driver=vfs \
+             >/tmp/dind.log 2>&1 &\n\
+             i=0\n\
+             while [ \"$i\" -lt 30 ]; do\n\
+             \x20 docker version >/dev/null 2>&1 && break\n\
+             \x20 i=$((i + 1))\n\
+             \x20 sleep 1\n\
+             done\n\
+             exec \"$@\"\n",
+        )
+        .unwrap();
+        format!("dockerfile:{}:{}", dir.join("Dockerfile").display(), dir.display())
+    }
+
+    /// The flagship proof for the second caller: a step whose image is
+    /// nothing forge_ci controls, self-bootstrapping its own nested engine on
+    /// top of nothing but the generic `nested_containers` grant, actually
+    /// running a container of its own inside the confined step.
+    #[test]
+    fn nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let dir = scratch("nested-containers-step");
+        let image = write_self_bootstrapping_dind_image(&dir);
+
+        // `network` too: the outer container's own `--network=none` default
+        // blocks the *inner* daemon's egress just as it would any other
+        // process in the container, so pulling `hello-world` needs both
+        // grants — the realistic combination a repo actually configures
+        // (see this project's own `.forgectl.yaml`).
+        let mut step = run_step("nested", &["docker run --rm hello-world"]);
+        step.container = Some(image);
+        step.capabilities = vec!["nested_containers".to_string(), "network".to_string()];
+        let both_grants = vec![
+            CapabilityGrant {
+                capability: "nested_containers".to_string(),
+                step: String::new(),
+            },
+            CapabilityGrant {
+                capability: "network".to_string(),
+                step: String::new(),
+            },
+        ];
+
+        let granted = RunExecutor.run_full_env_with_grants(
+            &step,
+            Some(&dir),
+            None,
+            &[],
+            &both_grants,
+            None,
+        );
+        assert!(granted.success, "{}", granted.stderr);
+        assert!(
+            granted.stdout.contains("Hello from Docker"),
+            "the step's own inner daemon never actually ran anything: {}",
+            granted.stdout
+        );
+
+        // Defeat run: the identical step (still requesting both
+        // capabilities) with only `network` granted — not
+        // `nested_containers` — is refused before anything spawns, proof
+        // the nested-containers grant specifically, not `network` and not
+        // the image alone, is what made the run above work.
+        let network_only = vec![CapabilityGrant {
+            capability: "network".to_string(),
+            step: String::new(),
+        }];
+        let ungranted = RunExecutor.run_full_env_with_grants(
+            &step,
+            Some(&dir),
+            None,
+            &[],
+            &network_only,
+            None,
+        );
+        assert!(!ungranted.success);
+        assert!(
+            ungranted.stderr.contains("nested_containers"),
+            "{}",
+            ungranted.stderr
+        );
+        assert!(
+            ungranted.exit_code.is_none(),
+            "an ungranted request must refuse before a container is even spawned"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // --- cache mounts, end to end through `ci_exec` ---
     //
     // `ci-build-cache-capability`'s own flagship proof, built the same way
