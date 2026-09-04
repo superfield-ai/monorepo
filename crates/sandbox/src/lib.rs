@@ -324,6 +324,18 @@ pub const DOCKERFILE_PREFIX: &str = "dockerfile:";
 /// gets a new tag instead of a stale image continuing to answer under the
 /// old name. `docker build`'s own layer cache still applies underneath.
 pub fn resolve_image(image: &str) -> Result<String, String> {
+    resolve_image_in(image, None)
+}
+
+/// Same as [`resolve_image`], but a `dockerfile:<path>` spec is read and
+/// built relative to `dir` rather than this process's own CWD, when `dir` is
+/// given. Callers that are about to run the command itself somewhere other
+/// than their own CWD — a feature's linked worktree, say — pass that same
+/// directory here, so the image that gets built and the source the command
+/// sees always come from the same place. `dir: None` is byte-for-byte the
+/// old [`resolve_image`] behaviour (paths resolved against the caller's
+/// CWD), which is what every caller that never runs elsewhere still wants.
+pub fn resolve_image_in(image: &str, dir: Option<&str>) -> Result<String, String> {
     let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
         return Ok(image.to_string());
     };
@@ -338,17 +350,29 @@ pub fn resolve_image(image: &str) -> Result<String, String> {
             (spec.to_string(), parent)
         }
     };
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("cannot read Dockerfile {}: {}", path, e))?;
+    let (read_path, build_path, build_context) = match dir {
+        Some(base) => (
+            Path::new(base).join(&path),
+            Path::new(base).join(&path).display().to_string(),
+            Path::new(base).join(&context).display().to_string(),
+        ),
+        None => (
+            std::path::PathBuf::from(&path),
+            path.clone(),
+            context.clone(),
+        ),
+    };
+    let bytes = std::fs::read(&read_path)
+        .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
     let tag = format!("forge-sandbox/{:016x}", fnv1a(&bytes));
     let status = Command::new("docker")
-        .args(["build", "-f", &path, "-t", &tag, &context])
+        .args(["build", "-f", &build_path, "-t", &tag, &build_context])
         .status()
         .map_err(|e| format!("cannot run docker build: {}", e))?;
     if !status.success() {
         return Err(format!(
             "docker build -f {} -t {} {} failed",
-            path, tag, context
+            build_path, tag, build_context
         ));
     }
     Ok(tag)
