@@ -1346,13 +1346,18 @@ sandbox set --nested-containers` for the agent sandbox — gets the privilege
 grant only: those run arbitrary, user-supplied images, so `forge_sandbox`
 never assumes Docker and never manages a daemon's lifecycle on their behalf.
 
-This project's own `.forgectl.yaml` does not currently request
-`nested_containers` for its own CI, despite having the machinery to: a
-resource-limited container spawned from *inside* an already-nested container
-hits a reproducible cgroup v2 controller-delegation failure on this host's
-kernel, which is exactly what this repo's own confinement tests do. See
+This project's own `.forgectl.yaml` requests `nested_containers` for its own
+CI. It used not to: a resource-limited container spawned from *inside* an
+already-nested container hit a reproducible cgroup v2 controller-delegation
+failure on this host's kernel, which is exactly what this repo's own
+confinement tests do. The cause was the container's own root cgroup arriving
+with nothing delegated to it (`cgroup.subtree_control` empty, member
+processes still sitting directly in it), not a `forge_sandbox` bug;
+`ci/docker-entrypoint.sh` now delegates it before the inner `dockerd` starts,
+the same way upstream `docker:*-dind` images do. See
 [`technical/universal-isolation.md`](technical/universal-isolation.md#nested-containers)
-for the full split, the real-Docker proof, and that limitation in detail.
+for the full split, the real-Docker proof, and that resolved limitation in
+detail.
 
 ### Per-step capability grants
 

@@ -335,8 +335,9 @@ field serves three callers, but only one of them gets Docker-specific help:
   `capability_grants:` entry would grant it, and
   `crates/ci/src/exec.rs::apply_granted_capabilities` sets the field on the
   same `SandboxConfig` `ci/Dockerfile` runs in — **this project's own
-  `.forgectl.yaml` does not request it**, deliberately, for the reason in
-  "Known limitation" below.
+  `.forgectl.yaml` requests it**, for the same reason: see "Resolved
+  limitation" below for the doubly-nested resource-limit failure this used
+  to hit, and its fix.
 - **`forge_ci`'s per-repo `ci-exec`/`ci-worker` steps, and workctl's agent
   execution sandbox** both run arbitrary, user-supplied images. For these,
   `nested_containers` is a generic capability grant only — `forge_sandbox`
@@ -377,31 +378,58 @@ container is reachable from the confined step's own primary process over the
 inner network and is gone once the step tears it down (the GitHub-Actions
 `services:` shape); and, without the grant (the default), `docker` refuses
 inside the container exactly as it always has. All of the above was run as a
-single, unlimited (no `--cpus`/`--memory`) nested spawn — see the limitation
-below for what changes when a *second* level of nesting also carries resource
-limits.
+single, unlimited (no `--cpus`/`--memory`) nested spawn — see "Resolved
+limitation" below for what a resource-limited *second* level of nesting
+needed, and needs no longer.
 
-**Known limitation: a resource-limited container spawned from inside an
-already-nested container can fail on this host's kernel/cgroup setup.**
-`docker_argv` applies `--cpus`/`--memory` (cgroup v2's "domain" controllers)
-to every confined spawn by default. Nesting a *third* level — a
-`nested_containers`-granted container whose own inner daemon spawns a
-resource-limited container, which is exactly what this repo's own
-`ci-exec`/agent-sandbox confinement tests do when run through `run-ci`'s
-own `nested_containers`-granted image — hits `cannot enter cgroupv2
-"/sys/fs/cgroup/..." with domain controllers -- it is in an invalid/threaded
-state` from `runc`, reproducibly, on this host. Isolated to exactly two
-flags: adding `--cpus` or `--memory` to a doubly-nested spawn reproduces it;
-`--pids-limit` and `--cap-drop=ALL` do not. This is a host cgroup-delegation
-limitation, not a `forge_sandbox` bug — `--exec-opt
-native.cgroupdriver=cgroupfs` on the inner `dockerd` was tried and did not
-resolve it, and it reproduces identically serial or concurrent. Until this is
-resolved (likely needs host-level cgroup delegation work, or dropping
-resource limits specifically on doubly-nested spawns — a real product
-tradeoff, not decided here), **this project's own `.forgectl.yaml` does not
-request `nested_containers`**, and anything that itself spawns a
-resource-limited confined container from inside a `nested_containers` grant
-(this repo's own CI included) should expect the same failure until it is.
+**Resolved limitation (`sandbox-nested-cgroup-limitation`): a
+resource-limited container spawned from inside an already-nested container
+used to fail on this host's kernel/cgroup setup.** `docker_argv` applies
+`--cpus`/`--memory` (cgroup v2's "domain" controllers) to every confined
+spawn by default. Nesting a *third* level — a `nested_containers`-granted
+container whose own inner daemon spawns a resource-limited container, which
+is exactly what this repo's own `ci-exec`/agent-sandbox confinement tests do
+when run through `run-ci`'s own `nested_containers`-granted image — used to
+hit `cannot enter cgroupv2 "/sys/fs/cgroup/docker" with domain controllers --
+it is in an invalid state`/`in threaded mode` from `runc`, reproducibly, on
+this host. Isolated to exactly two flags: adding `--cpus` or `--memory` to a
+doubly-nested spawn reproduced it; `--pids-limit` and `--cap-drop=ALL` did
+not.
+
+**Root cause.** A `nested_containers`-granted container's own root cgroup
+(`/sys/fs/cgroup` as seen from inside it, the delegation boundary the host's
+dockerd hands it) arrives with an *empty* `cgroup.subtree_control` — no
+controller pushed down to children — while every process the outer `docker
+run --privileged` starts (this entrypoint, and everything it forks,
+including the inner `dockerd` itself) sits directly in that root cgroup as a
+member process. Cgroup v2's "no internal process constraint" then blocks the
+inner `dockerd` from enabling a *domain* controller (`cpu`, `memory`) for its
+own children: the leaf cgroup it creates for a doubly-nested `--cpus`/
+`--memory` container lands in an invalid domain/threaded state. `pids` and
+the capability drop never touched a domain controller, so they were
+unaffected — consistent with what was already isolated. A single level of
+nesting never hit this because the *outer* container's own `--cpus`/
+`--memory` ceiling is applied by the *host's* dockerd, which delegates
+cleanly; it is only the container's own internal root, as seen by anything
+running inside it, that starts undelegated. `--exec-opt
+native.cgroupdriver=cgroupfs` on the inner `dockerd` made no difference
+because cgroupfs was already dockerd's default in this image (no systemd
+inside the container to detect) — the missing piece was never the cgroup
+driver, it was delegation into the container's own root.
+
+**Fix.** `ci/docker-entrypoint.sh` now runs the identical delegation step
+upstream `docker:*-dind` images ship in their own entrypoint, before
+starting the inner `dockerd`, and only when `nested_containers` was granted:
+move every process already in the root cgroup into a child `init` cgroup
+(clearing the "member processes" blocker), then write every controller
+listed in `cgroup.controllers` into `cgroup.subtree_control` (delegating
+`cpu`/`memory`/`pids`/etc. down to whatever the inner `dockerd` creates
+under root, e.g. its own `/docker` parent). Verified directly on this host:
+a doubly-nested `docker run --cpus=2 --memory=4g --memory-swap=4g
+--pids-limit=512 --cap-drop=ALL` — the exact flag shape `docker_argv`
+produces — now succeeds as the very first spawn inside a freshly started
+`nested_containers` container, repeatably. This project's own
+`.forgectl.yaml` requests `nested_containers` again as of this fix.
 Single-level nesting (a confined container spawning containers of its own,
 resource-limited or not) is unaffected — only a *third* level with resource
 limits on the innermost spawn is.
