@@ -1,11 +1,12 @@
 //! `flowd` — the per-node daemon (`docs/technical/daemon.md`).
-//! `flowd-bound-scaffold`: self-check, then a `run_step`-only socket server.
-//! No container is spawned yet (criterion 1); `flowd-switch-run-executor`
-//! adds that.
+//! `flowd-bound-scaffold` built the self-check and the socket skeleton.
+//! `flowd-switch-run-executor` (this feature) is what makes it actually
+//! spawn containers for `run_step`, reconcile orphaned state at startup
+//! (§8) before accepting any connection, and write the run ledger (§7.3).
 
 use forge_flowd::config::load_flowd_config;
 use forge_flowd::selfcheck::{real_paths, self_check};
-use forge_flowd::server;
+use forge_flowd::server::{self, ServerRoots};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -70,6 +71,48 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // §3's self-check table defers "docker answers --version" to this
+    // feature (`flowd-bound-scaffold`'s own doc comment on
+    // `crate::selfcheck`: "none of those mechanisms ... exist in this
+    // feature"). It exists now: a run step's confinement is unreachable
+    // without docker, and §8's crash-recovery reconciliation below needs it
+    // too, so this is checked before either.
+    if !forge_sandbox::docker_available() {
+        eprintln!(
+            "flowd: refusing to start: `docker version` did not succeed. flowd's uid must be \
+             able to reach the docker socket (see scripts/install-flowd.sh's SupplementaryGroups \
+             docker setting) before it can serve run_step requests."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // §8: "flowd crashes mid-run. On next start, before accepting: docker ps
+    // --filter label=flowd.run → docker rm -f each; rm -rf run_root/*." Done
+    // here, after the self-check and the docker check, and strictly before
+    // `server::bind`/`serve` — no connection is ever accepted before this
+    // returns.
+    match forge_flowd::reconcile::reconcile_orphans(&config.run_root) {
+        Ok(report) => {
+            if !report.removed_containers.is_empty() || !report.removed_run_entries.is_empty() {
+                eprintln!(
+                    "flowd: reconciled {} orphaned container(s) and {} leftover run \
+                     director{}y from a previous run",
+                    report.removed_containers.len(),
+                    report.removed_run_entries.len(),
+                    if report.removed_run_entries.len() == 1 {
+                        ""
+                    } else {
+                        "ies"
+                    }
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("flowd: refusing to start: could not reconcile orphaned state: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let listener = match server::bind(&config.socket) {
         Ok(listener) => listener,
         Err(e) => {
@@ -82,10 +125,15 @@ fn main() -> ExitCode {
     };
 
     eprintln!("flowd: listening on {}", config.socket.display());
+    let roots = ServerRoots {
+        run_root: config.run_root.clone(),
+        cache_root: config.cache_root.clone(),
+        log_root: config.log_root.clone(),
+    };
     // §5.2's "re-read from disk on every request" — applied to
     // `capability_grants` here too, so a live grant edit takes effect on
     // the next connection without a restart.
-    server::serve(&listener, move || {
+    server::serve(&listener, &roots, move || {
         load_flowd_config(&config_path)
             .map(|c| c.capability_grants)
             .unwrap_or_else(|e| {

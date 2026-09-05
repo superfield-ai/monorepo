@@ -1,103 +1,101 @@
-//! The client side of flowd's `run_step` request — `BoundRequest`, the
-//! sealed [`Bound`], and [`resolve_bound`] — plus the wire types both this
-//! module and `crates/flowd` use to speak the same JSON
-//! (`docs/technical/daemon.md` §4). `flowd-bound-scaffold`
-//! (`docs/technical/flowd.md`'s phased-migration step 1).
+//! The client side of flowd's `run_step` request (`docs/technical/daemon.md`
+//! §4, §6) — [`RunStepArgs`], [`run_step`], and the wire types both this
+//! module and `crates/flowd` use to speak the same JSON.
 //!
-//! ## What this module is not, yet
+//! `flowd-bound-scaffold` (step 1 of the phased migration) built a version of
+//! this module that only resolved capability grants and handed back an unused
+//! `Bound` sandwich, deliberately never spawning anything — see that
+//! feature's own doc comment, preserved in git history. `flowd-switch-run-executor`
+//! (this feature) is what daemon.md's own comment predicted would happen to
+//! it: "superseded by `ran` the moment flowd-switch-run-executor makes flowd
+//! actually spawn the container." The `Bound`/sealed-fields design is gone —
+//! there is nothing left to seal once flowd, not the caller, does the
+//! spawning — and this module now speaks daemon.md §4's real `run_step`
+//! protocol: send everything flowd needs to run a step's commands inside a
+//! container it builds, get back the finished run's `exit_code`/`stdout`/
+//! `stderr`, or a refusal, or an error.
 //!
-//! [`resolve_bound`] has no caller in this feature — criterion 7 requires
-//! `RunExecutor` (`crates/ci/src/exec.rs`) to keep calling
-//! `container_capability::resolve` unchanged until `flowd-switch-run-executor`
-//! switches it. So everything here is exercised only by this module's own
-//! tests until that later feature wires it in. That is deliberate, not an
-//! oversight: see this feature's handoff notes on why `container_capability.rs`
-//! and its one caller are frozen for this step.
+//! ## Where this deviates from §4's wire shape, and why
 //!
-//! ## The one protocol decision this feature had to make that `daemon.md`
-//! §4 does not specify
-//!
-//! §4 enumerates exactly three response kinds — `refused`, `ran`, `error` —
-//! written for the *finished* system, where a successful `run_step` always
-//! means a container was spawned (`ran` carries `exit_code`,
-//! `container_bytes`, and so on). Criterion 1 requires this step to resolve
-//! capabilities and answer "a refusal or a `Bound`" *without* spawning
-//! anything — there is no run to report `exit_code` or `duration_ms` for.
-//! Answering `ran` with fabricated zero/empty fields would be a fabricated
-//! run record for a run that never happened, which is worse than deviating
-//! from the enumerated set. The conservative, spec-consistent choice made
-//! here: a fourth response kind, `bound` (see [`wire::RunStepResponse::Bound`]),
-//! used only in this feature and superseded by `ran` the moment
-//! `flowd-switch-run-executor` makes flowd actually spawn the container.
-//! `refused` and `error` are unchanged from §4 — those two do not depend on
-//! whether a container was spawned, so there was nothing to decide for them.
+//! §4 writes the request as carrying `step: FlowStep` (the whole step
+//! definition) plus a separately-computed `sandbox`. This module instead
+//! sends `commands: Vec<String>` — the step's `run:` list already rendered
+//! through shell-quoting/`timeout`-wrapping exactly the way
+//! `crates/ci/src/exec.rs::command_for_step` always has — rather than the raw
+//! `FlowStep`. Two reasons: first, that rendering is a pure function with
+//! caller-specific inputs (`step.shell`, `step.timeout_minutes`) that has
+//! lived in `forge_ci` since before flowd existed, and duplicating it inside
+//! flowd would be a second place the same shell-quoting rule could drift from
+//! the first; second, sending the already-rendered commands is what lets
+//! `RunExecutor` keep resolving `step.working_directory` against the
+//! caller's own worktree root exactly as it always has, with no change to
+//! `command_for_step`'s behaviour. flowd still receives everything it needs
+//! to build the `SandboxConfig` and run those commands confined — it is
+//! simply handed the already-rendered argv strings instead of re-deriving
+//! them from a `FlowStep` it would otherwise have to parse identically.
+//! `docs/technical/daemon.md` §4's `Bound`-kind precedent (this same module,
+//! one feature ago) already establishes that a documented, reasoned deviation
+//! from the literal wire shape is acceptable when the finished-system shape
+//! does not yet fit what a given step of the migration needs.
 
+use crate::cache::CacheMount;
 use crate::types::SandboxConfig;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// A caller's request to run one step under flowd's confinement decision.
-///
-/// Deliberately narrow for this feature: only what capability resolution
-/// needs (`docs/technical/daemon.md` §6.2-§6.3). `secrets`, `project`,
-/// `workdir`, `extra_env`, `run_id` — the rest of §4's `run_step` request —
-/// belong to `flowd-secrets` and `flowd-switch-run-executor`, which extend
-/// this request rather than this feature guessing their shape early.
-pub struct BoundRequest<'a> {
+/// A caller's request to run a step's already-rendered commands inside
+/// flowd's confinement decision (`docs/technical/daemon.md` §6).
+pub struct RunStepArgs<'a> {
     pub step_id: &'a str,
-    /// Capability names exactly as a step's `capabilities:` list wrote
-    /// them (`container_capability::ContainerCapability::parse`'s
-    /// vocabulary, ported and extended on flowd's side).
+    /// Capability names exactly as the step's `capabilities:` list wrote
+    /// them.
     pub capabilities: &'a [String],
     /// The `SandboxConfig` the caller would use if the request is granted —
-    /// `None` if there is no step-level `container:` and no caller-supplied
-    /// image. Passed in, not recomputed inside `Bound`, so the container
-    /// decision `resolve_bound` saw is provably the same one a later spawn
-    /// would use (`docs/technical/flowd.md`'s "Proposed design" section,
-    /// carried into the daemon).
-    pub confining_container: Option<&'a SandboxConfig>,
+    /// always `Some` for a confined call (the only kind this module sends;
+    /// an unconfined step never reaches flowd at all, see
+    /// `crates/ci/src/exec.rs`'s module doc on the host-exec fallback).
+    pub sandbox: &'a SandboxConfig,
+    /// The step's `run:` commands, already rendered by
+    /// `command_for_step` (shell-quoted, `timeout`-wrapped where the step
+    /// asks for it). Run in order, stopping at the first failure — the same
+    /// fail-fast contract `run_commands_env` already carries.
+    pub commands: &'a [String],
+    /// The caller's worktree — bind-mounted read-write at the same absolute
+    /// path inside the container, the one mount a confined run step gets.
+    pub workdir: &'a Path,
+    /// `step.env` plus the caller's `extra_env`, already merged — literal
+    /// `-e NAME=value` flags, not names whose value flowd's own environment
+    /// would supply.
+    pub env: &'a [(String, String)],
+    pub cache: &'a [CacheMount],
+    pub cache_root: Option<&'a Path>,
+    pub run_id: &'a str,
+    /// For `SecretGrant.project` matching (`flowd-secrets`); empty for a
+    /// caller with no project concept (a bare `workctl` flow step).
+    pub project: &'a str,
+    /// The sha this run is building, for the run ledger (§7.3); empty when
+    /// the caller has none (a flow step outside `ci-exec`'s worktree-per-sha
+    /// model).
+    pub sha: &'a str,
+    /// `ci_workflow_hash()`, for the same ledger line; empty on the same
+    /// terms as `sha`.
+    pub workflow_hash: &'a str,
 }
 
-/// One secret's delivery mount. Always empty in this feature's `Bound`
-/// values — no `SecretGrant` exists yet (`flowd-secrets`) — kept as a real
-/// field now, rather than added later, so `into_sandbox_and_mounts`'s
-/// signature does not have to change under `flowd-secrets`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SecretMount {
-    pub name: String,
-    pub host_path: PathBuf,
-    pub container_path: PathBuf,
-}
-
-/// What a successful [`resolve_bound`] call returns.
-///
-/// Sealed: both fields are private, and this module exports no public way
-/// to construct one other than [`resolve_bound`] succeeding. The only way to
-/// use one is [`Bound::into_sandbox_and_mounts`], which consumes `self` and
-/// returns both fields together — a caller cannot fetch `secret_mounts` and
-/// the sandbox config as two independent steps and let them drift apart.
-///
-/// # Compile-time enforcement
-///
-/// Constructing a `Bound` from outside this module — even elsewhere in this
-/// crate — fails to compile, because `sandbox`/`secret_mounts` are private
-/// and there is no `pub fn new`/public struct-literal path. This is checked
-/// by a real doctest, not just asserted in prose:
-///
-/// ```compile_fail
-/// # use forge_core::bound::Bound;
-/// let _ = Bound { sandbox: Default::default(), secret_mounts: Vec::new() };
-/// ```
-#[derive(Debug)]
-pub struct Bound {
-    sandbox: SandboxConfig,
-    secret_mounts: Vec<SecretMount>,
-}
-
-impl Bound {
-    /// The only way to use a `Bound`. Consumes `self`.
-    pub fn into_sandbox_and_mounts(self) -> (SandboxConfig, Vec<SecretMount>) {
-        (self.sandbox, self.secret_mounts)
-    }
+/// One finished, already-scrubbed run — `docs/technical/daemon.md` §4's
+/// `ran` response.
+#[derive(Debug, Clone)]
+pub struct RanStep {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    /// `docker inspect --size`'s `SizeRw`, when flowd could measure it.
+    pub container_bytes: Option<u64>,
+    /// The command that failed, when one did — mirrors
+    /// `crate::exec::RunOutput::failed_command` (an additive field beyond
+    /// §4's literal shape, same justification as the deviation documented
+    /// above).
+    pub failed_command: Option<String>,
 }
 
 /// A policy refusal — `docs/technical/daemon.md` §4's `refused` response.
@@ -109,7 +107,7 @@ pub struct Refusal {
     pub fix: Option<String>,
 }
 
-/// Everything [`resolve_bound`] can fail with.
+/// Everything [`run_step`] can fail with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundError {
     /// flowd answered `refused` — a policy answer, not a failure of flowd
@@ -120,6 +118,8 @@ pub enum BoundError {
     Flowd { error_kind: String, message: String },
     /// The socket could not be reached at all (`ENOENT`, `ECONNREFUSED`,
     /// `EACCES`) — a refusal *by the client*, before any request, per §4.
+    /// The message is the fixed shape §4 specifies: the socket path, the
+    /// command that needed it, and the check to run.
     Unreachable(String),
     /// A response flowd sent could not be parsed as this protocol expects
     /// (a length prefix but malformed/foreign JSON, an unrecognized `kind`).
@@ -149,7 +149,7 @@ impl std::fmt::Display for BoundError {
 /// reason `docker_argv` is one function shared by both `docker run` callers
 /// (`crates/sandbox`'s doc comment).
 pub mod wire {
-    use super::SecretMount;
+    use super::CacheMount;
     use crate::types::SandboxConfig;
     use serde::{Deserialize, Serialize};
 
@@ -162,13 +162,26 @@ pub mod wire {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RunStepRequest {
         pub protocol: u32,
-        /// Always `"run_step"` in this feature — `daemon.md` §4 also
-        /// defines a `"gate"` kind, which `flowd-gate-authority` adds; this
-        /// module has no reason to construct one yet.
+        /// Always `"run_step"` — `daemon.md` §4 also defines a `"gate"`
+        /// kind, which `flowd-gate-authority` adds.
         pub kind: String,
         pub step_id: String,
         pub capabilities: Vec<String>,
         pub sandbox: Option<SandboxConfig>,
+        pub commands: Vec<String>,
+        pub workdir: String,
+        pub env: Vec<(String, String)>,
+        #[serde(default)]
+        pub cache: Vec<CacheMount>,
+        #[serde(default)]
+        pub cache_root: Option<String>,
+        pub run_id: String,
+        #[serde(default)]
+        pub project: String,
+        #[serde(default)]
+        pub sha: String,
+        #[serde(default)]
+        pub workflow_hash: String,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,13 +189,16 @@ pub mod wire {
     pub enum RunStepResponse {
         /// §4, unchanged.
         Refused { reason: String, fix: Option<String> },
-        /// Not in §4 — this feature's own addition; see this module's doc
-        /// comment ("The one protocol decision..."). Superseded by `ran`
-        /// once `flowd-switch-run-executor` actually spawns a container.
-        Bound {
-            sandbox: SandboxConfig,
+        /// §4's real `ran` response — flowd actually spawned a container.
+        Ran {
+            exit_code: Option<i32>,
+            stdout: String,
+            stderr: String,
+            duration_ms: u64,
             #[serde(default)]
-            secret_mounts: Vec<SecretMount>,
+            container_bytes: Option<u64>,
+            #[serde(default)]
+            failed_command: Option<String>,
         },
         /// §4, unchanged.
         Error { error_kind: String, message: String },
@@ -220,39 +236,68 @@ pub mod wire {
     }
 }
 
-/// Speak `docs/technical/daemon.md` §4's wire protocol to resolve `request`
-/// against flowd's grants at `socket_path`.
+/// The fixed refusal `docs/technical/daemon.md` §4 specifies for a socket
+/// flowd is not listening on: "Socket unreachable ... is a refusal by the
+/// client, before any request." `caller_command` is the command name to name
+/// in the second line (e.g. `"forgectl ci-exec"`).
+fn unreachable_message(
+    socket_path: &Path,
+    caller_command: &str,
+    io_error: &std::io::Error,
+) -> String {
+    format!(
+        "flowd is not running or not reachable at {} ({io_error}).\n  This command needs it: {}.\n  \
+         Check: systemctl status flowd; is this uid in group flowd-clients?",
+        socket_path.display(),
+        caller_command
+    )
+}
+
+/// Speak `docs/technical/daemon.md` §4's `run_step` protocol: send `args` to
+/// flowd at `socket_path` and return the finished run, or why it did not
+/// happen. `caller_command` names the command in the socket-unreachable
+/// message (criterion 12) — the client refuses by name before any request is
+/// sent, with no fallback to an in-process path.
 ///
-/// `socket_path` is configuration, not a constant (criterion 2): the real
-/// caller reads it from wherever this process's own config keeps it (a
-/// `local.json`/`.forgectl.yaml`-shaped field, wired up when
-/// `flowd-switch-run-executor` adds the actual call site), not from a
-/// hardcoded `/run/flowd/flowd.sock` baked into this function.
-pub fn resolve_bound(request: BoundRequest, socket_path: &Path) -> Result<Bound, BoundError> {
+/// `socket_path` is configuration, not a constant (criterion 2 of
+/// `flowd-bound-scaffold`, carried into this feature): the real caller reads
+/// it from `Config::flowd_socket`.
+pub fn run_step(
+    args: RunStepArgs,
+    socket_path: &Path,
+    caller_command: &str,
+) -> Result<RanStep, BoundError> {
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-        BoundError::Unreachable(format!(
-            "flowd is not running or not reachable at {} ({e}).\n  Check: systemctl status \
-             flowd; is this uid in group flowd-clients?",
-            socket_path.display()
-        ))
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
     let wire_request = wire::RunStepRequest {
         protocol: wire::PROTOCOL_VERSION,
         kind: "run_step".to_string(),
-        step_id: request.step_id.to_string(),
-        capabilities: request.capabilities.to_vec(),
-        sandbox: request.confining_container.cloned(),
+        step_id: args.step_id.to_string(),
+        capabilities: args.capabilities.to_vec(),
+        sandbox: Some(args.sandbox.clone()),
+        commands: args.commands.to_vec(),
+        workdir: args.workdir.display().to_string(),
+        env: args.env.to_vec(),
+        cache: args.cache.to_vec(),
+        cache_root: args.cache_root.map(|p| p.display().to_string()),
+        run_id: args.run_id.to_string(),
+        project: args.project.to_string(),
+        sha: args.sha.to_string(),
+        workflow_hash: args.workflow_hash.to_string(),
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
-    wire::write_frame(&mut stream, &payload)
-        .map_err(|e| BoundError::Unreachable(format!("failed to send request: {e}")))?;
+    wire::write_frame(&mut stream, &payload).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
 
-    let response_bytes = wire::read_frame(&mut stream)
-        .map_err(|e| BoundError::Unreachable(format!("failed to read response: {e}")))?;
+    let response_bytes = wire::read_frame(&mut stream).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
     let response: wire::RunStepResponse = serde_json::from_slice(&response_bytes)
         .map_err(|e| BoundError::Protocol(format!("failed to decode response: {e}")))?;
 
@@ -267,13 +312,36 @@ pub fn resolve_bound(request: BoundRequest, socket_path: &Path) -> Result<Bound,
             error_kind,
             message,
         }),
-        wire::RunStepResponse::Bound {
-            sandbox,
-            secret_mounts,
-        } => Ok(Bound {
-            sandbox,
-            secret_mounts,
+        wire::RunStepResponse::Ran {
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            container_bytes,
+            failed_command,
+        } => Ok(RanStep {
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+            container_bytes,
+            failed_command,
         }),
+    }
+}
+
+/// Whether `socket_path` currently answers a connection attempt — used as a
+/// zero-cost preflight by a caller (`crate::exec::ci_exec`) that wants to
+/// refuse before doing any other work (making a worktree, taking a slot) when
+/// flowd is plainly down, mirroring `forge_sandbox::refuse_without_docker`'s
+/// role in the same function. [`run_step`] performs the identical check on
+/// its own connect call, so this is an optimization, not the only place the
+/// refusal can happen.
+pub fn refuse_if_unreachable(socket_path: &Path, caller_command: &str) -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    match UnixStream::connect(socket_path) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(unreachable_message(socket_path, caller_command, &e)),
     }
 }
 
@@ -282,13 +350,14 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
+    use std::path::PathBuf;
 
     /// A minimal fake flowd: accepts exactly one connection, reads one
     /// frame, replies with the given response, then closes — enough to
-    /// exercise `resolve_bound`'s framing and response handling without
+    /// exercise [`run_step`]'s framing and response handling without
     /// depending on `crates/flowd` (this crate cannot depend on a binary
     /// crate; `crates/flowd`'s own tests separately prove the real server
-    /// speaks the same shapes, see `crates/flowd/tests/server.rs`).
+    /// speaks the same shapes).
     fn serve_once(
         socket_path: &Path,
         respond: impl FnOnce(wire::RunStepRequest) -> wire::RunStepResponse + Send + 'static,
@@ -317,19 +386,46 @@ mod tests {
         dir.join("flowd.sock")
     }
 
+    fn args<'a>(
+        sandbox: &'a SandboxConfig,
+        commands: &'a [String],
+        workdir: &'a Path,
+    ) -> RunStepArgs<'a> {
+        RunStepArgs {
+            step_id: "fetch",
+            capabilities: &[],
+            sandbox,
+            commands,
+            workdir,
+            env: &[],
+            cache: &[],
+            cache_root: None,
+            run_id: "run-1",
+            project: "",
+            sha: "",
+            workflow_hash: "",
+        }
+    }
+
     #[test]
-    fn resolve_bound_turns_a_refused_response_into_a_refusal_error() {
+    fn run_step_turns_a_refused_response_into_a_refusal_error() {
         let socket_path = scratch_socket("refused");
         let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
             reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
             fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
         });
-        let request = BoundRequest {
-            step_id: "fetch",
-            capabilities: &["network".to_string()],
-            confining_container: None,
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
         };
-        let err = resolve_bound(request, &socket_path).unwrap_err();
+        let commands = vec!["true".to_string()];
+        let workdir = PathBuf::from("/tmp");
+        let err = run_step(
+            args(&sandbox, &commands, &workdir),
+            &socket_path,
+            "forgectl ci-exec",
+        )
+        .unwrap_err();
         match err {
             BoundError::Refused(r) => {
                 assert!(r.reason.contains("network"), "{}", r.reason);
@@ -341,48 +437,58 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bound_turns_a_bound_response_into_a_usable_bound() {
-        let socket_path = scratch_socket("bound");
+    fn run_step_turns_a_ran_response_into_a_ran_step() {
+        let socket_path = scratch_socket("ran");
         let handle = serve_once(&socket_path, |req| {
             assert_eq!(req.step_id, "fetch");
-            let sandbox = SandboxConfig {
-                image: "ci:1".to_string(),
-                network: "bridge".to_string(),
-                ..Default::default()
-            };
-            wire::RunStepResponse::Bound {
-                sandbox,
-                secret_mounts: Vec::new(),
+            assert_eq!(req.commands, vec!["true".to_string()]);
+            wire::RunStepResponse::Ran {
+                exit_code: Some(0),
+                stdout: "hi".to_string(),
+                stderr: String::new(),
+                duration_ms: 42,
+                container_bytes: Some(1024),
+                failed_command: None,
             }
         });
-        let request = BoundRequest {
-            step_id: "fetch",
-            capabilities: &["network".to_string()],
-            confining_container: Some(&SandboxConfig {
-                image: "ci:1".to_string(),
-                ..Default::default()
-            }),
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
         };
-        let bound = resolve_bound(request, &socket_path).unwrap();
-        let (sandbox, mounts) = bound.into_sandbox_and_mounts();
-        assert_eq!(sandbox.network, "bridge");
-        assert!(mounts.is_empty());
+        let commands = vec!["true".to_string()];
+        let workdir = PathBuf::from("/tmp");
+        let ran = run_step(
+            args(&sandbox, &commands, &workdir),
+            &socket_path,
+            "forgectl ci-exec",
+        )
+        .unwrap();
+        assert_eq!(ran.exit_code, Some(0));
+        assert_eq!(ran.stdout, "hi");
+        assert_eq!(ran.duration_ms, 42);
+        assert_eq!(ran.container_bytes, Some(1024));
         handle.join().unwrap();
     }
 
     #[test]
-    fn resolve_bound_turns_an_error_response_into_a_flowd_error() {
+    fn run_step_turns_an_error_response_into_a_flowd_error() {
         let socket_path = scratch_socket("error");
         let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Error {
             error_kind: "docker".to_string(),
             message: "docker daemon unreachable".to_string(),
         });
-        let request = BoundRequest {
-            step_id: "fetch",
-            capabilities: &[],
-            confining_container: None,
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
         };
-        let err = resolve_bound(request, &socket_path).unwrap_err();
+        let commands = vec!["true".to_string()];
+        let workdir = PathBuf::from("/tmp");
+        let err = run_step(
+            args(&sandbox, &commands, &workdir),
+            &socket_path,
+            "forgectl ci-exec",
+        )
+        .unwrap_err();
         match err {
             BoundError::Flowd {
                 error_kind,
@@ -397,23 +503,42 @@ mod tests {
     }
 
     #[test]
-    fn resolve_bound_refuses_by_name_when_the_socket_does_not_exist() {
+    fn run_step_refuses_by_name_when_the_socket_does_not_exist() {
         let socket_path = std::env::temp_dir().join(format!(
             "flowd-bound-test-{}-nonexistent.sock",
             std::process::id()
         ));
-        let request = BoundRequest {
-            step_id: "fetch",
-            capabilities: &[],
-            confining_container: None,
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
         };
-        let err = resolve_bound(request, &socket_path).unwrap_err();
+        let commands = vec!["true".to_string()];
+        let workdir = PathBuf::from("/tmp");
+        let err = run_step(
+            args(&sandbox, &commands, &workdir),
+            &socket_path,
+            "forgectl ci-exec",
+        )
+        .unwrap_err();
         match err {
             BoundError::Unreachable(msg) => {
                 assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
+                assert!(msg.contains("forgectl ci-exec"), "{}", msg);
+                assert!(msg.contains("systemctl status flowd"), "{}", msg);
             }
             other => panic!("expected Unreachable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn refuse_if_unreachable_matches_run_steps_own_detection() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "flowd-bound-test-{}-preflight-nonexistent.sock",
+            std::process::id()
+        ));
+        let err = refuse_if_unreachable(&socket_path, "forgectl ci-exec").unwrap_err();
+        assert!(err.contains(&socket_path.display().to_string()), "{}", err);
+        assert!(err.contains("forgectl ci-exec"), "{}", err);
     }
 
     #[test]

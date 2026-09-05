@@ -6,7 +6,7 @@
 //! See `docs/technical/universal-isolation.md`, "Per-step build caches," for
 //! the design rationale (BuildKit's `--mount=type=cache` model, not GitHub
 //! Actions' `actions/cache` remote-blob-store model) and for why this is a
-//! genuinely separate mechanism from `crate::container_capability`'s
+//! genuinely separate mechanism from `crate::capability_names`/flowd's
 //! operator-grant model rather than one more capability under it.
 //!
 //! ## What lives here, and what does not
@@ -18,7 +18,7 @@
 //! into: `-v host:container` `docker run` flags, plus the host-side
 //! directories those flags name, created if they were not there already. It
 //! is called from exactly one place, `forge_ci::exec::RunExecutor` — the same
-//! "one place a run step is executed" `container_capability`'s module doc
+//! "one place a run step is executed" `RunExecutor`'s own module doc
 //! already establishes for capability grants — so a cache is restored and
 //! saved identically whichever binary reaches a step.
 //!
@@ -76,7 +76,7 @@ pub struct CacheMount {
 /// path, no path is blank, and no two mounts on the same step share a name
 /// (which would make them the same host directory under two different
 /// declarations, silently). This is a parse-time shape check, the same kind
-/// `crate::container_capability::validate_names` is for `capabilities:` —
+/// `crate::capability_names::validate_names` is for `capabilities:` —
 /// callers prefix the returned message with whatever "file"/"step" context
 /// they have, because a plan-config caller and a flow-parse caller each name
 /// that context differently.

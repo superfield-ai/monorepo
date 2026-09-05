@@ -176,6 +176,7 @@ version = "0.1.0"
 dependencies = [
  "forge-core",
  "forge-flow",
+ "forge-flowd",
  "forge-git",
  "forge-sandbox",
  "serde",
@@ -206,6 +207,7 @@ name = "forge-flowd"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-sandbox",
  "libc",
  "serde",
  "serde-saphyr",
@@ -242,6 +244,7 @@ version = "0.1.0"
 dependencies = [
  "forge-ci",
  "forge-core",
+ "forge-flowd",
  "forge-git",
  "forge-sandbox",
  "serde_json",
@@ -256,6 +259,7 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-flow",
+ "forge-flowd",
  "forge-git",
  "forge-workflow",
  "serde",

@@ -886,7 +886,7 @@ pub struct FlowStep {
     pub container: Option<String>,
     /// `capabilities:` — container capabilities this step is asking for
     /// beyond the default confined sandbox, e.g. `network`. A *request*,
-    /// never a grant by itself: see `crate::container_capability`'s module
+    /// never a grant by itself: see `crate::capability_names`'s module
     /// doc for the trust boundary and `forge_ci::exec::RunExecutor` for where
     /// a request is checked against the operator's grants before it changes
     /// anything the container gets. Empty is every step written before this
@@ -1429,7 +1429,7 @@ pub struct SandboxConfig {
     /// not in `forge_sandbox`. Every other caller that can set this —
     /// `forge_ci`'s per-repo `ci-exec`/`ci-worker` steps (requested via the
     /// `nested_containers` capability and operator-granted the same way
-    /// `network` is, see `crate::container_capability`) and `workctl
+    /// `network` is, see `forge_flowd::capability`) and `workctl
     /// sandbox set --nested-containers` for the agent execution sandbox —
     /// runs an arbitrary, user-supplied image: `forge_sandbox` never assumes
     /// Docker specifically for those two paths, and the image is entirely

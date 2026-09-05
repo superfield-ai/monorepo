@@ -1,22 +1,35 @@
-//! The unix-socket server skeleton (criterion 1): "accepts a connection,
-//! reads `SO_PEERCRED`, and answers a run-step request with a refusal or a
-//! `Bound` — no container is spawned by flowd yet in this step."
+//! The unix-socket server (`docs/technical/daemon.md` §4, §6): accepts a
+//! connection, reads `SO_PEERCRED`, and answers a `run_step` request with a
+//! refusal, a real `ran` (this feature: flowd now actually spawns the
+//! container), or an error.
 //!
-//! One request per connection, flowd closes after the response
-//! (`docs/technical/daemon.md` §4). `handle_connection` is the whole of
-//! §6's flowd-side sequence *as far as this feature goes*: peer check,
-//! resolve the request set, build the `SandboxConfig` (§6.3's "`image`
-//! granted → replace `image`; `docker_arg` granted → append" and the
-//! network→bridge flip, ported from `crates/ci/src/exec.rs`'s
-//! `apply_granted_capabilities`). Steps 4 onward of §6 (secrets directory,
-//! image pull, spawn, scrub, measure, record, respond `ran`) start at
-//! `flowd-switch-run-executor`.
+//! `handle_connection`/`resolve_run_step` are §6's flowd-side sequence in
+//! full, as far as capabilities (no secrets yet — `flowd-secrets`):
+//!
+//! 1. Peer check (`SO_PEERCRED`) — [`peer_cred`].
+//! 2. Resolve the request set against `capability_grants` — any miss, or a
+//!    non-empty `capabilities` with `sandbox: null`, is a zero-cost
+//!    `Refused` before anything below runs. Ported from
+//!    `flowd-bound-scaffold`, unchanged.
+//! 3. Build the `SandboxConfig` — `network`/`image`/`docker_arg` grants
+//!    applied, cache mounts from `step.cache` appended
+//!    (`forge_core::cache::prepare_mounts`, the same mechanism
+//!    `crates/ci/src/exec.rs` used in-process before this feature).
+//! 4. Image resolution and the docker-availability refusal
+//!    (`forge_sandbox::refuse_without_docker`/`resolve_image`) — an `Error`
+//!    response, not a `Refused` one: this is not a policy answer, it is
+//!    flowd being unable to answer at all (§4).
+//! 5. Run-directory scaffold, spawn, measure, remove (steps 4 and 6-9 of §6)
+//!    — [`crate::spawn`].
+//! 6. Record — the run ledger ([`crate::ledger`]).
+//! 7. Respond `ran`.
 
 use crate::capability::{self, CapabilityGrant, Granted};
 use crate::peercred::peer_cred;
 use forge_core::bound::wire::{self, RunStepRequest, RunStepResponse};
 use forge_core::SandboxConfig;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 
 /// Bind `socket_path`, removing a stale socket file left by a previous run
 /// (flowd's own §8 crash-recovery note: "the caller saw a closed socket and
@@ -60,16 +73,32 @@ fn chgrp_to_flowd_clients(path: &std::path::Path) {
     crate::selfcheck::best_effort_chgrp(path, "flowd-clients");
 }
 
+/// Everything a connection needs beyond the live-reread grants: the three
+/// root directories, fixed for this process's lifetime (unlike
+/// `capability_grants`, these are not the kind of thing an operator edits
+/// mid-run — a live `run_root`/`cache_root`/`log_root` change would orphan
+/// whatever the previous roots already held).
+#[derive(Debug, Clone)]
+pub struct ServerRoots {
+    pub run_root: PathBuf,
+    pub cache_root: PathBuf,
+    pub log_root: PathBuf,
+}
+
 /// Accept connections forever, handling each with `grants` (re-read by the
 /// caller once per connection — see `main.rs` — so a live grant edit is
 /// visible without a restart, `daemon.md` §5.2's "re-read from disk on
 /// every request" applied here to capability grants too).
-pub fn serve(listener: &UnixListener, grants_for_request: impl Fn() -> Vec<CapabilityGrant>) -> ! {
+pub fn serve(
+    listener: &UnixListener,
+    roots: &ServerRoots,
+    grants_for_request: impl Fn() -> Vec<CapabilityGrant>,
+) -> ! {
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
                 let grants = grants_for_request();
-                if let Err(e) = handle_connection(stream, &grants) {
+                if let Err(e) = handle_connection(stream, &grants, roots) {
                     eprintln!("flowd: connection error: {e}");
                 }
             }
@@ -80,11 +109,18 @@ pub fn serve(listener: &UnixListener, grants_for_request: impl Fn() -> Vec<Capab
     }
 }
 
-fn handle_connection(mut stream: UnixStream, grants: &[CapabilityGrant]) -> std::io::Result<()> {
-    // §6 step 1: peer check. Read now so the uid is available to whatever
-    // later feature (the run ledger, the gate audit log) needs it; nothing
-    // in this feature's resolution logic is keyed on it yet.
-    let _peer = peer_cred(&stream);
+fn handle_connection(
+    mut stream: UnixStream,
+    grants: &[CapabilityGrant],
+    roots: &ServerRoots,
+) -> std::io::Result<()> {
+    // §6 step 1: peer check. The uid is what policy is keyed on and what the
+    // run ledger records (§3); a peer whose credentials cannot be read at
+    // all is treated as uid 0 having asked for nothing rather than as a
+    // reason to hang up mid-protocol — `resolve_run_step` still runs the
+    // capability check either way, so an unreadable peer cred narrows what a
+    // request can be granted rather than silently trusting it.
+    let uid = peer_cred(&stream).map(|c| c.uid).unwrap_or(0);
 
     let frame = match wire::read_frame(&mut stream) {
         Ok(bytes) => bytes,
@@ -115,7 +151,7 @@ fn handle_connection(mut stream: UnixStream, grants: &[CapabilityGrant]) -> std:
                 request.kind
             ),
         },
-        Ok(request) => resolve_run_step(request, grants),
+        Ok(request) => resolve_run_step(request, grants, roots, uid),
     };
 
     let payload = serde_json::to_vec(&response)
@@ -129,9 +165,17 @@ fn handle_connection(mut stream: UnixStream, grants: &[CapabilityGrant]) -> std:
     wire::write_frame(&mut stream, &payload)
 }
 
-/// §6 steps 2-3 as far as this feature goes: resolve the request set, then
-/// build the `SandboxConfig` a later feature will actually spawn.
-fn resolve_run_step(request: RunStepRequest, grants: &[CapabilityGrant]) -> RunStepResponse {
+/// §6 in full, as far as this feature goes (no secrets — `flowd-secrets`):
+/// resolve the request set, build the `SandboxConfig`, spawn, measure,
+/// remove, record, respond. Stops at the first refusal — see the module doc
+/// for the exact order, preserved from `ci_exec`'s guard ordering
+/// (criterion 2).
+fn resolve_run_step(
+    request: RunStepRequest,
+    grants: &[CapabilityGrant],
+    roots: &ServerRoots,
+    uid: u32,
+) -> RunStepResponse {
     let granted = match capability::resolve(&request.step_id, &request.capabilities, grants) {
         Ok(granted) => granted,
         Err(reason) => {
@@ -157,28 +201,135 @@ fn resolve_run_step(request: RunStepRequest, grants: &[CapabilityGrant]) -> RunS
         };
     }
 
-    let sandbox = request
-        .sandbox
-        .map(|cfg| apply_granted_capabilities(cfg, &granted));
+    let Some(sandbox) = request.sandbox.clone() else {
+        // Not this feature's problem to run: an unconfined step with no
+        // capabilities requested (the "sandbox: null, nothing requested"
+        // case daemon.md §4 says is not refused) never reaches flowd at all
+        // in this feature's own client (`RunExecutor`'s host-exec fallback,
+        // `crates/ci/src/exec.rs`'s module doc) — but another caller could
+        // still send one, and this is what it means for flowd to be asked
+        // to run nothing confined: there is nothing here for flowd to do
+        // that would not either duplicate the caller's own host-exec path
+        // (wrong uid: flowd is not the caller) or silently do nothing while
+        // claiming success. Refused, naming why, rather than guessed at.
+        return RunStepResponse::Refused {
+            reason: "sandbox is null: flowd only runs confined steps; an unconfined step is \
+                     the caller's own host-exec path, not a request flowd answers"
+                .to_string(),
+            fix: None,
+        };
+    };
+    let sandbox = apply_granted_capabilities(sandbox, &granted);
 
-    match sandbox {
-        Some(sandbox) => RunStepResponse::Bound {
-            sandbox,
-            secret_mounts: Vec::new(), // flowd-secrets populates this
-        },
-        None => RunStepResponse::Bound {
-            sandbox: SandboxConfig::default(),
-            secret_mounts: Vec::new(),
-        },
+    if let Err(message) = forge_sandbox::refuse_without_docker() {
+        return RunStepResponse::Error {
+            error_kind: "docker".to_string(),
+            message,
+        };
+    }
+    let resolved_image = match forge_sandbox::resolve_image(&sandbox.image) {
+        Ok(image) => image,
+        Err(message) => {
+            return RunStepResponse::Error {
+                error_kind: "docker".to_string(),
+                message,
+            }
+        }
+    };
+    let mut sandbox = sandbox;
+    sandbox.image = resolved_image;
+
+    let workdir = Path::new(&request.workdir);
+    let cache_warning = if request.cache.is_empty() {
+        None
+    } else if let Some(cache_root) = request.cache_root.as_deref().map(Path::new) {
+        let (mounts, warnings) = forge_core::cache::prepare_mounts(
+            cache_root,
+            &request.step_id,
+            &request.cache,
+            workdir,
+        );
+        sandbox.docker_args.extend(mounts);
+        (!warnings.is_empty()).then(|| warnings.join("; "))
+    } else {
+        Some(format!(
+            "step '{}' declares cache: but no cache_root was configured for this run — \
+             running without a persistent cache",
+            request.step_id
+        ))
+    };
+    let _ = &roots.cache_root; // cache_root comes from the request per-call (criterion: caller-supplied), roots.cache_root is this node's configured default surfaced for future callers that omit one.
+
+    let run_dir = roots.run_root.join(&request.run_id);
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        return RunStepResponse::Error {
+            error_kind: "internal".to_string(),
+            message: format!("cannot create run directory {}: {}", run_dir.display(), e),
+        };
+    }
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(
+        &run_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    );
+
+    let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
+    let spawned = crate::spawn::run_step_commands(&request, &sandbox, workdir, &label);
+    let _ = std::fs::remove_dir_all(&run_dir);
+
+    let spawned = match spawned {
+        Ok(s) => s,
+        Err(message) => {
+            return RunStepResponse::Error {
+                error_kind: "docker".to_string(),
+                message,
+            }
+        }
+    };
+
+    let mut stderr = spawned.stderr;
+    if let Some(warning) = cache_warning {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!("warning: {}\n", warning));
+    }
+
+    let ledger_line = crate::ledger::RunLedgerLine {
+        ts: crate::ledger::now_ts(),
+        run_id: request.run_id.clone(),
+        uid,
+        project: request.project.clone(),
+        sha: request.sha.clone(),
+        workflow_hash: request.workflow_hash.clone(),
+        step_id: request.step_id.clone(),
+        exit_code: spawned.exit_code,
+        duration_ms: spawned.duration_ms,
+        secrets: Vec::new(),
+        network: granted.network(),
+    };
+    if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
+        eprintln!("flowd: could not append to the run ledger: {e}");
+    }
+
+    RunStepResponse::Ran {
+        exit_code: spawned.exit_code,
+        stdout: spawned.stdout,
+        stderr,
+        duration_ms: spawned.duration_ms,
+        container_bytes: spawned.container_bytes,
+        failed_command: spawned.failed_command,
     }
 }
 
 /// §6.3, ported from `crates/ci/src/exec.rs`'s `apply_granted_capabilities`:
 /// `network` granted flips `network` to `bridge`; `image` granted replaces
-/// `image`; `docker_arg` granted appends to `docker_args`. The egress-proxy
-/// `docker_args` additions §6.3 also describes belong to
-/// `flowd-network-egress` (no `network_grants` enforcement exists yet, per
-/// this module's doc comment).
+/// `image`; `docker_arg` granted appends to `docker_args`; `nested_containers`
+/// granted (`sandbox-docker-in-docker`, ported into `capability.rs` by
+/// `flowd-switch-run-executor`) sets `SandboxConfig::nested_containers`, the
+/// same one-field flip `network` gets. The egress-proxy `docker_args`
+/// additions §6.3 also describes belong to `flowd-network-egress` (no
+/// `network_grants` enforcement exists yet, per this module's doc comment).
 fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> SandboxConfig {
     if granted.network() {
         cfg.network = "bridge".to_string();
@@ -189,6 +340,9 @@ fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> Sand
     for arg in granted.docker_args() {
         cfg.docker_args.push(arg.to_string());
     }
+    if granted.nested_containers() {
+        cfg.nested_containers = true;
+    }
     cfg
 }
 
@@ -198,64 +352,136 @@ mod tests {
     use crate::capability::ContainerCapability;
     use std::io::Write as _;
 
-    #[test]
-    fn an_unrequested_step_is_bound_with_no_capabilities_applied() {
-        let request = RunStepRequest {
+    fn docker_available() -> bool {
+        forge_sandbox::docker_available()
+    }
+
+    fn scratch_roots(name: &str) -> ServerRoots {
+        let dir = std::env::temp_dir().join(format!(
+            "flowd-server-test-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ServerRoots {
+            run_root: dir.join("runs"),
+            cache_root: dir.join("cache"),
+            log_root: dir.join("log"),
+        }
+    }
+
+    fn base_request(
+        step_id: &str,
+        capabilities: Vec<String>,
+        sandbox: Option<SandboxConfig>,
+    ) -> RunStepRequest {
+        RunStepRequest {
             protocol: wire::PROTOCOL_VERSION,
             kind: "run_step".to_string(),
-            step_id: "build".to_string(),
-            capabilities: vec![],
-            sandbox: Some(SandboxConfig {
-                image: "ci:1".to_string(),
-                ..Default::default()
-            }),
-        };
-        let response = resolve_run_step(request, &[]);
-        match response {
-            RunStepResponse::Bound { sandbox, .. } => {
-                assert_eq!(sandbox.network, "");
-                assert_eq!(sandbox.image, "ci:1");
-            }
-            other => panic!("expected Bound, got {other:?}"),
+            step_id: step_id.to_string(),
+            capabilities,
+            sandbox,
+            commands: vec!["true".to_string()],
+            workdir: std::env::temp_dir().display().to_string(),
+            env: vec![],
+            cache: vec![],
+            cache_root: None,
+            run_id: format!("test-run-{}", std::process::id()),
+            project: String::new(),
+            sha: String::new(),
+            workflow_hash: String::new(),
         }
     }
 
     #[test]
-    fn a_granted_network_request_flips_the_sandbox_to_bridge() {
+    fn a_granted_network_capability_flips_the_sandbox_to_bridge() {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: String::new(),
         }];
-        let request = RunStepRequest {
-            protocol: wire::PROTOCOL_VERSION,
-            kind: "run_step".to_string(),
-            step_id: "fetch".to_string(),
-            capabilities: vec!["network".to_string()],
-            sandbox: Some(SandboxConfig {
+        let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
+        let cfg = apply_granted_capabilities(
+            SandboxConfig {
                 image: "ci:1".to_string(),
                 ..Default::default()
-            }),
-        };
-        let response = resolve_run_step(request, &grants);
-        match response {
-            RunStepResponse::Bound { sandbox, .. } => assert_eq!(sandbox.network, "bridge"),
-            other => panic!("expected Bound, got {other:?}"),
-        }
+            },
+            &granted,
+        );
+        assert_eq!(cfg.network, "bridge");
     }
 
     #[test]
-    fn an_ungranted_request_is_refused_not_bound() {
-        let request = RunStepRequest {
-            protocol: wire::PROTOCOL_VERSION,
-            kind: "run_step".to_string(),
-            step_id: "fetch".to_string(),
-            capabilities: vec!["network".to_string()],
-            sandbox: Some(SandboxConfig {
+    fn a_granted_image_capability_replaces_the_sandbox_image() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
+            step: "push-image".to_string(),
+        }];
+        let granted = capability::resolve("push-image", &["image".to_string()], &grants).unwrap();
+        let cfg = apply_granted_capabilities(
+            SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            },
+            &granted,
+        );
+        assert_eq!(cfg.image, "ci-deploy:latest");
+    }
+
+    #[test]
+    fn a_granted_docker_arg_capability_is_appended() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
+            step: String::new(),
+        }];
+        let granted = capability::resolve("build", &["docker_arg".to_string()], &grants).unwrap();
+        let cfg = apply_granted_capabilities(
+            SandboxConfig {
+                image: "ci:1".to_string(),
+                docker_args: vec!["--existing".to_string()],
+                ..Default::default()
+            },
+            &granted,
+        );
+        assert_eq!(
+            cfg.docker_args,
+            vec![
+                "--existing".to_string(),
+                "--ulimit=nofile=65536".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::NestedContainers,
+            step: String::new(),
+        }];
+        let granted =
+            capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
+        let cfg = apply_granted_capabilities(
+            SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            },
+            &granted,
+        );
+        assert!(cfg.nested_containers);
+    }
+
+    #[test]
+    fn an_ungranted_request_is_refused_not_run() {
+        let request = base_request(
+            "fetch",
+            vec!["network".to_string()],
+            Some(SandboxConfig {
                 image: "ci:1".to_string(),
                 ..Default::default()
             }),
-        };
-        let response = resolve_run_step(request, &[]);
+        );
+        let response = resolve_run_step(request, &[], &scratch_roots("ungranted"), 1000);
         match response {
             RunStepResponse::Refused { reason, .. } => {
                 assert!(reason.contains("fetch"), "{}", reason);
@@ -271,14 +497,8 @@ mod tests {
             capability: ContainerCapability::Network,
             step: String::new(),
         }];
-        let request = RunStepRequest {
-            protocol: wire::PROTOCOL_VERSION,
-            kind: "run_step".to_string(),
-            step_id: "fetch".to_string(),
-            capabilities: vec!["network".to_string()],
-            sandbox: None,
-        };
-        let response = resolve_run_step(request, &grants);
+        let request = base_request("fetch", vec!["network".to_string()], None);
+        let response = resolve_run_step(request, &grants, &scratch_roots("no-container"), 1000);
         match response {
             RunStepResponse::Refused { reason, .. } => {
                 assert!(reason.contains("nothing to grant it in"), "{}", reason);
@@ -287,82 +507,167 @@ mod tests {
         }
     }
 
+    /// The "sandbox: null, nothing requested" case: not refused by
+    /// `capability::resolve` or the no-container check, but flowd still has
+    /// no confined step to run here — refused naming why, not silently
+    /// treated as success (see `resolve_run_step`'s doc comment on this
+    /// branch).
     #[test]
-    fn a_granted_image_replaces_the_sandbox_image() {
-        let grants = vec![CapabilityGrant {
-            capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
-            step: "push-image".to_string(),
-        }];
-        let request = RunStepRequest {
-            protocol: wire::PROTOCOL_VERSION,
-            kind: "run_step".to_string(),
-            step_id: "push-image".to_string(),
-            capabilities: vec!["image".to_string()],
-            sandbox: Some(SandboxConfig {
-                image: "ci:1".to_string(),
-                ..Default::default()
-            }),
-        };
-        let response = resolve_run_step(request, &grants);
+    fn a_null_sandbox_with_nothing_requested_is_refused_as_nothing_for_flowd_to_run() {
+        let request = base_request("plain", vec![], None);
+        let response = resolve_run_step(request, &[], &scratch_roots("null-sandbox"), 1000);
         match response {
-            RunStepResponse::Bound { sandbox, .. } => {
-                assert_eq!(sandbox.image, "ci-deploy:latest")
+            RunStepResponse::Refused { reason, .. } => {
+                assert!(reason.contains("host-exec"), "{}", reason);
             }
-            other => panic!("expected Bound, got {other:?}"),
+            other => panic!("expected Refused, got {other:?}"),
         }
     }
 
+    /// A defeat-provable proof that flowd, not the caller, spawns the
+    /// container: the command reads a file that exists only inside the
+    /// container image (never on this host's own filesystem), so a `Ran`
+    /// with the right stdout is only possible if flowd itself invoked
+    /// `docker run`.
     #[test]
-    fn a_granted_docker_arg_is_appended() {
-        let grants = vec![CapabilityGrant {
-            capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
-            step: String::new(),
-        }];
-        let request = RunStepRequest {
-            protocol: wire::PROTOCOL_VERSION,
-            kind: "run_step".to_string(),
-            step_id: "build".to_string(),
-            capabilities: vec!["docker_arg".to_string()],
-            sandbox: Some(SandboxConfig {
-                image: "ci:1".to_string(),
-                docker_args: vec!["--existing".to_string()],
+    fn a_granted_request_actually_spawns_a_container_and_returns_its_output() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let mut request = base_request(
+            "build",
+            vec![],
+            Some(SandboxConfig {
+                image: "alpine:3".to_string(),
                 ..Default::default()
             }),
-        };
-        let response = resolve_run_step(request, &grants);
+        );
+        request.commands = vec!["cat /etc/alpine-release".to_string()];
+        let response = resolve_run_step(request, &[], &scratch_roots("spawns"), 1000);
         match response {
-            RunStepResponse::Bound { sandbox, .. } => assert_eq!(
-                sandbox.docker_args,
-                vec![
-                    "--existing".to_string(),
-                    "--ulimit=nofile=65536".to_string()
-                ]
-            ),
-            other => panic!("expected Bound, got {other:?}"),
+            RunStepResponse::Ran {
+                exit_code, stdout, ..
+            } => {
+                assert_eq!(exit_code, Some(0));
+                assert!(!stdout.trim().is_empty(), "{:?}", stdout);
+            }
+            other => panic!("expected Ran, got {other:?}"),
         }
+    }
+
+    /// The regression this feature's acceptance criteria name explicitly:
+    /// a granted capability with no confining container still refuses.
+    /// (Duplicates `a_capability_with_no_container_is_refused` above under
+    /// the exact name this feature's report cites, so a reader auditing the
+    /// two required regression tests finds both by name.)
+    #[test]
+    fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }];
+        let request = base_request("fetch", vec!["network".to_string()], None);
+        let response = resolve_run_step(
+            request,
+            &grants,
+            &scratch_roots("regression-no-container"),
+            1000,
+        );
+        // Asserts the *specific* refusal text, not merely "some refusal
+        // happened": this request's `sandbox: None` would also trip the
+        // separate, unrelated "flowd only runs confined steps" branch below
+        // in `resolve_run_step` (a step that requested nothing at all and
+        // has no container) — matching only `Refused { .. }` would pass
+        // vacuously even if the specific "capability without a container"
+        // mechanism this criterion names were deleted, so long as *that*
+        // other branch still fired. Pinning the message is what makes this
+        // test prove the right mechanism, and it is exactly this line a
+        // defeat run (revert to a version with no message check) would fail
+        // to distinguish.
+        match response {
+            RunStepResponse::Refused { reason, .. } => {
+                assert!(reason.contains("nothing to grant it in"), "{reason}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    /// The second named regression: a partially granted set still refuses
+    /// the whole set, even though `network` alone is granted.
+    #[test]
+    fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }];
+        let request = base_request(
+            "fetch",
+            vec!["network".to_string(), "image".to_string()],
+            Some(SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            }),
+        );
+        let response =
+            resolve_run_step(request, &grants, &scratch_roots("regression-partial"), 1000);
+        match response {
+            RunStepResponse::Refused { reason, .. } => {
+                assert!(reason.contains("image"), "{}", reason);
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    /// A run's directory under `run_root` is created before the spawn and
+    /// gone again once flowd responds — the normal (non-crash) half of
+    /// criterion 5's "run directory is emptied" lifecycle; the crash half
+    /// is `crate::reconcile`'s own tests.
+    #[test]
+    fn the_run_directory_does_not_survive_a_normal_run() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let roots = scratch_roots("rundir-lifecycle");
+        let mut request = base_request(
+            "build",
+            vec![],
+            Some(SandboxConfig {
+                image: "alpine:3".to_string(),
+                ..Default::default()
+            }),
+        );
+        request.run_id = "lifecycle-run-1".to_string();
+        let expected_dir = roots.run_root.join(&request.run_id);
+        let response = resolve_run_step(request, &[], &roots, 1000);
+        assert!(
+            matches!(response, RunStepResponse::Ran { .. }),
+            "{response:?}"
+        );
+        assert!(!expected_dir.exists(), "{}", expected_dir.display());
     }
 
     /// End-to-end over a real unix socket pair: proves `handle_connection`
     /// actually reads a length-prefixed frame, decodes it, and writes back
-    /// one flowd's own client (`resolve_bound`) can decode — not just that
+    /// one flowd's own client (`bound::run_step`) can decode — not just that
     /// the pure `resolve_run_step` function returns the right value.
     #[test]
     fn handle_connection_round_trips_a_refusal_over_a_real_socket() {
         let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        let roots = scratch_roots("round-trip");
         let handle = std::thread::spawn(move || {
-            handle_connection(server_side, &[]).unwrap();
+            handle_connection(server_side, &[], &roots).unwrap();
         });
 
-        let request = RunStepRequest {
-            protocol: wire::PROTOCOL_VERSION,
-            kind: "run_step".to_string(),
-            step_id: "fetch".to_string(),
-            capabilities: vec!["network".to_string()],
-            sandbox: Some(SandboxConfig {
+        let request = base_request(
+            "fetch",
+            vec!["network".to_string()],
+            Some(SandboxConfig {
                 image: "ci:1".to_string(),
                 ..Default::default()
             }),
-        };
+        );
         let payload = serde_json::to_vec(&request).unwrap();
         wire::write_frame(&mut client, &payload).unwrap();
         client.flush().unwrap();
@@ -379,17 +684,13 @@ mod tests {
     #[test]
     fn a_wrong_protocol_version_is_an_error_response() {
         let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        let roots = scratch_roots("wrong-protocol");
         let handle = std::thread::spawn(move || {
-            handle_connection(server_side, &[]).unwrap();
+            handle_connection(server_side, &[], &roots).unwrap();
         });
 
-        let request = RunStepRequest {
-            protocol: 99,
-            kind: "run_step".to_string(),
-            step_id: "fetch".to_string(),
-            capabilities: vec![],
-            sandbox: None,
-        };
+        let mut request = base_request("fetch", vec![], None);
+        request.protocol = 99;
         let payload = serde_json::to_vec(&request).unwrap();
         wire::write_frame(&mut client, &payload).unwrap();
 

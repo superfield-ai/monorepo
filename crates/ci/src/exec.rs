@@ -15,21 +15,36 @@
 //!
 //! ## Where confinement happens
 //!
-//! [`run_commands`] is the only place in this file that runs anything a step
-//! author wrote, and its `sandbox` parameter is the whole of
-//! `ci-runs-unconfined`: `Some(cfg)` wraps `sh -c <command>` in
-//! `forge_sandbox::confine` before spawning it, `None` runs it on the host as
-//! before. There is no third option and no fallback between them — a caller
-//! that means to run a CI gate resolves an image and refuses (by calling
-//! [`forge_sandbox::refuse_without_docker`] and checking the image is
-//! non-empty) *before* reaching this function, never after, so a refusal
-//! never leaves a worktree made or a log opened behind it. [`ci_exec`] does
-//! exactly that refusal for its caller, `forgectl ci-exec`; `forge_workflow::run_ci`
-//! does the same for `sync-all`/`run-ci`. A `None` here is reserved for a
-//! `run:` step that named no image at all — [`RunExecutor::execute_supported`]
-//! reads that straight off [`StepRequest::image`], which is also how a bare
-//! flow `run:` step (not a CI gate) keeps running unconfined exactly as it did
-//! before this feature.
+//! [`run_commands`]/[`run_commands_env`] still run a step's commands
+//! directly, on the host, exactly as before — but only when the step is
+//! **unconfined** (`sandbox: None`), a case `flowd-switch-run-executor`
+//! deliberately leaves as it found it: `docs/technical/daemon.md` says an
+//! unconfined run step is not refused, but §6's sequence only ever describes
+//! the docker-spawn path, and neither that document nor this feature's own
+//! handoff notes say who runs a host-side step or as which uid once flowd
+//! exists. Until that is answered, [`RunExecutor::run_full_env_with_grants`]
+//! keeps the existing host-exec fallback for that case, unchanged.
+//!
+//! A **confined** step (`sandbox: Some(cfg)`, from a step's own `container:`
+//! or the caller's image) no longer reaches [`run_commands_env`]'s confined
+//! branch from `RunExecutor` at all: [`RunExecutor::run_full_env_with_grants`]
+//! sends the step to flowd (`forge_core::bound::run_step`) as its first
+//! action, before anything below is computed locally — grant resolution,
+//! `SandboxConfig` construction, the actual `docker run`, all happen
+//! daemon-side (`crates/flowd/src/spawn.rs`) now, and this process never
+//! touches the docker socket for a run step again. [`run_commands_env`]'s
+//! own confined branch ([`run_confined`]) is not deleted — `flowd`
+//! (`crates/flowd/src/spawn.rs`) reimplements the equivalent sequence in its
+//! own process, and this crate's tests still exercise `run_commands`/
+//! `run_commands_env`/`run_confined` directly as the low-level primitives
+//! they are — but `RunExecutor` no longer calls them for a confined step.
+//!
+//! [`ci_exec`] is unaffected in shape by this: it still refuses `prompt`
+//! steps, an empty image, and a docker-unavailable host itself, *before* a
+//! slot or a worktree exists, then hands the confined step to
+//! `run_full_env_with_grants` — the guard ordering documented there is
+//! preserved, now split across the socket rather than happening in one
+//! process (see that function's own doc comment for the split).
 //!
 //! The other processes this module starts are all `git`
 //! (`make_worktree`/`remove_worktree`), which are the node's own, run outside
@@ -39,11 +54,34 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use forge_core::bound::{self, BoundError, RunStepArgs};
 use forge_core::cache;
-use forge_core::container_capability::{self, CapabilityGrant, Granted};
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
 use forge_core::{CacheMount, FlowStep, StepConclusion, StepKind, StepOutcome};
+
+/// The command name flowd's socket-unreachable refusal names
+/// (`docs/technical/daemon.md` §4) when a request goes out through this
+/// module's one seam. Not per-caller (`ci-exec` vs `ci-worker` vs a
+/// `workctl` flow step): the message exists to tell an operator which
+/// systemd unit/group check to run, and that check is identical regardless
+/// of which of the three actually asked.
+const FLOWD_CALLER_COMMAND: &str = "a forgectl/workctl run step";
+
+/// `sha`/`workflow_hash`/`project`, for the run ledger
+/// (`docs/technical/daemon.md` §7.3) — carried separately from the rest of
+/// [`RunExecutor::run_full_env_with_grants`]'s parameters because only
+/// `crate::exec::ci_exec` (a real CI gate, checked out at a real sha) has
+/// real values for them; every other caller (a bare `workctl` flow step) has
+/// none, and `Default` is exactly "leave the ledger's project/sha/workflow_hash
+/// blank for this run" rather than a sentinel a reader has to know to treat
+/// specially.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunLedgerContext<'a> {
+    pub project: &'a str,
+    pub sha: &'a str,
+    pub workflow_hash: &'a str,
+}
 
 /// How much of a run step's captured output survives into its outcome.
 ///
@@ -678,8 +716,9 @@ impl StepExecutor for RunExecutor {
                 request.dir,
                 sandbox.as_ref(),
                 &[],
-                request.capability_grants,
+                request.flowd_socket,
                 request.cache_root,
+                &RunLedgerContext::default(),
             )
             .outcome())
     }
@@ -711,15 +750,15 @@ impl RunExecutor {
     /// [`run_full`](Self::run_full), plus extra environment variables set on
     /// the command — see [`run_commands_env`].
     ///
-    /// No capability grants and no cache root reach a step through this
+    /// No flowd socket and no cache root reach a step through this
     /// signature — it exists so the many callers (mostly tests) that predate
     /// `capabilities:`/`cache:` keep compiling unchanged, which is safe
-    /// precisely because none of them ever sets `step.capabilities`/
-    /// `step.cache`: [`container_capability::resolve`] against an empty
-    /// request list always succeeds with nothing granted, and
-    /// [`cache::prepare_mounts`] against an empty `cache:` list is never even
-    /// called, so this is [`Self::run_full_env_with_grants`] with an empty
-    /// grant list and no cache root, not a second code path.
+    /// precisely because none of them ever sets `step.capabilities`: an empty
+    /// `capabilities` list never needs to ask flowd anything (see
+    /// [`Self::run_full_env_with_grants`]'s doc comment on the two branches),
+    /// and [`cache::prepare_mounts`] against an empty `cache:` list is never
+    /// even called, so this is [`Self::run_full_env_with_grants`] with an
+    /// unconfigured socket and no cache root, not a second code path.
     pub fn run_full_env(
         &self,
         step: &FlowStep,
@@ -727,44 +766,57 @@ impl RunExecutor {
         sandbox: Option<&SandboxConfig>,
         extra_env: &[(String, String)],
     ) -> RunOutput {
-        self.run_full_env_with_grants(step, dir, sandbox, extra_env, &[], None)
+        self.run_full_env_with_grants(
+            step,
+            dir,
+            sandbox,
+            extra_env,
+            Path::new(""),
+            None,
+            &RunLedgerContext::default(),
+        )
     }
 
-    /// [`run_full_env`](Self::run_full_env), checking `step.capabilities`
-    /// against `capability_grants` before anything is spawned, and — when
-    /// `cache_root` is given — restoring/saving `step.cache` as a bind mount
-    /// into the same container.
+    /// [`run_full_env`](Self::run_full_env): send a confined step to flowd
+    /// as this function's first action — before any sandbox config is
+    /// computed locally (criterion 1) — and let it resolve `step.capabilities`
+    /// against its own grants, build the `SandboxConfig`, spawn the
+    /// container, and return the finished run. An unconfined step
+    /// (`sandbox_for_step` below resolves to `None`) never reaches flowd at
+    /// all: it keeps running through [`run_commands_env`]'s existing
+    /// host-exec path, per this module's doc comment on the carried-open
+    /// daemon.md question of who runs an unconfined step and as which uid.
     ///
-    /// This is the one place — for both `forgectl ci-exec` and workctl's flow
-    /// engine, which both fall through to this function — that a step's
-    /// capability *request* becomes (or does not become) something the
-    /// container actually gets; see `forge_core::container_capability`'s
-    /// module doc for the trust boundary. A request refused here never
-    /// reaches [`run_commands_env`] at all: no container is spawned, so
-    /// `--network=none` (or whatever the harness would otherwise have set) is
-    /// never even at risk of being bypassed by a command that ran anyway.
+    /// This is the one place — for both `forgectl ci-exec`/`ci-worker` and
+    /// workctl's flow engine, which both fall through to this function —
+    /// that a step's capability *request* becomes (or does not become)
+    /// something the container actually gets. The guard order `ci_exec`
+    /// documents is preserved across the split: the two checks that can be
+    /// answered with no I/O at all (an unknown-shape structural refusal, and
+    /// "capabilities declared but nothing confines this step") still happen
+    /// here, locally, before flowd is ever contacted; everything that needs
+    /// an operator's actual grants (`docs/technical/daemon.md` §5.1) happens
+    /// daemon-side, and a refusal there is exactly as free as a local one
+    /// was — flowd never spawns a container to answer `Refused` (§6 step 2).
     ///
-    /// `cache_root`, unlike `capability_grants`, is never a trust boundary —
+    /// `cache_root`, unlike the flowd socket, is never a trust boundary —
     /// see `forge_core::cache`'s module doc and
     /// `docs/technical/universal-isolation.md`, "Per-step build caches": a
     /// step declaring `cache:` is never refused over it, whether or not this
     /// caller passed a `cache_root` at all. `None` (every caller before this
     /// parameter existed) simply runs the step with no persistent cache,
     /// exactly the same as an empty `step.cache`.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_full_env_with_grants(
         &self,
         step: &FlowStep,
         dir: Option<&Path>,
         sandbox: Option<&SandboxConfig>,
         extra_env: &[(String, String)],
-        capability_grants: &[CapabilityGrant],
+        flowd_socket: &Path,
         cache_root: Option<&Path>,
+        ledger: &RunLedgerContext<'_>,
     ) -> RunOutput {
-        let granted =
-            match container_capability::resolve(&step.id, &step.capabilities, capability_grants) {
-                Ok(granted) => granted,
-                Err(reason) => return capability_refusal(reason),
-            };
         let mut env: Vec<(String, String)> = step
             .env
             .iter()
@@ -782,15 +834,19 @@ impl RunExecutor {
         });
         // A step-level `container:` is the more specific declaration, so it
         // deliberately overrides the workflow/CI image instead of vanishing
-        // whenever the project configured a default sandbox.
-        let step_sandbox = sandbox_for_step(step, sandbox, &granted);
+        // whenever the project configured a default sandbox. Structural only
+        // — no capability grant is applied here any more; that is flowd's
+        // job, once (and only if) this step is confined at all.
+        let step_sandbox = sandbox_for_step(step, sandbox);
         if !step.capabilities.is_empty() && step_sandbox.is_none() {
             // A capability is a property of a *container* this step runs in;
             // declaring one on a step that ends up unconfined (no `container:`
             // on the step, and no image passed in by the caller) has nothing
             // to grant it in. Refusing beats silently running unconfined with
             // the request simply never checked, which is exactly the "silent
-            // fallback" the capability model exists to rule out.
+            // fallback" the capability model exists to rule out — and it is
+            // answerable with no I/O, so it stays local rather than costing a
+            // round trip to flowd for an answer that never depends on grants.
             return capability_refusal(format!(
                 "step '{}' declares capabilities [{}], but nothing confines it: add \
                  `container: <image>` to the step, or run it where a CI/sandbox image is \
@@ -801,14 +857,104 @@ impl RunExecutor {
             ));
         }
         let run_dir = working_dir.as_deref().or(dir);
-        let (step_sandbox, cache_warning) =
-            apply_cache_mounts(step, step_sandbox, cache_root, run_dir);
-        let mut output = run_commands_env(&commands, run_dir, step_sandbox.as_ref(), &env);
-        if let Some(warning) = cache_warning {
-            append_warning(&mut output.stderr, &warning);
+
+        let Some(step_sandbox) = step_sandbox else {
+            // Unconfined: the host-exec fallback this module's doc comment
+            // documents as carried, not resolved, by daemon.md. No socket is
+            // ever touched for this branch.
+            let (step_sandbox, cache_warning) = apply_cache_mounts(step, None, cache_root, run_dir);
+            let mut output = run_commands_env(&commands, run_dir, step_sandbox.as_ref(), &env);
+            if let Some(warning) = cache_warning {
+                append_warning(&mut output.stderr, &warning);
+            }
+            return output;
+        };
+
+        // Confined: everything from here on is flowd's (criterion 1). No
+        // local capability resolution, no local `docker run` — see this
+        // function's doc comment.
+        let workdir = match run_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    return capability_refusal(format!(
+                        "cannot confine step '{}' with no working directory to mount: {}",
+                        step.id, e
+                    ))
+                }
+            },
+        };
+        let run_id = generate_run_id(&step.id);
+        let args = RunStepArgs {
+            step_id: &step.id,
+            capabilities: &step.capabilities,
+            sandbox: &step_sandbox,
+            commands: &commands,
+            workdir: &workdir,
+            env: &env,
+            cache: &step.cache,
+            cache_root,
+            run_id: &run_id,
+            project: ledger.project,
+            sha: ledger.sha,
+            workflow_hash: ledger.workflow_hash,
+        };
+        match bound::run_step(args, flowd_socket, FLOWD_CALLER_COMMAND) {
+            Ok(ran) => RunOutput {
+                success: ran.exit_code == Some(0),
+                exit_code: ran.exit_code,
+                stdout: ran.stdout,
+                stderr: ran.stderr,
+                duration_secs: ran.duration_ms / 1000,
+                cost: RunCost {
+                    wall_time_ms: Some(ran.duration_ms),
+                    container_disk_bytes: ran.container_bytes,
+                    disk_bytes: ran.container_bytes,
+                    ..RunCost::default()
+                },
+                failed_command: ran.failed_command,
+            },
+            Err(BoundError::Refused(refusal)) => capability_refusal(match refusal.fix {
+                Some(fix) => format!("{}\n{}", refusal.reason, fix),
+                None => refusal.reason,
+            }),
+            Err(BoundError::Unreachable(message)) => capability_refusal(message),
+            Err(BoundError::Flowd {
+                error_kind,
+                message,
+            }) => capability_refusal(format!("flowd error ({error_kind}): {message}")),
+            Err(BoundError::Protocol(message)) => {
+                capability_refusal(format!("flowd protocol error: {message}"))
+            }
         }
-        output
     }
+}
+
+/// A run id unique enough for flowd's run-directory and container-label
+/// namespace: process id (so two `ci-exec` invocations on one node never
+/// collide) plus a per-process atomic counter (so two run steps in the same
+/// process — a flow with several `run:` steps — never do either), plus the
+/// step id, for a human skimming `docker ps` or the run ledger.
+fn generate_run_id(step_id: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let slug: String = step_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        slug
+    )
 }
 
 /// [`RunExecutor::run_full_env_with_grants`]'s cache half: bind-mount
@@ -887,47 +1033,23 @@ fn capability_refusal(reason: String) -> RunOutput {
     }
 }
 
-/// `granted`'s capabilities, applied on top of whichever `SandboxConfig` the
-/// step would otherwise run in. `network()` grants moved the container off
-/// the harness's deny-by-default `--network=none` onto `bridge`, the same
-/// value `workctl sandbox set --network bridge` already uses for the agent
-/// sandbox — one vocabulary for "this container may reach the network,"
-/// whichever caller is asking for it. `nested_containers()`
-/// (`sandbox-docker-in-docker`) is the same pattern for
-/// `SandboxConfig::nested_containers`: granting it lets `forge_sandbox`
-/// relax exactly the hardening a nested container engine cannot run under
-/// (see `forge_sandbox::docker_argv`'s module doc) — this function only ever
-/// sets the field; it is never the thing that starts an inner daemon.
-/// Whichever image the step names is entirely responsible for including or
-/// self-bootstrapping whichever container engine it wants and running that
-/// engine's own daemon itself — the one exception is
-/// `forge_workflow::run_ci`'s own trusted `ci/Dockerfile` image, whose own
-/// entrypoint (not this function) concretely bootstraps an inner `dockerd`
-/// on top of the grant this function sets.
-fn apply_granted_capabilities(mut cfg: SandboxConfig, granted: &Granted) -> SandboxConfig {
-    if granted.network() {
-        cfg.network = "bridge".to_string();
-    }
-    if granted.nested_containers() {
-        cfg.nested_containers = true;
-    }
-    cfg
-}
-
-fn sandbox_for_step(
-    step: &FlowStep,
-    sandbox: Option<&SandboxConfig>,
-    granted: &Granted,
-) -> Option<SandboxConfig> {
-    let cfg = step
-        .container
+/// The *structural* confinement decision — whether this step runs in a
+/// container at all, and starting from which image — with no capability
+/// grant applied. Applying a granted capability to the `SandboxConfig` (what
+/// `apply_granted_capabilities` used to do here) is flowd's job now: a
+/// request this process cannot itself resolve, since it no longer holds any
+/// grants at all (`docs/technical/daemon.md` §10). This function answers
+/// only "is there a container to send to flowd in the first place", which is
+/// exactly what the local "capability with no confining container" refusal
+/// in [`RunExecutor::run_full_env_with_grants`] needs, with no round trip.
+fn sandbox_for_step(step: &FlowStep, sandbox: Option<&SandboxConfig>) -> Option<SandboxConfig> {
+    step.container
         .as_ref()
         .map(|image| SandboxConfig {
             image: image.clone(),
             ..SandboxConfig::default()
         })
-        .or_else(|| sandbox.cloned());
-    cfg.map(|cfg| apply_granted_capabilities(cfg, granted))
+        .or_else(|| sandbox.cloned())
 }
 
 fn command_for_step(step: &FlowStep, command: &str) -> String {
@@ -1083,11 +1205,17 @@ pub struct CiExec<'a> {
     pub workflow_hash: &'a str,
     pub step: &'a FlowStep,
     pub image: Option<&'a str>,
-    /// The operator's capability grants for this node — read off
-    /// `Config::capability_grants` by every caller that has a `Config`
-    /// (`ci-exec`'s own CLI arm, `forgectl ci-worker`); empty for a caller
-    /// that has none. See `forge_core::container_capability`.
-    pub capability_grants: &'a [CapabilityGrant],
+    /// Where this node's flowd listens — read off `Config::flowd_socket` by
+    /// every caller that has a `Config` (`ci-exec`'s own CLI arm, `forgectl
+    /// ci-worker`). Replaces the pre-`flowd-switch-run-executor`
+    /// `capability_grants` field: this node no longer holds the operator's
+    /// grants at all, only where to ask for a decision
+    /// (`docs/technical/daemon.md` §4/§10).
+    pub flowd_socket: &'a Path,
+    /// The project name flowd's run ledger records this run under
+    /// (`docs/technical/daemon.md` §7.3) — the project id `sync-all`/
+    /// `check-merge-ready` already key on, or empty for a caller with none.
+    pub project: &'a str,
     /// Where this node keeps persistent step caches — `<node_root>/cache` for
     /// every real caller (`forgectl ci-exec`'s CLI arm, `forgectl ci-worker`),
     /// the same `node_root` `log_root`/`work_root`/`slot_dir` are already
@@ -1179,8 +1307,15 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             )
         }
     };
-    forge_sandbox::refuse_without_docker()?;
-    let image = forge_sandbox::resolve_image(image_spec)?;
+    // Criterion 12/§4: socket unreachable is a refusal by the client, before
+    // any request is sent — checked here, zero-cost, before a slot or a
+    // worktree exists, the same guard position `refuse_without_docker` held
+    // before this feature. Image resolution (a `dockerfile:` build included)
+    // and the docker-availability check both move to flowd's own uid now —
+    // this process never touches the docker socket for a run step again, so
+    // there is nothing left here to check locally about docker itself.
+    bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
+    let image = image_spec.to_string();
 
     let repo = request
         .repo
@@ -1208,18 +1343,14 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         ..SandboxConfig::default()
     };
 
-    // Same reasoning again, one guard later: a step whose declared
-    // `capabilities:` this node will not grant is refused here, before a
-    // slot or a worktree exists — [`RunExecutor::run_full_env_with_grants`]
-    // enforces the same check again (it is the shared function every caller
-    // of a run step goes through, including one with no early-refusal stage
-    // of its own), so this is a cost optimisation for `ci-exec` specifically,
-    // not the only place the rule is enforced.
-    container_capability::resolve(
-        &request.step.id,
-        &request.step.capabilities,
-        request.capability_grants,
-    )?;
+    // The capability-grant check that used to run again here (a local
+    // cost-optimization ahead of the shared `run_full_env_with_grants` path)
+    // is gone: this process holds no grants to check against any more — only
+    // flowd does (`docs/technical/daemon.md` §10). `run_full_env_with_grants`
+    // below still refuses before a container is spawned, but the refusal
+    // itself now costs one round trip to flowd rather than zero; flowd's own
+    // `Refused` answer is still zero-cost on *its* side (§6 step 2: no
+    // container started), which is what criterion 2 actually asks for.
 
     let pess = crate::capacity::Pessimistic::default();
     let est = crate::capacity::JobEstimate::pessimistic(&pess);
@@ -1280,8 +1411,13 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         Some(&worktree),
         Some(&sandbox),
         &[],
-        request.capability_grants,
+        request.flowd_socket,
         Some(request.cache_root),
+        &RunLedgerContext {
+            project: request.project,
+            sha: request.sha,
+            workflow_hash: request.workflow_hash,
+        },
     );
     let ended = now_secs();
 

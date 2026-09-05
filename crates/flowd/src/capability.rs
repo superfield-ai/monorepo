@@ -1,23 +1,23 @@
-//! Capability resolution — flowd's copy, ported from
-//! `crates/core/src/container_capability.rs` per `flowd-bound-scaffold`
-//! (`docs/technical/daemon.md` §5.1, §6.2-§6.3; `docs/technical/flowd.md`'s
-//! phased-migration step 1).
+//! Capability resolution — flowd's own copy (`flowd-bound-scaffold`,
+//! `docs/technical/daemon.md` §5.1, §6.2-§6.3; `docs/technical/flowd.md`'s
+//! phased-migration step 1), originally ported from forgectl's in-process
+//! resolver.
 //!
-//! ## Why this is a port, not a shared dependency, yet
+//! ## Why this was a port, not a shared dependency, at first
 //!
-//! `crates/core/src/container_capability.rs` stays exactly as it is today —
-//! `RunExecutor::run_full_env_with_grants` (`crates/ci/src/exec.rs`) keeps
-//! calling it, unchanged, until `flowd-switch-run-executor` deletes the
-//! in-process copy (`docs/technical/flowd.md`'s phased-migration list, step
-//! 2; this feature's handoff notes). Until that caller moves off it, the two
-//! copies necessarily coexist: this module is where the vocabulary actually
-//! grows (`Image`, `DockerArg`, criterion 3), which the old copy must not,
-//! since growing it would be a behavior change on a file this feature is
-//! required to leave alone (criterion 7).
+//! Until `flowd-switch-run-executor`, forgectl's own in-process resolver
+//! (deleted by that feature; `RunExecutor::run_full_env_with_grants`,
+//! `crates/ci/src/exec.rs`, called it unchanged) and this module necessarily
+//! coexisted: this module is where the vocabulary actually grows (`Image`,
+//! `DockerArg`, criterion 3 of `flowd-bound-scaffold`), which the old
+//! in-process copy could not, since growing it would have been a behavior
+//! change on a file that feature was required to leave alone. Now that the
+//! in-process copy is gone, this module is the only capability resolver in
+//! the workspace.
 //!
-//! ## What's different from the ported original
+//! ## What's different from the original it was ported from
 //!
-//! `Network` carries no data, so `container_capability::CapabilityGrant`
+//! `Network` carries no data, so a bare `CapabilityGrant`
 //! could match a request by comparing a bare capability *name* (`"network"`)
 //! against a bare grant name. `Image`/`DockerArg` carry a value — the image
 //! reference, the docker arg — and per `daemon.md` §6.3 ("`image` granted →
@@ -37,8 +37,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// A capability a step may request beyond the default confined sandbox.
 ///
 /// `Image`/`DockerArg` are `flowd-bound-scaffold`'s addition (criterion 3) to
-/// the single `Network` member `container_capability::ContainerCapability`
-/// still has. The `String` payload is meaningful only on the *grant* side —
+/// the single `Network` member the pre-`flowd-bound-scaffold` in-process
+/// resolver's `ContainerCapability` had. The `String` payload is meaningful only on the *grant* side —
 /// see the module doc comment — so a *parsed request* variant always carries
 /// an empty string; nothing reads it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,6 +46,16 @@ pub enum ContainerCapability {
     Network,
     Image(String),
     DockerArg(String),
+    /// `sandbox-docker-in-docker`'s addition, ported here (from the
+    /// now-deleted `crates/core/src/container_capability.rs`) by
+    /// `flowd-switch-run-executor`: a boolean grant, no payload, resolved
+    /// the same way `Network` is. Requests
+    /// [`forge_core::SandboxConfig::nested_containers`] — the underlying
+    /// kernel privilege a nested container engine needs — so a step that
+    /// wants to run containers of its own inside its confined container
+    /// asks for it here, and only runs privileged when this node's operator
+    /// has separately, out of band, granted it.
+    NestedContainers,
 }
 
 impl ContainerCapability {
@@ -58,6 +68,7 @@ impl ContainerCapability {
         ContainerCapability::Network,
         ContainerCapability::Image(String::new()),
         ContainerCapability::DockerArg(String::new()),
+        ContainerCapability::NestedContainers,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -65,17 +76,19 @@ impl ContainerCapability {
             ContainerCapability::Network => "network",
             ContainerCapability::Image(_) => "image",
             ContainerCapability::DockerArg(_) => "docker_arg",
+            ContainerCapability::NestedContainers => "nested_containers",
         }
     }
 
     /// `None` for anything not in [`Self::ALL`] — an unrecognized name is a
-    /// refusal at the caller, never a silent non-match (ported rationale,
-    /// `container_capability`'s module doc comment).
+    /// refusal at the caller, never a silent non-match (this module's own
+    /// doc comment).
     pub fn parse(token: &str) -> Option<Self> {
         match token {
             "network" => Some(ContainerCapability::Network),
             "image" => Some(ContainerCapability::Image(String::new())),
             "docker_arg" => Some(ContainerCapability::DockerArg(String::new())),
+            "nested_containers" => Some(ContainerCapability::NestedContainers),
             _ => None,
         }
     }
@@ -104,6 +117,7 @@ impl Serialize for ContainerCapability {
         use serde::ser::SerializeMap;
         match self {
             ContainerCapability::Network => serializer.serialize_str("network"),
+            ContainerCapability::NestedContainers => serializer.serialize_str("nested_containers"),
             ContainerCapability::Image(image) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("image", image)?;
@@ -129,6 +143,9 @@ impl<'de> Deserialize<'de> for ContainerCapability {
         }
         match Repr::deserialize(deserializer)? {
             Repr::Name(name) if name == "network" => Ok(ContainerCapability::Network),
+            Repr::Name(name) if name == "nested_containers" => {
+                Ok(ContainerCapability::NestedContainers)
+            }
             Repr::Name(name) => Err(serde::de::Error::custom(format!(
                 "unknown capability '{name}' (known: {})",
                 known_capability_names()
@@ -180,6 +197,15 @@ impl Granted {
             .any(|c| matches!(c, ContainerCapability::Network))
     }
 
+    /// Whether `nested_containers` was requested and granted — the caller
+    /// applies this onto a `SandboxConfig` the same way it applies
+    /// [`Self::network`]; see `forge_core::SandboxConfig::nested_containers`.
+    pub fn nested_containers(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| matches!(c, ContainerCapability::NestedContainers))
+    }
+
     /// The granted image, if any. `daemon.md` §6.3: "`image` granted →
     /// replace `image`."
     pub fn image(&self) -> Option<&str> {
@@ -204,7 +230,8 @@ impl Granted {
 
 /// Check `step_id`'s `requested` capability names against `grants`.
 ///
-/// All-or-nothing, ported unchanged from `container_capability::resolve`: a
+/// All-or-nothing, the same rule the pre-`flowd-bound-scaffold` in-process
+/// resolver used: a
 /// step that asked for two capabilities and had only one granted gets
 /// neither. The `Err` names exactly what was missing and how to grant it —
 /// `/etc/flowd/config.yaml`, never `~/.config/forgectl/config.yaml` (that
@@ -239,8 +266,8 @@ pub fn resolve(
     Ok(Granted { capabilities })
 }
 
-/// One requested capability's audit status — ported unchanged in shape from
-/// `container_capability::RequestedCapability`.
+/// One requested capability's audit status — unchanged in shape from the
+/// pre-`flowd-bound-scaffold` in-process resolver's equivalent type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestedCapability {
     pub name: String,
@@ -302,8 +329,9 @@ pub fn describe_lines(
 mod tests {
     use super::*;
 
-    // --- Ported verbatim from crates/core/src/container_capability.rs
-    // (criterion 4): every existing test, run here in-process, no socket. ---
+    // --- Ported verbatim from the pre-`flowd-bound-scaffold` in-process
+    // resolver (criterion 4): every existing test, run here in-process, no
+    // socket. ---
 
     #[test]
     fn an_unrequested_step_is_granted_nothing_and_never_refused() {
@@ -471,10 +499,51 @@ mod tests {
         assert!(err.contains("other-step"), "{}", err);
     }
 
+    // --- New: `sandbox-docker-in-docker`'s `NestedContainers`, ported here
+    // (from the now-deleted `crates/core/src/container_capability.rs`) by
+    // `flowd-switch-run-executor` — a boolean grant resolved the same way
+    // `Network` is. ---
+
+    #[test]
+    fn a_nested_containers_grant_resolves_like_network() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::NestedContainers,
+            step: String::new(),
+        }];
+        let granted = resolve("build", &["nested_containers".to_string()], &grants).unwrap();
+        assert!(granted.nested_containers());
+        assert!(!granted.network());
+    }
+
+    #[test]
+    fn a_nested_containers_request_with_no_matching_grant_is_refused() {
+        let err = resolve("build", &["nested_containers".to_string()], &[]).unwrap_err();
+        assert!(err.contains("build"), "{}", err);
+        assert!(err.contains("nested_containers"), "{}", err);
+        assert!(err.contains("capability_grants"), "{}", err);
+    }
+
+    #[test]
+    fn nested_containers_is_scoped_by_step_like_network() {
+        let grants = vec![CapabilityGrant {
+            capability: ContainerCapability::NestedContainers,
+            step: "build".to_string(),
+        }];
+        assert!(
+            resolve("build", &["nested_containers".to_string()], &grants)
+                .unwrap()
+                .nested_containers()
+        );
+        let err = resolve("other", &["nested_containers".to_string()], &grants).unwrap_err();
+        assert!(err.contains("other"), "{}", err);
+    }
+
     #[test]
     fn config_yaml_capability_grants_shape_matches_daemon_md_section_5_1() {
         // The exact §5.1 example: a bare-string `network` grant, a mapped
-        // `{image: ...}` grant, a mapped `{docker_arg: ...}` grant.
+        // `{image: ...}` grant, a mapped `{docker_arg: ...}` grant, and a
+        // bare-string `nested_containers` grant (`sandbox-docker-in-docker`,
+        // ported here by `flowd-switch-run-executor`).
         let yaml = r#"
 - capability: network
   step: ""
@@ -482,9 +551,11 @@ mod tests {
   step: push-image
 - capability: { docker_arg: "--ulimit=nofile=65536" }
   step: ""
+- capability: nested_containers
+  step: ""
 "#;
         let grants: Vec<CapabilityGrant> = serde_saphyr::from_str(yaml).unwrap();
-        assert_eq!(grants.len(), 3);
+        assert_eq!(grants.len(), 4);
         assert_eq!(grants[0].capability, ContainerCapability::Network);
         assert_eq!(
             grants[1].capability,
@@ -494,6 +565,7 @@ mod tests {
             grants[2].capability,
             ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string())
         );
+        assert_eq!(grants[3].capability, ContainerCapability::NestedContainers);
     }
 
     #[test]

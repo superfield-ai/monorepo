@@ -19,3 +19,12 @@ forge-sandbox = { path = "../sandbox" }
 # `FORGECTL_CI_REPORT` contract — never sniffed out of the command's stdout.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# `RunExecutor::run_full_env_with_grants` sends a confined step to flowd
+# instead of resolving capability grants in-process (`flowd-switch-run-executor`):
+# this crate's own tests now need a real flowd to resolve against, not a
+# `&[CapabilityGrant]` passed straight into a pure function. `crate::test_flowd`
+# (test-only) spins one up in-process against a scratch socket. No cycle: this
+# is a dev-only dependency, and `forge-flowd` depends on nothing in this crate.
+forge-flowd = { path = "../flowd" }

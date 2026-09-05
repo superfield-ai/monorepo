@@ -1,12 +1,12 @@
 pub mod access;
 pub mod bound;
 pub mod cache;
+pub mod capability_names;
 pub mod ci_queue;
 pub mod claim_ack;
 mod conditions;
 pub mod config;
 mod config_keys;
-pub mod container_capability;
 mod dag;
 mod db;
 pub mod exit;
@@ -22,7 +22,6 @@ mod types;
 
 pub use cache::CacheMount;
 pub use conditions::*;
-pub use container_capability::{CapabilityGrant, ContainerCapability, Granted};
 pub use dag::*;
 pub use db::*;
 pub use lease_batch::*;

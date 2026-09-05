@@ -2,7 +2,6 @@
 
     use crate::config_keys::PROJECT_KEYS;
     use crate::plan::test_support::{lock_process_env, scratch_name};
-    use crate::CapabilityGrant;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(scratch_name(name));
@@ -106,10 +105,9 @@
                 grep_horizon_days: 14,
                 compress_beyond_horizon: true,
             },
-            capability_grants: vec![CapabilityGrant {
-                capability: "network".to_string(),
-                step: "fetch".to_string(),
-            }],
+            flowd: FlowdSection {
+                socket: "/run/flowd/flowd.sock".to_string(),
+            },
         }
     }
 
@@ -437,6 +435,38 @@
         assert!(err.contains("'trunk'"), "{}", err);
         assert!(err.contains("project-only"), "{}", err);
         assert!(err.contains(PROJECT_CONFIG_NAME), "{}", err);
+    }
+
+    /// Criterion 11 of `flowd-switch-run-executor`: `capability_grants` moved
+    /// off forgectl's config entirely, into `/etc/flowd/config.yaml`'s own
+    /// section of the same name. A leftover entry — an operator's config
+    /// from before this feature — is not the generic "unknown key" message
+    /// (which would list what *is* valid and say nothing about where this
+    /// one went); it names the new location by path, so an upgrading
+    /// operator does not have to guess.
+    #[test]
+    fn a_leftover_capability_grants_key_in_global_config_names_the_new_location() {
+        let err = GlobalConfig::parse("capability_grants:\n  - capability: network\n    step: ''\n")
+            .unwrap_err();
+        assert!(err.contains("capability_grants"), "{}", err);
+        assert!(
+            err.contains("/etc/flowd/config.yaml"),
+            "must name flowd's own config, not forgectl's: {}",
+            err
+        );
+    }
+
+    /// Same leftover key, the other layer: a project file that still has it
+    /// (from before `capability_grants` existed only as a global-only key,
+    /// or copied by hand) gets the same directed message, not "unknown
+    /// key"/"global-only, move it to ~/.config" — since it is not a
+    /// forgectl key in *either* layer any more.
+    #[test]
+    fn a_leftover_capability_grants_key_in_project_config_also_names_the_new_location() {
+        let err = ProjectConfig::parse("capability_grants:\n  - capability: network\n    step: ''\n")
+            .unwrap_err();
+        assert!(err.contains("capability_grants"), "{}", err);
+        assert!(err.contains("/etc/flowd/config.yaml"), "{}", err);
     }
 
     /// Three mistakes should cost one round trip, not three.

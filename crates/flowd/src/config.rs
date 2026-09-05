@@ -11,7 +11,7 @@
 //! content this step simply does not act on yet. `capability_grants` is the
 //! one section this step both parses *and* enforces, so it alone is closed
 //! and typed (`crate::capability::CapabilityGrant`), matching
-//! `container_capability`'s own "unknown key is an error, not a silent
+//! `crate::capability`'s own "unknown key is an error, not a silent
 //! miss" rule for the section that actually gates anything.
 
 use crate::capability::CapabilityGrant;
