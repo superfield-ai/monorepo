@@ -141,12 +141,14 @@ is actually answering.
   action (§7), the failure modes (§8), and the audit ledgers are all
   identical whether flowd came up via systemd or via client auto-spawn.
   Lifecycle is orthogonal to everything this daemon actually does.
-- The startup self-check (§3) still runs, and still refuses to start on
-  any ownership/mode failure, regardless of what spawned the process —
-  an auto-spawned flowd that fails its own self-check exits non-zero
-  exactly as a systemd-started one does, and the client's bounded poll for
-  "did the socket come up" simply times out and falls through to the
-  fixed refusal, naming the same actionable checks.
+- The startup self-check (`daemon.md` §3) still runs, and still refuses to
+  start on any ownership/mode failure, regardless of what spawned the
+  process — an auto-spawned flowd that fails its own self-check exits
+  non-zero exactly as a systemd-started one does, and the client's bounded
+  poll for "did the socket come up" simply times out and falls through to
+  the fixed refusal, naming the same actionable checks. What the self-check
+  currently has no path to *pass* under is the dogfood posture itself — see
+  §8.
 - Nothing here changes who may grant a capability, or how — `capability_grants`,
   `network_grants`, `secret_grants` (`daemon.md` §5) are read from
   `config.yaml` exactly as before, whichever way the process serving them
@@ -157,13 +159,14 @@ is actually answering.
 - No clustering, load-balancing, or multiple flowd instances answering one
   socket path — one daemon per socket, exactly as `daemon.md` §1 already
   specifies ("per-node").
-- No change to `daemon.md`'s installed-file ownership model (§3): a
-  client-auto-spawned flowd still runs as whichever uid started it, not as
-  the dedicated `flowd` system user, unless that client itself is running
-  as `flowd` (the systemd-managed case). Running an auto-spawned flowd as
-  an unprivileged uid on a dogfood host is an intentional relaxation for
-  that host's own convenience, not a statement about the production
-  posture `daemon.md` §3 still describes for a real install.
+- No change to `daemon.md`'s installed-file ownership model (§3) for a real,
+  system-account install. A client-auto-spawned flowd running as an
+  unprivileged uid is the intended dogfood posture (§8), not a statement
+  about the production posture §3 describes for a real install — but see §8
+  for what actually has to change in the self-check for that posture to be
+  reachable at all; as implemented by this feature alone, it is not (§8
+  records this precisely, rather than leaving the gap for whoever tries it
+  next to rediscover).
 - No attempt to make the idle timeout adaptive or workload-aware; a fixed,
   configurable window (§2) is `sccache`'s own choice for the same problem
   and is enough here too.
@@ -175,3 +178,69 @@ is actually answering.
 to this document and remains exactly as open as it already was — lazy
 spawn changes *when* a flowd process exists, not what it is trusted to do
 once it does.
+
+## 8. Dogfooding this repo's own flowd, without systemd or a system account
+
+**Status: the gap this section describes is real and unresolved as of
+`flowd-lazy-spawn` landing** — found by actually trying to dogfood on this
+repo's own host after removing the `flowd` system account this document's
+earlier drafting had assumed would stay installed. Recorded here precisely
+so the next person who tries this does not have to rediscover it.
+
+**The plan, stated once, so there is one place to point at:** this repo's
+own flowd is dogfooded exclusively through §2's lazy-spawn path — no
+`scripts/install-flowd.sh`, no `flowd`/`flowd-clients` system account, no
+`flowd.service`, ever, on a host used to develop `crates/flowd` itself. A
+contributor runs `cargo build --release` and the next confined command
+picks it up automatically (§2, §3); the systemd path (`daemon.md` §9) is
+for a *real deployment* of this repo's flowd to *someone else's* host, and
+is exercised in this repo only by whatever tests spin up their own scratch
+install (`scripts/install-flowd.sh --prefix`) — never as a standing
+service on a machine anyone is also using for other work. If a contributor
+ever finds themselves running `systemctl enable --now flowd` on their own
+dev box to get work done, that is this plan failing, not a shortcut worth
+keeping.
+
+**Why that plan does not work yet.** `crates/flowd/src/selfcheck.rs`'s
+`real_paths` unconditionally resolves `uid_of("flowd")`/`gid_of("flowd")`
+(`daemon.md` §3's ownership table) to know what "correctly owned" means for
+every path it checks — regardless of what `config.yaml` actually names for
+`cache_root`/`run_root`/`log_root`, and regardless of who is running the
+process. A personal `config.yaml` pointing at paths under the invoking
+user's own home directory, checked by a process running as that same user,
+still refuses to start with `no such user 'flowd' — has
+scripts/install-flowd.sh run?` the moment no such account exists on the
+host. Confirmed directly: deleting the `flowd`/`flowd-clients` accounts and
+pointing a fresh `config.yaml` at `$HOME`-owned paths reproduces this
+exactly. `ensure_flowd_reachable` (§2) then has nothing to connect to,
+polls out its timeout, and the caller sees the ordinary fixed refusal —
+correct behavior for "the spawned process failed its own self-check," but
+the self-check itself has no path that can pass in this posture, by
+design, today.
+
+**What has to change, precisely.** `real_paths`/`self_check` need a second
+mode, chosen by what they are actually checking rather than by a flag a
+caller has to remember to pass: when the uid the process is running as does
+not match a resolved `flowd` system account (including "no such account
+exists at all," this repo's own dogfood posture), ownership is checked
+against *the process's own uid* instead of `uid_of("flowd")` — a `config.yaml`
+whose paths are all owned by the process's own uid, at the modes `daemon.md`
+§3 already specifies, passes; anything looser still refuses, naming the
+path, exactly as it does today. When the process *is* running as a resolved
+`flowd` account, nothing changes — the existing production check, byte for
+byte. This is a mode the self-check derives from its own environment, not a
+relaxation an operator can request for a real install by passing a flag;
+there is no way to make a system-installed, `flowd`-owned host accept looser
+ownership through this path.
+
+**Not done here.** This feature (`flowd-lazy-spawn`) ships the client-side
+auto-spawn/idle-exit/race-safety mechanism, all independently proven — see
+§§2-4 and this feature's own test suite. It does not ship the self-check
+change above; that is real, separate scope (own acceptance criteria, own
+tests: a personal-uid config passing, a looser-than-required mode under a
+personal uid still refusing by name, a real `flowd`-account install
+completely unaffected) and belongs in its own follow-up feature. Until it
+lands, dogfooding this repo's own `crates/flowd` changes still requires
+*some* working flowd — either the scratch `--prefix` install mode existing
+tests already use, or (not recommended, and not this document's intended
+posture) a real account temporarily present on the dev host.
