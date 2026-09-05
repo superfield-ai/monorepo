@@ -42,11 +42,17 @@
 //!
 //! Every key both files can hold is parsed, validated and exposed on
 //! [`Config`], including some nothing reads yet — peers, arbiter, required
-//! checks, the CI workflow, the log-retention numbers. That silence is
-//! deliberate, not an oversight: the features that consume them (peer
-//! discovery, the arbiter, the CI log store) land separately, and a key
-//! invented later by whoever needs it is a key spelled differently in every
-//! file that already exists. What this module refuses to do is *drop* them —
+//! checks, the log-retention numbers. That silence is deliberate, not an
+//! oversight: the features that consume them (peer discovery, the arbiter,
+//! the CI log store) land separately, and a key invented later by whoever
+//! needs it is a key spelled differently in every file that already
+//! exists. `ci.workflow` no longer belongs on that list: `forge_ci::workflow`
+//! (`crates/ci/src/workflow.rs`) executes `CiSection::workflow` now, one
+//! `CiStep` at a time through the same `RunExecutor` seam `ci.command`
+//! already goes through — sequentially, inside one held worktree/slot for
+//! the whole list, a stated interim restriction rather than a second
+//! scheduling mode (see that module's doc comment). What this module
+//! refuses to do is *drop* an unread key —
 //! an unknown key is an error, so a typo cannot quietly do nothing.
 //! `forge_protocol_version` no longer belongs on that silent list:
 //! `crate::protocol` is the node that compares it now.
@@ -332,7 +338,15 @@ pub struct CiSection {
     /// The `ci.command` twin of [`CiStep::cache`]. See `crate::cache`.
     #[serde(default)]
     pub cache: Vec<crate::cache::CacheMount>,
-    /// Named steps, for when one command is not enough. Nothing executes these yet.
+    /// Named steps, for when one command is not enough. Executed by
+    /// `forge_ci::workflow::ci_exec_workflow` (`crates/ci/src/workflow.rs`):
+    /// each step runs through the same `RunExecutor` seam `ci.command`'s
+    /// single desugared step already goes through, so a step's
+    /// `capabilities:`/`cache:` are for real, not merely parsed. v1 runs
+    /// every step strictly sequentially, holding one worktree and one
+    /// capacity slot for the whole list rather than one per step — a
+    /// stated interim restriction (`CiStep` carries no `needs:` yet), not a
+    /// second scheduling mode; see that module's doc comment.
     #[serde(default)]
     pub workflow: Vec<CiStep>,
     /// Which step names must be green before a merge. Every name here must
