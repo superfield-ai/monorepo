@@ -189,7 +189,7 @@ impl RunOutput {
     }
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -368,11 +368,11 @@ fn effective_workdir(dir: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| std::env::current_dir().ok())
 }
 
-fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
+pub(crate) fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
     Some(total?.saturating_add(value?))
 }
 
-fn max_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
+pub(crate) fn max_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
     Some(total?.max(value?))
 }
 
@@ -1492,7 +1492,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
 /// killed run says what it was, and a counter so two runs of one step at one
 /// sha cannot collide. `git worktree add` refuses a path that already exists,
 /// which is what makes the counter a claim rather than a guess.
-fn make_worktree(
+pub(crate) fn make_worktree(
     repo: &str,
     work_root: &Path,
     step_id: &str,
@@ -1555,7 +1555,7 @@ fn make_worktree(
 
 /// Put the worktree back. Reports rather than fails: the verdict is already
 /// known, and a node that could not tidy up must still answer.
-fn remove_worktree(repo: &str, path: &Path) -> (bool, Option<String>) {
+pub(crate) fn remove_worktree(repo: &str, path: &Path) -> (bool, Option<String>) {
     let Some(text) = path.to_str() else {
         return (
             false,
