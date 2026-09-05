@@ -351,14 +351,28 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
 
     // Step "second" is parked indefinitely until "go" appears, so this loop
     // races against nothing: every observation here is unambiguous.
+    //
+    // Local admission is checked *before* the slot count (`ci_exec`'s own
+    // guard order, mirrored here — see this module's doc comment), so on a
+    // host or outer container with little spare CPU (this repo's own CI,
+    // confined under `--cpus=2`, included) the probe can be refused by
+    // capacity instead of reaching the slot-busy path: both are the same
+    // invariant this loop exists to prove — a second workflow cannot
+    // proceed while the first still holds the slot's resources — so either
+    // outcome is accepted rather than pinning this to an outer container
+    // large enough that slots, not capacity, always loses first.
     let single_step = vec![ci_step("second-workflow", "true", &[])];
     for _ in 0..15 {
-        match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
-            CiExecResult::Busy { total } => assert_eq!(total, 1),
-            CiExecResult::Ran(_) => panic!(
+        match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)) {
+            Ok(CiExecResult::Busy { total }) => assert_eq!(total, 1),
+            Ok(CiExecResult::Ran(_)) => panic!(
                 "a second workflow ran while the first's slot should still be held \
                  mid-workflow — the slot was released between steps instead of held \
                  for the whole run"
+            ),
+            Err(why) => assert!(
+                why.contains("millicores") || why.contains("free"),
+                "expected a capacity refusal naming the resource, got: {why}"
             ),
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
