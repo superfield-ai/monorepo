@@ -408,6 +408,19 @@ fresh green run.
 
 ## 9. Installation and operation
 
+**Amended by [`lazy-spawn.md`](lazy-spawn.md).** The unit below, its install
+script, and `enable --now` all remain fully valid — an operator who wants
+flowd supervised, restarted on crash, and running whether or not anything
+has asked it anything recently still gets exactly that by installing and
+enabling it. `lazy-spawn.md` adds a second, unprivileged path alongside it
+for fast local iteration (a client auto-spawns `flowd` on demand and it
+self-exits after an idle window, `config.yaml`'s `idle_timeout_secs`): the
+two compose rather than exclude each other, since a systemd-managed flowd is
+already listening and simply never observes an idle timeout worth exiting
+for. Where the two disagree about how the daemon starts and stops,
+`lazy-spawn.md` wins; everything else about installing and running the unit
+below is unchanged.
+
 `flowd.service`:
 
 ```ini

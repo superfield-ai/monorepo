@@ -17,6 +17,48 @@ use forge_core::FlowExpect;
         crate::test_flowd::start_with_no_grants()
     }
 
+    /// `flowd-lazy-spawn`: `crate::lazy_spawn::ensure_flowd_reachable` now
+    /// runs before every `bound::run_step`/`refuse_if_unreachable` call this
+    /// crate makes, including from tests that build a deliberately
+    /// unreachable socket path on purpose (below). Without this guard, such
+    /// a test would resolve and spawn whatever real `flowd` this host has
+    /// installed off `$PATH` (or a `$FLOWD_BIN` left over from another
+    /// test/session) as a side effect of running a unit test — harmless on
+    /// a host where that binary's self-check happens to fail fast for an
+    /// unrelated reason (as it does on the host this feature was developed
+    /// on: `/etc/flowd/config.yaml` is unreadable to this uid), but not a
+    /// property any test here should depend on. Mirrors
+    /// `crates/ci/tests/lazy_spawn.rs`'s own `blank_flowd_bin_and_path`.
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn blank_flowd_bin_and_path() -> Self {
+            let vars: &[(&str, Option<&str>)] = &[("FLOWD_BIN", None), ("PATH", Some("/usr/bin:/bin"))];
+            let mut saved = Vec::new();
+            for (key, value) in vars {
+                saved.push((*key, std::env::var_os(key)));
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            EnvGuard { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forge-ci-exec-{}-{}-{:?}",
@@ -132,6 +174,7 @@ use forge_core::FlowExpect;
     /// unconfined and not a panic.
     #[test]
     fn a_confined_step_is_refused_by_name_when_flowd_is_unreachable() {
+        let _env = EnvGuard::blank_flowd_bin_and_path();
         let mut step = run_step("fetch", &["true"]);
         step.container = Some("alpine:3".to_string());
         let socket = crate::test_flowd::unreachable_socket();

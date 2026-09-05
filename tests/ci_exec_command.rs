@@ -36,8 +36,18 @@ fn start_scratch_flowd() -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
     };
+    let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {
-        forge_flowd::server::serve(&listener, &roots, Vec::new);
+        // `Duration::ZERO` disables `flowd-lazy-spawn`'s idle self-exit
+        // (`crate::server::serve`'s own doc comment) — this test double
+        // must keep serving for the whole test binary's lifetime.
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            Vec::new,
+        );
     });
     socket_path
 }

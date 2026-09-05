@@ -37,8 +37,19 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
     };
+    let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {
-        forge_flowd::server::serve(&listener, &roots, move || grants.clone());
+        // `idle_timeout: Duration::ZERO` disables `flowd-lazy-spawn`'s idle
+        // self-exit (`crate::server::serve`'s own doc comment) — this test
+        // double must keep serving for the whole test binary's lifetime,
+        // regardless of gaps between requests.
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            move || grants.clone(),
+        );
     });
     socket_path
 }

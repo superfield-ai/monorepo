@@ -900,6 +900,11 @@ impl RunExecutor {
             sha: ledger.sha,
             workflow_hash: ledger.workflow_hash,
         };
+        // `flowd-lazy-spawn`: give a cold socket one chance to become a warm
+        // one before `bound::run_step`'s own connect attempt — see
+        // `crate::lazy_spawn`'s module doc for why this orchestration lives
+        // here rather than inside `bound::run_step` itself.
+        crate::lazy_spawn::ensure_flowd_reachable(flowd_socket);
         match bound::run_step(args, flowd_socket, FLOWD_CALLER_COMMAND) {
             Ok(ran) => RunOutput {
                 success: ran.exit_code == Some(0),
@@ -1314,6 +1319,11 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
     // and the docker-availability check both move to flowd's own uid now —
     // this process never touches the docker socket for a run step again, so
     // there is nothing left here to check locally about docker itself.
+    // `flowd-lazy-spawn`: give a cold socket one chance to become a warm one
+    // before this preflight's own connect attempt (`crate::lazy_spawn`'s
+    // module doc explains why the actual spawn lives here, not in
+    // `forge_core::bound` itself).
+    crate::lazy_spawn::ensure_flowd_reachable(request.flowd_socket);
     bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
     let image = image_spec.to_string();
 

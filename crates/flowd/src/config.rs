@@ -34,6 +34,15 @@ fn default_log_root() -> PathBuf {
     PathBuf::from("/var/log/flowd")
 }
 
+/// `docs/technical/lazy-spawn.md` §2: "a configurable idle window ...
+/// default matching sccache's 1800." `0` means the idle-exit check is
+/// skipped entirely (`server::serve`) — useful for an operator who wants a
+/// client-auto-spawned flowd that nonetheless never self-exits, and for
+/// tests that need a stable, always-listening daemon.
+fn default_idle_timeout_secs() -> u64 {
+    1800
+}
+
 /// `/etc/flowd/config.yaml`. The socket path is read from here — never a
 /// constant — matching criterion 2's requirement on the client side
 /// (`crates/core/src/bound.rs`): the two ends of the same socket must not be
@@ -50,6 +59,10 @@ pub struct FlowdConfig {
     pub run_root: PathBuf,
     #[serde(default = "default_log_root")]
     pub log_root: PathBuf,
+    /// `flowd-lazy-spawn`'s idle self-exit window, in seconds
+    /// (`docs/technical/lazy-spawn.md` §2). `0` disables idle-exit.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
     #[serde(default)]
     pub capability_grants: Vec<CapabilityGrant>,
     /// `flowd-network-egress` owns this; accepted-but-unused here so a
@@ -134,6 +147,14 @@ push:
         assert_eq!(config.cache_root, default_cache_root());
         assert_eq!(config.run_root, default_run_root());
         assert_eq!(config.log_root, default_log_root());
+        assert_eq!(config.idle_timeout_secs, default_idle_timeout_secs());
+    }
+
+    #[test]
+    fn idle_timeout_secs_is_configurable() {
+        let config: FlowdConfig =
+            serde_saphyr::from_str("capability_grants: []\nidle_timeout_secs: 5\n").unwrap();
+        assert_eq!(config.idle_timeout_secs, 5);
     }
 
     #[test]
