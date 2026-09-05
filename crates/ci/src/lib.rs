@@ -9,6 +9,7 @@ pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
 pub mod worker;
+pub mod workflow;
 
 /// Re-export capacity snapshot helpers for `peer-status` and `peers`.
 pub use capacity::{current_capacity_announce, current_capacity_announce_in};
