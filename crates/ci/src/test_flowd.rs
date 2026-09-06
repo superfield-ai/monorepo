@@ -14,12 +14,62 @@
 
 use std::path::PathBuf;
 
+/// For every `CapabilityGrant::Network` in `capability_grants`, a matching
+/// `NetworkGrant` at the same step scope — `flowd-network-egress` made a
+/// bare `network` capability grant insufficient on its own (a step also
+/// needs a matching `network_grants` entry), and every caller of [`start`]
+/// that grants `network` here predates that feature and already expects a
+/// granted step to actually reach the real network (see e.g.
+/// `crates/ci/src/exec_tests.rs`'s `a_declared_capability_with_a_matching_grant_reaches_the_network`).
+/// Mirroring the step scope, rather than always granting globally, keeps a
+/// "scoped to a different step" test's refusal-by-capability-scope intact:
+/// `capability::resolve` still refuses on step mismatch before
+/// `network::resolve` is ever reached.
+///
+/// `proxy: ""` deliberately, not a plausible-looking fake address: an empty
+/// `HTTP_PROXY`/`HTTPS_PROXY` value is the one value every proxy-aware
+/// client this repository's own real-network tests exercise (`wget`,
+/// `cargo`, and — the one that actually caught a non-empty placeholder
+/// during this feature's own verification — `dockerd`'s own registry
+/// client, reached by `nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine`'s
+/// inner `dockerd` pulling `hello-world`) treats identically to "no proxy
+/// configured at all", so these pre-existing real-internet tests keep
+/// reaching the real internet unchanged. A plausible-but-unreachable
+/// hostname here would instead make every proxy-aware tool in a granted
+/// step's container *try* to route through it and fail — which is exactly
+/// what happened the first time this used
+/// `"http://test-fixture-proxy.invalid:3128"`.
+fn network_grants_mirroring(
+    capability_grants: &[forge_flowd::capability::CapabilityGrant],
+) -> Vec<forge_flowd::network::NetworkGrant> {
+    capability_grants
+        .iter()
+        .filter(|g| {
+            matches!(
+                g.capability,
+                forge_flowd::capability::ContainerCapability::Network
+            )
+        })
+        .map(|g| forge_flowd::network::NetworkGrant {
+            step: g.step.clone(),
+            proxy: String::new(),
+            allow: vec![],
+        })
+        .collect()
+}
+
 /// Bind a scratch socket, serve real `run_step` requests against it forever
 /// on a background thread using `grants`, and return the socket path.
 ///
 /// The thread is never joined — it outlives the test, and the process exits
 /// at the end of the test binary. Each call gets its own scratch directory,
 /// so tests never share a socket or a run/cache/log root with each other.
+///
+/// `egress_network: "bridge"` — every real-network test this fixture serves
+/// wants a granted step to actually reach the open internet (real
+/// `index.crates.io` probes predating `flowd-network-egress`), so this uses
+/// docker's always-present default network rather than an operator-
+/// provisioned egress-only one this test host was never asked to create.
 pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "forge-ci-test-flowd-{}-{}",
@@ -38,6 +88,12 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
         log_root: dir.join("log"),
     };
     let socket_path_for_serve = socket_path.clone();
+    let network_grants = network_grants_mirroring(&grants);
+    let node_grants = forge_flowd::server::NodeGrants {
+        capability_grants: grants,
+        network_grants,
+        egress_network: "bridge".to_string(),
+    };
     std::thread::spawn(move || {
         // `idle_timeout: Duration::ZERO` disables `flowd-lazy-spawn`'s idle
         // self-exit (`crate::server::serve`'s own doc comment) — this test
@@ -48,7 +104,7 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
             &socket_path_for_serve,
             std::time::Duration::ZERO,
             &roots,
-            move || grants.clone(),
+            move || node_grants.clone(),
         );
     });
     socket_path

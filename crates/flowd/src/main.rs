@@ -86,6 +86,22 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // §3 / `flowd-network-egress`: "the egress network named in config
+    // exists if any `network_grants` entry exists." Checked here, after
+    // `docker_available` (a `docker network inspect` needs docker to answer
+    // at all) and before anything else touches docker — a node that grants
+    // no network access at all never applies `egress_network` to anything,
+    // so this is skipped entirely when `network_grants` is empty
+    // (`selfcheck::check_egress_network`'s own doc comment).
+    if let Err(failure) = forge_flowd::selfcheck::check_egress_network(
+        config.network_grants.len(),
+        &config.egress_network,
+        forge_flowd::spawn::network_exists,
+    ) {
+        eprintln!("flowd: refusing to start: {failure}");
+        return ExitCode::FAILURE;
+    }
+
     // §8: "flowd crashes mid-run. On next start, before accepting: docker ps
     // --filter label=flowd.run → docker rm -f each; rm -rf run_root/*." Done
     // here, after the self-check and the docker check, and strictly before
@@ -144,14 +160,19 @@ fn main() -> ExitCode {
     let idle_timeout = std::time::Duration::from_secs(config.idle_timeout_secs);
     let socket_path = config.socket.clone();
     // §5.2's "re-read from disk on every request" — applied to
-    // `capability_grants` here too, so a live grant edit takes effect on
-    // the next connection without a restart.
+    // `capability_grants`/`network_grants`/`egress_network` here too, so a
+    // live grant edit (or a renamed egress network) takes effect on the
+    // next connection without a restart.
     server::serve(listener, &socket_path, idle_timeout, &roots, move || {
         load_flowd_config(&config_path)
-            .map(|c| c.capability_grants)
+            .map(|c| server::NodeGrants {
+                capability_grants: c.capability_grants,
+                network_grants: c.network_grants,
+                egress_network: c.egress_network,
+            })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
-                Vec::new()
+                server::NodeGrants::default()
             })
     });
 }

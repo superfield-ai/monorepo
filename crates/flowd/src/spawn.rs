@@ -183,6 +183,20 @@ fn inspect_size_rw(container_id: &str) -> Result<u64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Whether a docker network named `name` exists on this host — backs
+/// `crate::selfcheck::check_egress_network` (`flowd-network-egress`,
+/// `docs/technical/daemon.md` §3: "the egress network named in config
+/// exists if any `network_grants` entry exists"). `docker network inspect`
+/// exits non-zero for a name docker does not know; only the exit status is
+/// read, not its output.
+pub fn network_exists(name: &str) -> bool {
+    Command::new("docker")
+        .args(["network", "inspect", name])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 pub fn remove_container(container_id: &str) -> Result<(), String> {
     let output = Command::new("docker")
         .args(["rm", "-f", container_id])
@@ -196,5 +210,68 @@ pub fn remove_container(container_id: &str) -> Result<(), String> {
             container_id,
             String::from_utf8_lossy(&output.stderr)
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn docker_available() -> bool {
+        Command::new("docker")
+            .arg("version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn scratch_network_name(name: &str) -> String {
+        format!(
+            "flowd-network-exists-test-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    /// A definitely-nonexistent network name is `false` — no docker needed,
+    /// since `docker network inspect` on a name docker has never heard of
+    /// fails the same way whether or not the daemon is even reachable in a
+    /// way that matters here (the `Result::unwrap_or(false)` fallback covers
+    /// "docker isn't installed at all" too, which self-check's own
+    /// `docker_available()` gate already refuses before this is ever
+    /// called).
+    #[test]
+    fn a_name_docker_does_not_know_is_reported_absent() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        assert!(!network_exists(&scratch_network_name("absent")));
+    }
+
+    /// A real (scratch, created and torn down within this test) docker
+    /// network is reported present — proving this actually asks docker,
+    /// not merely returning a fixed answer.
+    #[test]
+    fn a_real_scratch_network_is_reported_present() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("present");
+        let create = Command::new("docker")
+            .args(["network", "create", &name])
+            .output()
+            .expect("docker network create");
+        assert!(create.status.success(), "{:?}", create);
+
+        assert!(network_exists(&name));
+
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
     }
 }

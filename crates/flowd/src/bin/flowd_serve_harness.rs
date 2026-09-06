@@ -57,6 +57,6 @@ fn main() {
         &socket_path,
         std::time::Duration::from_secs(idle_secs),
         &roots,
-        Vec::new,
+        server::NodeGrants::default,
     );
 }
