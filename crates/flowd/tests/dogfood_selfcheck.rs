@@ -1,0 +1,211 @@
+//! End-to-end proof of `flowd-selfcheck-dogfood-mode` (criterion 5,
+//! `docs/technical/lazy-spawn.md` §8): the real, unmodified `flowd` binary
+//! — full `main.rs` startup, self-check included — started directly against
+//! a scratch `config.yaml` whose paths are owned by the current process,
+//! with no `flowd`/`flowd-clients` account anywhere on this host, actually
+//! binds its socket and serves a request.
+//!
+//! Before this feature, this test could not exist: `src/bin/flowd_serve_harness.rs`
+//! (used by `tests/lazy_spawn.rs`) exists specifically because the self-check
+//! "needs a real `flowd` system user and root-owned paths this sandbox may or
+//! may not have" (its own module doc comment) — so those tests bypass
+//! `main.rs` entirely and call `server::bind`/`server::serve` directly. This
+//! file instead spawns the real binary, self-check and all, because that gap
+//! is exactly what this feature closes.
+//!
+//! This does not go through `forge_ci::lazy_spawn::ensure_flowd_reachable`
+//! (the actual client-side auto-spawn orchestration) — that mechanism is
+//! already covered end-to-end by `crates/ci/tests/lazy_spawn.rs` against a
+//! fixture binary, independent of what self-check does. What was never
+//! provable before this feature, and is what these tests actually prove, is
+//! that the real self-check *passes* for a personal, no-system-account
+//! config — the one thing standing between "auto-spawn mechanism works" and
+//! "dogfooding this repo's own flowd actually works".
+
+use forge_core::bound::wire;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+fn flowd_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_flowd"))
+}
+
+struct ScratchInstall {
+    dir: PathBuf,
+    config_path: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl Drop for ScratchInstall {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// Lays out a full personal "installation" — every path `daemon.md` §3
+/// lists that this feature's self-check checks — owned by the current
+/// process, at exactly the required mode, matching `lazy-spawn.md` §8's
+/// dogfood posture: no `flowd`/`flowd-clients` account, config pointed at
+/// scratch paths under the invoking user's own control.
+fn build_scratch_install(name: &str) -> ScratchInstall {
+    let dir = std::env::temp_dir().join(format!(
+        "flowd-dogfood-selfcheck-itest-{}-{}-{name}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let etc_dir = dir.join("etc/flowd");
+    std::fs::create_dir_all(&etc_dir).unwrap();
+
+    let run_dir = dir.join("run/flowd");
+    let run_root = run_dir.join("runs");
+    std::fs::create_dir_all(&run_root).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let socket_path = run_dir.join("flowd.sock");
+
+    let cache_root = dir.join("var/lib/flowd/cache");
+    std::fs::create_dir_all(&cache_root).unwrap();
+    std::fs::set_permissions(&cache_root, std::fs::Permissions::from_mode(0o2770)).unwrap();
+
+    let log_root = dir.join("var/log/flowd");
+    std::fs::create_dir_all(&log_root).unwrap();
+    for name in ["gate-audit.jsonl", "runs.jsonl"] {
+        let path = log_root.join(name);
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let secrets_dir = etc_dir.join("secrets");
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    std::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let push_key = etc_dir.join("push-key");
+    std::fs::write(&push_key, b"").unwrap();
+    std::fs::set_permissions(&push_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let policy_path = etc_dir.join("policy.yaml");
+    std::fs::write(&policy_path, "gate: []\n").unwrap();
+    std::fs::set_permissions(&policy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let config_path = etc_dir.join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "socket: {socket}\ncache_root: {cache}\nrun_root: {run}\nlog_root: {log}\nidle_timeout_secs: 30\n",
+            socket = socket_path.display(),
+            cache = cache_root.display(),
+            run = run_root.display(),
+            log = log_root.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    ScratchInstall {
+        dir,
+        config_path,
+        socket_path,
+    }
+}
+
+fn wait_for_socket(socket_path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Criteria 2 and 5: a config whose paths are all owned by the current
+/// process, at the required modes, with no `flowd`/`flowd-clients` account
+/// on this host, passes the real self-check and serves a real request —
+/// through the real, unmodified `flowd` binary, not a harness.
+#[test]
+fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
+    let install = build_scratch_install("pass");
+    let mut child = std::process::Command::new(flowd_binary())
+        .arg("--config")
+        .arg(&install.config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the real flowd binary");
+
+    if !wait_for_socket(&install.socket_path, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "flowd never bound its socket in dogfood mode.\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // A real request over the real wire protocol -- confirms flowd is
+    // actually serving, not merely that something is listening.
+    let mut stream = std::os::unix::net::UnixStream::connect(&install.socket_path).unwrap();
+    let request = wire::RunStepRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: "run_step".to_string(),
+        step_id: "probe".to_string(),
+        capabilities: vec![],
+        sandbox: None,
+        commands: vec!["true".to_string()],
+        workdir: std::env::temp_dir().display().to_string(),
+        env: vec![],
+        cache: vec![],
+        cache_root: None,
+        run_id: "dogfood-e2e-probe".to_string(),
+        project: String::new(),
+        sha: String::new(),
+        workflow_hash: String::new(),
+    };
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut stream, &payload).unwrap();
+    let response_bytes = wire::read_frame(&mut stream).unwrap();
+    let _response: wire::RunStepResponse = serde_json::from_slice(&response_bytes).unwrap();
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Criterion 3, end to end: a path looser than daemon.md §3's required mode
+/// still refuses the real binary's startup by name, in dogfood mode, exactly
+/// as it does when running as a real `flowd` account.
+#[test]
+fn real_flowd_binary_refuses_a_loosened_path_by_name_in_dogfood_mode() {
+    let install = build_scratch_install("loose");
+    // Loosen config.yaml below its required 0600.
+    std::fs::set_permissions(&install.config_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let output = std::process::Command::new(flowd_binary())
+        .arg("--config")
+        .arg(&install.config_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the real flowd binary");
+
+    assert!(
+        !output.status.success(),
+        "flowd must refuse to start over a loosened path"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&install.config_path.display().to_string()),
+        "refusal must name the loosened path: {stderr}"
+    );
+    assert!(
+        !wait_for_socket(&install.socket_path, Duration::from_millis(200)),
+        "a refused self-check must never bind the socket"
+    );
+}
