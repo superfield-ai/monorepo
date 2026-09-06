@@ -1,0 +1,319 @@
+//! Integration tests for `flowd-lazy-spawn`'s client-side auto-spawn
+//! (`docs/technical/lazy-spawn.md`, `crate::lazy_spawn`) that need a
+//! genuine, separately spawned OS process — not an in-process fake.
+//!
+//! These live in `crates/ci/tests/` rather than in `src/lazy_spawn.rs`'s own
+//! `#[cfg(test)] mod tests` because `CARGO_BIN_EXE_<name>` (the path to a
+//! sibling `[[bin]]` target, here `fake_flowd_fixture`) is only populated by
+//! Cargo for integration test binaries under `tests/`, not for a crate's own
+//! unit tests — confirmed the hard way: `crates/core`'s equivalent tests
+//! needed the identical move for the identical reason before this feature's
+//! auto-spawn orchestration itself relocated from `forge-core` into
+//! `forge-ci` (see `crate::lazy_spawn`'s own module doc for why).
+//!
+//! Each test calls [`forge_ci::lazy_spawn::ensure_flowd_reachable`] and then
+//! the real, unmodified `forge_core::bound::run_step`/`refuse_if_unreachable`
+//! — the exact two-step sequence `crates/ci/src/exec.rs`'s own call sites
+//! now perform — rather than a single function that used to do both.
+//!
+//! `src/bin/fake_flowd_fixture.rs` is the process these tests spawn: a
+//! minimal stand-in flowd that shares the real `forge_core::bound::claim_unix_socket`
+//! mutex primitive and speaks the real wire protocol, documented fully in
+//! its own module doc comment.
+
+use forge_ci::lazy_spawn::ensure_flowd_reachable;
+use forge_core::bound::{self, BoundError, RunStepArgs};
+use forge_core::SandboxConfig;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+
+/// Serializes every test in this file, all of which set process-global
+/// `$FLOWD_BIN`/`$FLOWD_CONFIG`/`$PATH` — see `EnvVarGuard`'s own doc
+/// comment for why a shared mutex is needed rather than just careful
+/// save/restore (`std::env::set_var` is process-global; `cargo test` runs a
+/// file's tests in parallel threads by default).
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvVarGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvVarGuard {
+    fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let mut saved = Vec::new();
+        for (key, value) in vars {
+            saved.push((*key, std::env::var_os(key)));
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        EnvVarGuard { saved }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// No `$FLOWD_BIN` override, and `$PATH` trimmed to `/usr/bin:/bin` — so
+/// resolution cannot find this host's own installed `/usr/local/bin/flowd`
+/// (a real, live binary on the development host these tests were written
+/// against). Not an empty `$PATH`: unrelated code in this crate's other
+/// tests may run concurrently in a different thread and still needs to
+/// spawn `git`/`sh`/`ssh-keygen` by bare name — this file's own `ENV_LOCK`
+/// only serializes *these* tests against each other, not against every test
+/// in the crate.
+fn blank_flowd_bin_and_path() -> EnvVarGuard {
+    EnvVarGuard::set(&[("FLOWD_BIN", None), ("PATH", Some("/usr/bin:/bin"))])
+}
+
+/// `CARGO_BIN_EXE_fake_flowd_fixture` is built at `target/debug/...` under
+/// `cargo test`'s own dev profile — and `resolve_flowd_binary`'s own rule
+/// (`src/bound.rs`, mirroring `lazy-spawn.md` §3) is "`target/debug/flowd`
+/// excluded at every position, including an explicit `$FLOWD_BIN`". Pointing
+/// `$FLOWD_BIN` straight at Cargo's own build output would therefore be
+/// silently ignored by the very resolution these tests exercise — not a
+/// fixture-plumbing bug, but this correct exclusion rule doing its job. So
+/// each test copies the built fixture to a scratch path outside any
+/// `target/debug` directory once, and points `$FLOWD_BIN` at the copy.
+fn fixture_binary(scratch: &Path) -> PathBuf {
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_fake_flowd_fixture"));
+    let copy = scratch.join("fake-flowd-fixture-copy");
+    std::fs::copy(&built, &copy).expect("copy fixture binary out of target/debug");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    copy
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "flowd-lazy-spawn-itest-{}-{}-{name}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Writes the fixture's ad hoc `key=value` config format.
+fn fixture_config(
+    dir: &Path,
+    socket_path: &Path,
+    idle_timeout_secs: u64,
+    marker: Option<&Path>,
+) -> PathBuf {
+    let config_path = dir.join("fixture-config");
+    let mut text = format!(
+        "socket={}\nidle_timeout_secs={}\n",
+        socket_path.display(),
+        idle_timeout_secs
+    );
+    if let Some(marker) = marker {
+        text.push_str(&format!("marker={}\n", marker.display()));
+    }
+    std::fs::write(&config_path, text).unwrap();
+    config_path
+}
+
+fn run_step_args<'a>(
+    sandbox: &'a SandboxConfig,
+    commands: &'a [String],
+    workdir: &'a Path,
+    run_id: &'a str,
+) -> RunStepArgs<'a> {
+    RunStepArgs {
+        step_id: "fetch",
+        capabilities: &[],
+        sandbox,
+        commands,
+        workdir,
+        env: &[],
+        cache: &[],
+        cache_root: None,
+        run_id,
+        project: "",
+        sha: "",
+        workflow_hash: "",
+    }
+}
+
+/// Criterion 1 / lazy-spawn.md §2: a cold socket with nothing listening, but
+/// a resolvable binary — `run_step` brings one up itself, and the caller's
+/// own original request gets answered by that real, separately spawned
+/// process (proven by the fixture's pid showing up in `stdout`), not by any
+/// in-process fake.
+#[test]
+fn auto_spawn_brings_up_a_cold_socket_and_the_caller_gets_a_real_answer() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = blank_flowd_bin_and_path();
+
+    let dir = scratch_dir("auto-spawn");
+    std::env::set_var("FLOWD_BIN", fixture_binary(&dir));
+    let socket_path = dir.join("flowd.sock");
+    let config_path = fixture_config(&dir, &socket_path, 60, None);
+    std::env::set_var("FLOWD_CONFIG", &config_path);
+
+    let sandbox = SandboxConfig {
+        image: "ci:1".to_string(),
+        ..Default::default()
+    };
+    let commands = vec!["true".to_string()];
+    let workdir = PathBuf::from("/tmp");
+    ensure_flowd_reachable(&socket_path);
+    let result = bound::run_step(
+        run_step_args(&sandbox, &commands, &workdir, "auto-spawn-run"),
+        &socket_path,
+        "forgectl ci-exec",
+    );
+    match result {
+        Ok(ran) => assert!(
+            ran.stdout.contains("fake_flowd_fixture"),
+            "expected a real answer from the spawned fixture, got {:?}",
+            ran.stdout
+        ),
+        Err(e) => panic!("expected the auto-spawned fixture to answer, got {e:?}"),
+    }
+
+    std::env::remove_var("FLOWD_CONFIG");
+}
+
+/// Systemd-coexistence (criterion 6): something is already listening
+/// (standing in for a systemd-managed flowd) — a client must never attempt
+/// a second spawn. Proven by a marker file the fixture would touch if (and
+/// only if) it were ever actually invoked: it must not exist afterwards.
+#[test]
+fn an_already_listening_socket_never_triggers_a_second_spawn() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = blank_flowd_bin_and_path();
+
+    let dir = scratch_dir("no-second-spawn");
+    let socket_path = dir.join("flowd.sock");
+    let marker = dir.join("spawn-marker");
+    // A plain listener stands in for "something is already serving" —
+    // lazy-spawn's own reachability check only cares about connectability,
+    // so this is a faithful enough double of a systemd-managed flowd for
+    // this test's purpose (proving no spawn happens), even though it never
+    // answers a real `run_step` itself.
+    let _live = UnixListener::bind(&socket_path).unwrap();
+
+    std::env::set_var("FLOWD_BIN", fixture_binary(&dir));
+    let config_path = fixture_config(&dir, &socket_path, 60, Some(&marker));
+    std::env::set_var("FLOWD_CONFIG", &config_path);
+
+    ensure_flowd_reachable(&socket_path);
+    assert!(bound::refuse_if_unreachable(&socket_path, "forgectl ci-exec").is_ok());
+    assert!(
+        !marker.exists(),
+        "auto-spawn must not run when the socket already answers"
+    );
+
+    std::env::remove_var("FLOWD_CONFIG");
+}
+
+/// The race test (criterion 5 / lazy-spawn.md §4): several clients hit a
+/// cold socket path at once. Each independently resolves the fixture binary
+/// and spawns its own copy; all of those race on `claim_unix_socket`;
+/// exactly one wins and actually serves (the rest exit cleanly per that
+/// function's own unit tests in `src/bound.rs`). Every client's own request
+/// must still get a real answer (no error surfaced to any caller), and —
+/// the assertion that actually proves the race resolved rather than N
+/// daemons each answering their own caller in isolation — every answer
+/// names the *same* winning pid.
+#[test]
+fn race_n_clients_against_a_cold_socket_exactly_one_process_serves_them_all() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = blank_flowd_bin_and_path();
+
+    let dir = scratch_dir("race");
+    std::env::set_var("FLOWD_BIN", fixture_binary(&dir));
+    let socket_path = std::sync::Arc::new(dir.join("flowd.sock"));
+    let config_path = fixture_config(&dir, &socket_path, 60, None);
+    std::env::set_var("FLOWD_CONFIG", &config_path);
+
+    const N: usize = 8;
+    let handles: Vec<_> = (0..N)
+        .map(|i| {
+            let socket_path = std::sync::Arc::clone(&socket_path);
+            std::thread::spawn(move || {
+                let sandbox = SandboxConfig {
+                    image: "ci:1".to_string(),
+                    ..Default::default()
+                };
+                let commands = vec!["true".to_string()];
+                let workdir = PathBuf::from("/tmp");
+                let run_id = format!("race-run-{i}");
+                ensure_flowd_reachable(&socket_path);
+                bound::run_step(
+                    run_step_args(&sandbox, &commands, &workdir, &run_id),
+                    &socket_path,
+                    "forgectl ci-exec",
+                )
+            })
+        })
+        .collect();
+    let results: Vec<Result<_, BoundError>> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let mut answers = std::collections::HashSet::new();
+    for result in &results {
+        match result {
+            Ok(ran) => {
+                answers.insert(ran.stdout.clone());
+            }
+            Err(e) => panic!("every racing client must still get a real answer, got {e:?}"),
+        }
+    }
+    assert_eq!(
+        answers.len(),
+        1,
+        "every client must have been served by the same single winning \
+         process, got distinct answers: {answers:?}"
+    );
+
+    std::env::remove_var("FLOWD_CONFIG");
+}
+
+/// Criterion "no binary anywhere": with `$FLOWD_BIN`/`$PATH` resolving to
+/// nothing, and no release build in this repo, `ensure_flowd_reachable`
+/// attempts no spawn and `bound::run_step`'s own fixed refusal fires,
+/// worded exactly as it always has — lazy spawn changes nothing about this
+/// case (`docs/technical/daemon.md` §4).
+#[test]
+fn no_binary_anywhere_still_gets_the_unchanged_fixed_refusal() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = blank_flowd_bin_and_path();
+
+    let socket_path = scratch_dir("no-binary").join("flowd.sock");
+    let sandbox = SandboxConfig {
+        image: "ci:1".to_string(),
+        ..Default::default()
+    };
+    let commands = vec!["true".to_string()];
+    let workdir = PathBuf::from("/tmp");
+    ensure_flowd_reachable(&socket_path);
+    let err = bound::run_step(
+        run_step_args(&sandbox, &commands, &workdir, "no-binary-run"),
+        &socket_path,
+        "forgectl ci-exec",
+    )
+    .unwrap_err();
+    match err {
+        BoundError::Unreachable(msg) => {
+            assert!(msg.contains(&socket_path.display().to_string()), "{msg}");
+            assert!(msg.contains("forgectl ci-exec"), "{msg}");
+            assert!(msg.contains("systemctl status flowd"), "{msg}");
+        }
+        other => panic!("expected Unreachable, got {other:?}"),
+    }
+}

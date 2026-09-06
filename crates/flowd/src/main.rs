@@ -115,7 +115,18 @@ fn main() -> ExitCode {
 
     let listener = match server::bind(&config.socket) {
         Ok(listener) => listener,
-        Err(e) => {
+        Err(server::BindError::LostRace) => {
+            // `flowd-lazy-spawn`, `docs/technical/lazy-spawn.md` §4: another
+            // flowd already won the bind() race for this socket path. This
+            // is not a failure — "make sure something is listening" is
+            // already true — so the loser exits cleanly.
+            eprintln!(
+                "flowd: another flowd is already listening on {} — exiting",
+                config.socket.display()
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(server::BindError::Io(e)) => {
             eprintln!(
                 "flowd: refusing to start: could not bind {}: {e}",
                 config.socket.display()
@@ -130,10 +141,12 @@ fn main() -> ExitCode {
         cache_root: config.cache_root.clone(),
         log_root: config.log_root.clone(),
     };
+    let idle_timeout = std::time::Duration::from_secs(config.idle_timeout_secs);
+    let socket_path = config.socket.clone();
     // §5.2's "re-read from disk on every request" — applied to
     // `capability_grants` here too, so a live grant edit takes effect on
     // the next connection without a restart.
-    server::serve(&listener, &roots, move || {
+    server::serve(listener, &socket_path, idle_timeout, &roots, move || {
         load_flowd_config(&config_path)
             .map(|c| c.capability_grants)
             .unwrap_or_else(|e| {

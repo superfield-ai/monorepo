@@ -27,26 +27,59 @@
 use crate::capability::{self, CapabilityGrant, Granted};
 use crate::peercred::peer_cred;
 use forge_core::bound::wire::{self, RunStepRequest, RunStepResponse};
+use forge_core::bound::ClaimError;
 use forge_core::SandboxConfig;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// Bind `socket_path`, removing a stale socket file left by a previous run
-/// (flowd's own §8 crash-recovery note: "the caller saw a closed socket and
-/// treats the step as not-run" — a leftover socket file from an unclean
-/// shutdown must not make a fresh bind fail with `EADDRINUSE`).
-pub fn bind(socket_path: &std::path::Path) -> std::io::Result<UnixListener> {
-    if socket_path.exists() {
-        std::fs::remove_file(socket_path)?;
+/// Why [`bind`] did not return a listener.
+#[derive(Debug)]
+pub enum BindError {
+    /// `docs/technical/lazy-spawn.md` §4: another flowd process is already
+    /// bound to and serving this socket path. Not an error to the caller —
+    /// `main.rs` exits 0, the same clean exit the losing side of a race
+    /// always gets.
+    LostRace,
+    /// A real I/O failure (permissions, a missing parent directory, ...).
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BindError::LostRace => write!(f, "another flowd is already listening"),
+            BindError::Io(e) => write!(f, "{e}"),
+        }
     }
-    let listener = UnixListener::bind(socket_path)?;
+}
+
+/// Bind `socket_path`, using `forge_core::bound::claim_unix_socket`'s
+/// bind()-as-mutex (`docs/technical/lazy-spawn.md` §4) rather than the
+/// previous unconditional "remove whatever is there, then bind" — that
+/// unconditional removal is exactly what would defeat the mutex two flowd
+/// processes racing to auto-spawn need: it would let a second process delete
+/// the *live* socket the first one just successfully bound and rebind over
+/// it, producing two daemons instead of one. `claim_unix_socket` still
+/// removes a genuinely stale socket file (flowd's own §8 crash-recovery
+/// note: "the caller saw a closed socket and treats the step as not-run" — a
+/// leftover socket file from an unclean shutdown must not make a fresh bind
+/// fail with `EADDRINUSE` forever) — it only does so after confirming
+/// nothing answers a connection attempt first.
+pub fn bind(socket_path: &std::path::Path) -> Result<UnixListener, BindError> {
+    let listener = match forge_core::bound::claim_unix_socket(socket_path) {
+        Ok(listener) => listener,
+        Err(ClaimError::AlreadyServing) => return Err(BindError::LostRace),
+        Err(ClaimError::Io(e)) => return Err(BindError::Io(e)),
+    };
     // §3: socket mode 0660. `bind` applies the process umask, which is not
     // guaranteed to land on 0660, so this sets it explicitly rather than
     // relying on the operator's umask matching by coincidence.
     std::fs::set_permissions(
         socket_path,
         std::os::unix::fs::PermissionsExt::from_mode(0o660),
-    )?;
+    )
+    .map_err(BindError::Io)?;
     chgrp_to_flowd_clients(socket_path);
     Ok(listener)
 }
@@ -85,25 +118,75 @@ pub struct ServerRoots {
     pub log_root: PathBuf,
 }
 
-/// Accept connections forever, handling each with `grants` (re-read by the
-/// caller once per connection — see `main.rs` — so a live grant edit is
-/// visible without a restart, `daemon.md` §5.2's "re-read from disk on
-/// every request" applied here to capability grants too).
+/// How long [`serve`]'s accept loop sleeps between non-blocking `accept()`
+/// polls while idle. Bounds how promptly an idle-exit fires past its
+/// deadline (worst case: this much late) and how much CPU an idle daemon
+/// burns waiting — both fine at 50ms for a window measured in seconds to
+/// tens of minutes.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Accept connections until `idle_timeout` elapses with none, handling each
+/// with `grants` (re-read by the caller once per connection — see `main.rs`
+/// — so a live grant edit is visible without a restart, `daemon.md` §5.2's
+/// "re-read from disk on every request" applied here to capability grants
+/// too).
+///
+/// Idle self-exit (`docs/technical/lazy-spawn.md` §2): the listener is
+/// polled non-blocking rather than accepted on with the usual blocking call,
+/// so this loop can notice "no connection has arrived in `idle_timeout`"
+/// without a second thread. `idle_timeout` of zero disables the check
+/// entirely (`serve` never returns until killed) — `main.rs` wires
+/// `idle_timeout_secs: 0` to this. When the window lapses: the listener is
+/// dropped (closing the socket) and its file removed, then the process exits
+/// 0. There is no window where the listener is bound but this loop has
+/// stopped servicing it — the idle check only ever runs at the instant a
+/// non-blocking `accept()` has just reported nothing pending, so a
+/// connection racing the shutdown decision either lands in the previous
+/// `accept()` call (serviced normally) or arrives after the socket is
+/// already gone (`ENOENT`/`ECONNREFUSED`, the same fixed refusal an
+/// unreachable flowd already produces — `daemon.md` §4, exit 6). Nothing in
+/// between hangs or crashes.
 pub fn serve(
-    listener: &UnixListener,
+    listener: UnixListener,
+    socket_path: &Path,
+    idle_timeout: Duration,
     roots: &ServerRoots,
     grants_for_request: impl Fn() -> Vec<CapabilityGrant>,
 ) -> ! {
+    listener
+        .set_nonblocking(true)
+        .expect("flowd: could not set the listening socket non-blocking");
+    let mut last_activity = Instant::now();
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                // `handle_connection` does its own blocking reads/writes on
+                // this stream; only the listener itself needs to be
+                // non-blocking for the idle poll below.
+                if let Err(e) = stream.set_nonblocking(false) {
+                    eprintln!("flowd: could not set accepted connection blocking: {e}");
+                }
                 let grants = grants_for_request();
                 if let Err(e) = handle_connection(stream, &grants, roots) {
                     eprintln!("flowd: connection error: {e}");
                 }
+                last_activity = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if idle_timeout > Duration::ZERO && last_activity.elapsed() >= idle_timeout {
+                    eprintln!(
+                        "flowd: idle for {}s with no requests, exiting",
+                        idle_timeout.as_secs()
+                    );
+                    drop(listener);
+                    let _ = std::fs::remove_file(socket_path);
+                    std::process::exit(0);
+                }
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
             }
             Err(e) => {
                 eprintln!("flowd: accept error: {e}");
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
             }
         }
     }
@@ -702,4 +785,66 @@ mod tests {
         }
         handle.join().unwrap();
     }
+
+    // ---- `flowd-lazy-spawn`: bind()-as-mutex and idle self-exit ----
+    //
+    // `claim_unix_socket`'s own core race/stale-recovery behaviour is
+    // covered directly by its unit tests in `crates/core/src/bound.rs`
+    // (`claim_unix_socket_race_exactly_one_of_many_wins`,
+    // `claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process`,
+    // `claim_unix_socket_does_not_clobber_a_live_socket`). What is specific
+    // to *this* crate is `bind`'s own wrapping — that it maps a lost race to
+    // `BindError::LostRace` rather than a generic `Io` error — and `serve`'s
+    // idle self-exit, which needs a real separate process
+    // (`src/bin/flowd_serve_harness.rs`) because it calls
+    // `std::process::exit(0)`.
+
+    fn scratch_socket_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flowd-server-lazy-spawn-test-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("flowd.sock")
+    }
+
+    #[test]
+    fn bind_maps_a_lost_race_to_bind_error_lost_race_not_a_generic_io_error() {
+        let socket_path = scratch_socket_path("bind-lost-race");
+        let _live = bind(&socket_path).expect("first bind should win");
+        let result = bind(&socket_path);
+        assert!(matches!(result, Err(BindError::LostRace)), "{result:?}");
+    }
+
+    #[test]
+    fn bind_race_exactly_one_of_many_processes_worth_of_binders_wins() {
+        let socket_path = std::sync::Arc::new(scratch_socket_path("bind-race-many"));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let socket_path = std::sync::Arc::clone(&socket_path);
+                std::thread::spawn(move || bind(&socket_path))
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let losers = results
+            .iter()
+            .filter(|r| matches!(r, Err(BindError::LostRace)))
+            .count();
+        assert_eq!(winners, 1, "{results:?}");
+        assert_eq!(losers, 7, "{results:?}");
+    }
+
+    // The idle-exit tests need a genuine separate process spawned via
+    // `src/bin/flowd_serve_harness.rs` (that binary's own module doc
+    // explains why: `serve` calls `std::process::exit(0)` on idle timeout,
+    // which would take this test binary itself down if exercised in-process)
+    // and therefore live in `tests/lazy_spawn.rs` instead of here:
+    // `CARGO_BIN_EXE_<name>` is only populated by Cargo for integration test
+    // binaries under `tests/`, not for a crate's own unit tests — the same
+    // fix `crates/core`'s own lazy-spawn tests needed for the same reason.
 }

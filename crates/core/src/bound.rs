@@ -37,10 +37,49 @@
 //! one feature ago) already establishes that a documented, reasoned deviation
 //! from the literal wire shape is acceptable when the finished-system shape
 //! does not yet fit what a given step of the migration needs.
+//!
+//! ## Lazy spawn (`flowd-lazy-spawn`, `docs/technical/lazy-spawn.md`)
+//!
+//! [`run_step`] and [`refuse_if_unreachable`] themselves are **unchanged** by
+//! this feature — still a bare `UnixStream::connect`, still turning any
+//! connect failure into the same fixed `daemon.md` §4 refusal. What lazy-spawn
+//! actually adds lives in two places:
+//!
+//! - [`claim_unix_socket`]/[`ClaimError`]: the bind()-as-mutex primitive §4
+//!   specifies for two `flowd` processes racing to auto-spawn — pure socket
+//!   syscalls, no process spawn, so it stays in this crate. `crates/flowd`'s
+//!   own `server::bind` wraps it (adding the socket's mode/group); this
+//!   crate's own test fixture (`src/bin/fake_flowd_fixture.rs`) uses it
+//!   directly.
+//! - [`resolve_flowd_binary`]: §3's three-tier decision (`$FLOWD_BIN` →
+//!   `<repo-root>/target/release/flowd` → `flowd` on `$PATH`, `target/debug`
+//!   excluded at every position) — pure, given the three inputs already
+//!   read.
+//!
+//! The actual orchestration — connect, and on failure resolve a binary
+//! (spawning `git rev-parse --show-toplevel` to find `repo_root`), spawn
+//! `flowd` itself detached, poll briefly, then connect again — is
+//! `forge_ci::lazy_spawn::ensure_flowd_reachable`, called by
+//! `crates/ci/src/exec.rs` immediately before its own calls into
+//! [`run_step`]/[`refuse_if_unreachable`], **not** inlined into either
+//! function here. This crate is architecture.md's declared near-zero-
+//! *process*-I/O crate (`docs/architecture.md`'s Overview table, enforced by
+//! `db::tests::forge_core_never_spawns_a_process_outside_its_own_tests_and_the_ssh_keygen_allowlist`)
+//! — spawning `git` and spawning `flowd` are both real process spawns, and
+//! an earlier version of this feature put them directly in this module
+//! before that architectural test caught it; see this feature's own report
+//! for that as a discrepancy in `lazy-spawn.md`, which assigns the client
+//! auto-spawn to `forge_core::bound` without noting this crate cannot
+//! spawn processes at all. `docs/technical/daemon.md`'s own §10 table
+//! separately names this module's client entry point `resolve_bound` — that
+//! name belonged to an earlier phase (`flowd-bound-scaffold`) whose `Bound`
+//! sandwich this module's own doc comment above says was deleted by
+//! `flowd-switch-run-executor`, superseded by the real `run_step`/
+//! `refuse_if_unreachable` pair this module has spoken ever since.
 
 use crate::cache::CacheMount;
 use crate::types::SandboxConfig;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A caller's request to run a step's already-rendered commands inside
 /// flowd's confinement decision (`docs/technical/daemon.md` §6).
@@ -236,6 +275,155 @@ pub mod wire {
     }
 }
 
+/// Claim `socket_path` as this process's own listening socket — the
+/// mutual-exclusion mechanism `docs/technical/lazy-spawn.md` §4 specifies for
+/// two `flowd` processes racing to auto-spawn against the same cold socket
+/// path: `bind()` on a Unix domain socket is atomic at the kernel level (only
+/// one of several concurrent `bind()` calls against a path that does not yet
+/// exist can create the socket file), so this is the mutex, not a separate
+/// lock file.
+///
+/// `UnixListener::bind` fails with `AddrInUse` whenever the path already
+/// exists as a file at all — live or stale, the kernel does not distinguish
+/// the two at bind time (§4's own note). This function tells them apart the
+/// same way `daemon.md` §8's crash-recovery already has to: a `connect()`
+/// attempt against the existing path either succeeds (something is actually
+/// listening — we lost the race, cleanly) or fails (a leftover socket file
+/// from a crash or an unfinished bind elsewhere — safe to unlink and retry).
+/// Bounded to a handful of attempts so a pathological multi-way race
+/// resolves by declaring the last attempt a loss rather than looping forever
+/// under contention.
+///
+/// Used by `crates/flowd`'s own `server::bind` (which wraps this with the
+/// socket's mode/group) and by this crate's own lazy-spawn test fixture
+/// (`src/bin/fake_flowd_fixture.rs`) — `crates/flowd` cannot be a dependency
+/// of this crate (see this module's own doc comment on why bound.rs's tests
+/// build a fake server locally), so the one piece of the race-prevention
+/// mechanism both a real flowd and a test double need to share lives here.
+pub fn claim_unix_socket(
+    socket_path: &Path,
+) -> Result<std::os::unix::net::UnixListener, ClaimError> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    const MAX_ATTEMPTS: u32 = 8;
+    for _ in 0..MAX_ATTEMPTS {
+        match UnixListener::bind(socket_path) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                match UnixStream::connect(socket_path) {
+                    Ok(_) => return Err(ClaimError::AlreadyServing),
+                    Err(_) => {
+                        // Stale: nothing answers, but the path still exists.
+                        // Best-effort unlink and retry; if another racer
+                        // removes/rebinds first, the next loop iteration's
+                        // own bind()/connect() sees whatever is now true.
+                        let _ = std::fs::remove_file(socket_path);
+                        continue;
+                    }
+                }
+            }
+            Err(e) => return Err(ClaimError::Io(e)),
+        }
+    }
+    // Exhausted retries under contention: some other process is winning the
+    // same bind-then-clean loop we are. Treat it as having lost the race,
+    // not as an error — indistinguishable in effect from losing on the
+    // first attempt.
+    Err(ClaimError::AlreadyServing)
+}
+
+/// Why [`claim_unix_socket`] did not return a listener.
+#[derive(Debug)]
+pub enum ClaimError {
+    /// Something else is already listening and answering connections at this
+    /// path. Per `lazy-spawn.md` §4: "The losing process exits without
+    /// treating this as an error."
+    AlreadyServing,
+    /// A real I/O failure unrelated to the race (permissions, a missing
+    /// parent directory, ...).
+    Io(std::io::Error),
+}
+
+/// `docs/technical/lazy-spawn.md` §3's three-tier binary resolution, mirrored
+/// exactly from `forgectl`'s own (`plugins/common/commands/demo-loop.md`,
+/// "Binary resolution"): `$FLOWD_BIN` override, always wins; then
+/// `<repo-root>/target/release/flowd` via `git rev-parse --show-toplevel`;
+/// then `flowd` on `$PATH`. `target/debug/flowd` is excluded **at every
+/// position**, including an explicit `$FLOWD_BIN` pointed at one — the same
+/// rule forgectl's own resolution states for itself ("a debug build sitting
+/// in a tree someone is actively editing is not a build anyone decided was
+/// good enough"), and lazy-spawn.md §3 repeats verbatim for flowd.
+///
+/// Pure and independently testable: takes the three already-read inputs
+/// rather than reading `std::env`/spawning `git` itself — this crate is
+/// architecture.md's declared near-zero-*process*-I/O crate (`docs/architecture.md`'s
+/// Overview table, enforced by
+/// `db::tests::forge_core_never_spawns_a_process_outside_its_own_tests_and_the_ssh_keygen_allowlist`),
+/// so resolving `$FLOWD_BIN`/reading `$PATH`/spawning `git rev-parse
+/// --show-toplevel` to find the three inputs below, and the actual `flowd`
+/// spawn once a binary is chosen, both live in `forge_ci::lazy_spawn`
+/// instead — the real caller `forge_ci::exec`, which already spawns
+/// processes throughout this crate's own confinement/git work. This
+/// function is the one piece of §3's rule that has no I/O of its own, so it
+/// stays here, shared and independently testable without mutating
+/// process-global environment state (this repo's own rule against
+/// `std::env::set_var` in tests racing `cargo test`'s parallel threads —
+/// `crates/git/src/lib.rs`'s doc comment on `run_in_env`).
+pub fn resolve_flowd_binary(
+    flowd_bin: Option<&Path>,
+    repo_root: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(bin) = flowd_bin {
+        if is_usable_flowd_binary(bin) {
+            return Some(bin.to_path_buf());
+        }
+    }
+    if let Some(root) = repo_root {
+        let candidate = root.join("target").join("release").join("flowd");
+        if is_usable_flowd_binary(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join("flowd");
+            if is_usable_flowd_binary(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `path` both exists as an executable file and is not a
+/// `target/debug/` build — the two conditions `resolve_flowd_binary` applies
+/// at every position.
+fn is_usable_flowd_binary(path: &Path) -> bool {
+    !is_under_target_debug(path) && is_executable_file(path)
+}
+
+/// True when `path` has `target` immediately followed by `debug` anywhere in
+/// its components — catches `target/debug/flowd` itself and anything nested
+/// under it, matching how a real cargo build tree is laid out.
+fn is_under_target_debug(path: &Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    components
+        .windows(2)
+        .any(|pair| pair[0] == "target" && pair[1] == "debug")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
 /// The fixed refusal `docs/technical/daemon.md` §4 specifies for a socket
 /// flowd is not listening on: "Socket unreachable ... is a refusal by the
 /// client, before any request." `caller_command` is the command name to name
@@ -348,7 +536,7 @@ pub fn refuse_if_unreachable(socket_path: &Path, caller_command: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
     use std::path::PathBuf;
 
@@ -558,4 +746,201 @@ mod tests {
         let err = wire::read_frame(&mut b).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
+
+    // ---- lazy spawn (`docs/technical/lazy-spawn.md`) ----
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flowd-lazy-spawn-test-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes an executable file at `path` (any content — resolution only
+    /// checks "exists and executable", per §3) and returns it.
+    fn touch_executable(path: &Path) -> PathBuf {
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    fn touch_nonexecutable(path: &Path) -> PathBuf {
+        std::fs::write(path, b"not executable").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        path.to_path_buf()
+    }
+
+    // -- binary resolution: pure, no ambient env, no ENV_LOCK needed --
+
+    #[test]
+    fn flowd_bin_override_wins_even_when_a_release_build_also_exists() {
+        let dir = scratch_dir("flowd-bin-wins");
+        let repo_root = dir.join("repo");
+        std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
+        let release = touch_executable(&repo_root.join("target/release/flowd"));
+        let explicit = touch_executable(&dir.join("my-flowd"));
+
+        let resolved = resolve_flowd_binary(Some(&explicit), Some(&repo_root), None);
+        assert_eq!(resolved, Some(explicit));
+        assert_ne!(resolved, Some(release));
+    }
+
+    #[test]
+    fn unset_flowd_bin_prefers_release_build_over_path() {
+        let dir = scratch_dir("release-over-path");
+        let repo_root = dir.join("repo");
+        std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
+        let release = touch_executable(&repo_root.join("target/release/flowd"));
+
+        let path_dir = dir.join("path-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        touch_executable(&path_dir.join("flowd"));
+        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
+
+        let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
+        assert_eq!(resolved, Some(release));
+    }
+
+    #[test]
+    fn path_is_used_when_no_override_and_no_release_build_exist() {
+        let dir = scratch_dir("path-fallback");
+        let repo_root = dir.join("repo-with-no-target-dir");
+        std::fs::create_dir_all(&repo_root).unwrap();
+
+        let path_dir = dir.join("path-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let on_path = touch_executable(&path_dir.join("flowd"));
+        let path_var = std::ffi::OsString::from(path_dir.as_os_str());
+
+        let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
+        assert_eq!(resolved, Some(on_path));
+    }
+
+    #[test]
+    fn target_debug_is_excluded_at_every_position() {
+        let dir = scratch_dir("debug-excluded");
+
+        // Position 1: an explicit $FLOWD_BIN pointed at a debug build.
+        let repo_root = dir.join("repo");
+        std::fs::create_dir_all(repo_root.join("target/debug")).unwrap();
+        let debug_bin = touch_executable(&repo_root.join("target/debug/flowd"));
+        assert_eq!(resolve_flowd_binary(Some(&debug_bin), None, None), None);
+
+        // Position 2: <repo-root>/target/release/flowd absent, only a debug
+        // build under the same repo root — never falls back to it.
+        assert_eq!(resolve_flowd_binary(None, Some(&repo_root), None), None);
+
+        // Position 3: $PATH resolves only into a target/debug directory.
+        let path_var = std::ffi::OsString::from(repo_root.join("target/debug").as_os_str());
+        assert_eq!(resolve_flowd_binary(None, None, Some(&path_var)), None);
+    }
+
+    #[test]
+    fn a_nonexecutable_file_at_flowd_bin_is_not_used() {
+        let dir = scratch_dir("nonexec");
+        let not_exec = touch_nonexecutable(&dir.join("flowd"));
+        assert_eq!(resolve_flowd_binary(Some(&not_exec), None, None), None);
+    }
+
+    #[test]
+    fn no_binary_anywhere_resolves_to_none() {
+        let dir = scratch_dir("nothing-anywhere");
+        let repo_root = dir.join("repo-with-nothing-built");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let empty_path_dir = dir.join("empty-path");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let path_var = std::ffi::OsString::from(empty_path_dir.as_os_str());
+
+        assert_eq!(
+            resolve_flowd_binary(None, Some(&repo_root), Some(&path_var)),
+            None
+        );
+    }
+
+    // -- claim_unix_socket: the bind()-as-mutex primitive (§4) --
+
+    #[test]
+    fn claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process() {
+        let dir = scratch_dir("claim-stale");
+        let socket_path = dir.join("flowd.sock");
+        {
+            // Bind once, then drop without unlinking — `UnixListener`'s
+            // `Drop` does not remove the path, which is exactly what
+            // simulates a crashed process leaving a socket file behind
+            // (`daemon.md` §8).
+            let _listener = UnixListener::bind(&socket_path).unwrap();
+        }
+        assert!(socket_path.exists());
+        let claimed = claim_unix_socket(&socket_path);
+        assert!(claimed.is_ok(), "{claimed:?}");
+    }
+
+    #[test]
+    fn claim_unix_socket_does_not_clobber_a_live_socket() {
+        let dir = scratch_dir("claim-live");
+        let socket_path = dir.join("flowd.sock");
+        let live = UnixListener::bind(&socket_path).unwrap();
+
+        let result = claim_unix_socket(&socket_path);
+        assert!(
+            matches!(result, Err(ClaimError::AlreadyServing)),
+            "{result:?}"
+        );
+
+        // The original listener must still be the one actually bound — not
+        // deleted-then-replaced by the loser's own attempt.
+        let mut client = StdUnixStream::connect(&socket_path).unwrap();
+        client.write_all(b"probe").unwrap();
+        // `claim_unix_socket`'s own liveness probe (the `connect()` it made
+        // to decide `AlreadyServing`) is itself a queued, empty connection
+        // in `live`'s own backlog — `accept()` may hand that one back
+        // first, so skip anything that is not our own "probe" write rather
+        // than assuming accept order.
+        loop {
+            let (mut server_side, _addr) = live.accept().unwrap();
+            let mut buf = [0u8; 5];
+            if server_side.read_exact(&mut buf).is_ok() {
+                assert_eq!(&buf, b"probe");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn claim_unix_socket_race_exactly_one_of_many_wins() {
+        let dir = scratch_dir("claim-race");
+        let socket_path = std::sync::Arc::new(dir.join("flowd.sock"));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let socket_path = std::sync::Arc::clone(&socket_path);
+                std::thread::spawn(move || claim_unix_socket(&socket_path))
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let losers = results
+            .iter()
+            .filter(|r| matches!(r, Err(ClaimError::AlreadyServing)))
+            .count();
+        assert_eq!(winners, 1, "{results:?}");
+        assert_eq!(losers, 7, "{results:?}");
+    }
+
+    // `forge_ci::lazy_spawn`'s own tests (`crates/ci/tests/lazy_spawn.rs`)
+    // cover the auto-spawn orchestration end to end, including "no binary
+    // anywhere still gets the unchanged fixed refusal" — that behavior lives
+    // one crate up now (see this module's own doc comment on why), so there
+    // is nothing left to test at that level here beyond what the pure
+    // `resolve_flowd_binary` and `claim_unix_socket` tests above already
+    // cover.
 }
