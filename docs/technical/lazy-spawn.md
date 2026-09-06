@@ -181,11 +181,18 @@ once it does.
 
 ## 8. Dogfooding this repo's own flowd, without systemd or a system account
 
-**Status: the gap this section describes is real and unresolved as of
-`flowd-lazy-spawn` landing** — found by actually trying to dogfood on this
-repo's own host after removing the `flowd` system account this document's
-earlier drafting had assumed would stay installed. Recorded here precisely
-so the next person who tries this does not have to rediscover it.
+**Status: done, as of `flowd-selfcheck-dogfood-mode`.** The gap this section
+originally described was found by actually trying to dogfood on this repo's
+own host after removing the `flowd` system account this document's earlier
+drafting had assumed would stay installed, and is now closed:
+`crates/flowd/src/selfcheck.rs`'s `real_paths`/`self_check` derive a
+personal-uid mode from the running process's own environment (see "What
+changed, precisely" below); the plan this section states is now actually
+reachable, with no manual account, and with tests proving both modes and the
+boundary between them (`crates/flowd/src/selfcheck.rs`'s `resolve_identity`
+tests, `crates/flowd/tests/dogfood_selfcheck.rs`'s real-binary tests).
+Recorded here in full, rather than trimmed to a changelog line, so the next
+person who touches this area has the actual reasoning, not just the outcome.
 
 **The plan, stated once, so there is one place to point at:** this repo's
 own flowd is dogfooded exclusively through §2's lazy-spawn path — no
@@ -218,29 +225,76 @@ correct behavior for "the spawned process failed its own self-check," but
 the self-check itself has no path that can pass in this posture, by
 design, today.
 
-**What has to change, precisely.** `real_paths`/`self_check` need a second
-mode, chosen by what they are actually checking rather than by a flag a
-caller has to remember to pass: when the uid the process is running as does
-not match a resolved `flowd` system account (including "no such account
-exists at all," this repo's own dogfood posture), ownership is checked
-against *the process's own uid* instead of `uid_of("flowd")` — a `config.yaml`
+**What changed, precisely.** `real_paths`/`self_check` now derive a second
+mode from what they are actually checking rather than from a flag a caller
+has to remember to pass: when the uid the process is running as does not
+match a resolved `flowd` system account (including "no such account exists
+at all," this repo's own dogfood posture), ownership is checked against
+*the process's own uid* instead of `uid_of("flowd")` — a `config.yaml`
 whose paths are all owned by the process's own uid, at the modes `daemon.md`
 §3 already specifies, passes; anything looser still refuses, naming the
-path, exactly as it does today. When the process *is* running as a resolved
-`flowd` account, nothing changes — the existing production check, byte for
-byte. This is a mode the self-check derives from its own environment, not a
+path, exactly as it did before this feature. When the process *is* running
+as a resolved `flowd` account, nothing changes — the existing production
+check, byte for byte (`crates/flowd/src/selfcheck.rs`'s `resolve_identity`,
+and its `resolve_identity_production_matches_the_pre_feature_hardcoded_groups`/
+`resolve_identity_production_propagates_a_broken_group_lookup` tests, prove
+this against the exact pre-feature values rather than merely asserting it).
+This is a mode the self-check derives from its own environment, not a
 relaxation an operator can request for a real install by passing a flag;
 there is no way to make a system-installed, `flowd`-owned host accept looser
 ownership through this path.
 
-**Not done here.** This feature (`flowd-lazy-spawn`) ships the client-side
-auto-spawn/idle-exit/race-safety mechanism, all independently proven — see
-§§2-4 and this feature's own test suite. It does not ship the self-check
-change above; that is real, separate scope (own acceptance criteria, own
-tests: a personal-uid config passing, a looser-than-required mode under a
-personal uid still refusing by name, a real `flowd`-account install
-completely unaffected) and belongs in its own follow-up feature. Until it
-lands, dogfooding this repo's own `crates/flowd` changes still requires
-*some* working flowd — either the scratch `--prefix` install mode existing
-tests already use, or (not recommended, and not this document's intended
-posture) a real account temporarily present on the dev host.
+The `flowd-clients` group has no dogfood-mode analog spelled out above —
+this feature's judgment call, documented on `crate::selfcheck`'s own module
+doc comment: the process's own primary group (`getegid()`) stands in for it,
+since a single dogfooding user's own primary group already contains exactly
+the people it needs to (themselves).
+
+One row needed more than a different expected owner: the binary check
+(`root:root 0755`) is *dropped entirely* in dogfood mode, not re-pointed at
+the process's own ids. That check exists to prove an unprivileged
+`flowd-clients` member has not tampered with a *privileged* `flowd`
+account's binary — a boundary that does not exist when the same uid builds,
+owns, and runs the binary — and, concretely, a `cargo build --release`
+binary's mode follows the host's umask (commonly `0775`, not `0755`), which
+a fixed ceiling would refuse forever on a large share of dogfood hosts, with
+no action short of a manual `chmod` before every run. Checking it against
+the process's own ids without also dropping the mode ceiling would not have
+fixed that; see `crate::selfcheck`'s module doc comment for the full
+reasoning.
+
+**Proof.** `crates/flowd/src/selfcheck.rs`'s unit tests cover the
+production/dogfood boundary itself (`is_flowd_account`, `resolve_identity`)
+with fabricated ids — proving it without creating or deleting any real
+`flowd` account — plus `dogfood_mode_end_to_end_pass`/
+`dogfood_mode_refuses_a_loosened_path_by_name`, which call the real
+`real_paths()` against this host's genuine absence of a `flowd` account.
+`crates/flowd/tests/dogfood_selfcheck.rs` goes one step further: it spawns
+the real, unmodified `flowd` binary — full `main.rs` startup, self-check
+included — against a scratch `config.yaml` under the invoking user's own
+uid, with no `flowd`/`flowd-clients` account anywhere on the host, and
+confirms it both serves a real request and refuses a loosened path by name.
+Before this feature that test could not exist at all:
+`crates/flowd/src/bin/flowd_serve_harness.rs` (used by
+`crates/flowd/tests/lazy_spawn.rs`) was written specifically to bypass the
+self-check because it "needs a real `flowd` system user and root-owned
+paths this sandbox may or may not have" (its own module doc comment).
+A defeat run (mode-selection temporarily disabled, not committed) confirmed
+every dogfood-specific test fails with exactly the original
+`no such user 'flowd'` refusal — proof the tests actually distinguish the
+two modes rather than passing regardless.
+
+Criterion 4 ("running as a resolved `flowd` account is unaffected") is
+proven at the pure-function level (above) rather than against a real,
+temporarily-created `flowd` system account: this feature's own safety
+constraints prefer a code structure that makes the boundary unit-testable
+with fabricated ids over creating and tearing down a real account on a
+shared host, and `resolve_identity`'s production-branch tests assert the
+exact tuple the pre-feature hardcoded code would have produced, byte for
+byte, which is what "unaffected" means here.
+
+This repo's own contributors can now dogfood `crates/flowd` end to end —
+build, auto-spawn via §2, real confined run — with zero system account and
+zero systemd, matching the plan stated above. `scripts/install-flowd.sh`'s
+scratch `--prefix` mode and a real installed account remain fully supported
+or a genuine deployment; nothing about that path changed.

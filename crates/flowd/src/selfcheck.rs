@@ -36,6 +36,58 @@
 //! `/etc/flowd` files and directories, `/run/flowd/`, `/var/lib/flowd/cache/`,
 //! the two `/var/log/flowd/` ledgers and their parent directory — is
 //! checked, and config.yaml/policy.yaml parsing is checked unconditionally.
+//!
+//! ## Two identities (`flowd-selfcheck-dogfood-mode`, `lazy-spawn.md` §8)
+//!
+//! `real_paths` checks every row against one of two identities, chosen from
+//! the running process's own environment — never a flag or an env var a
+//! caller could pass to loosen a real install's check by mistake:
+//!
+//! - **Production** (`daemon.md` §3, byte for byte unchanged): the process
+//!   is running as a resolved `flowd` system account (its euid equals
+//!   `uid_of("flowd")`). Every row is checked against `flowd:flowd` (or
+//!   `flowd:flowd-clients` where §3's table says so), and the binary against
+//!   `root:root` — exactly as `scripts/install-flowd.sh` lays them down.
+//! - **Dogfood** (`lazy-spawn.md` §8): anything else — including no `flowd`
+//!   account existing on the host at all, this repo's own posture. Every
+//!   row `real_paths` derives from `config.yaml` (everything except the
+//!   binary) is checked against the process's own uid/gid
+//!   (`geteuid()`/`getegid()`) instead. The `flowd-clients` group has no
+//!   analog to fall back on in this posture (no such group exists either),
+//!   so this feature's judgment call is: the process's own primary group is
+//!   the natural stand-in for "the group that may share this path" — a
+//!   single dogfooding user's own primary group already contains exactly
+//!   the people it needs to (themselves).
+//!
+//!   The binary row is dropped entirely in this mode, not merely
+//!   re-pointed at the process's own ids. `daemon.md` §3's `root:root
+//!   0755` requirement exists to prove an unprivileged `flowd-clients`
+//!   member cannot have tampered with a *privileged* `flowd` account's
+//!   binary; in this posture the binary is `<repo-root>/target/release/flowd`
+//!   (`lazy-spawn.md` §3), built, owned, and run by the same uid, with no
+//!   privilege boundary between "built it" and "runs it" for a check to
+//!   protect. Concretely, this is also a hard practical requirement: a
+//!   `cargo build --release` binary's mode follows the host's umask (e.g.
+//!   `0775` under a common group-writable `002` umask), which a fixed
+//!   `0755` ceiling would refuse forever, on every dogfood host, with no
+//!   action a contributor could take to satisfy it short of `chmod`-ing a
+//!   build artifact by hand before every run — exactly the standing manual
+//!   step §8's plan rules out. Checking it against the process's own ids
+//!   *and* keeping some mode ceiling would not fix this (the mode problem
+//!   is orthogonal to ownership); dropping the row is the only choice that
+//!   both matches "nothing real for a check to exercise" (this module's
+//!   own standard, see above) and does not reintroduce the exact friction
+//!   `lazy-spawn.md` exists to remove.
+//!
+//! This is the same check against a different expected owner, not a weaker
+//! check: a path looser than the required mode still refuses by name in
+//! either identity, identically, for every row still checked.
+//!
+//! The decision itself ([`resolve_identity`]) is a pure function of already-
+//! resolved (or failed-to-resolve) ids, kept separate from the actual NSS
+//! calls so it can be unit-tested with fabricated ids — proving the
+//! production/dogfood boundary never requires creating or deleting a real
+//! `flowd` system account.
 
 use crate::config::{load_flowd_config, load_policy_config};
 use std::os::unix::fs::MetadataExt;
@@ -193,6 +245,78 @@ pub fn gid_of(name: &str) -> Result<u32, String> {
     Ok(unsafe { (*entry).gr_gid })
 }
 
+/// The resolved identity `real_paths` checks path ownership against — see
+/// the module doc comment's "Two identities" section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    /// Running as the resolved `flowd` account: `daemon.md` §3's
+    /// production check, byte for byte.
+    Production {
+        flowd_uid: u32,
+        flowd_gid: u32,
+        clients_gid: u32,
+    },
+    /// No resolved `flowd` account matches the running euid, including no
+    /// such account existing at all — `lazy-spawn.md` §8's dogfood
+    /// posture. Every config-derived row is checked against these ids
+    /// instead; the binary row is dropped entirely (module doc comment).
+    Dogfood { uid: u32, gid: u32 },
+}
+
+/// Decide production vs. dogfood identity (module doc comment, "Two
+/// identities") from already-attempted lookups, never performing NSS calls
+/// itself — kept as a pure function of its inputs so the boundary between
+/// the two modes is unit-testable with fabricated ids and fabricated
+/// lookup outcomes, without creating or deleting any real `flowd` account
+/// (this feature's safety requirement).
+///
+/// `flowd_gid`/`clients_gid` are lazy (`FnOnce`, not `Result`): dogfood
+/// mode must not require `flowd`/`flowd-clients` to resolve at all — a
+/// dogfooding host has neither — so those lookups run only on the
+/// production path, exactly as the pre-this-feature code unconditionally
+/// ran all three lookups (this is the one behavioral difference from the
+/// old code on the production path: the *order* of failure for a
+/// half-broken install — `flowd` user present, `flowd` group missing — is
+/// unchanged, since production still resolves uid then gid then
+/// clients_gid in that order via `?`).
+fn resolve_identity(
+    euid: u32,
+    egid: u32,
+    flowd_uid: Result<u32, String>,
+    flowd_gid: impl FnOnce() -> Result<u32, String>,
+    clients_gid: impl FnOnce() -> Result<u32, String>,
+) -> Result<Identity, String> {
+    if is_flowd_account(euid, flowd_uid.as_ref().ok().copied()) {
+        // Production: the process is running as the resolved `flowd`
+        // account. Byte for byte the existing check.
+        Ok(Identity::Production {
+            flowd_uid: euid,
+            flowd_gid: flowd_gid()?,
+            clients_gid: clients_gid()?,
+        })
+    } else {
+        // Dogfood (`lazy-spawn.md` §8): no resolved `flowd` account matches
+        // the running euid, including no such account existing at all.
+        // Check everything against this process's own ids instead.
+        Ok(Identity::Dogfood {
+            uid: euid,
+            gid: egid,
+        })
+    }
+}
+
+/// Whether the running process should be treated as the resolved `flowd`
+/// system account — the entire production/dogfood decision, isolated as a
+/// pure boolean function of ids so it can be proven correct with
+/// fabricated uids (this feature's safety note) rather than a real account
+/// that has to be created and torn down. `resolved_flowd_uid` is `None`
+/// both when `flowd` failed to resolve at all and when the caller chooses
+/// not to treat a successful resolution as authoritative — `resolve_identity`
+/// always passes through a real lookup's `Ok`/`Err`.
+fn is_flowd_account(euid: u32, resolved_flowd_uid: Option<u32>) -> bool {
+    resolved_flowd_uid == Some(euid)
+}
+
 /// Build the real §3 table (the paths this feature checks; see the module
 /// doc comment for what is deferred) for a flowd installed with `--config
 /// config_path`. `policy_path` is derived as `config_path`'s sibling
@@ -213,11 +337,17 @@ pub fn real_paths(
     run_root: &Path,
     log_root: &Path,
 ) -> Result<Vec<ExpectedPath>, String> {
-    let root_uid = uid_of("root")?;
-    let root_gid = gid_of("root")?;
-    let flowd_uid = uid_of("flowd")?;
-    let flowd_gid = gid_of("flowd")?;
-    let clients_gid = gid_of("flowd-clients")?;
+    // SAFETY: `geteuid`/`getegid` take no arguments and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+    let identity = resolve_identity(
+        euid,
+        egid,
+        uid_of("flowd"),
+        || gid_of("flowd"),
+        || gid_of("flowd-clients"),
+    )?;
+
     let etc_dir = config_path
         .parent()
         .map(Path::to_path_buf)
@@ -227,14 +357,30 @@ pub fn real_paths(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/run/flowd"));
 
-    Ok(vec![
-        ExpectedPath {
+    let mut entries = Vec::new();
+
+    // The binary row only applies in production (module doc comment's "Two
+    // identities": dropped, not re-pointed, in dogfood mode).
+    if let Identity::Production { .. } = identity {
+        entries.push(ExpectedPath {
             path: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/flowd")),
-            expected_uid: root_uid,
-            expected_gid: root_gid,
+            expected_uid: uid_of("root")?,
+            expected_gid: gid_of("root")?,
             max_mode: 0o755,
             label: "the flowd binary",
-        },
+        });
+    }
+
+    let (flowd_uid, flowd_gid, clients_gid) = match identity {
+        Identity::Production {
+            flowd_uid,
+            flowd_gid,
+            clients_gid,
+        } => (flowd_uid, flowd_gid, clients_gid),
+        Identity::Dogfood { uid, gid } => (uid, gid, gid),
+    };
+
+    entries.extend([
         ExpectedPath {
             path: run_dir,
             expected_uid: flowd_uid,
@@ -291,7 +437,9 @@ pub fn real_paths(
             max_mode: 0o600,
             label: "/var/log/flowd/runs.jsonl",
         },
-    ])
+    ]);
+
+    Ok(entries)
 }
 
 /// Run the full self-check: config parsing, then every path in `entries`.
@@ -492,5 +640,250 @@ mod tests {
             label: "/etc/flowd/config.yaml",
         }];
         assert!(self_check(&config_path, &policy_path, &entries).is_ok());
+    }
+
+    // -- `flowd-selfcheck-dogfood-mode`: the production/dogfood boundary --
+    //
+    // `is_flowd_account`/`resolve_identity` are pure functions of ids
+    // (and, for `resolve_identity`, already-attempted lookup outcomes)
+    // specifically so the boundary between the two identities can be
+    // proven here with fabricated uids — never by creating or deleting a
+    // real `flowd` system account (this feature's safety requirement).
+
+    #[test]
+    fn is_flowd_account_true_only_when_euid_matches_the_resolved_flowd_uid() {
+        assert!(is_flowd_account(999, Some(999)));
+        assert!(!is_flowd_account(1000, Some(999)), "mismatched uid");
+        assert!(!is_flowd_account(1000, None), "no such account at all");
+    }
+
+    #[test]
+    fn resolve_identity_production_matches_the_pre_feature_hardcoded_groups() {
+        // Fabricated ids standing in for a real install: `flowd` resolved
+        // to uid 900 (also the running euid — this is the production
+        // case), `flowd` group 901, `flowd-clients` group 902. Before this
+        // feature, `real_paths` used exactly (flowd_uid, flowd_gid,
+        // clients_gid) for every non-binary row unconditionally; this
+        // asserts `resolve_identity` reproduces that tuple byte for byte
+        // when running as the resolved account.
+        let identity = resolve_identity(900, 903, Ok(900), || Ok(901), || Ok(902)).unwrap();
+        assert_eq!(
+            identity,
+            Identity::Production {
+                flowd_uid: 900,
+                flowd_gid: 901,
+                clients_gid: 902,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_identity_production_propagates_a_broken_group_lookup() {
+        // Running as the resolved `flowd` uid, but `flowd`'s own group is
+        // missing (a half-broken install) -- byte for byte, this must
+        // still surface exactly as it did before this feature: the `?` on
+        // `gid_of("flowd")` propagates, unmasked by dogfood mode.
+        let err = resolve_identity(
+            900,
+            900,
+            Ok(900),
+            || Err("no such group".into()),
+            || panic!("clients_gid must not be consulted once flowd_gid already failed"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "no such group");
+    }
+
+    #[test]
+    fn resolve_identity_dogfood_on_mismatched_uid_never_consults_flowd_groups() {
+        // `flowd` resolves (uid 900), but the running process is a
+        // different uid (1000) -- dogfood mode, and critically: the
+        // `flowd`/`flowd-clients` group lookups (which a dogfood host does
+        // not have) must never even be attempted.
+        let identity = resolve_identity(
+            1000,
+            1000,
+            Ok(900),
+            || panic!("flowd_gid consulted"),
+            || panic!("clients_gid consulted"),
+        )
+        .unwrap();
+        assert_eq!(
+            identity,
+            Identity::Dogfood {
+                uid: 1000,
+                gid: 1000
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_identity_dogfood_on_no_such_account_never_consults_flowd_groups() {
+        // No `flowd` account at all -- this repo's own dogfood posture.
+        let identity = resolve_identity(
+            1000,
+            1000,
+            Err("no such user 'flowd' — has scripts/install-flowd.sh run?".into()),
+            || panic!("flowd_gid consulted"),
+            || panic!("clients_gid consulted"),
+        )
+        .unwrap();
+        assert_eq!(
+            identity,
+            Identity::Dogfood {
+                uid: 1000,
+                gid: 1000
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_identity_dogfood_uses_own_gid_for_the_flowd_clients_analog() {
+        // The design choice documented on the module: in dogfood mode, the
+        // process's own primary group stands in for `flowd-clients` too --
+        // asserted here on ids distinct enough (egid != euid) to prove the
+        // dogfood identity's `gid` tracks `egid`, not `euid`, and that
+        // `real_paths` itself (tested below) then uses it for both.
+        let identity = resolve_identity(
+            1000,
+            2000,
+            Err("no such user".into()),
+            || panic!("flowd_gid consulted"),
+            || panic!("clients_gid consulted"),
+        )
+        .unwrap();
+        assert_eq!(
+            identity,
+            Identity::Dogfood {
+                uid: 1000,
+                gid: 2000
+            }
+        );
+    }
+
+    // -- End-to-end dogfood mode, via the real `real_paths()` --
+    //
+    // This host genuinely has no `flowd` account (`id flowd` errors "no
+    // such user"), confirmed while implementing this feature -- so calling
+    // the real (non-fabricated) `real_paths()` here for real exercises the
+    // dogfood branch for free, per this feature's safety note, with no
+    // account created or deleted.
+
+    /// A full scratch "installation" laid out exactly like `real_paths`
+    /// expects, every path owned by the current process (the only owner
+    /// dogfood mode ever expects) at the exact required mode.
+    struct DogfoodInstall {
+        // Held only to keep the scratch directory alive (and cleaned up on
+        // drop) for the test's duration -- never read directly.
+        _scratch: Scratch,
+        config_path: PathBuf,
+        cache_root: PathBuf,
+        run_root: PathBuf,
+        log_root: PathBuf,
+    }
+
+    impl DogfoodInstall {
+        fn build(name: &str) -> Self {
+            let scratch = Scratch::new(name);
+            let etc_dir = scratch.dir.join("etc/flowd");
+            std::fs::create_dir_all(&etc_dir).unwrap();
+            let config_path = etc_dir.join("config.yaml");
+            std::fs::write(&config_path, b"").unwrap();
+            std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let policy_path = etc_dir.join("policy.yaml");
+            std::fs::write(&policy_path, b"").unwrap();
+            std::fs::set_permissions(&policy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let secrets_dir = etc_dir.join("secrets");
+            std::fs::create_dir_all(&secrets_dir).unwrap();
+            std::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let push_key = etc_dir.join("push-key");
+            std::fs::write(&push_key, b"").unwrap();
+            std::fs::set_permissions(&push_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let run_dir = scratch.dir.join("run/flowd");
+            let run_root = run_dir.join("runs");
+            std::fs::create_dir_all(&run_root).unwrap();
+            std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+            let cache_root = scratch.dir.join("var/lib/flowd/cache");
+            std::fs::create_dir_all(&cache_root).unwrap();
+            std::fs::set_permissions(&cache_root, std::fs::Permissions::from_mode(0o2770)).unwrap();
+
+            let log_root = scratch.dir.join("var/log/flowd");
+            std::fs::create_dir_all(&log_root).unwrap();
+            std::fs::write(log_root.join("gate-audit.jsonl"), b"").unwrap();
+            std::fs::set_permissions(
+                log_root.join("gate-audit.jsonl"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::write(log_root.join("runs.jsonl"), b"").unwrap();
+            std::fs::set_permissions(
+                log_root.join("runs.jsonl"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+
+            DogfoodInstall {
+                _scratch: scratch,
+                config_path,
+                cache_root,
+                run_root,
+                log_root,
+            }
+        }
+    }
+
+    /// Criterion 2: a config whose paths are all owned by the process's own
+    /// uid, at the required modes, passes self-check under dogfood mode --
+    /// with no `flowd`/`flowd-clients` account anywhere on this host.
+    #[test]
+    fn dogfood_mode_end_to_end_pass() {
+        assert!(
+            uid_of("flowd").is_err(),
+            "this test assumes no real flowd account exists on this host"
+        );
+        let install = DogfoodInstall::build("dogfood-pass");
+        let entries = real_paths(
+            &install.config_path,
+            &install.cache_root,
+            &install.run_root,
+            &install.log_root,
+        )
+        .unwrap();
+        // No binary row in dogfood mode (module doc comment: dropped
+        // entirely, not re-pointed), and every remaining row resolved to
+        // this process's own ids -- the dogfood identity.
+        assert!(
+            entries.iter().all(|e| e.label != "the flowd binary"),
+            "dogfood mode must not check the binary row"
+        );
+        let (uid, gid) = my_ids();
+        for entry in &entries {
+            assert_eq!(entry.expected_uid, uid, "{}", entry.label);
+            assert_eq!(entry.expected_gid, gid, "{}", entry.label);
+        }
+        assert!(check_paths(&entries).is_ok());
+    }
+
+    /// Criterion 3: a path looser than required still refuses by name under
+    /// dogfood mode, identically in shape to the existing check's refusal.
+    #[test]
+    fn dogfood_mode_refuses_a_loosened_path_by_name() {
+        let install = DogfoodInstall::build("dogfood-loose");
+        // Loosen config.yaml below its required 0600.
+        std::fs::set_permissions(&install.config_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let entries = real_paths(
+            &install.config_path,
+            &install.cache_root,
+            &install.run_root,
+            &install.log_root,
+        )
+        .unwrap();
+        let err = check_paths(&entries).unwrap_err();
+        assert_eq!(err.path, install.config_path);
+        assert!(err.message.contains("644"), "{}", err.message);
+        assert!(err.message.contains("600"), "{}", err.message);
     }
 }
