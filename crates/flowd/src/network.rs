@@ -1,34 +1,43 @@
-//! Network egress grants (`flowd-network-egress`, `docs/technical/daemon.md`
+//! Network egress grants (`flowd-network-egress`, extended by
+//! `flowd-network-egress-self-provisioned`; `docs/technical/daemon.md`
 //! §5.1/§6.3): what a granted `network` capability now additionally
 //! requires, and what it means once granted.
 //!
 //! ## Why `network` alone stopped being enough
 //!
-//! Before this feature, `capability::resolve`'s `network` capability was a
-//! bare boolean gate: granted, `apply_granted_capabilities` flipped
-//! `cfg.network` from `"none"` to `"bridge"`, docker's own default network
-//! with full outbound NAT to the open internet. That is the same
+//! Before `flowd-network-egress`, `capability::resolve`'s `network`
+//! capability was a bare boolean gate: granted, `apply_granted_capabilities`
+//! flipped `cfg.network` from `"none"` to `"bridge"`, docker's own default
+//! network with full outbound NAT to the open internet. That is the same
 //! all-or-nothing shape the (already-merged) secrets work rejected for
 //! credentials — "worth granting broadly, low blast radius if wrong" is not
 //! true of network the way it is true of, say, `image`. This module is what
 //! closes that gap: a `network` grant now additionally requires a matching
-//! [`NetworkGrant`], naming which operator-provisioned egress-only docker
-//! network and forward proxy this step's container actually gets, not
-//! unrestricted `bridge`. See `docs/technical/flowd.md`'s "Network egress"
-//! section for the full design rationale (SNI-based allowlisting, why the
-//! proxy is bring-your-own operator infrastructure, the open questions this
-//! module deliberately does not solve).
+//! [`NetworkGrant`], naming which egress-only docker network this step's
+//! container actually gets, not unrestricted `bridge`. See
+//! `docs/technical/flowd.md`'s "Network egress" section for the full design
+//! rationale (SNI-based allowlisting, the open questions this module
+//! deliberately does not solve).
 //!
-//! ## What this module does not do
+//! ## Self-provisioning (`flowd-network-egress-self-provisioned`)
 //!
-//! `allow` is documentary only — printed back to an operator reading their
-//! own config, never checked against the proxy's real ACL (that gap is
-//! named, not closed, in `docs/technical/flowd.md`'s Open Questions). This
-//! module also never starts, configures, or reaches into a proxy process:
-//! flowd only names it (`NetworkGrant::proxy`) and refuses without a
-//! matching grant — the egress network and the proxy are both host
-//! infrastructure an operator provisions out of band, exactly like `docker`
-//! itself (`forge_sandbox::refuse_without_docker`'s same posture).
+//! `proxy` used to be required — an operator's own bring-your-own forward
+//! proxy, named literally. The operator has since directed the opposite
+//! ("hosts should not require any specialized configuration"): `proxy` is
+//! now optional. `None` (the default — an operator writing `allow:` with no
+//! `proxy:` line at all) means "use flowd's own self-provisioned proxy"
+//! (`crate::proxy`), which flowd starts and manages itself, dual-homed onto
+//! `egress_network` and the host's own normal internet route (see
+//! `crate::proxy`'s module doc for the reachability mechanism and why it was
+//! chosen). `Some(url)` still means exactly what it always did: an
+//! operator's own proxy, used as-is, untouched by this crate. `allow` also
+//! changes meaning for the self-provisioned path: it is no longer
+//! documentary-only there — `crate::proxy` renders every self-provisioning
+//! grant's `allow` list into that proxy's own real, enforced SNI/Host
+//! allowlist (`crate::proxy::self_provisioned_allowlist`). For an explicit
+//! `proxy` override, `allow` remains exactly as documentary as before: an
+//! operator's own proxy's ACL is the only thing that decides what a
+//! connection may reach there, unchanged from `flowd-network-egress`.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,13 +51,19 @@ pub struct NetworkGrant {
     /// the same wildcard convention `CapabilityGrant::step` uses.
     #[serde(default)]
     pub step: String,
-    /// The forward proxy this step's container's `HTTP_PROXY`/`HTTPS_PROXY`
-    /// are set to, e.g. `"http://forgectl-egress-proxy:3128"`.
-    pub proxy: String,
-    /// Documentary only: what `proxy` is configured to allow, for an
-    /// operator reading their own config back. Never enforced by flowd or by
-    /// anything in this crate — the proxy's own ACL is the only thing that
-    /// actually decides what a connection may reach.
+    /// An explicit bring-your-own forward proxy, e.g.
+    /// `"http://forgectl-egress-proxy:3128"`. `None` (the default, and the
+    /// common case as of `flowd-network-egress-self-provisioned`) means use
+    /// flowd's own self-provisioned proxy instead — see this module's
+    /// "Self-provisioning" doc section and `crate::proxy`.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// What destinations this grant allows. For the self-provisioned proxy
+    /// (`proxy: None`), this is enforced — rendered into that proxy's own
+    /// real SNI/Host allowlist (`crate::proxy::self_provisioned_allowlist`).
+    /// For an explicit `proxy` override, this stays documentary only, as it
+    /// always was: an operator's own proxy's ACL is the only thing that
+    /// actually decides what that connection may reach.
     #[serde(default)]
     pub allow: Vec<String>,
 }
@@ -84,6 +99,33 @@ pub fn resolve<'a>(step_id: &str, grants: &'a [NetworkGrant]) -> Result<&'a Netw
     })
 }
 
+/// The union of `allow` across every grant that uses the self-provisioned
+/// proxy (`proxy: None`) — the ACL `crate::proxy` renders into that proxy's
+/// own real SNI/Host allowlist. There is one self-provisioned proxy per
+/// node, not one per step or per grant (`docs/technical/daemon.md` §13's
+/// open question, carried unchanged: "one proxy per node ... unless a
+/// future revision gives each distinct `NetworkGrant` policy its own proxy
+/// instance") — so every step routed to it shares the same enforced
+/// allowlist, the union of what every self-provisioning grant names.
+/// Grants with an explicit `proxy` override are excluded: their `allow` is
+/// documentary for their own bring-your-own proxy, never enforced by
+/// flowd's proxy, which never sees that traffic at all.
+/// Deduplicated (not that it matters for correctness — the allowlist check
+/// is a `contains`, not a count — but it keeps a rendered/logged list
+/// readable) and otherwise order-preserving.
+pub fn self_provisioned_allowlist(grants: &[NetworkGrant]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut allowed = Vec::new();
+    for grant in grants.iter().filter(|g| g.proxy.is_none()) {
+        for host in &grant.allow {
+            if seen.insert(host.clone()) {
+                allowed.push(host.clone());
+            }
+        }
+    }
+    allowed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,7 +134,7 @@ mod tests {
     fn a_global_grant_with_an_empty_step_covers_every_step() {
         let grants = vec![NetworkGrant {
             step: String::new(),
-            proxy: "http://proxy:3128".to_string(),
+            proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
         }];
         assert!(resolve("fetch", &grants).is_ok());
@@ -103,7 +145,7 @@ mod tests {
     fn a_step_scoped_grant_does_not_leak_to_a_different_step() {
         let grants = vec![NetworkGrant {
             step: "fetch".to_string(),
-            proxy: "http://proxy:3128".to_string(),
+            proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
         }];
         assert!(resolve("fetch", &grants).is_ok());
@@ -137,7 +179,7 @@ mod tests {
     fn a_present_but_non_matching_step_scoped_grant_still_refuses_by_name() {
         let grants = vec![NetworkGrant {
             step: "publish".to_string(),
-            proxy: "http://proxy:3129".to_string(),
+            proxy: Some("http://proxy:3129".to_string()),
             allow: vec!["registry.npmjs.org".to_string()],
         }];
         let err = resolve("fetch", &grants).unwrap_err();
@@ -158,7 +200,10 @@ mod tests {
         let grants: Vec<NetworkGrant> = serde_saphyr::from_str(yaml).unwrap();
         assert_eq!(grants.len(), 2);
         assert_eq!(grants[0].step, "");
-        assert_eq!(grants[0].proxy, "http://forgectl-egress-proxy:3128");
+        assert_eq!(
+            grants[0].proxy,
+            Some("http://forgectl-egress-proxy:3128".to_string())
+        );
         assert_eq!(
             grants[0].allow,
             vec![
@@ -176,5 +221,62 @@ mod tests {
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].step, "");
         assert!(grants[0].allow.is_empty());
+    }
+
+    /// `flowd-network-egress-self-provisioned`: `proxy` is now optional —
+    /// an operator writing only `allow:` (no `proxy:` line at all) gets
+    /// `None`, meaning "use flowd's own self-provisioned proxy" (this
+    /// module's "Self-provisioning" doc section) rather than a load error or
+    /// an accidental empty-string proxy URL.
+    #[test]
+    fn proxy_defaults_to_none_meaning_self_provisioned() {
+        let grants: Vec<NetworkGrant> =
+            serde_saphyr::from_str("- step: \"\"\n  allow: [\"index.crates.io\"]\n").unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].proxy, None);
+        assert_eq!(grants[0].allow, vec!["index.crates.io".to_string()]);
+    }
+
+    /// An explicit bring-your-own `proxy:` still parses to `Some` — the
+    /// override path (criterion 4) is not merely "not broken", it round
+    /// trips exactly the string the operator wrote.
+    #[test]
+    fn an_explicit_proxy_parses_to_some() {
+        let grants: Vec<NetworkGrant> =
+            serde_saphyr::from_str("- step: \"\"\n  proxy: \"http://my-proxy:3128\"\n").unwrap();
+        assert_eq!(grants[0].proxy, Some("http://my-proxy:3128".to_string()));
+    }
+
+    #[test]
+    fn self_provisioned_allowlist_unions_every_grant_with_no_explicit_proxy() {
+        let grants = vec![
+            NetworkGrant {
+                step: "fetch".to_string(),
+                proxy: None,
+                allow: vec!["index.crates.io".to_string()],
+            },
+            NetworkGrant {
+                step: "publish".to_string(),
+                proxy: None,
+                allow: vec![
+                    "registry.npmjs.org".to_string(),
+                    "index.crates.io".to_string(),
+                ],
+            },
+            NetworkGrant {
+                step: "custom".to_string(),
+                proxy: Some("http://operator-proxy:3128".to_string()),
+                allow: vec!["should-not-appear.example".to_string()],
+            },
+        ];
+        let mut allowed = self_provisioned_allowlist(&grants);
+        allowed.sort();
+        assert_eq!(
+            allowed,
+            vec![
+                "index.crates.io".to_string(),
+                "registry.npmjs.org".to_string()
+            ]
+        );
     }
 }

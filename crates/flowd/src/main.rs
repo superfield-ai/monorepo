@@ -86,17 +86,23 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // §3 / `flowd-network-egress`: "the egress network named in config
-    // exists if any `network_grants` entry exists." Checked here, after
-    // `docker_available` (a `docker network inspect` needs docker to answer
-    // at all) and before anything else touches docker — a node that grants
-    // no network access at all never applies `egress_network` to anything,
-    // so this is skipped entirely when `network_grants` is empty
-    // (`selfcheck::check_egress_network`'s own doc comment).
-    if let Err(failure) = forge_flowd::selfcheck::check_egress_network(
+    // §3 / `flowd-network-egress-self-provisioned`: "flowd provisions (not
+    // merely checks for) the named egress network ... itself, at startup,
+    // rather than refusing over their absence." Checked here, after
+    // `docker_available` (a `docker network create`/`inspect` needs docker
+    // to answer at all) and before anything else touches docker — a node
+    // that grants no network access at all never applies `egress_network`
+    // to anything, so this is skipped entirely when `network_grants` is
+    // empty (`selfcheck::provision_egress_network`'s own doc comment). This
+    // call is safe to run in both the winner and the loser of the
+    // unix-socket bind race below (`ensure_network` is idempotent and race
+    // tolerant, `crate::spawn::ensure_network`'s own doc comment) — unlike
+    // the proxy listener itself, which only the race's winner starts, see
+    // below.
+    if let Err(failure) = forge_flowd::selfcheck::provision_egress_network(
         config.network_grants.len(),
         &config.egress_network,
-        forge_flowd::spawn::network_exists,
+        forge_flowd::spawn::ensure_network,
     ) {
         eprintln!("flowd: refusing to start: {failure}");
         return ExitCode::FAILURE;
@@ -152,10 +158,91 @@ fn main() -> ExitCode {
     };
 
     eprintln!("flowd: listening on {}", config.socket.display());
+
+    // `flowd-network-egress-self-provisioned`: the self-provisioned proxy
+    // is started only here — after `server::bind` above has already
+    // resolved the unix-socket bind race — never by whichever process loses
+    // that race (it already returned above). This is deliberate, not
+    // incidental: `crate::proxy`'s own doc comment explains why a
+    // host-process listener needs no crash reconciliation the way a spawned
+    // proxy *container* would, but that property ("at most one instance,
+    // ever") only holds if at most one flowd process ever attempts to bind
+    // it — starting it post-race is what guarantees that (criterion 5's "no
+    // duplicate proxy instance, no orphaned one").
+    //
+    // Only started at all when some `NetworkGrant` actually needs it —
+    // criterion 4's "an explicit `proxy` override" path needs no listener
+    // of flowd's own; a config where every grant sets its own `proxy` never
+    // pays for one.
+    let needs_self_provisioned_proxy = config
+        .network_grants
+        .iter()
+        .any(|grant| grant.proxy.is_none());
+    let mut proxy_server: Option<forge_flowd::proxy::ProxyServer> = None;
+    let default_proxy: Option<String> = if needs_self_provisioned_proxy {
+        let gateway = match forge_flowd::spawn::network_gateway(&config.egress_network) {
+            Ok(gateway) => gateway,
+            Err(message) => {
+                eprintln!(
+                    "flowd: refusing to start: could not read egress network '{}'s gateway \
+                     address to bind the self-provisioned proxy to: {message}",
+                    config.egress_network
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        // §5.2's "re-read from disk on every request" applied to the
+        // self-provisioned proxy's own allowlist too (`crate::proxy::
+        // ProxyServer::start`'s own doc comment): a live edit to
+        // `network_grants[].allow` takes effect on this proxy's very next
+        // connection, no restart needed.
+        let allow_config_path = config_path.clone();
+        let allow_provider = move || -> Vec<String> {
+            forge_flowd::config::load_flowd_config(&allow_config_path)
+                .map(|c| forge_flowd::network::self_provisioned_allowlist(&c.network_grants))
+                .unwrap_or_else(|e| {
+                    eprintln!(
+                        "flowd: proxy: config.yaml unreadable mid-run, treating as an empty \
+                         allowlist: {e}"
+                    );
+                    Vec::new()
+                })
+        };
+        match forge_flowd::proxy::ProxyServer::start(gateway, allow_provider) {
+            Ok(server) => {
+                let url = server.proxy_url();
+                eprintln!(
+                    "flowd: self-provisioned egress proxy listening on {url} (egress network \
+                     '{}')",
+                    config.egress_network
+                );
+                proxy_server = Some(server);
+                Some(url)
+            }
+            Err(e) => {
+                eprintln!(
+                    "flowd: refusing to start: could not bind the self-provisioned egress proxy \
+                     on {gateway}: {e}"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    // Kept alive for the rest of `main` — which ends only in
+    // `server::serve` below, a function that never returns
+    // (`-> !`: either an infinite accept loop or `std::process::exit`) — so
+    // this is never dropped before the process itself exits. See
+    // `proxy::ProxyServer`'s own doc comment for why that is exactly the
+    // lifetime criterion 5 requires.
+    let _proxy_server = proxy_server;
+
     let roots = ServerRoots {
         run_root: config.run_root.clone(),
         cache_root: config.cache_root.clone(),
         log_root: config.log_root.clone(),
+        default_proxy,
     };
     let idle_timeout = std::time::Duration::from_secs(config.idle_timeout_secs);
     let socket_path = config.socket.clone();

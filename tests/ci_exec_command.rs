@@ -35,6 +35,7 @@ fn start_scratch_flowd() -> PathBuf {
         run_root: dir.join("run"),
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
+        default_proxy: None,
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {

@@ -28,9 +28,9 @@
 //!   nothing behind it would be exactly the "assumed rather than proven"
 //!   shortcut this feature's own standard (see the handoff notes) rules out
 //!   for the checks it *does* add. `docker --version` ([`crate`]'s own
-//!   `main.rs`, via `forge_sandbox::docker_available`) and the
-//!   egress-network check ([`check_egress_network`], `flowd-network-egress`)
-//!   are both real now.
+//!   `main.rs`, via `forge_sandbox::docker_available`) and egress-network
+//!   provisioning ([`provision_egress_network`], `flowd-network-egress`/
+//!   `flowd-network-egress-self-provisioned`) are both real now.
 //!
 //! Every row this feature *can* check meaningfully — the binary, the
 //! `/etc/flowd` files and directories, `/run/flowd/`, `/var/lib/flowd/cache/`,
@@ -192,43 +192,48 @@ pub fn check_configs_parse(config_path: &Path, policy_path: &Path) -> Result<(),
     Ok(())
 }
 
-/// §3: "the egress network named in config exists if any `network_grants`
-/// entry exists" (`flowd-network-egress`). Checked only when
-/// `network_grants_len` is non-empty — `docs/technical/daemon.md` §5.1's
-/// `egress_network` is "required iff `network_grants` is non-empty", so a
-/// node that grants no network access at all never applies it to anything
-/// (`server::apply_granted_capabilities` only reads it once a step's
-/// `network` request has already cleared `crate::network::resolve`), and
-/// checking it unconditionally would refuse a perfectly good install that
-/// simply does not use network egress.
+/// §3 (`flowd-network-egress-self-provisioned`): "flowd provisions (not
+/// merely checks for) the named egress network ... itself, at startup,
+/// rather than refusing over their absence." Before this feature
+/// (`flowd-network-egress`), this only checked for the network's existence
+/// and refused by name if it was missing; the operator has since directed
+/// that a host should need no specialized configuration beyond the `flowd`
+/// binary itself, so this now provisions it instead.
 ///
-/// `network_exists` is injected rather than called directly so this stays
-/// unit-testable with a fabricated predicate — this feature's safety
+/// Checked only when `network_grants_len` is non-empty — `docs/technical/
+/// daemon.md` §5.1's `egress_network` is "required iff `network_grants` is
+/// non-empty", so a node that grants no network access at all never applies
+/// it to anything (`server::apply_granted_capabilities` only reads it once
+/// a step's `network` request has already cleared `crate::network::
+/// resolve`), and provisioning it unconditionally would create a docker
+/// network on a perfectly good install that simply does not use network
+/// egress at all.
+///
+/// `ensure_network` is injected rather than called directly so this stays
+/// unit-testable with a fabricated closure — this feature's safety
 /// constraint is that no unit test creates or deletes a real, standing
-/// docker network; `main.rs` wires the real `crate::spawn::network_exists`
-/// (a real `docker network inspect`), and this crate's own tests separately
-/// prove *that* function against a real, scratch, self-torn-down network
-/// (`crate::spawn`'s own tests).
-pub fn check_egress_network(
+/// docker network; `main.rs` wires the real `crate::spawn::ensure_network`
+/// (real `docker network create --internal`/`inspect`), and this crate's
+/// own tests separately prove *that* function against a real, scratch,
+/// self-torn-down network (`crate::spawn`'s own tests).
+pub fn provision_egress_network(
     network_grants_len: usize,
     egress_network: &str,
-    network_exists: impl Fn(&str) -> bool,
+    ensure_network: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), SelfCheckFailure> {
     if network_grants_len == 0 {
         return Ok(());
     }
-    if network_exists(egress_network) {
-        Ok(())
-    } else {
-        Err(SelfCheckFailure {
-            path: PathBuf::from(egress_network),
-            message: format!(
-                "egress network '{egress_network}' does not exist, but network_grants is \
-                 non-empty in config.yaml. Create it: docker network create --internal \
-                 {egress_network}"
-            ),
-        })
-    }
+    ensure_network(egress_network).map_err(|message| SelfCheckFailure {
+        path: PathBuf::from(egress_network),
+        message: format!(
+            "could not provision egress network '{egress_network}' (network_grants is \
+             non-empty in config.yaml, so flowd needs this network to exist): {message}. flowd \
+             attempts `docker network create --internal {egress_network}` itself \
+             (docs/technical/daemon.md \u{a7}5.1) — this failure is that attempt itself failing \
+             (e.g. docker unreachable), not merely the network having been absent"
+        ),
+    })
 }
 
 /// Resolve a user name to its uid via NSS (`getpwnam`), for building the
@@ -665,52 +670,60 @@ mod tests {
         assert_eq!(err.path, policy_path);
     }
 
-    // -- `check_egress_network` (`flowd-network-egress`, criterion 6) --
+    // -- `provision_egress_network`
+    // (`flowd-network-egress-self-provisioned`, criterion 1) --
 
-    /// `network_grants_len == 0`: no check at all, proven by a predicate
-    /// that panics if it is ever called — an empty `network_grants` must
-    /// short-circuit before `network_exists` runs, not merely happen to
-    /// return `Ok` afterward.
+    /// `network_grants_len == 0`: no provisioning attempt at all, proven by
+    /// a closure that panics if it is ever called — an empty
+    /// `network_grants` must short-circuit before `ensure_network` runs,
+    /// not merely happen to return `Ok` afterward.
     #[test]
-    fn no_network_grants_skips_the_check_entirely() {
-        assert!(check_egress_network(0, "forgectl-egress", |_| panic!(
-            "network_exists must not be consulted when network_grants is empty"
+    fn no_network_grants_skips_provisioning_entirely() {
+        assert!(provision_egress_network(0, "forgectl-egress", |_| panic!(
+            "ensure_network must not be consulted when network_grants is empty"
         ))
         .is_ok());
     }
 
-    /// Criterion 6's own standard: this must actually refuse when the named
-    /// network is absent and name it in the message — not merely confirm a
-    /// correct install passes (which would also pass with the check
-    /// deleted).
+    /// Criterion 1's own standard: a missing network no longer refuses to
+    /// start — it is *created*. Proven by an injected `ensure_network` that
+    /// records whether it was actually called (not merely that this
+    /// function's own return value happens to be `Ok`, which a
+    /// short-circuited "always succeed" stub would also produce) and by
+    /// name against the configured network, not a hardcoded one.
     #[test]
-    fn a_missing_egress_network_is_refused_by_name_when_network_grants_is_non_empty() {
-        let err = check_egress_network(1, "forgectl-egress", |_| false).unwrap_err();
-        assert!(err.message.contains("forgectl-egress"), "{}", err.message);
-        assert!(err.message.contains("network_grants"), "{}", err.message);
-        assert!(
-            err.message.contains("docker network create"),
-            "{}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn an_existing_egress_network_passes_when_network_grants_is_non_empty() {
-        assert!(
-            check_egress_network(2, "forgectl-egress", |name| name == "forgectl-egress").is_ok()
-        );
-    }
-
-    /// The predicate is asked about the *configured* name, not a hardcoded
-    /// one — an operator who renamed their egress network away from the
-    /// default gets that name checked, not `forgectl-egress` regardless.
-    #[test]
-    fn the_configured_network_name_is_what_gets_checked_not_a_hardcoded_one() {
+    fn a_missing_egress_network_is_provisioned_not_refused() {
         let asked = std::cell::RefCell::new(None);
-        let result = check_egress_network(1, "custom-egress-net", |name| {
+        let result = provision_egress_network(1, "forgectl-egress", |name| {
             *asked.borrow_mut() = Some(name.to_string());
-            true
+            Ok(())
+        });
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(asked.borrow().as_deref(), Some("forgectl-egress"));
+    }
+
+    /// The defeat-proof half of the above: if `ensure_network` itself fails
+    /// (the one real remaining failure mode — e.g. docker unreachable, not
+    /// "network happened to be missing"), this still refuses to start,
+    /// naming the network and not silently swallowing the error.
+    #[test]
+    fn an_ensure_network_failure_still_refuses_to_start() {
+        let err =
+            provision_egress_network(1, "forgectl-egress", |_| Err("docker exploded".to_string()))
+                .unwrap_err();
+        assert!(err.message.contains("forgectl-egress"), "{}", err.message);
+        assert!(err.message.contains("docker exploded"), "{}", err.message);
+    }
+
+    /// The closure is asked about the *configured* name, not a hardcoded
+    /// one — an operator who renamed their egress network away from the
+    /// default gets that name provisioned, not `forgectl-egress` regardless.
+    #[test]
+    fn the_configured_network_name_is_what_gets_provisioned_not_a_hardcoded_one() {
+        let asked = std::cell::RefCell::new(None);
+        let result = provision_egress_network(1, "custom-egress-net", |name| {
+            *asked.borrow_mut() = Some(name.to_string());
+            Ok(())
         });
         assert!(result.is_ok());
         assert_eq!(asked.borrow().as_deref(), Some("custom-egress-net"));
