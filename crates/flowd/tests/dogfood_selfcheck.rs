@@ -125,12 +125,46 @@ fn wait_for_socket(socket_path: &Path, timeout: Duration) -> bool {
     }
 }
 
+/// A real `flowd` process runs `reconcile::reconcile_orphans` at its own
+/// startup (`main.rs`, `daemon.md` §8), matching *any* `flowd.run`-labeled
+/// container on the host — deliberately unscoped, since a real host only
+/// ever runs one `flowd` at a time. `cargo test --workspace` is not one
+/// `flowd`, though: this file and `crates/flowd/tests/
+/// network_egress_self_provisioning.rs` both spawn the real compiled
+/// binary, and `crates/flowd/src/reconcile.rs`'s own unit test creates a
+/// `flowd.run`-labeled container of its own — any of these racing a real
+/// flowd's startup reconciliation on a shared, heavily-loaded nested
+/// `dockerd` (this repo's own containerized CI gate) can have its
+/// container removed out from under it. An in-process `Mutex` cannot reach
+/// across the process boundary between these separate test binaries;
+/// `flock` on a fixed path all of them agree on can — duplicated per
+/// binary (each is a separate compilation target) rather than shared.
+fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
+    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .expect("open cross-process test lock file");
+    let rc = unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+    assert_eq!(
+        rc,
+        0,
+        "flock({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    file
+}
+
 /// Criteria 2 and 5: a config whose paths are all owned by the current
 /// process, at the required modes, with no `flowd`/`flowd-clients` account
 /// on this host, passes the real self-check and serves a real request —
 /// through the real, unmodified `flowd` binary, not a harness.
 #[test]
 fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
     let install = build_scratch_install("pass");
     let mut child = std::process::Command::new(flowd_binary())
         .arg("--config")

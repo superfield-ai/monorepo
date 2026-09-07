@@ -86,6 +86,41 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// A real `flowd` process runs this very module's `reconcile_orphans`
+    /// at its own startup (`main.rs`, `daemon.md` §8), matching *any*
+    /// `flowd.run`-labeled container — deliberately unscoped, since a real
+    /// host only ever runs one `flowd` at a time. `cargo test --workspace`
+    /// is not one `flowd`, though: `crates/flowd/tests/
+    /// network_egress_self_provisioning.rs` spawns the real compiled
+    /// binary, and its own startup reconciliation can remove *this* test's
+    /// labeled container out from under it if the two test binaries happen
+    /// to run concurrently (reproduced directly against this repo's
+    /// containerized CI gate, sharing one nested `dockerd`). An in-process
+    /// `Mutex` cannot reach across that process boundary; `flock` on a
+    /// fixed path both test binaries agree on can — see that file's own
+    /// `lock_against_concurrent_reconcile_orphans_tests` (same path,
+    /// duplicated rather than shared because a unit-test binary and an
+    /// integration-test binary are different compilation targets).
+    fn lock_against_concurrent_real_flowd_starts() -> std::fs::File {
+        let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .expect("open cross-process test lock file");
+        let rc =
+            unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+        assert_eq!(
+            rc,
+            0,
+            "flock({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        file
+    }
+
     fn scratch_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "flowd-reconcile-test-{}-{}-{name}",
@@ -146,6 +181,7 @@ mod tests {
             eprintln!("skipping: no docker on this host");
             return;
         }
+        let _lock = lock_against_concurrent_real_flowd_starts();
         let label_value = format!(
             "reconcile-test-{}-{}",
             std::process::id(),
@@ -170,33 +206,6 @@ mod tests {
             .expect("docker run");
         assert!(labeled.status.success(), "{:?}", labeled);
         let labeled_id = String::from_utf8_lossy(&labeled.stdout).trim().to_string();
-
-        // `docker run -d` returning is not the same guarantee as `docker ps`
-        // already reflecting it: under a heavily loaded, concurrently-used
-        // daemon (this crate's own test suite runs dozens of docker-touching
-        // tests in parallel, and this repo's containerized CI gate runs
-        // against a nested, `vfs`-storage-driver `dockerd` — much slower to
-        // update its container index than a normal host daemon) `docker ps`
-        // can briefly still miss a container `docker run -d` already
-        // returned an id for. Poll for the daemon's own listing to catch up
-        // before exercising `reconcile_orphans`'s listing logic, so this
-        // test verifies reconciliation itself, not incidentally also the
-        // daemon's own container-index propagation latency.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let seen = Command::new("docker")
-                .args(["ps", "-aq", "--filter", &format!("id={}", labeled_id)])
-                .output()
-                .unwrap();
-            if !String::from_utf8_lossy(&seen.stdout).trim().is_empty() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "docker ps never listed the container docker run -d just created"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
 
         // An unrelated, unlabeled container — must survive reconciliation.
         let unlabeled = Command::new("docker")
