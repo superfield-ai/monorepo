@@ -171,6 +171,33 @@ mod tests {
         assert!(labeled.status.success(), "{:?}", labeled);
         let labeled_id = String::from_utf8_lossy(&labeled.stdout).trim().to_string();
 
+        // `docker run -d` returning is not the same guarantee as `docker ps`
+        // already reflecting it: under a heavily loaded, concurrently-used
+        // daemon (this crate's own test suite runs dozens of docker-touching
+        // tests in parallel, and this repo's containerized CI gate runs
+        // against a nested, `vfs`-storage-driver `dockerd` — much slower to
+        // update its container index than a normal host daemon) `docker ps`
+        // can briefly still miss a container `docker run -d` already
+        // returned an id for. Poll for the daemon's own listing to catch up
+        // before exercising `reconcile_orphans`'s listing logic, so this
+        // test verifies reconciliation itself, not incidentally also the
+        // daemon's own container-index propagation latency.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let seen = Command::new("docker")
+                .args(["ps", "-aq", "--filter", &format!("id={}", labeled_id)])
+                .output()
+                .unwrap();
+            if !String::from_utf8_lossy(&seen.stdout).trim().is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "docker ps never listed the container docker run -d just created"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
         // An unrelated, unlabeled container — must survive reconciliation.
         let unlabeled = Command::new("docker")
             .args(["run", "-d", "alpine:3", "sleep", "300"])
