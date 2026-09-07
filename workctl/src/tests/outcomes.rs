@@ -463,7 +463,8 @@
             worktree: false,
             ..loop_args("v", "test-flow")
         };
-        let report = run_batch(&mut db, &db_path, &args, &["auth".to_string()]);
+        let execs = ExecutionStore::at(&db_path);
+        let report = run_batch(&mut db, &db_path, &args, &["auth".to_string()], TEST_CALLER, &execs);
 
         assert_eq!(
             report.outcome.exit_code(),

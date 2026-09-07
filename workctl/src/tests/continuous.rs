@@ -42,6 +42,8 @@
                 max_attempts: 5,
             },
             granted_gate: false,
+            stall_timeout: Duration::from_secs(300),
+            cooldown: Duration::from_secs(60),
         }
     }
 

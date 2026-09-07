@@ -50,6 +50,8 @@ fn run_batch(
     db_path: &Path,
     args: &LoopArgs,
     feature_ids: &[String],
+    caller: &str,
+    execs: &ExecutionStore,
 ) -> BatchReport {
     let vendor = match db.vendor_get(&args.vendor) {
         Some(v) => v.clone(),
@@ -105,24 +107,66 @@ fn run_batch(
                 continue;
             }
         };
-        match db.flow_start(&args.flow) {
-            Ok(exec_id) => items.push(BatchItem {
-                feature,
-                exec_id,
-                cwd,
-                sandbox,
-                steps: 0,
-                finished: false,
-            }),
-            Err(e) => {
-                eprintln!("[batch] skipping {}: {}", id, e);
-                failures += 1;
-            }
-        }
+        // A feature `workctl-resumable-workers` has already seen — a
+        // persisted, unfinished execution of *this* flow — is continued
+        // rather than restarted: `resumable_exec_id` only answers yes when
+        // the exec id's `FlowExecution` is for this exact flow and is not
+        // yet `done`, so its `current_step`/`executed` history (durable in
+        // `db.flow_executions`, criterion 9) picks up exactly where the
+        // attempt that owned it last left off. This is what makes the
+        // `Resumable` recovery state (`execution_store::classify`) more than
+        // a label: the resumed round below drives the *same* execution.
+        let exec_id = match resumable_exec_id(db, execs, id, &args.flow) {
+            Some(exec_id) => exec_id,
+            None => match db.flow_start(&args.flow) {
+                Ok(exec_id) => exec_id,
+                Err(e) => {
+                    eprintln!("[batch] skipping {}: {}", id, e);
+                    failures += 1;
+                    continue;
+                }
+            },
+        };
+        items.push(BatchItem {
+            feature,
+            exec_id,
+            cwd,
+            sandbox,
+            steps: 0,
+            finished: false,
+        });
     }
     if items.is_empty() {
         return BatchReport::nothing(outcome_for(failures));
     }
+
+    // Record every attempt's exec id, worktree and owner durably *before*
+    // the first agent call below — criterion 2/3 of `workctl-resumable-workers`.
+    // A failure here aborts the whole round rather than dispatching workers
+    // this process has no durable record of, the same discipline the claim
+    // save just below already applies to `claimed_by`.
+    let now = now_secs();
+    for item in &items {
+        let rec = ExecutionRecord {
+            feature_id: item.feature.id.clone(),
+            exec_id: item.exec_id.clone(),
+            owner: caller.to_string(),
+            worktree: item.cwd.as_ref().map(|p| p.display().to_string()),
+            started_at: now,
+            last_checkpoint_at: now,
+            cooldown_until: None,
+            stalled: false,
+        };
+        if let Err(e) = execs.record_started(rec) {
+            eprintln!(
+                "[batch] could not durably record the execution attempt for {}: {} — no worker \
+                 will be dispatched from an in-memory-only assignment",
+                item.feature.id, e
+            );
+            return BatchReport::nothing(CommandOutcome::failed());
+        }
+    }
+
     let redact_names = db.sandbox.env.clone();
     if let Err(e) = db.save(db_path) {
         // Stop, exactly as `run_work` does with the same event. The comment on
@@ -324,11 +368,54 @@ fn run_batch(
                 outcome: CommandOutcome::with_code(db.last_save_outcome().failure_exit_code()),
             };
         }
+        // Renew the checkpoint on everything this round actually saved —
+        // never on a blind timer (criterion 5). Ordered after the save
+        // above on purpose: a round whose steps did not land durably earns
+        // no renewal, so a supervisor that crashes between the two still
+        // reconciles from the last checkpoint that genuinely happened.
+        // Best-effort: a lock hiccup here costs a slightly earlier
+        // `RecoveryState::Resumable` classification on restart, never a
+        // wrong one, so it must not abort a round whose flow-step save
+        // already landed.
+        let checkpointed_at = now_secs();
+        for item in &items {
+            if let Err(e) = execs.checkpoint(&item.feature.id, checkpointed_at) {
+                eprintln!(
+                    "[batch] could not renew the execution checkpoint for {}: {}",
+                    item.feature.id, e
+                );
+            }
+        }
     }
 
     BatchReport {
         worked: items.into_iter().map(|i| i.feature.id).collect(),
         outcome: outcome_for(failures),
+    }
+}
+
+/// Whether `feature_id` already has a durable, unfinished execution of
+/// `flow_id` — a prior attempt this process (or a restarted predecessor)
+/// started but never finished. When it does, `run_batch` continues that
+/// exact execution instead of calling `db.flow_start` again, which is what
+/// makes a `Resumable` classification (`execution_store::classify`) actually
+/// resume from the last checkpoint rather than merely being labeled that way.
+///
+/// Deliberately silent about *why* an execution is not reusable (wrong flow,
+/// already done, or nothing on file) — every one of those is the same
+/// answer from this function's point of view: start fresh.
+fn resumable_exec_id(
+    db: &Database,
+    execs: &ExecutionStore,
+    feature_id: &str,
+    flow_id: &str,
+) -> Option<String> {
+    let record = execs.get(feature_id).ok().flatten()?;
+    let exec = db.flow_executions.get(&record.exec_id)?;
+    if exec.flow_id == flow_id && !exec.state.done {
+        Some(record.exec_id)
+    } else {
+        None
     }
 }
 
@@ -926,6 +1013,7 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 /// re-attempting an impossible feature forever.
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     let args_ref = &args;
+    let execs = ExecutionStore::at(db_path);
     if db.vendor_get(&args.vendor).is_none() {
         println!(
             "Vendor not found: {}. Run `workctl vendor list`.",
@@ -1096,7 +1184,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         // `loop --max-iterations 1` reporting success after a round in which
         // every agent failed to spawn — the only thing that could ever make
         // this command non-zero was a feature stalling `--max-stalls` times.
-        let round = run_batch(db, db_path, args_ref, &batch);
+        let round = run_batch(db, db_path, args_ref, &batch, caller, &execs);
         trouble = trouble.then(round.outcome);
         // A save this round could not make is not something the next round
         // recovers from: it is the same store, and the next round would buy

@@ -27,6 +27,9 @@ use forge_sandbox::{
 mod flow_engine;
 use flow_engine::RunConfig;
 
+mod execution_store;
+use execution_store::{classify, ExecutionRecord, ExecutionStore, RecoveryState};
+
 // --- CLI ---
 
 #[derive(Parser)]
@@ -246,6 +249,17 @@ enum Commands {
         /// needs-operator refusal.
         #[arg(long, default_value = "5")]
         backoff_max_attempts: u32,
+        /// Seconds a durable execution record may go without a checkpoint
+        /// before it is treated as stalled — both live (a per-unit timeout
+        /// marks it immediately) and when a restarted supervisor reconciles
+        /// persisted state at startup (`RecoveryState::Resumable` vs.
+        /// `Live`).
+        #[arg(long, default_value = "300")]
+        stall_timeout: u64,
+        /// Seconds an abandoned attempt with real progress on file is kept
+        /// out of this loop's own selection after its claim is released.
+        #[arg(long, default_value = "60")]
+        cooldown: u64,
         /// Print the resolved configuration, then exit without dispatching
         /// anything.
         #[arg(long)]
@@ -663,6 +677,8 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             backoff_initial,
             backoff_cap,
             backoff_max_attempts,
+            stall_timeout,
+            cooldown,
             dry_run,
         } => {
             let cfg = ContinuousConfig {
@@ -686,6 +702,8 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                     max_attempts: backoff_max_attempts,
                 },
                 granted_gate: forgectl_caps_grants_gate(env_forgectl_caps().as_deref()),
+                stall_timeout: Duration::from_secs(stall_timeout),
+                cooldown: Duration::from_secs(cooldown),
             };
             if dry_run {
                 println!("=== workctl run (continuous), dry run ===");
@@ -712,6 +730,11 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 println!(
                     "gate capability granted by the operator: {}",
                     cfg.granted_gate
+                );
+                println!(
+                    "stall-timeout: {}s   cooldown: {}s",
+                    cfg.stall_timeout.as_secs(),
+                    cfg.cooldown.as_secs()
                 );
                 return CommandOutcome::ok();
             }

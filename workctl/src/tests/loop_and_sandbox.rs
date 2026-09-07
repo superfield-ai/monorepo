@@ -272,7 +272,8 @@
         };
         let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
 
-        let worked = run_batch(&mut db, &db_path, &args, &ids);
+        let execs = ExecutionStore::at(&db_path);
+        let worked = run_batch(&mut db, &db_path, &args, &ids, TEST_CALLER, &execs);
 
         assert_eq!(worked.worked.len(), 3, "all three should have run");
         assert!(
@@ -296,11 +297,14 @@
             worktree: false,
             ..loop_args("missing", "test-flow")
         };
+        let execs = ExecutionStore::at(Path::new("unused.plan"));
         let worked = run_batch(
             &mut db,
             Path::new("unused.plan"),
             &args,
             &["auth".to_string()],
+            TEST_CALLER,
+            &execs,
         );
         assert!(worked.worked.is_empty());
         assert!(db.flow_executions.is_empty());
@@ -326,11 +330,14 @@
             ..loop_args("v", "test-flow")
         };
         // "ghost" does not exist; "auth" does.
+        let execs = ExecutionStore::at(&db_path);
         let worked = run_batch(
             &mut db,
             &db_path,
             &args,
             &["ghost".to_string(), "auth".to_string()],
+            TEST_CALLER,
+            &execs,
         );
         assert_eq!(worked.worked, vec!["auth".to_string()]);
         // The rest of the batch still ran, and the skip is still a failure the

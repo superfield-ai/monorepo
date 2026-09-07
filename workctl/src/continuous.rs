@@ -108,6 +108,24 @@ struct ContinuousConfig {
     /// startup, from `$FORGECTL_CAPS`; never set by workctl itself
     /// (criterion 9).
     granted_gate: bool,
+    /// `workctl-resumable-workers` criterion 6/7: how long a durable
+    /// execution record may go without a checkpoint before it is treated as
+    /// stalled — both live, in a running loop (a per-unit timeout marks the
+    /// record stalled immediately) and at startup reconciliation
+    /// (`RecoveryState::Resumable` versus `Live`). Independent of
+    /// `work_timeout`: a feature can make it through several rounds, each
+    /// under `work_timeout`, while this tracks the gap since its *last*
+    /// checkpoint specifically.
+    stall_timeout: std::time::Duration,
+    /// Criterion 5: once an attempt with real progress on file is abandoned
+    /// (needs-operator, from any path), how long its execution record's
+    /// cooldown keeps it out of this loop's own selection
+    /// (`pick_candidate`) after the forge-side claim is released. Bounded
+    /// and short relative to the claim lease on purpose — the claim's own
+    /// 4h lease is `forge_core`'s protection against every caller; this is
+    /// `workctl`'s own, tighter "don't immediately re-run the same busted
+    /// attempt" guard.
+    cooldown: std::time::Duration,
 }
 
 /// What one attempted unit of work amounted to, for the loop's bookkeeping.
@@ -152,6 +170,10 @@ struct DispatchConfig {
     timeout: u64,
     verbose: bool,
     granted_gate: bool,
+    /// Threaded through to `ExecutionStore::try_claim` — the real
+    /// exactly-once gate (criterion 8), see `execution_store.rs`'s module
+    /// doc.
+    stall_timeout_secs: u64,
 }
 
 impl DispatchConfig {
@@ -167,6 +189,7 @@ impl DispatchConfig {
             timeout: cfg.timeout,
             verbose: cfg.verbose,
             granted_gate: cfg.granted_gate,
+            stall_timeout_secs: cfg.stall_timeout.as_secs(),
         }
     }
 }
@@ -208,6 +231,23 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         return DispatchOutcome::Transient(format!("forge binary {} is not runnable: {}", cfg.forge, e));
     }
 
+    // The real exactly-once gate (criterion 8) — see `execution_store.rs`'s
+    // module doc for why `claim_feature`/`db.save` below, on its own, is not
+    // enough to close this race between two `workctl run` processes. Must
+    // run *before* that claim save (and before any worktree/vendor work):
+    // the loser here touches nothing else at all.
+    let execs = ExecutionStore::at(&db_path);
+    match execs.try_claim(&feature_id, &caller, now, cfg.stall_timeout_secs) {
+        Ok(true) => {}
+        Ok(false) => return DispatchOutcome::TakenByAnother,
+        Err(e) => {
+            return DispatchOutcome::Transient(format!(
+                "could not acquire the execution-store gate for {}: {}",
+                feature_id, e
+            ))
+        }
+    }
+
     claim_feature(&mut db, &feature_id, &caller, now);
     if let Err(e) = db.save(&db_path) {
         return DispatchOutcome::Transient(format!("could not save the claim on {}: {}", feature_id, e));
@@ -232,7 +272,14 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         allow_unsandboxed: cfg.allow_unsandboxed,
         granted_gate: cfg.granted_gate,
     };
-    let round = run_batch(&mut db, &db_path, &loop_args, std::slice::from_ref(&feature_id));
+    let round = run_batch(
+        &mut db,
+        &db_path,
+        &loop_args,
+        std::slice::from_ref(&feature_id),
+        &caller,
+        &execs,
+    );
     if !round.worked.contains(&feature_id) {
         return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
     }
@@ -459,6 +506,11 @@ enum ContinuousEvent {
     LimitReached { limit: u32 },
     MaxIdleReached { max_idle: u32 },
     ShuttingDown,
+    /// `workctl-resumable-workers` criterion 7: one durable execution
+    /// record's recovery state, as classified purely from persisted state
+    /// at startup reconciliation — never from anything a prior process or
+    /// model conversation said.
+    Reconciled { id: String, state: RecoveryState },
 }
 
 /// One eligible candidate: the primary pick from `select_next`, widened with
@@ -471,15 +523,29 @@ fn pick_candidate(
     now: u64,
     needs_operator: &HashMap<String, String>,
     retry_state: &HashMap<String, RetryState>,
+    execs: &ExecutionStore,
 ) -> Option<String> {
     let eligible = |id: &str| -> bool {
         if needs_operator.contains_key(id) {
             return false;
         }
-        match retry_state.get(id) {
+        let past_backoff = match retry_state.get(id) {
             Some(state) => now >= state.retry_after,
             None => true,
-        }
+        };
+        // Criterion 5's durable cooldown: an abandoned attempt with real
+        // progress on file is released (so `forge_core` itself considers it
+        // free) but stays out of *this loop's own* selection until its
+        // cooldown elapses — the durable analogue of `retry_state` above,
+        // and the reason it is checked the same way, as one more exclusion
+        // on top of what `select_next`/`select_batch` already offered.
+        let past_cooldown = execs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.cooldown_until)
+            .is_none_or(|until| now >= until);
+        past_backoff && past_cooldown
     };
     if let Some(id) = db.select_next(Some(caller), now) {
         if eligible(&id) {
@@ -544,6 +610,16 @@ fn run_continuous(
         },
     );
 
+    let execution_store = ExecutionStore::at(db_path);
+    reconcile_executions_on_startup(
+        db,
+        caller,
+        &execution_store,
+        now_secs(),
+        cfg.stall_timeout.as_secs(),
+        &mut on_event,
+    );
+
     let dispatch_cfg = DispatchConfig::from_continuous(&cfg);
     let mut retry_state: HashMap<String, RetryState> = HashMap::new();
     let mut needs_operator: HashMap<String, String> = HashMap::new();
@@ -581,7 +657,9 @@ fn run_continuous(
         }
 
         let now = now_secs();
-        let Some(feature_id) = pick_candidate(db, caller, now, &needs_operator, &retry_state) else {
+        let Some(feature_id) =
+            pick_candidate(db, caller, now, &needs_operator, &retry_state, &execution_store)
+        else {
             on_event(&ContinuousEvent::NoReadyWork);
             idle_cycles += 1;
             if let Some(max_idle) = cfg.max_idle {
@@ -623,7 +701,14 @@ fn run_continuous(
                     id: feature_id.clone(),
                     timeout_secs: cfg.work_timeout.as_secs(),
                 });
+                // Criterion 6: durably marked stalled the moment the timeout
+                // fires, independent of whether `max_stalls` has also been
+                // reached yet — a restarted supervisor reconciling this
+                // record should see that it is known to have stalled, not
+                // just that it has not checked in *yet*.
+                let _ = execution_store.mark_stalled(&feature_id);
                 record_no_progress(
+                    &AbandonCtx { db_path, execs: &execution_store, cooldown_secs: cfg.cooldown.as_secs() },
                     &feature_id,
                     "exceeded the per-unit-of-work timeout".to_string(),
                     &mut no_progress,
@@ -654,6 +739,7 @@ fn run_continuous(
             }
             TimeoutOutcome::Done(DispatchOutcome::NoProgress(reason)) => {
                 record_no_progress(
+                    &AbandonCtx { db_path, execs: &execution_store, cooldown_secs: cfg.cooldown.as_secs() },
                     &feature_id,
                     reason,
                     &mut no_progress,
@@ -698,6 +784,7 @@ fn run_continuous(
                     reason: reason.clone(),
                 });
                 needs_operator.insert(feature_id.clone(), reason);
+                abandon_execution(db_path, &execution_store, &feature_id, now_secs(), cfg.cooldown.as_secs());
             }
         }
     }
@@ -715,11 +802,23 @@ fn run_continuous(
     trouble
 }
 
+/// Everything `record_no_progress` needs to durably abandon a feature that
+/// exhausts its `max_stalls` budget, bundled so the function stays under
+/// clippy's argument-count lint rather than growing a ninth/tenth positional
+/// parameter for what is really one grouped concern (where the durable
+/// execution store lives, and how long its cooldown should run).
+struct AbandonCtx<'a> {
+    db_path: &'a Path,
+    execs: &'a ExecutionStore,
+    cooldown_secs: u64,
+}
+
 /// Shared by the `NoProgress` and per-unit-timeout paths: both count against
 /// the same `max_stalls` budget before a feature becomes needs-operator,
 /// since from the loop's point of view a hang and a stall are the same
 /// event — this attempt did not move the feature forward.
 fn record_no_progress(
+    abandon: &AbandonCtx,
     feature_id: &str,
     reason: String,
     no_progress: &mut HashMap<String, u32>,
@@ -743,6 +842,140 @@ fn record_no_progress(
             reason: msg.clone(),
         });
         needs_operator.insert(feature_id.to_string(), msg);
+        abandon_execution(abandon.db_path, abandon.execs, feature_id, now_secs(), abandon.cooldown_secs);
+    }
+}
+
+/// Give up on `feature_id`'s current attempt, durably: the forge-side claim
+/// is released (so `forge_core::claim_state` reads it as free for anyone,
+/// same as `release_claim_and_save` already does for a pre-agent-start
+/// failure in `governance.rs`) and its execution record is either dropped
+/// entirely or left behind with a cooldown — criterion 5's "either released
+/// or durably cooled down".
+///
+/// Loads its own fresh `Database` rather than trusting the caller's, which
+/// may be a cycle stale relative to whatever `dispatch_one_unit` itself
+/// wrote on its own, separately-loaded copy (it runs on a spawned thread —
+/// see `run_with_timeout`'s doc comment). Best-effort throughout: a lock or
+/// save hiccup here is reported and left for the claim's own lease/this
+/// record's own next reconciliation to eventually resolve, never something
+/// that can wedge the loop.
+fn abandon_execution(db_path: &Path, execs: &ExecutionStore, feature_id: &str, now: u64, cooldown_secs: u64) {
+    let mut db = match Database::load(db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "[run] could not reload the plan to release {}'s claim: {}",
+                feature_id, e
+            );
+            return;
+        }
+    };
+    // Whether this attempt ever actually did anything, as judged by the one
+    // durable fact that can answer it: did its execution take at least one
+    // step (`FlowExecutedStep`, `crates/core/src/types.rs`)? A record with
+    // zero executed steps has nothing worth preserving for a future resume,
+    // so it is released outright rather than cooled down.
+    let had_progress = execs
+        .get(feature_id)
+        .ok()
+        .flatten()
+        .and_then(|r| db.flow_executions.get(&r.exec_id).map(|e| !e.state.executed.is_empty()))
+        .unwrap_or(false);
+
+    if let Some(f) = db.get_feature_mut(feature_id) {
+        forge_core::release_claim(f);
+    }
+    if let Err(e) = db.save(db_path) {
+        eprintln!(
+            "[run] could not release the claim on {}: {}. It will sit until its lease expires ({}s).",
+            feature_id,
+            e,
+            forge_core::ClaimState::lease_secs()
+        );
+        // The claim itself did not move, so touching the execution record's
+        // cooldown/release now would let `pick_candidate` re-offer this
+        // feature while `forge_core` still (correctly) reads it as claimed
+        // by us — leaving both files in step is more useful than releasing
+        // one on its own.
+        return;
+    }
+
+    let result = if had_progress {
+        execs.cooldown(feature_id, now, cooldown_secs)
+    } else {
+        execs.release(feature_id)
+    };
+    if let Err(e) = result {
+        eprintln!(
+            "[run] could not update the execution record for {}: {}",
+            feature_id, e
+        );
+    }
+}
+
+/// Startup reconciliation (criterion 7): classify every durable execution
+/// record purely from persisted state — this record plus a fresh
+/// `forge_core::claim_state` read — and act on it before the loop's first
+/// cycle, never from anything an agent said or a prior process remembered.
+///
+/// `Live` is left untouched (another process may genuinely still be
+/// driving it). `Resumable` is also left untouched *here*: nothing needs
+/// reclaiming when this loop's own `caller` already owns the claim (the
+/// common restart case — `forge_core::is_claim_blocking` never excludes a
+/// caller from its own claim), and `resumable_exec_id` in `governance.rs`
+/// picks the same execution back up the next time ordinary selection reaches
+/// it. `Expired` is cleared: the forge-side claim is released (idempotent —
+/// harmless if it had already lapsed on its own) and the stale record is
+/// dropped, so it reads as plainly available rather than lingering with
+/// misleading `owner`/`exec_id` fields.
+fn reconcile_executions_on_startup(
+    db: &Database,
+    caller: &str,
+    execs: &ExecutionStore,
+    now: u64,
+    stall_timeout_secs: u64,
+    on_event: &mut impl FnMut(&ContinuousEvent),
+) {
+    let _ = caller; // Not consulted — see the doc comment above.
+    let records = match execs.all() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[run] could not read the execution store to reconcile: {}", e);
+            return;
+        }
+    };
+    for record in records {
+        let Some(feature) = db.features.get(&record.feature_id) else {
+            // The feature itself is gone from the plan (removed, archived) —
+            // nothing left for a future claimant to ever resume this record
+            // against.
+            let _ = execs.release(&record.feature_id);
+            continue;
+        };
+        let claim = forge_core::claim_state(feature, now);
+        let state = classify(&record, &claim, now, stall_timeout_secs);
+        on_event(&ContinuousEvent::Reconciled {
+            id: record.feature_id.clone(),
+            state,
+        });
+        // `Live` and `Resumable` need no action here: `forge_core`'s own
+        // `is_reclaimable`/`is_claim_blocking` already makes an `Expired`
+        // claim selectable to anyone with no extra write, and a `Resumable`
+        // one is already selectable to this same `caller` (a claim never
+        // blocks its own holder) — `resumable_exec_id` in `governance.rs`
+        // picks the same execution back up the moment ordinary selection
+        // reaches it. The only cleanup worth doing here is dropping a
+        // record whose execution has actually finished, so it stops
+        // lingering once nothing could ever resume it.
+        let finished = db
+            .flow_executions
+            .get(&record.exec_id)
+            .map(|e| e.state.done)
+            .unwrap_or(true);
+        if finished {
+            let _ = execs.release(&record.feature_id);
+        }
     }
 }
 
@@ -779,5 +1012,13 @@ fn print_continuous_event(event: &ContinuousEvent) {
             println!("\n=== stopped: reached --max-idle {} ===", max_idle)
         }
         ContinuousEvent::ShuttingDown => println!("[run] shutting down"),
+        ContinuousEvent::Reconciled { id, state } => {
+            let label = match state {
+                RecoveryState::Live => "live — left alone",
+                RecoveryState::Resumable => "resumable — will continue from its last checkpoint",
+                RecoveryState::Expired => "expired — claim cleared, available for redispatch",
+            };
+            println!("[run] reconciled {}: {}", id, label)
+        }
     }
 }
