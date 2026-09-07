@@ -287,6 +287,52 @@ own `Cargo.lock`, through this same `run_ci` path: ungranted, it failed with
 gate has been hitting; granted, `cargo` updated the crates.io index and
 downloaded the workspace's dependencies.
 
+## Network egress scoping
+
+**Status: adopted 2026-09, implemented by `flowd-network-egress`.** The two
+sections above close the *reachability* gap: a step's `capabilities:
+[network]` (or a desugared `ci.command`'s `ci.capabilities: [network]`) now
+reaches a resolver no matter which of the two request shapes it started
+from. Left unfixed by either one: what the grant on the other end of that
+request actually means. `capability_grants: [{capability: network}]`,
+granted, used to flip the container straight onto docker's own `bridge` —
+full outbound NAT to the open internet, not "the one host `cargo fetch`
+needed." That is the same all-or-nothing shape this document's own
+[Per-step capability grants](#per-step-capability-grants) section already
+calls out as a request/grant boundary worth having, just not yet applied to
+*what* the network grant reaches.
+
+`flowd-network-egress` is not a third way to request the capability — a
+step's `capabilities: [network]` request is unchanged by it, and so is
+`ci.capabilities: [network]`. What changes is enforcement: a `network`
+grant now additionally requires an operator-configured `NetworkGrant`
+(step, proxy, and a documentary destination allowlist), and once both
+match, the container is placed on an operator-provisioned egress-only
+docker network reaching a forward proxy, not `bridge`. This enforcement
+mechanism also moved, in the same window, from this crate's own
+`forge_core::container_capability::resolve` (what the sections above
+describe and what `flowd-switch-run-executor` superseded) into `flowd`
+itself (`crates/flowd/src/capability.rs`, `crates/flowd/src/network.rs`) —
+see [`daemon.md`](daemon.md) §5.1/§6.3 for the current, canonical
+mechanism and config shape; this document's own text above describes the
+design generation that has since been ported there, not a second live
+implementation.
+
+**Relationship to `ci-command-network-grant`, restated for this document's
+own status-tracking convention:** that feature (this document's own
+"`ci.command` capability grants" section above) is what lets a desugared
+`ci.command` step carry a `network` request at all. `flowd-network-egress`
+does not revisit that — it changes what granting `network` *means* once any
+step, `ci.command`-desugared or not, reaches a resolver that grants it.
+This repository's own `.forgectl.yaml` `ci.capabilities: [network]` grant
+(the one `ci-command-network-grant`'s own proof exercised against a real
+`index.crates.io` fetch) needs a matching `network_grants` entry — naming a
+real, operator-provisioned egress network and proxy — once this repository
+upgrades past `flowd-network-egress`, or its own CI gate starts refusing on
+the next run; provisioning that real infrastructure is a deliberate,
+separate operator action, not something either feature does on its own
+(see `daemon.md`'s own upgrade note beside `network_grants`).
+
 ## Nested containers
 
 **Status: adopted 2026-09, implemented by `sandbox-docker-in-docker`.**

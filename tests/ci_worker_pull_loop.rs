@@ -67,7 +67,7 @@ fn scratch_flowd_xdg_config_home(node: &Node) -> PathBuf {
             &socket_path_for_serve,
             std::time::Duration::ZERO,
             &roots,
-            Vec::new,
+            forge_flowd::server::NodeGrants::default,
         );
     });
 

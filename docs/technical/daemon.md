@@ -238,6 +238,47 @@ push:
                                               # creates, see §7.1
 ```
 
+**Upgrade note — `network_grants` is a fail-closed migration, not a bug.**
+Before `flowd-network-egress`, a bare `capability_grants: [{capability:
+network}]` was sufficient on its own: granting `network` flipped a step's
+container straight onto docker's own `bridge`, full outbound NAT included.
+As of `flowd-network-egress`, that grant is no longer sufficient by itself —
+it also requires a matching `network_grants` entry (above), naming which
+egress-only docker network and forward proxy the grant actually means. An
+operator who upgrades flowd on a node that already had a bare `network`
+capability grant configured, with no `network_grants` entry added yet, will
+see **every previously-granted step start refusing** the moment the new
+flowd starts serving — a missing-`NetworkGrant` refusal, naming the exact
+stanza to add, on every request that used to succeed. This is deliberate:
+a step that used to get unrestricted `bridge` access does not silently keep
+it just because nobody touched its config. Fix it by adding a
+`network_grants` entry (scoped to the same step, or `step: ""` to cover
+every step this node already grants `network` to) before or immediately
+after upgrading — not by reverting the upgrade, which leaves the old
+all-or-nothing exposure in place instead. See §3's self-check: it also
+refuses to *start* at all if `network_grants` is non-empty and the named
+`egress_network` does not exist on the host, so the two failure modes an
+operator can hit here are "flowd won't start" (no egress network) and
+"this one step refuses" (no matching grant) — never a silent fallback to
+the old behavior in either case.
+
+**Relationship to `ci-command-network-grant`** (already merged, before this
+feature): that feature is what lets a desugared `ci.command` step carry a
+`capabilities: [network]` request through to flowd at all — before it
+landed, `ci.command`'s synthetic step hardcoded an empty capability list, so
+no grant, however configured, could ever reach it. This feature is a
+different, later change: it does not touch whether a step's request
+reaches flowd, only *what granting `network` means* once any step — a
+`ci.command`-desugared one or an explicit `FlowStep`/`CiStep` — gets there.
+Once both are live, granting this repository's own `ci.command` network
+access (used for `cargo fetch` during CI, via this repository's own
+`.forgectl.yaml` `ci.capabilities: [network]`) means granting it the
+configured egress-only network and a `network_grants` entry naming
+`index.crates.io`/`static.crates.io`, not unrestricted `bridge` — an
+operator action this feature's own report calls out explicitly as
+required before this repository's CI is upgraded past it, not something
+`flowd-network-egress` provisions itself.
+
 Matching rules are the ones `container_capability::resolve` implements
 today, ported unchanged: a request is a *set*; every requested capability
 and every requested secret must match a grant (by exact step id or the `""`

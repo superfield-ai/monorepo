@@ -46,7 +46,7 @@ fn start_scratch_flowd() -> PathBuf {
             &socket_path_for_serve,
             std::time::Duration::ZERO,
             &roots,
-            Vec::new,
+            forge_flowd::server::NodeGrants::default,
         );
     });
     socket_path

@@ -3,9 +3,39 @@
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
+    /// For every `CapabilityGrant::Network` in `capability_grants`, a
+    /// matching `NetworkGrant` at the same step scope — see
+    /// `crates/ci/src/test_flowd.rs`'s identical helper one layer down for
+    /// why: `flowd-network-egress` made a bare `network` capability grant
+    /// insufficient on its own, and every real-network test in this file
+    /// predates that feature and already expects a granted step to reach
+    /// the real network. `proxy: ""` deliberately — see that same helper's
+    /// doc comment: an empty `HTTP_PROXY`/`HTTPS_PROXY` is treated as "no
+    /// proxy" by every proxy-aware tool this repository's tests exercise,
+    /// where a plausible-but-unreachable placeholder address is not (it
+    /// broke a `dockerd` registry pull the first time this used one).
+    fn network_grants_mirroring(
+        capability_grants: &[forge_flowd::capability::CapabilityGrant],
+    ) -> Vec<forge_flowd::network::NetworkGrant> {
+        capability_grants
+            .iter()
+            .filter(|g| {
+                matches!(g.capability, forge_flowd::capability::ContainerCapability::Network)
+            })
+            .map(|g| forge_flowd::network::NetworkGrant {
+                step: g.step.clone(),
+                proxy: String::new(),
+                allow: vec![],
+            })
+            .collect()
+    }
+
     /// A real, in-process flowd on a scratch socket, for this file's own
     /// capability/cache end-to-end tests — see `crates/ci/src/test_flowd.rs`
-    /// for the identical pattern one layer down.
+    /// for the identical pattern one layer down. `egress_network: "bridge"`
+    /// for the same reason that fixture uses it: these tests want a granted
+    /// step to reach the real internet, not an operator-provisioned
+    /// egress-only network this test host was never asked to create.
     fn test_flowd(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forge-workflow-test-flowd-{}-{}",
@@ -24,6 +54,12 @@
             log_root: dir.join("log"),
         };
         let socket_path_for_serve = socket_path.clone();
+        let network_grants = network_grants_mirroring(&grants);
+        let node_grants = forge_flowd::server::NodeGrants {
+            capability_grants: grants,
+            network_grants,
+            egress_network: "bridge".to_string(),
+        };
         std::thread::spawn(move || {
             // `Duration::ZERO` disables `flowd-lazy-spawn`'s idle self-exit
             // (`crate::server::serve`'s own doc comment) — this test double
@@ -33,7 +69,7 @@
                 &socket_path_for_serve,
                 std::time::Duration::ZERO,
                 &roots,
-                move || grants.clone(),
+                move || node_grants.clone(),
             );
         });
         socket_path

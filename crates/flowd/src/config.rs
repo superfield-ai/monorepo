@@ -1,20 +1,22 @@
 //! `/etc/flowd/config.yaml` and `/etc/flowd/policy.yaml`
 //! (`docs/technical/daemon.md` §5.1, §5.2).
 //!
-//! Only the fields `flowd-bound-scaffold` actually acts on are typed
-//! strictly; the sections owned by later ledger features (`network_grants`,
-//! `secret_grants`, `push`, and all of `policy.yaml`'s `gate` entries) are
-//! accepted as opaque JSON so that an operator who has already written the
-//! full §5.1/§5.2 example (this feature ships no caller that reads those
-//! sections yet, but the config *file* is the one artifact every later
-//! flowd feature shares) does not get an "unparseable config" refusal for
-//! content this step simply does not act on yet. `capability_grants` is the
-//! one section this step both parses *and* enforces, so it alone is closed
-//! and typed (`crate::capability::CapabilityGrant`), matching
-//! `crate::capability`'s own "unknown key is an error, not a silent
-//! miss" rule for the section that actually gates anything.
+//! Only the fields the corresponding feature actually acts on are typed
+//! strictly; the sections owned by later ledger features (`secret_grants`,
+//! `push`, and all of `policy.yaml`'s `gate` entries) are accepted as opaque
+//! JSON so that an operator who has already written the full §5.1/§5.2
+//! example (a later feature ships no caller that reads those sections yet,
+//! but the config *file* is the one artifact every flowd feature shares)
+//! does not get an "unparseable config" refusal for content this crate does
+//! not act on yet. `capability_grants` and, as of `flowd-network-egress`,
+//! `network_grants`/`egress_network` are the sections actually enforced, so
+//! they alone are closed and typed (`crate::capability::CapabilityGrant`,
+//! `crate::network::NetworkGrant`), matching `crate::capability`'s own
+//! "unknown key is an error, not a silent miss" rule for a section that
+//! actually gates anything.
 
 use crate::capability::CapabilityGrant;
+use crate::network::NetworkGrant;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +45,15 @@ fn default_idle_timeout_secs() -> u64 {
     1800
 }
 
+/// `docs/technical/daemon.md` §5.1: "`docker network create --internal
+/// <name>`; ... forgectl-egress by default." Applied whether or not
+/// `egress_network` is written at all — an operator who never sets it but
+/// does configure `network_grants` gets this name, matching what the doc's
+/// own example spells out literally.
+fn default_egress_network() -> String {
+    "forgectl-egress".to_string()
+}
+
 /// `/etc/flowd/config.yaml`. The socket path is read from here — never a
 /// constant — matching criterion 2's requirement on the client side
 /// (`crates/core/src/bound.rs`): the two ends of the same socket must not be
@@ -51,8 +62,14 @@ fn default_idle_timeout_secs() -> u64 {
 pub struct FlowdConfig {
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
-    #[serde(default)]
-    pub egress_network: Option<String>,
+    /// `docker network create --internal <name>` — the egress-only network
+    /// `network`-granted steps get placed on instead of `bridge`
+    /// (`flowd-network-egress`, `docs/technical/daemon.md` §5.1/§6.3).
+    /// Required to actually *exist* on the host whenever `network_grants` is
+    /// non-empty (`crate::selfcheck::check_egress_network`); unused, and so
+    /// not checked, on a node that grants no network access at all.
+    #[serde(default = "default_egress_network")]
+    pub egress_network: String,
     #[serde(default = "default_cache_root")]
     pub cache_root: PathBuf,
     #[serde(default = "default_run_root")]
@@ -65,10 +82,14 @@ pub struct FlowdConfig {
     pub idle_timeout_secs: u64,
     #[serde(default)]
     pub capability_grants: Vec<CapabilityGrant>,
-    /// `flowd-network-egress` owns this; accepted-but-unused here so a
-    /// fuller config.yaml still parses.
+    /// What granting the `network` capability additionally requires
+    /// (`flowd-network-egress`, `docs/technical/daemon.md` §5.1): step,
+    /// proxy, and a documentary `allow` list. A `network` `CapabilityGrant`
+    /// with no matching entry here refuses (`crate::network::resolve`) —
+    /// see that module's own doc comment for why this file's own upgrade
+    /// note (§5.1's "fail-closed migration") applies.
     #[serde(default)]
-    pub network_grants: Vec<serde_json::Value>,
+    pub network_grants: Vec<NetworkGrant>,
     /// `flowd-secrets` owns this; accepted-but-unused here, same reasoning.
     #[serde(default)]
     pub secret_grants: Vec<serde_json::Value>,
@@ -137,7 +158,20 @@ push:
         let config: FlowdConfig = serde_saphyr::from_str(yaml).unwrap();
         assert_eq!(config.socket, PathBuf::from("/run/flowd/flowd.sock"));
         assert_eq!(config.capability_grants.len(), 3);
-        assert_eq!(config.egress_network.as_deref(), Some("forgectl-egress"));
+        assert_eq!(config.egress_network, "forgectl-egress");
+        assert_eq!(config.network_grants.len(), 1);
+        assert_eq!(config.network_grants[0].step, "");
+        assert_eq!(
+            config.network_grants[0].proxy,
+            "http://forgectl-egress-proxy:3128"
+        );
+        assert_eq!(
+            config.network_grants[0].allow,
+            vec![
+                "index.crates.io".to_string(),
+                "static.crates.io".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -148,6 +182,24 @@ push:
         assert_eq!(config.run_root, default_run_root());
         assert_eq!(config.log_root, default_log_root());
         assert_eq!(config.idle_timeout_secs, default_idle_timeout_secs());
+        assert_eq!(config.egress_network, default_egress_network());
+        assert!(config.network_grants.is_empty());
+    }
+
+    /// Criterion 2/`daemon.md` §5.1: `egress_network` defaults to
+    /// `forgectl-egress` even when `network_grants` is non-empty and the
+    /// operator never wrote `egress_network:` at all — the default has to
+    /// actually apply in the one case where it matters, not merely when
+    /// nothing uses it.
+    #[test]
+    fn egress_network_defaults_to_forgectl_egress_when_network_grants_is_set_but_egress_network_is_not(
+    ) {
+        let config: FlowdConfig = serde_saphyr::from_str(
+            "network_grants:\n  - step: \"\"\n    proxy: \"http://proxy:3128\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.egress_network, "forgectl-egress");
+        assert_eq!(config.network_grants.len(), 1);
     }
 
     #[test]
