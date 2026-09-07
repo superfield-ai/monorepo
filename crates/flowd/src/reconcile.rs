@@ -219,7 +219,47 @@ mod tests {
 
         let dir = scratch_dir("labeled-container");
         let run_root = dir.join("runs");
-        let report = reconcile_orphans(&run_root).unwrap();
+
+        // Observed directly against this repo's containerized CI gate (a
+        // nested, `vfs`-storage-driver `dockerd`, much slower and more
+        // heavily loaded — dozens of this crate's own tests hit it
+        // concurrently — than a normal host daemon): two back-to-back
+        // `docker ps --filter label=` calls a few lines apart, with nothing
+        // in between that could have removed the container, have been seen
+        // to disagree — the first sees it, the second (inside
+        // `reconcile_orphans` itself) does not. That is the daemon's own
+        // listing being momentarily inconsistent under load, not a real
+        // "nothing to reconcile" outcome, so retry `reconcile_orphans`
+        // itself (safe: it is a no-op once the container is actually gone)
+        // rather than trusting a single call's silence — but only while the
+        // container is still confirmed to exist, so this can never mask an
+        // actual regression in `reconcile_orphans`'s own removal logic.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut report = reconcile_orphans(&run_root).unwrap();
+        while !report
+            .removed_containers
+            .iter()
+            .any(|id| labeled_id.starts_with(id.as_str()))
+        {
+            let still_there = Command::new("docker")
+                .args(["ps", "-aq", "--filter", &format!("id={}", labeled_id)])
+                .output()
+                .unwrap();
+            assert!(
+                !String::from_utf8_lossy(&still_there.stdout)
+                    .trim()
+                    .is_empty(),
+                "the labeled container is gone but reconcile_orphans never reported removing it"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reconcile_orphans repeatedly failed to see a container docker ps itself \
+                 confirms is still there: {:?}",
+                report
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            report = reconcile_orphans(&run_root).unwrap();
+        }
 
         // `docker ps -aq` reports short (12-char) ids; `docker run -d`
         // prints the full 64-char id — compare by prefix rather than
