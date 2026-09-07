@@ -52,7 +52,15 @@ fn network_grants_mirroring(
         })
         .map(|g| forge_flowd::network::NetworkGrant {
             step: g.step.clone(),
-            proxy: String::new(),
+            // `Some(String::new())`, not `None`: `NetworkGrant::proxy` is
+            // now optional (`flowd-network-egress-self-provisioned`), where
+            // `None` means "use flowd's own self-provisioned proxy" — a
+            // real listener this fixture never starts. `Some("")` preserves
+            // this function's own pre-existing, deliberate trick
+            // byte-for-byte (see this function's own doc comment): an
+            // explicit empty `HTTP_PROXY`/`HTTPS_PROXY` value, not an
+            // absent one.
+            proxy: Some(String::new()),
             allow: vec![],
         })
         .collect()
@@ -86,6 +94,7 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
         run_root: dir.join("run"),
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
+        default_proxy: None,
     };
     let socket_path_for_serve = socket_path.clone();
     let network_grants = network_grants_mirroring(&grants);

@@ -51,6 +51,7 @@ fn main() {
         run_root: run_root.clone(),
         cache_root: run_root.join("cache"),
         log_root: run_root.join("log"),
+        default_proxy: None,
     };
     server::serve(
         listener,

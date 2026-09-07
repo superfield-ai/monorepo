@@ -184,7 +184,8 @@ fn inspect_size_rw(container_id: &str) -> Result<u64, String> {
 }
 
 /// Whether a docker network named `name` exists on this host — backs
-/// `crate::selfcheck::check_egress_network` (`flowd-network-egress`,
+/// [`ensure_network`] below, which in turn backs
+/// `crate::selfcheck::provision_egress_network` (`flowd-network-egress`,
 /// `docs/technical/daemon.md` §3: "the egress network named in config
 /// exists if any `network_grants` entry exists"). `docker network inspect`
 /// exits non-zero for a name docker does not know; only the exit status is
@@ -195,6 +196,77 @@ pub fn network_exists(name: &str) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Idempotently ensure docker network `name` exists, creating it
+/// `--internal` if it does not (`flowd-network-egress-self-provisioned`,
+/// `docs/technical/daemon.md` §3/§5.1: "flowd creates it itself ...
+/// idempotently"). Backs `crate::selfcheck::provision_egress_network`,
+/// which used to (`flowd-network-egress`) only check for and refuse over
+/// this network's absence.
+///
+/// The existence check runs first specifically so the common repeat-start
+/// case (the network was already provisioned by an earlier run) never
+/// invokes `docker network create` at all — the criterion this feature's
+/// ledger names explicitly: "a second startup with the network already
+/// present does not error or recreate it." If `docker network create`
+/// itself still fails (e.g. lost a race against another process creating
+/// the same name concurrently — two flowds racing to auto-spawn,
+/// `docs/technical/lazy-spawn.md` §4, both reaching this before either has
+/// won the unix-socket bind race), the existence check runs once more before
+/// reporting an error: the network existing either way is all this function
+/// promises, not that this call in particular is the one that created it.
+pub fn ensure_network(name: &str) -> Result<(), String> {
+    if network_exists(name) {
+        return Ok(());
+    }
+    let output = Command::new("docker")
+        .args(["network", "create", "--internal", name])
+        .output()
+        .map_err(|e| format!("cannot run docker network create: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if network_exists(name) {
+        // Lost a create race; the network is there regardless of who made
+        // it.
+        return Ok(());
+    }
+    Err(format!(
+        "docker network create --internal {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+/// The IPv4 gateway address docker assigned `name`'s bridge — the address a
+/// container attached to `name` can reach the host at, and so the address
+/// flowd's self-provisioned proxy (`crate::proxy`) binds its listener to
+/// (see that module's doc comment for why this specific mechanism was
+/// chosen over a proxy container). Only meaningful for a bridge-driver
+/// network (docker's default, and the only kind `ensure_network` ever
+/// creates) — a network with no IPAM config or an unparseable gateway is an
+/// error naming the raw `docker network inspect` output, not a panic.
+pub fn network_gateway(name: &str) -> Result<std::net::IpAddr, String> {
+    let output = Command::new("docker")
+        .args([
+            "network",
+            "inspect",
+            name,
+            "--format",
+            "{{(index .IPAM.Config 0).Gateway}}",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run docker network inspect: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "docker network inspect {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    text.parse::<std::net::IpAddr>().map_err(|e| {
+        format!("docker network inspect {name}: could not parse gateway '{text}' as an IP: {e}")
+    })
 }
 
 pub fn remove_container(container_id: &str) -> Result<(), String> {
@@ -273,5 +345,115 @@ mod tests {
         let _ = Command::new("docker")
             .args(["network", "rm", &name])
             .output();
+    }
+
+    /// Criterion 1: a missing network is actually created (not merely
+    /// reported missing) — proven by asking real docker whether it exists
+    /// afterward, not by asserting `ensure_network`'s own return value.
+    #[test]
+    fn ensure_network_creates_a_missing_network() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-creates");
+        assert!(!network_exists(&name));
+        ensure_network(&name).expect("ensure_network");
+        assert!(network_exists(&name));
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+    }
+
+    /// Criterion 1: "a second startup with the network already present does
+    /// not error or recreate it" — called twice on an already-existing
+    /// network is a no-op both times, and does not error.
+    #[test]
+    fn ensure_network_is_a_no_op_when_the_network_already_exists() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-idempotent");
+        let create = Command::new("docker")
+            .args(["network", "create", "--internal", &name])
+            .output()
+            .expect("docker network create");
+        assert!(create.status.success(), "{:?}", create);
+
+        ensure_network(&name).expect("first ensure_network call");
+        ensure_network(&name).expect("second ensure_network call must not error");
+        assert!(network_exists(&name));
+
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+    }
+
+    /// `ensure_network` creates the network `--internal` — the same
+    /// isolation property `flowd-network-egress`'s own operator-provisioned
+    /// design relied on, still required now that flowd provisions it
+    /// itself. Checked via `docker network inspect`'s own `Internal` field,
+    /// not assumed from `ensure_network`'s argv.
+    #[test]
+    fn ensure_network_creates_the_network_internal() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-internal");
+        ensure_network(&name).expect("ensure_network");
+        let output = Command::new("docker")
+            .args(["network", "inspect", &name, "--format", "{{.Internal}}"])
+            .output()
+            .expect("docker network inspect");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+    }
+
+    /// `network_gateway` reads a real gateway IP back from a real (scratch,
+    /// self-torn-down) docker network — proven against docker's own
+    /// `docker network inspect` output for the same network, not a fixed
+    /// or fabricated address.
+    #[test]
+    fn network_gateway_reads_the_real_bridge_gateway() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("gateway");
+        ensure_network(&name).expect("ensure_network");
+
+        let expected = Command::new("docker")
+            .args([
+                "network",
+                "inspect",
+                &name,
+                "--format",
+                "{{(index .IPAM.Config 0).Gateway}}",
+            ])
+            .output()
+            .expect("docker network inspect");
+        let expected = String::from_utf8_lossy(&expected.stdout).trim().to_string();
+
+        let gateway = network_gateway(&name).expect("network_gateway");
+        assert_eq!(gateway.to_string(), expected);
+
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+    }
+
+    #[test]
+    fn network_gateway_on_a_nonexistent_network_is_a_named_error() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("gateway-absent");
+        let err = network_gateway(&name).unwrap_err();
+        assert!(err.contains(&name), "{err}");
     }
 }

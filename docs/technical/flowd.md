@@ -610,6 +610,25 @@ granting it `forgectl-egress` and a `NetworkGrant` naming
 unblock arrives scoped from day one rather than needing a second pass
 later.
 
+**Superseded, 2026-09: self-provisioning, not bring-your-own.** Everything
+above through this point described the proxy and `egress_network` as
+pre-existing operator infrastructure flowd only names and refuses without —
+deliberately, for the reasons stated (parity with `docker` itself, keeping
+flowd free of a new standing process/listener, a proxy's own hardening
+being the operator's call). The operator has since directed the opposite:
+a host should need no specialized configuration beyond the `flowd` binary
+itself. `flowd-network-egress-self-provisioned` (`daemon.md` §5.1, §11, the
+implementation map) is the resulting design: flowd creates `egress_network`
+itself if missing, and spawns and manages its own default proxy, with
+`network_grants[].allow` rendered into that proxy's real SNI allowlist
+(closing the "documentary only" gap named below) rather than merely
+described by it. `network_grants[].proxy` stays as an explicit
+bring-your-own override for an operator who wants one, but is no longer
+required for the feature to work at all. `daemon.md` is authoritative on
+the current design; read the rest of this subsection as the historical
+record of why "operator provides it" was the original choice, not as
+current behavior.
+
 **A new place a secret can leak: the proxy's own access log.** The Secrets
 subsection's scrub step redacts a resolved secret value out of captured
 stdout/stderr before either sink sees it — but a proxy access log is a

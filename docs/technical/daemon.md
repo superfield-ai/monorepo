@@ -110,8 +110,10 @@ table has the listed owner and mode or stricter; `config.yaml` and
 `policy.yaml` parse; every `SecretSource::File` exists and is `0600
 flowd:flowd`; every `SecretSource::EnvVar` names a variable present in
 flowd's own environment (set in the unit's `EnvironmentFile`, itself
-`0600`); `docker` answers `--version`; the egress network named in config
-exists if any `network_grants` entry exists. A failed self-check prints one
+`0600`); `docker` answers `--version`. If any `network_grants` entry exists,
+flowd provisions (not merely checks for) the named egress network and its
+own proxy itself, at startup, rather than refusing over their absence — see
+§5.1's self-provisioning note. A failed self-check prints one
 line naming the path and the required mode, exits 1, and `systemd` does not
 retry — a misconfigured flowd is an operator's problem to see, not to have
 papered over by restarts.
@@ -194,8 +196,12 @@ Semantics the client must honour:
 
 ```yaml
 socket: /run/flowd/flowd.sock        # default; listed so it is greppable
-egress_network: forgectl-egress      # docker network create --internal <name>;
-                                      # required iff network_grants is non-empty
+egress_network: forgectl-egress      # flowd creates this itself (docker network
+                                      # create --internal <name>) if it does not
+                                      # already exist — see the self-provisioning
+                                      # note below. Naming it here is still
+                                      # required iff network_grants is non-empty;
+                                      # provisioning it by hand is not.
 cache_root: /var/lib/flowd/cache
 run_root: /run/flowd/runs
 log_root: /var/log/flowd
@@ -216,9 +222,18 @@ capability_grants:
 # refuses through the same missing-grant path as an ungranted secret.
 network_grants:
   - step: ""
-    proxy: "http://forgectl-egress-proxy:3128"
-    allow: ["index.crates.io", "static.crates.io"]   # documentary; the proxy's
-                                                     # own ACL is what enforces
+    # proxy: omit this to use flowd's own self-provisioned proxy (the
+    # default, and the only path that needs no host setup at all — flowd
+    # provisions egress_network and this proxy itself, see the
+    # self-provisioning note below). Set it explicitly only to point at an
+    # operator's own bring-your-own proxy instead.
+    allow: ["index.crates.io", "static.crates.io"]   # enforced: flowd renders
+                                                     # this into its own
+                                                     # proxy's real SNI
+                                                     # allowlist when using
+                                                     # the self-provisioned
+                                                     # proxy (no longer
+                                                     # documentary-only)
 # Secrets (flowd-secrets). project is mandatory; "" is a load error; a
 # fleet-wide grant is written "*" so the operator sees it.
 secret_grants:
@@ -255,12 +270,13 @@ it just because nobody touched its config. Fix it by adding a
 `network_grants` entry (scoped to the same step, or `step: ""` to cover
 every step this node already grants `network` to) before or immediately
 after upgrading — not by reverting the upgrade, which leaves the old
-all-or-nothing exposure in place instead. See §3's self-check: it also
-refuses to *start* at all if `network_grants` is non-empty and the named
-`egress_network` does not exist on the host, so the two failure modes an
-operator can hit here are "flowd won't start" (no egress network) and
-"this one step refuses" (no matching grant) — never a silent fallback to
-the old behavior in either case.
+all-or-nothing exposure in place instead. §3's self-check no longer refuses
+to *start* over a missing `egress_network` (`flowd-network-egress-self-
+provisioned`: flowd creates it itself, and its own self-managed proxy,
+the moment `network_grants` is non-empty) — the one failure mode an
+operator can still hit here is "this one step refuses" (no matching
+`network_grants` entry), never a silent fallback to the old
+grant-everything behavior.
 
 **Relationship to `ci-command-network-grant`** (already merged, before this
 feature): that feature is what lets a desugared `ci.command` step carry a
@@ -272,12 +288,12 @@ reaches flowd, only *what granting `network` means* once any step — a
 `ci.command`-desugared one or an explicit `FlowStep`/`CiStep` — gets there.
 Once both are live, granting this repository's own `ci.command` network
 access (used for `cargo fetch` during CI, via this repository's own
-`.forgectl.yaml` `ci.capabilities: [network]`) means granting it the
-configured egress-only network and a `network_grants` entry naming
-`index.crates.io`/`static.crates.io`, not unrestricted `bridge` — an
-operator action this feature's own report calls out explicitly as
-required before this repository's CI is upgraded past it, not something
-`flowd-network-egress` provisions itself.
+`.forgectl.yaml` `ci.capabilities: [network]`) means granting it flowd's own
+self-provisioned egress network and proxy plus a `network_grants` entry
+naming `index.crates.io`/`static.crates.io` — no operator action beyond
+writing that one `allow` list, since `flowd-network-egress-self-provisioned`
+is what removed the "provision a real network and proxy by hand first"
+step this section used to require.
 
 Matching rules are the ones `container_capability::resolve` implements
 today, ported unchanged: a request is a *set*; every requested capability
@@ -560,9 +576,10 @@ is-active flowd` is the health check.
   revoke-everywhere, peer discovery. flowd is node-local.
 - Secrets for `prompt` steps, or any path by which an agent vendor's
   credentials pass through flowd.
-- Shipping or configuring the egress proxy. flowd names it and refuses
-  without it; the operator runs it (SNI-peek, never TLS termination — see
-  `flowd.md` §Network egress).
+- Reimplementing TLS or terminating it anywhere in the egress path — the
+  self-provisioned proxy (§5.1, `flowd-network-egress-self-provisioned`) is
+  SNI-peek only, never a TLS-terminating one, exactly as the
+  operator-provisioned design it replaced already specified.
 - Moving `workctl sandbox` (the agent sandbox) behind flowd.
 - Holding the node's Ed25519 identity key (`forgectl node`) or serving
   `git-serve`. flowd holds the *push* credential only. Whether the node key
@@ -580,6 +597,7 @@ is-active flowd` is the health check.
 | §6 in full for capabilities (no secrets yet), `RunExecutor` switch, deletion of in-process resolve, docker-group move, §8 crash recovery | `flowd-switch-run-executor` |
 | §5.1 `secret_grants`, §6.4, §6.7, `secrets:` on `FlowStep`/`CiStep`, `ci_workflow_hash` folding, `worker.rs` peer-fold resilience | `flowd-secrets` |
 | §5.1 `network_grants`/`egress_network`, §6.3 network branch | `flowd-network-egress` |
+| §3 self-check provisions (not just checks) `egress_network`; flowd spawns and manages its own default proxy; `network_grants[].proxy` becomes optional | `flowd-network-egress-self-provisioned` |
 | `crates/ci/src/workflow.rs` walking `ci.workflow` through the same `run_step` path | `flowd-ci-workflow-executor` |
 | §5.2, §7 in full, §10 gate changes in forgectl and workctl, `FORGECTL_CAPS=gate` retired | `flowd-gate-authority` |
 | §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
@@ -597,8 +615,19 @@ Carried, not closed:
   decided, belongs to `multimaster-forge.md`.
 - **Two different-policy `NetworkGrant`s sharing one `proxy`** get the same
   enforced allowlist; per-container ACLs need identity plumbing not built
-  here (`flowd.md` §Open questions).
-- **The proxy's access log** is a sink flowd's scrubbing never reaches.
+  here (`flowd.md` §Open questions). Still true for flowd's own
+  self-provisioned proxy (`flowd-network-egress-self-provisioned`): it is
+  one proxy per node, not one per step, unless a future revision gives each
+  distinct `NetworkGrant` policy its own proxy instance.
+- **The proxy's access log** is a sink flowd's scrubbing never reaches — for
+  an operator's own bring-your-own proxy (`network_grants[].proxy` set
+  explicitly), still fully open. For flowd's own self-provisioned proxy,
+  flowd controls the logging configuration it starts that proxy with and
+  can disable access logging (or log only the allow/deny decision and
+  hostname, never a full URL) by construction — whether it actually does,
+  and whether that is enough given the proxy still sees plain-HTTP query
+  strings in full, is for `flowd-network-egress-self-provisioned`'s own
+  implementation to settle and document, not assumed here.
 - **The independent security pass on §6.4** — the bind-mounted secrets
   directory, its ownership dance, and what `docker inspect` (now
   flowd-only) still shows — is required before `flowd-secrets` ships, not
