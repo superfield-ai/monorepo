@@ -26,17 +26,21 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
 
 /// The top-level keys the global config may hold.
 ///
-/// `capability_grants` is deliberately absent from [`PROJECT_KEYS`]: it is
-/// the operator's allow-list for per-step container capability requests
-/// (`crate::container_capability`), and a project file naming it would be a
-/// committed file granting itself the very thing that mechanism exists to
-/// keep out of committed hands. `check_layer_keys` is what turns "absent from
-/// the other layer's inventory" into an actual refusal.
+/// `capability_grants` is deliberately absent, from both this layer's
+/// inventory and [`PROJECT_KEYS`]: `flowd-switch-run-executor` moved the
+/// operator's allow-list for per-step container capability requests off
+/// forgectl's own config entirely, into `/etc/flowd/config.yaml`'s own
+/// `capability_grants` section (`docs/technical/daemon.md` §5.1) — a
+/// different file, owned by flowd, not forgectl. `check_layer_keys`'s
+/// `unknown` path special-cases this exact key so a config still carrying it
+/// gets a load-time error naming the new location rather than a generic
+/// "unknown key" message, since an operator upgrading from before this
+/// feature is the one person certain to hit it.
 pub(crate) const GLOBAL_KEYS: &[&str] = &[
     "agent_name",
-    "capability_grants",
     "cluster",
     "credentials",
+    "flowd",
     "format_version",
     "logs",
     "node",
@@ -86,9 +90,9 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
 
 /// The same, for the global file.
 pub(crate) const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
-    ("capability_grants[]", &["capability", "step"]),
     ("cluster", &["secret_env"]),
     ("credentials", &["env"]),
+    ("flowd", &["socket"]),
     (
         "logs",
         &[

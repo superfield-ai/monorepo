@@ -4,10 +4,11 @@
 implemented until the operator picks one.** This document presents up to
 three buildable directions and their honest tradeoffs; it does not
 recommend a winner, and it does not recommend a timeline for implementing
-whichever one is eventually chosen. Companions: the handoff writeup this
-document continues (`next_agent.md` on branch
-`feature/handoff-capability-scheme-notes`, not merged to this branch — read
-it first for the original problem framing), [`flowd.md`](flowd.md) (the
+whichever one is eventually chosen. Companions: the handoff note this
+document continues (the original problem framing, restated in full under
+[Problem statement](#problem-statement) below; the note itself was deleted
+from the repo root on 2026-09-03 once the decision was taken — history:
+`git show 5fce823:next_agent.md`), [`flowd.md`](flowd.md) (the
 capability/secret model this document repeatedly checks itself against),
 and [`universal-isolation.md`](universal-isolation.md) (the confinement
 model that answers a structurally similar question for a different
@@ -80,7 +81,7 @@ not exist yet.
 
 ### Option 1 — Scoped, time-boxed grant file plus a local audit log
 
-The direct implementation of the sketch in `next_agent.md`. The operator
+The direct implementation of the sketch in the original handoff note. The operator
 writes a grant record, once, outside the repo (a new section in
 `~/.config/forgectl/config.yaml`, alongside the existing
 `capability_grants`/`network_grants` config `flowd.md` describes, or a
@@ -213,7 +214,7 @@ agent doesn't) — then the CLI's `spec`/`plan`/`replan`/`gate` check could
 move from "read an env var I trust the caller to have set honestly" to
 "ask a process that isn't the caller." That is precisely the "separate
 process identity, a daemon that authenticates by something other than what
-the caller claims" move `next_agent.md` already named as the one way past
+the caller claims" move the original handoff note already named as the one way past
 Constraint 2 — and precisely why it also called that "bigger changes than
 this handoff scopes."
 
@@ -300,7 +301,7 @@ So a future reader does not re-propose these:
 
 - **Rename `$FORGECTL_CAPS` to `$FORGECTL_TOKEN` and read a file instead
   of an env var, with no other change.** Debunked directly in
-  `next_agent.md`: under Constraint 2, whatever forgectl can read to check
+  the original handoff note: under Constraint 2, whatever forgectl can read to check
   a grant, the co-resident agent's own shell can also read and copy. This
   moves the hole, it does not close it, and it buys nothing — no scoping,
   no expiry, no audit — that Option 1 doesn't already buy for comparable
@@ -311,7 +312,7 @@ So a future reader does not re-propose these:
   boundary it would otherwise be.
 - **A cryptographically signed or derived token, verified by forgectl,
   under the current same-OS-user trust model.** Sketched as a possibility
-  in `next_agent.md` but not committed to, and worth naming why it adds
+  in the original handoff note but not committed to, and worth naming why it adds
   little here: signing only defends against a party that cannot read the
   signing key or the signing process's output, and under Constraint 2
   neither is true of a co-resident full-shell agent — it can read
@@ -337,6 +338,15 @@ So a future reader does not re-propose these:
   above keeps an explicit path for that call.
 
 ## Status / next step
+
+**Decided 2026-09-03: Option 3.** The operator chose the daemon-mediated
+check, and resolved its prerequisite by making `flowd` itself the per-node
+daemon — see [`flowd.md`](flowd.md), *Revision: flowd is a daemon*. The
+blocker described under Option 3 above ("there is no daemon today") is
+therefore no longer true; the implementation is the `flowd-gate-authority`
+feature, and the design it builds against is flowd.md's revision section
+rather than anything added to this document. The text below is the original
+undecided status, kept as written.
 
 This document does not make the pick. It lays out three options — two
 buildable inside forgectl today (Options 1 and 2), one that only becomes

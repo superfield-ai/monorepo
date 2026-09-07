@@ -1,0 +1,609 @@
+# flowd: the daemon
+
+**Status: definitive specification, 2026-09-03.** This is what to build.
+The reasoning that led here — why an in-process module could not be a
+boundary, why one daemon rather than two — lives in
+[`flowd.md`](flowd.md) (revision section) and
+[`capability-grants.md`](capability-grants.md); the confinement model it
+enforces is [`universal-isolation.md`](universal-isolation.md); the fleet
+it lives inside is [`multimaster-forge.md`](multimaster-forge.md). Nothing
+here is superseded text. Where this document and an older one disagree,
+this one wins.
+
+Identifiers in backticks exist at HEAD unless marked *(new)*; every *(new)*
+identifier names the ledger feature that creates it.
+
+## 1. What flowd is
+
+One per-node daemon, binary `flowd` *(new: `flowd-bound-scaffold`)*, running
+as its own system user. It holds the things that must never exist inside
+the agent's uid — secret plaintext, the docker socket, the node's push
+credentials — and performs the actions that need them, under operator
+policy, on behalf of `forgectl` and `workctl`. It answers exactly two kinds
+of request over a local unix socket: **run this step confined**, and
+**perform this gate action**. It has no status endpoint, no query surface,
+no cross-node state, and no knowledge of the plan DAG.
+
+The three binaries and their jobs:
+
+| | Owns | Never does |
+|---|---|---|
+| **flowd** | Operator policy; grant resolution; secret delivery; container spawn; output scrubbing; the gate audit log; the run ledger; the trunk push credential | Read or reshape the plan; schedule; loop; talk to another node |
+| **forgectl** | The plan model and its DAG; recording git/CI/review facts; `spec`/`plan`/`replan`; readiness computation; the CLI | Spawn a container; hold a secret; push trunk; loop; sleep |
+| **workctl** | The agent loop; worker lifecycle; vendor invocation; the supervisor | Open flowd's socket directly; grant itself anything; link `forge-git` |
+
+`workctl` reaches flowd only through `forgectl`'s library seam
+(`forge_ci::exec::RunExecutor`) for run steps and through the `forgectl`
+binary for gate actions. The boundary is one hop wide and stays that way.
+
+## 2. Boundary claims, stated precisely
+
+flowd runs as a different uid from the agent. `SO_PEERCRED` tells it *which
+uid* is asking, never *whether that uid is the operator or an agent acting
+as the operator* — both are the same uid in this repo's normal operating
+mode. Every claim below follows from that.
+
+**Prevented** (the agent's uid cannot do these at all):
+
+- Read a secret's plaintext. Sources live under `/etc/flowd/`, mode `0600`,
+  owner `flowd`. Values reach a container through a directory the agent's
+  uid cannot traverse, and reach nothing else.
+- Reach the docker socket on the CI/flow path. flowd's uid is in the
+  `docker` group; the agent's is removed from it. `docker inspect` of a
+  confined step's `Config.Env` and `Mounts` is therefore not available to
+  the agent — the leak `flowd.md` mitigated is closed.
+- Advance shared trunk. The push credential for the arbiter/`origin` is
+  flowd's. `merge-feature` pushes only through a `Gate` request, and flowd
+  pushes only a sha its **own run ledger** (§7.3) records as having passed
+  this project's CI workflow — a `set-ci` verdict written into the local
+  plan store by the agent does not move trunk.
+- Edit the gate audit log or the run ledger. Both are under
+  `/var/log/flowd/`, owner `flowd`, append-only from flowd's side.
+
+**Made visible and deliberate, not prevented** (the agent's uid can still
+do these, but only through policy the operator wrote and with a record it
+cannot alter):
+
+- Perform any gate action policy allows. If `policy.yaml` says uid 1000 may
+  `merge-feature` in project `ctl` until Friday, an agent under uid 1000 that
+  decides to merge will be allowed to — and the audit line will say so.
+- Write `set-ci`, `set-review`, `set-default-branch`, `import --force` into
+  its own local plan store. These are files the agent's uid owns; flowd's
+  role is policy plus audit. Their fleet-level effect is bounded by the
+  previous bullet: they do not by themselves move trunk.
+
+**Unchanged**:
+
+- `spec`, `plan`, `replan` stay on `$FORGECTL_CAPS`, local, as today
+  (`src/fragments/capabilities.rs`, `capability_families!`). Reshaping a
+  plan the agent can already edit by hand is the agent's legitimate work.
+- The plan store, worktrees and the code repo stay the agent's files.
+  flowd never writes into them.
+- Everything `multimaster-forge.md` derives from isomorphic,
+  coordinator-free nodes. flowd is per-node; it holds nothing another node
+  needs and answers nothing another node asks.
+
+## 3. Identity, files, permissions
+
+| Path | Owner:group | Mode | Purpose |
+|---|---|---|---|
+| `/usr/local/bin/flowd` | `root:root` | `0755` | The binary |
+| `/run/flowd/` | `flowd:flowd-clients` | `0750` | `RuntimeDirectory`; tmpfs |
+| `/run/flowd/flowd.sock` | `flowd:flowd-clients` | `0660` | The socket |
+| `/run/flowd/runs/<run-id>/` | `flowd:flowd` | `0700` | Per-run secret directory (§6.4) |
+| `/etc/flowd/config.yaml` | `flowd:flowd` | `0600` | Grants and node settings (§5.1) |
+| `/etc/flowd/policy.yaml` | `flowd:flowd` | `0600` | Gate policy (§5.2) |
+| `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
+| `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
+| `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
+| `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
+| `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
+| `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
+| `/var/log/flowd/ci/<date>/<run-id>.jsonl` | `flowd:flowd-clients` | `0640` | Per-run scrubbed output log |
+
+Users and groups: system user `flowd` (no login shell, no home); group
+`flowd-clients` — the operator adds the uid(s) that may talk to flowd, once;
+`flowd` is a member of `docker`. The agent's uid is **not** in `docker`.
+
+Startup self-check, refusing to start on any failure: every path in the
+table has the listed owner and mode or stricter; `config.yaml` and
+`policy.yaml` parse; every `SecretSource::File` exists and is `0600
+flowd:flowd`; every `SecretSource::EnvVar` names a variable present in
+flowd's own environment (set in the unit's `EnvironmentFile`, itself
+`0600`); `docker` answers `--version`; the egress network named in config
+exists if any `network_grants` entry exists. A failed self-check prints one
+line naming the path and the required mode, exits 1, and `systemd` does not
+retry — a misconfigured flowd is an operator's problem to see, not to have
+papered over by restarts.
+
+Caller identity: `SO_PEERCRED` on every accepted connection yields `(uid,
+gid, pid)`. The uid is what policy is keyed on and what the audit log
+records. The pid is recorded only.
+
+## 4. Wire protocol
+
+Unix stream socket. One request per connection; flowd closes after the
+response. Framing: 4-byte big-endian length, then that many bytes of JSON
+(`serde_json`). Maximum request size 16 MiB (a `SandboxConfig` and a
+`FlowStep` are small; the cap exists so a broken client cannot pin memory).
+Every request carries `protocol: 1`; a value flowd does not implement is
+answered with `Error{kind: "protocol", ...}` and nothing else is read.
+
+```jsonc
+// ---- requests ----
+{ "protocol": 1, "kind": "run_step",
+  "step":      FlowStep,            // forge_flow::types::FlowStep, incl. id, run, env,
+                                    // capabilities, secrets (new: flowd-secrets), cache
+  "sandbox":   SandboxConfig|null,  // forge_core::types::SandboxConfig the caller would
+                                    // use; null = no container (refused unless step
+                                    // requests nothing — see §6.1)
+  "project":   "ctl",               // for SecretGrant.project matching
+  "workdir":   "/abs/path/worktree",// the caller's worktree; bind-mounted rw
+  "extra_env": [["NAME","value"]],  // caller-supplied literal env (today's extra_env)
+  "run_id":    "20260903T191215Z-abc" }
+
+{ "protocol": 1, "kind": "gate",
+  "command":   "merge-feature",     // set-ci | set-review | merge-feature |
+                                    // set-default-branch | import
+  "project":   "ctl",
+  "feature_id":"flowd-secrets",
+  "repo":      "/abs/path/repo",
+  "args":      { ... }  }           // command-specific, §7.1
+
+// ---- responses ----
+{ "kind": "refused", "reason": "step 'push-image' requests secret 'registry-token' and no grant matches",
+  "fix": "add to /etc/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: /etc/flowd/secrets/registry-token}" }
+
+{ "kind": "ran", "exit_code": 0, "stdout": "...", "stderr": "...",   // already scrubbed
+  "duration_ms": 41200, "container_bytes": 1048576, "run_id": "..." }
+
+{ "kind": "done", "output": "pushed arbiter/main 6926e54..c4927b5" }
+
+{ "kind": "error", "error_kind": "protocol|docker|internal", "message": "..." }
+```
+
+Semantics the client must honour:
+
+- `refused` is a *policy* answer and costs nothing on flowd's side: no
+  container was started, no credential touched. `forgectl` maps it to the
+  same shapes it uses today — `capability_refusal` (`crates/ci/src/exec.rs`)
+  for a run step, exit `EXIT_CAPABILITY` (3, `forge_core::exit`) for a gate
+  command — with `reason` and `fix` printed verbatim.
+- `error` means flowd could not answer: docker down, a bug, a protocol
+  mismatch. `forgectl` exits `EXIT_FAILED` (1) and prints the message.
+- Socket unreachable (`ENOENT`, `ECONNREFUSED`, `EACCES`) is a refusal *by
+  the client*, before any request: exit `EXIT_REFUSED` (6) with
+
+  ```
+  flowd is not running or not reachable at /run/flowd/flowd.sock (EACCES).
+    This command needs it: <command>.
+    Check: systemctl status flowd; is uid 1000 in group flowd-clients?
+  ```
+
+  There is no fallback to an in-process path. The old
+  `container_capability::resolve` call site is deleted, not kept behind a
+  flag (`flowd-switch-run-executor`).
+- A client that disconnects during a `run_step` aborts it: flowd kills the
+  container (§6.6). A client that disconnects during a `gate` after flowd
+  has begun acting does not abort it — the action is short and the audit
+  line is written regardless.
+
+## 5. Configuration
+
+### 5.1 `/etc/flowd/config.yaml`
+
+```yaml
+socket: /run/flowd/flowd.sock        # default; listed so it is greppable
+egress_network: forgectl-egress      # docker network create --internal <name>;
+                                      # required iff network_grants is non-empty
+cache_root: /var/lib/flowd/cache
+run_root: /run/flowd/runs
+log_root: /var/log/flowd
+
+# Boolean gate: may this step have this capability at all on this node.
+# Shape and matching identical to today's GlobalConfig.capability_grants
+# (forge_core::container_capability::CapabilityGrant): step "" = every step.
+capability_grants:
+  - capability: network
+    step: ""
+  - capability: { image: "ci-deploy:latest" }     # new variant, flowd-bound-scaffold
+    step: push-image
+  - capability: { docker_arg: "--ulimit=nofile=65536" }
+    step: ""
+
+# What granting `network` means (flowd-network-egress). Required for any
+# step that is granted network; a boolean grant with no matching entry
+# refuses through the same missing-grant path as an ungranted secret.
+network_grants:
+  - step: ""
+    proxy: "http://forgectl-egress-proxy:3128"
+    allow: ["index.crates.io", "static.crates.io"]   # documentary; the proxy's
+                                                     # own ACL is what enforces
+# Secrets (flowd-secrets). project is mandatory; "" is a load error; a
+# fleet-wide grant is written "*" so the operator sees it.
+secret_grants:
+  - name: registry-token
+    project: ctl
+    step: push-image
+    source: { file: /etc/flowd/secrets/registry-token }
+  - name: npm-token
+    project: ctl
+    step: publish
+    source: { env_var: NPM_TOKEN }       # from flowd's own EnvironmentFile
+
+push:
+  remote: arbiter                       # or origin; the remote merge-feature pushes trunk to
+  key: /etc/flowd/push-key
+  git_identity: "flowd <flowd@node-e691333>"   # committer identity for the merge commit flowd
+                                              # creates, see §7.1
+```
+
+**Upgrade note — `network_grants` is a fail-closed migration, not a bug.**
+Before `flowd-network-egress`, a bare `capability_grants: [{capability:
+network}]` was sufficient on its own: granting `network` flipped a step's
+container straight onto docker's own `bridge`, full outbound NAT included.
+As of `flowd-network-egress`, that grant is no longer sufficient by itself —
+it also requires a matching `network_grants` entry (above), naming which
+egress-only docker network and forward proxy the grant actually means. An
+operator who upgrades flowd on a node that already had a bare `network`
+capability grant configured, with no `network_grants` entry added yet, will
+see **every previously-granted step start refusing** the moment the new
+flowd starts serving — a missing-`NetworkGrant` refusal, naming the exact
+stanza to add, on every request that used to succeed. This is deliberate:
+a step that used to get unrestricted `bridge` access does not silently keep
+it just because nobody touched its config. Fix it by adding a
+`network_grants` entry (scoped to the same step, or `step: ""` to cover
+every step this node already grants `network` to) before or immediately
+after upgrading — not by reverting the upgrade, which leaves the old
+all-or-nothing exposure in place instead. See §3's self-check: it also
+refuses to *start* at all if `network_grants` is non-empty and the named
+`egress_network` does not exist on the host, so the two failure modes an
+operator can hit here are "flowd won't start" (no egress network) and
+"this one step refuses" (no matching grant) — never a silent fallback to
+the old behavior in either case.
+
+**Relationship to `ci-command-network-grant`** (already merged, before this
+feature): that feature is what lets a desugared `ci.command` step carry a
+`capabilities: [network]` request through to flowd at all — before it
+landed, `ci.command`'s synthetic step hardcoded an empty capability list, so
+no grant, however configured, could ever reach it. This feature is a
+different, later change: it does not touch whether a step's request
+reaches flowd, only *what granting `network` means* once any step — a
+`ci.command`-desugared one or an explicit `FlowStep`/`CiStep` — gets there.
+Once both are live, granting this repository's own `ci.command` network
+access (used for `cargo fetch` during CI, via this repository's own
+`.forgectl.yaml` `ci.capabilities: [network]`) means granting it the
+configured egress-only network and a `network_grants` entry naming
+`index.crates.io`/`static.crates.io`, not unrestricted `bridge` — an
+operator action this feature's own report calls out explicitly as
+required before this repository's CI is upgraded past it, not something
+`flowd-network-egress` provisions itself.
+
+Matching rules are the ones `container_capability::resolve` implements
+today, ported unchanged: a request is a *set*; every requested capability
+and every requested secret must match a grant (by exact step id or the `""`
+wildcard; secrets additionally by `project` or `"*"`); any miss refuses the
+whole set; an unknown capability name is a hard refusal naming the known
+vocabulary (`known_capability_names`). Secret *names* are not a closed
+vocabulary — a name with no grant fails the set-match, same outcome,
+different reason string.
+
+### 5.2 `/etc/flowd/policy.yaml`
+
+```yaml
+gate:
+  - uid: 1000                          # from SO_PEERCRED
+    project: ctl                       # or "*"
+    commands: [merge-feature, set-ci, set-review]   # subset of the gate family
+    expires_at: 2026-09-05T18:00:00Z   # optional; absent = does not expire.
+                                       # Mirrors the claim lease: a grant that
+                                       # lapses on its own.
+    features: ["*"]                    # optional; restrict to feature ids
+```
+
+A request matches an entry when uid, project, command and feature all
+match and `expires_at` (if present) is in the future. No match → `refused`
+with a `fix` that prints the exact entry to add. An expired entry is named
+as expired in the reason, not treated as absent — an operator debugging
+"why was this refused" should see the date.
+
+Both files are re-read from disk on every request. They are small; this
+bounds staleness of a revocation to zero requests rather than to a process
+lifetime (the gap `flowd.md` closed for `ci-worker`'s per-iteration
+re-read, applied to the daemon).
+
+## 6. Run step: the exact sequence
+
+Today `ci_exec` (`crates/ci/src/exec.rs`) orders its guards: kind support →
+image non-empty → refuse-without-docker + resolve-image → capability
+resolve → capacity/slot → worktree → log → spawn. After
+`flowd-switch-run-executor` the same order holds; the split is:
+
+**Caller side** (`forgectl ci-exec`/`ci-worker`, or `workctl`'s flow engine,
+via `RunExecutor::run_full_env_with_grants`):
+
+1. Kind support — `RunExecutor::supports` still refuses `prompt` steps.
+2. Capacity/slot — the caller's node-local slot accounting is unchanged.
+3. Worktree — the caller creates it (git is the caller's), and passes the
+   path as `workdir`.
+4. Send `run_step`. Everything below is flowd.
+5. On `ran`: write the caller's own log entry (already-scrubbed text),
+   truncate to `RUN_OUTPUT_LIMIT` for `RunOutput::value()`, continue as
+   today. On `refused`: `capability_refusal`. Tear down the worktree as
+   today.
+
+**flowd side**, in order, stopping at the first refusal:
+
+1. **Peer check.** `SO_PEERCRED`; uid must be in `flowd-clients` (the
+   socket mode already enforces this; checked again so the audit line can
+   name the uid).
+2. **Resolve the request set** against `capability_grants`,
+   `secret_grants`, `network_grants` (§5.1). Any miss → `refused`. A
+   request with a non-empty `capabilities` or `secrets` and `sandbox: null`
+   → `refused`: "a capability without a container has nothing to grant it
+   in" — no `prompt`-step exception, ever.
+3. **Build the `SandboxConfig`** — the successor of `apply_granted_capabilities`
+   and `sandbox_for_step`, now inside flowd. Start from the caller's
+   `sandbox`; `network` granted → `network = <egress_network>` plus literal
+   `HTTP_PROXY=`/`HTTPS_PROXY=` pushed into `docker_args` (the idiom
+   `forge_sandbox::docker_argv` already uses for `HOME=/tmp`); `image`
+   granted → replace `image`; `docker_arg` granted → append. Cache mounts
+   from `step.cache` are rooted under `cache_root` exactly as
+   `universal-isolation.md` §"Per-step build caches" specifies.
+4. **Secrets directory.** `mkdir -m 0700 <run_root>/<run-id>`; for each
+   granted secret write `<run_root>/<run-id>/<name>`, mode `0400`, owner
+   *the caller's uid* (from `SO_PEERCRED`). The caller's uid cannot reach
+   these files by path (the parent is `0700 flowd`); the container process,
+   running as that uid, can read them once bind-mounted. Append
+   `--mount type=bind,src=<run_root>/<run-id>,dst=/run/secrets,ro` to the
+   docker argv. `run_root` is under `RuntimeDirectory`, i.e. tmpfs: nothing
+   touches durable disk. This is the same guarantee `flowd.md`'s
+   tmpfs-plus-populate design gave, with one mount instead of two steps.
+5. **Image.** `forge_sandbox::resolve_image` — pull or `dockerfile:` build —
+   as today, but from flowd's uid.
+6. **Spawn.** `forge_sandbox::docker_argv` → `docker run`, with `--user
+   <uid>:<gid>` from `SO_PEERCRED` so files the step writes into `workdir`
+   and the cache are owned by the caller, as they are today. Label the
+   container `flowd.run=<run-id>` (§8, crash recovery). Capture stdout and
+   stderr fully.
+7. **Scrub.** For each resolved secret value, literal substring replacement
+   with `***REDACTED:<name>***` in both streams, before anything is written
+   or returned. Applied whenever the step had any secret, and skipped
+   otherwise — scrubbing is not a mode switch a caller can turn off.
+8. **Measure and remove.** `docker inspect --size` for `container_bytes`
+   (flowd is the only thing that can inspect); `docker rm -f`.
+9. **Clean.** `rm -rf <run_root>/<run-id>`.
+10. **Record.** Append one line to the run ledger (§7.3) and write the
+    scrubbed per-run log under `log_root/ci/`.
+11. **Respond** `ran`.
+
+## 7. Gate action
+
+### 7.1 Sequence
+
+1. Peer check as above.
+2. Policy match against `policy.yaml` (§5.2). No match or expired →
+   `refused` with the entry to add. Audit line written **either way**.
+3. Perform:
+
+   | command | flowd does | `args` |
+   |---|---|---|
+   | `merge-feature` | Requires a run-ledger line: `project`, `sha == args.head_sha`, `workflow_hash == args.workflow_hash`, `exit_code == 0`. Missing → `refused` ("flowd has no passing run for 6926e54 under workflow hash …; run `forgectl sync-all <id>`"). Then, in a private clone under `/var/lib/flowd/repos/<project>` kept in sync by fetch: fetch `args.branch` from the caller's repo path, verify it fast-forwards or merges cleanly onto the remote trunk tip `args.expected_trunk_sha`, create the merge commit as `push.git_identity`, `git push --force-with-lease=<trunk>:<expected_trunk_sha>` to `push.remote` with `push.key`. Return the new trunk sha. The caller then fetches, fast-forwards its own trunk, deletes the branch and updates the plan store — all in the caller's own files, as today. | `head_sha`, `branch`, `workflow_hash`, `expected_trunk_sha` |
+   | `set-ci`, `set-review`, `set-default-branch`, `import` | Policy + audit only; returns `done`. The caller performs the local write. (These write the caller's own plan store; flowd's contribution is that the act is policy-gated, expiring, and recorded where the caller cannot edit — see §2.) | command-specific echo |
+
+   The merge is performed from flowd's own clone, not the caller's
+   worktree, because flowd must not write into files the caller owns and
+   because the thing being protected is *what reaches the remote*, not what
+   the caller's local `main` says.
+
+### 7.2 Gate audit log
+
+`/var/log/flowd/gate-audit.jsonl`, one JSON object per request:
+
+```json
+{"ts":"2026-09-03T19:14:58Z","uid":1000,"pid":48213,"command":"merge-feature",
+ "project":"ctl","feature_id":"flowd-daemon-design","outcome":"done",
+ "detail":"pushed arbiter/main 6926e54..c4927b5","policy_entry":0}
+```
+
+`outcome` ∈ `done | refused | error`; a refusal carries the reason. The
+file is append-only from flowd's side and unwritable by any other uid; that
+is the whole of its tamper-evidence, and the document says so rather than
+implying more.
+
+### 7.3 Run ledger
+
+`/var/log/flowd/runs.jsonl`, one line per completed `run_step`:
+
+```json
+{"ts":"2026-09-03T19:12:15Z","run_id":"20260903T191215Z-abc","uid":1000,
+ "project":"ctl","sha":"6926e543","workflow_hash":"9f3c…","step_id":"ci",
+ "exit_code":0,"duration_ms":41200,"secrets":["registry-token"],"network":true}
+```
+
+This is what makes `merge-feature` a boundary rather than a permission
+check: flowd ran the CI, flowd knows whether it passed, and flowd holds the
+only key that moves trunk. The plan store's `ci_green` remains what
+`forgectl check-merge-ready` displays; it is not what the push trusts.
+`workflow_hash` is `ci_workflow_hash()` (`crates/core/src/config.rs`),
+which after `flowd-secrets` folds `capabilities` and `secrets` names in, so
+a step whose confinement request changed is a different hash and needs a
+fresh green run.
+
+## 8. Failure modes
+
+| Situation | Behaviour |
+|---|---|
+| flowd not running | Client refuses by name, exit 6 (§4). Nothing is run or merged. |
+| docker not running | flowd `error{docker}`; client exit 1. The step is not marked failed in the plan — it did not run (same as `refuse_without_docker` today). |
+| Policy entry expired | `refused`, naming the entry and its `expires_at`. Audit line written. |
+| No grant for a requested capability/secret | `refused`, zero cost, `fix` names the exact config to add. |
+| Client disconnects mid-run | flowd `docker kill`s the container, cleans the secrets dir, writes a ledger line with `exit_code: null, aborted: true`. |
+| Container exceeds the caller's timeout | The caller's timeout is the caller's; it disconnects; previous row applies. flowd itself imposes no timeout. |
+| flowd crashes mid-run | On next start, before accepting: `docker ps --filter label=flowd.run` → `docker rm -f` each; `rm -rf run_root/*` (tmpfs, so also empty after reboot). The caller saw a closed socket and treats the step as not-run. This is the docker-label reconciliation `flowd.md` shelved, landed as a startup step. |
+| Secrets dir cannot be created / chowned | `error{internal}` before spawn; nothing ran. |
+| `merge-feature` with no matching ledger line | `refused`; the fix names `forgectl sync-all <id>`. |
+| Push rejected (trunk moved) | `error{internal}` carrying git's message; nothing local changed; caller retries after `sync-all`. |
+| `config.yaml`/`policy.yaml` unparseable at request time | `error{internal}` naming the file and line; flowd keeps serving other requests that do not need the broken file (a run step with no grants still runs). At startup the same condition refuses to start (§3). |
+| Two clients, one slot | Not flowd's problem: capacity is the caller's (§6). flowd runs what it is asked to. |
+
+## 9. Installation and operation
+
+**Amended by [`lazy-spawn.md`](lazy-spawn.md).** The unit below, its install
+script, and `enable --now` all remain fully valid — an operator who wants
+flowd supervised, restarted on crash, and running whether or not anything
+has asked it anything recently still gets exactly that by installing and
+enabling it. `lazy-spawn.md` adds a second, unprivileged path alongside it
+for fast local iteration (a client auto-spawns `flowd` on demand and it
+self-exits after an idle window, `config.yaml`'s `idle_timeout_secs`): the
+two compose rather than exclude each other, since a systemd-managed flowd is
+already listening and simply never observes an idle timeout worth exiting
+for. Where the two disagree about how the daemon starts and stops,
+`lazy-spawn.md` wins; everything else about installing and running the unit
+below is unchanged.
+
+`flowd.service`:
+
+```ini
+[Unit]
+Description=flowd — operator grants, confinement and gate authority for forgectl/workctl
+Requires=docker.service
+After=docker.service
+
+[Service]
+User=flowd
+Group=flowd
+SupplementaryGroups=docker
+RuntimeDirectory=flowd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=no
+EnvironmentFile=-/etc/flowd/env          # 0600 flowd:flowd; EnvVar secret sources
+ExecStart=/usr/local/bin/flowd --config /etc/flowd/config.yaml
+Restart=no                                # a failed self-check is for the operator to see
+KillMode=mixed
+TimeoutStopSec=900                        # let a running step finish
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/flowd /var/log/flowd /run/flowd
+ProtectHome=read-only                     # worktrees under /home are bind-mounted by dockerd, not read by flowd
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Install (once, as root; `flowd-bound-scaffold` ships this as
+`scripts/install-flowd.sh`): create user and groups; create the paths in
+§3 with their modes; `chgrp flowd-clients /run/flowd` is done by
+`RuntimeDirectory`; add the operator's uid to `flowd-clients`; remove it
+from `docker`; `systemctl enable --now flowd`. Then write `config.yaml` and
+`policy.yaml`.
+
+Upgrade: replace the binary, `systemctl restart flowd`. In-flight run
+steps finish (`KillMode=mixed` + `TimeoutStopSec`); new connections are
+refused during the restart window and clients report exit 6. Rollback is
+the previous binary. flowd has no schema to migrate: its only durable
+state is two append-only logs and its config.
+
+Log retention: `log_root/ci/` follows the same policy `forgectl ci prune`
+applies to the caller-side logs today (`crates/ci/src/log.rs`); the two
+`.jsonl` ledgers are never pruned by flowd — they are the audit trail, and
+rotation is the operator's `logrotate`, with `copytruncate` forbidden
+(append-only means append-only).
+
+Observability is the two log files and `journalctl -u flowd`. There is
+deliberately nothing else: no metrics port, no health endpoint. `systemctl
+is-active flowd` is the health check.
+
+## 10. What forgectl and workctl change
+
+`forgectl` (`flowd-switch-run-executor`, `flowd-gate-authority`):
+
+- `crates/core/src/bound.rs` *(new)*: `BoundRequest`, the sealed `Bound`
+  (private fields; only obtainable from a successful `run_step`; only usable
+  via `into_sandbox_and_mounts(self)`), `resolve_bound` as the socket
+  client. `crates/core/src/container_capability.rs` is deleted; its
+  resolution logic moves into `crates/flowd` *(new)*; its tests move with
+  it and run in-process without a socket.
+- `RunExecutor::run_full_env_with_grants` loses its `capability_grants`
+  parameter and sends `run_step` instead. `CiExec.capability_grants` goes
+  with it. `GlobalConfig.capability_grants` and the `GLOBAL_SECTIONS` entry
+  for it are removed — grants live in `/etc/flowd/config.yaml` only, and
+  `~/.config/forgectl/config.yaml` no longer has a place to put one (a
+  leftover entry is a load-time error naming the new location).
+- `capability_families!`'s `Gate` arm keeps its five commands; the check for
+  that family becomes: connect, send `gate`, act on the answer. `parse_caps`
+  stops recognising `gate` as a token (`FORGECTL_CAPS=gate` is an unknown
+  token → exit 2, naming the change) so that no script keeps "working"
+  by accident.
+- `merge-feature` splits: readiness computation and the local bookkeeping
+  stay; the merge commit and push become the `gate` request in §7.1.
+- Refusal text in `check_capability` for the gate family names
+  `/etc/flowd/policy.yaml` instead of `FORGECTL_CAPS=`.
+
+`workctl` (`flowd-gate-authority`):
+
+- `workctl/src/governance.rs` `merge_feature`: the `.env("FORGECTL_CAPS",
+  "gate")` line and the `granted_gate` parameter are deleted. The two-check
+  contract (exit status *and* stdout announcement) stays exactly as
+  written — it guards against an old `forgectl` on `PATH`, which is a
+  different threat.
+- `workctl sandbox` (the *agent* sandbox, not a run step) is unchanged by
+  this document: it is the operator's own confinement of the agent process,
+  configured in `local.json`, and it still spawns docker from the
+  operator's uid. Moving it behind flowd is a separate decision, not taken
+  here.
+
+## 11. Out of scope
+
+- A status, health, metrics or query endpoint of any kind.
+- Any cross-node behaviour: grant registry, remote grant query,
+  revoke-everywhere, peer discovery. flowd is node-local.
+- Secrets for `prompt` steps, or any path by which an agent vendor's
+  credentials pass through flowd.
+- Shipping or configuring the egress proxy. flowd names it and refuses
+  without it; the operator runs it (SNI-peek, never TLS termination — see
+  `flowd.md` §Network egress).
+- Moving `workctl sandbox` (the agent sandbox) behind flowd.
+- Holding the node's Ed25519 identity key (`forgectl node`) or serving
+  `git-serve`. flowd holds the *push* credential only. Whether the node key
+  should also move into flowd is a real question for `multimaster-forge.md`,
+  not decided here.
+- A schema/format-version mechanism for `secrets:` on committed YAML. The
+  rollout rule stands: every node upgrades past `flowd-secrets` before any
+  project commits `secrets:`.
+
+## 12. Implementation map
+
+| Section | Feature |
+|---|---|
+| §3 layout, §4 protocol, §5 config parsing, §9 install script, socket skeleton, resolution logic ported, `bound.rs` client | `flowd-bound-scaffold` |
+| §6 in full for capabilities (no secrets yet), `RunExecutor` switch, deletion of in-process resolve, docker-group move, §8 crash recovery | `flowd-switch-run-executor` |
+| §5.1 `secret_grants`, §6.4, §6.7, `secrets:` on `FlowStep`/`CiStep`, `ci_workflow_hash` folding, `worker.rs` peer-fold resilience | `flowd-secrets` |
+| §5.1 `network_grants`/`egress_network`, §6.3 network branch | `flowd-network-egress` |
+| `crates/ci/src/workflow.rs` walking `ci.workflow` through the same `run_step` path | `flowd-ci-workflow-executor` |
+| §5.2, §7 in full, §10 gate changes in forgectl and workctl, `FORGECTL_CAPS=gate` retired | `flowd-gate-authority` |
+| §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
+| Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
+
+## 13. Open questions
+
+Carried, not closed:
+
+- **Should the node identity key move into flowd?** Today `forgectl node`
+  generates and holds the Ed25519 key in the agent's uid. If peers accept
+  plan-store state on the strength of that key, an agent can sign as the
+  node. Moving the key into flowd and routing `git-serve`'s forced command
+  through it would extend the boundary to the fleet edge. Real, not
+  decided, belongs to `multimaster-forge.md`.
+- **Two different-policy `NetworkGrant`s sharing one `proxy`** get the same
+  enforced allowlist; per-container ACLs need identity plumbing not built
+  here (`flowd.md` §Open questions).
+- **The proxy's access log** is a sink flowd's scrubbing never reaches.
+- **The independent security pass on §6.4** — the bind-mounted secrets
+  directory, its ownership dance, and what `docker inspect` (now
+  flowd-only) still shows — is required before `flowd-secrets` ships, not
+  assumed from this description.
+- **`set-ci`/`set-review` through flowd are policy+audit only.** Whether
+  they should also require a matching run-ledger line (as `merge-feature`
+  does) is a cheap strengthening; left out of `flowd-gate-authority`'s
+  first cut so that the ledger's shape settles first.

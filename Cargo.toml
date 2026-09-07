@@ -27,3 +27,12 @@ serde_json = "1"
 serde_yaml = "0.9"
 serde-saphyr = "1"
 shlex = "1"
+
+[dev-dependencies]
+# `forgectl ci-exec`/`ci-worker`/`run-ci`/`sync-all` now send confined run
+# steps to flowd (`flowd-switch-run-executor`) instead of resolving grants
+# in-process — this binary crate's own integration tests (`tests/*.rs`, which
+# spawn the real compiled `forgectl`) need a real flowd on the other end of
+# the socket a scratch `~/.config/forgectl/config.yaml` points at. Dev-only;
+# `forge-flowd` depends on nothing in this crate.
+forge-flowd = { path = "crates/flowd" }

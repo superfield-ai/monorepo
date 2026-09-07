@@ -562,6 +562,16 @@ enum SandboxCommands {
         /// `docker run --pids-limit` value, or `unlimited`
         #[arg(long)]
         pids: Option<String>,
+        /// Grant the agent's confined container the underlying privilege a
+        /// nested container engine needs to run containers of its own.
+        /// Relaxes `--cap-drop=ALL`, `no-new-privileges` and the non-root
+        /// `--user` default for this container only — never mounts or
+        /// proxies the host's docker socket. The agent's own image is
+        /// responsible for including or self-bootstrapping whichever
+        /// container tool it wants and running that tool's own daemon
+        /// itself.
+        #[arg(long)]
+        nested_containers: bool,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {
@@ -1169,7 +1179,6 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                     if let Some(v) = &flow.vendor {
                         println!("Default vendor (when nest-run): {}", v);
                     }
-                    let capability_grants = db.config().capability_grants.value.clone();
                     for step in &flow.steps {
                         println!("\n  Step: {}", step.id);
                         println!("    expect: {:?}", step.expect);
@@ -1182,19 +1191,20 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                         if let Some(ref default) = step.default {
                             println!("    default: {}", default);
                         }
-                        // Requested vs granted, so an operator can audit a
-                        // step's container capabilities without reading the
-                        // flow's YAML or ~/.config/forgectl/config.yaml —
-                        // see forge_core::container_capability's module doc.
+                        // Requested only, not requested-vs-granted: grants
+                        // live solely in flowd's own config now
+                        // (`/etc/flowd/config.yaml`, `docs/technical/daemon.md`
+                        // §5.1), and this process no longer holds a copy to
+                        // check against locally — asking flowd for a real
+                        // dry-run answer is `workctl-flow-show-dry-run`'s
+                        // job, not this feature's. See that feature and
+                        // daemon.md §4's `dry_run` amendment.
                         if !step.capabilities.is_empty() {
-                            println!("    capabilities:");
-                            for line in forge_core::container_capability::describe_lines(
-                                &step.id,
-                                &step.capabilities,
-                                &capability_grants,
-                            ) {
-                                println!("    {}", line);
-                            }
+                            println!(
+                                "    capabilities requested: {} (granted/denied is decided by \
+                                 flowd at run time, not shown here)",
+                                step.capabilities.join(", ")
+                            );
                         }
                     }
                 }

@@ -1,0 +1,35 @@
+[package]
+name = "forge-flowd"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "forge_flowd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flowd"
+path = "src/main.rs"
+
+[dependencies]
+# For `SandboxConfig`/`CacheMount`/`bound::wire` — the wire types this crate
+# shares with `crates/core/src/bound.rs`, and `cache::prepare_mounts` for
+# applying a run step's `cache:` mounts (`flowd-switch-run-executor` reuses
+# the existing cache-mount mechanism rather than a daemon-side copy of it).
+forge-core = { path = "../core" }
+# `docker_argv`/`confine_retained`/`resolve_image`/`refuse_without_docker` —
+# the one confinement mechanism `crates/ci` and `crates/agent` shared before
+# this feature moved the CI half of it into flowd's own uid
+# (`docs/technical/daemon.md` §6, §10). Not deleted from `crates/sandbox`:
+# flowd links it, per this feature's handoff notes.
+forge-sandbox = { path = "../sandbox" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# config.yaml/policy.yaml are YAML, parsed the same way the rest of the repo
+# parses YAML (crates/flow/src/parse.rs) — serde_yaml is archived upstream.
+serde-saphyr = "1"
+# `SO_PEERCRED` (crates/flowd/src/peercred.rs): std's `UnixStream::peer_cred`
+# is unstable (`peer_credentials_unix_socket`, rust-lang/rust#42839), so this
+# reaches it directly via `getsockopt`/`libc::ucred`. Already present in this
+# machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
+libc = "0.2"

@@ -42,11 +42,17 @@
 //!
 //! Every key both files can hold is parsed, validated and exposed on
 //! [`Config`], including some nothing reads yet — peers, arbiter, required
-//! checks, the CI workflow, the log-retention numbers. That silence is
-//! deliberate, not an oversight: the features that consume them (peer
-//! discovery, the arbiter, the CI log store) land separately, and a key
-//! invented later by whoever needs it is a key spelled differently in every
-//! file that already exists. What this module refuses to do is *drop* them —
+//! checks, the log-retention numbers. That silence is deliberate, not an
+//! oversight: the features that consume them (peer discovery, the arbiter,
+//! the CI log store) land separately, and a key invented later by whoever
+//! needs it is a key spelled differently in every file that already
+//! exists. `ci.workflow` no longer belongs on that list: `forge_ci::workflow`
+//! (`crates/ci/src/workflow.rs`) executes `CiSection::workflow` now, one
+//! `CiStep` at a time through the same `RunExecutor` seam `ci.command`
+//! already goes through — sequentially, inside one held worktree/slot for
+//! the whole list, a stated interim restriction rather than a second
+//! scheduling mode (see that module's doc comment). What this module
+//! refuses to do is *drop* an unread key —
 //! an unknown key is an error, so a typo cannot quietly do nothing.
 //! `forge_protocol_version` no longer belongs on that silent list:
 //! `crate::protocol` is the node that compares it now.
@@ -57,7 +63,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::container_capability;
+use crate::capability_names;
 use crate::plan::yaml;
 
 /// Version of the configuration file format, stamped into both files.
@@ -81,6 +87,11 @@ const GLOBAL_CONFIG_DISPLAY: &str = "~/.config/forgectl/config.yaml";
 /// The node key's name when nothing configures it: beside the config file, the
 /// way ssh keeps a key beside the identity that uses it.
 const DEFAULT_NODE_KEY_NAME: &str = "node.key";
+
+/// Where flowd listens when no layer names a socket —
+/// `docs/technical/daemon.md` §5.1's own default, repeated here as the value
+/// [`Config::flowd_socket`] falls back to.
+pub const DEFAULT_FLOWD_SOCKET: &str = "/run/flowd/flowd.sock";
 
 // --- Layers ---
 
@@ -327,7 +338,15 @@ pub struct CiSection {
     /// The `ci.command` twin of [`CiStep::cache`]. See `crate::cache`.
     #[serde(default)]
     pub cache: Vec<crate::cache::CacheMount>,
-    /// Named steps, for when one command is not enough. Nothing executes these yet.
+    /// Named steps, for when one command is not enough. Executed by
+    /// `forge_ci::workflow::ci_exec_workflow` (`crates/ci/src/workflow.rs`):
+    /// each step runs through the same `RunExecutor` seam `ci.command`'s
+    /// single desugared step already goes through, so a step's
+    /// `capabilities:`/`cache:` are for real, not merely parsed. v1 runs
+    /// every step strictly sequentially, holding one worktree and one
+    /// capacity slot for the whole list rather than one per step — a
+    /// stated interim restriction (`CiStep` carries no `needs:` yet), not a
+    /// second scheduling mode; see that module's doc comment.
     #[serde(default)]
     pub workflow: Vec<CiStep>,
     /// Which step names must be green before a merge. Every name here must
@@ -412,7 +431,7 @@ pub struct CiStep {
     pub run: String,
     /// Container capabilities this step requests beyond the default confined
     /// sandbox — e.g. `network`. A *request*, never a grant: see
-    /// `crate::container_capability`'s module doc. `ci.workflow` is committed,
+    /// `crate::capability_names`'s module doc. `ci.workflow` is committed,
     /// untrusted-author content, the same as everything else in this section,
     /// so a request here only takes effect against a matching
     /// `GlobalConfig::capability_grants` entry on the node that runs it.
@@ -462,18 +481,15 @@ pub struct GlobalConfig {
     pub cluster: ClusterSection,
     #[serde(default)]
     pub logs: LogsSection,
-    /// The operator's allow-list for per-step container capability requests
-    /// (`FlowStep`/`CiStep`'s `capabilities:`) — see
-    /// `crate::container_capability`'s module doc.
-    ///
-    /// Global-only, deliberately: this is the one key `PROJECT_SECTIONS`
-    /// does not also list for `sandbox`'s pattern of "valid in both files".
-    /// A committed `.forgectl.yaml` that named `capability_grants:` would be
-    /// a project granting itself the very thing this mechanism exists to
-    /// keep out of project hands, so `check_layer_keys` refuses it by name
-    /// before this field is ever read for that layer.
+    /// Where this node's flowd listens, and everything else this operator
+    /// wants forgectl to know about it. `capability_grants` used to live
+    /// here (`GlobalConfig::capability_grants`, pre-`flowd-switch-run-executor`)
+    /// — it is gone, not renamed: grants are flowd's own config now
+    /// (`/etc/flowd/config.yaml`'s `capability_grants`,
+    /// `docs/technical/daemon.md` §5.1), and `check_layer_keys`'s `unknown`
+    /// path names the new location if a leftover entry is ever seen here.
     #[serde(default)]
-    pub capability_grants: Vec<crate::container_capability::CapabilityGrant>,
+    pub flowd: FlowdSection,
 }
 
 impl Default for GlobalConfig {
@@ -487,9 +503,19 @@ impl Default for GlobalConfig {
             credentials: CredentialsSection::default(),
             cluster: ClusterSection::default(),
             logs: LogsSection::default(),
-            capability_grants: Vec::new(),
+            flowd: FlowdSection::default(),
         }
     }
+}
+
+/// Where this node's flowd listens — `docs/technical/daemon.md` §4: "the
+/// real caller reads it from wherever this process's own config keeps it."
+/// Empty `socket` means the daemon.md-documented default,
+/// `/run/flowd/flowd.sock` — see [`Config::flowd_socket`]'s resolution.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FlowdSection {
+    #[serde(default)]
+    pub socket: String,
 }
 
 /// This node's identity on disk.
@@ -653,7 +679,7 @@ impl ProjectConfig {
                     file
                 ));
             }
-            container_capability::validate_names(&step.capabilities, file, Some(&step.name))?;
+            capability_names::validate_names(&step.capabilities, file, Some(&step.name))?;
             crate::cache::validate_mounts(&step.cache)
                 .map_err(|why| format!("{} ci.workflow step '{}': {}", file, step.name, why))?;
         }
@@ -667,7 +693,7 @@ impl ProjectConfig {
                 quoted_list(self.ci.workflow.iter().map(|s| s.name.as_str()))
             ));
         }
-        container_capability::validate_names(&self.ci.capabilities, file, None)?;
+        capability_names::validate_names(&self.ci.capabilities, file, None)?;
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
@@ -766,19 +792,6 @@ impl GlobalConfig {
         no_empty_entries(&self.credentials.env, "credentials.env", file)?;
         for name in &self.credentials.env {
             validate_env_pointer(name, "credential pointer", file)?;
-        }
-        for grant in &self.capability_grants {
-            if crate::container_capability::ContainerCapability::parse(&grant.capability).is_none()
-            {
-                return Err(format!(
-                    "{} grants capability '{}' under 'capability_grants', which forgectl \
-                     does not know (known: {}). An unrecognized name here grants nothing, \
-                     silently — refused so a typo cannot read as a working grant.",
-                    file,
-                    grant.capability,
-                    crate::container_capability::known_capability_names()
-                ));
-            }
         }
         if !self.cluster.secret_env.is_empty() {
             validate_env_pointer(&self.cluster.secret_env, "'cluster.secret_env'", file)?;
@@ -963,6 +976,21 @@ impl KeyCheck<'_> {
     }
 
     fn unknown(&self, path: &str, key: &str, allowed: &[&str]) -> String {
+        // `capability_grants` moved off forgectl's own config entirely
+        // (`flowd-switch-run-executor`): it is no longer a key either layer
+        // may hold, in either file, so the generic "unknown key" message
+        // (which lists what *is* valid, not where this one went) would leave
+        // an operator upgrading from before this feature to guess. Named
+        // explicitly instead, at the top level of either layer.
+        if path.is_empty() && key == "capability_grants" {
+            return format!(
+                "{} sets 'capability_grants', which is no longer a forgectl config key. \
+                 Capability grants live in /etc/flowd/config.yaml's own 'capability_grants' \
+                 section now (docs/technical/daemon.md \u{a7}5.1) \u{2014} flowd's config, not \
+                 forgectl's. Move it there and remove it from {}.",
+                self.file, self.file
+            );
+        }
         let (mine, theirs) = self.which.inventories();
         if path.is_empty() && theirs.contains(&key) {
             return misplaced_key(self.file, key, self.which);
@@ -1245,11 +1273,13 @@ pub struct Config {
     pub log_retention_days: Resolved<u32>,
     pub log_grep_horizon_days: Resolved<u32>,
     pub log_compress_beyond_horizon: Resolved<bool>,
-    /// The operator's allow-list for per-step container capability requests
-    /// — global-only, by construction: [`apply_project`] never touches this
-    /// field, so a project layer cannot set it however this `Config` was
-    /// built. See [`GlobalConfig::capability_grants`].
-    pub capability_grants: Resolved<Vec<crate::container_capability::CapabilityGrant>>,
+    /// Where this node's flowd listens (`docs/technical/daemon.md` §4) —
+    /// global-only, by construction: [`apply_project`] never touches this
+    /// field, so a project layer cannot redirect a run step's confinement
+    /// decision to a socket of its own choosing. Defaults to
+    /// `/run/flowd/flowd.sock`, the daemon.md-documented path, when no layer
+    /// sets one. See [`GlobalConfig::flowd`].
+    pub flowd_socket: Resolved<PathBuf>,
     // Facts about the resolution rather than keys of it.
     pub project_root: Option<PathBuf>,
     pub project_file: Option<PathBuf>,
@@ -1310,7 +1340,7 @@ impl Default for Config {
             log_retention_days: Resolved::default_of(0),
             log_grep_horizon_days: Resolved::default_of(default_grep_horizon_days()),
             log_compress_beyond_horizon: Resolved::default_of(false),
-            capability_grants: Resolved::default_of(Vec::new()),
+            flowd_socket: Resolved::default_of(PathBuf::from(DEFAULT_FLOWD_SOCKET)),
             project_root: None,
             project_file: None,
             global_file: None,
@@ -1588,11 +1618,12 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
         &global.credentials.env,
         Layer::Global,
     );
-    set_list(
-        &mut config.capability_grants,
-        &global.capability_grants,
-        Layer::Global,
-    );
+    if !global.flowd.socket.is_empty() {
+        config.flowd_socket = Resolved {
+            value: PathBuf::from(&global.flowd.socket),
+            layer: Layer::Global,
+        };
+    }
     // The log numbers are the one place where "set" cannot be read off the
     // value: `0` days and `false` are meaningful settings, not absence. So the
     // section is compared against its own default as a whole — a file that

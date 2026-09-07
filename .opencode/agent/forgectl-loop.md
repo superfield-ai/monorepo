@@ -1,1 +1,0 @@
-../../plugins/opencode/forgectl-loop.md

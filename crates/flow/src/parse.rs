@@ -73,7 +73,7 @@ pub struct StepYaml {
     container: Option<String>,
     /// `capabilities:` — container capabilities this step requests beyond
     /// the default confined sandbox; see
-    /// `forge_core::container_capability`'s module doc for what a request
+    /// `forge_core::capability_names`'s module doc for what a request
     /// does and does not grant by itself.
     #[serde(default)]
     capabilities: StringOrMany,
@@ -335,13 +335,13 @@ impl TryFrom<FlowYaml> for Flow {
                     ));
                 }
                 for name in &capabilities {
-                    if forge_core::ContainerCapability::parse(name).is_none() {
+                    if !forge_core::capability_names::is_known_capability(name) {
                         return Err(format!(
                             "Step '{}' declares capability '{}', which forgectl does not know \
                              (known: {}).",
                             s.id,
                             name,
-                            forge_core::container_capability::known_capability_names()
+                            forge_core::capability_names::known_capability_names()
                         ));
                     }
                 }

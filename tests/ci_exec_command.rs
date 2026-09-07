@@ -17,6 +17,41 @@ use std::process::{Command, Output, Stdio};
 /// Repeated as a literal because 6 is the part a dispatcher depends on.
 const REFUSED: i32 = 6;
 
+/// A real, in-process flowd on a scratch socket, for a spawned `forgectl`
+/// subprocess to reach — see [`Node`]'s doc comment.
+fn start_scratch_flowd() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "forgectl-ci-exec-test-flowd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("flowd.sock");
+    let listener = forge_flowd::server::bind(&socket_path).unwrap();
+    let roots = forge_flowd::server::ServerRoots {
+        run_root: dir.join("run"),
+        cache_root: dir.join("cache"),
+        log_root: dir.join("log"),
+    };
+    let socket_path_for_serve = socket_path.clone();
+    std::thread::spawn(move || {
+        // `Duration::ZERO` disables `flowd-lazy-spawn`'s idle self-exit
+        // (`crate::server::serve`'s own doc comment) — this test double
+        // must keep serving for the whole test binary's lifetime.
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            forge_flowd::server::NodeGrants::default,
+        );
+    });
+    socket_path
+}
+
 /// `ci-exec` confines every step it runs (`ci-runs-unconfined`) and takes no
 /// config, so every test in this file that expects a step to actually run
 /// must name an image on the command line. `alpine:3` is small and already
@@ -57,8 +92,18 @@ fn git(dir: &Path, args: &[&str]) -> Output {
 
 /// A one-commit repository, and the three node-local directories `ci-exec`
 /// writes in. Nothing here is a plan store, and nothing creates one.
+///
+/// `ci-exec` confines every step it runs (`ci-runs-unconfined`), and since
+/// `flowd-switch-run-executor` that means sending the run to a real flowd —
+/// so every `Node` starts its own, in-process, on a scratch socket, and
+/// points a scratch `XDG_CONFIG_HOME` (never this host's own
+/// `~/.config/forgectl/`) at it. "Takes no config" (the module doc's
+/// description of `ci-exec`) always meant "no plan/`--db`", never "reads
+/// nothing from `~/.config/forgectl/config.yaml`" — `node_root`'s
+/// `state_dir` fallback already came from there before this feature.
 struct Node {
     root: PathBuf,
+    xdg_config_home: PathBuf,
 }
 
 impl Node {
@@ -72,7 +117,21 @@ impl Node {
         std::fs::write(repo.join("marker.txt"), "committed\n").unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "init"]);
-        Node { root }
+
+        let socket = start_scratch_flowd();
+        let xdg_config_home = root.join("xdg-config");
+        let config_dir = xdg_config_home.join("forgectl");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.yaml"),
+            format!("flowd:\n  socket: {}\n", socket.display()),
+        )
+        .unwrap();
+
+        Node {
+            root,
+            xdg_config_home,
+        }
     }
 
     fn repo(&self) -> PathBuf {
@@ -110,6 +169,7 @@ impl Node {
             .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT")
             .env_remove("FORGECTL_DB")
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -410,6 +470,7 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
         .args(node.roots())
         .current_dir(node.repo())
         .env_remove("FORGECTL_AGENT")
+        .env("XDG_CONFIG_HOME", &node.xdg_config_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -452,7 +513,27 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
         stdout(&out),
         stderr(&out)
     );
-    assert!(stdout(&out).contains("busy 1/1"), "stdout={}", stdout(&out));
+    // `ci_exec` (`crates/ci/src/exec.rs`) checks real machine/container
+    // capacity *before* the slot count — "Local admission is authoritative"
+    // — so on a host or container with little spare CPU (a
+    // `nested_containers`-granted outer container running this repo's own
+    // CI included: `docker_argv` caps it at `--cpus=2`, and
+    // `available_parallelism` is cgroup-aware, so `ci-exec`'s own pessimistic
+    // 1 CPU-core-per-job default estimate can exhaust that before `--slots 1`
+    // ever becomes the binding constraint) the second job is refused by
+    // capacity, on stderr, before the slot check that would print "busy
+    // 1/1" to stdout ever runs. Both are the same invariant this test
+    // exists to prove — a second concurrent request is refused, not run,
+    // while the first still holds the node's one slot — so either wording is
+    // accepted rather than pinning the assertion to a host/container large
+    // enough that slots, not capacity, always loses first.
+    let (out_text, err_text) = (stdout(&out), stderr(&out));
+    assert!(
+        out_text.contains("busy 1/1") || err_text.contains("but only"),
+        "stdout={} stderr={}",
+        out_text,
+        err_text
+    );
 
     let held = holder.wait_with_output().unwrap();
     assert_eq!(held.status.code(), Some(0), "stderr={}", stderr(&held));

@@ -188,7 +188,18 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         );
     }
     forge_sandbox::refuse_without_docker()?;
-    let resolved_image = forge_sandbox::resolve_image(&image_spec)?;
+    // Resolved relative to the feature's own worktree, when one exists — the
+    // same directory `ci_command` itself runs in below (the `Some(dir)` arm
+    // of the `match &worktree` further down). A `dockerfile:` spec read
+    // relative to this process's own CWD instead would silently build from
+    // whatever the *caller* (commonly the main checkout) has at that path,
+    // not the feature branch's, the moment a feature edits its own
+    // `ci/Dockerfile` and `run-ci` is invoked from elsewhere — see
+    // `run-ci-dockerfile-cwd-resolution`. Computed once, up front, and
+    // reused for both the `Some`/`None` arms below rather than calling
+    // `git_worktree_for_branch` twice.
+    let worktree = forge_git::git_worktree_for_branch(&branch);
+    let resolved_image = forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref())?;
     let sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
@@ -283,8 +294,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // If the branch lives in a worktree, run CI *there*. Git refuses to check
     // out a branch that is already in a worktree, so the old checkout-in-place
     // approach failed for exactly the features being actively worked on — and
-    // the gate silently never ran.
-    let worktree = forge_git::git_worktree_for_branch(&branch);
+    // the gate silently never ran. (`worktree` itself was already computed
+    // above, before `resolved_image`, so image resolution and command
+    // execution agree on which directory's content they use.)
 
     // The confined container is about to build/test whatever `worktree` (or,
     // absent one, this checkout after `git_checkout(&branch)` below) holds,
@@ -311,7 +323,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     };
 
     let capabilities = db.ci_capabilities().to_vec();
-    let capability_grants = db.config().capability_grants.value.clone();
+    let flowd_socket = db.config().flowd_socket.value.clone();
     let cache = db.ci_cache().to_vec();
     let ci = match &worktree {
         Some(dir) => {
@@ -321,7 +333,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 Some(dir),
                 Some(&sandbox),
                 &capabilities,
-                &capability_grants,
+                &flowd_socket,
                 &cache,
                 Some(&cache_root),
             )
@@ -336,7 +348,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 None,
                 Some(&sandbox),
                 &capabilities,
-                &capability_grants,
+                &flowd_socket,
                 &cache,
                 Some(&cache_root),
             );

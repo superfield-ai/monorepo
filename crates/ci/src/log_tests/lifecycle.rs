@@ -599,12 +599,31 @@
 
     #[test]
     fn a_relative_log_root_is_refused_rather_than_pruned() {
+        // `Config::default()` alone (no `project_root`) no longer reaches
+        // this rail: `node_root` (`sandbox-nested-cgroup-limitation`) now
+        // anchors that case to the process's own cwd instead of leaving it
+        // relative — a bind-mount source built from a still-relative
+        // `node_root`/`cache_root` only ever worked by accident, on a
+        // `docker` CLI new enough to resolve a relative `-v` source against
+        // its own cwd (this project's own CI image's older bundled
+        // `docker-cli` refuses it outright), and this rail's own reasoning
+        // — a relative path is only ever safe by accident of whatever the
+        // cwd happens to be at use time — applies just as much to `prune`'s
+        // `remove_dir_all` as it does to a bind mount. A relative
+        // `project_root` is not something any real caller produces (`git
+        // rev-parse --show-toplevel` is always absolute), but it is still
+        // possible via a raw `Config` the way this test always built one,
+        // so it is what is left to exercise this rail with.
         let mut db = Database::new();
-        db.set_config(forge_core::config::Config::default());
+        db.set_config(forge_core::config::Config {
+            project_root: Some(PathBuf::from("relative/project/root")),
+            ..Default::default()
+        });
         let root = log_root(db.config());
         assert!(
             !root.is_absolute(),
-            "the default state_dir stopped being relative; this rail needs rewriting"
+            "a relative project_root stopped producing a relative log root; this rail needs \
+             rewriting"
         );
         let failure = prune(&root, &db, AUG_23, false).unwrap_err();
         assert!(failure.why.contains("relative log root"), "{}", failure.why);

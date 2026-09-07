@@ -13,3 +13,11 @@ forge-sandbox = { path = "../sandbox" }
 # For the CI log records `run_ci` writes: one JSON object per line, built with
 # `json!` at the three call sites that emit one.
 serde_json = "1"
+
+[dev-dependencies]
+# `run_ci`'s desugared `ci.command` path goes through `RunExecutor`, which
+# (`flowd-switch-run-executor`) resolves a confined step's capabilities
+# against a real flowd rather than a `&[CapabilityGrant]` passed straight in
+# — this crate's own capability/cache end-to-end tests need one to resolve
+# against. Dev-only; no cycle (`forge-flowd` depends on nothing here).
+forge-flowd = { path = "../flowd" }

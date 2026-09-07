@@ -35,16 +35,51 @@
 //! "a Dockerfile the harness builds" (`docs/technical/universal-isolation.md`)
 //! — is the one [`docker_argv`] could not already satisfy without it.
 //!
-//! ## Docker-in-Docker is not supported
+//! ## Nested containers: the guarantee, and what `nested_containers` grants
 //!
 //! Mounting `/var/run/docker.sock` into a confined container hands back
 //! everything confinement took away — the socket *is* root on the host, from
-//! the daemon's point of view. Nothing in this crate builds that mount, and a
-//! `ci_command` that tries to do it via `docker_args` gets exactly what it
-//! asked for and the isolation the harness otherwise provides on top is
-//! meaningless for that run. There is no supported way to run a `ci_command`
-//! that itself starts containers; `docs/technical/universal-isolation.md`
-//! records this as a deliberate non-goal, not an oversight.
+//! the daemon's point of view. **Nothing in this crate builds that mount,
+//! ever, for any caller, opted in or not** — that is the actual guarantee,
+//! and it does not change with [`SandboxConfig::nested_containers`]: the
+//! guarantee comes entirely from what this crate never wires up (the host
+//! socket, a proxy to it, or host-daemon network reachability), never from
+//! whether a container may run nested containers of its own.
+//!
+//! [`SandboxConfig::nested_containers`] (`sandbox-docker-in-docker`) is a
+//! first-class, explicit, serde-default-`false` opt-in: when set,
+//! [`docker_argv_with_lifecycle`] relaxes exactly the hardening a nested
+//! container engine cannot run under — `--cap-drop=ALL` becomes
+//! `--privileged`, `--security-opt=no-new-privileges` is not applied, and
+//! the container is not forced onto the mounted directory's owning
+//! `--user` — and forwards `FORGE_NESTED_CONTAINERS=1` so the image knows it
+//! has the grant. This relaxation only ever happens for a container that
+//! explicitly opted in; it is not a side effect of any other config value,
+//! the same manual escape hatch an operator already had by hand-supplying
+//! `--privileged` via `docker_args`, now made first-class and documented.
+//! Nothing about *which* mechanism the grant is used for is assumed here —
+//! that is deliberate, and splits by caller:
+//!
+//! - **`forge_workflow::run_ci`'s own trusted test-suite container**
+//!   (`ci/Dockerfile`, `ci/docker-entrypoint.sh`): the operator has chosen
+//!   Docker as this project's own CI isolation tool, so that image's own
+//!   entrypoint — not this crate — concretely bootstraps and manages an
+//!   inner `dockerd` on top of the grant, waits for it to be ready, and
+//!   points `DOCKER_HOST` at it before the CI command runs.
+//! - **`forge_ci`'s per-repo `ci-exec`/`ci-worker` steps, and workctl's
+//!   agent execution sandbox**: both run arbitrary, user-supplied images.
+//!   For these, `nested_containers` is a generic capability grant only —
+//!   this crate never assumes Docker specifically and never manages an
+//!   inner daemon's lifecycle on the caller's behalf. The image is entirely
+//!   responsible for including or self-bootstrapping whichever container
+//!   tool it wants (Docker, Podman, or anything else) and for
+//!   running/managing that tool's own daemon or engine itself, inside its
+//!   own entrypoint.
+//!
+//! Any nested container/daemon state a caller starts lives inside the outer
+//! confined container's own overlay filesystem, so it is confined to and
+//! discarded with that container exactly like everything else the container
+//! writes — there is nothing here for this crate to clean up separately.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -173,15 +208,30 @@ pub fn effective_network(config: &SandboxConfig) -> String {
 }
 
 /// One line naming what the container is actually allowed to do.
+///
+/// `nested_containers`, when set, is always named here rather than folded
+/// into the other fields: it is the one setting that relaxes hardening
+/// (`--cap-drop=ALL`, `no-new-privileges`, non-root `--user` — see
+/// [`docker_argv`]'s module doc) rather than merely configuring a resource
+/// limit, so an operator reading this line — `workctl sandbox show`,
+/// `run-ci`'s own banner — must never be able to miss that this container
+/// runs privileged.
 pub fn sandbox_summary(config: &SandboxConfig) -> String {
     let show = |v: Option<&str>| v.unwrap_or(SANDBOX_UNLIMITED).to_string();
-    format!(
+    let mut summary = format!(
         "network {}, cpus {}, memory {}, pids {}",
         effective_network(config),
         show(limit_value(&config.cpus, DEFAULT_SANDBOX_CPUS)),
         show(limit_value(&config.memory, DEFAULT_SANDBOX_MEMORY)),
         show(limit_value(&config.pids, DEFAULT_SANDBOX_PIDS)),
-    )
+    );
+    if config.nested_containers {
+        summary.push_str(
+            ", nested containers: GRANTED (privileged, no-new-privileges off, runs as image \
+             default user)",
+        );
+    }
+    summary
 }
 
 // --- Ownership, for the `--user` default ---
@@ -274,6 +324,18 @@ pub const DOCKERFILE_PREFIX: &str = "dockerfile:";
 /// gets a new tag instead of a stale image continuing to answer under the
 /// old name. `docker build`'s own layer cache still applies underneath.
 pub fn resolve_image(image: &str) -> Result<String, String> {
+    resolve_image_in(image, None)
+}
+
+/// Same as [`resolve_image`], but a `dockerfile:<path>` spec is read and
+/// built relative to `dir` rather than this process's own CWD, when `dir` is
+/// given. Callers that are about to run the command itself somewhere other
+/// than their own CWD — a feature's linked worktree, say — pass that same
+/// directory here, so the image that gets built and the source the command
+/// sees always come from the same place. `dir: None` is byte-for-byte the
+/// old [`resolve_image`] behaviour (paths resolved against the caller's
+/// CWD), which is what every caller that never runs elsewhere still wants.
+pub fn resolve_image_in(image: &str, dir: Option<&str>) -> Result<String, String> {
     let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
         return Ok(image.to_string());
     };
@@ -288,17 +350,29 @@ pub fn resolve_image(image: &str) -> Result<String, String> {
             (spec.to_string(), parent)
         }
     };
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("cannot read Dockerfile {}: {}", path, e))?;
+    let (read_path, build_path, build_context) = match dir {
+        Some(base) => (
+            Path::new(base).join(&path),
+            Path::new(base).join(&path).display().to_string(),
+            Path::new(base).join(&context).display().to_string(),
+        ),
+        None => (
+            std::path::PathBuf::from(&path),
+            path.clone(),
+            context.clone(),
+        ),
+    };
+    let bytes = std::fs::read(&read_path)
+        .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
     let tag = format!("forge-sandbox/{:016x}", fnv1a(&bytes));
     let status = Command::new("docker")
-        .args(["build", "-f", &path, "-t", &tag, &context])
+        .args(["build", "-f", &build_path, "-t", &tag, &build_context])
         .status()
         .map_err(|e| format!("cannot run docker build: {}", e))?;
     if !status.success() {
         return Err(format!(
             "docker build -f {} -t {} {} failed",
-            path, tag, context
+            build_path, tag, build_context
         ));
     }
     Ok(tag)
@@ -422,7 +496,14 @@ fn docker_argv_with_lifecycle(
         }
     }
     // The container runs as an unprivileged host uid and runs a build or a
-    // test suite. It has no use for a capability, and no use for gaining one.
+    // test suite. It has no use for a capability, and no use for gaining one
+    // — unless it explicitly opted into `nested_containers`, the one case
+    // where it genuinely needs one: a nested container engine cannot create
+    // its own namespaces/cgroups under `--cap-drop=ALL`. `--privileged` is
+    // the first-class, documented version of the manual `--privileged`
+    // escape hatch an operator already had via `docker_args` (which already
+    // satisfied the check below); this is that same value, deliberate rather
+    // than incidental.
     //
     // `--cap-add` is deliberately not in this list, unlike the flags above
     // where the operator's value genuinely replaces the harness's:
@@ -431,15 +512,23 @@ fn docker_argv_with_lifecycle(
     // default set of fourteen would answer a narrower question with a wider
     // answer.
     if !flag_supplied(&config.docker_args, &["--cap-drop", "--privileged"]) {
-        argv.push("--cap-drop=ALL".into());
+        if config.nested_containers {
+            argv.push("--privileged".into());
+        } else {
+            argv.push("--cap-drop=ALL".into());
+        }
     }
     // Same reasoning: a `--security-opt` naming a seccomp profile is itself a
     // hardening choice and composes with this one, so only an explicit
-    // `no-new-privileges` of the operator's own suppresses it.
-    if !config
-        .docker_args
-        .iter()
-        .any(|a| a.contains("no-new-privileges"))
+    // `no-new-privileges` of the operator's own, or this container's own
+    // `nested_containers` opt-in, suppresses it — a nested engine's own
+    // container runtime needs to gain privileges via setuid helpers that
+    // `no-new-privileges` exists specifically to block.
+    if !config.nested_containers
+        && !config
+            .docker_args
+            .iter()
+            .any(|a| a.contains("no-new-privileges"))
     {
         argv.push("--security-opt=no-new-privileges".into());
     }
@@ -447,7 +536,14 @@ fn docker_argv_with_lifecycle(
     // Run as whoever owns the mounted directory. A container defaulting to
     // root writes root-owned files into a bind-mounted worktree, and the host
     // user can then no longer clean up or stage them.
-    if !flag_supplied(&config.docker_args, &["--user", "-u"]) {
+    //
+    // A `nested_containers` container is the one case this default does not
+    // fit: a nested engine's own daemon needs root to create namespaces,
+    // cgroups and devices, so it is left to run as whatever user its image
+    // defaults to (ordinarily root) instead — one more of the three
+    // hardening defaults (`--cap-drop=ALL`, `no-new-privileges`, non-root
+    // `--user`) this opt-in, and only this opt-in, relaxes.
+    if !config.nested_containers && !flag_supplied(&config.docker_args, &["--user", "-u"]) {
         match owner_of(&workdir_str) {
             Ok((uid, gid)) => {
                 argv.push("--user".into());
@@ -471,6 +567,16 @@ fn docker_argv_with_lifecycle(
     {
         argv.push("-e".into());
         argv.push("HOME=/tmp".into());
+    }
+    // The one signal this crate gives an image about the grant: a literal
+    // value (not a forwarded name, so it needs no entry in `config.env`),
+    // engine-agnostic by design — it says only "you have the underlying
+    // privilege", never "start Docker". `ci/docker-entrypoint.sh` is the one
+    // image that acts on it today; any other image is free to ignore it, or
+    // to bootstrap whichever container engine it wants when it sees it set.
+    if config.nested_containers {
+        argv.push("-e".into());
+        argv.push("FORGE_NESTED_CONTAINERS=1".into());
     }
     // `-e NAME` with no value forwards the host's value at run time, so
     // credentials stay in the caller's environment rather than the database —
@@ -597,6 +703,122 @@ mod tests {
         );
         assert_eq!(argv.last().unwrap(), CMD_PLACEHOLDER);
         assert_eq!(argv[argv.len() - 2], "agent:1");
+    }
+
+    /// Defeat run for `nested_containers` (`sandbox-docker-in-docker`): with
+    /// the field left at its default `false`, nothing about the argv changes
+    /// — no `--privileged`, no relaxed hardening, no grant signal forwarded.
+    /// The existing no-DinD guarantee is provably unchanged for anything
+    /// that does not opt in.
+    #[test]
+    fn nested_containers_defaults_to_false_and_changes_nothing() {
+        let argv = docker_argv(&config("agent:1"), Path::new("/tmp"), &[]).unwrap();
+        assert!(!argv.contains(&"--privileged".to_string()), "{:?}", argv);
+        assert!(argv.contains(&"--cap-drop=ALL".to_string()), "{:?}", argv);
+        assert!(
+            argv.contains(&"--security-opt=no-new-privileges".to_string()),
+            "{:?}",
+            argv
+        );
+        assert!(argv.contains(&"--user".to_string()), "{:?}", argv);
+        assert!(
+            !argv.contains(&"FORGE_NESTED_CONTAINERS=1".to_string()),
+            "{:?}",
+            argv
+        );
+        assert!(
+            !argv.iter().any(|a| a.contains("docker.sock")),
+            "{:?}",
+            argv
+        );
+    }
+
+    /// Opting in relaxes exactly the three hardening defaults the acceptance
+    /// criteria name (`--cap-drop=ALL`, `no-new-privileges`, non-root
+    /// `--user`), grants `--privileged` instead, and forwards the one signal
+    /// an image can act on — never a host socket mount, opted in or not.
+    #[test]
+    fn nested_containers_grants_privilege_and_relaxes_only_those_three_defaults() {
+        let cfg = SandboxConfig {
+            image: "ci:1".to_string(),
+            nested_containers: true,
+            ..SandboxConfig::default()
+        };
+        let argv = docker_argv(&cfg, Path::new("/tmp"), &[]).unwrap();
+        assert!(argv.contains(&"--privileged".to_string()), "{:?}", argv);
+        assert!(!argv.contains(&"--cap-drop=ALL".to_string()), "{:?}", argv);
+        assert!(
+            !argv.contains(&"--security-opt=no-new-privileges".to_string()),
+            "{:?}",
+            argv
+        );
+        assert!(!argv.contains(&"--user".to_string()), "{:?}", argv);
+        assert!(
+            argv.contains(&"FORGE_NESTED_CONTAINERS=1".to_string()),
+            "{:?}",
+            argv
+        );
+        // Every other default this opt-in does not name is untouched.
+        assert!(argv.contains(&"--network=none".to_string()), "{:?}", argv);
+        assert!(argv.contains(&"--cpus=2".to_string()), "{:?}", argv);
+        assert!(argv.contains(&"--memory=4g".to_string()), "{:?}", argv);
+        assert!(argv.contains(&"--pids-limit=512".to_string()), "{:?}", argv);
+        // The one guarantee that never moves, opted in or not.
+        assert!(
+            !argv.iter().any(|a| a.contains("docker.sock")),
+            "{:?}",
+            argv
+        );
+    }
+
+    /// An operator's own `--privileged` in `docker_args` already suppressed
+    /// `--cap-drop=ALL` before this field existed (the manual escape hatch
+    /// this field formalizes) — confirm that path still works with
+    /// `nested_containers` left at its default.
+    #[test]
+    fn manual_privileged_docker_arg_still_suppresses_cap_drop_without_the_field() {
+        let cfg = SandboxConfig {
+            image: "ci:1".to_string(),
+            docker_args: vec!["--privileged".to_string()],
+            ..SandboxConfig::default()
+        };
+        let argv = docker_argv(&cfg, Path::new("/tmp"), &[]).unwrap();
+        assert!(!argv.contains(&"--cap-drop=ALL".to_string()), "{:?}", argv);
+        // But nested_containers itself was never set, so the grant signal
+        // and the other two relaxations do not follow automatically from an
+        // operator's own docker_args alone.
+        assert!(
+            !argv.contains(&"FORGE_NESTED_CONTAINERS=1".to_string()),
+            "{:?}",
+            argv
+        );
+        assert!(
+            argv.contains(&"--security-opt=no-new-privileges".to_string()),
+            "{:?}",
+            argv
+        );
+        assert!(argv.contains(&"--user".to_string()), "{:?}", argv);
+    }
+
+    /// `sandbox_summary` must always name the grant when present — the
+    /// acceptance criterion that this be "visibly different in
+    /// show-feature/describe-style output."
+    #[test]
+    fn sandbox_summary_names_nested_containers_when_granted() {
+        let plain = config("agent:1");
+        assert!(
+            !sandbox_summary(&plain).contains("nested"),
+            "{}",
+            sandbox_summary(&plain)
+        );
+        let nested = SandboxConfig {
+            image: "agent:1".to_string(),
+            nested_containers: true,
+            ..SandboxConfig::default()
+        };
+        let summary = sandbox_summary(&nested);
+        assert!(summary.contains("nested containers"), "{}", summary);
+        assert!(summary.contains("GRANTED"), "{}", summary);
     }
 
     /// The one bind mount a CI job needs: its own throwaway worktree, nothing

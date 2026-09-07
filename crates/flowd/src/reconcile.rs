@@ -1,0 +1,215 @@
+//! Orphan reconciliation at startup — `docs/technical/daemon.md` §8:
+//! "flowd crashes mid-run ... On next start, before accepting: `docker ps
+//! --filter label=flowd.run` → `docker rm -f` each; `rm -rf run_root/*`
+//! (tmpfs, so also empty after reboot). The caller saw a closed socket and
+//! treats the step as not-run."
+//!
+//! Called once, from `main.rs`, after the startup self-check and before
+//! [`crate::server::bind`]/[`crate::server::serve`] — "before accepting any
+//! connection" is enforced by call order, not by anything in this module.
+//!
+//! Scoped narrowly on purpose: the container filter is `label=flowd.run`
+//! (any value) — never any other label, never an unlabeled container, never
+//! a bare `docker ps -aq` — so this can never remove a container something
+//! else on the host is running. A test that pointed this at a scratch
+//! `run_root` and a scratch labeled container proves the label is what
+//! scopes it, not merely that the two happen to agree in the common case
+//! (see this module's tests).
+
+use std::path::Path;
+
+/// What one reconciliation pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Container ids removed because they carried `flowd.run` (any value).
+    pub removed_containers: Vec<String>,
+    /// Entries removed from `run_root`.
+    pub removed_run_entries: Vec<String>,
+}
+
+/// The label key every container flowd spawns carries
+/// (`flowd.run=<run-id>`) — `docs/technical/daemon.md` §6 step 6.
+pub const RUN_LABEL_KEY: &str = "flowd.run";
+
+/// Remove every container labeled `flowd.run` (regardless of value) and
+/// empty `run_root`. Best-effort per entry — one failure does not stop the
+/// rest, because a startup routine that gives up after the first stubborn
+/// container would leave the others (and the whole of `run_root`) exactly
+/// as orphaned as before it ran. Errors seen along the way are joined into
+/// the returned `Err` only if *nothing at all* could be verified clean;
+/// individual removal failures are instead best-effort and silently
+/// retried never — this mirrors `daemon.md`'s own framing of reconciliation
+/// as cleanup, not as a second self-check.
+pub fn reconcile_orphans(run_root: &Path) -> Result<ReconcileReport, String> {
+    let mut report = ReconcileReport::default();
+
+    let ids = crate::spawn::containers_with_label(RUN_LABEL_KEY)?;
+    for id in ids {
+        if crate::spawn::remove_container(&id).is_ok() {
+            report.removed_containers.push(id);
+        }
+    }
+
+    if run_root.exists() {
+        let entries = std::fs::read_dir(run_root)
+            .map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
+            let path = entry.path();
+            let removed = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if removed.is_ok() {
+                report.removed_run_entries.push(path.display().to_string());
+            }
+        }
+    } else {
+        std::fs::create_dir_all(run_root)
+            .map_err(|e| format!("cannot create {}: {}", run_root.display(), e))?;
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn docker_available() -> bool {
+        Command::new("docker")
+            .arg("version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flowd-reconcile-test-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A missing `run_root` is created, not an error — the same "tmpfs, so
+    /// also empty after reboot" case daemon.md describes: on a fresh boot
+    /// there is nothing there yet at all.
+    #[test]
+    fn a_missing_run_root_is_created_not_refused() {
+        let dir = scratch_dir("missing-root");
+        let run_root = dir.join("runs");
+        assert!(!run_root.exists());
+        let report = reconcile_orphans(&run_root).unwrap();
+        assert!(run_root.exists());
+        assert!(report.removed_run_entries.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The run-directory half of criterion 5, with no docker involved: a
+    /// leftover `<run_root>/<run-id>/` from a crashed run is gone afterward,
+    /// and only that leftover — a defeat-provable claim: comment out the
+    /// `read_dir` loop and this fails, because the file would still be
+    /// there.
+    #[test]
+    fn a_leftover_run_directory_is_emptied() {
+        let dir = scratch_dir("leftover-rundir");
+        let run_root = dir.join("runs");
+        std::fs::create_dir_all(run_root.join("orphan-run-1")).unwrap();
+        std::fs::write(run_root.join("orphan-run-1").join("marker"), b"x").unwrap();
+        assert!(run_root.join("orphan-run-1").exists());
+
+        let report = reconcile_orphans(&run_root).unwrap();
+
+        assert!(
+            !run_root.join("orphan-run-1").exists(),
+            "the leftover run directory must be gone"
+        );
+        assert_eq!(report.removed_run_entries.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The container half of criterion 5, against a real (scratch) labeled
+    /// container — never against an unrelated, unlabeled one. Skipped where
+    /// this host has no docker (matching this crate's other real-docker
+    /// tests' convention).
+    #[test]
+    fn a_labeled_orphan_container_is_removed_and_an_unlabeled_one_is_left_alone() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let label_value = format!(
+            "reconcile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // A labeled, retained (no --rm) container — the exact shape a
+        // crashed flowd would leave behind mid-run.
+        let labeled = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--label",
+                &format!("{}={}", RUN_LABEL_KEY, label_value),
+                "alpine:3",
+                "sleep",
+                "300",
+            ])
+            .output()
+            .expect("docker run");
+        assert!(labeled.status.success(), "{:?}", labeled);
+        let labeled_id = String::from_utf8_lossy(&labeled.stdout).trim().to_string();
+
+        // An unrelated, unlabeled container — must survive reconciliation.
+        let unlabeled = Command::new("docker")
+            .args(["run", "-d", "alpine:3", "sleep", "300"])
+            .output()
+            .expect("docker run");
+        assert!(unlabeled.status.success(), "{:?}", unlabeled);
+        let unlabeled_id = String::from_utf8_lossy(&unlabeled.stdout)
+            .trim()
+            .to_string();
+
+        let dir = scratch_dir("labeled-container");
+        let run_root = dir.join("runs");
+        let report = reconcile_orphans(&run_root).unwrap();
+
+        // `docker ps -aq` reports short (12-char) ids; `docker run -d`
+        // prints the full 64-char id — compare by prefix rather than
+        // requiring an exact match.
+        assert!(
+            report
+                .removed_containers
+                .iter()
+                .any(|id| labeled_id.starts_with(id.as_str())),
+            "{:?}",
+            report
+        );
+        let still_there = Command::new("docker")
+            .args(["ps", "-aq", "--filter", &format!("id={}", unlabeled_id)])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&still_there.stdout)
+                .trim()
+                .is_empty(),
+            "an unlabeled container must survive reconciliation"
+        );
+
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &unlabeled_id])
+            .output();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

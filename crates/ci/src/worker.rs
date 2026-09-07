@@ -72,11 +72,12 @@ pub struct WorkerRequest<'a> {
     pub peers: &'a [Peer],
     /// This node's own `runs-on:` labels (`config.node.labels`).
     pub labels: &'a [String],
-    /// The operator's capability grants for this node
-    /// (`config.capability_grants`) — see `forge_core::container_capability`.
-    /// A queued job's step declaring `capabilities:` is checked against this,
-    /// the same way `ci-exec`'s own CLI arm checks it, before the job is run.
-    pub capability_grants: &'a [forge_core::CapabilityGrant],
+    /// Where this node's flowd listens (`config.flowd_socket`) — a queued
+    /// job's step declaring `capabilities:` is resolved against flowd's own
+    /// grants, the same way `ci-exec`'s own CLI arm resolves it, before the
+    /// job is run. Replaces the pre-`flowd-switch-run-executor`
+    /// `capability_grants` field (`docs/technical/daemon.md` §10).
+    pub flowd_socket: &'a std::path::Path,
     /// Where this node keeps persistent step caches — see
     /// `forge_core::cache`'s module doc and `crate::exec::CiExec::cache_root`,
     /// which this is passed straight through to.
@@ -298,7 +299,10 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             workflow_hash: &job.workflow_hash,
             step: &job.step,
             image: job.image.as_deref(),
-            capability_grants: req.capability_grants,
+            flowd_socket: req.flowd_socket,
+            // Not threaded through `WorkerRequest`/the fleet job queue in
+            // this feature — see this feature's final report.
+            project: "",
             cache_root: req.cache_root,
             log_root: req.log_root,
             work_root: req.work_root,
@@ -455,6 +459,13 @@ mod tests {
         slot_dir.parent().unwrap_or(Path::new("/tmp")).to_path_buf()
     }
 
+    /// A real, in-process flowd for this module's own tests — see
+    /// `crate::test_flowd`'s doc comment. None of these tests declare
+    /// `capabilities:` on a step, so no grants are needed.
+    fn test_flowd_socket() -> PathBuf {
+        crate::test_flowd::start_with_no_grants()
+    }
+
     /// A single node, alone: enqueue a job with itself as its only peer (so
     /// the invariant is satisfied trivially) and confirm one `run_once` claims
     /// it, runs it, and records a result.
@@ -490,7 +501,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &work_root.join("cache"),
             slots: 1,
             slot_dir: &slot_dir,
@@ -539,7 +550,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &work_root.join("cache"),
             slots: 1,
             slot_dir: &slot_dir,
@@ -590,7 +601,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[], // no gpu label
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &work_root.join("cache"),
             slots: 1,
             slot_dir: &slot_dir,
@@ -647,7 +658,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &work_root.join("cache"),
             slots: 1,
             slot_dir: &slot_dir,
@@ -718,7 +729,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &work_root.join("cache"),
             slots: 4,
             slot_dir: &slot_dir,
@@ -790,7 +801,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &full_work.join("cache"),
             slots: 4,
             slot_dir: &full_slots,
@@ -820,7 +831,7 @@ mod tests {
             repo: &repo,
             peers: &peers,
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &open_work.join("cache"),
             slots: 4,
             slot_dir: &open_slots,
@@ -881,7 +892,7 @@ mod tests {
             repo: &repo,
             peers: &[],
             labels: &[],
-            capability_grants: &[],
+            flowd_socket: &test_flowd_socket(),
             cache_root: &work_root.join("cache"),
             slots: 4,
             slot_dir: &slot_dir,

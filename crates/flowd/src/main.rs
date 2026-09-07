@@ -1,0 +1,227 @@
+//! `flowd` — the per-node daemon (`docs/technical/daemon.md`).
+//! `flowd-bound-scaffold` built the self-check and the socket skeleton.
+//! `flowd-switch-run-executor` (this feature) is what makes it actually
+//! spawn containers for `run_step`, reconcile orphaned state at startup
+//! (§8) before accepting any connection, and write the run ledger (§7.3).
+
+use forge_flowd::config::load_flowd_config;
+use forge_flowd::selfcheck::{real_paths, self_check};
+use forge_flowd::server::{self, ServerRoots};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
+
+fn main() -> ExitCode {
+    let config_path = parse_config_path(std::env::args().skip(1));
+
+    // policy.yaml is config.yaml's sibling — see
+    // `forge_flowd::selfcheck`'s doc comment on why this is derived rather
+    // than a second hardcoded constant.
+    let policy_path = config_path
+        .parent()
+        .map(|dir| dir.join("policy.yaml"))
+        .unwrap_or_else(|| PathBuf::from("/etc/flowd/policy.yaml"));
+
+    // The self-check's path table needs cache_root/log_root, which live in
+    // config.yaml — so config.yaml must parse before the table can even be
+    // built. `self_check` (called below) re-parses it as part of its own
+    // "config parses" check; this first parse exists only to read those two
+    // fields, and a parse failure here is reported the same way a parse
+    // failure inside `self_check` would be.
+    let config = match load_flowd_config(&config_path) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
+    // on every start, owned by the unit's `Group=flowd` — not the
+    // `flowd-clients` group §3 lists, since `RuntimeDirectory=` has no
+    // separate group knob (`man systemd.exec`). flowd corrects it itself,
+    // before the self-check reads it, so a fresh boot does not spuriously
+    // refuse to start over ownership only flowd itself (a member of both
+    // groups once `scripts/install-flowd.sh` has run) can fix. Best effort:
+    // if it fails, the self-check below reports the real, current state —
+    // including this one still being wrong — by name.
+    let run_dir = config
+        .run_root
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/run/flowd"));
+    forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
+
+    let entries = match real_paths(
+        &config_path,
+        &config.cache_root,
+        &config.run_root,
+        &config.log_root,
+    ) {
+        Ok(entries) => entries,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(failure) = self_check(&config_path, &policy_path, &entries) {
+        eprintln!("flowd: refusing to start: {failure}");
+        return ExitCode::FAILURE;
+    }
+
+    // §3's self-check table defers "docker answers --version" to this
+    // feature (`flowd-bound-scaffold`'s own doc comment on
+    // `crate::selfcheck`: "none of those mechanisms ... exist in this
+    // feature"). It exists now: a run step's confinement is unreachable
+    // without docker, and §8's crash-recovery reconciliation below needs it
+    // too, so this is checked before either.
+    if !forge_sandbox::docker_available() {
+        eprintln!(
+            "flowd: refusing to start: `docker version` did not succeed. flowd's uid must be \
+             able to reach the docker socket (see scripts/install-flowd.sh's SupplementaryGroups \
+             docker setting) before it can serve run_step requests."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // §3 / `flowd-network-egress`: "the egress network named in config
+    // exists if any `network_grants` entry exists." Checked here, after
+    // `docker_available` (a `docker network inspect` needs docker to answer
+    // at all) and before anything else touches docker — a node that grants
+    // no network access at all never applies `egress_network` to anything,
+    // so this is skipped entirely when `network_grants` is empty
+    // (`selfcheck::check_egress_network`'s own doc comment).
+    if let Err(failure) = forge_flowd::selfcheck::check_egress_network(
+        config.network_grants.len(),
+        &config.egress_network,
+        forge_flowd::spawn::network_exists,
+    ) {
+        eprintln!("flowd: refusing to start: {failure}");
+        return ExitCode::FAILURE;
+    }
+
+    // §8: "flowd crashes mid-run. On next start, before accepting: docker ps
+    // --filter label=flowd.run → docker rm -f each; rm -rf run_root/*." Done
+    // here, after the self-check and the docker check, and strictly before
+    // `server::bind`/`serve` — no connection is ever accepted before this
+    // returns.
+    match forge_flowd::reconcile::reconcile_orphans(&config.run_root) {
+        Ok(report) => {
+            if !report.removed_containers.is_empty() || !report.removed_run_entries.is_empty() {
+                eprintln!(
+                    "flowd: reconciled {} orphaned container(s) and {} leftover run \
+                     director{}y from a previous run",
+                    report.removed_containers.len(),
+                    report.removed_run_entries.len(),
+                    if report.removed_run_entries.len() == 1 {
+                        ""
+                    } else {
+                        "ies"
+                    }
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("flowd: refusing to start: could not reconcile orphaned state: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let listener = match server::bind(&config.socket) {
+        Ok(listener) => listener,
+        Err(server::BindError::LostRace) => {
+            // `flowd-lazy-spawn`, `docs/technical/lazy-spawn.md` §4: another
+            // flowd already won the bind() race for this socket path. This
+            // is not a failure — "make sure something is listening" is
+            // already true — so the loser exits cleanly.
+            eprintln!(
+                "flowd: another flowd is already listening on {} — exiting",
+                config.socket.display()
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(server::BindError::Io(e)) => {
+            eprintln!(
+                "flowd: refusing to start: could not bind {}: {e}",
+                config.socket.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!("flowd: listening on {}", config.socket.display());
+    let roots = ServerRoots {
+        run_root: config.run_root.clone(),
+        cache_root: config.cache_root.clone(),
+        log_root: config.log_root.clone(),
+    };
+    let idle_timeout = std::time::Duration::from_secs(config.idle_timeout_secs);
+    let socket_path = config.socket.clone();
+    // §5.2's "re-read from disk on every request" — applied to
+    // `capability_grants`/`network_grants`/`egress_network` here too, so a
+    // live grant edit (or a renamed egress network) takes effect on the
+    // next connection without a restart.
+    server::serve(listener, &socket_path, idle_timeout, &roots, move || {
+        load_flowd_config(&config_path)
+            .map(|c| server::NodeGrants {
+                capability_grants: c.capability_grants,
+                network_grants: c.network_grants,
+                egress_network: c.egress_network,
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
+                server::NodeGrants::default()
+            })
+    });
+}
+
+/// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other
+/// flags — a socket-path override belongs to config.yaml, not the CLI
+/// (criterion 2's "configuration, not a constant" applies to flowd's own
+/// side too).
+fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            if let Some(path) = args.next() {
+                return PathBuf::from(path);
+            }
+        } else if let Some(path) = arg.strip_prefix("--config=") {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from(DEFAULT_CONFIG_PATH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_the_standard_config_path() {
+        let path = parse_config_path(std::iter::empty());
+        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG_PATH));
+    }
+
+    #[test]
+    fn accepts_space_separated_config_flag() {
+        let path = parse_config_path(
+            vec![
+                "--config".to_string(),
+                "/scratch/etc/flowd/config.yaml".to_string(),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
+    }
+
+    #[test]
+    fn accepts_equals_form_config_flag() {
+        let path = parse_config_path(
+            vec!["--config=/scratch/etc/flowd/config.yaml".to_string()].into_iter(),
+        );
+        assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
+    }
+}

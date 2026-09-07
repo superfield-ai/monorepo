@@ -3,6 +3,82 @@
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
+    /// For every `CapabilityGrant::Network` in `capability_grants`, a
+    /// matching `NetworkGrant` at the same step scope — see
+    /// `crates/ci/src/test_flowd.rs`'s identical helper one layer down for
+    /// why: `flowd-network-egress` made a bare `network` capability grant
+    /// insufficient on its own, and every real-network test in this file
+    /// predates that feature and already expects a granted step to reach
+    /// the real network. `proxy: ""` deliberately — see that same helper's
+    /// doc comment: an empty `HTTP_PROXY`/`HTTPS_PROXY` is treated as "no
+    /// proxy" by every proxy-aware tool this repository's tests exercise,
+    /// where a plausible-but-unreachable placeholder address is not (it
+    /// broke a `dockerd` registry pull the first time this used one).
+    fn network_grants_mirroring(
+        capability_grants: &[forge_flowd::capability::CapabilityGrant],
+    ) -> Vec<forge_flowd::network::NetworkGrant> {
+        capability_grants
+            .iter()
+            .filter(|g| {
+                matches!(g.capability, forge_flowd::capability::ContainerCapability::Network)
+            })
+            .map(|g| forge_flowd::network::NetworkGrant {
+                step: g.step.clone(),
+                proxy: String::new(),
+                allow: vec![],
+            })
+            .collect()
+    }
+
+    /// A real, in-process flowd on a scratch socket, for this file's own
+    /// capability/cache end-to-end tests — see `crates/ci/src/test_flowd.rs`
+    /// for the identical pattern one layer down. `egress_network: "bridge"`
+    /// for the same reason that fixture uses it: these tests want a granted
+    /// step to reach the real internet, not an operator-provisioned
+    /// egress-only network this test host was never asked to create.
+    fn test_flowd(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-workflow-test-flowd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("flowd.sock");
+        let listener = forge_flowd::server::bind(&socket_path).unwrap();
+        let roots = forge_flowd::server::ServerRoots {
+            run_root: dir.join("run"),
+            cache_root: dir.join("cache"),
+            log_root: dir.join("log"),
+        };
+        let socket_path_for_serve = socket_path.clone();
+        let network_grants = network_grants_mirroring(&grants);
+        let node_grants = forge_flowd::server::NodeGrants {
+            capability_grants: grants,
+            network_grants,
+            egress_network: "bridge".to_string(),
+        };
+        std::thread::spawn(move || {
+            // `Duration::ZERO` disables `flowd-lazy-spawn`'s idle self-exit
+            // (`crate::server::serve`'s own doc comment) — this test double
+            // must keep serving for the whole test binary's lifetime.
+            forge_flowd::server::serve(
+                listener,
+                &socket_path_for_serve,
+                std::time::Duration::ZERO,
+                &roots,
+                move || node_grants.clone(),
+            );
+        });
+        socket_path
+    }
+
+    fn test_flowd_no_grants() -> PathBuf {
+        test_flowd(Vec::new())
+    }
+
     /// These tests drive git through the *process* working directory, which is
     /// global state, so they must not run concurrently with each other.
     static CWD: Mutex<()> = Mutex::new(());
@@ -109,6 +185,10 @@
     /// mocked one.
     const TEST_CI_IMAGE: &str = "alpine:3";
 
+    /// Every caller runs confined (`sandbox_image` above), so this needs
+    /// somewhere real to send the run_step request — a scratch flowd with no
+    /// grants at all, exactly what an operator who has configured nothing
+    /// gets.
     fn set_ci_command(db: &mut Database, command: &str) {
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
@@ -119,23 +199,56 @@
                 value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
+            },
+            ..Default::default()
+        });
+    }
+
+    /// [`set_ci_command`], but with an explicit `image` (e.g. a `dockerfile:`
+    /// spec) in place of the plain [`TEST_CI_IMAGE`] reference — for tests
+    /// that need `run_ci` to actually build a Dockerfile rather than pull an
+    /// already-built one. `flowd-switch-run-executor` routes the confined
+    /// `ci.command` run itself through flowd (`RunExecutor::run_full_env_with_grants`),
+    /// so this also points `flowd_socket` at a real, no-grants, in-process
+    /// flowd (see [`test_flowd_no_grants`]) — a `dockerfile:` image build
+    /// still happens locally (`forge_sandbox::resolve_image_in`, unaffected
+    /// by that switch), but the run itself now needs something listening on
+    /// the other end.
+    fn set_ci_command_with_image(db: &mut Database, command: &str, image: &str) {
+        db.set_config(forge_core::config::Config {
+            ci_command: forge_core::config::Resolved {
+                value: command.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            sandbox_image: forge_core::config::Resolved {
+                value: image.to_string(),
+                layer: forge_core::config::Layer::Project,
+            },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
+            },
             ..Default::default()
         });
     }
 
     /// [`set_ci_command`], plus the two-file split `ci-command-network-grant`
     /// adds: `capabilities` is the project layer's `ci.capabilities` (what
-    /// the desugared `ci.command` step requests) and `grants` is the
-    /// operator's node-local `capability_grants` (what this node actually
-    /// grants it). A real repository carries these in `.forgectl.yaml` and
-    /// `~/.config/forgectl/config.yaml` respectively; `Config` is the
-    /// already-resolved view `run_ci` reads regardless of which file a
-    /// value came from, so a test can set both at once here.
+    /// the desugared `ci.command` step requests) and `flowd_socket` names a
+    /// real flowd (see [`test_flowd`]) holding this node's own
+    /// `capability_grants` — the operator's node-local grant, moved off
+    /// forgectl's own config entirely by `flowd-switch-run-executor`
+    /// (`docs/technical/daemon.md` §10). `Config` is the already-resolved
+    /// view `run_ci` reads regardless of which layer a value came from, so a
+    /// test can set both at once here.
     fn set_ci_command_with_capabilities(
         db: &mut Database,
         command: &str,
         capabilities: &[&str],
-        grants: Vec<forge_core::CapabilityGrant>,
+        flowd_socket: &Path,
     ) {
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
@@ -150,8 +263,8 @@
                 value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
-            capability_grants: forge_core::config::Resolved {
-                value: grants,
+            flowd_socket: forge_core::config::Resolved {
+                value: flowd_socket.to_path_buf(),
                 layer: forge_core::config::Layer::Global,
             },
             ..Default::default()
@@ -172,7 +285,7 @@
         db: &mut Database,
         command: &str,
         capabilities: &[&str],
-        grants: Vec<forge_core::CapabilityGrant>,
+        flowd_socket: &Path,
         cache: Vec<forge_core::CacheMount>,
     ) {
         db.set_config(forge_core::config::Config {
@@ -192,8 +305,8 @@
                 value: TEST_CI_IMAGE.to_string(),
                 layer: forge_core::config::Layer::Project,
             },
-            capability_grants: forge_core::config::Resolved {
-                value: grants,
+            flowd_socket: forge_core::config::Resolved {
+                value: flowd_socket.to_path_buf(),
                 layer: forge_core::config::Layer::Global,
             },
             ..Default::default()
@@ -265,12 +378,74 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// Regression for `run-ci-dockerfile-cwd-resolution`: `run_ci` used to
+    /// resolve a `dockerfile:` image spec via `forge_sandbox::resolve_image`
+    /// *before* branching on where the feature's branch actually lives, so
+    /// the Dockerfile was read relative to the *calling process's* CWD —
+    /// commonly the main checkout, the documented, normal place to invoke
+    /// `run-ci` from — rather than the feature's own worktree, even though
+    /// `ci_command` itself correctly runs inside that worktree. A feature
+    /// that edits `ci/Dockerfile` on its own branch therefore got silently
+    /// built from whatever `ci/Dockerfile` main happened to have, not its
+    /// own — exactly the false-positive `sandbox-docker-in-docker` hit.
+    ///
+    /// main and `feature/x` each carry a *different* `ci/Dockerfile` at the
+    /// same path — main's builds a plain image, feature/x's additionally
+    /// bakes `/feature-marker.txt` into it — and `ci_command` checks for
+    /// that marker. `run_ci` is invoked with the process CWD set to `repo`
+    /// (main), never `../wt-x`, so this fails against the pre-fix code
+    /// (image built from main's Dockerfile, no marker, `ci=FAIL`) and
+    /// passes against the fix (image built from feature/x's Dockerfile via
+    /// the worktree, marker present, `ci=PASS`) — proving image resolution
+    /// and command execution agree on which directory's content they use.
+    #[test]
+    fn run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd() {
+        if skip_without_docker() {
+            return;
+        }
+        let _guard = lock_cwd();
+        let repo = repo_with_worktree("forge-workflow-ci-dockerfile-cwd-test");
+        let previous = std::env::current_dir().unwrap();
+
+        // main's ci/Dockerfile: builds, but never bakes the marker in.
+        sh(
+            &repo,
+            "mkdir -p ci && printf 'FROM alpine:3\\n' > ci/Dockerfile && \
+             git add -A && git commit -qm 'main dockerfile'",
+        );
+        // feature/x's ci/Dockerfile, committed only in the worktree: same
+        // path, different content — the marker `ci_command` looks for.
+        sh(
+            &repo.join("../wt-x"),
+            "mkdir -p ci && printf 'FROM alpine:3\\nRUN touch /feature-marker.txt\\n' \
+             > ci/Dockerfile && git add -A && git commit -qm 'feature dockerfile'",
+        );
+
+        std::env::set_current_dir(&repo).unwrap();
+        let mut db = Database::new();
+        db.add_feature(feature("x", "feature/x"));
+        set_ci_command_with_image(&mut db, "test -f /feature-marker.txt", "dockerfile:ci/Dockerfile");
+
+        let msg = run_ci(&mut db, "x").unwrap();
+        std::env::set_current_dir(&previous).unwrap();
+
+        assert!(
+            msg.contains("ci=PASS"),
+            "CI should have built the image from feature/x's own worktree \
+             Dockerfile (which bakes in /feature-marker.txt), not main's — got: {}",
+            msg
+        );
+        assert!(db.features["x"].ci_checks_green);
+
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     /// `ci-command-network-grant`'s whole reason to exist, proven against the
     /// real path `forgectl run-ci`/`sync-all` actually take for a plain
     /// `ci.command` — not the synthetic `FlowStep` `forge_ci::exec`'s own
     /// tests build by hand for `ci.workflow`/`ci-exec`. Same host
     /// (`index.crates.io`), same real confined Docker container, same
-    /// `container_capability::resolve` machinery
+    /// flowd's own capability-resolution machinery
     /// `flow-ci-container-capabilities` built — but reached this time from
     /// `run_ci` through `ci.command`, which is the gap this feature closes:
     /// before this feature `ci_command_step` hardcoded `capabilities:
@@ -306,7 +481,12 @@
         // Declared but not granted: refused before anything runs.
         let mut db_refused = Database::new();
         db_refused.add_feature(feature("x", "feature/x"));
-        set_ci_command_with_capabilities(&mut db_refused, probe, &["network"], Vec::new());
+        set_ci_command_with_capabilities(
+            &mut db_refused,
+            probe,
+            &["network"],
+            &test_flowd_no_grants(),
+        );
         let refused_msg = run_ci(&mut db_refused, "x").unwrap();
 
         // Undeclared entirely: exactly today's behaviour. The confined
@@ -323,11 +503,11 @@
         // succeeds inside the real confined container.
         let mut db_granted = Database::new();
         db_granted.add_feature(feature("x", "feature/x"));
-        let grants = vec![forge_core::CapabilityGrant {
-            capability: "network".to_string(),
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
-        }];
-        set_ci_command_with_capabilities(&mut db_granted, probe, &["network"], grants);
+        }]);
+        set_ci_command_with_capabilities(&mut db_granted, probe, &["network"], &granted_socket);
         let granted_msg = run_ci(&mut db_granted, "x").unwrap();
         let granted_green = db_granted.features["x"].ci_checks_green;
 
@@ -405,15 +585,15 @@
 
         let mut db_populate = Database::new();
         db_populate.add_feature(feature("x", "feature/x"));
-        let grants = vec![forge_core::CapabilityGrant {
-            capability: "network".to_string(),
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
-        }];
+        }]);
         set_ci_command_with_cache(
             &mut db_populate,
             "wget -q -O /cache/config.json --timeout=5 https://index.crates.io/config.json",
             &["network"],
-            grants,
+            &granted_socket,
             cache.clone(),
         );
         let populate_msg = run_ci(&mut db_populate, "x").unwrap();
@@ -424,7 +604,7 @@
             &mut db_read,
             "test -s /cache/config.json",
             &[],
-            Vec::new(),
+            &test_flowd_no_grants(),
             cache,
         );
         let read_msg = run_ci(&mut db_read, "x").unwrap();
@@ -883,6 +1063,10 @@
                 value: vec!["-v".to_string(), format!("{}:/cache", cache.display())],
                 layer: forge_core::config::Layer::Project,
             },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
+            },
             ..Default::default()
         });
 
@@ -944,6 +1128,10 @@
                 value: 3,
                 layer: forge_core::config::Layer::Global,
             },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
+            },
             // A prune refuses to run against a database with no plan behind
             // it, because such a database sees no gate verdicts and would find
             // every partition unreferenced. A real `forgectl` always has one.
@@ -1003,6 +1191,10 @@
             // happens to be standing in.
             state_dir: forge_core::config::Resolved {
                 value: state.clone(),
+                layer: forge_core::config::Layer::Global,
+            },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
                 layer: forge_core::config::Layer::Global,
             },
             ..Default::default()
@@ -1182,6 +1374,10 @@
             },
             state_dir: forge_core::config::Resolved {
                 value: state.clone(),
+                layer: forge_core::config::Layer::Global,
+            },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
                 layer: forge_core::config::Layer::Global,
             },
             ..Default::default()
@@ -1497,6 +1693,10 @@
                 value: vec!["ci".to_string()],
                 layer: forge_core::config::Layer::Project,
             },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
+            },
             store_path: Some(store.clone()),
             ..Default::default()
         });
@@ -1594,6 +1794,10 @@
         .expect("resolving a validated project config must not fail");
         config.store_path = Some(store.clone());
 
+        config.flowd_socket = forge_core::config::Resolved {
+            value: test_flowd_no_grants(),
+            layer: forge_core::config::Layer::Global,
+        };
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
         db.set_config(config);
@@ -1647,6 +1851,10 @@
             ci_require_test_evidence: forge_core::config::Resolved {
                 value: true,
                 layer: forge_core::config::Layer::Project,
+            },
+            flowd_socket: forge_core::config::Resolved {
+                value: test_flowd_no_grants(),
+                layer: forge_core::config::Layer::Global,
             },
             ..Default::default()
         });

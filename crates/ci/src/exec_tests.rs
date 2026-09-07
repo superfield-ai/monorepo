@@ -7,6 +7,58 @@
 use super::*;
 use forge_core::FlowExpect;
 
+    /// A real, in-process flowd for this module's own tests — see
+    /// `crate::test_flowd`'s doc comment.
+    fn test_flowd(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
+        crate::test_flowd::start(grants)
+    }
+
+    fn test_flowd_no_grants() -> PathBuf {
+        crate::test_flowd::start_with_no_grants()
+    }
+
+    /// `flowd-lazy-spawn`: `crate::lazy_spawn::ensure_flowd_reachable` now
+    /// runs before every `bound::run_step`/`refuse_if_unreachable` call this
+    /// crate makes, including from tests that build a deliberately
+    /// unreachable socket path on purpose (below). Without this guard, such
+    /// a test would resolve and spawn whatever real `flowd` this host has
+    /// installed off `$PATH` (or a `$FLOWD_BIN` left over from another
+    /// test/session) as a side effect of running a unit test — harmless on
+    /// a host where that binary's self-check happens to fail fast for an
+    /// unrelated reason (as it does on the host this feature was developed
+    /// on: `/etc/flowd/config.yaml` is unreadable to this uid), but not a
+    /// property any test here should depend on. Mirrors
+    /// `crates/ci/tests/lazy_spawn.rs`'s own `blank_flowd_bin_and_path`.
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn blank_flowd_bin_and_path() -> Self {
+            let vars: &[(&str, Option<&str>)] = &[("FLOWD_BIN", None), ("PATH", Some("/usr/bin:/bin"))];
+            let mut saved = Vec::new();
+            for (key, value) in vars {
+                saved.push((*key, std::env::var_os(key)));
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            EnvGuard { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "forge-ci-exec-{}-{}-{:?}",
@@ -82,9 +134,7 @@ use forge_core::FlowExpect;
             ..SandboxConfig::default()
         };
         assert_eq!(
-            sandbox_for_step(&step, Some(&configured), &Granted::default())
-                .unwrap()
-                .image,
+            sandbox_for_step(&step, Some(&configured)).unwrap().image,
             "step-image:1"
         );
     }
@@ -98,7 +148,16 @@ use forge_core::FlowExpect;
         let mut step = run_step("fetch", &["true"]);
         step.container = Some("alpine:3".to_string());
         step.capabilities = vec!["network".to_string()];
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[], None);
+        let socket = test_flowd_no_grants();
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            None,
+            None,
+            &[],
+            &socket,
+            None,
+            &RunLedgerContext::default(),
+        );
         assert!(!output.success);
         assert!(output.stderr.contains("network"), "{}", output.stderr);
         assert!(
@@ -109,6 +168,31 @@ use forge_core::FlowExpect;
         assert!(output.exit_code.is_none(), "nothing was ever spawned");
     }
 
+    /// Criterion 12, at the `RunExecutor` layer rather than `bound.rs`'s own
+    /// unit tests: a confined step whose flowd socket nothing is listening on
+    /// is refused with the fixed daemon.md §4 message, not silently run
+    /// unconfined and not a panic.
+    #[test]
+    fn a_confined_step_is_refused_by_name_when_flowd_is_unreachable() {
+        let _env = EnvGuard::blank_flowd_bin_and_path();
+        let mut step = run_step("fetch", &["true"]);
+        step.container = Some("alpine:3".to_string());
+        let socket = crate::test_flowd::unreachable_socket();
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            None,
+            None,
+            &[],
+            &socket,
+            None,
+            &RunLedgerContext::default(),
+        );
+        assert!(!output.success);
+        assert!(output.stderr.contains(&socket.display().to_string()), "{}", output.stderr);
+        assert!(output.stderr.contains("systemctl status flowd"), "{}", output.stderr);
+        assert!(output.exit_code.is_none(), "nothing was ever spawned");
+    }
+
     /// A capability declared on a step with no container to run it in — no
     /// `container:` and no CI image passed in — has nothing for the grant to
     /// apply to, so it is refused rather than silently running unconfined.
@@ -116,11 +200,18 @@ use forge_core::FlowExpect;
     fn a_declared_capability_with_no_container_at_all_is_refused() {
         let mut step = run_step("fetch", &["true"]);
         step.capabilities = vec!["network".to_string()];
-        let grants = vec![CapabilityGrant {
-            capability: "network".to_string(),
-            step: String::new(),
-        }];
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &grants, None);
+        // This refusal is answerable locally, with no I/O — it never reaches
+        // flowd at all (see `run_full_env_with_grants`'s doc comment), so an
+        // unconfigured socket must not change the answer.
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            None,
+            None,
+            &[],
+            Path::new("/nonexistent/unused-for-this-refusal/flowd.sock"),
+            None,
+            &RunLedgerContext::default(),
+        );
         assert!(!output.success);
         assert!(output.stderr.contains("container"), "{}", output.stderr);
     }
@@ -133,7 +224,15 @@ use forge_core::FlowExpect;
     fn a_step_with_no_declared_capabilities_is_unaffected_by_empty_grants() {
         let step = run_step("plain", &["true"]);
         assert!(step.capabilities.is_empty());
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[], None);
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            None,
+            None,
+            &[],
+            Path::new("/nonexistent/unused-unconfined/flowd.sock"),
+            None,
+            &RunLedgerContext::default(),
+        );
         assert!(output.success, "{}", output.stderr);
     }
 
@@ -496,7 +595,7 @@ use forge_core::FlowExpect;
 
     /// The gap this feature closes: `ci.capabilities` (`CiSection::capabilities`)
     /// reaches the desugared step's own `capabilities`, the same field
-    /// `container_capability::resolve`/`run_full_env_with_grants` already
+    /// flowd's own capability resolution/`run_full_env_with_grants` already
     /// check for a `ci.workflow` step — so an operator's `network` grant can
     /// reach a plain `ci.command`, not only a named `CiStep`.
     #[test]
@@ -552,6 +651,11 @@ use forge_core::FlowExpect;
 
     // --- the stateless executor ---
 
+    /// `ci_exec`'s tests always pass `image: Some(TEST_IMAGE)`, so every one
+    /// of them is a confined run and — since `flowd-switch-run-executor` —
+    /// needs a real flowd on the other end of the socket. Callers with no
+    /// capability requests at all just want *something* listening; a scratch
+    /// flowd with no grants configured is exactly `request`'s socket.
     fn request<'a>(
         repo: &'a Repo,
         sha: &'a str,
@@ -559,7 +663,7 @@ use forge_core::FlowExpect;
         roots: &'a Roots,
         slots: usize,
     ) -> CiExec<'a> {
-        request_with_grants(repo, sha, step, roots, slots, &[])
+        request_at(repo, sha, step, roots, slots, &roots.flowd_socket)
     }
 
     fn request_with_grants<'a>(
@@ -568,7 +672,18 @@ use forge_core::FlowExpect;
         step: &'a FlowStep,
         roots: &'a Roots,
         slots: usize,
-        capability_grants: &'a [CapabilityGrant],
+        flowd_socket: &'a Path,
+    ) -> CiExec<'a> {
+        request_at(repo, sha, step, roots, slots, flowd_socket)
+    }
+
+    fn request_at<'a>(
+        repo: &'a Repo,
+        sha: &'a str,
+        step: &'a FlowStep,
+        roots: &'a Roots,
+        slots: usize,
+        flowd_socket: &'a Path,
     ) -> CiExec<'a> {
         CiExec {
             repo: &repo.dir,
@@ -577,7 +692,8 @@ use forge_core::FlowExpect;
             workflow_hash: "test-hash",
             step,
             image: Some(TEST_IMAGE),
-            capability_grants,
+            flowd_socket,
+            project: "test-project",
             cache_root: &roots.cache,
             log_root: &roots.log,
             work_root: &roots.work,
@@ -603,6 +719,9 @@ use forge_core::FlowExpect;
         work: PathBuf,
         slot: PathBuf,
         cache: PathBuf,
+        /// A real, in-process flowd with no capability grants — every
+        /// `request()` (no explicit grants) call in this file uses it.
+        flowd_socket: PathBuf,
     }
 
     fn roots(repo: &Repo) -> Roots {
@@ -612,6 +731,7 @@ use forge_core::FlowExpect;
             work: base.join("work"),
             slot: base.join("slots"),
             cache: base.join("cache"),
+            flowd_socket: test_flowd_no_grants(),
         }
     }
 
@@ -664,8 +784,18 @@ use forge_core::FlowExpect;
         assert!(text.contains("\"kind\":\"ci_cost\""), "{}", text);
         assert!(text.contains("\"workflow\":\"ci\""), "{}", text);
         assert!(text.contains("\"workflow_hash\":\"test-hash\""), "{}", text);
-        assert!(report.cost.cpu_time_usec.is_some(), "{:?}", report.cost);
-        assert!(report.cost.peak_memory_bytes.is_some(), "{:?}", report.cost);
+        // `flowd-switch-run-executor` scope cut, documented in this
+        // feature's final report: the cgroup-reading cost wrapper
+        // `run_confined` used in-process does not move to flowd
+        // (`crates/flowd/src/spawn.rs`'s module doc) — only wall time and
+        // `docker inspect --size` (`container_disk_bytes`/`disk_bytes`)
+        // survive the switch. `cpu_time_usec`/`peak_memory_bytes` are `None`
+        // for a step that ran through flowd, unlike the still-unchanged
+        // direct `run_confined` path (`confined_cost_combines_multi_container_cpu_memory_and_disk`
+        // below, which does not go through `RunExecutor`/flowd at all).
+        assert!(report.cost.wall_time_ms.is_some(), "{:?}", report.cost);
+        assert_eq!(report.cost.cpu_time_usec, None, "{:?}", report.cost);
+        assert_eq!(report.cost.peak_memory_bytes, None, "{:?}", report.cost);
         assert!(report.cost.disk_bytes.is_some(), "{:?}", report.cost);
         assert!(text.contains(&head), "the log names the sha: {}", text);
         assert!(text.contains(TEST_IMAGE), "the image is recorded: {}", text);
@@ -814,13 +944,22 @@ use forge_core::FlowExpect;
     }
 
     /// A step declaring `capabilities: [network]` with no operator grant is
-    /// refused — cleanly, naming the capability and the fix, before a slot or
-    /// a worktree is ever made — and, run without the declaration at all
-    /// (today's behaviour), the identical command fails *inside* the
-    /// container for the reason confinement predicts: no network, so no DNS.
-    /// That second run is the "still runs confined" half of the acceptance
-    /// criterion — proof the harness's `--network=none` default is real and
-    /// not merely assumed.
+    /// refused, naming the capability and the fix — and, run without the
+    /// declaration at all (today's behaviour), the identical command fails
+    /// *inside* the container for the reason confinement predicts: no
+    /// network, so no DNS. That second run is the "still runs confined" half
+    /// of the acceptance criterion — proof the harness's `--network=none`
+    /// default is real and not merely assumed.
+    ///
+    /// Since `flowd-switch-run-executor`, a capability refusal is no longer
+    /// `ci_exec`'s own `Err` (that local pre-check moved to flowd, which
+    /// answers over the wire, after the caller's worktree already exists —
+    /// `docs/technical/daemon.md` §6's caller-side sequence: worktree, then
+    /// send `run_step`): it is a `CiExecResult::Ran` whose conclusion is
+    /// `Failure` and whose outcome carries the refusal text, the same shape
+    /// a command that failed for any other reason has. flowd's own refusal
+    /// is still zero-cost on *its* side — no container was ever started —
+    /// which is what criterion 2 actually promises.
     #[test]
     fn a_declared_capability_with_no_grant_is_refused_and_the_network_stays_confined() {
         if !forge_sandbox::docker_available() {
@@ -832,17 +971,21 @@ use forge_core::FlowExpect;
         let roots = roots(&repo);
 
         let declared = network_probe_step("fetch", &["network"]);
-        let err = ci_exec(&request(&repo, &head, &declared, &roots, 1)).unwrap_err();
-        assert!(err.contains("fetch"), "{}", err);
-        assert!(err.contains("network"), "{}", err);
-        assert!(err.contains("capability_grants"), "{}", err);
+        let refused = match ci_exec(&request(&repo, &head, &declared, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
+        };
+        assert_eq!(refused.conclusion, StepConclusion::Failure);
+        assert_eq!(refused.exit_code, None, "nothing was ever spawned");
+        let stderr = refused.outcome["stderr"].as_str().unwrap_or_default();
+        assert!(stderr.contains("fetch"), "{}", stderr);
+        assert!(stderr.contains("network"), "{}", stderr);
+        assert!(stderr.contains("capability_grants"), "{}", stderr);
         assert!(
-            !err.to_uppercase().contains("FORGECTL_CAPS"),
-            "must point at the node-local grant file, not the self-settable env var: {}",
-            err
+            !stderr.to_uppercase().contains("FORGECTL_CAPS"),
+            "must point at flowd's own grant file, not the self-settable env var: {}",
+            stderr
         );
-        assert!(!roots.work.exists(), "a refused request makes no worktree");
-        assert!(!roots.log.exists(), "a refused request writes no log");
 
         // The same command, undeclared, is exactly today's behaviour: it
         // still runs — confined, no capability involved — and fails for the
@@ -875,13 +1018,18 @@ use forge_core::FlowExpect;
         let head = repo.head();
         let roots = roots(&repo);
         let step = network_probe_step("fetch", &["network"]);
-        let grants = vec![CapabilityGrant {
-            capability: "network".to_string(),
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            capability: forge_flowd::capability::ContainerCapability::Network,
             step: "fetch".to_string(),
-        }];
+        }]);
 
         let report = match ci_exec(&request_with_grants(
-            &repo, &head, &step, &roots, 1, &grants,
+            &repo,
+            &head,
+            &step,
+            &roots,
+            1,
+            &granted_socket,
         ))
         .unwrap()
         {
@@ -902,20 +1050,155 @@ use forge_core::FlowExpect;
         );
 
         // A grant scoped to a different step id must not leak to this one.
-        let scoped_elsewhere = vec![CapabilityGrant {
-            capability: "network".to_string(),
-            step: "some-other-step".to_string(),
-        }];
-        let err = ci_exec(&request_with_grants(
+        let scoped_elsewhere_socket =
+            test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+                capability: forge_flowd::capability::ContainerCapability::Network,
+                step: "some-other-step".to_string(),
+            }]);
+        let refused = match ci_exec(&request_with_grants(
             &repo,
             &head,
             &step,
             &roots,
             1,
-            &scoped_elsewhere,
+            &scoped_elsewhere_socket,
         ))
-        .unwrap_err();
-        assert!(err.contains("fetch"), "{}", err);
+        .unwrap()
+        {
+            CiExecResult::Ran(report) => report,
+            CiExecResult::Busy { .. } => panic!("an idle node must run the step"),
+        };
+        assert_eq!(refused.conclusion, StepConclusion::Failure);
+        let stderr = refused.outcome["stderr"].as_str().unwrap_or_default();
+        assert!(stderr.contains("fetch"), "{}", stderr);
+    }
+
+    // --- nested_containers, end to end through a real Docker step ---
+    //
+    // `sandbox-docker-in-docker`'s second caller: `forge_ci`'s per-repo
+    // `ci-exec`/`ci-worker` steps run an *arbitrary, user-supplied* image, so
+    // this suite deliberately never gives that image anything
+    // forgectl-specific to look for. The scratch image below installs Docker
+    // and starts its own inner dockerd, unconditionally, in its own
+    // entrypoint — it does not read `FORGE_NESTED_CONTAINERS` and does not
+    // know forgectl exists. What it needs from `forge_ci`/`forge_sandbox` is
+    // exactly one thing: the underlying privilege (`--privileged`, no
+    // `--cap-drop=ALL`, no `no-new-privileges`, no forced non-root `--user`)
+    // that lets its own `dockerd` start at all. Proving *that* alone is
+    // enough proves the split: nothing here is Docker-aware on forgectl's
+    // side.
+    fn write_self_bootstrapping_dind_image(dir: &std::path::Path) -> String {
+        std::fs::write(
+            dir.join("Dockerfile"),
+            "FROM alpine:3\n\
+             RUN apk add --no-cache docker\n\
+             COPY entrypoint.sh /entrypoint.sh\n\
+             RUN chmod +x /entrypoint.sh\n\
+             ENTRYPOINT [\"/entrypoint.sh\"]\n",
+        )
+        .unwrap();
+        // Entirely the image's own business, not forge_sandbox's: its own
+        // storage, its own readiness wait, its own decision to run dockerd at
+        // all. `forge_sandbox` never wrote a line of this.
+        std::fs::write(
+            dir.join("entrypoint.sh"),
+            "#!/bin/sh\n\
+             set -eu\n\
+             dockerd --data-root=/var/lib/scratch-dind --storage-driver=vfs \
+             >/tmp/dind.log 2>&1 &\n\
+             i=0\n\
+             while [ \"$i\" -lt 30 ]; do\n\
+             \x20 docker version >/dev/null 2>&1 && break\n\
+             \x20 i=$((i + 1))\n\
+             \x20 sleep 1\n\
+             done\n\
+             exec \"$@\"\n",
+        )
+        .unwrap();
+        format!("dockerfile:{}:{}", dir.join("Dockerfile").display(), dir.display())
+    }
+
+    /// The flagship proof for the second caller: a step whose image is
+    /// nothing forge_ci controls, self-bootstrapping its own nested engine on
+    /// top of nothing but the generic `nested_containers` grant, actually
+    /// running a container of its own inside the confined step.
+    #[test]
+    fn nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let dir = scratch("nested-containers-step");
+        let image = write_self_bootstrapping_dind_image(&dir);
+
+        // `network` too: the outer container's own `--network=none` default
+        // blocks the *inner* daemon's egress just as it would any other
+        // process in the container, so pulling `hello-world` needs both
+        // grants — the realistic combination a repo actually configures
+        // (see this project's own `.forgectl.yaml`).
+        let mut step = run_step("nested", &["docker run --rm hello-world"]);
+        step.container = Some(image);
+        step.capabilities = vec!["nested_containers".to_string(), "network".to_string()];
+        // A real, in-process flowd (`flowd-switch-run-executor` moved
+        // capability resolution and spawn there — see `crate::test_flowd`'s
+        // doc comment), granted both capabilities this step requests.
+        let both_granted_socket = test_flowd(vec![
+            forge_flowd::capability::CapabilityGrant {
+                capability: forge_flowd::capability::ContainerCapability::NestedContainers,
+                step: String::new(),
+            },
+            forge_flowd::capability::CapabilityGrant {
+                capability: forge_flowd::capability::ContainerCapability::Network,
+                step: String::new(),
+            },
+        ]);
+
+        let granted = RunExecutor.run_full_env_with_grants(
+            &step,
+            Some(&dir),
+            None,
+            &[],
+            &both_granted_socket,
+            None,
+            &RunLedgerContext::default(),
+        );
+        assert!(granted.success, "{}", granted.stderr);
+        assert!(
+            granted.stdout.contains("Hello from Docker"),
+            "the step's own inner daemon never actually ran anything: {}",
+            granted.stdout
+        );
+
+        // Defeat run: the identical step (still requesting both
+        // capabilities) against a flowd granted only `network` — not
+        // `nested_containers` — is refused before anything spawns, proof
+        // the nested-containers grant specifically, not `network` and not
+        // the image alone, is what made the run above work.
+        let network_only_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            capability: forge_flowd::capability::ContainerCapability::Network,
+            step: String::new(),
+        }]);
+        let ungranted = RunExecutor.run_full_env_with_grants(
+            &step,
+            Some(&dir),
+            None,
+            &[],
+            &network_only_socket,
+            None,
+            &RunLedgerContext::default(),
+        );
+        assert!(!ungranted.success);
+        assert!(
+            ungranted.stderr.contains("nested_containers"),
+            "{}",
+            ungranted.stderr
+        );
+        assert!(
+            ungranted.exit_code.is_none(),
+            "an ungranted request must refuse before a container is even spawned"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- cache mounts, end to end through `ci_exec` ---
@@ -957,12 +1240,17 @@ use forge_core::FlowExpect;
         );
         populate.capabilities = vec!["network".to_string()];
         populate.cache = cache.clone();
-        let grants = vec![CapabilityGrant {
-            capability: "network".to_string(),
+        let grants_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
-        }];
+        }]);
         let populated = match ci_exec(&request_with_grants(
-            &repo, &head, &populate, &roots, 1, &grants,
+            &repo,
+            &head,
+            &populate,
+            &roots,
+            1,
+            &grants_socket,
         ))
         .unwrap()
         {
@@ -1089,7 +1377,15 @@ use forge_core::FlowExpect;
             key: "v1".to_string(),
             paths: vec!["/cache".to_string()],
         }];
-        let output = RunExecutor.run_full_env_with_grants(&step, None, None, &[], &[], None);
+        let output = RunExecutor.run_full_env_with_grants(
+            &step,
+            None,
+            None,
+            &[],
+            Path::new("/nonexistent/unused-unconfined/flowd.sock"),
+            None,
+            &RunLedgerContext::default(),
+        );
         assert!(
             output.success,
             "a cache mount must never fail a step: {}",

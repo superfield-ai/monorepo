@@ -1,16 +1,174 @@
 # flowd: sealed capability and secret resolution for step execution
 
-**Status: proposed, not yet adopted.** Companions:
-[`statemachine-dsl-unification.md`](statemachine-dsl-unification.md) (what
-drives a step) and [`multimaster-forge.md`](multimaster-forge.md) (where
-state lives, and the no-daemon stance this proposal is written to respect).
-"flowd" names a design — a sealed resolution step every step-kind executor
-must pass through before it spawns anything — not a process. No line of this
-proposal starts a listener, opens a socket, or adds a status endpoint; that is
-restated under [Non-goals](#non-goals) because the name invites the opposite
-reading, and the multimaster doc already flags this exact naming risk as
-something a "flowd" proposal has to reconcile with its own no-daemon stance,
-not explain away.
+**Status: adopted as a daemon, 2026-09-03. The definitive specification is
+[`daemon.md`](daemon.md); this document is the design rationale.** See
+[Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon) for
+what changed and why.
+Companions: [`statemachine-dsl-unification.md`](statemachine-dsl-unification.md)
+(what drives a step), [`multimaster-forge.md`](multimaster-forge.md) (where
+state lives), and [`capability-grants.md`](capability-grants.md) (the CLI
+gate problem this daemon now also answers). The body of this document below
+the revision section is the original module-shaped proposal, kept intact:
+its arguments for the sealed `Bound` type, the single `RunExecutor` seam,
+and every secrets/egress choice still hold; what changed is *where*
+resolution and confinement happen, and the revision section says exactly
+what moves.
+
+## Revision 2026-09-03: flowd is a daemon
+
+This document originally said, in its header, its [Non-goals](#non-goals)
+and its [Alternatives](#alternatives-considered) table, that flowd is "not a
+process — no listener, no socket, now and not later either." That stance is
+reversed here, deliberately and with the reason written down, because the
+module shape cannot be what this document claimed it was.
+
+### Why the module was a guardrail, not a boundary
+
+`bound.rs` as a module runs inside `ci-exec`, `ci-worker` and workctl's flow
+engine — all as the operator's own uid. Its grants live in
+`~/.config/forgectl/config.yaml`; a `SecretGrant`'s source is a file or an
+env var under that same uid. So the module protects the **container** from
+the **step's committed YAML** (a real boundary: docker's namespace), and
+protects nothing from the **agent** that wrote the YAML and runs
+`forgectl`: that agent can `cat` every secret source and set every grant.
+This is Constraint 2 of `capability-grants.md` stated for this document's
+own mechanism, and it is why that document's Option 3 — the only option
+that could be a boundary rather than a guardrail — was blocked on "a
+flowd-shaped process boundary existing at all." The operator chose Option 3
+and confirmed that flowd is that boundary. One daemon, not two.
+
+### What flowd is
+
+A per-node daemon, `crates/flowd` (binary `flowd`), running as its own
+system user (`flowd`), listening on a unix socket
+(`/run/flowd/flowd.sock`, mode `0660`, group `flowd-clients` — the operator
+adds the agent's uid to that group once, out of band). It identifies each
+caller by `SO_PEERCRED` (uid, gid, pid). Its configuration and secret
+sources live under `/etc/flowd/` (owned `flowd:flowd`, mode `0600`),
+unreadable by the agent's uid. It is the only member of the `docker` group
+that the CI/flow path uses; the agent's uid is removed from it.
+
+flowd **performs** privileged actions; it does not return permissions. A
+daemon that answers "yes, you may" to uid `lucas` is `$FORGECTL_CAPS` with
+extra steps, because `SO_PEERCRED` cannot tell the operator's shell from an
+agent's shell under the same uid. What it can do is hold the things that
+must never exist inside that uid — secret plaintext, push credentials, the
+docker socket — and act with them itself under operator policy.
+
+Two request kinds, one framing (length-prefixed JSON, one request per
+connection):
+
+```
+RunStep  { request: BoundRequest, sandbox: SandboxConfig, repo: PathBuf,
+           worktree: PathBuf, step_id, project }
+  -> Refused { reason, fix }          // names the missing grant and the
+                                       // exact /etc/flowd config to add
+  -> Ran     { exit_code, stdout, stderr, cost }   // stdout/stderr already
+                                                    // scrubbed
+Gate     { command: set-ci|set-review|merge-feature|set-default-branch|import,
+           feature_id, args, repo: PathBuf }
+  -> Refused { reason, fix }
+  -> Done    { output }               // the action was performed by flowd
+```
+
+For `RunStep`, flowd resolves capabilities, secrets and network grants as
+one combined set (the order the original [Proposed design](#proposed-design)
+gives), builds the `SandboxConfig` (`Bound`'s construction, now
+daemon-side), populates the per-run secret tmpfs, spawns `docker run`
+itself, scrubs the captured output of every resolved secret value, and
+returns it. The caller's process never holds a secret value and never
+touches the docker socket. For `Gate`, flowd checks operator policy in
+`/etc/flowd/policy.yaml` (which uids may request which gate commands, for
+which projects, with an optional expiry that mirrors the four-hour claim
+lease), performs the action under its own git identity and credentials, and
+appends one line — time, caller uid/pid, command, feature id, outcome — to
+`/var/log/flowd/gate-audit.jsonl`, which the agent's uid cannot write.
+
+What this **is not**: a fleet coordinator, a status API, or an observability
+endpoint. flowd is node-local and isomorphic across nodes exactly as every
+other part of `multimaster-forge.md` is — it holds no cross-node state and
+answers no remote query. The multimaster document's *no-coordinator*
+property is untouched; only its *no-daemon* sentence is reversed, and that
+document now says so beside the sentence. The standing guard adopted from
+the rejected "Embedded flowd" alternative stays in force: if a future
+revision adds a status socket "just for observability," that is the signal
+something has drifted.
+
+### Separation of concerns, as a contract
+
+- **flowd** owns operator policy and everything that must not exist inside
+  the agent's uid: grant resolution, secret delivery, container spawn,
+  output scrubbing, gate-family execution, the gate audit log. Per-node.
+  No plan model, no DAG, no scheduling.
+- **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
+  and `replan` remain local, gated by `$FORGECTL_CAPS` as today — they are
+  the agent's legitimate work and reshaping a plan an agent can already
+  edit by hand is not what a boundary is for. The `gate` family becomes
+  `Gate` requests. `ci-exec`/`ci-worker` send `RunStep`. No loop, no sleep,
+  no daemon in forgectl. When flowd is not running, every command that
+  needs it refuses by name with the operator action to take — the
+  `refuse_without_docker` shape — and never falls back to an in-process
+  path.
+- **workctl** stays the agent loop and worker lifecycle. Its `run` steps
+  reach flowd through the same `RunExecutor` seam forgectl uses; its merge
+  path calls `forgectl merge-feature`, which sends `Gate`; the
+  `.env("FORGECTL_CAPS", "gate")` self-grant in `governance.rs` is deleted.
+  workctl never links flowd's server side and never opens the socket
+  directly — the boundary stays one hop wide.
+
+### What moves in the phased migration
+
+Each step still ships independently and leaves the tree green. The ledger
+features carry the full criteria; this is the delta from the module plan:
+
+0. **`flowd-daemon-design`** — this section, plus the amendments to
+   `multimaster-forge.md` and `README.md`.
+1. **Scaffold** — `crates/flowd` binary crate with the resolution logic
+   ported from `container_capability.rs` and a socket skeleton;
+   `crates/core/src/bound.rs` becomes the *client*: `BoundRequest`, the
+   sealed `Bound`, `resolve_bound` speaking to the socket. The original
+   objection to a separate crate — "a verbatim port with no behavior
+   change" — no longer applies: a daemon has to be its own binary.
+2. **Switch `RunExecutor`** — sends `RunStep`; docker is no longer spawned
+   from the caller's process for run steps. Blast radius as before: both
+   forgectl and workctl's flow engine, one seam.
+3. **Secrets** — `SecretGrant` lives in `/etc/flowd`; tmpfs population and
+   output scrubbing happen inside flowd. Every leak vector the Secrets
+   section argues from is unchanged; the plaintext simply never enters the
+   caller's uid now.
+4. **Network egress** — `NetworkGrant` lives in `/etc/flowd`; flowd applies
+   it when it builds the container. Otherwise as written.
+5. **`ci.workflow` executor** — unchanged; it goes through the same seam.
+6. **`flowd-gate-authority`** — new: the `Gate` request, the policy file,
+   the audit log, `$FORGECTL_CAPS` no longer granting `gate`, workctl's
+   self-grant deleted. This is `capability-grants.md`'s Option 3.
+
+### Installation and operation
+
+Shipped with step 1 and refined through step 6: a `systemd` unit
+(`flowd.service`, `User=flowd`, `Group=flowd`,
+`SupplementaryGroups=docker`, `RuntimeDirectory=flowd`), the
+`flowd-clients` group, `/etc/flowd/{config,policy}.yaml` with modes
+enforced at startup (flowd refuses to start if either is group- or
+world-readable), `/var/log/flowd/` owned by `flowd`. Upgrade is a binary
+swap and `systemctl restart flowd`; in-flight `RunStep` requests are
+allowed to finish (`KillMode=mixed`, generous `TimeoutStopSec`). Rollback
+is the previous binary. There is no migration of state — flowd holds no
+durable state beyond its config and its append-only audit log.
+
+### Still open
+
+Everything in [Open questions and risks](#open-questions-and-risks) below
+remains open under the daemon, with two changes. The `docker inspect`
+exposure of `Config.Env`/`Mounts` is closed rather than mitigated, because
+the agent's uid no longer has docker-socket access on the CI path. And
+one item is added: `SO_PEERCRED` gives flowd a uid, not an intent — the
+policy file can say "uid 1000 may merge in project X until Friday," and
+that is the whole of what it can say. An agent under uid 1000 that decides
+to merge can still ask, and will be allowed if policy allows. What has
+changed is that it cannot do so *silently* (the audit log is not its to
+edit), cannot do so *without* policy (there is no env var to set), and
+cannot obtain the credentials or secrets to do it any other way.
 
 ## Motivation
 
@@ -92,6 +250,11 @@ scoped to what a step actually needs, not to "the internet" any more than to
 ## Proposed design
 
 ### Process model
+
+*Superseded 2026-09-03 — flowd is a per-node daemon; see
+[Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon). The
+paragraphs below are the original module-shaped reasoning, kept for the
+argument about the sealed type and the single seam, which still stands.*
 
 No new process. `flowd` is a module, `crates/core/src/bound.rs`, that
 supersedes `container_capability.rs` in place — the file is renamed and its
@@ -692,8 +855,8 @@ a later one landing to be correct on its own.
 
 | Option | Why it lost |
 |---|---|
-| **Standalone `forge-flowd` crate** (the design this document started from) | Its own first migration step was a verbatim port with no behavior change — evidence the abstraction wasn't earning a new compilation unit. Both named gaps close entirely inside `crates/core`/`crates/ci`; a third crate adds a sync burden across three crates for a boundary the sealed type gets for free with a private constructor. Superseded by extending `bound.rs` in place, above. |
-| **Per-node standalone daemon / supervisor with a status socket** | Directly contradicts multimaster-forge.md's explicit "no daemon, no API" stance and its stated preference for pull-based, isomorphic nodes over any central or per-node service surface. Its docker-label-plus-`docker ps`-reconciliation idea for `worker.rs`'s slot-peek race is genuinely worth having — kept on the shelf as a separately scoped fix (see [Open questions](#open-questions-and-risks)), deliberately decoupled from this decision. |
+| **Standalone `forge-flowd` crate** (the design this document started from) | *Reopened 2026-09-03: a daemon must be its own binary, so `crates/flowd` now exists — see the revision section.* Original reasoning: Its own first migration step was a verbatim port with no behavior change — evidence the abstraction wasn't earning a new compilation unit. Both named gaps close entirely inside `crates/core`/`crates/ci`; a third crate adds a sync burden across three crates for a boundary the sealed type gets for free with a private constructor. Superseded by extending `bound.rs` in place, above. |
+| **Per-node standalone daemon / supervisor with a status socket** | *Reversed in part 2026-09-03: the daemon is adopted (see the revision section); the status socket is still rejected.* Original reasoning: Directly contradicts multimaster-forge.md's explicit "no daemon, no API" stance and its stated preference for pull-based, isomorphic nodes over any central or per-node service surface. Its docker-label-plus-`docker ps`-reconciliation idea for `worker.rs`'s slot-peek race is genuinely worth having — kept on the shelf as a separately scoped fix (see [Open questions](#open-questions-and-risks)), deliberately decoupled from this decision. |
 | **"Embedded flowd" (module + optional in-process supervisor relocating `worker.rs`'s loop)** | The resolution logic is what this proposal keeps; the optional supervisor wasn't justified by either named gap and is exactly the kind of feature that drifts toward daemon shape over time. Its explicit written non-goal — never let the optional supervisor grow a status socket "just for observability" — is adopted here as a standing guard regardless. |
 | **Journal / `JournalingRunner` (decorator over `StepRunner`, `ExecutionRecord`/replay)** | Solves execution-outcome durability, a different problem (that's `workctl-resumable-workers`' problem, not this one). If a journaling capability is ever built, it should coordinate with that specced feature up front rather than land independently — noted, not built here. |
 | **Reuse `FORGECTL_CAPS` (env-var gate) for secret/capability grants** | Already rejected for capabilities, for a reason that applies identically to secrets: that gate reads the *current process's own* environment, reachable by a step running inside the very container it's meant to bound. Never reconsidered. |
@@ -800,9 +963,12 @@ above, none are fully closed:
 
 ## Non-goals
 
-- No new process, listener, socket, or status/observability API — now, and
-  not later either. If this needs restating in a future revision of this
-  document, that restatement is the signal something has drifted.
+- ~~No new process, listener, socket~~ — **superseded 2026-09-03**, see
+  [Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon).
+  What survives of this bullet: no status/observability API, now and not
+  later; flowd's socket takes `RunStep` and `Gate` requests and nothing
+  else. If a future revision adds a status endpoint, that is the signal
+  something has drifted.
 - No prompt-step secrets in this proposal (see the resolved contradiction in
   [Secrets](#secrets-not-the-same-shape-as-capabilities) above, cut in
   phased migration step 6, "Not in this proposal"); no workctl-direct
@@ -812,8 +978,9 @@ above, none are fully closed:
 - No schema/format-version mechanism for committed YAML — the `secrets:`
   rollout is handled by an operational runbook step in this proposal, not
   a new versioning primitive.
-- No change to `FORGECTL_CAPS` or workctl's `merge-feature` self-grant —
-  unrelated gate, untouched.
+- ~~No change to `FORGECTL_CAPS` or workctl's `merge-feature` self-grant~~ —
+  **superseded 2026-09-03**: the `gate` family moves behind flowd
+  (`flowd-gate-authority`); `spec`/`plan`/`replan` stay on `$FORGECTL_CAPS`.
 - No fix for `worker.rs`'s slot-peek race — tracked as a separate, shelved
   idea, not this proposal's problem.
 - No GitHub Actions secrets-store integration, `uses:`-shim secret
