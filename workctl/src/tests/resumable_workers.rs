@@ -639,7 +639,16 @@
         cfg.max_stalls = 1;
         cfg.idle_timeout = Duration::from_millis(50);
         cfg.max_idle = Some(3);
-        cfg.cooldown = Duration::from_secs(1);
+        // Generous relative to `run_continuous`'s own work above (one agent
+        // round plus up to three 50ms idle cycles, normally well under a
+        // second) so the "still cooling down" check right after it returns
+        // stays reliably true even when this process is heavily
+        // CPU-contended by the rest of a parallel `cargo test --workspace`
+        // run — a 1s cooldown measured from *inside* that loop, checked
+        // only after it returns, had already elapsed under that kind of
+        // load, which is a test-timing defect, not anything about
+        // `abandon_execution` itself.
+        cfg.cooldown = Duration::from_secs(5);
 
         let mut db2 = Database::load(&db_path).unwrap();
         let _ = run_continuous(&mut db2, &db_path, cfg, TEST_CALLER, &shutdown, |e| {
@@ -675,13 +684,13 @@
             "workctl's own selection must still exclude it while cooling down"
         );
 
-        std::thread::sleep(Duration::from_millis(1_100));
-
-        assert_eq!(
-            pick_candidate(&fresh, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs),
-            Some("auth".to_string()),
-            "and admit it again once the cooldown has genuinely elapsed"
-        );
+        // Polled rather than a single fixed sleep: robust to exactly how
+        // long the cooldown actually needs under whatever load this process
+        // is under, instead of guessing a margin on top of it.
+        wait_until(Duration::from_secs(15), || {
+            pick_candidate(&fresh, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs)
+                == Some("auth".to_string())
+        });
     }
 
     #[test]
@@ -719,11 +728,11 @@
             "just cooled down — must not be reselected immediately"
         );
 
-        std::thread::sleep(Duration::from_millis(1_100));
-
-        assert_eq!(
-            pick_candidate(&db, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs),
-            Some("auth".to_string()),
-            "a real second later, the cooldown must have elapsed"
-        );
+        // Polled rather than a single fixed sleep — robust to scheduling
+        // jitter under a heavily parallel test run rather than assuming
+        // 1.1s of real sleep always lands past a 1s cooldown.
+        wait_until(Duration::from_secs(10), || {
+            pick_candidate(&db, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs)
+                == Some("auth".to_string())
+        });
     }
