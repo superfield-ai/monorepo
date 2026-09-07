@@ -500,6 +500,7 @@ dependencies = [
  "forge-core",
  "forge-flow",
  "forge-sandbox",
+ "serde",
  "serde_json",
 ]
 
