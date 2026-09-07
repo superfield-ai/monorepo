@@ -24,7 +24,13 @@
             })
             .map(|g| forge_flowd::network::NetworkGrant {
                 step: g.step.clone(),
-                proxy: String::new(),
+                // `Some("")`, not `None` — `NetworkGrant::proxy` is now
+                // optional (`flowd-network-egress-self-provisioned`), where
+                // `None` means "use flowd's own self-provisioned proxy", a
+                // real listener this fixture never starts. `Some(String::new())`
+                // preserves this helper's own pre-existing trick byte for
+                // byte (see its own doc comment above).
+                proxy: Some(String::new()),
                 allow: vec![],
             })
             .collect()
@@ -52,6 +58,7 @@
             run_root: dir.join("run"),
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
+            default_proxy: None,
         };
         let socket_path_for_serve = socket_path.clone();
         let network_grants = network_grants_mirroring(&grants);

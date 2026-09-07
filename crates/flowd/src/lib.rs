@@ -10,6 +10,7 @@ pub mod config;
 pub mod ledger;
 pub mod network;
 pub mod peercred;
+pub mod proxy;
 pub mod reconcile;
 pub mod selfcheck;
 pub mod server;

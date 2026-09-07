@@ -126,6 +126,17 @@ pub struct ServerRoots {
     pub run_root: PathBuf,
     pub cache_root: PathBuf,
     pub log_root: PathBuf,
+    /// The self-provisioned proxy's own `http://<gateway-ip>:<port>` URL
+    /// (`flowd-network-egress-self-provisioned`, `crate::proxy`), if flowd
+    /// started one — `None` when `network_grants` is empty, or when every
+    /// grant names an explicit bring-your-own `proxy` (criterion 4: nothing
+    /// needs to self-provision in that case at all). Fixed for this
+    /// process's lifetime, same as the other three fields: the proxy this
+    /// URL names lives exactly as long as this process does (`crate::proxy`'s
+    /// own doc comment), so there is no "restart made this stale" case for
+    /// a live re-read to guard against, unlike `capability_grants`/
+    /// `network_grants` themselves.
+    pub default_proxy: Option<String>,
 }
 
 /// Everything re-read from `config.yaml` fresh on every connection —
@@ -343,8 +354,13 @@ fn resolve_run_step(
             fix: None,
         };
     };
-    let sandbox =
-        apply_granted_capabilities(sandbox, &granted, &grants.egress_network, network_grant);
+    let sandbox = apply_granted_capabilities(
+        sandbox,
+        &granted,
+        &grants.egress_network,
+        network_grant,
+        roots.default_proxy.as_deref(),
+    );
 
     if let Err(message) = forge_sandbox::refuse_without_docker() {
         return RunStepResponse::Error {
@@ -464,19 +480,35 @@ fn resolve_run_step(
 /// `docker_argv`) needs no change for any of this: both already treat
 /// `network` as an opaque network name and `docker_args` as literal argv to
 /// copy verbatim.
+///
+/// `flowd-network-egress-self-provisioned`: the proxy env pushed is
+/// `network_grant.proxy` (an operator's explicit bring-your-own override,
+/// criterion 4) when set, else `default_proxy` — flowd's own
+/// self-provisioned proxy's real address (`roots.default_proxy`,
+/// `crate::proxy`). Both `None` (only reachable if a `NetworkGrant` exists
+/// with no explicit `proxy` and flowd never started a self-provisioned one —
+/// should not happen in production, `main.rs` always starts one before
+/// serving whenever any grant needs it, but a defensive default rather than
+/// a panic for a caller that builds a `NodeGrants`/`ServerRoots` pair by
+/// hand, e.g. a test) pushes no proxy env at all, same as the pre-this-
+/// feature "no matching grant found" shape.
 fn apply_granted_capabilities(
     mut cfg: SandboxConfig,
     granted: &Granted,
     egress_network: &str,
     network_grant: Option<&NetworkGrant>,
+    default_proxy: Option<&str>,
 ) -> SandboxConfig {
     if granted.network() {
         cfg.network = egress_network.to_string();
         if let Some(grant) = network_grant {
-            cfg.docker_args.push("-e".to_string());
-            cfg.docker_args.push(format!("HTTP_PROXY={}", grant.proxy));
-            cfg.docker_args.push("-e".to_string());
-            cfg.docker_args.push(format!("HTTPS_PROXY={}", grant.proxy));
+            let proxy = grant.proxy.as_deref().or(default_proxy);
+            if let Some(proxy) = proxy {
+                cfg.docker_args.push("-e".to_string());
+                cfg.docker_args.push(format!("HTTP_PROXY={proxy}"));
+                cfg.docker_args.push("-e".to_string());
+                cfg.docker_args.push(format!("HTTPS_PROXY={proxy}"));
+            }
         }
     }
     if let Some(image) = granted.image() {
@@ -514,6 +546,7 @@ mod tests {
             run_root: dir.join("runs"),
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
+            default_proxy: None,
         }
     }
 
@@ -577,7 +610,7 @@ mod tests {
         let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
         let network_grant = NetworkGrant {
             step: String::new(),
-            proxy: "http://forgectl-egress-proxy:3128".to_string(),
+            proxy: Some("http://forgectl-egress-proxy:3128".to_string()),
             allow: vec!["index.crates.io".to_string()],
         };
         let cfg = apply_granted_capabilities(
@@ -588,6 +621,7 @@ mod tests {
             &granted,
             "forgectl-egress",
             Some(&network_grant),
+            None,
         );
         assert_eq!(cfg.network, "forgectl-egress");
         assert_eq!(
@@ -624,6 +658,7 @@ mod tests {
             &granted,
             "forgectl-egress",
             None,
+            None,
         );
         assert_eq!(cfg.network, "forgectl-egress");
         assert!(cfg.docker_args.is_empty(), "{:?}", cfg.docker_args);
@@ -644,6 +679,7 @@ mod tests {
             &granted,
             "forgectl-egress",
             None,
+            None,
         );
         assert_eq!(cfg.image, "ci-deploy:latest");
     }
@@ -663,6 +699,7 @@ mod tests {
             },
             &granted,
             "forgectl-egress",
+            None,
             None,
         );
         assert_eq!(
@@ -689,6 +726,7 @@ mod tests {
             },
             &granted,
             "forgectl-egress",
+            None,
             None,
         );
         assert!(cfg.nested_containers);
@@ -733,7 +771,7 @@ mod tests {
             }],
             vec![NetworkGrant {
                 step: String::new(),
-                proxy: "http://proxy:3128".to_string(),
+                proxy: Some("http://proxy:3128".to_string()),
                 allow: vec![],
             }],
             "forgectl-egress",
@@ -826,7 +864,7 @@ mod tests {
             }],
             vec![NetworkGrant {
                 step: String::new(),
-                proxy: "http://proxy:3128".to_string(),
+                proxy: Some("http://proxy:3128".to_string()),
                 allow: vec![],
             }],
             "forgectl-egress",
@@ -1013,7 +1051,7 @@ mod tests {
             capability_grants,
             vec![NetworkGrant {
                 step: String::new(),
-                proxy: "http://example-proxy.invalid:3128".to_string(),
+                proxy: Some("http://example-proxy.invalid:3128".to_string()),
                 allow: vec![],
             }],
             "bridge",
@@ -1136,7 +1174,7 @@ mod tests {
             }],
             vec![NetworkGrant {
                 step: String::new(),
-                proxy: format!("http://{proxy_name}:8080"),
+                proxy: Some(format!("http://{proxy_name}:8080")),
                 allow: vec![],
             }],
             &network_name,

@@ -66,7 +66,7 @@ pub struct FlowdConfig {
     /// `network`-granted steps get placed on instead of `bridge`
     /// (`flowd-network-egress`, `docs/technical/daemon.md` §5.1/§6.3).
     /// Required to actually *exist* on the host whenever `network_grants` is
-    /// non-empty (`crate::selfcheck::check_egress_network`); unused, and so
+    /// non-empty (`crate::selfcheck::provision_egress_network`); unused, and so
     /// not checked, on a node that grants no network access at all.
     #[serde(default = "default_egress_network")]
     pub egress_network: String,
@@ -126,6 +126,9 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
 mod tests {
     use super::*;
 
+    /// `docs/technical/daemon.md` §5.1's own current example
+    /// (`flowd-network-egress-self-provisioned`): `network_grants` writes
+    /// only `allow`, no `proxy` line at all — the self-provisioned default.
     #[test]
     fn full_section_5_1_example_parses() {
         let yaml = r#"
@@ -143,7 +146,6 @@ capability_grants:
     step: ""
 network_grants:
   - step: ""
-    proxy: "http://forgectl-egress-proxy:3128"
     allow: ["index.crates.io", "static.crates.io"]
 secret_grants:
   - name: registry-token
@@ -162,8 +164,8 @@ push:
         assert_eq!(config.network_grants.len(), 1);
         assert_eq!(config.network_grants[0].step, "");
         assert_eq!(
-            config.network_grants[0].proxy,
-            "http://forgectl-egress-proxy:3128"
+            config.network_grants[0].proxy, None,
+            "the doc's own current example omits `proxy:` entirely — self-provisioned"
         );
         assert_eq!(
             config.network_grants[0].allow,
@@ -171,6 +173,26 @@ push:
                 "index.crates.io".to_string(),
                 "static.crates.io".to_string()
             ]
+        );
+    }
+
+    /// Criterion 4: an explicit bring-your-own `proxy:` still parses,
+    /// round-tripping to `Some` — the override path this feature must not
+    /// break even though the doc's own example no longer shows it.
+    #[test]
+    fn an_explicit_proxy_override_still_parses() {
+        let yaml = r#"
+network_grants:
+  - step: publish
+    proxy: "http://forgectl-egress-proxy:3129"
+    allow: ["registry.npmjs.org"]
+"#;
+        let config: FlowdConfig = serde_saphyr::from_str(yaml).unwrap();
+        assert_eq!(config.network_grants.len(), 1);
+        assert_eq!(config.network_grants[0].step, "publish");
+        assert_eq!(
+            config.network_grants[0].proxy,
+            Some("http://forgectl-egress-proxy:3129".to_string())
         );
     }
 

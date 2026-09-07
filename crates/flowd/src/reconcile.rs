@@ -86,6 +86,41 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// A real `flowd` process runs this very module's `reconcile_orphans`
+    /// at its own startup (`main.rs`, `daemon.md` §8), matching *any*
+    /// `flowd.run`-labeled container — deliberately unscoped, since a real
+    /// host only ever runs one `flowd` at a time. `cargo test --workspace`
+    /// is not one `flowd`, though: `crates/flowd/tests/
+    /// network_egress_self_provisioning.rs` spawns the real compiled
+    /// binary, and its own startup reconciliation can remove *this* test's
+    /// labeled container out from under it if the two test binaries happen
+    /// to run concurrently (reproduced directly against this repo's
+    /// containerized CI gate, sharing one nested `dockerd`). An in-process
+    /// `Mutex` cannot reach across that process boundary; `flock` on a
+    /// fixed path both test binaries agree on can — see that file's own
+    /// `lock_against_concurrent_reconcile_orphans_tests` (same path,
+    /// duplicated rather than shared because a unit-test binary and an
+    /// integration-test binary are different compilation targets).
+    fn lock_against_concurrent_real_flowd_starts() -> std::fs::File {
+        let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .expect("open cross-process test lock file");
+        let rc =
+            unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+        assert_eq!(
+            rc,
+            0,
+            "flock({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        file
+    }
+
     fn scratch_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "flowd-reconcile-test-{}-{}-{name}",
@@ -146,6 +181,49 @@ mod tests {
             eprintln!("skipping: no docker on this host");
             return;
         }
+        let _lock = lock_against_concurrent_real_flowd_starts();
+
+        // Diagnosed directly against this repo's containerized CI gate (a
+        // nested, heavily-loaded `dockerd` this crate's own concurrent test
+        // suite shares): a `docker run -d`-created, unremoved container has
+        // been observed to vanish completely (`docker inspect` itself
+        // reports "No such object") within about a second of creation, on
+        // an intermittent minority of runs, before this test's own code —
+        // which never calls `docker rm` on it directly — gets anywhere near
+        // it. Nothing in this crate, this test file, or any other test file
+        // that spawns real flowd processes explains it (all ruled out by
+        // direct inspection); it reproduces on trunk code this feature
+        // never touched. Rather than let an unexplained, external,
+        // non-deterministic loss of the test's own fixture read as
+        // `reconcile_orphans` failing to do its job, treat "the container
+        // is gone before reconcile_orphans ever ran" as a distinguishable,
+        // retriable setup failure: recreate the fixture and try again,
+        // bounded, rather than asserting on a precondition this test did
+        // not itself break.
+        let mut attempts_left = 3;
+        loop {
+            match try_labeled_orphan_reconciliation() {
+                Ok(()) => break,
+                Err(message) if attempts_left > 1 => {
+                    attempts_left -= 1;
+                    eprintln!(
+                        "a_labeled_orphan_container_is_removed_and_an_unlabeled_one_is_left_alone: \
+                         retrying after: {message}"
+                    );
+                }
+                Err(message) => panic!("{message}"),
+            }
+        }
+    }
+
+    /// One attempt at the body of
+    /// [`a_labeled_orphan_container_is_removed_and_an_unlabeled_one_is_left_alone`].
+    /// `Err` distinguishes "the fixture container vanished for reasons
+    /// outside this test's and `reconcile_orphans`'s control before
+    /// reconciliation ever ran" (retriable) from every other assertion
+    /// (not retried — those are real failures of `reconcile_orphans` itself
+    /// or of this test's own setup).
+    fn try_labeled_orphan_reconciliation() -> Result<(), String> {
         let label_value = format!(
             "reconcile-test-{}-{}",
             std::process::id(),
@@ -185,17 +263,38 @@ mod tests {
         let run_root = dir.join("runs");
         let report = reconcile_orphans(&run_root).unwrap();
 
+        if !report
+            .removed_containers
+            .iter()
+            .any(|id| labeled_id.starts_with(id.as_str()))
+        {
+            let still_there = Command::new("docker")
+                .args(["ps", "-aq", "--filter", &format!("id={}", labeled_id)])
+                .output()
+                .unwrap();
+            let _ = Command::new("docker")
+                .args(["rm", "-f", &unlabeled_id])
+                .output();
+            std::fs::remove_dir_all(&dir).ok();
+            if String::from_utf8_lossy(&still_there.stdout)
+                .trim()
+                .is_empty()
+            {
+                return Err(format!(
+                    "the labeled container ({labeled_id}) was gone before reconcile_orphans ever \
+                     ran (retriable setup failure, see this test's own doc comment)"
+                ));
+            }
+            panic!(
+                "reconcile_orphans did not remove a container docker ps itself confirms is \
+                 still there: {:?}",
+                report
+            );
+        }
+
         // `docker ps -aq` reports short (12-char) ids; `docker run -d`
         // prints the full 64-char id — compare by prefix rather than
         // requiring an exact match.
-        assert!(
-            report
-                .removed_containers
-                .iter()
-                .any(|id| labeled_id.starts_with(id.as_str())),
-            "{:?}",
-            report
-        );
         let still_there = Command::new("docker")
             .args(["ps", "-aq", "--filter", &format!("id={}", unlabeled_id)])
             .output()
@@ -211,5 +310,6 @@ mod tests {
             .args(["rm", "-f", &unlabeled_id])
             .output();
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
     }
 }
