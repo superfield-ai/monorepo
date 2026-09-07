@@ -208,6 +208,43 @@ fn kill_and_reap(mut child: Child) {
     let _ = child.wait();
 }
 
+/// A real, spawned `flowd` process runs `reconcile_orphans` at startup
+/// (`daemon.md` §8) — `docker ps --filter label=flowd.run` (any value) →
+/// remove each. That match is deliberately unscoped: on a real host, only
+/// one `flowd` ever runs at a time, so "any value" is exactly right. This
+/// test binary, though, is not the only thing racing this repo's shared
+/// nested-`dockerd` CI sandbox: `crates/flowd/src/reconcile.rs`'s own unit
+/// test binary also creates a `flowd.run`-labeled container and expects it
+/// to still be there a moment later. `cargo test --workspace` runs these
+/// two test binaries as separate OS processes, sometimes concurrently, so
+/// without coordination a real `flowd` spawned here can reconcile away the
+/// unit test's container mid-test (reproduced directly against this
+/// feature's own containerized CI gate). A cross-process advisory lock —
+/// `flock` on a fixed, well-known path both binaries agree on — is the
+/// actual fix: an in-process `Mutex` cannot reach across the process
+/// boundary the way `flock` does. Held for a whole test's duration (from
+/// before the first `spawn_flowd` call through teardown), not just around
+/// the spawn itself, since the real flowd process keeps running host-side
+/// reconciliation-adjacent state for the test's whole lifetime.
+fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
+    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .expect("open cross-process test lock file");
+    let rc = unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+    assert_eq!(
+        rc,
+        0,
+        "flock({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    file
+}
+
 /// Criteria 1, 2, 3, 7: a fresh host with no egress network and no proxy
 /// anywhere — flowd creates the network itself, starts its own proxy, and a
 /// step granted `network` (with no explicit `proxy:` in its `NetworkGrant`)
@@ -227,6 +264,7 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
         eprintln!("skipping: curlimages/curl:latest not present locally");
         return;
     }
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
 
     let install = build_scratch_install("positive-negative");
     assert!(
@@ -332,6 +370,7 @@ fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
         eprintln!("skipping: curlimages/curl:latest not present locally");
         return;
     }
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
 
     let install = build_scratch_install("restart");
     let child = spawn_flowd(&install);
@@ -424,6 +463,7 @@ fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
         eprintln!("skipping: no docker on this host");
         return;
     }
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
 
     let install = build_scratch_install("race");
     let first = spawn_flowd(&install);
