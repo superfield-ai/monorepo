@@ -13,7 +13,42 @@ use std::process::ExitCode;
 const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 
 fn main() -> ExitCode {
-    let config_path = parse_config_path(std::env::args().skip(1));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `--version`/`--help` are answered before anything touches the config.
+    // They used to fall through to `parse_config_path`, which ignores every
+    // flag it does not recognise: `flowd --version` on a host with no
+    // `/etc/flowd/config.yaml` printed `refusing to start: ... No such file or
+    // directory` instead of a version, and `flowd --config <path> --version`
+    // silently *started the daemon* rather than printing one. Both are wrong
+    // for a question that never needed a config to answer, and the second is
+    // actively harmful — asking a binary what version it is should not leave a
+    // daemon running.
+    if wants_version(&args) {
+        println!(
+            "{}",
+            forge_core::version_line("flowd", env!("CARGO_PKG_VERSION"))
+        );
+        return ExitCode::SUCCESS;
+    }
+    if wants_help(&args) {
+        println!(
+            "{}",
+            forge_core::version_line("flowd", env!("CARGO_PKG_VERSION"))
+        );
+        println!();
+        println!("The per-node daemon (docs/technical/daemon.md).");
+        println!();
+        println!("Usage: flowd [--config <path>]");
+        println!();
+        println!("Options:");
+        println!("      --config <path>  Config file to load [default: {DEFAULT_CONFIG_PATH}]");
+        println!("  -V, --version        Print version");
+        println!("  -h, --help           Print help");
+        return ExitCode::SUCCESS;
+    }
+
+    let config_path = parse_config_path(args.into_iter());
 
     // policy.yaml is config.yaml's sibling — see
     // `forge_flowd::selfcheck`'s doc comment on why this is derived rather
@@ -320,6 +355,22 @@ fn main() -> ExitCode {
 /// flags — a socket-path override belongs to config.yaml, not the CLI
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
+/// Whether `--version`/`-V` appears anywhere in `args`.
+///
+/// Answered before the config is read, and *before* `parse_config_path`,
+/// which ignores unrecognised flags — that fall-through is what made
+/// `flowd --config <path> --version` start the daemon instead of printing a
+/// version.
+fn wants_version(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--version" || a == "-V")
+}
+
+/// Whether `--help`/`-h` appears anywhere in `args`. Same reasoning as
+/// [`wants_version`].
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
+}
+
 fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
@@ -337,6 +388,36 @@ fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn version_is_recognised_on_its_own() {
+        assert!(wants_version(&argv(&["--version"])));
+        assert!(wants_version(&argv(&["-V"])));
+        assert!(wants_help(&argv(&["--help"])));
+        assert!(wants_help(&argv(&["-h"])));
+    }
+
+    /// The regression: `--version` after `--config` used to be swallowed by
+    /// `parse_config_path`, so flowd started serving instead of answering.
+    #[test]
+    fn version_is_recognised_even_after_a_config_flag() {
+        assert!(wants_version(&argv(&[
+            "--config",
+            "/tmp/c.yaml",
+            "--version"
+        ])));
+        assert!(wants_version(&argv(&["--config=/tmp/c.yaml", "-V"])));
+    }
+
+    #[test]
+    fn an_ordinary_serve_invocation_asks_for_neither() {
+        assert!(!wants_version(&argv(&["--config", "/tmp/c.yaml"])));
+        assert!(!wants_help(&argv(&["--config", "/tmp/c.yaml"])));
+    }
 
     #[test]
     fn defaults_to_the_standard_config_path() {
