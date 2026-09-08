@@ -54,7 +54,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use forge_core::bound::{self, BoundError, RunStepArgs};
+use forge_core::bound::{self, BoundError, DryRunArgs, RunStepArgs, WouldRun};
 use forge_core::cache;
 use forge_core::step::{StepExecutor, StepRequest};
 use forge_core::SandboxConfig;
@@ -936,6 +936,165 @@ impl RunExecutor {
             Err(BoundError::Protocol(message)) => {
                 capability_refusal(format!("flowd protocol error: {message}"))
             }
+        }
+    }
+
+    /// `docs/technical/daemon.md` §4's `dry_run` amendment
+    /// (`workctl-flow-show-dry-run`): ask flowd whether it would grant this
+    /// step's exact capability/secret request right now, without running
+    /// anything — the one non-acting request the wire protocol defines. Used
+    /// by `workctl flow show` and forgectl's [`describe_lines`] so both
+    /// surfaces report flowd's own verdict rather than re-deriving one from a
+    /// local copy of grants that no longer exists in this process at all
+    /// (`daemon.md` §2, §10) — `forge_core::container_capability::describe`,
+    /// this function's in-process predecessor, is gone for exactly that
+    /// reason.
+    ///
+    /// A step with no `capabilities`/`secrets` declared never asks flowd
+    /// anything, the same "nothing to grant" shortcut
+    /// [`Self::run_full_env_with_grants`] takes for a real run — this is
+    /// [`DryRunVerdict::Unconfined`], answered locally. A step that declares
+    /// either but has nothing confining it (no `container:` on the step and
+    /// no caller-supplied `sandbox`) is refused locally too, before any
+    /// socket is touched — the exact same structural fact
+    /// [`Self::run_full_env_with_grants`] already refuses on, true
+    /// regardless of what any operator's grants say, so answering it without
+    /// a round trip is not a guess about flowd's *policy*.
+    pub fn dry_run_step(
+        &self,
+        step: &FlowStep,
+        sandbox: Option<&SandboxConfig>,
+        flowd_socket: &Path,
+        project: &str,
+    ) -> DryRunVerdict {
+        if step.capabilities.is_empty() && step.secrets.is_empty() {
+            return DryRunVerdict::Unconfined;
+        }
+        let Some(step_sandbox) = sandbox_for_step(step, sandbox) else {
+            let mut requested: Vec<&str> = step.capabilities.iter().map(String::as_str).collect();
+            requested.extend(step.secrets.iter().map(String::as_str));
+            return DryRunVerdict::Refused {
+                reason: format!(
+                    "step '{}' declares capabilities/secrets [{}], but nothing confines it: add \
+                     `container: <image>` to the step. A capability or secret without a \
+                     container has nothing to grant it in.",
+                    step.id,
+                    requested.join(", ")
+                ),
+                fix: None,
+            };
+        };
+        crate::lazy_spawn::ensure_flowd_reachable(flowd_socket);
+        match bound::dry_run(
+            DryRunArgs {
+                step_id: &step.id,
+                capabilities: &step.capabilities,
+                secrets: &step.secrets,
+                sandbox: &step_sandbox,
+                project,
+            },
+            flowd_socket,
+            FLOWD_CALLER_COMMAND,
+        ) {
+            Ok(WouldRun {
+                sandbox,
+                secrets,
+                network,
+            }) => DryRunVerdict::Granted {
+                sandbox,
+                secrets,
+                network,
+            },
+            Err(BoundError::Refused(refusal)) => DryRunVerdict::Refused {
+                reason: refusal.reason,
+                fix: refusal.fix,
+            },
+            // Unreachable's fuller `daemon.md` §4 message (socket path,
+            // caller command, the systemctl/group check) is what
+            // `capability_refusal` prints for a real run; an audit line
+            // per step wants the short, unmistakable fact instead — see
+            // this type's own doc comment on never guessing "granted" or
+            // "refused" for it.
+            Err(BoundError::Unreachable(_)) => DryRunVerdict::Unavailable {
+                reason: "flowd not reachable".to_string(),
+            },
+            Err(BoundError::Flowd {
+                error_kind,
+                message,
+            }) => DryRunVerdict::Unavailable {
+                reason: format!("flowd error ({error_kind}): {message}"),
+            },
+            Err(BoundError::Protocol(message)) => DryRunVerdict::Unavailable {
+                reason: format!("protocol error: {message}"),
+            },
+        }
+    }
+}
+
+/// One step's dry-run verdict — [`RunExecutor::dry_run_step`]'s return type
+/// and what [`describe_lines`] renders. Every case beyond [`Self::Unconfined`]
+/// reflects flowd's own answer verbatim; nothing here is a locally
+/// re-derived guess (`docs/technical/daemon.md` §2: the grants this used to
+/// check in-process no longer exist in this process at all).
+#[derive(Debug, Clone)]
+pub enum DryRunVerdict {
+    /// The step declares no `capabilities`/`secrets`: there was nothing to
+    /// ask flowd, so nothing was asked.
+    Unconfined,
+    /// flowd would grant this exact request right now: the `SandboxConfig`
+    /// it would run with, the secret *names* it would grant (never values),
+    /// and whether network would be granted.
+    Granted {
+        sandbox: SandboxConfig,
+        secrets: Vec<String>,
+        network: bool,
+    },
+    /// flowd answered `refused` (or the same structural refusal it would
+    /// give, decided locally before any socket was touched — see
+    /// [`RunExecutor::dry_run_step`]'s doc comment). `reason`/`fix` are
+    /// flowd's own text, verbatim, never re-derived.
+    Refused { reason: String, fix: Option<String> },
+    /// flowd could not be asked at all, or did not answer meaningfully
+    /// (`error`, or a malformed/foreign response). Never treated as granted
+    /// or refused — an operator reading this must see "unavailable", not a
+    /// guess dressed up as an answer.
+    Unavailable { reason: String },
+}
+
+/// Render one step's [`DryRunVerdict`] as printable lines — `workctl flow
+/// show`'s and forgectl's shared rendering, so the two surfaces never drift
+/// on wording. Empty for [`DryRunVerdict::Unconfined`]: a step that asked
+/// flowd nothing has nothing to report.
+pub fn describe_lines(step_id: &str, verdict: &DryRunVerdict) -> Vec<String> {
+    match verdict {
+        DryRunVerdict::Unconfined => Vec::new(),
+        // `network` is not read separately here: `sandbox.network`
+        // (rendered by `sandbox_summary`) is flowd's own answer for "what
+        // this container would actually get" — flowd sets it to the egress
+        // network exactly when `network` is true, so the two never
+        // disagree and the bool would only duplicate the summary's own
+        // "network ..." line.
+        DryRunVerdict::Granted {
+            sandbox, secrets, ..
+        } => {
+            let mut line = format!(
+                "    {step_id} [granted] {}",
+                forge_sandbox::sandbox_summary(sandbox)
+            );
+            if !secrets.is_empty() {
+                line.push_str(&format!(", secrets: {}", secrets.join(", ")));
+            }
+            vec![line]
+        }
+        DryRunVerdict::Refused { reason, fix } => match fix {
+            Some(fix) => vec![
+                format!("    {step_id} [refused] {reason}"),
+                format!("      fix: {fix}"),
+            ],
+            None => vec![format!("    {step_id} [refused] {reason}")],
+        },
+        DryRunVerdict::Unavailable { reason } => {
+            vec![format!("    {step_id}: grant status unavailable: {reason}")]
         }
     }
 }

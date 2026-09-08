@@ -451,6 +451,22 @@ fn resolve_run_step(
         roots.default_proxy.as_deref(),
     );
 
+    // `workctl-flow-show-dry-run`, `docs/technical/daemon.md` §4's `dry_run`
+    // amendment: the one non-acting request. Everything above this point —
+    // peer check (`handle_connection`), resolving `capabilities`/`secrets`/
+    // `network_grants`, and building the `SandboxConfig` — is real and
+    // already happened; everything below (secrets directory, image
+    // resolution, spawn, the run ledger) never runs for a dry-run request.
+    // No gate-audit line either: that log is `gate`-only, and this request
+    // acted on nothing for either log to record.
+    if request.dry_run {
+        return RunStepResponse::WouldRun {
+            sandbox,
+            secrets: request.secrets.clone(),
+            network: granted.network(),
+        };
+    }
+
     if let Err(message) = forge_sandbox::refuse_without_docker() {
         return RunStepResponse::Error {
             error_kind: "docker".to_string(),
