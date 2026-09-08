@@ -639,7 +639,28 @@ mod tests {
         forge_sandbox::docker_available()
     }
 
+    /// `server-rs-scratch-roots-leaks-tmp-dirs`: every call used to create a
+    /// new `/tmp/flowd-server-test-<pid>-<nanos>-<name>/` and never removed
+    /// it — confirmed by hundreds of leftover directories accumulated on
+    /// this shared host from past test runs. A `Drop`-based guard (the fix
+    /// `crates/core/src/bound.rs`'s equivalent leak got) does not fit here
+    /// cleanly: several of this file's own tests deliberately extract just
+    /// `.run_root` from one `scratch_roots(...)` call and go on using it
+    /// long after that expression ends (e.g. to write a secret file a
+    /// *different* `scratch_roots(...)` call's request later reads), so a
+    /// guard tied to the call's own temporary would delete the directory
+    /// before the test was done with it — rewriting every such call site to
+    /// keep a guard alive is possible but easy to get subtly wrong per
+    /// site. Sweeping instead: each call opportunistically removes any
+    /// sibling `flowd-server-test-<pid>-*` directory whose `<pid>` no
+    /// longer exists (`/proc/<pid>`, Linux-only — this crate already
+    /// targets Linux only, see `peercred.rs`'s own `SO_PEERCRED` use) —
+    /// never the current process's own still-running directories, so this
+    /// cannot race or prematurely delete anything a test in *this* process
+    /// is still using, only debris left by a process that has since exited
+    /// (a crashed test binary, or an earlier `cargo test` invocation).
     fn scratch_roots(name: &str) -> ServerRoots {
+        sweep_dead_scratch_dirs();
         let dir = std::env::temp_dir().join(format!(
             "flowd-server-test-{}-{}-{name}",
             std::process::id(),
@@ -653,6 +674,33 @@ mod tests {
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
             default_proxy: None,
+        }
+    }
+
+    fn sweep_dead_scratch_dirs() {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("flowd-server-test-"))
+            else {
+                continue;
+            };
+            let Some(pid_str) = rest.split('-').next() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == std::process::id() {
+                continue;
+            }
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
 
