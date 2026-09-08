@@ -573,17 +573,15 @@ mod tests {
         })
     }
 
-    fn scratch_socket(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "flowd-bound-test-{}-{}-{name}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("flowd.sock")
+    /// Returns the scratch directory alongside the socket path so the
+    /// caller can bind the latter to a local variable for the rest of the
+    /// test — dropping the former (removing the directory, per
+    /// [`ScratchDir`]'s own `Drop`) deletes the socket file too, so it must
+    /// outlive every use of the path this function returns.
+    fn scratch_socket(name: &str) -> (ScratchDir, PathBuf) {
+        let dir = ScratchDir::new(name);
+        let socket_path = dir.join("flowd.sock");
+        (dir, socket_path)
     }
 
     fn args<'a>(
@@ -610,7 +608,7 @@ mod tests {
 
     #[test]
     fn run_step_turns_a_refused_response_into_a_refusal_error() {
-        let socket_path = scratch_socket("refused");
+        let (_scratch, socket_path) = scratch_socket("refused");
         let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
             reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
             fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
@@ -639,7 +637,7 @@ mod tests {
 
     #[test]
     fn run_step_turns_a_ran_response_into_a_ran_step() {
-        let socket_path = scratch_socket("ran");
+        let (_scratch, socket_path) = scratch_socket("ran");
         let handle = serve_once(&socket_path, |req| {
             assert_eq!(req.step_id, "fetch");
             assert_eq!(req.commands, vec!["true".to_string()]);
@@ -673,7 +671,7 @@ mod tests {
 
     #[test]
     fn run_step_turns_an_error_response_into_a_flowd_error() {
-        let socket_path = scratch_socket("error");
+        let (_scratch, socket_path) = scratch_socket("error");
         let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Error {
             error_kind: "docker".to_string(),
             message: "docker daemon unreachable".to_string(),
@@ -762,17 +760,64 @@ mod tests {
 
     // ---- lazy spawn (`docs/technical/lazy-spawn.md`) ----
 
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "flowd-lazy-spawn-test-{}-{}-{name}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A scratch directory scoped to one test invocation, for fixtures
+    /// (binaries to resolve, sockets to bind) that must not be visible to
+    /// any other test.
+    ///
+    /// `bound-stale-socket-test-flaky-under-parallel-suite`: this file's own
+    /// `claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process`
+    /// was seen once to fail with `Err(AlreadyServing)` under a full `cargo
+    /// test --workspace` run, immediately after a prior run had left real
+    /// fixture processes (`crates/ci/tests/lazy_spawn.rs`'s
+    /// `fake-flowd-fixture-copy`, a *different* crate's tests, sharing this
+    /// same host's `/tmp`) still alive in the background. The name+pid+nanos
+    /// path below was already effectively unique per invocation (confirmed:
+    /// 200k back-to-back `SystemTime::now()` calls on this host never
+    /// repeated a nanosecond), so a same-name collision was never the literal
+    /// mechanism — but the fix `lazy-spawn.md`'s reviewers asked for either
+    /// way is to stop *trusting* a path is empty and start *making* it empty:
+    /// clearing on the way in, exactly as `workctl`'s own `TempStore` fixture
+    /// already does for the identical reason (see its doc comment in
+    /// `workctl/src/tests/flow.rs`) — "a run killed mid-test would otherwise
+    /// leave [something] behind, and the next run ... would load somebody
+    /// else's" — plus clearing again on the way out via `Drop`, so a test
+    /// never leaves a scratch directory, a socket file, or (had one been
+    /// created here) a process's mount point behind on a host shared with
+    /// other users, panic or no.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> ScratchDir {
+            let dir = std::env::temp_dir().join(format!(
+                "flowd-lazy-spawn-test-{}-{}-{name}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            // Cleared on the way in as well as the way out: whatever this
+            // test's own assertions assume about this path (empty, or
+            // containing exactly the fixture the test itself just wrote)
+            // must be true because this call just made it true, not because
+            // nothing else was ever expected to touch it.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            ScratchDir(dir)
+        }
+    }
+
+    impl std::ops::Deref for ScratchDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// Writes an executable file at `path` (any content — resolution only
@@ -795,7 +840,7 @@ mod tests {
 
     #[test]
     fn flowd_bin_override_wins_even_when_a_release_build_also_exists() {
-        let dir = scratch_dir("flowd-bin-wins");
+        let dir = ScratchDir::new("flowd-bin-wins");
         let repo_root = dir.join("repo");
         std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
         let release = touch_executable(&repo_root.join("target/release/flowd"));
@@ -808,7 +853,7 @@ mod tests {
 
     #[test]
     fn unset_flowd_bin_prefers_release_build_over_path() {
-        let dir = scratch_dir("release-over-path");
+        let dir = ScratchDir::new("release-over-path");
         let repo_root = dir.join("repo");
         std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
         let release = touch_executable(&repo_root.join("target/release/flowd"));
@@ -824,7 +869,7 @@ mod tests {
 
     #[test]
     fn path_is_used_when_no_override_and_no_release_build_exist() {
-        let dir = scratch_dir("path-fallback");
+        let dir = ScratchDir::new("path-fallback");
         let repo_root = dir.join("repo-with-no-target-dir");
         std::fs::create_dir_all(&repo_root).unwrap();
 
@@ -839,7 +884,7 @@ mod tests {
 
     #[test]
     fn target_debug_is_excluded_at_every_position() {
-        let dir = scratch_dir("debug-excluded");
+        let dir = ScratchDir::new("debug-excluded");
 
         // Position 1: an explicit $FLOWD_BIN pointed at a debug build.
         let repo_root = dir.join("repo");
@@ -858,14 +903,14 @@ mod tests {
 
     #[test]
     fn a_nonexecutable_file_at_flowd_bin_is_not_used() {
-        let dir = scratch_dir("nonexec");
+        let dir = ScratchDir::new("nonexec");
         let not_exec = touch_nonexecutable(&dir.join("flowd"));
         assert_eq!(resolve_flowd_binary(Some(&not_exec), None, None), None);
     }
 
     #[test]
     fn no_binary_anywhere_resolves_to_none() {
-        let dir = scratch_dir("nothing-anywhere");
+        let dir = ScratchDir::new("nothing-anywhere");
         let repo_root = dir.join("repo-with-nothing-built");
         std::fs::create_dir_all(&repo_root).unwrap();
         let empty_path_dir = dir.join("empty-path");
@@ -882,7 +927,7 @@ mod tests {
 
     #[test]
     fn claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process() {
-        let dir = scratch_dir("claim-stale");
+        let dir = ScratchDir::new("claim-stale");
         let socket_path = dir.join("flowd.sock");
         {
             // Bind once, then drop without unlinking — `UnixListener`'s
@@ -898,7 +943,7 @@ mod tests {
 
     #[test]
     fn claim_unix_socket_does_not_clobber_a_live_socket() {
-        let dir = scratch_dir("claim-live");
+        let dir = ScratchDir::new("claim-live");
         let socket_path = dir.join("flowd.sock");
         let live = UnixListener::bind(&socket_path).unwrap();
 
@@ -929,7 +974,7 @@ mod tests {
 
     #[test]
     fn claim_unix_socket_race_exactly_one_of_many_wins() {
-        let dir = scratch_dir("claim-race");
+        let dir = ScratchDir::new("claim-race");
         let socket_path = std::sync::Arc::new(dir.join("flowd.sock"));
 
         let handles: Vec<_> = (0..8)
