@@ -304,6 +304,42 @@ vocabulary (`known_capability_names`). Secret *names* are not a closed
 vocabulary — a name with no grant fails the set-match, same outcome,
 different reason string.
 
+**Upgrade note — every node must upgrade past `flowd-secrets` before any
+project commits `secrets:`.** A `FlowStep`'s `secrets:` is parsed under
+`#[serde(deny_unknown_fields)]` (`crates/flow/src/parse.rs`'s `StepYaml`); a
+`CiStep`'s (`.forgectl.yaml`'s `ci.workflow[].secrets`) is checked the
+sibling way this file's own keys always are — `crate::config_keys`'s
+per-section inventory (`PROJECT_SECTIONS`), which refuses an unlisted key by
+name rather than silently dropping it. Both mechanisms reach the same
+result: an older `forgectl`/`flowd` build that predates this feature does
+not know the `secrets:` key at all, and refuses to parse — not silently
+ignore — a flow or `.forgectl.yaml` that names it. This is the same
+fail-closed shape `network_grants`' own upgrade note above describes, but
+sharper: that one is a *node* that keeps running until an operator adds a
+grant; this one is a *node whose binary is simply too old to read the
+record at all*, which means every node in a fleet must run a build that
+includes this feature before any committed workflow first writes `secrets:`
+on a step — the plan repo and flow files are shared, so the oldest node in
+the fleet is what decides whether a `secrets:`-bearing commit parses
+anywhere. Roll out flowd/forgectl fleet-wide first; only then commit the
+first `secrets:` step.
+
+**Operator note — `AmbientCapabilities=CAP_CHOWN` on `flowd.service`.**
+§6.4's file-mount delivery chowns each secret file to the *caller's* uid
+(not flowd's own) so the confined container — running `--user <uid>:<gid>`
+— can read a file the caller cannot reach by host path. `chown(2)` to a uid
+other than the calling process's own requires `CAP_CHOWN` on Linux; §9's
+unit runs flowd as the unprivileged `flowd` user with no capability grant,
+which is sufficient for every mechanism through `flowd-network-egress` but
+not for this one. An operator upgrading to `flowd-secrets` must add
+`AmbientCapabilities=CAP_CHOWN` (and `CapabilityBoundingSet=CAP_CHOWN`) to
+`flowd.service` — §9's unit below has been updated to include it. Without
+it, `write_secret_dir`'s chown fails and the run refuses
+`error{internal}` before spawning anything (§8's "Secrets dir cannot be
+created / chowned" row) — a loud, fail-closed break, never a silent
+plaintext leak, but one every operator upgrading a real (non-dogfood,
+separate-uid) install must actually do, not merely read about.
+
 ### 5.2 `/etc/flowd/policy.yaml`
 
 ```yaml
@@ -490,6 +526,14 @@ After=docker.service
 User=flowd
 Group=flowd
 SupplementaryGroups=docker
+# `flowd-secrets` §6.4: chowning a granted secret's per-run file to the
+# *caller's* uid (not flowd's own, so the confined `--user <uid>:<gid>`
+# container can read it) needs CAP_CHOWN — flowd otherwise runs fully
+# unprivileged. Compatible with NoNewPrivileges=yes below: an ambient
+# capability systemd grants before exec is not the setuid/file-capability
+# escalation that flag blocks.
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=CAP_CHOWN
 RuntimeDirectory=flowd
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=no

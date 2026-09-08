@@ -167,6 +167,7 @@ fn a_connection_while_well_within_the_idle_window_is_served_not_refused() {
         kind: "run_step".to_string(),
         step_id: "probe".to_string(),
         capabilities: vec![],
+        secrets: vec![],
         sandbox: None,
         commands: vec!["true".to_string()],
         workdir: std::env::temp_dir().display().to_string(),

@@ -135,6 +135,7 @@ fn run_step_args<'a>(
     RunStepArgs {
         step_id: "fetch",
         capabilities: &[],
+        secrets: &[],
         sandbox,
         commands,
         workdir,

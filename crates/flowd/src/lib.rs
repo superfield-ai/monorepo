@@ -12,6 +12,7 @@ pub mod network;
 pub mod peercred;
 pub mod proxy;
 pub mod reconcile;
+pub mod secrets;
 pub mod selfcheck;
 pub mod server;
 pub mod spawn;

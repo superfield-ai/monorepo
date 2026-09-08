@@ -838,22 +838,25 @@ impl RunExecutor {
         // — no capability grant is applied here any more; that is flowd's
         // job, once (and only if) this step is confined at all.
         let step_sandbox = sandbox_for_step(step, sandbox);
-        if !step.capabilities.is_empty() && step_sandbox.is_none() {
-            // A capability is a property of a *container* this step runs in;
-            // declaring one on a step that ends up unconfined (no `container:`
-            // on the step, and no image passed in by the caller) has nothing
-            // to grant it in. Refusing beats silently running unconfined with
-            // the request simply never checked, which is exactly the "silent
-            // fallback" the capability model exists to rule out — and it is
+        if (!step.capabilities.is_empty() || !step.secrets.is_empty()) && step_sandbox.is_none() {
+            // A capability (or a secret — `flowd-secrets`) is a property of
+            // a *container* this step runs in; declaring one on a step that
+            // ends up unconfined (no `container:` on the step, and no image
+            // passed in by the caller) has nothing to grant it in. Refusing
+            // beats silently running unconfined with the request simply
+            // never checked, which is exactly the "silent fallback" the
+            // capability/secret model exists to rule out — and it is
             // answerable with no I/O, so it stays local rather than costing a
             // round trip to flowd for an answer that never depends on grants.
+            let mut requested: Vec<&str> = step.capabilities.iter().map(String::as_str).collect();
+            requested.extend(step.secrets.iter().map(String::as_str));
             return capability_refusal(format!(
-                "step '{}' declares capabilities [{}], but nothing confines it: add \
+                "step '{}' declares capabilities/secrets [{}], but nothing confines it: add \
                  `container: <image>` to the step, or run it where a CI/sandbox image is \
-                 already configured. A capability without a container has nothing to grant \
-                 it in.",
+                 already configured. A capability or secret without a container has nothing to \
+                 grant it in.",
                 step.id,
-                step.capabilities.join(", ")
+                requested.join(", ")
             ));
         }
         let run_dir = working_dir.as_deref().or(dir);
@@ -889,6 +892,7 @@ impl RunExecutor {
         let args = RunStepArgs {
             step_id: &step.id,
             capabilities: &step.capabilities,
+            secrets: &step.secrets,
             sandbox: &step_sandbox,
             commands: &commands,
             workdir: &workdir,
@@ -1118,6 +1122,12 @@ pub fn ci_command_flow(
             timeout_minutes: None,
             container: None,
             capabilities: capabilities.to_vec(),
+            // `ci.command`'s single desugared step has no `ci.secrets` to
+            // desugar from — only `CiStep` (named `ci.workflow` steps) and
+            // `FlowStep` gain `secrets:` (this feature's acceptance
+            // criteria); a project wanting a secret on its CI run uses
+            // `ci.workflow` instead of the bare `ci.command` string form.
+            secrets: Vec::new(),
             cache: cache.to_vec(),
         }],
         vendor: None,

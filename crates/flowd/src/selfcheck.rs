@@ -22,15 +22,16 @@
 //!   (`run_root`, `<log_root>/ci`; `/var/lib/flowd/repos/` has no listed
 //!   mode of its own in §3, so it is left to `flowd-gate-authority`, the
 //!   feature that first writes into it).
-//! - `SecretSource::File`/`SecretSource::EnvVar` validation belongs to
-//!   `flowd-secrets` — that mechanism (secret grants) does not exist yet, so
-//!   there is nothing real for a check to exercise. Adding a check with
-//!   nothing behind it would be exactly the "assumed rather than proven"
-//!   shortcut this feature's own standard (see the handoff notes) rules out
-//!   for the checks it *does* add. `docker --version` ([`crate`]'s own
-//!   `main.rs`, via `forge_sandbox::docker_available`) and egress-network
-//!   provisioning ([`provision_egress_network`], `flowd-network-egress`/
-//!   `flowd-network-egress-self-provisioned`) are both real now.
+//! - `SecretSource::File`/`SecretSource::EnvVar` validation
+//!   (`flowd-secrets`, criterion 11) is real now: [`real_paths`] folds one
+//!   `ExpectedPath` (mode `0600`, owned `flowd:flowd`) per
+//!   `SecretSource::File` grant into the same table every other row lives
+//!   in, and [`check_secret_env_vars`] confirms every `SecretSource::EnvVar`
+//!   names a variable actually present in flowd's own environment (its
+//!   `EnvironmentFile`). `docker --version` ([`crate`]'s own `main.rs`, via
+//!   `forge_sandbox::docker_available`) and egress-network provisioning
+//!   ([`provision_egress_network`], `flowd-network-egress`/
+//!   `flowd-network-egress-self-provisioned`) are both real too.
 //!
 //! Every row this feature *can* check meaningfully — the binary, the
 //! `/etc/flowd` files and directories, `/run/flowd/`, `/var/lib/flowd/cache/`,
@@ -90,6 +91,7 @@
 //! `flowd` system account.
 
 use crate::config::{load_flowd_config, load_policy_config};
+use crate::secrets::{SecretGrant, SecretSource};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -380,6 +382,7 @@ pub fn real_paths(
     cache_root: &Path,
     run_root: &Path,
     log_root: &Path,
+    secret_grants: &[SecretGrant],
 ) -> Result<Vec<ExpectedPath>, String> {
     // SAFETY: `geteuid`/`getegid` take no arguments and cannot fail.
     let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -483,7 +486,52 @@ pub fn real_paths(
         },
     ]);
 
+    // `flowd-secrets` criterion 11: every `SecretSource::File` must exist,
+    // mode `0600`, owned `flowd:flowd` — folded into the same table/
+    // mechanism every other §3 row uses (`check_paths`), rather than a
+    // bespoke checker, so a secret file loosened to `0644` refuses exactly
+    // the same way a loosened `config.yaml` does, by the same code path.
+    for grant in secret_grants {
+        if let SecretSource::File { file } = &grant.source {
+            entries.push(ExpectedPath {
+                path: file.clone(),
+                expected_uid: flowd_uid,
+                expected_gid: flowd_gid,
+                max_mode: 0o600,
+                label: "a secret_grants File source",
+            });
+        }
+    }
+
     Ok(entries)
+}
+
+/// `flowd-secrets` criterion 11's other half: every `SecretSource::EnvVar`
+/// must name a variable actually present in flowd's own environment (its
+/// `EnvironmentFile`, `daemon.md` §9's unit) — refusing to start otherwise.
+/// `is_set` is injected (rather than reading `std::env` directly) so this is
+/// testable without mutating the real process environment; `main.rs` wires
+/// `|name| std::env::var_os(name).is_some()`.
+pub fn check_secret_env_vars(
+    secret_grants: &[SecretGrant],
+    is_set: impl Fn(&str) -> bool,
+) -> Result<(), SelfCheckFailure> {
+    for grant in secret_grants {
+        if let SecretSource::EnvVar { env_var } = &grant.source {
+            if !is_set(env_var) {
+                return Err(SelfCheckFailure {
+                    path: PathBuf::from(format!("secret_grants[{}]", grant.name)),
+                    message: format!(
+                        "secret '{}' sources from environment variable '{env_var}', which is \
+                         not set in flowd's own environment (its EnvironmentFile, \
+                         docs/technical/daemon.md \u{a7}9) \u{2014} docs/technical/daemon.md \u{a7}3",
+                        grant.name
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run the full self-check: config parsing, then every path in `entries`.
@@ -952,6 +1000,7 @@ mod tests {
             &install.cache_root,
             &install.run_root,
             &install.log_root,
+            &[],
         )
         .unwrap();
         // No binary row in dogfood mode (module doc comment: dropped
@@ -982,11 +1031,136 @@ mod tests {
             &install.cache_root,
             &install.run_root,
             &install.log_root,
+            &[],
         )
         .unwrap();
         let err = check_paths(&entries).unwrap_err();
         assert_eq!(err.path, install.config_path);
         assert!(err.message.contains("644"), "{}", err.message);
         assert!(err.message.contains("600"), "{}", err.message);
+    }
+
+    // ---- `flowd-secrets`, criterion 11 ----
+
+    fn file_source_grant(name: &str, path: &Path) -> SecretGrant {
+        SecretGrant {
+            name: name.to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: SecretSource::File {
+                file: path.to_path_buf(),
+            },
+        }
+    }
+
+    /// A `SecretSource::File` at the required mode (`0600`, owned by this
+    /// process's own ids in dogfood mode) folds into `real_paths`' table and
+    /// passes — proving the row exists and is checked, not merely present in
+    /// the returned list.
+    #[test]
+    fn a_secret_source_file_at_the_required_mode_passes() {
+        let install = DogfoodInstall::build("secret-file-ok");
+        let secret_path = install.run_root.join("registry-token");
+        std::fs::write(&secret_path, "s3cr3t").unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let grants = vec![file_source_grant("registry-token", &secret_path)];
+        let entries = real_paths(
+            &install.config_path,
+            &install.cache_root,
+            &install.run_root,
+            &install.log_root,
+            &grants,
+        )
+        .unwrap();
+        assert!(
+            entries.iter().any(|e| e.path == secret_path),
+            "the secret file must appear in the checked table: {entries:?}"
+        );
+        assert!(check_paths(&entries).is_ok());
+    }
+
+    /// Criterion 11's own standard, mirrored from
+    /// `a_looser_than_required_mode_is_refused_by_path`: a `SecretSource::File`
+    /// loosened below `0600` refuses by name, not merely "would pass a
+    /// correctly-configured install too."
+    #[test]
+    fn a_secret_source_file_looser_than_0600_is_refused_by_name() {
+        let install = DogfoodInstall::build("secret-file-loose");
+        let secret_path = install.run_root.join("registry-token");
+        std::fs::write(&secret_path, "s3cr3t").unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let grants = vec![file_source_grant("registry-token", &secret_path)];
+        let entries = real_paths(
+            &install.config_path,
+            &install.cache_root,
+            &install.run_root,
+            &install.log_root,
+            &grants,
+        )
+        .unwrap();
+        let err = check_paths(&entries).unwrap_err();
+        assert_eq!(err.path, secret_path);
+        assert!(err.message.contains("644"), "{}", err.message);
+        assert!(err.message.contains("600"), "{}", err.message);
+    }
+
+    /// A `SecretSource::File` naming a path that does not exist at all
+    /// refuses by that path, the same "must exist" failure every other §3
+    /// row gets.
+    #[test]
+    fn a_secret_source_file_that_does_not_exist_is_refused_by_name() {
+        let install = DogfoodInstall::build("secret-file-missing");
+        let secret_path = install.run_root.join("does-not-exist");
+        let grants = vec![file_source_grant("registry-token", &secret_path)];
+        let entries = real_paths(
+            &install.config_path,
+            &install.cache_root,
+            &install.run_root,
+            &install.log_root,
+            &grants,
+        )
+        .unwrap();
+        let err = check_paths(&entries).unwrap_err();
+        assert_eq!(err.path, secret_path);
+    }
+
+    /// A `SecretSource::EnvVar` naming a variable actually present passes;
+    /// `check_secret_env_vars` never mutates or reads the real environment
+    /// itself — the predicate is injected — so this is unit-testable without
+    /// setting a real process-wide env var.
+    #[test]
+    fn a_secret_source_env_var_that_is_set_passes() {
+        let grants = vec![SecretGrant {
+            name: "npm-token".to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: SecretSource::EnvVar {
+                env_var: "NPM_TOKEN".to_string(),
+            },
+        }];
+        assert!(check_secret_env_vars(&grants, |name| name == "NPM_TOKEN").is_ok());
+    }
+
+    /// Criterion 11: a `SecretSource::EnvVar` naming a variable *not* set in
+    /// flowd's own environment refuses to start, naming the secret and the
+    /// variable.
+    #[test]
+    fn a_secret_source_env_var_that_is_unset_is_refused_by_name() {
+        let grants = vec![SecretGrant {
+            name: "npm-token".to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: SecretSource::EnvVar {
+                env_var: "NPM_TOKEN".to_string(),
+            },
+        }];
+        let err = check_secret_env_vars(&grants, |_| false).unwrap_err();
+        assert!(err.message.contains("npm-token"), "{}", err.message);
+        assert!(err.message.contains("NPM_TOKEN"), "{}", err.message);
+    }
+
+    #[test]
+    fn no_secret_grants_at_all_trivially_passes_the_env_var_check() {
+        assert!(check_secret_env_vars(&[], |_| false).is_ok());
     }
 }

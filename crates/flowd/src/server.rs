@@ -36,6 +36,7 @@
 use crate::capability::{self, CapabilityGrant, Granted};
 use crate::network::{self, NetworkGrant};
 use crate::peercred::peer_cred;
+use crate::secrets::{self, SecretGrant, SecretResolveError};
 use forge_core::bound::wire::{self, RunStepRequest, RunStepResponse};
 use forge_core::bound::ClaimError;
 use forge_core::SandboxConfig;
@@ -149,6 +150,11 @@ pub struct NodeGrants {
     pub capability_grants: Vec<CapabilityGrant>,
     pub network_grants: Vec<NetworkGrant>,
     pub egress_network: String,
+    /// `flowd-secrets`: what `secrets:` a step may be handed, and from
+    /// where. Re-read fresh on every connection, same as the other two
+    /// grant lists (`daemon.md` §5.2's "re-read from disk on every request"
+    /// applied to the whole grant surface).
+    pub secret_grants: Vec<SecretGrant>,
 }
 
 /// How long [`serve`]'s accept loop sleeps between non-blocking `accept()`
@@ -321,16 +327,56 @@ fn resolve_run_step(
         None
     };
 
-    if !request.capabilities.is_empty() && request.sandbox.is_none() {
+    // `flowd-secrets`, criterion 3: resolving `secrets` against
+    // `secret_grants` is part of the same combined step as capabilities/
+    // network above — "any miss → refused", ahead of the sandbox-null check
+    // below, so an ungranted secret costs exactly as little as an ungranted
+    // capability. Reading the source's plaintext here (rather than only
+    // matching names) is safe to do ahead of the sandbox-null check: nothing
+    // sensitive leaves flowd's own process until `write_secret_dir` below,
+    // which runs only once a real container is known to exist.
+    let resolved_secrets = if request.secrets.is_empty() {
+        Vec::new()
+    } else {
+        match secrets::resolve(
+            &request.step_id,
+            &request.project,
+            &request.secrets,
+            &grants.secret_grants,
+        ) {
+            Ok(resolved) => resolved,
+            Err(SecretResolveError::Refused(reason)) => {
+                return RunStepResponse::Refused { reason, fix: None };
+            }
+            Err(SecretResolveError::Unreadable(message)) => {
+                return RunStepResponse::Error {
+                    error_kind: "internal".to_string(),
+                    message,
+                };
+            }
+        }
+    };
+
+    if (!request.capabilities.is_empty() || !request.secrets.is_empty())
+        && request.sandbox.is_none()
+    {
         // §6 step 2's exact rule, ported from `crates/ci/src/exec.rs`'s
-        // same refusal: "a capability without a container has nothing to
-        // grant it in" — no exception, ever.
+        // same refusal: "a capability [or secret] without a container has
+        // nothing to grant it in" — no exception, ever, and no exception for
+        // a `secrets:` request either (`docs/technical/flowd.md`'s "Secrets"
+        // section: a `prompt` step never gets one, full stop).
+        let requested: Vec<&str> = request
+            .capabilities
+            .iter()
+            .chain(request.secrets.iter())
+            .map(String::as_str)
+            .collect();
         return RunStepResponse::Refused {
             reason: format!(
-                "step '{}' declares capabilities [{}], but sandbox is null: a capability \
-                 without a container has nothing to grant it in",
+                "step '{}' declares capabilities/secrets [{}], but sandbox is null: a \
+                 capability or secret without a container has nothing to grant it in",
                 request.step_id,
-                request.capabilities.join(", ")
+                requested.join(", ")
             ),
             fix: None,
         };
@@ -414,6 +460,53 @@ fn resolve_run_step(
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     );
 
+    // `flowd-secrets`, criterion 4/`daemon.md` §6.4: one `0400` file per
+    // granted secret, under the same per-run directory the reconciliation
+    // sweep (§8) and the unconditional `remove_dir_all` below already own
+    // the lifetime of — nothing here needs its own separate cleanup path.
+    // Bind-mounted read-only at `/run/secrets`, never as `-e NAME=value`
+    // (`docs/technical/flowd.md`'s "Secrets" section: `docker inspect`'s
+    // `Config.Env` must never show it).
+    if !resolved_secrets.is_empty() {
+        if let Err(message) = secrets::write_secret_dir(&run_dir, &resolved_secrets, uid) {
+            // `daemon.md` §8: "Secrets dir cannot be created / chowned →
+            // error{internal} before spawn; nothing ran."
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return RunStepResponse::Error {
+                error_kind: "internal".to_string(),
+                message,
+            };
+        }
+        // This feature's own security review (criterion 9) finding: §6.4's
+        // literal "mkdir -m 0700 <run_root>/<run-id>" would, in a genuine
+        // separate-uid production install, make the granted secret
+        // *unreadable by the very container it was delivered to*. A bind
+        // mount does not relax permission checks — the kernel still walks
+        // every path component's mode against the requesting uid, including
+        // this directory itself — so a `0700`, flowd-owned parent blocks
+        // *any* non-flowd uid from ever traversing into it, regardless of
+        // which mount namespace or path is used to reach it. `0711` (search
+        // only for group/other, no read/write) is what lets the confined
+        // container — running as the caller's own uid, never flowd's —
+        // actually reach the file `write_secret_dir` just chowned to it,
+        // while still refusing every *other* uid both a directory listing
+        // (no `r`) and any file inside it not individually chowned to that
+        // exact uid (each file stays `0400`, checked in
+        // `secrets::write_secret_dir`) — the same "traversal is not content
+        // access" property `/tmp`'s own `1777` relies on. Scoped to only
+        // the secrets branch: a request with no `secrets:` never bind-mounts
+        // this directory into anything, so its mode is moot for it.
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(
+            &run_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o711),
+        );
+        sandbox.docker_args.push("-v".to_string());
+        sandbox
+            .docker_args
+            .push(format!("{}:/run/secrets:ro", run_dir.display()));
+    }
+
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
     let spawned = crate::spawn::run_step_commands(&request, &sandbox, workdir, &label);
     let _ = std::fs::remove_dir_all(&run_dir);
@@ -428,7 +521,16 @@ fn resolve_run_step(
         }
     };
 
-    let mut stderr = spawned.stderr;
+    // `flowd-secrets`, criterion 5/`docs/technical/flowd.md`'s "Output is
+    // scrubbed" rule: every resolved value replaced by
+    // `***REDACTED:<name>***` in both streams, before either sink below (the
+    // ledger — names only, never values — and the `Ran` response this
+    // function returns, which is what the caller's process, its own JSONL
+    // log, and `RunOutput::value()` all see) ever gets the text. Applied
+    // whenever the step had any secret, and skipped otherwise — not a mode a
+    // caller can opt out of.
+    let scrubbed_stdout = secrets::scrub(&spawned.stdout, &resolved_secrets);
+    let mut stderr = secrets::scrub(&spawned.stderr, &resolved_secrets);
     if let Some(warning) = cache_warning {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
@@ -446,7 +548,11 @@ fn resolve_run_step(
         step_id: request.step_id.clone(),
         exit_code: spawned.exit_code,
         duration_ms: spawned.duration_ms,
-        secrets: Vec::new(),
+        // Names only, never values — `resolved_secrets` never reaches the
+        // ledger by value, matching `request.secrets` itself (the request
+        // that was granted, which `resolve` guarantees is exactly what was
+        // resolved, all-or-nothing).
+        secrets: request.secrets.clone(),
         network: granted.network(),
     };
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
@@ -455,7 +561,7 @@ fn resolve_run_step(
 
     RunStepResponse::Ran {
         exit_code: spawned.exit_code,
-        stdout: spawned.stdout,
+        stdout: scrubbed_stdout,
         stderr,
         duration_ms: spawned.duration_ms,
         container_bytes: spawned.container_bytes,
@@ -559,6 +665,18 @@ mod tests {
             capability_grants,
             network_grants: vec![],
             egress_network: "forgectl-egress".to_string(),
+            secret_grants: vec![],
+        }
+    }
+
+    /// `NodeGrants` with `secret_grants` set — for tests exercising
+    /// `flowd-secrets`.
+    fn node_grants_with_secrets(secret_grants: Vec<SecretGrant>) -> NodeGrants {
+        NodeGrants {
+            capability_grants: vec![],
+            network_grants: vec![],
+            egress_network: "forgectl-egress".to_string(),
+            secret_grants,
         }
     }
 
@@ -574,6 +692,7 @@ mod tests {
             capability_grants,
             network_grants,
             egress_network: egress_network.to_string(),
+            secret_grants: vec![],
         }
     }
 
@@ -587,6 +706,7 @@ mod tests {
             kind: "run_step".to_string(),
             step_id: step_id.to_string(),
             capabilities,
+            secrets: vec![],
             sandbox,
             commands: vec!["true".to_string()],
             workdir: std::env::temp_dir().display().to_string(),
@@ -1241,6 +1361,445 @@ mod tests {
             "{response:?}"
         );
         assert!(!expected_dir.exists(), "{}", expected_dir.display());
+    }
+
+    // ---- `flowd-secrets` ----
+
+    fn secret_file_grant(
+        dir: &std::path::Path,
+        name: &str,
+        project: &str,
+        value: &str,
+    ) -> (SecretGrant, PathBuf) {
+        let path = dir.join(name);
+        std::fs::write(&path, value).unwrap();
+        (
+            SecretGrant {
+                name: name.to_string(),
+                step: String::new(),
+                project: project.to_string(),
+                source: crate::secrets::SecretSource::File { file: path.clone() },
+            },
+            path,
+        )
+    }
+
+    fn request_with_secrets(
+        step_id: &str,
+        secrets: Vec<String>,
+        project: &str,
+        sandbox: Option<SandboxConfig>,
+    ) -> RunStepRequest {
+        RunStepRequest {
+            secrets,
+            project: project.to_string(),
+            ..base_request(step_id, vec![], sandbox)
+        }
+    }
+
+    /// Test plan #1: a step requesting an ungranted secret refuses, naming
+    /// the flowd config key to add — zero cost, no docker needed.
+    #[test]
+    fn an_ungranted_secret_is_refused_naming_the_config_key() {
+        let request = request_with_secrets(
+            "push-image",
+            vec!["registry-token".to_string()],
+            "ctl",
+            Some(SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            }),
+        );
+        let response = resolve_run_step(
+            request,
+            &node_grants_with_secrets(vec![]),
+            &scratch_roots("ungranted-secret"),
+            1000,
+        );
+        match response {
+            RunStepResponse::Refused { reason, .. } => {
+                assert!(reason.contains("registry-token"), "{reason}");
+                assert!(reason.contains("secret_grants"), "{reason}");
+                assert!(reason.contains("/etc/flowd/config.yaml"), "{reason}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    /// A `secrets:` request with no confining container refuses the same
+    /// "nothing to grant it in" way an ungranted capability does — no
+    /// exception for a secret, matching `docs/technical/flowd.md`'s "no
+    /// exception for prompt" rule applied at the "no container at all" case
+    /// this function actually enforces.
+    #[test]
+    fn a_secret_with_no_container_is_refused() {
+        // Granted (not merely requested): this test is specifically about
+        // the "no container" branch, not the separate missing-grant
+        // refusal `an_ungranted_secret_is_refused_naming_the_config_key`
+        // already covers — an ungranted secret would refuse for the wrong
+        // reason and pass this assertion vacuously if the "no container"
+        // check itself were deleted.
+        let dir = scratch_roots("secret-no-container").run_root;
+        std::fs::create_dir_all(&dir).unwrap();
+        let (grant, _path) = secret_file_grant(&dir, "registry-token", "ctl", "s3cr3t");
+        let request = request_with_secrets(
+            "push-image",
+            vec!["registry-token".to_string()],
+            "ctl",
+            None,
+        );
+        let response = resolve_run_step(
+            request,
+            &node_grants_with_secrets(vec![grant]),
+            &scratch_roots("secret-no-container"),
+            1000,
+        );
+        match response {
+            RunStepResponse::Refused { reason, .. } => {
+                assert!(reason.contains("nothing to grant it in"), "{reason}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Criterion 3: capabilities and secrets are one combined all-or-nothing
+    /// set. A step whose `network` capability is fully granted still
+    /// refuses the whole request when its `secrets` is not.
+    #[test]
+    fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
+        let dir = scratch_roots("combined-set").run_root;
+        std::fs::create_dir_all(&dir).unwrap();
+        let capability_grants = vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }];
+        let network_grants = vec![NetworkGrant {
+            step: String::new(),
+            proxy: Some("http://proxy:3128".to_string()),
+            allow: vec![],
+        }];
+        let grants = NodeGrants {
+            capability_grants,
+            network_grants,
+            egress_network: "forgectl-egress".to_string(),
+            secret_grants: vec![],
+        };
+        let mut request = request_with_secrets(
+            "fetch",
+            vec!["registry-token".to_string()],
+            "ctl",
+            Some(SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            }),
+        );
+        request.capabilities = vec!["network".to_string()];
+        let response = resolve_run_step(request, &grants, &scratch_roots("combined-set"), 1000);
+        match response {
+            RunStepResponse::Refused { reason, .. } => {
+                assert!(reason.contains("registry-token"), "{reason}");
+            }
+            other => panic!(
+                "a fully-granted capability must not make an ungranted secret slip through: \
+                 {other:?}"
+            ),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A secret grant scoped to a different project than the request
+    /// refuses, even though the name and step match exactly —
+    /// `SecretGrant.project` is not optional scoping, it is load-bearing.
+    #[test]
+    fn a_secret_granted_to_a_different_project_is_refused() {
+        let dir = scratch_roots("project-mismatch").run_root;
+        std::fs::create_dir_all(&dir).unwrap();
+        let (grant, _path) = secret_file_grant(&dir, "registry-token", "other-project", "s3cr3t");
+        let request = request_with_secrets(
+            "push-image",
+            vec!["registry-token".to_string()],
+            "ctl",
+            Some(SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            }),
+        );
+        let response = resolve_run_step(
+            request,
+            &node_grants_with_secrets(vec![grant]),
+            &scratch_roots("project-mismatch"),
+            1000,
+        );
+        assert!(
+            matches!(response, RunStepResponse::Refused { .. }),
+            "{response:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `crate::reconcile::reconcile_orphans`'s own tests (this same lib test
+    /// binary) sweep `docker rm -f` over *every* `flowd.run`-labeled
+    /// container on this host, any value, by design (that module's own doc
+    /// comment). This test deliberately keeps a `flowd.run=...`-labeled
+    /// container alive for a couple of seconds (the polling window below),
+    /// so without coordination a concurrently-running reconcile test could
+    /// remove it out from under this one — reproduced directly. A
+    /// cross-thread `Mutex` cannot fix this (`reconcile`'s sweep is a real
+    /// `docker` call, not in-process state), so this borrows
+    /// `tests/network_egress_self_provisioning.rs`'s own fix for the
+    /// identical hazard: a `flock` on a fixed, well-known path both this
+    /// test and that integration test agree on.
+    fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
+        let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .expect("open cross-process test lock file");
+        let rc =
+            unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+        assert_eq!(rc, 0, "flock({}) failed", path.display());
+        file
+    }
+
+    /// Test plan #2/#3, real docker: a granted secret appears at
+    /// `/run/secrets/<name>` inside the container; `docker inspect`'s
+    /// `Config.Env` never shows it — inspected on the *actual live
+    /// container this request spawns*, while it still exists, not inferred
+    /// from the argv this crate built; and output containing the literal
+    /// value comes back scrubbed rather than plaintext.
+    ///
+    /// Wrapped in a bounded retry, same reasoning and shape as
+    /// `crate::reconcile::tests`' own `try_labeled_orphan_reconciliation`:
+    /// this host's shared, concurrently-loaded docker daemon can kill or
+    /// lose a scratch container for reasons outside this test's control
+    /// (observed directly: an unexpected non-zero exit or a container that
+    /// vanishes before the polling thread ever gets to inspect it). Those
+    /// two specific, environmental symptoms are retried; every actual
+    /// security assertion (the plaintext leaking anywhere) is checked
+    /// inside the attempt and, on failure, panics immediately rather than
+    /// being swallowed by a retry.
+    #[test]
+    fn a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let mut attempts_left = 3;
+        loop {
+            match try_secret_delivery_and_scrub() {
+                Ok(()) => break,
+                Err(message) if attempts_left > 1 => {
+                    attempts_left -= 1;
+                    eprintln!(
+                        "a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed: \
+                         retrying after: {message}"
+                    );
+                }
+                Err(message) => panic!("{message}"),
+            }
+        }
+    }
+
+    /// One attempt at the body of
+    /// [`a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed`].
+    /// `Err` is reserved for the two environmental symptoms named there
+    /// (retriable); every other assertion in here `panic!`s/`assert!`s
+    /// directly and is never caught by the caller's retry loop.
+    fn try_secret_delivery_and_scrub() -> Result<(), String> {
+        let _lock = lock_against_concurrent_reconcile_orphans_tests();
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let roots = scratch_roots(&format!("secret-delivery-{suffix}"));
+        std::fs::create_dir_all(&roots.run_root).unwrap();
+        let secret_value = "s3cr3t-flowd-secrets-value";
+        let (grant, _path) =
+            secret_file_grant(&roots.run_root, "registry-token", "ctl", secret_value);
+        let grants = node_grants_with_secrets(vec![grant]);
+        let mut request = request_with_secrets(
+            "push-image",
+            vec!["registry-token".to_string()],
+            "ctl",
+            Some(SandboxConfig {
+                image: "alpine:3".to_string(),
+                ..Default::default()
+            }),
+        );
+        request.run_id = format!("secret-delivery-run-{suffix}");
+        // `forge_sandbox::docker_argv` derives the container's `--user` from
+        // the *workdir's own owner* (`owner_of`), not directly from
+        // `SO_PEERCRED` — so this test's workdir must actually be owned by
+        // the uid this test chowns the secret file to (its own real uid),
+        // the same way a caller's own worktree is normally owned by the uid
+        // that submitted the request. The default temp-dir workdir
+        // `base_request` uses is frequently root-owned on a shared host,
+        // which would silently run the container as a different uid than
+        // the one the secret was delivered to.
+        let workdir_dir = roots.run_root.parent().unwrap().join("workdir");
+        std::fs::create_dir_all(&workdir_dir).unwrap();
+        request.workdir = workdir_dir.display().to_string();
+        // Reads the delivered file, echoes the literal value (to prove the
+        // scrub), and sleeps briefly so the polling thread below has a real
+        // window to `docker inspect` the container before it exits and is
+        // removed.
+        request.commands = vec![format!(
+            "cat /run/secrets/registry-token && echo \"literal: {secret_value}\" && sleep 1"
+        )];
+        let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
+        let live_run_dir = roots.run_root.join(&request.run_id);
+
+        let (response, inspected_env, observed_run_dir_mode) = std::thread::scope(|scope| {
+            // `chown` to a uid other than flowd's own process uid needs
+            // `CAP_CHOWN` (this module's own `secrets::write_secret_dir`
+            // doc comment) — this dev/test environment runs the "caller"
+            // and flowd itself as the same uid, exactly as `lazy-spawn.md`
+            // §8's dogfood posture does in production too, so this is the
+            // realistic uid to chown to here, not a arbitrary/different one
+            // this process has no privilege to hand a file to.
+            let my_uid = unsafe { libc::getuid() };
+            let grants_ref = &grants;
+            let roots_ref = &roots;
+            let handle =
+                scope.spawn(move || resolve_run_step(request, grants_ref, roots_ref, my_uid));
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut inspected_env = None;
+            let mut observed_run_dir_mode = None;
+            while std::time::Instant::now() < deadline {
+                // Security-review finding (criterion 9): the per-run
+                // secrets directory must be traversable by a uid other
+                // than flowd's own (`0711`, not the general-case `0700`)
+                // or a genuine separate-uid production install could never
+                // actually deliver a secret at all — see this mode change's
+                // own doc comment in `resolve_run_step`. Observed here,
+                // while the directory still exists (it is removed
+                // unconditionally once `resolve_run_step` returns).
+                if observed_run_dir_mode.is_none() {
+                    if let Ok(metadata) = std::fs::metadata(&live_run_dir) {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        observed_run_dir_mode = Some(metadata.permissions().mode() & 0o777);
+                    }
+                }
+                if let Ok(ids) = crate::spawn::containers_with_label(&label) {
+                    if let Some(id) = ids.into_iter().next() {
+                        if let Ok(output) = std::process::Command::new("docker")
+                            .args(["inspect", "--format", "{{json .Config.Env}}", &id])
+                            .output()
+                        {
+                            if output.status.success() {
+                                inspected_env =
+                                    Some(String::from_utf8_lossy(&output.stdout).to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            (handle.join().unwrap(), inspected_env, observed_run_dir_mode)
+        });
+
+        let RunStepResponse::Ran {
+            exit_code, stdout, ..
+        } = response
+        else {
+            panic!("expected Ran, got {response:?}");
+        };
+
+        // The plaintext-leak assertions run first and unconditionally,
+        // regardless of exit code — even a killed/flaky container's
+        // captured output must never contain it.
+        assert!(
+            !stdout.contains(secret_value),
+            "the plaintext value must never reach the caller: {stdout}"
+        );
+        if let Some(env_json) = &inspected_env {
+            assert!(
+                !env_json.contains(secret_value),
+                "docker inspect's Config.Env must never show the secret: {env_json}"
+            );
+        }
+        if let Some(mode) = observed_run_dir_mode {
+            assert_eq!(
+                mode, 0o711,
+                "the secrets directory must be 0711 (search-only for group/other) while \
+                 secrets are mounted from it, or a genuine separate-uid container could never \
+                 traverse into it at all — see this security-review finding's own comment in \
+                 resolve_run_step"
+            );
+        }
+
+        // Environmental symptoms, retried rather than asserted: a
+        // shared-host docker daemon killing this scratch container, or the
+        // polling thread never catching it alive.
+        if exit_code != Some(0) {
+            return Err(format!(
+                "unexpected exit_code {exit_code:?}, stdout: {stdout}"
+            ));
+        }
+        if inspected_env.is_none() {
+            return Err(
+                "the polling thread never observed the container before it exited".to_string(),
+            );
+        }
+
+        // Only reached on a clean, fully-observed run: the positive proof
+        // that scrubbing actually happened (not merely "no leak"), checked
+        // last so a retry never masks it.
+        assert!(
+            stdout.contains("***REDACTED:registry-token***"),
+            "output must be scrubbed: {stdout}"
+        );
+
+        std::fs::remove_dir_all(&roots.run_root).ok();
+        Ok(())
+    }
+
+    /// Criterion 4: the per-run secrets directory is torn down with the run,
+    /// same as the general run-directory lifecycle.
+    #[test]
+    fn the_secrets_directory_does_not_survive_a_normal_run() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let roots = scratch_roots("secret-dir-lifecycle");
+        std::fs::create_dir_all(&roots.run_root).unwrap();
+        let (grant, _path) = secret_file_grant(&roots.run_root, "registry-token", "ctl", "s3cr3t");
+        let mut request = request_with_secrets(
+            "push-image",
+            vec!["registry-token".to_string()],
+            "ctl",
+            Some(SandboxConfig {
+                image: "alpine:3".to_string(),
+                ..Default::default()
+            }),
+        );
+        request.run_id = "secret-dir-lifecycle-run".to_string();
+        let expected_dir = roots.run_root.join(&request.run_id);
+        // Same reasoning as the delivery test above: chown to a uid other
+        // than flowd's own needs `CAP_CHOWN`, which this dev/test process
+        // does not have, so this uses its own real uid.
+        let response = resolve_run_step(
+            request,
+            &node_grants_with_secrets(vec![grant]),
+            &roots,
+            unsafe { libc::getuid() },
+        );
+        assert!(
+            matches!(response, RunStepResponse::Ran { .. }),
+            "{response:?}"
+        );
+        assert!(!expected_dir.exists(), "{}", expected_dir.display());
+        std::fs::remove_dir_all(&roots.run_root).ok();
     }
 
     /// End-to-end over a real unix socket pair: proves `handle_connection`

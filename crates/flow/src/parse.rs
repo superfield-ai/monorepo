@@ -77,6 +77,11 @@ pub struct StepYaml {
     /// does and does not grant by itself.
     #[serde(default)]
     capabilities: StringOrMany,
+    /// `secrets:` — named secrets this step requests be delivered into its
+    /// container; see `forge_core::FlowStep::secrets`'s doc for the
+    /// mechanism and why it is refused on a prompt step, no exception.
+    #[serde(default)]
+    secrets: StringOrMany,
     /// `cache:` — named build/dependency caches this step wants
     /// restored/saved; see `forge_core::cache`'s module doc for the
     /// mechanism.
@@ -345,6 +350,22 @@ impl TryFrom<FlowYaml> for Flow {
                         ));
                     }
                 }
+                let secrets = s.secrets.into_values();
+                if !secrets.is_empty() && kind == forge_core::StepKind::Prompt {
+                    return Err(format!(
+                        "Step '{}' declares secrets: on a prompt step — secrets are delivered \
+                         into the container a run: step is confined in, and a prompt step has no \
+                         container of its own here. This has no exception, unlike capabilities: \
+                         (see docs/technical/flowd.md's \"Secrets\" section on why a prompt step \
+                         never gets one).",
+                        s.id
+                    ));
+                }
+                // Secret *names* are not a closed vocabulary the way
+                // capability names are (`forge_core::FlowStep::secrets`'s
+                // doc comment) — flowd's own `secret_grants` match is the
+                // only place an unknown name is ever refused, so there is no
+                // equivalent `is_known_capability`-style check here.
                 let cache: Vec<forge_core::CacheMount> =
                     s.cache.into_iter().map(Into::into).collect();
                 if !cache.is_empty() && kind == forge_core::StepKind::Prompt {
@@ -381,6 +402,7 @@ impl TryFrom<FlowYaml> for Flow {
                     timeout_minutes: s.timeout_minutes,
                     container: s.container,
                     capabilities,
+                    secrets,
                     cache,
                 })
             })
@@ -614,6 +636,7 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 || source.timeout_minutes.is_some()
                 || source.container.is_some()
                 || !source.capabilities.is_empty()
+                || !source.secrets.is_empty()
                 || !source.cache.is_empty()
                 || source.strategy.is_some())
         {
@@ -1189,5 +1212,49 @@ mod tests {
             flow.steps[2].needs,
             vec!["build[os=linux]", "build[os=macos]"]
         );
+    }
+
+    // ---- `flowd-secrets` ----
+
+    #[test]
+    fn a_run_step_declaring_secrets_parses_them_in_order() {
+        let flow = parse_flow_yaml(
+            "name: ci\nsteps:\n  - id: push\n    run: make push\n    container: ci:1\n    secrets: [registry-token, npm-token]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            flow.steps[0].secrets,
+            vec!["registry-token".to_string(), "npm-token".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_run_step_with_no_secrets_defaults_to_empty() {
+        let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: build\n    run: echo hi\n").unwrap();
+        assert!(flow.steps[0].secrets.is_empty());
+    }
+
+    /// Test plan: "A prompt step declaring `secrets:` is refused by name" —
+    /// no exception, unlike nothing else in this schema; matches the
+    /// existing `capabilities:`-on-a-prompt-step refusal in shape.
+    #[test]
+    fn a_prompt_step_declaring_secrets_is_refused_by_name() {
+        let yaml =
+            "name: ci\nsteps:\n  - id: ask\n    prompt: hello\n    secrets: [registry-token]\n";
+        let err = parse_flow_yaml(yaml).unwrap_err();
+        assert!(err.contains("ask"), "{}", err);
+        assert!(err.contains("secrets:"), "{}", err);
+        assert!(err.contains("prompt step"), "{}", err);
+    }
+
+    /// A single secret name (not a YAML list) is accepted, the same
+    /// `StringOrMany` convention `capabilities:`/`runs-on:` already follow.
+    #[test]
+    fn a_single_scalar_secret_is_accepted() {
+        let flow = parse_flow_yaml(
+            "name: ci\nsteps:\n  - id: push\n    run: make push\n    container: ci:1\n    secrets: registry-token\n",
+        )
+        .unwrap();
+        assert_eq!(flow.steps[0].secrets, vec!["registry-token".to_string()]);
     }
 }

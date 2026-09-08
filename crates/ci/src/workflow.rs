@@ -74,6 +74,7 @@ pub fn ci_workflow_step(step: &CiStep) -> FlowStep {
         id: step.name.clone(),
         run: vec![step.run.clone()],
         capabilities: step.capabilities.clone(),
+        secrets: step.secrets.clone(),
         cache: step.cache.clone(),
         ..FlowStep::default()
     }

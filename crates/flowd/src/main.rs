@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         &config.cache_root,
         &config.run_root,
         &config.log_root,
+        &config.secret_grants,
     ) {
         Ok(entries) => entries,
         Err(message) => {
@@ -67,6 +68,19 @@ fn main() -> ExitCode {
     };
 
     if let Err(failure) = self_check(&config_path, &policy_path, &entries) {
+        eprintln!("flowd: refusing to start: {failure}");
+        return ExitCode::FAILURE;
+    }
+
+    // `flowd-secrets` criterion 11's other half: every `SecretSource::EnvVar`
+    // must name a variable present in flowd's own environment right now —
+    // checked here, alongside the rest of the self-check, before anything
+    // below ever resolves a real request against these grants.
+    if let Err(failure) =
+        forge_flowd::selfcheck::check_secret_env_vars(&config.secret_grants, |name| {
+            std::env::var_os(name).is_some()
+        })
+    {
         eprintln!("flowd: refusing to start: {failure}");
         return ExitCode::FAILURE;
     }
@@ -256,6 +270,7 @@ fn main() -> ExitCode {
                 capability_grants: c.capability_grants,
                 network_grants: c.network_grants,
                 egress_network: c.egress_network,
+                secret_grants: c.secret_grants,
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");

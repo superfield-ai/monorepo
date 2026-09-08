@@ -2,21 +2,25 @@
 //! (`docs/technical/daemon.md` §5.1, §5.2).
 //!
 //! Only the fields the corresponding feature actually acts on are typed
-//! strictly; the sections owned by later ledger features (`secret_grants`,
-//! `push`, and all of `policy.yaml`'s `gate` entries) are accepted as opaque
-//! JSON so that an operator who has already written the full §5.1/§5.2
-//! example (a later feature ships no caller that reads those sections yet,
-//! but the config *file* is the one artifact every flowd feature shares)
-//! does not get an "unparseable config" refusal for content this crate does
-//! not act on yet. `capability_grants` and, as of `flowd-network-egress`,
-//! `network_grants`/`egress_network` are the sections actually enforced, so
-//! they alone are closed and typed (`crate::capability::CapabilityGrant`,
-//! `crate::network::NetworkGrant`), matching `crate::capability`'s own
+//! strictly; the sections owned by a later ledger feature (`push`, and all
+//! of `policy.yaml`'s `gate` entries) are accepted as opaque JSON so that an
+//! operator who has already written the full §5.1/§5.2 example (a later
+//! feature ships no caller that reads those sections yet, but the config
+//! *file* is the one artifact every flowd feature shares) does not get an
+//! "unparseable config" refusal for content this crate does not act on yet.
+//! `capability_grants`, `network_grants`/`egress_network`
+//! (`flowd-network-egress`) and, as of `flowd-secrets`, `secret_grants` are
+//! the sections actually enforced, so they alone are closed and typed
+//! (`crate::capability::CapabilityGrant`, `crate::network::NetworkGrant`,
+//! `crate::secrets::SecretGrant`), matching `crate::capability`'s own
 //! "unknown key is an error, not a silent miss" rule for a section that
-//! actually gates anything.
+//! actually gates anything. `secret_grants` additionally gets a semantic
+//! check beyond parsing (`crate::secrets::validate_grants`, called below):
+//! `project: ""` is a load-time error, not merely an unusual value.
 
 use crate::capability::CapabilityGrant;
 use crate::network::NetworkGrant;
+use crate::secrets::SecretGrant;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -90,9 +94,16 @@ pub struct FlowdConfig {
     /// note (§5.1's "fail-closed migration") applies.
     #[serde(default)]
     pub network_grants: Vec<NetworkGrant>,
-    /// `flowd-secrets` owns this; accepted-but-unused here, same reasoning.
+    /// Secret grants (`flowd-secrets`, `docs/technical/daemon.md` §5.1):
+    /// what `secrets:` a step may actually be handed, and where its
+    /// plaintext comes from. Enforced by `crate::secrets::resolve`,
+    /// alongside `capability_grants`/`network_grants`, as one combined
+    /// all-or-nothing set (criterion 3). `load_flowd_config` additionally
+    /// runs `crate::secrets::validate_grants` over this list before
+    /// returning — see that function's own doc comment for why `project` is
+    /// checked beyond mere parsing.
     #[serde(default)]
-    pub secret_grants: Vec<serde_json::Value>,
+    pub secret_grants: Vec<SecretGrant>,
     /// `flowd-gate-authority` owns this; accepted-but-unused here.
     #[serde(default)]
     pub push: Option<serde_json::Value>,
@@ -113,7 +124,11 @@ pub struct PolicyConfig {
 /// `daemon.md` §3's "a failed self-check prints one line naming the path".
 pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_saphyr::from_str(&text).map_err(|e| format!("{}: YAML parse error: {e}", path.display()))
+    let config: FlowdConfig = serde_saphyr::from_str(&text)
+        .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
+    crate::secrets::validate_grants(&config.secret_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(config)
 }
 
 /// Read and parse `path` as [`PolicyConfig`].
@@ -174,6 +189,35 @@ push:
                 "static.crates.io".to_string()
             ]
         );
+        assert_eq!(config.secret_grants.len(), 1);
+        assert_eq!(config.secret_grants[0].name, "registry-token");
+        assert_eq!(config.secret_grants[0].project, "ctl");
+        assert_eq!(config.secret_grants[0].step, "push-image");
+        assert_eq!(
+            config.secret_grants[0].source,
+            crate::secrets::SecretSource::File {
+                file: PathBuf::from("/etc/flowd/secrets/registry-token")
+            }
+        );
+    }
+
+    /// Criterion 2: `load_flowd_config` (not merely `serde_saphyr::from_str`
+    /// directly) refuses a `secret_grants` entry whose `project` is `""` —
+    /// the same "refusing to start" path an unparseable YAML file already
+    /// takes, so a self-check built on this function's `Err` catches it too.
+    #[test]
+    fn load_flowd_config_refuses_a_secret_grant_with_an_empty_project() {
+        let dir = tempdir();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "secret_grants:\n  - name: registry-token\n    project: \"\"\n    source: {file: /etc/flowd/secrets/registry-token}\n",
+        )
+        .unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(err.contains("registry-token"), "{err}");
+        assert!(err.contains("project"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Criterion 4: an explicit bring-your-own `proxy:` still parses,

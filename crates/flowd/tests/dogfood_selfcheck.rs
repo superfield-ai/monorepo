@@ -193,6 +193,7 @@ fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
         kind: "run_step".to_string(),
         step_id: "probe".to_string(),
         capabilities: vec![],
+        secrets: vec![],
         sandbox: None,
         commands: vec!["true".to_string()],
         workdir: std::env::temp_dir().display().to_string(),

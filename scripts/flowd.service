@@ -7,6 +7,11 @@ After=docker.service
 User=flowd
 Group=flowd
 SupplementaryGroups=docker
+# flowd-secrets §6.4: chowning a granted secret's per-run file to the
+# caller's own uid (so the confined --user <uid>:<gid> container can read
+# it) needs CAP_CHOWN; flowd is otherwise fully unprivileged.
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=CAP_CHOWN
 RuntimeDirectory=flowd
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=no
