@@ -18,6 +18,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint
+# `eng-plan-tests` added `cargo fmt --all -- --check` and `cargo clippy` to
+# the real recorded CI gate (`.forgectl.yaml`'s `ci.command`) so either
+# regressing can no longer merge clean — but `rust:1.97`'s toolchain does not
+# install `rustfmt`/`clippy` by default, only `rustc`/`cargo`, so both of
+# those commands failed with "not installed for the toolchain" on every run
+# through this image until this line existed. Installed for the same
+# toolchain `rustc --version`/`cargo --version` already answer for.
+RUN rustup component add rustfmt clippy
+
 # `rustsec/audit-check` desugars to `cargo audit`; install that native tool in
 # the image rather than pulling a marketplace Action at workflow runtime.
 # The container later runs as the invoking host's arbitrary numeric uid (see
