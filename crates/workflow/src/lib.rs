@@ -745,4 +745,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     include!("tests/sync.rs");
+    // See that file's own header comment for why this is a separate file
+    // `include!`d into the same module rather than a `mod` of its own.
+    include!("tests/ci_command_worktree.rs");
 }
