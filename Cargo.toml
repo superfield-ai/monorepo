@@ -36,3 +36,9 @@ shlex = "1"
 # the socket a scratch `~/.config/forgectl/config.yaml` points at. Dev-only;
 # `forge-flowd` depends on nothing in this crate.
 forge-flowd = { path = "crates/flowd" }
+# `own_uid()` in several `tests/*.rs` files needs the real uid this test
+# process presents over `SO_PEERCRED` (`libc::getuid()`), not the on-disk
+# owner of any path — those diverge inside this repo's own containerized CI
+# gate, which runs test code as root over a bind-mounted, non-root-owned
+# worktree.
+libc = "0.2"

@@ -39,3 +39,9 @@ serde = { version = "1", features = ["derive"] }
 # this sandbox does not have). Dev-only; `forge-flowd` depends on nothing in
 # this crate.
 forge-flowd = { path = "../crates/flowd" }
+# `own_uid()` in `tests/merge_contract.rs` needs the real uid this test
+# process presents over `SO_PEERCRED` (`libc::getuid()`), not the on-disk
+# owner of any path — those diverge inside this repo's own containerized CI
+# gate, which runs test code as root over a bind-mounted, non-root-owned
+# worktree.
+libc = "0.2"

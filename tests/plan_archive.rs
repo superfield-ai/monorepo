@@ -83,12 +83,13 @@ fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
         .expect("the forgectl binary must be runnable")
 }
 
-/// This test process's own uid — the peer credential `SO_PEERCRED` reports
-/// for every connection a spawned `forgectl` subprocess makes to a scratch
-/// flowd started here, since both run as the same OS user.
+/// The real uid this test process presents over `SO_PEERCRED` when it
+/// connects to flowd — `libc::getuid()`, not the on-disk owner of any
+/// path. Those coincide on an ordinary dev machine but diverge inside
+/// this repo's own containerized CI gate, which runs test code as root
+/// while the bind-mounted worktree keeps its original host-side owner.
 fn own_uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(".").unwrap().uid()
+    unsafe { libc::getuid() }
 }
 
 /// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
