@@ -173,10 +173,38 @@ fn discover_remote_url(caller_repo: &Path, remote_name: &str) -> String {
     }
 }
 
+/// Whether `s` is safe to use as a single path component under
+/// `repos_root` — this feature's own adversarial-review finding: `project`
+/// (`request.project`, ultimately whatever the caller's locally resolved
+/// `.forgectl.yaml`/plan-path configuration derives it from) was being
+/// joined onto `repos_root` with no validation at all, so a project name
+/// containing a path separator or `..` could have made flowd's own private
+/// clone land — and later be pushed from — a directory outside
+/// `/var/lib/flowd/repos` entirely. Empty, `.`/`..`, and anything containing
+/// a path separator are refused; everything else is accepted verbatim (a
+/// project name is an operator-chosen label, not free text needing
+/// escaping beyond "stays inside this one directory").
+fn safe_path_component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+}
+
 /// §7.1 in full: ensure/refresh the private clone, fetch the feature branch
 /// from the caller's repo, create the merge commit at `expected_trunk_sha`,
 /// push with `--force-with-lease`, report the new trunk sha.
 pub fn perform(args: MergeArgs) -> MergeOutcome {
+    if !safe_path_component(args.project) {
+        return MergeOutcome::Error(format!(
+            "project {:?} is not a valid single path component — refusing to resolve it under \
+             {}",
+            args.project,
+            args.repos_root.display()
+        ));
+    }
     let repo_dir = args.repos_root.join(args.project);
     let remote_url = discover_remote_url(args.caller_repo, &args.push.remote);
     if let Err(e) = ensure_clone(&repo_dir, &args.push.remote, &remote_url) {
@@ -308,6 +336,54 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn safe_path_component_rejects_traversal_and_separators() {
+        assert!(safe_path_component("ctl"));
+        assert!(safe_path_component("my-project_1"));
+        assert!(!safe_path_component(""));
+        assert!(!safe_path_component("."));
+        assert!(!safe_path_component(".."));
+        assert!(!safe_path_component("../../etc"));
+        assert!(!safe_path_component("a/b"));
+        assert!(!safe_path_component("a\\b"));
+    }
+
+    /// This feature's own adversarial-review finding, made defeat-provable:
+    /// a `project` crafted to escape `repos_root` via `..` must never reach
+    /// `repos_root.join(project)` at all — `perform` refuses before any git
+    /// command runs, and nothing is created outside the scratch
+    /// `repos_root` this test itself is scoped to.
+    #[test]
+    fn a_project_name_that_would_escape_repos_root_is_refused_before_any_git_runs() {
+        let fleet = build_fleet("traversal");
+        let push = push_config();
+        let outside_marker = fleet
+            .repos_root
+            .parent()
+            .unwrap()
+            .join("escaped-outside-repos-root");
+        let outcome = perform(MergeArgs {
+            project: "../escaped-outside-repos-root",
+            feature_id: "a",
+            caller_repo: &fleet.caller_repo,
+            branch: "feature/a",
+            trunk: "main",
+            expected_trunk_sha: &fleet.trunk_sha,
+            repos_root: &fleet.repos_root,
+            push: &push,
+        });
+        match outcome {
+            MergeOutcome::Error(msg) => {
+                assert!(msg.contains("not a valid single path component"), "{msg}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(
+            !outside_marker.exists(),
+            "a traversal project name must never create anything outside repos_root"
+        );
+    }
 
     struct ScratchDir(PathBuf);
     impl ScratchDir {
