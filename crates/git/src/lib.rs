@@ -439,6 +439,35 @@ pub fn git_worktree_create(path: &str, branch: &str, base: &str) -> bool {
     run("git", &["worktree", "add", path, "-b", branch, base]).exit_ok
 }
 
+/// Delete a local branch, freeing it from a linked worktree first if that is
+/// the only reason `git branch -d` refuses.
+///
+/// `git branch -d <branch>` refuses whenever `<branch>` is checked out in
+/// *any* worktree, not only the one this process happens to be running in —
+/// confirmed by hand: `merge-feature`'s own post-merge `git branch -d` used
+/// to be run with its result silently discarded, on the assumption that a
+/// branch is always free to delete once its merge has landed, which is only
+/// true when no `ensure-worktree` checkout of it is still around. A feature
+/// worked in its own linked worktree (`workctl loop --worktree`, the normal
+/// path) merges cleanly — the commit is already part of the branch's history
+/// in the shared object database — but the branch name itself then lingers
+/// forever, because nothing ever retries the delete once the worktree that
+/// was blocking it is gone. Removing that worktree first is safe for exactly
+/// the reason the retry is safe: the commit does not live in the worktree,
+/// it lives in the branch ref and the object database, so detaching the
+/// worktree loses nothing a merge has not already preserved elsewhere.
+pub fn git_branch_delete_freeing_worktree(branch: &str) -> bool {
+    if run("git", &["branch", "-d", branch]).exit_ok {
+        return true;
+    }
+    for (path, wt_branch) in git_worktree_list() {
+        if wt_branch == branch {
+            git_worktree_remove(&path);
+        }
+    }
+    run("git", &["branch", "-d", branch]).exit_ok
+}
+
 pub fn git_commit_empty(msg: &str) -> bool {
     run("git", &["commit", "--allow-empty", "-m", msg]).exit_ok
 }

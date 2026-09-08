@@ -119,7 +119,13 @@ pub(super) fn execute(
                     f.status = FeatureStatus::Merged;
                     forge_core::release_claim(f);
                 }
-                let _ = forge_git::run("git", &["branch", "-d", &branch]);
+                // A worktree still checked out at `branch` (`ensure-worktree`'s,
+                // most commonly) is the one thing that makes this delete fail
+                // silently — freeing it first is safe, since the commit is
+                // already part of the branch's history in the shared object
+                // database regardless of which worktree, if any, still reflects
+                // it. See `git_branch_delete_freeing_worktree`'s own doc.
+                let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
                 println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
                 // Silent: --no-push is an explicit request to stay local.
                 return CommandOutcome::changed();
@@ -211,7 +217,10 @@ pub(super) fn execute(
                 f.status = FeatureStatus::Merged;
                 forge_core::release_claim(f);
             }
-            let _ = forge_git::run("git", &["branch", "-d", &branch]);
+            // See the `--no-push` arm above: a linked worktree, not a
+            // stubborn branch, is almost always why this delete would
+            // otherwise fail.
+            let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
             println!("{}", output);
             CommandOutcome::changed()
