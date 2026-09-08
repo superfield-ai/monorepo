@@ -132,6 +132,7 @@ fn base_request(
         project: String::new(),
         sha: String::new(),
         workflow_hash: String::new(),
+        dry_run: false,
     }
 }
 
@@ -1275,6 +1276,189 @@ fn a_wrong_protocol_version_is_an_error_response() {
         other => panic!("expected Error, got {other:?}"),
     }
     handle.join().unwrap();
+}
+
+// ---- `workctl-flow-show-dry-run`: the `dry_run` amendment ----
+
+/// A granted `dry_run` request answers `would_run` with the exact
+/// `SandboxConfig` a real run would use — no docker needed: this is §6
+/// steps 1-3 only, none of which touches the docker socket.
+#[test]
+fn a_granted_dry_run_request_answers_would_run_with_the_built_sandbox() {
+    let grants = node_grants_with_network(
+        vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }],
+        vec![NetworkGrant {
+            step: String::new(),
+            proxy: Some("http://proxy:3128".to_string()),
+            allow: vec![],
+        }],
+        "forgectl-egress",
+    );
+    let mut request = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.dry_run = true;
+    let response = resolve_run_step(request, &grants, &scratch_roots("dry-run-granted"), 1000);
+    match response {
+        RunStepResponse::WouldRun {
+            sandbox,
+            secrets,
+            network,
+        } => {
+            assert_eq!(sandbox.image, "ci:1");
+            assert_eq!(sandbox.network, "forgectl-egress");
+            assert!(network);
+            assert!(secrets.is_empty());
+        }
+        other => panic!("expected WouldRun, got {other:?}"),
+    }
+}
+
+/// The same ungranted request refuses identically whether or not
+/// `dry_run` is set — `dry_run` changes nothing about *what* is decided,
+/// only whether flowd acts on a `true` decision afterward.
+#[test]
+fn a_dry_run_request_that_would_be_refused_still_refuses_with_the_same_reason() {
+    let roots = scratch_roots("dry-run-refused");
+    let real = resolve_run_step(
+        base_request(
+            "fetch",
+            vec!["network".to_string()],
+            Some(SandboxConfig {
+                image: "ci:1".to_string(),
+                ..Default::default()
+            }),
+        ),
+        &node_grants(vec![]),
+        &roots,
+        1000,
+    );
+    let mut dry = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    dry.dry_run = true;
+    let dry = resolve_run_step(dry, &node_grants(vec![]), &roots, 1000);
+    match (real, dry) {
+        (
+            RunStepResponse::Refused { reason: r1, .. },
+            RunStepResponse::Refused { reason: r2, .. },
+        ) => assert_eq!(r1, r2),
+        other => panic!("expected both Refused with the same reason: {other:?}"),
+    }
+}
+
+/// Criterion: a `dry_run` request creates no secrets directory — the
+/// clearest proof that `resolve_run_step` truly stops after building the
+/// `SandboxConfig`, before §6 step 4. A real (non-dry-run) request with the
+/// same grant does create one (transiently; cleaned up once the run
+/// finishes), so this is a meaningful contrast, not a vacuous "nothing
+/// happens either way" check.
+#[test]
+fn a_dry_run_request_with_a_granted_secret_creates_no_secrets_directory() {
+    let dir = scratch_roots("dry-run-secrets").run_root;
+    std::fs::create_dir_all(&dir).unwrap();
+    let (grant, _path) = secret_file_grant(&dir, "registry-token", "ctl", "s3cr3t");
+    let roots = scratch_roots("dry-run-secrets");
+    let mut request = request_with_secrets(
+        "push-image",
+        vec!["registry-token".to_string()],
+        "ctl",
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.dry_run = true;
+    let run_id = request.run_id.clone();
+    let expected_dir = roots.run_root.join(&run_id);
+    let response = resolve_run_step(
+        request,
+        &node_grants_with_secrets(vec![grant]),
+        &roots,
+        1000,
+    );
+    match response {
+        RunStepResponse::WouldRun { secrets, .. } => {
+            assert_eq!(secrets, vec!["registry-token".to_string()]);
+        }
+        other => panic!("expected WouldRun, got {other:?}"),
+    }
+    assert!(
+        !expected_dir.exists(),
+        "dry_run must never create a secrets directory: {}",
+        expected_dir.display()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Criterion: a `dry_run` request writes no run-ledger line — flowd acted
+/// on nothing, so nothing should record that it did. A real run against the
+/// same roots does append one, so this proves the ledger write itself is
+/// skipped, not merely that this particular roots directory happens to be
+/// empty.
+#[test]
+fn a_dry_run_request_writes_no_run_ledger_line() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let roots = scratch_roots("dry-run-ledger");
+    let ledger_path = roots.log_root.join("runs.jsonl");
+
+    let mut dry_request = base_request(
+        "build",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    dry_request.dry_run = true;
+    let response = resolve_run_step(dry_request, &node_grants(vec![]), &roots, 1000);
+    assert!(
+        matches!(response, RunStepResponse::WouldRun { .. }),
+        "{response:?}"
+    );
+    assert!(
+        !ledger_path.exists(),
+        "dry_run must write no run-ledger line: {}",
+        ledger_path.display()
+    );
+
+    // Contrast: a real run against the same roots does append one — proof
+    // the assertion above is about `dry_run` specifically, not about
+    // `resolve_run_step` never writing a ledger at all.
+    let real_request = base_request(
+        "build",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    let response = resolve_run_step(real_request, &node_grants(vec![]), &roots, 1000);
+    assert!(
+        matches!(response, RunStepResponse::Ran { .. }),
+        "{response:?}"
+    );
+    assert!(
+        ledger_path.exists(),
+        "a real run must append a run-ledger line: {}",
+        ledger_path.display()
+    );
 }
 
 // ---- `flowd-lazy-spawn`: bind()-as-mutex and idle self-exit ----

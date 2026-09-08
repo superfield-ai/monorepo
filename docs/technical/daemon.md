@@ -142,7 +142,8 @@ answered with `Error{kind: "protocol", ...}` and nothing else is read.
   "project":   "ctl",               // for SecretGrant.project matching
   "workdir":   "/abs/path/worktree",// the caller's worktree; bind-mounted rw
   "extra_env": [["NAME","value"]],  // caller-supplied literal env (today's extra_env)
-  "run_id":    "20260903T191215Z-abc" }
+  "run_id":    "20260903T191215Z-abc",
+  "dry_run":   false }              // new: workctl-flow-show-dry-run, see below
 
 { "protocol": 1, "kind": "gate",
   "command":   "merge-feature",     // set-ci | set-review | merge-feature |
@@ -159,10 +160,42 @@ answered with `Error{kind: "protocol", ...}` and nothing else is read.
 { "kind": "ran", "exit_code": 0, "stdout": "...", "stderr": "...",   // already scrubbed
   "duration_ms": 41200, "container_bytes": 1048576, "run_id": "..." }
 
+{ "kind": "would_run", "sandbox": SandboxConfig,  // new: workctl-flow-show-dry-run, see below
+  "secrets": ["registry-token"], "network": true }
+
 { "kind": "done", "output": "pushed arbiter/main 6926e54..c4927b5" }
 
 { "kind": "error", "error_kind": "protocol|docker|internal", "message": "..." }
 ```
+
+**`dry_run` — the one non-acting request** (`workctl-flow-show-dry-run`).
+`run_step` gains a `dry_run` boolean, `#[serde(default)] false` so every
+pre-existing client keeps sending real requests unchanged. With `dry_run:
+true`, flowd performs only the first three steps of §6's own sequence below
+— the peer check, resolving `capabilities`/`secrets`/`network_grants`
+against this node's real grants, and building the `SandboxConfig` it would
+actually run with — and stops there: no secrets directory (§6 step 4), no
+image resolution (§6 step 5), no spawn (§6 step 6), no run-ledger line (§6
+step 10). The answer is either the ordinary `refused` above, with flowd's
+real refusal reason, or the new `would_run`: the `SandboxConfig` it would
+have run with, the secret *names* (never values) it would have granted, and
+whether `network` would be granted. Nothing about `refused`/`error`'s own
+shape or meaning changes for a `dry_run` request — only whether a `true`
+decision is acted on afterward.
+
+This exists for exactly one caller: `workctl flow show <id>` (and
+forgectl's own `describe_lines`) auditing what this node would actually
+grant a step, without spawning anything to find out — the introspection
+`flow-ci-container-capabilities` promised before grants moved out of this
+process entirely (§2, §10). It is **not** a general query surface: it
+answers "would this exact step's exact request be granted right now,"
+nothing more. It does not return `capability_grants`/`secret_grants`/
+`network_grants` wholesale, does not accept a bare step id with no request
+to resolve, and does not let a caller enumerate what *any* step might get —
+only what *this* request, with its own `capabilities`/`secrets`/`sandbox`,
+resolves to. §1's "no status endpoint, no query surface" claim about flowd
+still holds: a `dry_run` request is still a `run_step` request naming one
+concrete step, just one flowd is told not to act on.
 
 Semantics the client must honour:
 

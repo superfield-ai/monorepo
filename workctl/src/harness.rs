@@ -1173,6 +1173,14 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                     if let Some(v) = &flow.vendor {
                         println!("Default vendor (when nest-run): {}", v);
                     }
+                    // `workctl-flow-show-dry-run`: grants live solely in
+                    // flowd's own config now (`/etc/flowd/config.yaml`,
+                    // `docs/technical/daemon.md` §5.1), unreadable by this
+                    // process's uid — so a real audit asks flowd itself,
+                    // per step, with `dry_run: true` (daemon.md §4's one
+                    // non-acting request), and prints flowd's own verdict
+                    // verbatim rather than a locally guessed one.
+                    let flowd_socket = db.config().flowd_socket.value.clone();
                     for step in &flow.steps {
                         println!("\n  Step: {}", step.id);
                         println!("    expect: {:?}", step.expect);
@@ -1185,20 +1193,10 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                         if let Some(ref default) = step.default {
                             println!("    default: {}", default);
                         }
-                        // Requested only, not requested-vs-granted: grants
-                        // live solely in flowd's own config now
-                        // (`/etc/flowd/config.yaml`, `docs/technical/daemon.md`
-                        // §5.1), and this process no longer holds a copy to
-                        // check against locally — asking flowd for a real
-                        // dry-run answer is `workctl-flow-show-dry-run`'s
-                        // job, not this feature's. See that feature and
-                        // daemon.md §4's `dry_run` amendment.
-                        if !step.capabilities.is_empty() {
-                            println!(
-                                "    capabilities requested: {} (granted/denied is decided by \
-                                 flowd at run time, not shown here)",
-                                step.capabilities.join(", ")
-                            );
+                        let verdict =
+                            forge_ci::exec::RunExecutor.dry_run_step(step, None, &flowd_socket, "");
+                        for line in forge_ci::exec::describe_lines(&step.id, &verdict) {
+                            println!("{}", line);
                         }
                     }
                 }

@@ -232,6 +232,17 @@ pub mod wire {
         pub sha: String,
         #[serde(default)]
         pub workflow_hash: String,
+        /// `workctl-flow-show-dry-run`: when true, flowd performs only the
+        /// first three steps of its real `run_step` sequence (peer check,
+        /// capability/secret/network grant resolution, building the
+        /// `SandboxConfig`) and answers `refused` or `would_run` — never
+        /// `ran`. The one non-acting request in the wire protocol
+        /// (`docs/technical/daemon.md` §4): no secrets directory, no image
+        /// resolution, no spawn, no run-ledger line. `#[serde(default)]` so
+        /// every pre-existing client (which never sets this) keeps getting
+        /// today's real-run behaviour unchanged.
+        #[serde(default)]
+        pub dry_run: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +263,18 @@ pub mod wire {
         },
         /// §4, unchanged.
         Error { error_kind: String, message: String },
+        /// `workctl-flow-show-dry-run`'s answer to a `dry_run: true`
+        /// request that was not refused: the `SandboxConfig` flowd would
+        /// actually run with, the secret *names* (never values) it would
+        /// grant, and whether network would be granted. Nothing here was
+        /// acted on — flowd did not create a secrets directory, resolve an
+        /// image, spawn a container, or write a run-ledger line to produce
+        /// this answer.
+        WouldRun {
+            sandbox: SandboxConfig,
+            secrets: Vec<String>,
+            network: bool,
+        },
     }
 
     /// The envelope every request shares, before the `kind`-specific body is
@@ -535,6 +558,7 @@ pub fn run_step(
         project: args.project.to_string(),
         sha: args.sha.to_string(),
         workflow_hash: args.workflow_hash.to_string(),
+        dry_run: false,
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
@@ -574,6 +598,115 @@ pub fn run_step(
             container_bytes,
             failed_command,
         }),
+        wire::RunStepResponse::WouldRun { .. } => Err(BoundError::Protocol(
+            "flowd answered would_run to a request that did not set dry_run".to_string(),
+        )),
+    }
+}
+
+/// A caller's request to ask flowd whether it would grant a step's exact
+/// capability/secret request right now, without running anything —
+/// `docs/technical/daemon.md` §4's `dry_run` amendment
+/// (`workctl-flow-show-dry-run`). The one non-acting request the wire
+/// protocol defines: flowd performs the peer check and grant resolution and
+/// builds the `SandboxConfig` it would use, then stops.
+pub struct DryRunArgs<'a> {
+    pub step_id: &'a str,
+    pub capabilities: &'a [String],
+    pub secrets: &'a [String],
+    /// The `SandboxConfig` the caller would use if this step actually ran —
+    /// same meaning as [`RunStepArgs::sandbox`]. Always required: a step
+    /// with nothing confining it is never sent here at all (see
+    /// `forge_ci::exec::RunExecutor::dry_run_step`, which answers that case
+    /// locally, with no round trip).
+    pub sandbox: &'a SandboxConfig,
+    /// For `SecretGrant.project` matching; empty for a caller with no
+    /// project concept (a bare `workctl` flow step), same as
+    /// [`RunStepArgs::project`].
+    pub project: &'a str,
+}
+
+/// What flowd would do — `docs/technical/daemon.md` §4's `would_run`
+/// response. Nothing here was acted on: no secrets directory, no image
+/// resolution, no spawn, no run-ledger line.
+#[derive(Debug, Clone)]
+pub struct WouldRun {
+    pub sandbox: SandboxConfig,
+    /// Secret *names* flowd would grant — never values.
+    pub secrets: Vec<String>,
+    pub network: bool,
+}
+
+/// Speak `docs/technical/daemon.md` §4's `run_step` protocol with
+/// `dry_run: true` set: send `args` to flowd at `socket_path` and return
+/// what it would do, or why it would refuse, or why it could not be asked at
+/// all. `caller_command` names the command in the socket-unreachable
+/// message, the same contract [`run_step`] and [`gate`] already honour — no
+/// fallback to any local guess, ever.
+pub fn dry_run(
+    args: DryRunArgs,
+    socket_path: &Path,
+    caller_command: &str,
+) -> Result<WouldRun, BoundError> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+
+    let wire_request = wire::RunStepRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: "run_step".to_string(),
+        step_id: args.step_id.to_string(),
+        capabilities: args.capabilities.to_vec(),
+        secrets: args.secrets.to_vec(),
+        sandbox: Some(args.sandbox.clone()),
+        commands: Vec::new(),
+        workdir: String::new(),
+        env: Vec::new(),
+        cache: Vec::new(),
+        cache_root: None,
+        run_id: String::new(),
+        project: args.project.to_string(),
+        sha: String::new(),
+        workflow_hash: String::new(),
+        dry_run: true,
+    };
+    let payload = serde_json::to_vec(&wire_request)
+        .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
+    wire::write_frame(&mut stream, &payload).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+
+    let response_bytes = wire::read_frame(&mut stream).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+    let response: wire::RunStepResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| BoundError::Protocol(format!("failed to decode response: {e}")))?;
+
+    match response {
+        wire::RunStepResponse::WouldRun {
+            sandbox,
+            secrets,
+            network,
+        } => Ok(WouldRun {
+            sandbox,
+            secrets,
+            network,
+        }),
+        wire::RunStepResponse::Refused { reason, fix } => {
+            Err(BoundError::Refused(Refusal { reason, fix }))
+        }
+        wire::RunStepResponse::Error {
+            error_kind,
+            message,
+        } => Err(BoundError::Flowd {
+            error_kind,
+            message,
+        }),
+        wire::RunStepResponse::Ran { .. } => Err(BoundError::Protocol(
+            "flowd answered ran to a dry_run request".to_string(),
+        )),
     }
 }
 
@@ -845,6 +978,133 @@ mod tests {
                 assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
                 assert!(msg.contains("forgectl ci-exec"), "{}", msg);
                 assert!(msg.contains("systemctl status flowd"), "{}", msg);
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    // ---- dry_run (`workctl-flow-show-dry-run`) ----
+
+    fn dry_run_args<'a>(sandbox: &'a SandboxConfig) -> DryRunArgs<'a> {
+        DryRunArgs {
+            step_id: "fetch",
+            capabilities: &[],
+            secrets: &[],
+            sandbox,
+            project: "",
+        }
+    }
+
+    #[test]
+    fn dry_run_sends_the_flag_true_and_never_sends_run_step_with_it_unset() {
+        let (_scratch, socket_path) = scratch_socket("dry-run-flag");
+        let handle = serve_once(&socket_path, |req| {
+            assert!(req.dry_run, "dry_run must ask for dry_run: true");
+            assert!(
+                req.commands.is_empty(),
+                "a dry_run request has nothing to run: {:?}",
+                req.commands
+            );
+            wire::RunStepResponse::WouldRun {
+                sandbox: SandboxConfig {
+                    image: "ci:1".to_string(),
+                    ..Default::default()
+                },
+                secrets: vec![],
+                network: false,
+            }
+        });
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let would_run = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap();
+        assert_eq!(would_run.sandbox.image, "ci:1");
+        assert!(!would_run.network);
+        assert!(would_run.secrets.is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn dry_run_turns_a_would_run_response_into_a_would_run_outcome() {
+        let (_scratch, socket_path) = scratch_socket("dry-run-would-run");
+        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::WouldRun {
+            sandbox: SandboxConfig {
+                image: "ci:1".to_string(),
+                network: "forgectl-egress".to_string(),
+                ..Default::default()
+            },
+            secrets: vec!["registry-token".to_string()],
+            network: true,
+        });
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let would_run = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap();
+        assert_eq!(would_run.sandbox.network, "forgectl-egress");
+        assert!(would_run.network);
+        assert_eq!(would_run.secrets, vec!["registry-token".to_string()]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn dry_run_turns_a_refused_response_into_a_refusal_error_with_flowds_own_reason() {
+        let (_scratch, socket_path) = scratch_socket("dry-run-refused");
+        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
+            reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
+            fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
+        });
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let err = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap_err();
+        match err {
+            BoundError::Refused(r) => {
+                assert!(r.reason.contains("network"), "{}", r.reason);
+                assert!(r.fix.is_some());
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn dry_run_never_causes_a_ran_response_and_refuses_one_as_a_protocol_error() {
+        let (_scratch, socket_path) = scratch_socket("dry-run-unexpected-ran");
+        let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Ran {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            container_bytes: None,
+            failed_command: None,
+        });
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let err = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap_err();
+        assert!(matches!(err, BoundError::Protocol(_)), "{err:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn dry_run_refuses_by_name_when_the_socket_does_not_exist() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "flowd-bound-test-{}-dry-run-nonexistent.sock",
+            std::process::id()
+        ));
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let err = dry_run(dry_run_args(&sandbox), &socket_path, "workctl flow show").unwrap_err();
+        match err {
+            BoundError::Unreachable(msg) => {
+                assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
+                assert!(msg.contains("workctl flow show"), "{}", msg);
             }
             other => panic!("expected Unreachable, got {other:?}"),
         }

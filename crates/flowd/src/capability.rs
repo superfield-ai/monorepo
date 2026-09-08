@@ -266,64 +266,21 @@ pub fn resolve(
     Ok(Granted { capabilities })
 }
 
-/// One requested capability's audit status — unchanged in shape from the
-/// pre-`flowd-bound-scaffold` in-process resolver's equivalent type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestedCapability {
-    pub name: String,
-    pub granted: bool,
-    pub reason: Option<String>,
-}
-
-/// [`resolve`], reshaped for an audit surface: every requested name gets an
-/// answer, an unknown name is reported rather than aborting the whole
-/// listing, and nothing here changes what a container gets.
-pub fn describe(
-    step_id: &str,
-    requested: &[String],
-    grants: &[CapabilityGrant],
-) -> Vec<RequestedCapability> {
-    requested
-        .iter()
-        .map(|name| match ContainerCapability::parse(name) {
-            None => RequestedCapability {
-                name: name.clone(),
-                granted: false,
-                reason: Some(format!(
-                    "unknown capability (known: {})",
-                    known_capability_names()
-                )),
-            },
-            Some(capability) => {
-                let granted = grants.iter().any(|g| g.matches(&capability, step_id));
-                RequestedCapability {
-                    name: name.clone(),
-                    granted,
-                    reason: (!granted).then(|| {
-                        "not granted on this node — see 'capability_grants' in \
-                                  /etc/flowd/config.yaml"
-                            .to_string()
-                    }),
-                }
-            }
-        })
-        .collect()
-}
-
-/// [`describe`], rendered as printable lines — one per requested capability.
-pub fn describe_lines(
-    step_id: &str,
-    requested: &[String],
-    grants: &[CapabilityGrant],
-) -> Vec<String> {
-    describe(step_id, requested, grants)
-        .into_iter()
-        .map(|cap| match cap.reason {
-            Some(reason) => format!("  {} [denied] {}", cap.name, reason),
-            None => format!("  {} [granted]", cap.name),
-        })
-        .collect()
-}
+// `describe`/`describe_lines`/`RequestedCapability` — the in-process audit
+// surface `flow-ci-container-capabilities` first built (as
+// `forge_core::container_capability::describe`) and `flowd-switch-run-executor`
+// ported here unchanged — lived here as dead code from the moment they
+// landed in this module: nothing outside their own tests ever called them,
+// because the grants they checked (`grants: &[CapabilityGrant]`) are this
+// *process's* in-memory copy, reachable only from inside flowd itself, never
+// from `workctl`/`forgectl` (a different uid, per `docs/technical/daemon.md`
+// §2). `workctl-flow-show-dry-run` is what finally gives `workctl flow show`
+// a real answer to the question these existed to answer — by asking flowd
+// over the wire (`dry_run: true`, `daemon.md` §4), not by reading a copy of
+// its config that no other process can reach — so this in-process pair is
+// deleted rather than kept around unreachable. See
+// `forge_ci::exec::RunExecutor::dry_run_step`/`describe_lines` for the
+// successor.
 
 #[cfg(test)]
 mod tests {
@@ -404,58 +361,9 @@ mod tests {
         assert!(err.contains("telepathy"), "{}", err);
     }
 
-    #[test]
-    fn describe_reports_every_requested_name_rather_than_stopping_at_the_first_problem() {
-        let grants = vec![CapabilityGrant {
-            capability: ContainerCapability::Network,
-            step: "fetch".to_string(),
-        }];
-        let report = describe(
-            "fetch",
-            &["network".to_string(), "telepathy".to_string()],
-            &grants,
-        );
-        assert_eq!(report.len(), 2, "{:?}", report);
-        assert!(report[0].granted, "{:?}", report[0]);
-        assert!(report[0].reason.is_none());
-        assert!(!report[1].granted, "{:?}", report[1]);
-        assert!(
-            report[1].reason.as_deref().unwrap().contains("unknown"),
-            "{:?}",
-            report[1]
-        );
-    }
-
-    #[test]
-    fn describe_marks_an_ungranted_request_denied_with_a_reason() {
-        let report = describe("fetch", &["network".to_string()], &[]);
-        assert_eq!(report.len(), 1);
-        assert!(!report[0].granted);
-        assert!(
-            report[0]
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("capability_grants"),
-            "{:?}",
-            report[0]
-        );
-    }
-
-    #[test]
-    fn describe_lines_names_granted_and_denied_plainly() {
-        let grants = vec![CapabilityGrant {
-            capability: ContainerCapability::Network,
-            step: "fetch".to_string(),
-        }];
-        let lines = describe_lines("fetch", &["network".to_string()], &grants);
-        assert_eq!(lines, vec!["  network [granted]".to_string()]);
-
-        let lines = describe_lines("fetch", &["network".to_string()], &[]);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("  network [denied]"), "{:?}", lines);
-        assert!(lines[0].contains("capability_grants"), "{:?}", lines);
-    }
+    // `describe`/`describe_lines` and their tests were removed by
+    // `workctl-flow-show-dry-run` — see this module's comment where they
+    // used to live, just above `resolve`'s tests, for why.
 
     // --- New: criterion 3 (Image/DockerArg, "resolved the same way Network
     // is") and criterion 5's YAML shape (daemon.md §5.1's config.yaml
