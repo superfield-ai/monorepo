@@ -1,0 +1,1340 @@
+use super::*;
+use crate::capability::ContainerCapability;
+use std::io::Write as _;
+
+fn docker_available() -> bool {
+    forge_sandbox::docker_available()
+}
+
+/// `server-rs-scratch-roots-leaks-tmp-dirs`: every call used to create a
+/// new `/tmp/flowd-server-test-<pid>-<nanos>-<name>/` and never removed
+/// it — confirmed by hundreds of leftover directories accumulated on
+/// this shared host from past test runs. A `Drop`-based guard (the fix
+/// `crates/core/src/bound.rs`'s equivalent leak got) does not fit here
+/// cleanly: several of this file's own tests deliberately extract just
+/// `.run_root` from one `scratch_roots(...)` call and go on using it
+/// long after that expression ends (e.g. to write a secret file a
+/// *different* `scratch_roots(...)` call's request later reads), so a
+/// guard tied to the call's own temporary would delete the directory
+/// before the test was done with it — rewriting every such call site to
+/// keep a guard alive is possible but easy to get subtly wrong per
+/// site. Sweeping instead: each call opportunistically removes any
+/// sibling `flowd-server-test-<pid>-*` directory whose `<pid>` no
+/// longer exists (`/proc/<pid>`, Linux-only — this crate already
+/// targets Linux only, see `peercred.rs`'s own `SO_PEERCRED` use) —
+/// never the current process's own still-running directories, so this
+/// cannot race or prematurely delete anything a test in *this* process
+/// is still using, only debris left by a process that has since exited
+/// (a crashed test binary, or an earlier `cargo test` invocation).
+fn scratch_roots(name: &str) -> ServerRoots {
+    sweep_dead_scratch_dirs();
+    let dir = std::env::temp_dir().join(format!(
+        "flowd-server-test-{}-{}-{name}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    ServerRoots {
+        run_root: dir.join("runs"),
+        cache_root: dir.join("cache"),
+        log_root: dir.join("log"),
+        default_proxy: None,
+    }
+}
+
+fn sweep_dead_scratch_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("flowd-server-test-"))
+        else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// `NodeGrants` with only `capability_grants` set — the shape almost
+/// every pre-`flowd-network-egress` test in this module wants: no
+/// network grants at all, a harmless non-empty `egress_network` in case
+/// some future change reads it even when unused.
+fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
+    NodeGrants {
+        capability_grants,
+        network_grants: vec![],
+        egress_network: "forgectl-egress".to_string(),
+        secret_grants: vec![],
+    }
+}
+
+/// `NodeGrants` with `secret_grants` set — for tests exercising
+/// `flowd-secrets`.
+fn node_grants_with_secrets(secret_grants: Vec<SecretGrant>) -> NodeGrants {
+    NodeGrants {
+        capability_grants: vec![],
+        network_grants: vec![],
+        egress_network: "forgectl-egress".to_string(),
+        secret_grants,
+    }
+}
+
+/// `NodeGrants` with both capability and network grants set, and a
+/// caller-chosen `egress_network` — for tests that need a step's
+/// `network` request to actually clear `crate::network::resolve`.
+fn node_grants_with_network(
+    capability_grants: Vec<CapabilityGrant>,
+    network_grants: Vec<NetworkGrant>,
+    egress_network: &str,
+) -> NodeGrants {
+    NodeGrants {
+        capability_grants,
+        network_grants,
+        egress_network: egress_network.to_string(),
+        secret_grants: vec![],
+    }
+}
+
+fn base_request(
+    step_id: &str,
+    capabilities: Vec<String>,
+    sandbox: Option<SandboxConfig>,
+) -> RunStepRequest {
+    RunStepRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: "run_step".to_string(),
+        step_id: step_id.to_string(),
+        capabilities,
+        secrets: vec![],
+        sandbox,
+        commands: vec!["true".to_string()],
+        workdir: std::env::temp_dir().display().to_string(),
+        env: vec![],
+        cache: vec![],
+        cache_root: None,
+        run_id: format!("test-run-{}", std::process::id()),
+        project: String::new(),
+        sha: String::new(),
+        workflow_hash: String::new(),
+    }
+}
+
+#[test]
+fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_network_and_pushes_proxy_env(
+) {
+    let grants = vec![CapabilityGrant {
+        capability: ContainerCapability::Network,
+        step: String::new(),
+    }];
+    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
+    let network_grant = NetworkGrant {
+        step: String::new(),
+        proxy: Some("http://forgectl-egress-proxy:3128".to_string()),
+        allow: vec!["index.crates.io".to_string()],
+    };
+    let cfg = apply_granted_capabilities(
+        SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        },
+        &granted,
+        "forgectl-egress",
+        Some(&network_grant),
+        None,
+    );
+    assert_eq!(cfg.network, "forgectl-egress");
+    assert_eq!(
+        cfg.docker_args,
+        vec![
+            "-e".to_string(),
+            "HTTP_PROXY=http://forgectl-egress-proxy:3128".to_string(),
+            "-e".to_string(),
+            "HTTPS_PROXY=http://forgectl-egress-proxy:3128".to_string(),
+        ]
+    );
+}
+
+/// Defensive: `resolve_run_step` never actually calls this function with
+/// `network_grant: None` while `granted.network()` is true — it refuses
+/// first, via `crate::network::resolve`, before this function is ever
+/// reached (see `resolve_run_step`'s own doc comment). This pins what
+/// happens if that contract were ever violated by a future refactor: the
+/// egress network still gets set (the boolean gate still means
+/// something), but no proxy env is fabricated out of nothing.
+#[test]
+fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_but_pushes_no_proxy_env(
+) {
+    let grants = vec![CapabilityGrant {
+        capability: ContainerCapability::Network,
+        step: String::new(),
+    }];
+    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
+    let cfg = apply_granted_capabilities(
+        SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        },
+        &granted,
+        "forgectl-egress",
+        None,
+        None,
+    );
+    assert_eq!(cfg.network, "forgectl-egress");
+    assert!(cfg.docker_args.is_empty(), "{:?}", cfg.docker_args);
+}
+
+#[test]
+fn a_granted_image_capability_replaces_the_sandbox_image() {
+    let grants = vec![CapabilityGrant {
+        capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
+        step: "push-image".to_string(),
+    }];
+    let granted = capability::resolve("push-image", &["image".to_string()], &grants).unwrap();
+    let cfg = apply_granted_capabilities(
+        SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        },
+        &granted,
+        "forgectl-egress",
+        None,
+        None,
+    );
+    assert_eq!(cfg.image, "ci-deploy:latest");
+}
+
+#[test]
+fn a_granted_docker_arg_capability_is_appended() {
+    let grants = vec![CapabilityGrant {
+        capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
+        step: String::new(),
+    }];
+    let granted = capability::resolve("build", &["docker_arg".to_string()], &grants).unwrap();
+    let cfg = apply_granted_capabilities(
+        SandboxConfig {
+            image: "ci:1".to_string(),
+            docker_args: vec!["--existing".to_string()],
+            ..Default::default()
+        },
+        &granted,
+        "forgectl-egress",
+        None,
+        None,
+    );
+    assert_eq!(
+        cfg.docker_args,
+        vec![
+            "--existing".to_string(),
+            "--ulimit=nofile=65536".to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
+    let grants = vec![CapabilityGrant {
+        capability: ContainerCapability::NestedContainers,
+        step: String::new(),
+    }];
+    let granted =
+        capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
+    let cfg = apply_granted_capabilities(
+        SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        },
+        &granted,
+        "forgectl-egress",
+        None,
+        None,
+    );
+    assert!(cfg.nested_containers);
+}
+
+#[test]
+fn an_ungranted_request_is_refused_not_run() {
+    let request = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    let response = resolve_run_step(
+        request,
+        &node_grants(vec![]),
+        &scratch_roots("ungranted"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("fetch"), "{}", reason);
+            assert!(reason.contains("network"), "{}", reason);
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_capability_with_no_container_is_refused() {
+    // A matching `NetworkGrant` too, so this request clears the
+    // network-grant check (`crate::network::resolve`) and reaches the
+    // "no container" check this test is actually about — otherwise, per
+    // `daemon.md` §6 step 2's combined-resolve ordering, this would
+    // refuse on the missing `NetworkGrant` first instead.
+    let grants = node_grants_with_network(
+        vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }],
+        vec![NetworkGrant {
+            step: String::new(),
+            proxy: Some("http://proxy:3128".to_string()),
+            allow: vec![],
+        }],
+        "forgectl-egress",
+    );
+    let request = base_request("fetch", vec!["network".to_string()], None);
+    let response = resolve_run_step(request, &grants, &scratch_roots("no-container"), 1000);
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("nothing to grant it in"), "{}", reason);
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+/// The "sandbox: null, nothing requested" case: not refused by
+/// `capability::resolve` or the no-container check, but flowd still has
+/// no confined step to run here — refused naming why, not silently
+/// treated as success (see `resolve_run_step`'s doc comment on this
+/// branch).
+#[test]
+fn a_null_sandbox_with_nothing_requested_is_refused_as_nothing_for_flowd_to_run() {
+    let request = base_request("plain", vec![], None);
+    let response = resolve_run_step(
+        request,
+        &node_grants(vec![]),
+        &scratch_roots("null-sandbox"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("host-exec"), "{}", reason);
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+/// A defeat-provable proof that flowd, not the caller, spawns the
+/// container: the command reads a file that exists only inside the
+/// container image (never on this host's own filesystem), so a `Ran`
+/// with the right stdout is only possible if flowd itself invoked
+/// `docker run`.
+#[test]
+fn a_granted_request_actually_spawns_a_container_and_returns_its_output() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let mut request = base_request(
+        "build",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.commands = vec!["cat /etc/alpine-release".to_string()];
+    let response = resolve_run_step(
+        request,
+        &node_grants(vec![]),
+        &scratch_roots("spawns"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Ran {
+            exit_code, stdout, ..
+        } => {
+            assert_eq!(exit_code, Some(0));
+            assert!(!stdout.trim().is_empty(), "{:?}", stdout);
+        }
+        other => panic!("expected Ran, got {other:?}"),
+    }
+}
+
+/// The regression this feature's acceptance criteria name explicitly:
+/// a granted capability with no confining container still refuses.
+/// (Duplicates `a_capability_with_no_container_is_refused` above under
+/// the exact name this feature's report cites, so a reader auditing the
+/// two required regression tests finds both by name.)
+#[test]
+fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
+    // As in `a_capability_with_no_container_is_refused` above: a
+    // matching `NetworkGrant` clears the network-grant check first, so
+    // this test still exercises the "no container" branch it is named
+    // for rather than the (also real, separately tested) missing-
+    // `NetworkGrant` refusal.
+    let grants = node_grants_with_network(
+        vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }],
+        vec![NetworkGrant {
+            step: String::new(),
+            proxy: Some("http://proxy:3128".to_string()),
+            allow: vec![],
+        }],
+        "forgectl-egress",
+    );
+    let request = base_request("fetch", vec!["network".to_string()], None);
+    let response = resolve_run_step(
+        request,
+        &grants,
+        &scratch_roots("regression-no-container"),
+        1000,
+    );
+    // Asserts the *specific* refusal text, not merely "some refusal
+    // happened": this request's `sandbox: None` would also trip the
+    // separate, unrelated "flowd only runs confined steps" branch below
+    // in `resolve_run_step` (a step that requested nothing at all and
+    // has no container) — matching only `Refused { .. }` would pass
+    // vacuously even if the specific "capability without a container"
+    // mechanism this criterion names were deleted, so long as *that*
+    // other branch still fired. Pinning the message is what makes this
+    // test prove the right mechanism, and it is exactly this line a
+    // defeat run (revert to a version with no message check) would fail
+    // to distinguish.
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("nothing to grant it in"), "{reason}");
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+/// The second named regression: a partially granted set still refuses
+/// the whole set, even though `network` alone is granted.
+#[test]
+fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
+    let grants = node_grants(vec![CapabilityGrant {
+        capability: ContainerCapability::Network,
+        step: String::new(),
+    }]);
+    let request = base_request(
+        "fetch",
+        vec!["network".to_string(), "image".to_string()],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    let response = resolve_run_step(request, &grants, &scratch_roots("regression-partial"), 1000);
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("image"), "{}", reason);
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+// ---- `flowd-network-egress`: the missing-`NetworkGrant` refusal and
+// the fail-closed migration (test plan #1 and #3) ----
+
+/// Test plan #1: a step granted the `network` capability, but with no
+/// matching `NetworkGrant` in `network_grants`, refuses naming the
+/// missing `NetworkGrant` config — zero cost, before docker is ever
+/// touched (no real docker needed to prove this: the refusal happens in
+/// `resolve_run_step` before `forge_sandbox::refuse_without_docker` is
+/// even called).
+#[test]
+fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming_network_grants() {
+    let grants = node_grants(vec![CapabilityGrant {
+        capability: ContainerCapability::Network,
+        step: String::new(),
+    }]);
+    assert!(
+        grants.network_grants.is_empty(),
+        "this test is specifically the no-NetworkGrant-at-all case"
+    );
+    let request = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    let response = resolve_run_step(
+        request,
+        &grants,
+        &scratch_roots("missing-network-grant"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("fetch"), "{reason}");
+            assert!(reason.contains("network_grants"), "{reason}");
+            assert!(
+                reason.contains("/etc/flowd/config.yaml"),
+                "the fix must name flowd's own config file: {reason}"
+            );
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+/// Test plan #3, and this feature's own most load-bearing test (per its
+/// handoff notes: "make sure it actually proves a step that WOULD have
+/// worked under the old all-or-nothing model now refuses, not just that
+/// a config missing `network_grants` refuses in the abstract"). Real
+/// docker, one unchanged `capability_grants: [{capability: network}]`
+/// config (exactly what used to be sufficient, flipping `cfg.network`
+/// straight to `bridge`), and a command (`true`) that exits 0 in well
+/// under a second whenever it actually reaches a container:
+///
+/// - **Without** a `network_grants` entry: refused, by the specific
+///   `NetworkGrant`-missing mechanism (not `capability::resolve`'s own,
+///   unrelated missing-grant message) — proven by asserting the reason
+///   names `network_grants` and does *not* name `capability_grants`.
+/// - **With** a matching `network_grants` entry added — same
+///   `capability_grants`, same step, same command — actually runs and
+///   returns `Ran`.
+///
+/// The second half is what makes the first half a real regression proof
+/// rather than an assertion about a hypothetical: it demonstrates this
+/// exact request really would have gone on to spawn a real container the
+/// moment a grant exists, which is exactly the risk a fail-closed
+/// migration is supposed to guard an operator against silently.
+#[test]
+fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refuses_without_a_network_grant(
+) {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let capability_grants = vec![CapabilityGrant {
+        capability: ContainerCapability::Network,
+        step: String::new(),
+    }];
+    let mut request = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.commands = vec!["true".to_string()];
+
+    // Without a NetworkGrant: fail-closed.
+    let without_grant = node_grants(capability_grants.clone());
+    let refused = resolve_run_step(
+        request.clone(),
+        &without_grant,
+        &scratch_roots("fail-closed-without-grant"),
+        1000,
+    );
+    match refused {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(
+                reason.contains("network_grants"),
+                "must be the NetworkGrant-missing refusal specifically: {reason}"
+            );
+            assert!(
+                !reason.contains("capability_grants"),
+                "must not be capability::resolve's own, unrelated missing-grant message: \
+                     {reason}"
+            );
+        }
+        RunStepResponse::Ran { .. } => panic!(
+            "a bare 'network' capability grant with no matching NetworkGrant must never \
+                 reach a real docker run — this is exactly the fail-closed migration this \
+                 feature exists to enforce"
+        ),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+
+    // The exact same request, the exact same capability_grants — now
+    // with a matching NetworkGrant added. `egress_network: "bridge"`
+    // here on purpose: this half of the test is about the grant lookup
+    // succeeding, not about the real egress-only network mechanism
+    // (proven separately, with a real scratch docker network, by
+    // `a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egress_network`
+    // below) — `"bridge"` always exists on a docker host, so this proves
+    // the missing-grant refusal above and nothing else.
+    let with_grant = node_grants_with_network(
+        capability_grants,
+        vec![NetworkGrant {
+            step: String::new(),
+            proxy: Some("http://example-proxy.invalid:3128".to_string()),
+            allow: vec![],
+        }],
+        "bridge",
+    );
+    let ran = resolve_run_step(
+        request,
+        &with_grant,
+        &scratch_roots("fail-closed-with-grant"),
+        1000,
+    );
+    match ran {
+        RunStepResponse::Ran { exit_code, .. } => assert_eq!(exit_code, Some(0)),
+        other => panic!(
+            "the identical request, granted a matching NetworkGrant, must actually run: \
+                 got {other:?}"
+        ),
+    }
+}
+
+/// Test plan #2: a granted `network` capability actually places the
+/// container on the configured egress network and actually pushes
+/// `HTTP_PROXY`/`HTTPS_PROXY` as literal env — proven against a real
+/// (scratch, created and torn down within this test) docker network and
+/// a trivial local echo listener reachable only on that network, not by
+/// asserting the argv shape. The confined command reads `$HTTP_PROXY`
+/// and fetches it: this only succeeds if the container actually landed
+/// on the named egress network (an ordinary bridge/none network has no
+/// route to a container on a different network, and this scratch
+/// network is created `--internal`, mirroring production, so it also
+/// has no route anywhere else) *and* `HTTP_PROXY` was actually set to
+/// the proxy's real address, not merely present in the argv as an
+/// unrelated string.
+#[test]
+fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egress_network() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+
+    struct ScratchNetwork(String);
+    impl ScratchNetwork {
+        fn create(name: &str) -> Self {
+            let output = std::process::Command::new("docker")
+                .args(["network", "create", "--internal", name])
+                .output()
+                .expect("docker network create");
+            assert!(output.status.success(), "{:?}", output);
+            ScratchNetwork(name.to_string())
+        }
+    }
+    impl Drop for ScratchNetwork {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["network", "rm", &self.0])
+                .output();
+        }
+    }
+
+    struct ScratchProxy {
+        container_id: String,
+    }
+    impl ScratchProxy {
+        /// A trivial echo listener: busybox's `nc`, looped to answer
+        /// every connection with a fixed, valid HTTP response — attached
+        /// only to `network`, the same dual-homed-onto-the-egress-network
+        /// shape a real forward proxy has, minus the actual proxying
+        /// (this test only needs to prove reachability and the literal
+        /// `HTTP_PROXY` value, not exercise a real CONNECT/SNI-peek
+        /// relay). Alpine's busybox has no `httpd` applet, only `nc`.
+        fn start(name: &str, network: &str) -> Self {
+            let output = std::process::Command::new("docker")
+                .args([
+                    "run",
+                    "-d",
+                    "--rm",
+                    "--network",
+                    network,
+                    "--name",
+                    name,
+                    "alpine:3",
+                    "sh",
+                    "-c",
+                    "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: \
+                         13\\r\\nConnection: close\\r\\n\\r\\nok-from-proxy' | nc -l -p 8080; \
+                         done",
+                ])
+                .output()
+                .expect("docker run (scratch proxy)");
+            assert!(output.status.success(), "{:?}", output);
+            let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            ScratchProxy { container_id }
+        }
+    }
+    impl Drop for ScratchProxy {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.container_id])
+                .output();
+        }
+    }
+
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let network_name = format!("flowd-egress-test-net-{suffix}");
+    let proxy_name = format!("flowd-egress-test-proxy-{suffix}");
+
+    let _network = ScratchNetwork::create(&network_name);
+    let _proxy = ScratchProxy::start(&proxy_name, &network_name);
+
+    let grants = node_grants_with_network(
+        vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+        }],
+        vec![NetworkGrant {
+            step: String::new(),
+            proxy: Some(format!("http://{proxy_name}:8080")),
+            allow: vec![],
+        }],
+        &network_name,
+    );
+
+    let mut request = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    // A short retry loop absorbs the proxy container's own startup
+    // race (it was just started above, `-d`, with no readiness wait)
+    // without making this test flaky.
+    request.commands = vec![
+        "for i in $(seq 1 20); do wget -qO- \"$HTTP_PROXY\" && exit 0; sleep 0.5; done; \
+             exit 1"
+            .to_string(),
+    ];
+
+    let response = resolve_run_step(
+        request,
+        &grants,
+        &scratch_roots("egress-network-reachability"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Ran {
+            exit_code, stdout, ..
+        } => {
+            assert_eq!(exit_code, Some(0), "stdout: {stdout}");
+            assert!(stdout.contains("ok-from-proxy"), "{:?}", stdout);
+        }
+        other => panic!("expected Ran, got {other:?}"),
+    }
+}
+
+/// A run's directory under `run_root` is created before the spawn and
+/// gone again once flowd responds — the normal (non-crash) half of
+/// criterion 5's "run directory is emptied" lifecycle; the crash half
+/// is `crate::reconcile`'s own tests.
+#[test]
+fn the_run_directory_does_not_survive_a_normal_run() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let roots = scratch_roots("rundir-lifecycle");
+    let mut request = base_request(
+        "build",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = "lifecycle-run-1".to_string();
+    let expected_dir = roots.run_root.join(&request.run_id);
+    let response = resolve_run_step(request, &node_grants(vec![]), &roots, 1000);
+    assert!(
+        matches!(response, RunStepResponse::Ran { .. }),
+        "{response:?}"
+    );
+    assert!(!expected_dir.exists(), "{}", expected_dir.display());
+}
+
+// ---- `flowd-secrets` ----
+
+fn secret_file_grant(
+    dir: &std::path::Path,
+    name: &str,
+    project: &str,
+    value: &str,
+) -> (SecretGrant, PathBuf) {
+    let path = dir.join(name);
+    std::fs::write(&path, value).unwrap();
+    (
+        SecretGrant {
+            name: name.to_string(),
+            step: String::new(),
+            project: project.to_string(),
+            source: crate::secrets::SecretSource::File { file: path.clone() },
+        },
+        path,
+    )
+}
+
+fn request_with_secrets(
+    step_id: &str,
+    secrets: Vec<String>,
+    project: &str,
+    sandbox: Option<SandboxConfig>,
+) -> RunStepRequest {
+    RunStepRequest {
+        secrets,
+        project: project.to_string(),
+        ..base_request(step_id, vec![], sandbox)
+    }
+}
+
+/// Test plan #1: a step requesting an ungranted secret refuses, naming
+/// the flowd config key to add — zero cost, no docker needed.
+#[test]
+fn an_ungranted_secret_is_refused_naming_the_config_key() {
+    let request = request_with_secrets(
+        "push-image",
+        vec!["registry-token".to_string()],
+        "ctl",
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    let response = resolve_run_step(
+        request,
+        &node_grants_with_secrets(vec![]),
+        &scratch_roots("ungranted-secret"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("registry-token"), "{reason}");
+            assert!(reason.contains("secret_grants"), "{reason}");
+            assert!(reason.contains("/etc/flowd/config.yaml"), "{reason}");
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+/// A `secrets:` request with no confining container refuses the same
+/// "nothing to grant it in" way an ungranted capability does — no
+/// exception for a secret, matching `docs/technical/flowd.md`'s "no
+/// exception for prompt" rule applied at the "no container at all" case
+/// this function actually enforces.
+#[test]
+fn a_secret_with_no_container_is_refused() {
+    // Granted (not merely requested): this test is specifically about
+    // the "no container" branch, not the separate missing-grant
+    // refusal `an_ungranted_secret_is_refused_naming_the_config_key`
+    // already covers — an ungranted secret would refuse for the wrong
+    // reason and pass this assertion vacuously if the "no container"
+    // check itself were deleted.
+    let dir = scratch_roots("secret-no-container").run_root;
+    std::fs::create_dir_all(&dir).unwrap();
+    let (grant, _path) = secret_file_grant(&dir, "registry-token", "ctl", "s3cr3t");
+    let request = request_with_secrets(
+        "push-image",
+        vec!["registry-token".to_string()],
+        "ctl",
+        None,
+    );
+    let response = resolve_run_step(
+        request,
+        &node_grants_with_secrets(vec![grant]),
+        &scratch_roots("secret-no-container"),
+        1000,
+    );
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("nothing to grant it in"), "{reason}");
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Criterion 3: capabilities and secrets are one combined all-or-nothing
+/// set. A step whose `network` capability is fully granted still
+/// refuses the whole request when its `secrets` is not.
+#[test]
+fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
+    let dir = scratch_roots("combined-set").run_root;
+    std::fs::create_dir_all(&dir).unwrap();
+    let capability_grants = vec![CapabilityGrant {
+        capability: ContainerCapability::Network,
+        step: String::new(),
+    }];
+    let network_grants = vec![NetworkGrant {
+        step: String::new(),
+        proxy: Some("http://proxy:3128".to_string()),
+        allow: vec![],
+    }];
+    let grants = NodeGrants {
+        capability_grants,
+        network_grants,
+        egress_network: "forgectl-egress".to_string(),
+        secret_grants: vec![],
+    };
+    let mut request = request_with_secrets(
+        "fetch",
+        vec!["registry-token".to_string()],
+        "ctl",
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.capabilities = vec!["network".to_string()];
+    let response = resolve_run_step(request, &grants, &scratch_roots("combined-set"), 1000);
+    match response {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("registry-token"), "{reason}");
+        }
+        other => panic!(
+            "a fully-granted capability must not make an ungranted secret slip through: \
+                 {other:?}"
+        ),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A secret grant scoped to a different project than the request
+/// refuses, even though the name and step match exactly —
+/// `SecretGrant.project` is not optional scoping, it is load-bearing.
+#[test]
+fn a_secret_granted_to_a_different_project_is_refused() {
+    let dir = scratch_roots("project-mismatch").run_root;
+    std::fs::create_dir_all(&dir).unwrap();
+    let (grant, _path) = secret_file_grant(&dir, "registry-token", "other-project", "s3cr3t");
+    let request = request_with_secrets(
+        "push-image",
+        vec!["registry-token".to_string()],
+        "ctl",
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    let response = resolve_run_step(
+        request,
+        &node_grants_with_secrets(vec![grant]),
+        &scratch_roots("project-mismatch"),
+        1000,
+    );
+    assert!(
+        matches!(response, RunStepResponse::Refused { .. }),
+        "{response:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `crate::reconcile::reconcile_orphans`'s own tests (this same lib test
+/// binary) sweep `docker rm -f` over *every* `flowd.run`-labeled
+/// container on this host, any value, by design (that module's own doc
+/// comment). This test deliberately keeps a `flowd.run=...`-labeled
+/// container alive for a couple of seconds (the polling window below),
+/// so without coordination a concurrently-running reconcile test could
+/// remove it out from under this one — reproduced directly. A
+/// cross-thread `Mutex` cannot fix this (`reconcile`'s sweep is a real
+/// `docker` call, not in-process state), so this borrows
+/// `tests/network_egress_self_provisioning.rs`'s own fix for the
+/// identical hazard: a `flock` on a fixed, well-known path both this
+/// test and that integration test agree on.
+fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
+    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .expect("open cross-process test lock file");
+    let rc = unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "flock({}) failed", path.display());
+    file
+}
+
+/// Test plan #2/#3, real docker: a granted secret appears at
+/// `/run/secrets/<name>` inside the container; `docker inspect`'s
+/// `Config.Env` never shows it — inspected on the *actual live
+/// container this request spawns*, while it still exists, not inferred
+/// from the argv this crate built; and output containing the literal
+/// value comes back scrubbed rather than plaintext.
+///
+/// Wrapped in a bounded retry, same reasoning and shape as
+/// `crate::reconcile::tests`' own `try_labeled_orphan_reconciliation`:
+/// this host's shared, concurrently-loaded docker daemon can kill or
+/// lose a scratch container for reasons outside this test's control
+/// (observed directly: an unexpected non-zero exit or a container that
+/// vanishes before the polling thread ever gets to inspect it). Those
+/// two specific, environmental symptoms are retried; every actual
+/// security assertion (the plaintext leaking anywhere) is checked
+/// inside the attempt and, on failure, panics immediately rather than
+/// being swallowed by a retry.
+#[test]
+fn a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let mut attempts_left = 3;
+    loop {
+        match try_secret_delivery_and_scrub() {
+            Ok(()) => break,
+            Err(message) if attempts_left > 1 => {
+                attempts_left -= 1;
+                eprintln!(
+                    "a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed: \
+                         retrying after: {message}"
+                );
+            }
+            Err(message) => panic!("{message}"),
+        }
+    }
+}
+
+/// One attempt at the body of
+/// [`a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed`].
+/// `Err` is reserved for the two environmental symptoms named there
+/// (retriable); every other assertion in here `panic!`s/`assert!`s
+/// directly and is never caught by the caller's retry loop.
+fn try_secret_delivery_and_scrub() -> Result<(), String> {
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let roots = scratch_roots(&format!("secret-delivery-{suffix}"));
+    std::fs::create_dir_all(&roots.run_root).unwrap();
+    let secret_value = "s3cr3t-flowd-secrets-value";
+    let (grant, _path) = secret_file_grant(&roots.run_root, "registry-token", "ctl", secret_value);
+    let grants = node_grants_with_secrets(vec![grant]);
+    let mut request = request_with_secrets(
+        "push-image",
+        vec!["registry-token".to_string()],
+        "ctl",
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = format!("secret-delivery-run-{suffix}");
+    // `forge_sandbox::docker_argv` derives the container's `--user` from
+    // the *workdir's own owner* (`owner_of`), not directly from
+    // `SO_PEERCRED` — so this test's workdir must actually be owned by
+    // the uid this test chowns the secret file to (its own real uid),
+    // the same way a caller's own worktree is normally owned by the uid
+    // that submitted the request. The default temp-dir workdir
+    // `base_request` uses is frequently root-owned on a shared host,
+    // which would silently run the container as a different uid than
+    // the one the secret was delivered to.
+    let workdir_dir = roots.run_root.parent().unwrap().join("workdir");
+    std::fs::create_dir_all(&workdir_dir).unwrap();
+    request.workdir = workdir_dir.display().to_string();
+    // Reads the delivered file, echoes the literal value (to prove the
+    // scrub), and sleeps briefly so the polling thread below has a real
+    // window to `docker inspect` the container before it exits and is
+    // removed.
+    request.commands = vec![format!(
+        "cat /run/secrets/registry-token && echo \"literal: {secret_value}\" && sleep 1"
+    )];
+    let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
+    let live_run_dir = roots.run_root.join(&request.run_id);
+
+    let (response, inspected_env, observed_run_dir_mode) = std::thread::scope(|scope| {
+        // `chown` to a uid other than flowd's own process uid needs
+        // `CAP_CHOWN` (this module's own `secrets::write_secret_dir`
+        // doc comment) — this dev/test environment runs the "caller"
+        // and flowd itself as the same uid, exactly as `lazy-spawn.md`
+        // §8's dogfood posture does in production too, so this is the
+        // realistic uid to chown to here, not a arbitrary/different one
+        // this process has no privilege to hand a file to.
+        let my_uid = unsafe { libc::getuid() };
+        let grants_ref = &grants;
+        let roots_ref = &roots;
+        let handle = scope.spawn(move || resolve_run_step(request, grants_ref, roots_ref, my_uid));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut inspected_env = None;
+        let mut observed_run_dir_mode = None;
+        while std::time::Instant::now() < deadline {
+            // Security-review finding (criterion 9): the per-run
+            // secrets directory must be traversable by a uid other
+            // than flowd's own (`0711`, not the general-case `0700`)
+            // or a genuine separate-uid production install could never
+            // actually deliver a secret at all — see this mode change's
+            // own doc comment in `resolve_run_step`. Observed here,
+            // while the directory still exists (it is removed
+            // unconditionally once `resolve_run_step` returns).
+            if observed_run_dir_mode.is_none() {
+                if let Ok(metadata) = std::fs::metadata(&live_run_dir) {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    observed_run_dir_mode = Some(metadata.permissions().mode() & 0o777);
+                }
+            }
+            if let Ok(ids) = crate::spawn::containers_with_label(&label) {
+                if let Some(id) = ids.into_iter().next() {
+                    if let Ok(output) = std::process::Command::new("docker")
+                        .args(["inspect", "--format", "{{json .Config.Env}}", &id])
+                        .output()
+                    {
+                        if output.status.success() {
+                            inspected_env =
+                                Some(String::from_utf8_lossy(&output.stdout).to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        (handle.join().unwrap(), inspected_env, observed_run_dir_mode)
+    });
+
+    let RunStepResponse::Ran {
+        exit_code, stdout, ..
+    } = response
+    else {
+        panic!("expected Ran, got {response:?}");
+    };
+
+    // The plaintext-leak assertions run first and unconditionally,
+    // regardless of exit code — even a killed/flaky container's
+    // captured output must never contain it.
+    assert!(
+        !stdout.contains(secret_value),
+        "the plaintext value must never reach the caller: {stdout}"
+    );
+    if let Some(env_json) = &inspected_env {
+        assert!(
+            !env_json.contains(secret_value),
+            "docker inspect's Config.Env must never show the secret: {env_json}"
+        );
+    }
+    if let Some(mode) = observed_run_dir_mode {
+        assert_eq!(
+            mode, 0o711,
+            "the secrets directory must be 0711 (search-only for group/other) while \
+                 secrets are mounted from it, or a genuine separate-uid container could never \
+                 traverse into it at all — see this security-review finding's own comment in \
+                 resolve_run_step"
+        );
+    }
+
+    // Environmental symptoms, retried rather than asserted: a
+    // shared-host docker daemon killing this scratch container, or the
+    // polling thread never catching it alive.
+    if exit_code != Some(0) {
+        return Err(format!(
+            "unexpected exit_code {exit_code:?}, stdout: {stdout}"
+        ));
+    }
+    if inspected_env.is_none() {
+        return Err("the polling thread never observed the container before it exited".to_string());
+    }
+
+    // Only reached on a clean, fully-observed run: the positive proof
+    // that scrubbing actually happened (not merely "no leak"), checked
+    // last so a retry never masks it.
+    assert!(
+        stdout.contains("***REDACTED:registry-token***"),
+        "output must be scrubbed: {stdout}"
+    );
+
+    std::fs::remove_dir_all(&roots.run_root).ok();
+    Ok(())
+}
+
+/// Criterion 4: the per-run secrets directory is torn down with the run,
+/// same as the general run-directory lifecycle.
+#[test]
+fn the_secrets_directory_does_not_survive_a_normal_run() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let roots = scratch_roots("secret-dir-lifecycle");
+    std::fs::create_dir_all(&roots.run_root).unwrap();
+    let (grant, _path) = secret_file_grant(&roots.run_root, "registry-token", "ctl", "s3cr3t");
+    let mut request = request_with_secrets(
+        "push-image",
+        vec!["registry-token".to_string()],
+        "ctl",
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = "secret-dir-lifecycle-run".to_string();
+    let expected_dir = roots.run_root.join(&request.run_id);
+    // Same reasoning as the delivery test above: chown to a uid other
+    // than flowd's own needs `CAP_CHOWN`, which this dev/test process
+    // does not have, so this uses its own real uid.
+    let response = resolve_run_step(
+        request,
+        &node_grants_with_secrets(vec![grant]),
+        &roots,
+        unsafe { libc::getuid() },
+    );
+    assert!(
+        matches!(response, RunStepResponse::Ran { .. }),
+        "{response:?}"
+    );
+    assert!(!expected_dir.exists(), "{}", expected_dir.display());
+    std::fs::remove_dir_all(&roots.run_root).ok();
+}
+
+/// End-to-end over a real unix socket pair: proves `handle_connection`
+/// actually reads a length-prefixed frame, decodes it, and writes back
+/// one flowd's own client (`bound::run_step`) can decode — not just that
+/// the pure `resolve_run_step` function returns the right value.
+#[test]
+fn handle_connection_round_trips_a_refusal_over_a_real_socket() {
+    let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    let roots = scratch_roots("round-trip");
+    let handle = std::thread::spawn(move || {
+        handle_connection(
+            server_side,
+            &node_grants(vec![]),
+            &roots,
+            &GateContext::default(),
+        )
+        .unwrap();
+    });
+
+    let request = base_request(
+        "fetch",
+        vec!["network".to_string()],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        }),
+    );
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut client, &payload).unwrap();
+    client.flush().unwrap();
+
+    let response_bytes = wire::read_frame(&mut client).unwrap();
+    let response: RunStepResponse = serde_json::from_slice(&response_bytes).unwrap();
+    match response {
+        RunStepResponse::Refused { reason, .. } => assert!(reason.contains("network")),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_wrong_protocol_version_is_an_error_response() {
+    let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    let roots = scratch_roots("wrong-protocol");
+    let handle = std::thread::spawn(move || {
+        handle_connection(
+            server_side,
+            &node_grants(vec![]),
+            &roots,
+            &GateContext::default(),
+        )
+        .unwrap();
+    });
+
+    let mut request = base_request("fetch", vec![], None);
+    request.protocol = 99;
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut client, &payload).unwrap();
+
+    let response_bytes = wire::read_frame(&mut client).unwrap();
+    let response: RunStepResponse = serde_json::from_slice(&response_bytes).unwrap();
+    match response {
+        RunStepResponse::Error { error_kind, .. } => assert_eq!(error_kind, "protocol"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    handle.join().unwrap();
+}
+
+// ---- `flowd-lazy-spawn`: bind()-as-mutex and idle self-exit ----
+//
+// `claim_unix_socket`'s own core race/stale-recovery behaviour is
+// covered directly by its unit tests in `crates/core/src/bound.rs`
+// (`claim_unix_socket_race_exactly_one_of_many_wins`,
+// `claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process`,
+// `claim_unix_socket_does_not_clobber_a_live_socket`). What is specific
+// to *this* crate is `bind`'s own wrapping — that it maps a lost race to
+// `BindError::LostRace` rather than a generic `Io` error — and `serve`'s
+// idle self-exit, which needs a real separate process
+// (`src/bin/flowd_serve_harness.rs`) because it calls
+// `std::process::exit(0)`.
+
+fn scratch_socket_path(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "flowd-server-lazy-spawn-test-{}-{}-{name}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("flowd.sock")
+}
+
+#[test]
+fn bind_maps_a_lost_race_to_bind_error_lost_race_not_a_generic_io_error() {
+    let socket_path = scratch_socket_path("bind-lost-race");
+    let _live = bind(&socket_path).expect("first bind should win");
+    let result = bind(&socket_path);
+    assert!(matches!(result, Err(BindError::LostRace)), "{result:?}");
+}
+
+#[test]
+fn bind_race_exactly_one_of_many_processes_worth_of_binders_wins() {
+    let socket_path = std::sync::Arc::new(scratch_socket_path("bind-race-many"));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let socket_path = std::sync::Arc::clone(&socket_path);
+            std::thread::spawn(move || bind(&socket_path))
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners = results.iter().filter(|r| r.is_ok()).count();
+    let losers = results
+        .iter()
+        .filter(|r| matches!(r, Err(BindError::LostRace)))
+        .count();
+    assert_eq!(winners, 1, "{results:?}");
+    assert_eq!(losers, 7, "{results:?}");
+}
+
+// The idle-exit tests need a genuine separate process spawned via
+// `src/bin/flowd_serve_harness.rs` (that binary's own module doc
+// explains why: `serve` calls `std::process::exit(0)` on idle timeout,
+// which would take this test binary itself down if exercised in-process)
+// and therefore live in `tests/lazy_spawn.rs` instead of here:
+// `CARGO_BIN_EXE_<name>` is only populated by Cargo for integration test
+// binaries under `tests/`, not for a crate's own unit tests — the same
+// fix `crates/core`'s own lazy-spawn tests needed for the same reason.
