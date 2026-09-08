@@ -134,10 +134,49 @@ fn own_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// `test-fixtures-leak-tmp-dirs-workspace-wide`: every call used to create a
+/// new `/tmp/forgectl-shell-commands-flowd-<pid>-<nanos>/` and never remove
+/// it — confirmed 54+ leftover directories accumulated on this shared host
+/// from past test runs. A `Drop` guard doesn't fit: the flowd server this
+/// function starts runs in a detached background thread for the rest of the
+/// test's life, so nothing in this function is still around at a point where
+/// deleting the directory would be safe. Sweeping instead, the same fix
+/// `crates/flowd/src/server/tests.rs`'s equivalent leak got: each call
+/// opportunistically removes any sibling
+/// `forgectl-shell-commands-flowd-*` directory whose pid no longer exists
+/// (`/proc/<pid>`, Linux-only), never the current process's own.
+fn sweep_dead_scratch_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("forgectl-shell-commands-flowd-"))
+        else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
 /// grants `commands` to this test process's own uid, on a scratch socket —
 /// returns that socket's path.
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
+    sweep_dead_scratch_dirs();
     let dir = std::env::temp_dir().join(format!(
         "forgectl-shell-commands-flowd-{}-{}",
         std::process::id(),
