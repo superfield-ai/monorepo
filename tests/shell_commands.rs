@@ -70,6 +70,15 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
+        // `flowd-lazy-spawn`: a child that finds its socket cold will try to
+        // start a flowd of its own. Neither variable may leak in from whoever
+        // ran the suite — `$FLOWD_BIN` would let it resolve one, and
+        // `$FLOWD_CONFIG` would point it at a real config. With both cleared,
+        // resolution finds nothing (the child's cwd is a scratch repo with no
+        // `target/release/flowd`, and `flowd` is not on `PATH`), so no test
+        // here ever spawns a daemon on the host.
+        .env_remove("FLOWD_BIN")
+        .env_remove("FLOWD_CONFIG")
         .env("FORGECTL_STATE_DIR", state_dir(store))
         .env("FORGECTL_NODE_KEY_PATH", node_key_path(store))
         .output()
@@ -190,6 +199,34 @@ fn session_with_flowd_grant(
         .join("xdg-config-gate");
     let config_dir = xdg_config_home.join("forgectl");
     std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket.display()),
+    )
+    .unwrap();
+    session_inner(dir, store, caps, Some(&xdg_config_home), script)
+}
+
+/// A session whose flowd socket is a scratch path nothing is listening on —
+/// the hermetic way to ask "what happens with no flowd running".
+///
+/// The obvious spelling, [`session`] with no `XDG_CONFIG_HOME` override, is
+/// not hermetic: it inherits the *operator's* `~/.config/forgectl/config.yaml`
+/// and therefore the operator's real flowd socket. On a dogfooding host that
+/// socket usually does have a flowd on it — this repo's own, auto-spawned by
+/// `flowd-lazy-spawn` — and one whose `policy.yaml` typically grants the very
+/// commands the caller is asserting get refused, so the assertion inverts and
+/// the test fails for a reason that has nothing to do with the code. It used
+/// to pass here only because auto-spawn was silently broken off `/etc`.
+fn session_without_flowd(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output {
+    let xdg_config_home = store
+        .parent()
+        .expect("the store always sits inside the scratch root")
+        .join("xdg-config-no-flowd");
+    let config_dir = xdg_config_home.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    // Inside the scratch root, so nothing outside this test can be listening.
+    let socket = xdg_config_home.join("absent-flowd.sock");
     std::fs::write(
         config_dir.join("config.yaml"),
         format!("flowd:\n  socket: {}\n", socket.display()),
@@ -455,7 +492,7 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
 
     // `None`: no flowd is running, and no local grant could substitute for
     // one even if it were set.
-    let out = session(
+    let out = session_without_flowd(
         &repo,
         &store,
         None,

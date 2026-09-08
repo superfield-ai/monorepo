@@ -37,8 +37,14 @@
 //! stay in `forge-core` — neither one is the kind of I/O the architectural
 //! boundary is about.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// flowd's own hardcoded default (`crates/flowd/src/main.rs`'s
+/// `DEFAULT_CONFIG_PATH`) — the last tier of
+/// [`resolve_flowd_config_path_from_env`].
+const DEFAULT_FLOWD_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 
 /// Give `socket_path` one chance to become reachable before the caller's own
 /// connect attempt: if it already answers, do nothing (criterion 6 —
@@ -153,19 +159,129 @@ fn git_repo_root() -> Option<PathBuf> {
 /// Nothing in this codebase resolves "the config file the caller would use"
 /// as a value distinct from `Config::flowd_socket` — `Config`, `StepRequest`
 /// and `CiExec` all carry a *socket path* end to end, never a flowd
-/// config-*file* path (see this feature's own report for this as a second
+/// config-*file* path (see `flowd-lazy-spawn`'s own report for this as a
 /// discrepancy in `lazy-spawn.md`). Rather than threading a new field through
-/// `Config`/`GlobalConfig`/`StepRequest`/`CiExec`/`WorkerRequest` for a
-/// concept that exists nowhere else, auto-spawn resolves its own `--config`
-/// value the same way it resolves `$FLOWD_BIN`: an explicit `$FLOWD_CONFIG`
-/// override, else flowd's own hardcoded default
-/// (`crates/flowd/src/main.rs`'s `DEFAULT_CONFIG_PATH`,
-/// `/etc/flowd/config.yaml`) — the path both the systemd unit's `ExecStart`
-/// and a bare `flowd` invocation already default to, so an operator who has
-/// not deliberately put a non-default config elsewhere gets the same file
-/// either way, exactly as intended.
+/// `Config`/`GlobalConfig`/`StepRequest`/`CiExec`/`WorkerRequest`, auto-spawn
+/// resolves its own `--config` value from the environment.
+///
+/// Three tiers, not two. The original two — `$FLOWD_CONFIG`, else flowd's own
+/// hardcoded `/etc/flowd/config.yaml` — silently broke auto-spawn outright on
+/// every host whose flowd config is *not* at the system path, which is the
+/// entire dogfood posture this feature exists to serve
+/// (`lazy-spawn.md` §1: "a host that may be shared with other people who
+/// never asked for a new privileged-adjacent daemon to exist" — such a host
+/// has no `/etc/flowd` at all). The failure was invisible: the spawned flowd
+/// exits immediately with `refusing to start: /etc/flowd/config.yaml: No such
+/// file or directory`, `spawn()` itself still returns `Ok`, and
+/// `ensure_flowd_reachable` reports nothing by design — so the caller just saw
+/// the ordinary "flowd is not running" refusal and no evidence a spawn had
+/// even been attempted. The user-level path closes that gap, and is checked
+/// for existence rather than assumed so a host that *does* keep its config at
+/// the system path is unaffected.
 fn resolve_flowd_config_path_from_env() -> PathBuf {
-    std::env::var_os("FLOWD_CONFIG")
+    resolve_flowd_config_path(
+        std::env::var_os("FLOWD_CONFIG").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        &|path: &Path| path.exists(),
+    )
+}
+
+/// The pure decision behind [`resolve_flowd_config_path_from_env`], with the
+/// three environment reads and the filesystem probe passed in — mirroring
+/// [`forge_core::bound::resolve_flowd_binary`], which is pure for the same
+/// reason: process environment is global mutable state and untestable in a
+/// parallel suite.
+fn resolve_flowd_config_path(
+    flowd_config: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(explicit) = flowd_config.filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    if let Some(user) = user_flowd_config_path(xdg_config_home, home) {
+        if exists(&user) {
+            return user;
+        }
+    }
+    PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH)
+}
+
+/// `$XDG_CONFIG_HOME/flowd/config.yaml`, falling back to
+/// `$HOME/.config/flowd/config.yaml` — the path a dogfooding operator
+/// actually passes to `flowd --config`, and the one whose `socket:` key names
+/// the socket the client is already waiting on.
+fn user_flowd_config_path(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let base = xdg_config_home
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/flowd/config.yaml"))
+        .or_else(|| {
+            home.filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("flowd").join("config.yaml"))
+}
+
+#[cfg(test)]
+mod config_path_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn never(_: &Path) -> bool {
+        false
+    }
+    fn always(_: &Path) -> bool {
+        true
+    }
+
+    #[test]
+    fn flowd_config_env_wins_outright() {
+        let got = resolve_flowd_config_path(
+            Some(OsStr::new("/somewhere/custom.yaml")),
+            Some(OsStr::new("/home/u/.config")),
+            Some(OsStr::new("/home/u")),
+            &always,
+        );
+        assert_eq!(got, PathBuf::from("/somewhere/custom.yaml"));
+    }
+
+    /// The regression this tier exists for: a dogfood host with its config
+    /// under `$HOME/.config` and no `/etc/flowd` at all used to get the
+    /// system path, spawn a flowd that exited instantly, and report only
+    /// "flowd is not running".
+    #[test]
+    fn an_existing_user_config_beats_the_system_path() {
+        let got = resolve_flowd_config_path(None, None, Some(OsStr::new("/home/u")), &always);
+        assert_eq!(got, PathBuf::from("/home/u/.config/flowd/config.yaml"));
+    }
+
+    #[test]
+    fn xdg_config_home_is_preferred_over_home_dot_config() {
+        let got = resolve_flowd_config_path(
+            None,
+            Some(OsStr::new("/xdg")),
+            Some(OsStr::new("/home/u")),
+            &always,
+        );
+        assert_eq!(got, PathBuf::from("/xdg/flowd/config.yaml"));
+    }
+
+    /// A host that really does keep its config at the system path is
+    /// unaffected — the user tier is probed for existence, not assumed.
+    #[test]
+    fn a_missing_user_config_falls_through_to_the_system_path() {
+        let got = resolve_flowd_config_path(None, None, Some(OsStr::new("/home/u")), &never);
+        assert_eq!(got, PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH));
+    }
+
+    #[test]
+    fn no_home_at_all_still_yields_the_system_path() {
+        let got = resolve_flowd_config_path(None, None, None, &always);
+        assert_eq!(got, PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH));
+    }
 }
