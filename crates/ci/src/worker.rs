@@ -6,9 +6,14 @@
 //! claim and run the earliest of them that is actually winnable — reusing,
 //! not reimplementing, the two mechanisms the feature's own handoff names:
 //!
-//! - Job discovery is [`forge_core::ci_queue::candidates`], folded over this
-//!   node's own store and every named peer's, the same "read every namespace"
-//!   rule [`forge_core::claim_ack`] already follows for claims.
+//! - Job discovery is [`forge_core::ci_queue::candidates_with_diagnostics`],
+//!   folded over this node's own store and every named peer's, the same
+//!   "read every namespace" rule [`forge_core::claim_ack`] already follows
+//!   for claims. `flowd-secrets` criterion 8: a record this fold cannot
+//!   deserialize (a peer mid-upgrade wrote a shape this build does not
+//!   recognize, or vice versa) is skipped and logged by name — see
+//!   [`run_once`]'s own fold — never allowed to fail the whole pass over one
+//!   bad record.
 //! - Deciding who actually runs a discovered job is
 //!   [`forge_core::claim_ack::attempt_claim`], called with the job's id as
 //!   the *task* — the identical acknowledged-claim protocol
@@ -133,7 +138,22 @@ pub enum WorkerOutcome {
 pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut candidates: Vec<QueuedJob> = Vec::new();
-    for job in ci_queue::candidates(req.plan_store) {
+    // `flowd-secrets` criterion 8: a record this fold cannot deserialize
+    // (e.g. a peer on an older build wrote a shape this one does not
+    // recognize, or vice versa — exactly the risk a new `secrets:`/
+    // `capabilities:` field on `QueuedJob::step` introduces across a fleet
+    // mid-upgrade) is skipped and logged by name, never allowed to fail the
+    // whole pass: one bad record must not stop this node from claiming
+    // every other job it can see. `ci_queue::candidates_with_diagnostics`
+    // (not the plain `candidates`) is what surfaces the "which ref, why" a
+    // caller needs to log rather than losing it silently.
+    let (own_jobs, own_diagnostics) = ci_queue::candidates_with_diagnostics(req.plan_store);
+    for diagnostic in &own_diagnostics {
+        eprintln!(
+            "ci-worker: skipping unreadable queue entry in this node's own store: {diagnostic}"
+        );
+    }
+    for job in own_jobs {
         if seen.insert(job.job_id.clone()) {
             candidates.push(job);
         }
@@ -142,7 +162,14 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
         if !forge_core::plan::git::repo_reachable(&peer.store) {
             continue;
         }
-        for job in ci_queue::candidates(&peer.store) {
+        let (peer_jobs, peer_diagnostics) = ci_queue::candidates_with_diagnostics(&peer.store);
+        for diagnostic in &peer_diagnostics {
+            eprintln!(
+                "ci-worker: skipping unreadable queue entry in peer '{}'s store: {diagnostic}",
+                peer.node_id
+            );
+        }
+        for job in peer_jobs {
             if seen.insert(job.job_id.clone()) {
                 candidates.push(job);
             }
@@ -568,6 +595,85 @@ mod tests {
             matches!(again, WorkerOutcome::Idle { considered: 0 }),
             "a job this node already recorded a result for must not run twice: {again:?}"
         );
+    }
+
+    /// `flowd-secrets` criterion 8, the test plan's own words: "worker.rs's
+    /// peer fold skips one malformed candidate and processes the rest." A
+    /// hand-written, deliberately-invalid queue ref sits alongside one real,
+    /// well-formed job in the same store; `run_once` must still find and run
+    /// the good one rather than erroring out over the bad one (the failure
+    /// mode a plain `?` over `serde_json::from_str` in the fold would cause —
+    /// a defeat run reverting `ci_queue::candidates_with_diagnostics` back to
+    /// a version that propagates the parse error would turn this `Ran` into
+    /// an `Err`, which is exactly what this test is pinned against).
+    #[test]
+    fn a_malformed_queue_entry_is_skipped_and_the_rest_of_the_fold_still_runs() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let repo = code_repo("malformed-fold-repo");
+        let sha = head(&repo);
+        let store = plan_store("malformed-fold-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("malformed-fold-dirs");
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .expect("enqueue with no peers must succeed");
+
+        // A record no version of this build ever wrote — not merely an old
+        // shape missing a new optional field (which `#[serde(default)]`
+        // already handles without ever reaching this fold's error path at
+        // all), but genuinely unparseable JSON, standing in for a peer this
+        // node cannot make sense of at all.
+        let bad_ref = forge_core::ci_queue::queue_ref("solo", "not-a-real-job-id");
+        forge_core::plan::git::write_ref_blob(&store, &bad_ref, "{ not json at all")
+            .expect("writing the malformed ref must itself succeed");
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            flowd_socket: &test_flowd_socket(),
+            cache_root: &work_root.join("cache"),
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .expect("run_once must not error over one malformed peer-store record");
+
+        match outcome {
+            WorkerOutcome::Ran {
+                step_id, report, ..
+            } => {
+                assert_eq!(step_id, "gates");
+                assert!(report.conclusion.is_success(), "{:?}", report);
+            }
+            other => panic!(
+                "the well-formed job must still be found and run despite the malformed record \
+                 sitting alongside it: {other:?}"
+            ),
+        }
     }
 
     /// A candidate whose `runs-on:` this node's labels do not satisfy is

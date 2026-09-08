@@ -894,6 +894,27 @@ pub struct FlowStep {
     /// confined sandbox, unchanged.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// `secrets:` (`flowd-secrets`) — named secrets this step wants
+    /// delivered into its container. A *request*, never a grant: flowd
+    /// resolves it against its own `secret_grants`
+    /// (`docs/technical/daemon.md` §5.1/§6.4) as part of the same
+    /// all-or-nothing set `capabilities` is checked in, never against
+    /// anything in this repository's own config. Unlike `capabilities`, a
+    /// granted name never becomes an environment variable — it lands at
+    /// `/run/secrets/<name>` inside the container, a bind-mounted read-only
+    /// file, so `docker inspect`'s `Config.Env` never shows it
+    /// (`docs/technical/flowd.md`'s "Secrets" section). Honored only for a
+    /// `run:` step with a real confining container: a `prompt:` step
+    /// declaring `secrets:` is refused at the parse surface
+    /// (`forge_flow::parse`), no exception, the same rule that already
+    /// refuses `capabilities:` on a prompt step. Secret *names* are not a
+    /// closed vocabulary the way capability names are — an unknown name
+    /// simply fails the grant match on flowd's side, the same outcome as a
+    /// name flowd has never heard of. Empty is every step written before
+    /// this field existed, and means exactly what it always has: no secret
+    /// delivered, unchanged.
+    #[serde(default)]
+    pub secrets: Vec<String>,
     /// `cache:` — named build/dependency caches this step wants restored
     /// before it runs and saved as it runs. See `crate::cache`'s module doc
     /// for the mechanism and `docs/technical/universal-isolation.md`,
@@ -924,6 +945,7 @@ impl Default for FlowStep {
             timeout_minutes: None,
             container: None,
             capabilities: Vec::new(),
+            secrets: Vec::new(),
             cache: Vec::new(),
         }
     }

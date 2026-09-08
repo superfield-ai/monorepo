@@ -88,6 +88,10 @@ pub struct RunStepArgs<'a> {
     /// Capability names exactly as the step's `capabilities:` list wrote
     /// them.
     pub capabilities: &'a [String],
+    /// Secret names exactly as the step's `secrets:` list wrote them
+    /// (`flowd-secrets`) — checked against flowd's own `secret_grants` as
+    /// part of the same all-or-nothing set `capabilities` is checked in.
+    pub secrets: &'a [String],
     /// The `SandboxConfig` the caller would use if the request is granted —
     /// always `Some` for a confined call (the only kind this module sends;
     /// an unconfined step never reaches flowd at all, see
@@ -206,6 +210,13 @@ pub mod wire {
         pub kind: String,
         pub step_id: String,
         pub capabilities: Vec<String>,
+        /// `flowd-secrets`: secret names the step requests, resolved
+        /// against `secret_grants` alongside `capabilities`.
+        /// `#[serde(default)]` so a pre-`flowd-secrets` client (and every
+        /// test fixture predating this field) still speaks a protocol this
+        /// version of flowd understands unchanged.
+        #[serde(default)]
+        pub secrets: Vec<String>,
         pub sandbox: Option<SandboxConfig>,
         pub commands: Vec<String>,
         pub workdir: String,
@@ -466,6 +477,7 @@ pub fn run_step(
         kind: "run_step".to_string(),
         step_id: args.step_id.to_string(),
         capabilities: args.capabilities.to_vec(),
+        secrets: args.secrets.to_vec(),
         sandbox: Some(args.sandbox.clone()),
         commands: args.commands.to_vec(),
         workdir: args.workdir.display().to_string(),
@@ -580,6 +592,7 @@ mod tests {
         RunStepArgs {
             step_id: "fetch",
             capabilities: &[],
+            secrets: &[],
             sandbox,
             commands,
             workdir,

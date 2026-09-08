@@ -218,13 +218,56 @@ pub fn enqueue(req: &EnqueueRequest) -> Result<QueuedJob, String> {
 /// no format-version story of its own yet, and being lenient about a shape
 /// this build did not write is safer than refusing the whole fold over it.
 pub fn candidates(store: &Path) -> Vec<QueuedJob> {
-    plan_git::list_refs(store, &queue_glob())
-        .into_iter()
-        .filter_map(|r| {
-            let blob = plan_git::read_ref_blob(store, &r)?;
-            serde_json::from_str::<QueuedJob>(&blob).ok()
-        })
-        .collect()
+    candidates_with_diagnostics(store).0
+}
+
+/// One ref this fold could not read as a [`QueuedJob`] — the diagnostic half
+/// [`candidates_with_diagnostics`] returns alongside the jobs it could parse,
+/// so a caller can log *which* record it skipped and why (`flowd-secrets`
+/// criterion 8) instead of the silent drop [`candidates`] gives a caller that
+/// does not care.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateDiagnostic {
+    /// The ref name the unparseable blob was read from.
+    pub reference: String,
+    pub error: String,
+}
+
+impl std::fmt::Display for CandidateDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reference, self.error)
+    }
+}
+
+/// [`candidates`], plus a [`CandidateDiagnostic`] for every ref whose blob
+/// exists but does not parse as [`QueuedJob`] JSON — `crates/ci/src/worker.rs`'s
+/// own peer-store fold (`run_once`) uses this, not [`candidates`], so it can
+/// log a skipped record by name rather than losing it silently: "skips and
+/// logs a record it cannot deserialize rather than failing the fold" is the
+/// exact requirement, and a fold that could not tell you *what* it skipped
+/// would only be doing the first half of that.
+///
+/// A ref whose blob cannot be *read at all* (`read_ref_blob` returns `None`
+/// — a dangling/corrupt git object, not a JSON shape problem) is still
+/// silently skipped here, same as it always was: there is no blob to
+/// describe a diagnostic about, and `crate::claim_ack::candidates_for`'s own
+/// precedent treats that the same way.
+pub fn candidates_with_diagnostics(store: &Path) -> (Vec<QueuedJob>, Vec<CandidateDiagnostic>) {
+    let mut jobs = Vec::new();
+    let mut diagnostics = Vec::new();
+    for reference in plan_git::list_refs(store, &queue_glob()) {
+        let Some(blob) = plan_git::read_ref_blob(store, &reference) else {
+            continue;
+        };
+        match serde_json::from_str::<QueuedJob>(&blob) {
+            Ok(job) => jobs.push(job),
+            Err(e) => diagnostics.push(CandidateDiagnostic {
+                reference,
+                error: e.to_string(),
+            }),
+        }
+    }
+    (jobs, diagnostics)
 }
 
 #[cfg(test)]
@@ -390,6 +433,48 @@ mod tests {
             sha,
             "the peer's job ref must resolve to the enqueued commit"
         );
+    }
+
+    /// `flowd-secrets` criterion 8: a malformed queue ref is skipped and
+    /// named in a [`CandidateDiagnostic`], and a well-formed one alongside it
+    /// is still returned — the fold does not fail wholesale over the one bad
+    /// record, and a caller (`crates/ci/src/worker.rs`'s `run_once`) gets
+    /// enough to log exactly which ref it skipped and why.
+    #[test]
+    fn candidates_with_diagnostics_skips_a_malformed_blob_and_reports_it_by_name() {
+        let repo = code_repo("diag-repo");
+        let sha = head(&repo);
+        let store = plan_store("diag-store");
+        let step = step();
+        let record = enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "a",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some("alpine:3"),
+            code_peers: &[],
+            now: 1000,
+        })
+        .expect("enqueue must succeed");
+
+        let bad_ref = queue_ref("a", "not-a-real-job-id");
+        crate::plan::git::write_ref_blob(&store, &bad_ref, "{ this is not valid json")
+            .expect("writing a deliberately malformed ref must itself succeed");
+
+        let (jobs, diagnostics) = candidates_with_diagnostics(&store);
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0].job_id, record.job_id);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].reference, bad_ref);
+        assert!(!diagnostics[0].error.is_empty());
+
+        // `candidates` (the plain, non-diagnostic entry point) still returns
+        // exactly the same well-formed job, unaffected.
+        let plain = candidates(&store);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].job_id, record.job_id);
     }
 
     /// Criterion 2's non-negotiable ordering, demonstrated rather than

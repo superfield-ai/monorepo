@@ -223,6 +223,7 @@ mod tests {
             timeout_minutes: None,
             container: None,
             capabilities: Vec::new(),
+            secrets: Vec::new(),
             cache: Vec::new(),
         }
     }
@@ -245,6 +246,7 @@ mod tests {
             timeout_minutes: None,
             container: None,
             capabilities: Vec::new(),
+            secrets: Vec::new(),
             cache: Vec::new(),
         }
     }

@@ -84,7 +84,10 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "workflow",
         ],
     ),
-    ("ci.workflow[]", &["cache", "capabilities", "name", "run"]),
+    (
+        "ci.workflow[]",
+        &["cache", "capabilities", "name", "run", "secrets"],
+    ),
     ("sandbox", &["image"]),
 ];
 

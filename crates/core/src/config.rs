@@ -437,6 +437,14 @@ pub struct CiStep {
     /// `GlobalConfig::capability_grants` entry on the node that runs it.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Secrets this step requests be delivered into its container
+    /// (`flowd-secrets`) — same field, same meaning, as
+    /// [`crate::FlowStep::secrets`]: a request, checked against flowd's own
+    /// `secret_grants` as part of the same all-or-nothing set
+    /// `capabilities` is checked in, never against anything in this
+    /// committed file.
+    #[serde(default)]
+    pub secrets: Vec<String>,
     /// Caches this step wants restored/saved — never a capability request;
     /// see `crate::cache` for why it is a separate mechanism.
     #[serde(default)]
@@ -1370,7 +1378,15 @@ impl Config {
     ///
     /// `ci_command` and `ci_workflow` are what runs; `ci_env` and
     /// `ci_docker_args` are named/flagged inputs to the container that can
-    /// change a run's outcome without touching either of those. Two fields on
+    /// change a run's outcome without touching either of those.
+    /// `ci_capabilities` (the single desugared `ci.command` step's own
+    /// request) and, as of `flowd-secrets`, each named `ci.workflow` step's
+    /// own `capabilities`/`secrets` are folded in too: what a step is
+    /// confined by and what it can read is exactly the kind of "what
+    /// running a step actually means" this hash exists to key a result on —
+    /// a step whose confinement or secret request changed needs a fresh
+    /// green run, not one recorded under a looser or tighter request.
+    /// Two fields on
     /// this same struct are deliberately **excluded**, and both exclusions are
     /// load-bearing rather than oversights:
     ///
@@ -1400,6 +1416,28 @@ impl Config {
             bytes.extend(step.name.as_bytes());
             bytes.push(0);
             bytes.extend(step.run.as_bytes());
+            bytes.push(0);
+            // `flowd-secrets`, criterion 7: a named workflow step's own
+            // `capabilities`/`secrets` were not folded in before this
+            // feature — only the single desugared `ci.command` step's
+            // top-level `ci_capabilities` was (below). That gap meant two
+            // `ci.workflow` steps differing only in which capability or
+            // secret they request hashed identically, so a result recorded
+            // under the looser request would satisfy a merge gate for the
+            // tighter one and vice versa. Folded alongside `name`/`run` —
+            // "the parts of this project's CI configuration that determine
+            // what running a step actually means" (this method's own doc
+            // comment) includes exactly this for a named step, the same way
+            // it already does for the string-list fields below.
+            for capability in &step.capabilities {
+                bytes.extend(capability.as_bytes());
+                bytes.push(0);
+            }
+            bytes.push(0);
+            for secret in &step.secrets {
+                bytes.extend(secret.as_bytes());
+                bytes.push(0);
+            }
             bytes.push(0);
         }
         bytes.push(0);

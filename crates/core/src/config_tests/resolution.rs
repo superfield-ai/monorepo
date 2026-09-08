@@ -55,12 +55,14 @@
                         name: "lint".to_string(),
                         run: "cargo clippy --workspace".to_string(),
                         capabilities: Vec::new(),
+                        secrets: Vec::new(),
                         cache: Vec::new(),
                     },
                     CiStep {
                         name: "test".to_string(),
                         run: "cargo test --workspace".to_string(),
                         capabilities: vec!["network".to_string()],
+                        secrets: vec!["registry-token".to_string()],
                         cache: vec![crate::cache::CacheMount {
                             name: "registry".to_string(),
                             key: "v1".to_string(),
@@ -253,6 +255,7 @@
                 name: "test".to_string(),
                 run: "cargo test".to_string(),
                 capabilities: Vec::new(),
+                secrets: Vec::new(),
                 cache: Vec::new(),
             }],
             layer: Layer::Project,
@@ -262,6 +265,79 @@
             config.ci_workflow_hash(),
             "adding a named step must change the hash"
         );
+    }
+
+    /// `flowd-secrets` criterion 7, pinned directly against the method: a
+    /// named `ci.workflow` step's own `capabilities`/`secrets` were not
+    /// folded into `ci_workflow_hash()` before this feature — only
+    /// `name`/`run` were — so a step whose confinement or secret request
+    /// changed used to hash identically to the looser/tighter version of
+    /// itself, meaning a merge gate would accept a stale green run for a
+    /// step that now asks for more (or less) than what actually ran.
+    #[test]
+    fn workflow_hash_changes_when_a_named_steps_capabilities_or_secrets_change() {
+        let base_step = CiStep {
+            name: "push".to_string(),
+            run: "make push".to_string(),
+            capabilities: Vec::new(),
+            secrets: Vec::new(),
+            cache: Vec::new(),
+        };
+        let base_config = Config {
+            ci_workflow: Resolved {
+                value: vec![base_step.clone()],
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base_hash = base_config.ci_workflow_hash();
+
+        let with_capability = Config {
+            ci_workflow: Resolved {
+                value: vec![CiStep {
+                    capabilities: vec!["network".to_string()],
+                    ..base_step.clone()
+                }],
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_ne!(
+            base_hash,
+            with_capability.ci_workflow_hash(),
+            "a named step's own capabilities: must change the hash"
+        );
+
+        let with_secret = Config {
+            ci_workflow: Resolved {
+                value: vec![CiStep {
+                    secrets: vec!["registry-token".to_string()],
+                    ..base_step.clone()
+                }],
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_ne!(
+            base_hash,
+            with_secret.ci_workflow_hash(),
+            "a named step's own secrets: must change the hash"
+        );
+        assert_ne!(
+            with_capability.ci_workflow_hash(),
+            with_secret.ci_workflow_hash(),
+            "a capability and a secret must not collide onto the same hash"
+        );
+
+        // Unchanged again: the same step, re-hashed, agrees with itself.
+        let same_again = Config {
+            ci_workflow: Resolved {
+                value: vec![base_step],
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_eq!(base_hash, same_again.ci_workflow_hash());
     }
 
     /// `required_checks` is *which* results gate a merge, not what any one of

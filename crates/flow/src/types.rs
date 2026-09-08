@@ -63,6 +63,10 @@ pub struct FlowStep {
     /// [`forge_core::FlowStep::capabilities`].
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// `secrets:` — same field, same meaning, as
+    /// [`forge_core::FlowStep::secrets`].
+    #[serde(default)]
+    pub secrets: Vec<String>,
     /// `cache:` — same field, same meaning, as
     /// [`forge_core::FlowStep::cache`]. The type itself is
     /// [`forge_core::CacheMount`], re-exported above, rather than a second
@@ -149,6 +153,7 @@ impl From<FlowStep> for forge_core::FlowStep {
             timeout_minutes: step.timeout_minutes,
             container: step.container,
             capabilities: step.capabilities,
+            secrets: step.secrets,
             cache: step.cache,
         }
     }

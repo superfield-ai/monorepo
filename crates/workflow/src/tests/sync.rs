@@ -66,6 +66,7 @@
             capability_grants: grants,
             network_grants,
             egress_network: "bridge".to_string(),
+            secret_grants: Vec::new(),
         };
         std::thread::spawn(move || {
             // `Duration::ZERO` disables `flowd-lazy-spawn`'s idle self-exit

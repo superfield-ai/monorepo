@@ -171,6 +171,7 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         kind: "run_step".to_string(),
         step_id: "fetch".to_string(),
         capabilities: vec!["network".to_string()],
+        secrets: vec![],
         sandbox: Some(forge_core::SandboxConfig {
             image: "curlimages/curl:latest".to_string(),
             ..Default::default()
