@@ -8,6 +8,28 @@ pub(super) fn execute(
 ) -> CommandOutcome {
     match command {
         // --- Tier 3: Mutation workflows ---
+        //
+        // `flowd-gate-authority`: the merge commit and the push are no longer
+        // this process's own `git merge`/`git push` — they are flowd's own
+        // work, in flowd's own private clone, under flowd's own push
+        // credential (`docs/technical/daemon.md` §2, §7.1). Readiness
+        // computation and the re-verify-before-merge check below are
+        // unchanged; what changes is what happens once they pass.
+        //
+        // `--no-push` is not in daemon.md's own `merge-feature` table (which
+        // only ever advances shared trunk), but the command stays
+        // gate-family either way — declaring a feature merged is "a stronger
+        // claim than recording what git/CI actually did"
+        // (`src/fragments/capabilities.rs`'s own doc comment on the family),
+        // whether or not a push follows it. Since nothing about a `--no-push`
+        // merge ever reaches shared trunk, flowd's role for it is the same
+        // "policy plus audit only" shape §7.1 already specifies for
+        // `set-ci`/`set-review`/`set-default-branch`/`import`: no run-ledger
+        // match required, no private clone touched, and the caller performs
+        // the merge itself, in its own worktree, exactly as this arm always
+        // has. This is a deliberate reading of an underspecified corner, not
+        // daemon.md's own text — flagged in this feature's report for the
+        // coordinator to confirm.
         Commands::MergeFeature { id, no_push } => {
             // Every way out of this arm short of an actual merge goes to
             // stderr and takes a non-zero status with it, for the reason
@@ -30,25 +52,17 @@ pub(super) fn execute(
                 }
             };
             let trunk = db.effective_default_branch().to_string();
-            let current = forge_git::git_current_branch().unwrap_or_default();
-            if current != trunk {
-                let r = forge_git::run("git", &["checkout", &trunk]);
-                if !r.exit_ok {
-                    eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
-                    return CommandOutcome::failed();
-                }
-            }
             // The re-verify half of `gate-sha-binding`: `check_merge_ready`
             // above judged `gated_sha`, but that judgement was made against
             // whatever `db` last synced, which can be older than this exact
             // moment by however long an agent loop, a claim, or a second
             // process take to reach here. Re-resolving the branch's actual
             // tip right before the merge — rather than trusting `gated_sha`
-            // all the way to `git merge` — closes the window where a commit
-            // pushed onto `branch` after the gate ran, and never itself
-            // gated, would otherwise be merged as if it had been. This is
-            // deliberately the *last* git-reading step before the merge
-            // itself, not the first thing in this arm, so it covers as much
+            // all the way to the merge itself — closes the window where a
+            // commit pushed onto `branch` after the gate ran, and never
+            // itself gated, would otherwise be merged as if it had been.
+            // This is deliberately the *last* git-reading step before the
+            // merge, not the first thing in this arm, so it covers as much
             // of the window as this command can.
             let actual_tip = forge_git::git_head_sha(&branch);
             if actual_tip != gated_sha {
@@ -62,25 +76,41 @@ pub(super) fn execute(
                     actual_tip.as_deref().unwrap_or("none"),
                     id
                 );
-                if current != trunk {
-                    let _ = forge_git::run("git", &["checkout", &current]);
-                }
                 return CommandOutcome::refused();
             }
-            // Capture the trunk tip before the merge for force-with-lease.
-            let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
-            let r = forge_git::run(
-                "git",
-                &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
-            );
-            if !r.exit_ok {
-                eprintln!("Merge failed: {}", r.stderr);
-                if current != trunk {
-                    let _ = forge_git::run("git", &["checkout", &current]);
-                }
-                return CommandOutcome::failed();
-            }
+
             if no_push {
+                match send_gate(
+                    db.config(),
+                    "merge-feature",
+                    &id,
+                    serde_json::json!({"no_push": true}),
+                ) {
+                    Ok(_) => {}
+                    Err(failure) => {
+                        eprintln!("{}", failure.message());
+                        return CommandOutcome::with_code(failure.exit_code());
+                    }
+                }
+                let current = forge_git::git_current_branch().unwrap_or_default();
+                if current != trunk {
+                    let r = forge_git::run("git", &["checkout", &trunk]);
+                    if !r.exit_ok {
+                        eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
+                        return CommandOutcome::failed();
+                    }
+                }
+                let r = forge_git::run(
+                    "git",
+                    &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
+                );
+                if !r.exit_ok {
+                    eprintln!("Merge failed: {}", r.stderr);
+                    if current != trunk {
+                        let _ = forge_git::run("git", &["checkout", &current]);
+                    }
+                    return CommandOutcome::failed();
+                }
                 // Record the commit just written, so merged-ness is a fact from
                 // here on rather than a status someone set.
                 let merge_sha = forge_git::git_head_sha(&trunk);
@@ -94,115 +124,96 @@ pub(super) fn execute(
                 // Silent: --no-push is an explicit request to stay local.
                 return CommandOutcome::changed();
             }
-            // Arbiter-aware push: the configured arbiter (per-repo data, not a
-            // property of the install) is the canonical repo for trunk.
-            // Isomorphic nodes push there with --force-with-lease; the rest
-            // mirror. If the arbiter is empty, fall back to origin for
-            // single-node operation.
+
+            // The real push case: flowd performs the merge and the push
+            // itself, in its own private clone, gated on its own run-ledger
+            // match for `gated_sha` (§7.1) — never this process's `git
+            // merge`/`git push`. `trunk_before` is this caller's own last
+            // known trunk tip, the same role it always played for
+            // force-with-lease, now sent to flowd as `expected_trunk_sha`
+            // instead of being used for a local push.
+            let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
+            let workflow_hash = db.config().ci_workflow_hash();
+            let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let gate_result = forge_core::bound::gate(
+                forge_core::bound::GateArgs {
+                    command: "merge-feature",
+                    project: &gate_project_name(db.config()),
+                    feature_id: &id,
+                    repo: &repo,
+                    args: serde_json::json!({
+                        "head_sha": gated_sha,
+                        "branch": branch,
+                        "workflow_hash": workflow_hash,
+                        "expected_trunk_sha": trunk_before,
+                        "trunk": trunk,
+                    }),
+                },
+                &db.config().flowd_socket.value,
+                "forgectl merge-feature",
+            );
+            let output = match gate_result {
+                Ok(outcome) => outcome.output,
+                Err(err) => {
+                    let failure = GateFailure::from_bound_error(err);
+                    eprintln!("{}", failure.message());
+                    return CommandOutcome::with_code(failure.exit_code());
+                }
+            };
+
+            // flowd pushed; this process now does exactly the "local
+            // bookkeeping" daemon.md §7.1 assigns the caller: fetch,
+            // fast-forward its own trunk, delete the branch, update the plan
+            // store. Never a `git merge`/`git push` of its own — the commit
+            // already exists on the remote flowd just pushed to.
             let arbiter = db.config().arbiter.value.trim().to_string();
             let remote = if arbiter.is_empty() {
                 "origin".to_string()
             } else {
                 arbiter.clone()
             };
-            // Helper to finalize a successful local merge.
-            let finalize_merge = |db: &mut Database, id: &str, branch: &str, trunk: &str| {
-                let merge_sha = forge_git::git_head_sha(trunk);
-                if let Some(f) = db.features.get_mut(id) {
-                    f.merge_commit = merge_sha;
-                    f.status = FeatureStatus::Merged;
-                    forge_core::release_claim(f);
-                }
-                let _ = forge_git::run("git", &["branch", "-d", branch]);
-                println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
-            };
-            if !forge_git::git_has_remote(&remote) {
-                if arbiter.is_empty() {
-                    // Single-node with no origin: local merge stays.
-                    finalize_merge(db, &id, &branch, &trunk);
-                    println!("no 'origin' remote — merge stayed local");
-                    return CommandOutcome::changed();
-                }
-                // Arbiter configured but unreachable (no remote entry) — queue.
-                finalize_merge(db, &id, &branch, &trunk);
-                let reason = format!("arbiter '{}' has no remote configured", remote);
-                forge_git::queue_arbiter_merge(&id, &trunk, &remote, &reason);
-                println!(
-                    "arbiter '{}' unreachable — merge queued locally; retry with forgectl backup; claiming, CI and planning continue",
-                    remote
-                );
-                eprintln!("queued: {}", reason);
-                return CommandOutcome::changed();
-            }
-            // Push with force-with-lease against the pre-merge tip when an
-            // arbiter is configured; plain push to origin otherwise preserves
-            // the single-node behaviour the existing tests pin.
-            let outcome = if arbiter.is_empty() {
-                forge_git::git_push_to_origin(&trunk)
-            } else {
-                forge_git::git_push_with_lease(&remote, &trunk, &trunk_before)
-            };
-            match outcome {
-                forge_git::PushOutcome::Pushed => {
-                    finalize_merge(db, &id, &branch, &trunk);
-                    println!("pushed {}/{}", remote, trunk);
-                }
-                forge_git::PushOutcome::NoRemote => {
-                    finalize_merge(db, &id, &branch, &trunk);
-                    println!("no '{}' remote — merge stayed local", remote);
-                }
-                forge_git::PushOutcome::Unreachable(err) => {
-                    // Keep local merge, queue for retry. Does not stall other work.
-                    finalize_merge(db, &id, &branch, &trunk);
-                    forge_git::queue_arbiter_merge(&id, &trunk, &remote, &err);
-                    println!(
-                        "arbiter '{}' unreachable — merge queued locally; retry with forgectl backup; claiming, CI and planning continue: {}",
-                        remote, err
-                    );
-                }
-                forge_git::PushOutcome::Stale(err) => {
-                    // Lost race: trunk moved on the arbiter. Revert local merge
-                    // rather than force-pushing over the winner, then re-check.
-                    let _ = forge_git::run("git", &["reset", "--hard", &trunk_before]);
-                    let _ = forge_git::git_fetch_branch(&remote, &trunk);
-                    // If we fetched a newer trunk, reset to it so the next
-                    // check sees the winner's commit.
-                    let fetched =
-                        forge_git::run("git", &["rev-parse", &format!("{}/{}", remote, trunk)]);
-                    if fetched.exit_ok {
-                        let _ = forge_git::run("git", &["reset", "--hard", fetched.stdout.trim()]);
-                    }
+            let current = forge_git::git_current_branch().unwrap_or_default();
+            if current != trunk {
+                let r = forge_git::run("git", &["checkout", &trunk]);
+                if !r.exit_ok {
                     eprintln!(
-                        "{}: trunk moved on arbiter '{}' — lost race, not overwriting winner: {}",
-                        id, remote, err
+                        "flowd pushed {}/{} successfully, but this checkout could not switch to \
+                         '{}' to fast-forward: {}. Run `git fetch {} {}` and fast-forward by hand.",
+                        remote, trunk, trunk, r.stderr, remote, trunk
                     );
-                    let reasons = db.check_merge_ready(&id);
-                    if reasons.is_empty() {
-                        eprintln!("re-check: still ready — retry merge after fetching arbiter");
-                    } else {
-                        eprintln!("re-check: {} — {}", id, reasons.join(", "));
-                    }
-                    eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
-                    if current != trunk {
-                        let _ = forge_git::run("git", &["checkout", &current]);
-                    }
-                    return CommandOutcome::refused();
-                }
-                forge_git::PushOutcome::Failed(err) => {
-                    finalize_merge(db, &id, &branch, &trunk);
-                    println!(
-                        "push failed — local merge is intact; retry with forgectl backup: {}",
-                        err
-                    );
-                }
-                forge_git::PushOutcome::InvalidBranch => {
-                    finalize_merge(db, &id, &branch, &trunk);
-                    println!(
-                        "trunk '{}' is not a valid branch name — merge stayed local",
-                        trunk
-                    );
+                    return CommandOutcome::failed();
                 }
             }
+            let fetch = forge_git::run("git", &["fetch", &remote, &trunk]);
+            if !fetch.exit_ok {
+                eprintln!(
+                    "flowd pushed {}/{} successfully, but fetching it back failed: {}. The \
+                     remote has the merge; this checkout does not yet.",
+                    remote, trunk, fetch.stderr
+                );
+                return CommandOutcome::failed();
+            }
+            let ff = forge_git::run(
+                "git",
+                &["merge", "--ff-only", &format!("{}/{}", remote, trunk)],
+            );
+            if !ff.exit_ok {
+                eprintln!(
+                    "flowd pushed {}/{} successfully, but fast-forwarding this checkout failed: \
+                     {}. Run `git merge --ff-only {}/{}` by hand.",
+                    remote, trunk, ff.stderr, remote, trunk
+                );
+                return CommandOutcome::failed();
+            }
+            let merge_sha = forge_git::git_head_sha(&trunk);
+            if let Some(f) = db.features.get_mut(&id) {
+                f.merge_commit = merge_sha;
+                f.status = FeatureStatus::Merged;
+                forge_core::release_claim(f);
+            }
+            let _ = forge_git::run("git", &["branch", "-d", &branch]);
+            println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            println!("{}", output);
             CommandOutcome::changed()
         }
 

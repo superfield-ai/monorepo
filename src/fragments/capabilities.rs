@@ -78,16 +78,44 @@ impl Capability {
 /// asked for.
 pub const DEFAULT_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan];
 
-pub const ALL_CAPS: &[Capability] = &[
+/// Every capability `$FORGECTL_CAPS` can still grant — `gate` is
+/// deliberately absent (`flowd-gate-authority`): merge authority comes only
+/// from flowd's own `/etc/flowd/policy.yaml` now, set by the operator, out
+/// of band, and this environment variable can no longer touch it at all.
+/// `FORGECTL_CAPS=all` grants exactly this set, never `gate` — see
+/// [`parse_caps`].
+pub const ALL_CAPS: &[Capability] = &[Capability::Spec, Capability::Plan, Capability::Replan];
+
+/// Every capability family that exists, `gate` included — for
+/// documentation/enumeration surfaces (`show-capabilities`,
+/// `show-plan`'s footer) that still need to describe the whole boundary to a
+/// reader, even though [`ALL_CAPS`] (what this environment variable can
+/// actually grant) no longer lists `gate` at all.
+pub const EVERY_FAMILY: &[Capability] = &[
     Capability::Spec,
     Capability::Plan,
     Capability::Replan,
     Capability::Gate,
 ];
 
+/// The one-line explanation `parse_caps` gives when `gate` appears as a
+/// token — printed instead of the generic "unknown capability" message so a
+/// caller who remembers the old boundary is told what replaced it, not just
+/// that the word no longer parses.
+fn gate_token_retired_message() -> String {
+    "FORGECTL_CAPS no longer recognizes 'gate' (exit 2): merge authority for set-ci, \
+     set-review, merge-feature, set-default-branch and import moved behind flowd \
+     (flowd-gate-authority). Ask the operator to add an entry to /etc/flowd/policy.yaml \
+     (docs/technical/daemon.md section 5.2) instead of setting this variable."
+        .to_string()
+}
+
 /// Parse a $FORGECTL_CAPS value. `None` (variable unset) yields the default set.
 /// Unknown tokens are reported so a typo like `re-plan` fails loudly instead of
-/// silently granting nothing.
+/// silently granting nothing. `gate` is a special case of "unknown": it used
+/// to parse, and `flowd-gate-authority` retired it on purpose, so it gets its
+/// own message (see [`gate_token_retired_message`]) rather than being folded
+/// into the generic unknown-token list.
 pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
     let raw = match raw {
         None => return Ok(DEFAULT_CAPS.to_vec()),
@@ -100,6 +128,9 @@ pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
         if token == "all" {
             return Ok(ALL_CAPS.to_vec());
         }
+        if token == "gate" {
+            return Err(gate_token_retired_message());
+        }
         match Capability::parse(&token) {
             Some(cap) => {
                 if !caps.contains(&cap) {
@@ -111,7 +142,7 @@ pub fn parse_caps(raw: Option<&str>) -> Result<Vec<Capability>, String> {
     }
     if !unknown.is_empty() {
         return Err(format!(
-            "FORGECTL_CAPS contains unknown capabilit{}: {} (known: spec, plan, replan, gate, all)",
+            "FORGECTL_CAPS contains unknown capabilit{}: {} (known: spec, plan, replan, all)",
             if unknown.len() == 1 { "y" } else { "ies" },
             unknown.join(", "),
         ));
@@ -465,21 +496,28 @@ fn held_marker(granted: &[Capability], cap: Capability) -> &'static str {
 ///
 /// What this replaced was a hand-written pair of lines that filed grouping
 /// under `replan`, which the gate has never asked for it.
+/// The marker printed for `gate`, in place of `held_marker`'s `[yes]`/`[NO ]`:
+/// this environment variable can never grant it, so a `[NO ]` would read as
+/// "ask for it the way you ask for `replan`", which is exactly the etiquette
+/// `flowd-gate-authority` retired.
+const GATE_MARKER: &str = "[pol]";
+
 pub fn capability_footer_lines(granted: &[Capability], raw: Option<&str>) -> Vec<String> {
     let mut out = vec![format!("CAPABILITIES — {}", caps_env_line(raw))];
-    for cap in ALL_CAPS {
-        out.push(format!(
-            "  {:<7} {:<6}{}",
-            cap.as_str(),
-            held_marker(granted, *cap),
-            cap.summary()
-        ));
+    for cap in EVERY_FAMILY {
+        let marker = if *cap == Capability::Gate {
+            GATE_MARKER.to_string()
+        } else {
+            held_marker(granted, *cap).to_string()
+        };
+        out.push(format!("  {:<7} {:<6}{}", cap.as_str(), marker, cap.summary()));
         out.extend(wrap_commands(&cap.commands(), 4, 88));
     }
     // Only when there is something to write up. Under `FORGECTL_CAPS=all`
-    // there is no family this caller cannot use, and advice about handing
-    // refusals to the operator would be describing a refusal that cannot
-    // happen.
+    // there is no *local* family this caller cannot use, and advice about
+    // handing refusals to the operator would be describing a refusal that
+    // cannot happen — `gate` is never in `ALL_CAPS`, so this condition is
+    // about spec/plan/replan alone, exactly as it always was.
     if ALL_CAPS.iter().any(|cap| !granted.contains(cap)) {
         out.push(
             "  A family marked [NO ] refuses this caller: write those commands up and hand"
@@ -487,6 +525,14 @@ pub fn capability_footer_lines(granted: &[Capability], raw: Option<&str>) -> Vec
         );
         out.push("  them to the operator rather than self-granting.".to_string());
     }
+    out.push(format!(
+        "  {} gate is never granted by $FORGECTL_CAPS (not even 'all') — flowd checks",
+        GATE_MARKER
+    ));
+    out.push(
+        "  /etc/flowd/policy.yaml on every request. Ask the operator to add an entry there."
+            .to_string(),
+    );
     out
 }
 
@@ -538,6 +584,21 @@ pub fn kebab_case(variant: &str) -> String {
 
 /// Check `command` against the caller's capabilities. Returns the refusal
 /// message to print when it is not permitted.
+///
+/// For the `gate` family this always refuses, whatever `granted` holds:
+/// `flowd-gate-authority` moved gate authority entirely behind flowd's own
+/// `/etc/flowd/policy.yaml`, so `$FORGECTL_CAPS` — the only thing `granted`
+/// can ever reflect — is never sufficient on its own, by construction
+/// (`parse_caps` cannot even produce a `granted` containing `Capability::Gate`
+/// any more). The real dispatch path for a gate-family command
+/// (`run`/`run_shell`, `src/fragments/runtime.rs`) does not call this
+/// function at all for one: it goes straight to `crate::gate`'s flowd round
+/// trip instead, so a local grant can never be the thing that decides
+/// whether a gate action happens. This function still answers the question
+/// "would `$FORGECTL_CAPS` grant this?" correctly for the surfaces that
+/// describe the boundary to a reader (`show-capabilities`, `show-plan`'s
+/// footer, and this file's own tests) — and per `daemon.md` section 10, its
+/// message names `/etc/flowd/policy.yaml` instead of `FORGECTL_CAPS=`.
 pub fn check_capability(
     command: &Commands,
     granted: &[Capability],
@@ -547,6 +608,19 @@ pub fn check_capability(
         None => return Ok(()),
         Some(cap) => cap,
     };
+    if required == Capability::Gate {
+        let caller = match agent {
+            Some(name) if !name.is_empty() => format!("agent '{}'", name),
+            _ => "a caller that supplied no identity".to_string(),
+        };
+        return Err(format!(
+            "error: '{}' is governed by flowd's own policy, not $FORGECTL_CAPS\n  caller: {}\n  \
+             flowd checks /etc/flowd/policy.yaml on every request; ask the operator to add an \
+             entry there (docs/technical/daemon.md section 5.2)",
+            command_name(command),
+            caller,
+        ));
+    }
     if granted.contains(&required) {
         return Ok(());
     }

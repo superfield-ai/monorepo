@@ -34,10 +34,13 @@
 //! 7. Respond `ran`.
 
 use crate::capability::{self, CapabilityGrant, Granted};
+use crate::gate::GateContext;
 use crate::network::{self, NetworkGrant};
 use crate::peercred::peer_cred;
 use crate::secrets::{self, SecretGrant, SecretResolveError};
-use forge_core::bound::wire::{self, RunStepRequest, RunStepResponse};
+use forge_core::bound::wire::{
+    self, GateRequest, RequestEnvelope, RunStepRequest, RunStepResponse,
+};
 use forge_core::bound::ClaimError;
 use forge_core::SandboxConfig;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -191,6 +194,7 @@ pub fn serve(
     idle_timeout: Duration,
     roots: &ServerRoots,
     grants_for_request: impl Fn() -> NodeGrants,
+    gate_context_for_request: impl Fn() -> GateContext,
 ) -> ! {
     listener
         .set_nonblocking(true)
@@ -206,7 +210,8 @@ pub fn serve(
                     eprintln!("flowd: could not set accepted connection blocking: {e}");
                 }
                 let grants = grants_for_request();
-                if let Err(e) = handle_connection(stream, &grants, roots) {
+                let gate_ctx = gate_context_for_request();
+                if let Err(e) = handle_connection(stream, &grants, roots, &gate_ctx) {
                     eprintln!("flowd: connection error: {e}");
                 }
                 last_activity = Instant::now();
@@ -231,18 +236,33 @@ pub fn serve(
     }
 }
 
+/// Serialize one response DTO to bytes, falling back to a hand-written error
+/// frame on an encode failure that cannot actually happen for these DTOs (no
+/// non-UTF8 bytes, no custom `Serialize` that can fail) — a wire write must
+/// never panic on it regardless.
+fn encode(response: &impl serde::Serialize) -> Vec<u8> {
+    serde_json::to_vec(response).unwrap_or_else(|e| {
+        format!(r#"{{"kind":"error","error_kind":"internal","message":"failed to encode response: {e}"}}"#)
+            .into_bytes()
+    })
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     grants: &NodeGrants,
     roots: &ServerRoots,
+    gate_ctx: &GateContext,
 ) -> std::io::Result<()> {
-    // §6 step 1: peer check. The uid is what policy is keyed on and what the
-    // run ledger records (§3); a peer whose credentials cannot be read at
-    // all is treated as uid 0 having asked for nothing rather than as a
-    // reason to hang up mid-protocol — `resolve_run_step` still runs the
-    // capability check either way, so an unreadable peer cred narrows what a
-    // request can be granted rather than silently trusting it.
-    let uid = peer_cred(&stream).map(|c| c.uid).unwrap_or(0);
+    // §6 step 1 / §7.1 step 1: peer check. The uid is what policy is keyed
+    // on and what both ledgers record (§3); a peer whose credentials cannot
+    // be read at all is treated as uid 0 having asked for nothing rather
+    // than as a reason to hang up mid-protocol — the capability/policy
+    // checks below still run either way, so an unreadable peer cred narrows
+    // what a request can be granted rather than silently trusting it.
+    let (uid, pid) = match peer_cred(&stream) {
+        Ok(cred) => (cred.uid, cred.pid.max(0) as u32),
+        Err(_) => (0, 0),
+    };
 
     let frame = match wire::read_frame(&mut stream) {
         Ok(bytes) => bytes,
@@ -253,37 +273,60 @@ fn handle_connection(
         }
     };
 
-    let response = match serde_json::from_slice::<RunStepRequest>(&frame) {
-        Err(e) => RunStepResponse::Error {
+    // Peek at the shared envelope first — `kind` decides which concrete
+    // request type (and therefore which required fields) to parse the same
+    // bytes as. `daemon.md` §4 defines both `run_step` and `gate` sharing
+    // one framed-JSON wire; this is what lets one socket answer either
+    // without `RunStepRequest` growing `gate`-only fields it would then have
+    // to accept as optional forever.
+    let envelope = serde_json::from_slice::<RequestEnvelope>(&frame);
+    let payload: Vec<u8> = match envelope {
+        Err(e) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!("malformed request: {e}"),
-        },
-        Ok(request) if request.protocol != wire::PROTOCOL_VERSION => RunStepResponse::Error {
+        }),
+        Ok(env) if env.protocol != wire::PROTOCOL_VERSION => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
                 "unsupported protocol {} (this flowd implements {})",
-                request.protocol,
+                env.protocol,
                 wire::PROTOCOL_VERSION
             ),
+        }),
+        Ok(env) if env.kind == "run_step" => {
+            match serde_json::from_slice::<RunStepRequest>(&frame) {
+                Ok(request) => encode(&resolve_run_step(request, grants, roots, uid)),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed run_step request: {e}"),
+                }),
+            }
+        }
+        Ok(env) if env.kind == "gate" => match serde_json::from_slice::<GateRequest>(&frame) {
+            Ok(request) => {
+                let now = crate::ledger::now_ts().parse::<u64>().unwrap_or(0);
+                encode(&crate::gate::resolve_gate(
+                    request,
+                    gate_ctx,
+                    &roots.log_root,
+                    uid,
+                    pid,
+                    now,
+                ))
+            }
+            Err(e) => encode(&RunStepResponse::Error {
+                error_kind: "protocol".to_string(),
+                message: format!("malformed gate request: {e}"),
+            }),
         },
-        Ok(request) if request.kind != "run_step" => RunStepResponse::Error {
+        Ok(env) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
-                "unknown request kind '{}' (this flowd implements: run_step)",
-                request.kind
+                "unknown request kind '{}' (this flowd implements: run_step, gate)",
+                env.kind
             ),
-        },
-        Ok(request) => resolve_run_step(request, grants, roots, uid),
+        }),
     };
-
-    let payload = serde_json::to_vec(&response)
-        .unwrap_or_else(|e| {
-            // Cannot happen for these DTOs (no non-UTF8 bytes, no custom
-            // Serialize that can fail) but a wire write must not panic on
-            // an encode failure — fall back to a hand-written error frame.
-            format!(r#"{{"kind":"error","error_kind":"internal","message":"failed to encode response: {e}"}}"#)
-                .into_bytes()
-        });
     wire::write_frame(&mut stream, &payload)
 }
 
@@ -1811,7 +1854,13 @@ mod tests {
         let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
         let roots = scratch_roots("round-trip");
         let handle = std::thread::spawn(move || {
-            handle_connection(server_side, &node_grants(vec![]), &roots).unwrap();
+            handle_connection(
+                server_side,
+                &node_grants(vec![]),
+                &roots,
+                &GateContext::default(),
+            )
+            .unwrap();
         });
 
         let request = base_request(
@@ -1840,7 +1889,13 @@ mod tests {
         let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
         let roots = scratch_roots("wrong-protocol");
         let handle = std::thread::spawn(move || {
-            handle_connection(server_side, &node_grants(vec![]), &roots).unwrap();
+            handle_connection(
+                server_side,
+                &node_grants(vec![]),
+                &roots,
+                &GateContext::default(),
+            )
+            .unwrap();
         });
 
         let mut request = base_request("fetch", vec![], None);

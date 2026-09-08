@@ -6,19 +6,24 @@ fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&
     }
     println!("{}", caps_env_line(raw));
     println!();
-    for cap in ALL_CAPS {
-        println!(
-            "  {} {:<7} {}",
-            held_marker(granted, *cap),
-            cap.as_str(),
-            cap.summary()
-        );
+    for cap in EVERY_FAMILY {
+        let marker = if *cap == Capability::Gate {
+            GATE_MARKER
+        } else {
+            held_marker(granted, *cap)
+        };
+        println!("  {} {:<7} {}", marker, cap.as_str(), cap.summary());
         for line in wrap_commands(&cap.commands(), 14, 88) {
             println!("{}", line);
         }
     }
     println!();
-    println!("Grant more with FORGECTL_CAPS=spec,plan,replan,gate (or FORGECTL_CAPS=all).");
+    println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
+    println!(
+        "gate ({}) is never granted by this variable — flowd checks /etc/flowd/policy.yaml \
+         on every request. Ask the operator to add an entry there.",
+        GATE_MARKER
+    );
 }
 
 /// Answer `show-capabilities`, wherever the word was typed.
@@ -268,10 +273,18 @@ fn run_shell(
                 ) {
                     Ok(cli) => {
                         // The shell inherits the process's capabilities: entering it
-                        // is not an escape hatch around the gate.
-                        if let Err(msg) = check_capability(&cli.command, granted, agent) {
-                            println!("{}", msg);
+                        // is not an escape hatch around the gate. Gate-family
+                        // commands go to flowd instead — see `run`'s own
+                        // comment on the same split.
+                        if let Err(failure) = gate_precheck(&cli.command, db.config()) {
+                            println!("{}", failure.message());
                             continue;
+                        }
+                        if required_capability(&cli.command) != Some(Capability::Gate) {
+                            if let Err(msg) = check_capability(&cli.command, granted, agent) {
+                                println!("{}", msg);
+                                continue;
+                            }
                         }
                         let outcome = execute_command(db, cli.command, agent, now_secs());
                         // A refusal inside the shell is reported on the line
@@ -551,9 +564,25 @@ pub fn run() {
     // Checked before the database is loaded: a refused command must not create
     // or touch the plan store, so that a capability-less caller leaves no
     // trace — no bootstrap, no commit, no store where there was none.
-    if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
-        eprintln!("{}", msg);
-        std::process::exit(3);
+    //
+    // `flowd-gate-authority`: a gate-family command never reaches
+    // `check_capability` at all — `$FORGECTL_CAPS` cannot grant `gate` any
+    // more, so calling it here would always refuse before flowd is ever
+    // asked. `gate_precheck` sends the flowd round trip instead, for the
+    // four commands (`set-ci`, `set-review`, `set-default-branch`, `import`)
+    // whose request needs nothing the plan store would add; `merge-feature`
+    // is deliberately left alone here (see `gate_precheck`'s own doc
+    // comment) and resolved inside `cmd::completion`'s own arm, once the
+    // store is loaded and its request can be built.
+    if let Err(failure) = gate_precheck(&cli.command, &config) {
+        eprintln!("{}", failure.message());
+        std::process::exit(failure.exit_code());
+    }
+    if required_capability(&cli.command) != Some(Capability::Gate) {
+        if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
+            eprintln!("{}", msg);
+            std::process::exit(3);
+        }
     }
 
     // Answered before the database is touched: "what am I allowed to do?" is a

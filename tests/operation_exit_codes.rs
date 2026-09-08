@@ -60,12 +60,18 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
 /// [`forgectl`] with the `gate` capability granted, which `merge-feature`
 /// requires since `gate-sha-binding`. Kept separate so every other call in
 /// this file still exercises the default (ungated) grant.
+/// `flowd-gate-authority`: `merge-feature` no longer needs any
+/// `$FORGECTL_CAPS` grant at all — the two tests calling this both hit the
+/// readiness refusal (`check_merge_ready`) before flowd is ever asked, so
+/// there is nothing left for this helper to grant locally, and
+/// `FORGECTL_CAPS=gate` would now be a rejected, unknown token (exit 2)
+/// rather than the exit this file's own tests are about.
 fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
         .args(args)
-        .env("FORGECTL_CAPS", "gate")
+        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()

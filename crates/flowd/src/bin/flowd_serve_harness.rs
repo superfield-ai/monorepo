@@ -59,5 +59,6 @@ fn main() {
         std::time::Duration::from_secs(idle_secs),
         &roots,
         server::NodeGrants::default,
+        forge_flowd::gate::GateContext::default,
     );
 }

@@ -438,20 +438,14 @@ fn outcome_for(failures: usize) -> CommandOutcome {
 /// that keeps failing would otherwise be attempted every iteration. "Did not
 /// happen" now includes a forge that refused, which used to come back as
 /// success and put the id straight back in the queue for the next iteration.
-fn merge_if_ready(
-    db: &mut Database,
-    db_path: &Path,
-    forge: &str,
-    id: &str,
-    granted_gate: bool,
-) -> bool {
+fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> bool {
     let blockers = db.check_merge_ready(id);
     if !blockers.is_empty() {
         println!("[loop] {} not merge-ready: {}", id, blockers.join(", "));
         return true;
     }
     println!("[loop] {} is merge-ready", id);
-    match merge_feature(forge, db_path, id, granted_gate) {
+    match merge_feature(forge, db_path, id) {
         Ok(msg) => {
             println!("[loop] {}", msg.trim());
             match Database::load(db_path) {
@@ -474,55 +468,35 @@ fn merge_if_ready(
 /// The forge owns merging: it re-checks readiness itself, so a harness bug
 /// cannot talk it into merging something that is not ready.
 ///
+/// **Merge authority lives entirely in flowd now (`flowd-gate-authority`).**
+/// `merge-feature` used to be a family a caller's own `$FORGECTL_CAPS` could
+/// grant itself, and this function used to pre-check that grant
+/// (`granted_gate`, computed from `$FORGECTL_CAPS` at the CLI dispatch
+/// boundary) before ever spawning the subprocess — `workctl-continuous-loop`
+/// criterion 9's point, that merge authority must come from the operator's
+/// own configuration and never something workctl grants itself. That
+/// environment variable no longer grants `gate` at all: an operator now
+/// grants it once, out of band, as a `policy.yaml` entry on the node's own
+/// flowd, and every `forgectl merge-feature` invocation — this one included
+/// — asks flowd for itself. There is nothing left here to pre-check locally,
+/// and nothing this function could check would be more authoritative than
+/// the same question `forgectl merge-feature` is about to ask flowd
+/// directly, so this function no longer takes or inspects any local grant at
+/// all: it always attempts the call, and the forge's own answer — exit code
+/// plus the two-check contract below — is the entire verdict.
+///
 /// **Two checks, not one.** The status is the contract — `merge-feature` exits
-/// [`EXIT_REFUSED`] when it will not merge and [`EXIT_FAILED`] when the merge
-/// itself broke. The announcement on stdout is checked as well, and that is
-/// belt and braces on purpose: `--forge` names *a* binary, not this build, so
-/// an older `forgectl` on `PATH` — one that still reports a refusal as exit 0
-/// — must not be able to talk this loop into recording a merge that never
-/// happened. That is exactly the shape this whole check is here to stop, and
-/// it is not hypothetical: the previous version of this function trusted the
-/// status alone, so `"slugify: NOT ready — checks-not-green"` came back as
-/// `Ok` and the loop reloaded the plan as though a merge had landed.
-fn merge_feature(
-    forge: &str,
-    db_path: &Path,
-    feature_id: &str,
-    granted_gate: bool,
-) -> Result<String, String> {
-    // `merge-feature` requires the `gate` capability as of `gate-sha-binding`
-    // (`capability_families!` in `src/lib.rs` puts `MergeFeature` in the
-    // `Some(Capability::Gate)` family, and nowhere else).
-    //
-    // This used to grant itself `FORGECTL_CAPS=gate` on the subprocess,
-    // reasoning that this harness IS the unattended orchestrator the
-    // capability model calls "an agent". `workctl-continuous-loop` (criterion
-    // 9) reverses that: merge authority has to come from the *operator*'s own
-    // configuration — `$FORGECTL_CAPS` set on the environment `workctl` itself
-    // runs in — never something workctl grants itself on a subprocess it
-    // controls both ends of. Self-granting made the capability gate
-    // decorative for the one caller most in need of it actually meaning
-    // something: an unattended loop with a compromised or buggy prompt could
-    // never be stopped from merging by revoking the grant, because the grant
-    // was never really the operator's to revoke.
-    //
-    // `granted_gate` is computed once, from `$FORGECTL_CAPS`, by the CLI
-    // dispatch boundary (`forgectl_caps_grants_gate`) and threaded down here
-    // — checked before the subprocess ever spawns, so an ungranted operator
-    // gets a clear, immediate refusal naming the fix instead of a subprocess
-    // spawned only to have `forgectl` itself refuse deep inside a run (or,
-    // worse, silently lacking authority no caller here confirmed).  The
-    // subprocess below sets no `FORGECTL_CAPS` of its own: it inherits
-    // whatever the operator's own environment carries, which is exactly the
-    // grant this check just confirmed is there.
-    if !granted_gate {
-        return Err(
-            "the operator has not granted the 'gate' capability — set FORGECTL_CAPS=...,gate \
-             (or FORGECTL_CAPS=all) in the environment workctl runs in; workctl will not grant \
-             this to itself"
-                .to_string(),
-        );
-    }
+/// [`EXIT_REFUSED`]/`EXIT_CAPABILITY` when it will not merge and
+/// [`EXIT_FAILED`] when the merge itself broke. The announcement on stdout is
+/// checked as well, and that is belt and braces on purpose: `--forge` names
+/// *a* binary, not this build, so an older `forgectl` on `PATH` — one that
+/// still reports a refusal as exit 0 — must not be able to talk this loop
+/// into recording a merge that never happened. That is exactly the shape
+/// this whole check is here to stop, and it is not hypothetical: the
+/// previous version of this function trusted the status alone, so
+/// `"slugify: NOT ready — checks-not-green"` came back as `Ok` and the loop
+/// reloaded the plan as though a merge had landed.
+fn merge_feature(forge: &str, db_path: &Path, feature_id: &str) -> Result<String, String> {
     let out = std::process::Command::new(forge)
         .args(["merge-feature", feature_id, "--db"])
         .arg(db_path)
@@ -690,17 +664,6 @@ fn now_secs() -> u64 {
 /// identity still arriving through a channel no caller declares.
 fn caller_identity() -> String {
     std::env::var("FORGECTL_AGENT").unwrap_or_else(|_| "unidentified".to_string())
-}
-
-/// The raw `$FORGECTL_CAPS` value, read once at the CLI dispatch boundary —
-/// the same reasoning `caller_identity` documents for `$FORGECTL_AGENT`
-/// applies here: reading it again inside a function a unit test exercises
-/// directly would make the ambient environment an undeclared input to that
-/// test. `forgectl_caps_grants_gate` (in `continuous.rs`) is the pure
-/// function that turns this into the `bool` `LoopArgs`/`ContinuousConfig`
-/// actually carry.
-fn env_forgectl_caps() -> Option<String> {
-    std::env::var("FORGECTL_CAPS").ok()
 }
 
 /// Record `caller` as holding `feature_id`, refreshing the lease, and advance
@@ -974,13 +937,6 @@ struct LoopArgs {
     parallel: usize,
     /// Run agents unconfined. Deliberate opt-out, never a fallback.
     allow_unsandboxed: bool,
-    /// Whether the operator has granted the `gate` capability on their own
-    /// environment (`$FORGECTL_CAPS`) — read once, at CLI dispatch, and
-    /// threaded down here rather than read again inside `merge_feature`
-    /// (see `merge_feature`'s doc comment on why it no longer grants this to
-    /// itself, and `forgectl_caps_grants_gate`'s doc comment in
-    /// `continuous.rs` on why this is read exactly once).
-    granted_gate: bool,
 }
 
 /// A feature's observable state, used to tell progress from spinning.
@@ -1147,7 +1103,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         // Merge anything that became ready without needing this round's work.
         if args.merge && !finished.is_empty() {
             for id in &finished {
-                if !merge_if_ready(db, db_path, &args.forge, id, args.granted_gate) {
+                if !merge_if_ready(db, db_path, &args.forge, id) {
                     println!("[loop] giving up on {}: it is ready but will not merge", id);
                     skip.insert(id.clone());
                 }
@@ -1227,7 +1183,7 @@ fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> 
         // that verdict, and never merges on the agent's say-so.
         if args.merge {
             for id in batch.iter().filter(|id| !stale.contains(*id)) {
-                if !merge_if_ready(db, db_path, &args.forge, id, args.granted_gate) {
+                if !merge_if_ready(db, db_path, &args.forge, id) {
                     println!("[loop] giving up on {}: it is ready but will not merge", id);
                     skip.insert(id.clone());
                 }

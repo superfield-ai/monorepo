@@ -655,7 +655,6 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 max_steps,
                 timeout,
                 verbose,
-                granted_gate: forgectl_caps_grants_gate(env_forgectl_caps().as_deref()),
             },
             &caller_identity(),
         ),
@@ -701,7 +700,6 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                     cap_secs: backoff_cap,
                     max_attempts: backoff_max_attempts,
                 },
-                granted_gate: forgectl_caps_grants_gate(env_forgectl_caps().as_deref()),
                 stall_timeout: Duration::from_secs(stall_timeout),
                 cooldown: Duration::from_secs(cooldown),
             };
@@ -726,10 +724,6 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 println!(
                     "backoff: {}s, doubling, capped at {}s, {} attempt(s) before needs-operator",
                     cfg.backoff.initial_secs, cfg.backoff.cap_secs, cfg.backoff.max_attempts
-                );
-                println!(
-                    "gate capability granted by the operator: {}",
-                    cfg.granted_gate
                 );
                 println!(
                     "stall-timeout: {}s   cooldown: {}s",

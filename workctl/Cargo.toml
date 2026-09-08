@@ -27,3 +27,15 @@ serde_json = "1"
 # not `#[derive(Serialize, Deserialize)]`, which is what keeps that schema a
 # plain struct instead of hand-rolled JSON assembly.
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# `merge-feature`'s gate authority and its real push are flowd's own work now
+# (`flowd-gate-authority`), never `$FORGECTL_CAPS` — `tests/merge_contract.rs`
+# needs a real flowd on the other end of the socket a scratch
+# `~/.config/forgectl/config.yaml` points the spawned `forgectl` subprocess
+# at. In-process, the same way every other flowd-needing test in this
+# workspace does it (the real, installed `flowd` binary's own startup
+# self-check requires real system paths — `/run/flowd/`, `/etc/flowd/` —
+# this sandbox does not have). Dev-only; `forge-flowd` depends on nothing in
+# this crate.
+forge-flowd = { path = "../crates/flowd" }

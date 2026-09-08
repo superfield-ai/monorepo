@@ -113,6 +113,97 @@ fn node_key_path(store: &Path) -> PathBuf {
 /// whole session did — including its exit status, which is how a panic shows
 /// up out here at all.
 fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output {
+    session_inner(dir, store, caps, None, script)
+}
+
+/// This test process's own uid — the peer credential `SO_PEERCRED` reports
+/// for every connection a spawned `forgectl` subprocess makes to a scratch
+/// flowd started here, since both run as the same OS user.
+fn own_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(".").unwrap().uid()
+}
+
+/// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
+/// grants `commands` to this test process's own uid, on a scratch socket —
+/// returns that socket's path.
+fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "forgectl-shell-commands-flowd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("flowd.sock");
+    let listener = forge_flowd::server::bind(&socket_path).unwrap();
+    let roots = forge_flowd::server::ServerRoots {
+        run_root: dir.join("run"),
+        cache_root: dir.join("cache"),
+        log_root: dir.join("log"),
+        default_proxy: None,
+    };
+    let gate_ctx = forge_flowd::gate::GateContext {
+        policy: vec![forge_flowd::policy::PolicyEntry {
+            uid: own_uid(),
+            project: "*".to_string(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            expires_at: None,
+            features: vec!["*".to_string()],
+        }],
+        push: None,
+        repos_root: dir.join("repos"),
+    };
+    let socket_path_for_serve = socket_path.clone();
+    std::thread::spawn(move || {
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            forge_flowd::server::NodeGrants::default,
+            move || gate_ctx.clone(),
+        );
+    });
+    socket_path
+}
+
+/// [`session`], additionally pointed at a real scratch flowd that grants
+/// `commands` to this process's own uid — for a script that types a
+/// gate-family command and expects it to actually be permitted
+/// (`flowd-gate-authority` moved that authority off `$FORGECTL_CAPS`
+/// entirely).
+fn session_with_flowd_grant(
+    dir: &Path,
+    store: &Path,
+    caps: Option<&str>,
+    commands: &[&str],
+    script: &str,
+) -> Output {
+    let socket = start_scratch_flowd_granting(commands);
+    let xdg_config_home = store
+        .parent()
+        .expect("the store always sits inside the scratch root")
+        .join("xdg-config-gate");
+    let config_dir = xdg_config_home.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket.display()),
+    )
+    .unwrap();
+    session_inner(dir, store, caps, Some(&xdg_config_home), script)
+}
+
+fn session_inner(
+    dir: &Path,
+    store: &Path,
+    caps: Option<&str>,
+    xdg_config_home: Option<&Path>,
+    script: &str,
+) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(dir)
         .arg("--db")
@@ -129,6 +220,9 @@ fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output
         .stderr(Stdio::piped());
     if let Some(caps) = caps {
         cmd.env("FORGECTL_CAPS", caps);
+    }
+    if let Some(xdg) = xdg_config_home {
+        cmd.env("XDG_CONFIG_HOME", xdg);
     }
     let mut child = cmd.spawn().expect("the forgectl binary must be runnable");
     child
@@ -304,11 +398,12 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
         "import {} --force\nadd-feature later \"a later problem\" feature/later\nexit\n",
         backup.display()
     );
-    // `gate`, not the default: since `gate-sha-binding`, `import` needs the
-    // `gate` capability, and `add-feature` after it still needs `plan` — both
-    // granted explicitly here because setting `FORGECTL_CAPS` at all drops
-    // the unset-default grant.
-    let out = session(&repo, &store, Some("plan,gate"), &script);
+    // `plan`, not the default: `add-feature` after the import still needs it
+    // — granted explicitly here because setting `FORGECTL_CAPS` at all drops
+    // the unset-default grant. `import`'s own gate authority no longer comes
+    // from this variable at all (`flowd-gate-authority`): a real scratch
+    // flowd grants it instead.
+    let out = session_with_flowd_grant(&repo, &store, Some("plan"), &["import"], &script);
     let said = stdout(&out);
     assert!(
         said.contains("Imported 1 feature(s)"),
@@ -337,16 +432,18 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// **Criterion 4, for `gate-sha-binding`.** The shell inherits the process's
-/// capabilities rather than granting its own — `run_shell` calls
-/// `check_capability` on every line before dispatch, the same function `run()`
-/// calls for the command line. This types a `gate`-family command at the
-/// prompt under the default grant (no `gate`) and checks both halves: the
-/// refusal is the same one the command line prints, and — because a refusal
-/// inside the shell must not end the session — the line after it still runs
-/// and the feature it would have merged is untouched.
+/// **`flowd-gate-authority`.** The shell routes a gate-family line to
+/// flowd exactly the way `run()` routes the command line — `run_shell`
+/// never calls `check_capability` for one, since `$FORGECTL_CAPS` cannot
+/// grant `gate` at all any more. With no flowd running (this test starts
+/// none), the refusal is the fixed "flowd is not running or not reachable"
+/// message (`docs/technical/daemon.md` §4), not the old
+/// `FORGECTL_CAPS=...,gate` etiquette. Checks both halves: the refusal names
+/// the command, and — because a refusal inside the shell must not end the
+/// session — the line after it still runs and the feature it would have
+/// gated is untouched.
 #[test]
-fn a_gate_command_at_the_prompt_is_refused_without_the_capability() {
+fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
     let (root, repo, store) = repo_and_store("gate-in-shell");
     let out = forgectl(
         &repo,
@@ -355,7 +452,8 @@ fn a_gate_command_at_the_prompt_is_refused_without_the_capability() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
 
-    // `None`: the default grant (`spec,plan`), which does not include `gate`.
+    // `None`: no flowd is running, and no local grant could substitute for
+    // one even if it were set.
     let out = session(
         &repo,
         &store,
@@ -366,13 +464,13 @@ fn a_gate_command_at_the_prompt_is_refused_without_the_capability() {
     );
     let said = stdout(&out);
     assert!(
-        said.contains("'set-ci' requires the 'gate' capability"),
-        "the shell must print the same refusal the command line does:\n{}",
+        said.contains("flowd is not running or not reachable"),
+        "the shell must print the same flowd-unreachable refusal the command line does:\n{}",
         said
     );
     assert!(
-        said.contains("grant with: FORGECTL_CAPS=spec,plan,gate"),
-        "and say how to fix it:\n{}",
+        said.contains("forgectl set-ci"),
+        "and name the command that needed it:\n{}",
         said
     );
     assert!(
@@ -405,13 +503,16 @@ fn a_gate_command_at_the_prompt_is_refused_without_the_capability() {
 #[test]
 fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
     let (root, repo, store) = repo_and_store("import-no-file");
-    // `gate` granted so this exercises `import`'s own "stdin is the command
-    // stream" refusal rather than the capability gate's — `import` has
-    // needed `gate` since `gate-sha-binding`.
-    let out = session(
+    // A real scratch flowd grants `import` so this exercises `import`'s own
+    // "stdin is the command stream" refusal rather than the gate authority
+    // check ahead of it — `import` has needed gate authority since
+    // `gate-sha-binding`, now entirely off `$FORGECTL_CAPS`
+    // (`flowd-gate-authority`).
+    let out = session_with_flowd_grant(
         &repo,
         &store,
-        Some("plan,gate"),
+        Some("plan"),
+        &["import"],
         "import\nadd-feature after \"a later problem\" feature/after\nexit\n",
     );
     let said = stdout(&out);

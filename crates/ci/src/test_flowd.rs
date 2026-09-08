@@ -115,6 +115,7 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
             std::time::Duration::ZERO,
             &roots,
             move || node_grants.clone(),
+            forge_flowd::gate::GateContext::default,
         );
     });
     socket_path

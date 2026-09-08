@@ -1479,6 +1479,7 @@ pub enum NodeCommands {
 // carried into the refusal message so the log says who was refused.
 
 include!("fragments/capabilities.rs");
+include!("fragments/gate.rs");
 /// Run one command without terminating the caller's process.
 pub fn execute_command(
     db: &mut Database,

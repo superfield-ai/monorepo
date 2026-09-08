@@ -219,7 +219,7 @@
             "echo \"auth: NOT ready — checks-not-green\"; exit 0",
         );
 
-        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
             .expect_err("a refusal must not come back as Ok");
         assert!(
             err.contains("without reporting a merge"),
@@ -239,7 +239,7 @@
             "echo \"auth: NOT ready — checks-not-green\" >&2; exit 6",
         );
 
-        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
             .expect_err("exit 6 is a refusal");
         assert!(err.contains("exit 6"), "got: {}", err);
         assert!(err.contains("checks-not-green"), "got: {}", err);
@@ -256,53 +256,45 @@
              Branch deleted.\";; esac",
         );
 
-        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
             .expect("a reported merge must be accepted");
         assert!(said.contains("Merged auth"), "got: {}", said);
     }
 
-    /// `workctl-continuous-loop` (criterion 9): `merge_feature` must never
-    /// grant itself the `gate` capability on the subprocess it spawns.
-    /// Merge authority has to come from the operator's own configuration —
-    /// `granted_gate` says whether the operator granted it, computed once
-    /// from `$FORGECTL_CAPS` at the CLI dispatch boundary
-    /// (`forgectl_caps_grants_gate`) — and `merge_feature` must refuse
-    /// before it ever spawns anything when that grant is absent, rather
-    /// than silently lacking authority or crashing on `forgectl`'s own
-    /// capability refusal deep inside a run.
+    /// `flowd-gate-authority`: merge authority moved entirely behind flowd's
+    /// own `/etc/flowd/policy.yaml`. `merge_feature` used to pre-check a
+    /// local `granted_gate` (computed from `$FORGECTL_CAPS`) before ever
+    /// spawning the forge subprocess — `workctl-continuous-loop` criterion
+    /// 9's point, that merge authority must come from the operator's own
+    /// configuration and never something workctl grants itself. That
+    /// environment variable can no longer grant `gate` at all, so there is
+    /// nothing left for this function to pre-check: it always calls the
+    /// forge, and a flowd refusal must reach this caller exactly the way any
+    /// other forge refusal does — through the exit code and stderr, never
+    /// swallowed or replaced by a message this function invents locally.
     #[test]
-    fn merge_feature_refuses_without_a_call_when_the_operator_has_not_granted_gate() {
-        let store = TempStore::new("merge-ungranted-gate");
-        // A forge that would merge *anything* it is asked — if this ever ran,
-        // the test would pass for the wrong reason, so the fixture is built
-        // to make "the subprocess was never spawned" the only way to pass.
+    fn a_flowd_policy_refusal_surfaces_through_the_same_two_check_contract() {
+        let store = TempStore::new("merge-flowd-policy-refused");
         let forge = fake_forge(
             &store,
             "forge",
-            "echo \"Merged auth (feature/auth) into main. Branch deleted.\"",
+            "echo 'no /etc/flowd/policy.yaml entry allows uid 1000 to run merge-feature in \
+             project \"ctl\"' 1>&2; exit 3",
         );
 
-        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", false)
-            .expect_err("without an operator grant, merge_feature must refuse on its own");
-        assert!(
-            err.contains("FORGECTL_CAPS"),
-            "the refusal has to name the fix: {}",
-            err
-        );
-        assert!(
-            !err.contains("Merged auth"),
-            "and must not have run the forge to get it: {}",
-            err
-        );
+        let err = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect_err("a flowd policy refusal must be reported, not swallowed");
+        assert!(err.contains("exit 3"), "got: {}", err);
+        assert!(err.contains("policy.yaml"), "got: {}", err);
     }
 
-    /// The other half: with the operator's own grant present (`granted_gate:
-    /// true`, standing in for an ambient `$FORGECTL_CAPS=gate` the operator
-    /// set), `merge_feature` proceeds — and sets no `FORGECTL_CAPS` of its
-    /// own on the child, unlike the self-granting version this replaced.
+    /// The call is always attempted — no local grant, ambient or otherwise,
+    /// can pre-empt it — and a forge that actually merged (flowd's policy
+    /// having allowed it) is still believed, the same way
+    /// `a_reported_merge_is_a_merge` above proves for the ordinary case.
     #[test]
-    fn merge_feature_proceeds_once_the_operator_has_granted_gate() {
-        let store = TempStore::new("merge-granted-gate");
+    fn merge_feature_always_calls_the_forge_regardless_of_any_local_environment() {
+        let store = TempStore::new("merge-always-calls");
         let forge = fake_forge(
             &store,
             "forge",
@@ -311,8 +303,8 @@
              esac",
         );
 
-        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
-            .expect("an operator-granted gate must let the merge through");
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
+            .expect("merge_feature must call the forge and trust its answer");
         assert!(said.contains("Merged auth"), "got: {}", said);
     }
 
@@ -351,7 +343,7 @@
             db.check_merge_ready("auth")
         );
 
-        let keep_going = merge_if_ready(&mut db, &store.path(), forge.to_str().unwrap(), "auth", true);
+        let keep_going = merge_if_ready(&mut db, &store.path(), forge.to_str().unwrap(), "auth");
         assert!(
             !keep_going,
             "a merge the forge refused must take the feature out of the retry set"
@@ -435,7 +427,7 @@
              esac",
         );
 
-        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth", true)
+        let said = merge_feature(forge.to_str().unwrap(), &store.path(), "auth")
             .expect("a cleanup failure must not undo a merge that happened");
         assert!(said.contains("Merged auth"), "got: {}", said);
 

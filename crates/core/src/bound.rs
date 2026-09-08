@@ -254,6 +254,53 @@ pub mod wire {
         Error { error_kind: String, message: String },
     }
 
+    /// The envelope every request shares, before the `kind`-specific body is
+    /// known — `daemon.md` §4: "Every request carries `protocol: 1`." Parsed
+    /// first, off the raw frame, so the server can tell a `run_step` request
+    /// from a `gate` one (`flowd-gate-authority`) before committing to either
+    /// concrete struct's required fields. Unknown extra fields are ignored by
+    /// serde's default behaviour, which is exactly what is wanted here: this
+    /// type never rejects a frame the concrete type below would go on to
+    /// accept.
+    #[derive(Debug, Clone, Deserialize)]
+    pub struct RequestEnvelope {
+        pub protocol: u32,
+        pub kind: String,
+    }
+
+    /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
+    /// One request per gate-family command (`set-ci`, `set-review`,
+    /// `merge-feature`, `set-default-branch`, `import`); `args` carries
+    /// whatever that command needs flowd to see, command-specific (§7.1).
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct GateRequest {
+        pub protocol: u32,
+        /// Always `"gate"`.
+        pub kind: String,
+        pub command: String,
+        pub project: String,
+        /// Empty for a command with no single feature to name (`import`);
+        /// policy entries that name specific `features` (not `"*"`) never
+        /// match an empty feature id — see `crate::policy` (in
+        /// `crates/flowd`) for the matching rule this implies.
+        pub feature_id: String,
+        /// The caller's own repository — where flowd fetches a feature
+        /// branch from for `merge-feature` (§7.1); unused by the other four
+        /// commands, but always sent so the wire shape does not depend on
+        /// which command this is.
+        pub repo: String,
+        pub args: serde_json::Value,
+    }
+
+    /// `docs/technical/daemon.md` §4's `gate` responses.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum GateResponse {
+        Refused { reason: String, fix: Option<String> },
+        Done { output: String },
+        Error { error_kind: String, message: String },
+    }
+
     /// Write one length-prefixed JSON frame: 4-byte big-endian length, then
     /// that many bytes of `serde_json` (§4's framing).
     pub fn write_frame<W: std::io::Write>(writer: &mut W, payload: &[u8]) -> std::io::Result<()> {
@@ -530,6 +577,80 @@ pub fn run_step(
     }
 }
 
+/// A caller's request to perform one gate-family action
+/// (`docs/technical/daemon.md` §4, §7 — `flowd-gate-authority`).
+pub struct GateArgs<'a> {
+    /// `set-ci` | `set-review` | `merge-feature` | `set-default-branch` |
+    /// `import`, spelled the way the command is typed.
+    pub command: &'a str,
+    pub project: &'a str,
+    /// Empty for `import`, which names no single feature.
+    pub feature_id: &'a str,
+    pub repo: &'a Path,
+    pub args: serde_json::Value,
+}
+
+/// What flowd did — `docs/technical/daemon.md` §4's `done` response. `output`
+/// is command-specific: for `merge-feature`, the pushed trunk sha; for the
+/// other four, a short echo, unused by the caller beyond logging.
+#[derive(Debug, Clone)]
+pub struct GateOutcome {
+    pub output: String,
+}
+
+/// Speak `docs/technical/daemon.md` §4's `gate` protocol: send `args` to
+/// flowd at `socket_path` and return what it did, or why it did not.
+/// `caller_command` names the command in the socket-unreachable message, the
+/// same contract [`run_step`] already honours — no fallback to any local
+/// check, ever (§4, §8: "flowd not running ... There is no fallback to an
+/// in-process path").
+pub fn gate(
+    args: GateArgs,
+    socket_path: &Path,
+    caller_command: &str,
+) -> Result<GateOutcome, BoundError> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+
+    let wire_request = wire::GateRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: "gate".to_string(),
+        command: args.command.to_string(),
+        project: args.project.to_string(),
+        feature_id: args.feature_id.to_string(),
+        repo: args.repo.display().to_string(),
+        args: args.args,
+    };
+    let payload = serde_json::to_vec(&wire_request)
+        .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
+    wire::write_frame(&mut stream, &payload).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+
+    let response_bytes = wire::read_frame(&mut stream).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+    let response: wire::GateResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| BoundError::Protocol(format!("failed to decode response: {e}")))?;
+
+    match response {
+        wire::GateResponse::Refused { reason, fix } => {
+            Err(BoundError::Refused(Refusal { reason, fix }))
+        }
+        wire::GateResponse::Error {
+            error_kind,
+            message,
+        } => Err(BoundError::Flowd {
+            error_kind,
+            message,
+        }),
+        wire::GateResponse::Done { output } => Ok(GateOutcome { output }),
+    }
+}
+
 /// Whether `socket_path` currently answers a connection attempt — used as a
 /// zero-cost preflight by a caller (`crate::exec::ci_exec`) that wants to
 /// refuse before doing any other work (making a worktree, taking a slot) when
@@ -724,6 +845,138 @@ mod tests {
                 assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
                 assert!(msg.contains("forgectl ci-exec"), "{}", msg);
                 assert!(msg.contains("systemctl status flowd"), "{}", msg);
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    // ---- gate (`flowd-gate-authority`) ----
+
+    fn serve_gate_once(
+        socket_path: &Path,
+        respond: impl FnOnce(wire::GateRequest) -> wire::GateResponse + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(socket_path).unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _addr) = listener.accept().unwrap();
+            let bytes = wire::read_frame(&mut conn).unwrap();
+            let request: wire::GateRequest = serde_json::from_slice(&bytes).unwrap();
+            let response = respond(request);
+            let payload = serde_json::to_vec(&response).unwrap();
+            wire::write_frame(&mut conn, &payload).unwrap();
+        })
+    }
+
+    #[test]
+    fn gate_turns_a_done_response_into_a_gate_outcome() {
+        let (_scratch, socket_path) = scratch_socket("gate-done");
+        let handle = serve_gate_once(&socket_path, |req| {
+            assert_eq!(req.command, "merge-feature");
+            assert_eq!(req.project, "ctl");
+            assert_eq!(req.feature_id, "flowd-gate-authority");
+            wire::GateResponse::Done {
+                output: "pushed arbiter/main 6926e54..c4927b5".to_string(),
+            }
+        });
+        let outcome = gate(
+            GateArgs {
+                command: "merge-feature",
+                project: "ctl",
+                feature_id: "flowd-gate-authority",
+                repo: Path::new("/tmp/repo"),
+                args: serde_json::json!({"head_sha": "6926e54"}),
+            },
+            &socket_path,
+            "forgectl merge-feature",
+        )
+        .unwrap();
+        assert!(outcome.output.contains("c4927b5"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn gate_turns_a_refused_response_into_a_refusal_error() {
+        let (_scratch, socket_path) = scratch_socket("gate-refused");
+        let handle = serve_gate_once(&socket_path, |_req| wire::GateResponse::Refused {
+            reason: "no policy entry for uid 1000".to_string(),
+            fix: Some("add to /etc/flowd/policy.yaml: ...".to_string()),
+        });
+        let err = gate(
+            GateArgs {
+                command: "merge-feature",
+                project: "ctl",
+                feature_id: "f1",
+                repo: Path::new("/tmp/repo"),
+                args: serde_json::json!({}),
+            },
+            &socket_path,
+            "forgectl merge-feature",
+        )
+        .unwrap_err();
+        match err {
+            BoundError::Refused(r) => {
+                assert!(r.reason.contains("policy"), "{}", r.reason);
+                assert!(r.fix.is_some());
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn gate_turns_an_error_response_into_a_flowd_error() {
+        let (_scratch, socket_path) = scratch_socket("gate-error");
+        let handle = serve_gate_once(&socket_path, |_req| wire::GateResponse::Error {
+            error_kind: "internal".to_string(),
+            message: "trunk moved: rejected".to_string(),
+        });
+        let err = gate(
+            GateArgs {
+                command: "merge-feature",
+                project: "ctl",
+                feature_id: "f1",
+                repo: Path::new("/tmp/repo"),
+                args: serde_json::json!({}),
+            },
+            &socket_path,
+            "forgectl merge-feature",
+        )
+        .unwrap_err();
+        match err {
+            BoundError::Flowd {
+                error_kind,
+                message,
+            } => {
+                assert_eq!(error_kind, "internal");
+                assert!(message.contains("trunk moved"));
+            }
+            other => panic!("expected Flowd, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn gate_refuses_by_name_when_the_socket_does_not_exist() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "flowd-bound-test-{}-gate-nonexistent.sock",
+            std::process::id()
+        ));
+        let err = gate(
+            GateArgs {
+                command: "merge-feature",
+                project: "ctl",
+                feature_id: "f1",
+                repo: Path::new("/tmp/repo"),
+                args: serde_json::json!({}),
+            },
+            &socket_path,
+            "forgectl merge-feature",
+        )
+        .unwrap_err();
+        match err {
+            BoundError::Unreachable(msg) => {
+                assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
+                assert!(msg.contains("forgectl merge-feature"), "{}", msg);
             }
             other => panic!("expected Unreachable, got {other:?}"),
         }

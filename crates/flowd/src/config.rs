@@ -20,6 +20,7 @@
 
 use crate::capability::CapabilityGrant;
 use crate::network::NetworkGrant;
+use crate::policy::PolicyEntry;
 use crate::secrets::SecretGrant;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,16 @@ fn default_run_root() -> PathBuf {
 
 fn default_log_root() -> PathBuf {
     PathBuf::from("/var/log/flowd")
+}
+
+/// §3: "`/var/lib/flowd/repos/<project>/` — flowd's private clone for
+/// `merge-feature` ..., kept in sync by fetch." Configurable (not a bare
+/// constant), for the same reason every other root in this file is: a test
+/// must be able to point it at a scratch directory rather than the real
+/// `/var/lib/flowd` on this development host (this feature's own safety
+/// constraint — never touch real host state).
+pub fn default_repos_root() -> PathBuf {
+    PathBuf::from("/var/lib/flowd/repos")
 }
 
 /// `docs/technical/lazy-spawn.md` §2: "a configurable idle window ...
@@ -104,19 +115,42 @@ pub struct FlowdConfig {
     /// checked beyond mere parsing.
     #[serde(default)]
     pub secret_grants: Vec<SecretGrant>,
-    /// `flowd-gate-authority` owns this; accepted-but-unused here.
+    /// `merge-feature`'s push credential and identity (§5.1, §7.1). `None`
+    /// means this node cannot perform `merge-feature` at all — `crate::gate`
+    /// refuses naming that, rather than guessing at a remote.
     #[serde(default)]
-    pub push: Option<serde_json::Value>,
+    pub push: Option<PushConfig>,
+    /// `/var/lib/flowd/repos` by default (§3) — this project's private
+    /// clone for `merge-feature` lives at `<repos_root>/<project>`.
+    #[serde(default = "default_repos_root")]
+    pub repos_root: PathBuf,
 }
 
-/// `/etc/flowd/policy.yaml`. Nothing in `flowd-bound-scaffold` reads
-/// `gate` — the `Gate` request kind is `flowd-gate-authority` — but the
-/// self-check (criterion 6) must still confirm the file parses as YAML, so
-/// it is typed loosely rather than not read at all.
+/// `/etc/flowd/config.yaml`'s `push:` section (§5.1) — `merge-feature`'s
+/// only source of push authority; the agent's uid never sees any of these
+/// three values (§2: "the push credential for the arbiter/`origin` is
+/// flowd's").
+#[derive(Debug, Clone, Deserialize)]
+pub struct PushConfig {
+    /// The remote name `merge-feature` pushes trunk to (`arbiter` or
+    /// `origin`, per the doc's own example) — resolved to an actual URL at
+    /// merge time by reading the caller's own repo's remote of the same
+    /// name (`crate::merge`'s own doc comment explains why that is safe:
+    /// the caller already has to know that URL to have pushed there itself).
+    pub remote: String,
+    /// SSH private key for `remote`, when it is an ssh remote.
+    pub key: PathBuf,
+    /// Committer identity for the merge commit `merge-feature` creates
+    /// (§7.1), e.g. `"flowd <flowd@node-e691333>"`.
+    pub git_identity: String,
+}
+
+/// `/etc/flowd/policy.yaml` (`flowd-gate-authority`, §5.2) — the only source
+/// of gate authority; `$FORGECTL_CAPS` is never consulted for it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
-    pub gate: Vec<serde_json::Value>,
+    pub gate: Vec<PolicyEntry>,
 }
 
 /// Read and parse `path` as [`FlowdConfig`]. The one error string names the

@@ -103,11 +103,6 @@ struct ContinuousConfig {
     /// Bounded mode: stop after this many consecutive idle cycles (criterion 3).
     max_idle: Option<u32>,
     backoff: BackoffPolicy,
-    /// Whether the operator has granted the `gate` capability on their own
-    /// environment — see `merge_feature`'s doc comment. Read once, at
-    /// startup, from `$FORGECTL_CAPS`; never set by workctl itself
-    /// (criterion 9).
-    granted_gate: bool,
     /// `workctl-resumable-workers` criterion 6/7: how long a durable
     /// execution record may go without a checkpoint before it is treated as
     /// stalled — both live, in a running loop (a per-unit timeout marks the
@@ -169,7 +164,6 @@ struct DispatchConfig {
     max_steps: u32,
     timeout: u64,
     verbose: bool,
-    granted_gate: bool,
     /// Threaded through to `ExecutionStore::try_claim` — the real
     /// exactly-once gate (criterion 8), see `execution_store.rs`'s module
     /// doc.
@@ -188,7 +182,6 @@ impl DispatchConfig {
             max_steps: cfg.max_steps,
             timeout: cfg.timeout,
             verbose: cfg.verbose,
-            granted_gate: cfg.granted_gate,
             stall_timeout_secs: cfg.stall_timeout.as_secs(),
         }
     }
@@ -270,7 +263,6 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         max_stalls: 0,
         parallel: 1,
         allow_unsandboxed: cfg.allow_unsandboxed,
-        granted_gate: cfg.granted_gate,
     };
     let round = run_batch(
         &mut db,
@@ -326,39 +318,20 @@ fn attempt_merge_only(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) ->
 
 /// Try the merge itself, classifying a failure the way the rest of this
 /// module's retry/needs-operator split expects: a spawn failure ("could not
-/// run <forge>: ...") is infra-shaped and worth retrying, everything else —
-/// including a missing capability grant, which `merge_feature` itself
-/// refuses before spawning anything (criterion 9) — is not.
+/// run <forge>: ...") is infra-shaped and worth retrying; everything else —
+/// including flowd refusing the gate action, which `forgectl merge-feature`
+/// itself now asks flowd about on every call (`flowd-gate-authority`) — is
+/// not. There is no local capability grant to pre-check any more: merge
+/// authority lives entirely in flowd's own `/etc/flowd/policy.yaml`, an
+/// operator sets it once out of band, and this function simply attempts the
+/// call and trusts `merge_feature`'s own two-check contract (exit code plus
+/// stdout announcement) to say whether it happened.
 fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Result<(), DispatchOutcome> {
-    match merge_feature(&cfg.forge, db_path, feature_id, cfg.granted_gate) {
+    match merge_feature(&cfg.forge, db_path, feature_id) {
         Ok(_) => Ok(()),
         Err(e) if e.starts_with("could not run ") => Err(DispatchOutcome::Transient(e)),
         Err(e) => Err(DispatchOutcome::Permanent(e)),
     }
-}
-
-/// Whether the operator has granted `workctl` the `gate` capability on its
-/// own environment — read once, from `$FORGECTL_CAPS`, exactly as
-/// `forgectl`'s own gate parses it (`Capability::parse`/`parse_caps` in
-/// `src/fragments/capabilities.rs`, duplicated minimally here for the same
-/// reason `caller_identity` duplicates `$FORGECTL_AGENT` handling instead of
-/// linking `forgectl` as a library — see `forge_binary.rs`'s module doc on
-/// the subprocess boundary this binary deliberately keeps).
-///
-/// Unset means the default grant, which is `spec`+`plan` — never `gate` — so
-/// unset reads as `false` here, not as "ungranted is unknown". `all` and an
-/// explicit `gate` both grant it. This is read exactly once, at the CLI
-/// dispatch boundary (`execute_command`), and threaded down as a plain
-/// `bool` from there — never read again inside a function a unit test
-/// exercises directly, for the same race-with-parallel-tests reason
-/// `caller_identity`'s doc comment gives for `$FORGECTL_AGENT`.
-fn forgectl_caps_grants_gate(raw: Option<&str>) -> bool {
-    let Some(raw) = raw else {
-        return false;
-    };
-    raw.split([',', ' ', '\t'])
-        .map(|t| t.trim().to_ascii_lowercase())
-        .any(|t| t == "gate" || t == "all")
 }
 
 /// What happened to the timed call `run_with_timeout` made.

@@ -533,38 +533,48 @@ Anything a command changed is saved **before** the process reports a failure, ne
 
 Commands that **re-wire the plan** are gated behind a capability the caller has to present. The motivating case is an agent handed one feature to implement: it needs to specify and record work, but it must not be able to quietly reorder the DAG it was handed a slice of. "The agent reprioritized the project" is both plausible and very hard to spot after the fact, so the commands that could do it are opt-in.
 
-Capabilities come from the `FORGECTL_CAPS` environment variable, comma- or space-separated, case-insensitive; `all` grants everything.
+Three families — `spec`, `plan`, `replan` — come from the `FORGECTL_CAPS` environment variable, comma- or space-separated, case-insensitive; `all` grants all three. A fourth family, `gate`, is not on this list at all: since `flowd-gate-authority`, gate authority lives entirely in flowd's own `/etc/flowd/policy.yaml`, set by the operator once, out of band, and `$FORGECTL_CAPS` cannot touch it — see [Gate authority: flowd, not an environment variable](#gate-authority-flowd-not-an-environment-variable) below for that family in full.
 
-| Capability | Gates |
-|---|---|
-| `spec` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality`, `add-checklist-group`, `add-checklist-item` |
-| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
-| `replan` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` |
-| `gate` | `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import` |
+| Capability | Governed by | Gates |
+|---|---|---|
+| `spec` | `$FORGECTL_CAPS` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality`, `add-checklist-group`, `add-checklist-item` |
+| `plan` | `$FORGECTL_CAPS` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
+| `replan` | `$FORGECTL_CAPS` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` |
+| `gate` | flowd's `policy.yaml` | `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import` |
 
-The four lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
+The lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
 
-Three states, deliberately distinct:
+Three states, deliberately distinct, for the three `$FORGECTL_CAPS`-governed families:
 
-- **Unset** — the default grant, `spec` + `plan`. Ordinary work needs no setup; reorganization and gate declarations are withheld.
+- **Unset** — the default grant, `spec` + `plan`. Ordinary work needs no setup; reorganization is withheld.
 - **Set and non-empty** — exactly what it lists, replacing the default rather than adding to it.
 - **Set and empty** (`FORGECTL_CAPS=`) — nothing granted. The read-only posture, and the reason empty isn't folded into unset.
 
-An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAPS=re-plan` failing loudly beats it quietly granting nothing and refusing everything downstream for a reason nobody can see. A refusal exits 3 and names the command, the required capability, what the caller currently holds, and the `FORGECTL_CAPS` value that would fix it — preserving the existing grants rather than telling the caller to overwrite them with the one missing capability.
+An unknown token is an error (exit 2), not a silent partial grant: `FORGECTL_CAPS=re-plan` failing loudly beats it quietly granting nothing and refusing everything downstream for a reason nobody can see. `gate` is a *retired* token, not merely unknown — `FORGECTL_CAPS=gate` (or `...,gate` in a longer list) is rejected by name, naming flowd's policy file as what replaced it, so a script written against the old boundary fails loudly on upgrade instead of quietly granting nothing it ever checks. A refusal for `spec`/`plan`/`replan` exits 3 and names the command, the required capability, what the caller currently holds, and the `FORGECTL_CAPS` value that would fix it — preserving the existing grants rather than telling the caller to overwrite them with the one missing capability. A refusal for `gate` exits 3 too, but names the `/etc/flowd/policy.yaml` entry an operator needs to add instead — see below.
 
-The gate runs in `run()` **before the plan store is loaded**, so a refused command cannot create or touch it. The interactive shell inherits the process's capabilities and checks every dispatched line, so entering the shell is not a way around the gate.
+The `spec`/`plan`/`replan` gate runs in `run()` **before the plan store is loaded**, so a refused command cannot create or touch it; four of the five `gate` commands (every one but `merge-feature`, which needs plan data to build its request — see below) run at the same early point, as a flowd round trip instead of a local check. The interactive shell inherits the process's capabilities and checks every dispatched line the same way, so entering the shell is not a way around either gate.
 
 Never gated: every read-only query, and everything that records what git or CI actually did without also declaring a verdict on it (`sync-*`, `set-branch`, `tick`, `remediate`). Those describe reality rather than reshaping the plan, and gating them would only push agents into editing the database by hand. `complete-checklist-item`, `reopen-checklist-item` and `set-checklist-evidence` sit in the same ungated set for an adjacent reason: they record an agent's own account of its progress against obligations that already exist, never add or remove one — see [Checklists](#checklists) below. `add-checklist-group`/`add-checklist-item` do add an obligation, so those two are `spec`.
 
-`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` moved out of that ungated set in `gate-sha-binding`: a gate verdict is mutable, hand-settable state, and stamping one — or merging on the strength of one, or moving what a verdict is even about, or replacing the whole store `import --force` can — is a stronger claim than recording what git/CI did. They now need the `gate` capability, not granted by default, listed in the table above.
-
 `FORGECTL_AGENT`, if set, names the caller in refusal messages. It grants nothing — it is a label for the log, not an identity check.
 
-**Identity is separate from capability, on purpose.** [Node identity](#node-identity) and [admission](#admission-and-the-roster) above answer *who this is* — a known Ed25519 key, a roster entry, a peer an operator chose to pair in. `FORGECTL_CAPS` answers a different question, *what this process may do right now*, and the two are computed independently and never consulted against each other: the caller's capabilities come from parsing the `FORGECTL_CAPS` environment variable alone, before the node's identity is even resolved, and the resolved node id is threaded into `check_capability` only to name the caller in a refusal message — the same read-only role `FORGECTL_AGENT` plays. So a node this fleet has admitted — one whose key is in the roster, whose commits and CI results this project already trusts per [Signing is attribution, not defense](#node-identity) — can still run a process with `FORGECTL_CAPS` unset or narrowed, and that process is refused `replan`/`gate` exactly as a stranger's would be: admission decides whether a peer is trusted, not what one specific invocation is allowed to rewrite. Implementation: `src/fragments/capabilities.rs` computes `granted` from the environment; `src/fragments/runtime.rs` resolves node identity afterward, for the message only.
+**Identity is separate from capability, on purpose.** [Node identity](#node-identity) and [admission](#admission-and-the-roster) above answer *who this is* — a known Ed25519 key, a roster entry, a peer an operator chose to pair in. `FORGECTL_CAPS` answers a different question, *what this process may do right now* for the `spec`/`plan`/`replan` families, and the two are computed independently and never consulted against each other: the caller's capabilities come from parsing the `FORGECTL_CAPS` environment variable alone, before the node's identity is even resolved, and the resolved node id is threaded into `check_capability` only to name the caller in a refusal message — the same read-only role `FORGECTL_AGENT` plays. So a node this fleet has admitted — one whose key is in the roster, whose commits and CI results this project already trusts per [Signing is attribution, not defense](#node-identity) — can still run a process with `FORGECTL_CAPS` unset or narrowed, and that process is refused `replan` exactly as a stranger's would be: admission decides whether a peer is trusted, not what one specific invocation is allowed to rewrite. Implementation: `src/fragments/capabilities.rs` computes `granted` from the environment; `src/fragments/runtime.rs` resolves node identity afterward, for the message only.
 
-`show-capabilities` reports the caller's grants and what each one unlocks. Like the gate itself it runs before the database load, so it still answers in a repo whose database is missing or unreadable.
+`show-capabilities` reports the caller's grants and what each one unlocks — `spec`/`plan`/`replan` marked `[yes]`/`[NO ]` against `$FORGECTL_CAPS`, `gate` marked `[pol]` unconditionally, since this environment variable never decides it. Like the gate itself it runs before the database load, so it still answers in a repo whose database is missing or unreadable.
 
-**This is a guardrail, not a security boundary.** Any caller that can set its own environment can grant itself `replan`. What the mechanism buys is that doing so becomes an explicit, greppable act instead of an accident — the same reasoning as `git push --force-with-lease` over a server-side hook. A real boundary would need the OS-level confinement described under [Sandboxing](#sandboxing), not an environment variable.
+**`spec`/`plan`/`replan` are a guardrail, not a security boundary.** Any caller that can set its own environment can grant itself `replan`. What the mechanism buys is that doing so becomes an explicit, greppable act instead of an accident — the same reasoning as `git push --force-with-lease` over a server-side hook. A real boundary for these three would need the OS-level confinement described under [Sandboxing](#sandboxing), not an environment variable. `gate` is different in kind, not degree: see the next section.
+
+#### Gate authority: flowd, not an environment variable
+
+Before `flowd-gate-authority`, `gate` was a fourth `$FORGECTL_CAPS` token, exactly like the other three — which meant any process that could set its own environment could grant itself the power to merge, push, and gate its own work. That defeated the point of every other boundary this document describes: a compromised or careless agent process is, by definition, a process that can set `FORGECTL_CAPS=all` on itself.
+
+`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` now send a `gate` request to flowd over its unix socket (`docs/technical/daemon.md` §4, §7) instead. flowd checks the request against its own `/etc/flowd/policy.yaml` — re-read from disk on every single request, so a revoked grant takes effect on the very next call, not at the next restart — and either performs the action itself under its own identity (`merge-feature`: the real merge and push, from flowd's own private clone under `/var/lib/flowd/repos/<project>`, gated on flowd's own run-ledger match for the head sha and workflow hash, pushed with `git push --force-with-lease` using flowd's own key) or grants the caller permission to do the local write itself while flowd handles policy and audit (`set-ci`/`set-review`/`set-default-branch`/`import`, and `merge-feature --no-push`, which never advances shared trunk). Either path appends one line — time, caller uid and pid, command, feature id, outcome — to a flowd-owned audit log the caller's own uid cannot modify.
+
+With no matching `/etc/flowd/policy.yaml` entry, every gate-family command refuses with exit 3, naming the exact `policy.yaml` stanza an operator needs to add — `FORGECTL_CAPS=all` in the environment grants nothing here at all, and `FORGECTL_CAPS=gate` is a rejected, unknown token (exit 2) rather than a working substitute. An expired policy entry is named as *expired* in the refusal, not treated as absent — an operator debugging "why was this refused" sees the date. flowd not running refuses cleanly by name (the fixed `docs/technical/daemon.md` §4 message), with no fallback to any local check, ever. A push flowd rejects because trunk moved returns an error carrying git's own message, changes nothing in the caller's repo or plan store, and names `forgectl sync-all <id>` as the retry.
+
+`merge-feature` is the one gate command whose request needs data only the plan store has (the feature's head sha, its branch, the caller's expected trunk tip), so unlike the other four it is not checked at the same early, pre-load point — it is resolved inside `execute_command`'s own `MergeFeature` arm, once the store is loaded and the readiness/re-verify checks (unchanged by this feature) have already passed. `workctl`'s own merge path (`workctl/src/governance.rs`) no longer reads `$FORGECTL_CAPS` or threads a `granted_gate` parameter at all — it always attempts `forgectl merge-feature` and trusts flowd's answer, the same two-check contract (exit status and stdout announcement) it always has.
+
+Operator setup, once, out of band: a `policy.yaml` stanza naming the uid(s), project, gate commands and (optionally) an expiry and feature scope — see `docs/technical/daemon.md` §5.2 for the exact shape.
 
 ### Feature commands
 
@@ -1235,7 +1245,7 @@ With `--merge`, a feature the forge certifies as ready is merged and its worktre
 
 The harness never decides readiness. It asks `check_merge_ready`, and shells out to `forgectl merge-feature`, which re-checks readiness itself — so a harness bug cannot talk the forge into merging something unready, and an agent claiming success has no influence at all.
 
-`merge-feature` needs the `gate` capability (see [Capabilities](#capabilities)), which is not part of `FORGECTL_CAPS`'s default grant. `workctl` never grants this to itself — see [Merge capability: never self-granted](#merge-capability-never-self-granted) under [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run), which covers `loop --merge` and `run --merge` both (they read the same operator-set grant, the same way). Nothing else `--merge`/`--worktree`/`--sync` shell out to needs any capability: `ensure-worktree`, `find-worktree`, `cleanup-worktrees` and `sync-all` are all ungated.
+`merge-feature` needs gate authority (see [Gate authority: flowd, not an environment variable](#gate-authority-flowd-not-an-environment-variable)), which `$FORGECTL_CAPS` cannot grant at all any more. `workctl` reads no local grant and never has one to self-grant — see [Merge capability: flowd's policy, not workctl's environment](#merge-capability-flowds-policy-not-workctls-environment) under [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run), which covers `loop --merge` and `run --merge` both (they hit the same flowd policy the same way). Nothing else `--merge`/`--worktree`/`--sync` shell out to needs any capability: `ensure-worktree`, `find-worktree`, `cleanup-worktrees` and `sync-all` are all ungated.
 
 ### Stall detection
 
@@ -1638,36 +1648,38 @@ background — harmless, since the actual work underneath is itself bounded
 (the per-agent-call `--timeout`, or a forge subprocess call that eventually
 returns) — and the loop proceeds to its next cycle rather than waiting on it.
 
-### Merge capability: never self-granted
+### Merge capability: flowd's policy, not workctl's environment
 
-`merge-feature` needs the `gate` capability (see [Capabilities](#capabilities)).
+`merge-feature` needs gate authority (see [Gate authority: flowd, not an
+environment variable](#gate-authority-flowd-not-an-environment-variable)).
 The design before `workctl-continuous-loop` had `workctl` grant itself
 `FORGECTL_CAPS=gate` on the `merge-feature` subprocess, reasoning that this
 harness *is* the unattended "agent running with nobody watching" the
 capability model is about. That made the gate decorative for the one caller
 most in need of it meaning something: an operator revoking the grant had
 nothing to revoke, since `workctl` handed it to itself on every call.
+`workctl-continuous-loop` then had `workctl` read whether the *operator*
+granted `gate` from its own `$FORGECTL_CAPS` instead, and refuse locally
+before ever spawning `forgectl merge-feature` if it had not.
 
-`workctl` now reads whether the *operator* granted `gate` — from
-`$FORGECTL_CAPS` set on the environment `workctl` itself runs in, parsed
-once at CLI dispatch (`forgectl_caps_grants_gate`, mirroring
-`Capability::parse`/`parse_caps` in `src/fragments/capabilities.rs`) — and
-sets nothing on the subprocess itself, which simply inherits whatever the
-operator's own environment carries. Without a grant, `merge_feature` refuses
-immediately, naming the fix, before it ever spawns anything:
-
-```
-$ FORGECTL_CAPS=spec,plan workctl run --vendor claude --flow ship-it --merge
-[run] ready needs an operator: the operator has not granted the 'gate' capability
-for merges — set FORGECTL_CAPS=...,gate (or FORGECTL_CAPS=all) in the
-environment workctl runs in; workctl will not grant this to itself
-```
-
-`workctl loop --merge` reads the same grant the same way (a `granted_gate`
-field on `LoopArgs`, computed once by `execute_command` rather than read
-again inside `merge_feature`/`merge_if_ready` — the same reason
-`caller_identity`'s doc comment gives for reading `$FORGECTL_AGENT` once
-rather than inside a unit-tested function).
+`flowd-gate-authority` removes that local check entirely, rather than
+pointing it at a different variable: `$FORGECTL_CAPS` cannot grant `gate` at
+all any more (see above), so there is nothing left in `workctl`'s own
+environment for it to read. `workctl/src/governance.rs`'s `merge_feature`
+and `merge_if_ready` take no `granted_gate` parameter, and the CLI dispatch
+boundary (`workctl/src/harness.rs`) reads no `$FORGECTL_CAPS` at all — the
+`env_forgectl_caps`/`forgectl_caps_grants_gate` pair this section used to
+describe is gone. `workctl` always attempts `forgectl merge-feature` and
+trusts its answer: a flowd policy refusal comes back exactly like any other
+forge refusal, through the same **two-check contract** this harness has
+always used against a merge attempt — the exit status is the contract
+(`EXIT_CAPABILITY`/`EXIT_REFUSED`/`EXIT_FAILED`, never a disguised success),
+and the `Merged <id> (<branch>) into <trunk>.` line on stdout is checked as
+well, guarding against an older `forgectl` on `PATH` that might still report
+a refusal as exit 0. Merge authority now lives entirely in the operator's
+own `/etc/flowd/policy.yaml`, set once, out of band, on whichever node
+`workctl` runs on — not in anything `workctl` inspects about its own
+process environment.
 
 ### Process tracking
 

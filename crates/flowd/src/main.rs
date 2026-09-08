@@ -264,8 +264,9 @@ fn main() -> ExitCode {
     // `capability_grants`/`network_grants`/`egress_network` here too, so a
     // live grant edit (or a renamed egress network) takes effect on the
     // next connection without a restart.
-    server::serve(listener, &socket_path, idle_timeout, &roots, move || {
-        load_flowd_config(&config_path)
+    let grants_config_path = config_path.clone();
+    let grants_for_request = move || {
+        load_flowd_config(&grants_config_path)
             .map(|c| server::NodeGrants {
                 capability_grants: c.capability_grants,
                 network_grants: c.network_grants,
@@ -276,7 +277,43 @@ fn main() -> ExitCode {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
                 server::NodeGrants::default()
             })
-    });
+    };
+    // `flowd-gate-authority`, §5.2: "Both files are re-read from disk on
+    // every request" — `policy.yaml` here, alongside `config.yaml`'s own
+    // `push`/`repos_root` above, both fresh on every `gate` request, exactly
+    // as `grants_for_request` above already does for the run_step grants.
+    let gate_config_path = config_path.clone();
+    let gate_policy_path = policy_path.clone();
+    let gate_context_for_request = move || {
+        let policy = forge_flowd::config::load_policy_config(&gate_policy_path)
+            .map(|p| p.gate)
+            .unwrap_or_else(|e| {
+                eprintln!("flowd: policy.yaml unreadable mid-run, treating as no policy: {e}");
+                Vec::new()
+            });
+        let (push, repos_root) = load_flowd_config(&gate_config_path)
+            .map(|c| (c.push, c.repos_root))
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "flowd: config.yaml unreadable mid-run, gate requests will see no push \
+                     config: {e}"
+                );
+                (None, forge_flowd::config::default_repos_root())
+            });
+        forge_flowd::gate::GateContext {
+            policy,
+            push,
+            repos_root,
+        }
+    };
+    server::serve(
+        listener,
+        &socket_path,
+        idle_timeout,
+        &roots,
+        grants_for_request,
+        gate_context_for_request,
+    );
 }
 
 /// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other
