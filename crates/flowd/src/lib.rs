@@ -7,9 +7,12 @@
 
 pub mod capability;
 pub mod config;
+pub mod gate;
 pub mod ledger;
+pub mod merge;
 pub mod network;
 pub mod peercred;
+pub mod policy;
 pub mod proxy;
 pub mod reconcile;
 pub mod secrets;

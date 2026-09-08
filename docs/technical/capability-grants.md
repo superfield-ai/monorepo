@@ -1,10 +1,16 @@
 # Capability grants: options for replacing self-settable `$FORGECTL_CAPS`
 
-**Status: research only. No option is selected here, and none should be
-implemented until the operator picks one.** This document presents up to
-three buildable directions and their honest tradeoffs; it does not
-recommend a winner, and it does not recommend a timeline for implementing
-whichever one is eventually chosen. Companions: the handoff note this
+**Status: decided and implemented.** Option 3 (flowd as the boundary) was
+selected and built as `flowd-gate-authority`, on the daemon
+`flowd-bound-scaffold`/`flowd-switch-run-executor` already stood up for the
+`run_step` half of flowd's protocol. [`daemon.md`](daemon.md) §2, §5.2, §7
+and §10 are the definitive,
+current specification of what actually shipped — this document is kept as
+the record of *why* Option 3 was chosen over 1 and 2, not as a description
+of the present system; where the two disagree, `daemon.md` wins. The
+research below (all three options, their tradeoffs, the decision this
+document originally deferred) is otherwise unedited. Companions: the
+handoff note this
 document continues (the original problem framing, restated in full under
 [Problem statement](#problem-statement) below; the note itself was deleted
 from the repo root on 2026-09-03 once the decision was taken — history:

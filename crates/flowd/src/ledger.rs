@@ -76,6 +76,72 @@ impl OpenOptionsExt2 for std::fs::OpenOptions {
     }
 }
 
+/// Whether `runs.jsonl` under `log_root` holds a line recording a passing
+/// (`exit_code == 0`) run of `sha` under `workflow_hash` for `project` —
+/// `merge-feature`'s own precondition (`docs/technical/daemon.md` §7.1: "a
+/// run-ledger line: project, sha == args.head_sha, workflow_hash ==
+/// args.workflow_hash, exit_code == 0"). This is what makes `merge-feature`
+/// a boundary rather than a permission check (§7.3): flowd itself ran the
+/// CI, and this reads that same file back, never the caller-writable plan
+/// store's own `ci_green` flag.
+///
+/// A missing `runs.jsonl` (no run has ever completed on this node) is "no
+/// match", not an error — the same posture `append` takes toward a missing
+/// `log_root`.
+pub fn has_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash: &str) -> bool {
+    let path = log_root.join("runs.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        value.get("project").and_then(|v| v.as_str()) == Some(project)
+            && value.get("sha").and_then(|v| v.as_str()) == Some(sha)
+            && value.get("workflow_hash").and_then(|v| v.as_str()) == Some(workflow_hash)
+            && value.get("exit_code").and_then(|v| v.as_i64()) == Some(0)
+    })
+}
+
+/// One line of `gate-audit.jsonl` — `docs/technical/daemon.md` §7.2's exact
+/// fields: "time, caller uid and pid, command, feature id, outcome."
+#[derive(Debug, Clone, Serialize)]
+pub struct GateAuditLine {
+    pub ts: String,
+    pub uid: u32,
+    pub pid: u32,
+    pub command: String,
+    pub project: String,
+    pub feature_id: String,
+    /// `"done"` | `"refused"` | `"error"` (§7.2).
+    pub outcome: String,
+    pub detail: String,
+    /// The matched `policy.yaml` entry's index, when there was one — absent
+    /// for a request that matched none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_entry: Option<usize>,
+}
+
+/// Append `line` to `<log_root>/gate-audit.jsonl` — §7.2: "The file is
+/// append-only from flowd's side ... that is the whole of its
+/// tamper-evidence." Written for every gate request's outcome, `done`,
+/// `refused` and `error` alike (§7.1 step 2: "Audit line written **either
+/// way**"), never only for the ones that succeed — an operator reviewing
+/// this file has to be able to see refusals too, not just what shipped.
+pub fn append_gate_audit(log_root: &Path, line: &GateAuditLine) -> Result<(), String> {
+    std::fs::create_dir_all(log_root)
+        .map_err(|e| format!("cannot create {}: {}", log_root.display(), e))?;
+    let path = log_root.join("gate-audit.jsonl");
+    let json = serde_json::to_string(line).map_err(|e| format!("cannot encode audit line: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode_or_default(&path)
+        .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+    writeln!(file, "{}", json).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
 /// Unix seconds since the epoch, RFC3339-ish enough for a log line: this
 /// crate has no chrono dependency, and the ledger's consumers so far (§7.3's
 /// own `merge-feature` match, not built in this feature) key on `sha`/
@@ -182,6 +248,150 @@ mod tests {
         )
         .unwrap();
         let mode = std::fs::metadata(dir.join("runs.jsonl")).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{:o}", mode);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- `flowd-gate-authority` ----
+
+    #[test]
+    fn has_passing_run_finds_an_exact_match() {
+        let dir = scratch_dir("passing-run-match");
+        append(
+            &dir,
+            &RunLedgerLine {
+                ts: now_ts(),
+                run_id: "run-1".to_string(),
+                uid: 1000,
+                project: "ctl".to_string(),
+                sha: "6926e543".to_string(),
+                workflow_hash: "9f3c".to_string(),
+                step_id: "ci".to_string(),
+                exit_code: Some(0),
+                duration_ms: 1,
+                secrets: vec![],
+                network: false,
+            },
+        )
+        .unwrap();
+        assert!(has_passing_run(&dir, "ctl", "6926e543", "9f3c"));
+        assert!(!has_passing_run(&dir, "ctl", "deadbeef", "9f3c"));
+        assert!(!has_passing_run(&dir, "other-project", "6926e543", "9f3c"));
+        assert!(!has_passing_run(&dir, "ctl", "6926e543", "different-hash"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn has_passing_run_ignores_a_failing_run_with_the_same_sha() {
+        let dir = scratch_dir("passing-run-failed");
+        append(
+            &dir,
+            &RunLedgerLine {
+                ts: now_ts(),
+                run_id: "run-1".to_string(),
+                uid: 1000,
+                project: "ctl".to_string(),
+                sha: "6926e543".to_string(),
+                workflow_hash: "9f3c".to_string(),
+                step_id: "ci".to_string(),
+                exit_code: Some(1),
+                duration_ms: 1,
+                secrets: vec![],
+                network: false,
+            },
+        )
+        .unwrap();
+        assert!(!has_passing_run(&dir, "ctl", "6926e543", "9f3c"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn has_passing_run_is_false_with_no_ledger_at_all() {
+        let dir = scratch_dir("passing-run-missing");
+        assert!(!has_passing_run(&dir, "ctl", "6926e543", "9f3c"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gate_audit_append_writes_every_field() {
+        let dir = scratch_dir("gate-audit-fields");
+        append_gate_audit(
+            &dir,
+            &GateAuditLine {
+                ts: now_ts(),
+                uid: 1000,
+                pid: 48213,
+                command: "merge-feature".to_string(),
+                project: "ctl".to_string(),
+                feature_id: "flowd-gate-authority".to_string(),
+                outcome: "done".to_string(),
+                detail: "pushed arbiter/main 6926e54..c4927b5".to_string(),
+                policy_entry: Some(0),
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("gate-audit.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed["uid"], 1000);
+        assert_eq!(parsed["pid"], 48213);
+        assert_eq!(parsed["command"], "merge-feature");
+        assert_eq!(parsed["project"], "ctl");
+        assert_eq!(parsed["feature_id"], "flowd-gate-authority");
+        assert_eq!(parsed["outcome"], "done");
+        assert_eq!(parsed["policy_entry"], 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gate_audit_append_appends_a_refusal_with_no_policy_entry() {
+        let dir = scratch_dir("gate-audit-refusal");
+        append_gate_audit(
+            &dir,
+            &GateAuditLine {
+                ts: now_ts(),
+                uid: 1000,
+                pid: 1,
+                command: "merge-feature".to_string(),
+                project: "ctl".to_string(),
+                feature_id: "f1".to_string(),
+                outcome: "refused".to_string(),
+                detail: "no policy entry".to_string(),
+                policy_entry: None,
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("gate-audit.jsonl")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed["outcome"], "refused");
+        assert!(parsed.get("policy_entry").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_gate_audit_file_is_created_mode_0600() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch_dir("gate-audit-mode");
+        append_gate_audit(
+            &dir,
+            &GateAuditLine {
+                ts: now_ts(),
+                uid: 1000,
+                pid: 1,
+                command: "set-ci".to_string(),
+                project: "ctl".to_string(),
+                feature_id: "f1".to_string(),
+                outcome: "done".to_string(),
+                detail: String::new(),
+                policy_entry: Some(0),
+            },
+        )
+        .unwrap();
+        let mode = std::fs::metadata(dir.join("gate-audit.jsonl"))
+            .unwrap()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "{:o}", mode);
         std::fs::remove_dir_all(&dir).ok();
     }

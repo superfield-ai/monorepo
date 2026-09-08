@@ -181,9 +181,20 @@ fn caps_replan_commands_are_gated() {
     }
 }
 
+/// `flowd-gate-authority`: `check_capability` never grants the `gate`
+/// family, whatever `granted` holds — including `&[Capability::Gate]`
+/// itself, a value `parse_caps` can no longer even produce (`gate` is a
+/// retired, rejected token), but which this defeat-provable check still
+/// refuses if handed in directly. Gate authority comes only from flowd's own
+/// `/etc/flowd/policy.yaml` now; the real CLI dispatch path
+/// (`src/fragments/runtime.rs`'s `run`/`run_shell`) never calls this
+/// function for a gate-family command at all, routing to `crate::gate`'s
+/// flowd round trip instead — this test is about the function's own
+/// behaviour as a description of the boundary, not about how dispatch
+/// reaches it.
 #[test]
 
-fn caps_gate_commands_are_gated() {
+fn caps_gate_commands_are_never_granted_by_forgectl_caps() {
     let default = parse_caps(None).unwrap();
 
     let gate_cmds = vec![
@@ -230,19 +241,23 @@ fn caps_gate_commands_are_gated() {
             cmd
         );
 
+        // `&[Capability::Gate]` is not a value `parse_caps` can produce any
+        // more (see `caps_gate_token_is_retired_not_merely_unknown` below),
+        // but even handed in directly it must still refuse: nothing in
+        // `granted` can ever satisfy the gate family.
         assert!(
-            check_capability(cmd, &[Capability::Gate], None).is_ok(),
-            "{:?} should pass holding gate alone",
+            check_capability(cmd, &[Capability::Gate], None).is_err(),
+            "{:?} must refuse even when the caller holds Capability::Gate directly",
             cmd
         );
 
         assert!(
-            check_capability(cmd, ALL_CAPS, None).is_ok(),
-            "{:?} should pass with all caps",
+            check_capability(cmd, ALL_CAPS, None).is_err(),
+            "{:?} must refuse under FORGECTL_CAPS=all — 'all' no longer includes gate",
             cmd
         );
 
-        // Holding every OTHER family is not holding this one.
+        // Holding every other family is not holding this one either.
 
         for other in [Capability::Spec, Capability::Plan, Capability::Replan] {
             assert!(
@@ -252,7 +267,47 @@ fn caps_gate_commands_are_gated() {
                 other.as_str()
             );
         }
+
+        // The refusal for a gate-family command names flowd's own policy
+        // file, not the old `FORGECTL_CAPS=` etiquette (`daemon.md` section
+        // 10).
+        let msg = check_capability(cmd, ALL_CAPS, None).unwrap_err();
+        assert!(
+            msg.contains("/etc/flowd/policy.yaml"),
+            "{:?}'s refusal must name flowd's policy file: {}",
+            cmd,
+            msg
+        );
+        assert!(
+            !msg.contains("FORGECTL_CAPS="),
+            "{:?}'s refusal must not suggest granting via FORGECTL_CAPS=: {}",
+            cmd,
+            msg
+        );
     }
+}
+
+/// AC10/daemon.md section 10: `FORGECTL_CAPS=gate` is a retired, rejected
+/// token — exit 2, naming the change — not folded into the generic "unknown
+/// capability" list the way a typo like `re-plan` is. `all` no longer grants
+/// `gate` either.
+#[test]
+
+fn caps_gate_token_is_retired_not_merely_unknown() {
+    let err = parse_caps(Some("gate")).unwrap_err();
+
+    assert!(err.contains("no longer recognizes 'gate'"), "{}", err);
+
+    assert!(err.contains("flowd"), "{}", err);
+
+    assert!(parse_caps(Some("spec,gate")).is_err());
+
+    assert_eq!(parse_caps(Some("all")).unwrap(), ALL_CAPS.to_vec());
+
+    assert!(
+        !ALL_CAPS.contains(&Capability::Gate),
+        "FORGECTL_CAPS=all must never grant gate"
+    );
 }
 
 #[test]
@@ -555,7 +610,7 @@ fn no_capability_summary_names_a_command() {
         .map(|c| c.get_name().to_string())
         .collect();
 
-    for cap in ALL_CAPS {
+    for cap in EVERY_FAMILY {
         for word in cap.summary().split_whitespace() {
             let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
 

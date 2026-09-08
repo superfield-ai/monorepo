@@ -20,7 +20,6 @@
             // than true so a test that started reaching `merge_feature`
             // would fail loudly instead of silently passing on a grant
             // nothing here actually configured.
-            granted_gate: false,
         }
     }
 

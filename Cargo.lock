@@ -262,6 +262,7 @@ dependencies = [
  "forge-flowd",
  "forge-git",
  "forge-workflow",
+ "libc",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -520,7 +521,9 @@ dependencies = [
  "forge-ci",
  "forge-core",
  "forge-flow",
+ "forge-flowd",
  "forge-sandbox",
+ "libc",
  "serde",
  "serde_json",
 ]

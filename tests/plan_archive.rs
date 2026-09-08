@@ -83,18 +83,85 @@ fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
         .expect("the forgectl binary must be runnable")
 }
 
-/// [`forgectl`] with the `gate` capability granted, which `set-ci` and
-/// `import` require since `gate-sha-binding`. Kept separate for the same
-/// reason [`forgectl_replan`] is: every other command in this file keeps
-/// running under the default grant.
+/// The real uid this test process presents over `SO_PEERCRED` when it
+/// connects to flowd — `libc::getuid()`, not the on-disk owner of any
+/// path. Those coincide on an ordinary dev machine but diverge inside
+/// this repo's own containerized CI gate, which runs test code as root
+/// while the bind-mounted worktree keeps its original host-side owner.
+fn own_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
+/// grants `commands` to this test process's own uid, on a scratch socket —
+/// returns that socket's path.
+fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "forgectl-plan-archive-flowd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("flowd.sock");
+    let listener = forge_flowd::server::bind(&socket_path).unwrap();
+    let roots = forge_flowd::server::ServerRoots {
+        run_root: dir.join("run"),
+        cache_root: dir.join("cache"),
+        log_root: dir.join("log"),
+        default_proxy: None,
+    };
+    let gate_ctx = forge_flowd::gate::GateContext {
+        policy: vec![forge_flowd::policy::PolicyEntry {
+            uid: own_uid(),
+            project: "*".to_string(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            expires_at: None,
+            features: vec!["*".to_string()],
+        }],
+        push: None,
+        repos_root: dir.join("repos"),
+    };
+    let socket_path_for_serve = socket_path.clone();
+    std::thread::spawn(move || {
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            forge_flowd::server::NodeGrants::default,
+            move || gate_ctx.clone(),
+        );
+    });
+    socket_path
+}
+
+/// [`forgectl`], pointed at a real scratch flowd that grants `set-ci` and
+/// `import` to this process's own uid — the gate authority those commands
+/// need since `gate-sha-binding`, now entirely off `$FORGECTL_CAPS`
+/// (`flowd-gate-authority`). Kept separate for the same reason
+/// [`forgectl_replan`] is: every other command in this file keeps running
+/// under the default grant.
 fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
+    let socket = start_scratch_flowd_granting(&["set-ci", "import"]);
+    let xdg_config_home = beside(store).join("xdg-config-gate");
+    let config_dir = xdg_config_home.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket.display()),
+    )
+    .unwrap();
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
         .args(args)
-        .env("FORGECTL_CAPS", "gate")
+        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the forgectl binary must be runnable")

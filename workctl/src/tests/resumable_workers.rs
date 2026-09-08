@@ -239,7 +239,6 @@
             max_steps,
             timeout: 10,
             verbose: false,
-            granted_gate: false,
             stall_timeout_secs: 300,
         }
     }

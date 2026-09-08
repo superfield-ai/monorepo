@@ -41,7 +41,6 @@
                 cap_secs: 4,
                 max_attempts: 5,
             },
-            granted_gate: false,
             stall_timeout: Duration::from_secs(300),
             cooldown: Duration::from_secs(60),
         }
@@ -76,19 +75,6 @@
         // The cap holds past the named schedule too.
         assert_eq!(backoff.delay_for(6).as_secs(), 80);
         assert_eq!(backoff.delay_for(10).as_secs(), 80);
-    }
-
-    // --- `$FORGECTL_CAPS` parsing, as a pure function ---
-
-    #[test]
-    fn forgectl_caps_grants_gate_reads_the_same_grammar_forgectl_does() {
-        assert!(!forgectl_caps_grants_gate(None), "unset is the default grant: no gate");
-        assert!(!forgectl_caps_grants_gate(Some("")));
-        assert!(!forgectl_caps_grants_gate(Some("spec,plan")));
-        assert!(forgectl_caps_grants_gate(Some("gate")));
-        assert!(forgectl_caps_grants_gate(Some("spec, gate")));
-        assert!(forgectl_caps_grants_gate(Some("ALL")));
-        assert!(forgectl_caps_grants_gate(Some("spec,plan,replan,gate")));
     }
 
     // --- Test plan item 1: idle, then work appears, with no restart ---
@@ -331,9 +317,12 @@
         let mut events: Vec<ContinuousEvent> = Vec::new();
         let mut cfg = base_continuous_config("v");
         cfg.merge = true;
-        // The operator has not granted `gate` — the exact condition
-        // criterion 9 exists to make workctl refuse rather than paper over.
-        cfg.granted_gate = false;
+        // `base_continuous_config`'s stub forge (`true`) exits 0 without
+        // ever printing a "Merged ..." line, so `merge_feature`'s own
+        // two-check contract refuses this the same way a real `forgectl`
+        // refused by flowd would: exit-status success is not enough on its
+        // own (`flowd-gate-authority` — merge authority now lives entirely
+        // in flowd's policy, and workctl has no local grant left to check).
         // One no-progress attempt is enough to exclude "healthy" from
         // reselection — with two equally-eligible features and no group to
         // rank them by, `select_next` may keep favoring the same one for
@@ -372,8 +361,9 @@
             })
             .unwrap();
         assert!(
-            reason.contains("FORGECTL_CAPS"),
-            "the reason must name the fix: {}",
+            reason.contains("without reporting a merge"),
+            "the reason must come from merge_feature's own two-check contract, not a local \
+             capability pre-check that no longer exists: {}",
             reason
         );
         assert!(
@@ -479,7 +469,6 @@
         let mut events: Vec<ContinuousEvent> = Vec::new();
         let mut cfg = base_continuous_config("v");
         cfg.merge = true;
-        cfg.granted_gate = true; // this test is about timeouts, not capability grants
         cfg.forge = forge_that_hangs_merging_one_feature(&store, "stuck")
             .to_str()
             .unwrap()

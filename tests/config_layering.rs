@@ -80,12 +80,82 @@ fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
         .expect("the forgectl binary must be runnable")
 }
 
-/// [`forgectl`] with the `gate` capability granted, which `set-default-branch`
-/// requires since `gate-sha-binding`. A separate function rather than a
-/// parameter on `forgectl` so every other call in this file keeps running
-/// under the default grant, matching the `forgectl_replan` pattern in
-/// `tests/plan_archive.rs`.
+/// The real uid this test process presents over `SO_PEERCRED` when it
+/// connects to flowd — `libc::getuid()`, not the on-disk owner of any
+/// path. Those coincide on an ordinary dev machine but diverge inside
+/// this repo's own containerized CI gate, which runs test code as root
+/// while the bind-mounted worktree keeps its original host-side owner.
+fn own_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
+/// grants `commands` to this test process's own uid, on a scratch socket —
+/// returns that socket's path. `$FORGECTL_CAPS` can no longer grant `gate`
+/// at all, so a gate-family command under test needs a real flowd answering
+/// "yes" instead of an env var.
+fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "forgectl-config-layering-flowd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("flowd.sock");
+    let listener = forge_flowd::server::bind(&socket_path).unwrap();
+    let roots = forge_flowd::server::ServerRoots {
+        run_root: dir.join("run"),
+        cache_root: dir.join("cache"),
+        log_root: dir.join("log"),
+        default_proxy: None,
+    };
+    let gate_ctx = forge_flowd::gate::GateContext {
+        policy: vec![forge_flowd::policy::PolicyEntry {
+            uid: own_uid(),
+            project: "*".to_string(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            expires_at: None,
+            features: vec!["*".to_string()],
+        }],
+        push: None,
+        repos_root: dir.join("repos"),
+    };
+    let socket_path_for_serve = socket_path.clone();
+    std::thread::spawn(move || {
+        // `Duration::ZERO` disables `flowd-lazy-spawn`'s idle self-exit —
+        // this test double must keep serving for the whole test binary's
+        // lifetime.
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            forge_flowd::server::NodeGrants::default,
+            move || gate_ctx.clone(),
+        );
+    });
+    socket_path
+}
+
+/// [`forgectl`], pointed at a real scratch flowd (`start_scratch_flowd_granting`)
+/// that grants `set-default-branch` to this process's own uid — the gate
+/// authority `set-default-branch` needs since `gate-sha-binding`, now that
+/// `flowd-gate-authority` moved it entirely off `$FORGECTL_CAPS`. A separate
+/// function rather than a parameter on `forgectl` so every other call in
+/// this file keeps running under the default grant, matching the
+/// `forgectl_replan` pattern in `tests/plan_archive.rs`.
 fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
+    let socket = start_scratch_flowd_granting(&["set-default-branch"]);
+    let config_dir = home.join("config").join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket.display()),
+    )
+    .unwrap();
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
@@ -93,7 +163,7 @@ fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output
         .current_dir(dir)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("FORGECTL_CAPS", "gate")
+        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_CI_COMMAND")

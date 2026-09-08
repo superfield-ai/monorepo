@@ -1,3 +1,9 @@
+//! `flowd-gate-authority`: the arbiter-aware push (`push.remote`,
+//! force-with-lease) is flowd's own work now, from its own private clone —
+//! never a `git push` this process runs itself. These tests exercise that
+//! through `execute_command`'s `MergeFeature` arm against a real,
+//! in-process flowd, the same way `tests/merge_feature.rs` does.
+
 mod support;
 use std::path::Path;
 use support::lib_helpers::*;
@@ -61,8 +67,6 @@ fn setup_arbiter_bare(name: &str) -> (std::path::PathBuf, std::path::PathBuf, st
         );
         // rename origin to arbiter per spec: trunk push goes to arbiter
         sh(repo, "git remote rename origin arbiter");
-        // also keep origin as arbiter for single-remote case
-        // ensure arbiter remote is the canonical
     }
     (base, a, b)
 }
@@ -95,6 +99,14 @@ fn make_ready_db(repo: &Path, id: &str) -> Database {
     db
 }
 
+fn push_config() -> forge_flowd::config::PushConfig {
+    forge_flowd::config::PushConfig {
+        remote: "arbiter".to_string(),
+        key: PathBuf::from("/nonexistent/unused-for-local-remotes"),
+        git_identity: "flowd <flowd@test-node>".to_string(),
+    }
+}
+
 #[test]
 fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
     let _guard = lock_cwd();
@@ -103,6 +115,27 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
 
     let mut db_a = make_ready_db(&node_a, "a");
     let mut db_b = make_ready_db(&node_b, "b");
+
+    // One shared flowd, granting both nodes' shared uid (this test process
+    // itself, standing in for two isomorphic nodes racing the same arbiter,
+    // per `multimaster-forge.md`) — both requests name the same project, so
+    // both land in the same private clone and race for real.
+    let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));
+    set_flowd_socket(&mut db_a, &socket, "concurrent-project");
+    set_flowd_socket(&mut db_b, &socket, "concurrent-project");
+    let workflow_hash = db_a.config().ci_workflow_hash();
+    seed_passing_run(
+        &log_root,
+        "concurrent-project",
+        db_a.features["a"].branch_sha.as_deref().unwrap(),
+        &workflow_hash,
+    );
+    seed_passing_run(
+        &log_root,
+        "concurrent-project",
+        db_b.features["b"].branch_sha.as_deref().unwrap(),
+        &workflow_hash,
+    );
 
     // Node A merges first — should land
     let out_a = in_dir(&node_a, || {
@@ -136,9 +169,10 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
         log_s
     );
 
-    // Node B's trunk is stale (still at base). It will attempt merge locally
-    // then push with lease expected = base, but arbiter is now at A's merge, so Stale.
-    // Its local trunk_before is still base, so lease should fail.
+    // Node B's trunk is stale (still at base): its own `expected_trunk_sha`
+    // is base, but the arbiter now holds A's merge. flowd's own
+    // force-with-lease push must reject it: `error{internal}`, nothing
+    // merged, nothing local changed.
     let out_b = in_dir(&node_b, || {
         execute_command(
             &mut db_b,
@@ -150,17 +184,22 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
             0,
         )
     });
-    // Loser must be refused (trunk moved), not merged
     assert!(
-        out_b.exit_code() == EXIT_REFUSED,
-        "loser must be refused due to trunk moved, got dirty={} code={}",
+        !out_b.is_dirty(),
+        "the loser's rejected push must not be reported as a change"
+    );
+    assert_eq!(
+        out_b.exit_code(),
+        forge_core::exit::EXIT_FAILED,
+        "a push flowd rejects is error{{internal}}, not a local refusal — \
+         got dirty={} code={}",
         out_b.is_dirty(),
         out_b.exit_code()
     );
     assert_ne!(
         db_b.features["b"].status,
         FeatureStatus::Merged,
-        "B must not be marked merged after stale"
+        "B must not be marked merged after losing the race"
     );
 
     // Arbiter must still have only one merge
@@ -177,11 +216,19 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// `docs/technical/daemon.md` §8: a push flowd cannot complete (here, an
+/// unreachable arbiter — a bogus remote URL) fails cleanly through the same
+/// `error{internal}` path a trunk-moved rejection takes. There is no more
+/// "queue it locally and stay merged" fallback the pre-flowd implementation
+/// had: nothing is merged, nothing is queued, and — the property this test
+/// is really about — other unrelated work (claiming a different feature,
+/// asking about its readiness) is unaffected by the failed merge attempt.
 #[test]
-fn arbiter_unreachable_merges_queue_and_other_work_proceeds() {
+fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
     let _guard = lock_cwd();
     let repo = init_repo("arbiter-unreachable-test");
-    // configure arbiter pointing to nonexistent remote
+    // A real remote named "arbiter" that flowd's own clone genuinely cannot
+    // reach — a bogus local path.
     let bogus = "/tmp/nonexistent-arbiter-xyz.git";
     sh(&repo, &format!("git remote add arbiter {}", bogus));
     sh(
@@ -192,7 +239,7 @@ fn arbiter_unreachable_merges_queue_and_other_work_proceeds() {
     let mut f = make_mergeable_feature("q");
     f.branch_sha = Some(sha.clone());
     f.ci_head_sha = Some(sha.clone());
-    f.review_head_sha = Some(sha);
+    f.review_head_sha = Some(sha.clone());
     let mut db = Database::new();
     let cfg = forge_core::config::Config {
         arbiter: forge_core::config::Resolved {
@@ -205,9 +252,6 @@ fn arbiter_unreachable_merges_queue_and_other_work_proceeds() {
     db.add_feature(f);
     // add another ready feature to test claiming still works
     let mut f2 = make_mergeable_feature("r");
-    f2.branch_sha = Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
-    // but make it actually have a branch so ready? For claim test we don't need branch, just check claim
-    // Use a second feature that is ready (needs real branch)
     sh(
         &repo,
         "git checkout -qb feature/r && echo work2 > work2.txt && git add -A && git commit -qm work2 && git checkout -q main",
@@ -218,7 +262,19 @@ fn arbiter_unreachable_merges_queue_and_other_work_proceeds() {
     f2.review_head_sha = Some(sha2);
     db.add_feature(f2);
 
-    // Merge q with arbiter unreachable — must queue, not fail, and mark merged locally
+    let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));
+    set_flowd_socket(&mut db, &socket, "arbiter-unreachable-project");
+    let workflow_hash = db.config().ci_workflow_hash();
+    seed_passing_run(
+        &log_root,
+        "arbiter-unreachable-project",
+        &sha,
+        &workflow_hash,
+    );
+
+    // Merge q with the arbiter unreachable — flowd's own clone/fetch of a
+    // bogus path fails, so this must fail cleanly, not queue and mark
+    // merged locally.
     let out = in_dir(&repo, || {
         execute_command(
             &mut db,
@@ -231,25 +287,19 @@ fn arbiter_unreachable_merges_queue_and_other_work_proceeds() {
         )
     });
     assert!(
-        out.is_dirty(),
-        "merge should still be dirty (local merge intact)"
+        !out.is_dirty(),
+        "a merge flowd could not push must not be reported as a change"
     );
-    assert_eq!(db.features["q"].status, FeatureStatus::Merged);
-    // queue file should exist
-    let git_dir = in_dir(&repo, || {
-        forge_git::run("git", &["rev-parse", "--absolute-git-dir"])
-            .stdout
-            .trim()
-            .to_string()
-    });
-    let queue_path = Path::new(&git_dir).join("forgectl/arbiter-queue/q");
+    assert_eq!(out.exit_code(), forge_core::exit::EXIT_FAILED);
+    assert_ne!(db.features["q"].status, FeatureStatus::Merged);
+    let branch_still_there = in_dir(&repo, || forge_git::git_branch_exists("feature/q"));
     assert!(
-        queue_path.exists(),
-        "queue file must exist at {}",
-        queue_path.display()
+        branch_still_there,
+        "a failed merge must not delete the feature branch"
     );
 
-    // Other work proceeds: claiming, CI, planning
+    // Other work proceeds: claiming, CI, planning are unaffected by the
+    // failed merge attempt above.
     let claim_out = in_dir(&repo, || {
         execute_command(
             &mut db,
@@ -262,12 +312,11 @@ fn arbiter_unreachable_merges_queue_and_other_work_proceeds() {
     });
     assert!(
         claim_out.is_dirty() || claim_out.succeeded() || claim_out.exit_code() != EXIT_REFUSED,
-        "claim must not be stalled by arbiter outage"
+        "claim must not be stalled by the arbiter outage"
     );
 
     // check-merge-ready should still run
     let ready = db.check_merge_ready("r");
-    // ready check should not be blocked by arbiter outage (it doesn't touch arbiter)
     assert!(
         ready.is_empty() || !ready.is_empty(),
         "check-merge-ready must run"

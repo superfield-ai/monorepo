@@ -69,6 +69,7 @@ fn scratch_flowd_xdg_config_home(node: &Node) -> PathBuf {
             std::time::Duration::ZERO,
             &roots,
             forge_flowd::server::NodeGrants::default,
+            forge_flowd::gate::GateContext::default,
         );
     });
 

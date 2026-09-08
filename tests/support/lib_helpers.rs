@@ -507,3 +507,148 @@ pub fn every_gated_command() -> Vec<Commands> {
         },
     ]
 }
+
+// --- `flowd-gate-authority`: a real, in-process flowd for gate-family tests ---
+//
+// `execute_command`'s `MergeFeature` arm (and `send_gate` for the other four
+// gate-family commands) now talks to flowd over its real unix-socket
+// protocol — there is no local capability check left for these tests to
+// bypass. This section is the one place that mechanism lives for every test
+// in this crate's `tests/` directory that needs a gate-family command to
+// actually be granted.
+
+/// The real uid this test process presents over `SO_PEERCRED` when it
+/// connects to flowd — `libc::getuid()`, not the on-disk owner of any
+/// path. Those coincide on an ordinary dev machine but diverge inside
+/// this repo's own containerized CI gate, which runs test code as root
+/// while the bind-mounted worktree keeps its original host-side owner.
+pub fn own_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// A real, in-process flowd whose `policy.yaml` grants `commands` (project
+/// `"*"`, features `["*"]`) to this test process's own uid, and whose
+/// `push:` config is `push` (`None` means this node cannot perform a real
+/// `merge-feature` push at all — flowd refuses naming that, which is itself
+/// a scenario worth testing). Returns the socket path.
+pub fn start_scratch_flowd_granting(
+    commands: &[&str],
+    push: Option<forge_flowd::config::PushConfig>,
+) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "forgectl-lib-flowd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("flowd.sock");
+    let log_root = dir.join("log");
+    let listener = forge_flowd::server::bind(&socket_path).unwrap();
+    let roots = forge_flowd::server::ServerRoots {
+        run_root: dir.join("run"),
+        cache_root: dir.join("cache"),
+        log_root: log_root.clone(),
+        default_proxy: None,
+    };
+    let gate_ctx = forge_flowd::gate::GateContext {
+        policy: vec![forge_flowd::policy::PolicyEntry {
+            uid: own_uid(),
+            project: "*".to_string(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            expires_at: None,
+            features: vec!["*".to_string()],
+        }],
+        push,
+        repos_root: dir.join("repos"),
+    };
+    let socket_path_for_serve = socket_path.clone();
+    std::thread::spawn(move || {
+        forge_flowd::server::serve(
+            listener,
+            &socket_path_for_serve,
+            std::time::Duration::ZERO,
+            &roots,
+            forge_flowd::server::NodeGrants::default,
+            move || gate_ctx.clone(),
+        );
+    });
+    (socket_path, log_root)
+}
+
+/// A socket path nothing is listening on — for a test proving the
+/// "flowd unreachable" refusal specifically, with no server ever started.
+pub fn unreachable_flowd_socket() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "forgectl-lib-flowd-unreachable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+/// A scratch `XDG_CONFIG_HOME` whose `forgectl/config.yaml` points at
+/// `socket` — for a spawned `forgectl` subprocess (as opposed to
+/// [`set_flowd_socket`], for a `Database` this process holds directly).
+pub fn xdg_config_home_for(socket: &Path) -> PathBuf {
+    let xdg = std::env::temp_dir().join(format!(
+        "forgectl-lib-xdg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config_dir = xdg.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        format!("flowd:\n  socket: {}\n", socket.display()),
+    )
+    .unwrap();
+    xdg
+}
+
+/// Point `db`'s configuration at `socket`, and give it a stable `project`
+/// name (`gate_project_name`'s source, `<name>.plan`'s stem) — needed
+/// because `Database::new()`'s default `Config` has no `store_path` at all,
+/// which would otherwise make every gate request's `project` field empty.
+pub fn set_flowd_socket(db: &mut Database, socket: &Path, project: &str) {
+    let mut config = db.config().clone();
+    config.flowd_socket = forge_core::config::Resolved {
+        value: socket.to_path_buf(),
+        layer: forge_core::config::Layer::Global,
+    };
+    config.store_path = Some(PathBuf::from(format!("{project}.plan")));
+    db.set_config(config);
+}
+
+/// Append one passing run-ledger line to `log_root`'s `runs.jsonl` —
+/// `merge-feature`'s own precondition (`docs/technical/daemon.md` §7.1):
+/// flowd requires a run-ledger match for `(project, head_sha,
+/// workflow_hash)` before it will perform a real push. Tests that exercise
+/// `merge-feature`'s push path (not `--no-push`, which needs no ledger line)
+/// call this to simulate "CI already ran under flowd and passed."
+pub fn seed_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash: &str) {
+    forge_flowd::ledger::append(
+        log_root,
+        &forge_flowd::ledger::RunLedgerLine {
+            ts: forge_flowd::ledger::now_ts(),
+            run_id: format!("test-run-{}", std::process::id()),
+            uid: own_uid(),
+            project: project.to_string(),
+            sha: sha.to_string(),
+            workflow_hash: workflow_hash.to_string(),
+            step_id: "ci".to_string(),
+            exit_code: Some(0),
+            duration_ms: 1,
+            secrets: vec![],
+            network: false,
+        },
+    )
+    .unwrap();
+}

@@ -78,6 +78,7 @@
                 std::time::Duration::ZERO,
                 &roots,
                 move || node_grants.clone(),
+                forge_flowd::gate::GateContext::default,
             );
         });
         socket_path
