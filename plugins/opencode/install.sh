@@ -5,15 +5,16 @@
 #   - commands/forgectl-<name>.md       symlinks to plugins/common/commands/<name>.md
 #   - plugins/forgectl-trunk-check.ts   copy (not symlink) of the session.idle
 #                                       hook plugin, with the repo root baked in
-#   - agent/forgectl-demo-loop.md       copy (not symlink) of the demo-loop
-#                                       agent definition
 #
 # opencode reads files from disk with no version-keyed cache, so symlinks to
 # the repo are live. The hook plugin is copied because it embeds the repo
 # root: a symlink would keep resolving the repo tree's neighbors, which is the
-# relocation the baked-in path exists to survive. The agent definition is
-# copied too, for the same reason the hook is: the config dir's agents should
-# be real files, not pointers into a repo tree that may move or vanish.
+# relocation the baked-in path exists to survive.
+#
+# opencode carries no loop-driving agent definition — that surface
+# (`forgectl-demo-loop.md`, the opencode entry point for the retired
+# `plugin-loop-stopgap`) was deleted by `stopgap-retirement`; unattended,
+# continuous work runs through `workctl run` now, not a vendor-side agent.
 #
 # Refuses (exit 2) to clobber anything it did not create, mirroring
 # install-vendor-adapter.sh: an existing symlink pointing elsewhere, or a real
@@ -47,6 +48,9 @@ link_path() {
 
 for command in "$repo_root"/plugins/common/commands/*.md; do
   name="$(basename "$command")"
+  # demo-loop.md is a Claude/Codex-only surface — opencode carries no
+  # loop-driving command of its own; see the note above.
+  [[ "$name" == "demo-loop.md" ]] && continue
   link_path "$command" "$config/commands/forgectl-$name"
 done
 
@@ -58,13 +62,4 @@ if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
 fi
 sed "s#__REPO_ROOT__#${repo_root}#" \
   "$repo_root/plugins/opencode/forgectl-trunk-check.ts" > "$target"
-printf 'installed: %s\n' "$target"
-
-mkdir -p "$config/agent"
-target="$config/agent/forgectl-demo-loop.md"
-if [[ -e "$target" ]] && [[ ! -L "$target" ]]; then
-  printf 'refusing to replace existing path: %s\n' "$target" >&2
-  exit 2
-fi
-cp "$repo_root/plugins/opencode/forgectl-demo-loop.md" "$target"
 printf 'installed: %s\n' "$target"

@@ -1,1 +1,0 @@
-../../plugins/common/commands/demo-loop.md
