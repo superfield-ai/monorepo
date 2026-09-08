@@ -16,9 +16,18 @@ fn flowd_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_flowd"))
 }
 
+/// The real uid this test process itself will present over `SO_PEERCRED`
+/// when it connects to flowd as a gate-request client — `libc::getuid()`,
+/// not the on-disk owner of any path. Those two coincide on an ordinary
+/// dev machine (a process typically runs as the uid that owns its own
+/// checkout) but diverge inside this repo's own containerized CI sandbox,
+/// which runs test code as root while the bind-mounted worktree keeps its
+/// original host-side owner — using the directory's owner here granted a
+/// uid the real gate request could never actually arrive as, which is
+/// exactly the mismatch this feature's own `--user`-vs-`SO_PEERCRED`
+/// finding (see the PR) warns can happen for a spawned container too.
 fn own_uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(".").unwrap().uid()
+    unsafe { libc::getuid() }
 }
 
 struct ScratchInstall {
