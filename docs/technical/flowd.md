@@ -1,9 +1,17 @@
 # flowd: sealed capability and secret resolution for step execution
 
-**Status: adopted as a daemon, 2026-09-03. The definitive specification is
-[`daemon.md`](daemon.md); this document is the design rationale.** See
-[Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon) for
-what changed and why.
+**Status: shipped, 2026-09-08.** All seven phased-migration features this
+document and `daemon.md` describe — `flowd-bound-scaffold`,
+`flowd-switch-run-executor`, `flowd-secrets`, `flowd-network-egress` (plus
+`flowd-network-egress-self-provisioned`), `flowd-ci-workflow-executor` and
+`flowd-gate-authority` — are merged to trunk; `flowd-adoption` is the
+coordination feature that tracked them to closure and did this doc-currency
+pass. The definitive specification is [`daemon.md`](daemon.md); this document
+is the design rationale, and the [Open questions and
+risks](#open-questions-and-risks) section below has been checked item by
+item against the shipped code (see the annotation at the top of that
+section). See [Revision: flowd is a daemon](#revision-2026-09-03-flowd-is-a-daemon)
+for what changed and why the module shape was abandoned in the first place.
 Companions: [`statemachine-dsl-unification.md`](statemachine-dsl-unification.md)
 (what drives a step), [`multimaster-forge.md`](multimaster-forge.md) (where
 state lives), and [`capability-grants.md`](capability-grants.md) (the CLI
@@ -157,6 +165,14 @@ is the previous binary. There is no migration of state — flowd holds no
 durable state beyond its config and its append-only audit log.
 
 ### Still open
+
+*This section was written 2026-09-03, before implementation. As of
+2026-09-08, with all seven phased-migration features shipped, the
+[Open questions and risks](#open-questions-and-risks) section below has been
+re-checked against the actual code — several items there are now resolved or
+narrowed, not merely "still open with two changes" as this paragraph
+originally said. Read this paragraph as the day-one prediction and the
+annotations below each bullet as what actually happened.*
 
 Everything in [Open questions and risks](#open-questions-and-risks) below
 remains open under the daemon, with two changes. The `docker inspect`
@@ -883,7 +899,19 @@ a later one landing to be correct on its own.
 ## Open questions and risks
 
 Carried forward honestly rather than papered over — some are mitigated
-above, none are fully closed:
+above, none are fully closed as of this proposal's original writing.
+
+**`flowd-adoption` audit, 2026-09-08.** Each bullet below carries a
+`**2026-09-08:**` annotation checking it against the code actually shipped
+by the seven merged features, not against what a feature's name suggests it
+might have done. One (the tmpfs mount review) is resolved with a cited
+fix; one (the proxy's own access log) is resolved for the now-default
+self-provisioned code path and still open for an explicit bring-your-own
+override; the remaining eight are genuinely still open — no shipped feature
+closes them, and this audit does not pretend otherwise. `daemon.md` §13 carries its
+own, overlapping "Open questions" list (written after the daemon design
+settled) — where the two disagree or one names something the other doesn't,
+that is noted inline.
 
 - **No forward-compat story for new committed-YAML fields.** `secrets:`
   (and, in principle, any future field on `FlowStep`/`CiStep`) breaks
@@ -896,6 +924,14 @@ above, none are fully closed:
   mechanism, if built, is fleet-wide infrastructure (closer to
   `forge-protocol-version`) and belongs in its own proposal, not bolted
   onto this one as a side effect of adding one field.
+  **2026-09-08: still open.** `daemon.md` §11 lists this explicitly as out of
+  scope ("A schema/format-version mechanism for `secrets:` on committed
+  YAML... the rollout rule stands"); no shipped feature adds one. The
+  runbook-only mitigation did ship (`daemon.md` §5.1's "Upgrade note —
+  every node must upgrade past `flowd-secrets`..."), and `worker.rs`'s fold
+  does skip a bad record rather than abort (`crates/core/src/ci_queue.rs`
+  `candidates_with_diagnostics`, `crates/ci/src/worker.rs` `run_once`) — but
+  that is the mitigation this bullet already named, not a resolution of it.
 - **No fleet-wide grant visibility or revoke-everywhere.** Grants are
   correctly node-local (never synced), but that means "does anyone on the
   fleet grant capability/secret X" has no answer today short of SSHing into
@@ -906,6 +942,11 @@ above, none are fully closed:
   not implemented). Revocation has the same gap in the other direction: an
   operator responding to a compromised secret has to know and hand-edit
   every node that might hold the grant.
+  **2026-09-08: still open.** `daemon.md` §11 lists "Any cross-node
+  behaviour: grant registry, remote grant query, revoke-everywhere, peer
+  discovery" as explicitly out of scope; none of the seven shipped features
+  touch it. `forgectl node show --grants` (the "cheap first step" this
+  bullet names) was not built either.
 - **tmpfs mount review is not exhaustive.** The design moves secret values
   out of `docker inspect`'s `Config.Env`, but the `Mounts` entry itself
   (destination path, tmpfs type) is still visible to `docker inspect`;
@@ -913,16 +954,53 @@ above, none are fully closed:
   its name, but this proposal has not had an independent security pass
   confirming that end-to-end, and one is required before this ships, not
   assumed from the design description.
+  **2026-09-08: resolved.** `flowd-secrets` made the independent security
+  pass a merge gate (its own acceptance criterion 9, "not a note to carry")
+  and recorded its findings in the feature's checklist evidence
+  (`forgectl show-feature flowd-secrets`). It confirmed the mount *path*
+  never encodes a value — `crates/flowd/src/secrets.rs::write_secret_dir`
+  names each file only `dir.join(&secret.name)` — and it found and fixed two
+  real gaps before merge: the per-run directory was `0700`-flowd-owned,
+  which would make a granted secret unreadable by the confined container in
+  a genuine separate-uid install (fixed to `0711` while mounted, each file
+  staying `0400` chowned to the caller only — `crates/flowd/src/server.rs`
+  around the `write_secret_dir` call); and `write_secret_dir`'s chown needs
+  `CAP_CHOWN`, which `flowd.service` did not grant (fixed:
+  `AmbientCapabilities=CAP_CHOWN`/`CapabilityBoundingSet=CAP_CHOWN` added,
+  documented in `daemon.md` §5.1's "Operator note"). One narrower finding
+  from that same review was documented, not code-fixed, and stays open: the
+  confined container's `--user` is derived from the worktree's owner
+  (`forge_sandbox::docker_argv`'s `owner_of(workdir)`), not directly from the
+  `SO_PEERCRED` uid `write_secret_dir` chowns to — nothing asserts the two
+  agree, so a caller whose worktree isn't self-owned would silently get a
+  container that cannot read its own granted secret (fail-closed, not a
+  leak, but unverified by any test). `daemon.md` §13 also separately still
+  lists "The independent security pass on §6.4" as required "before
+  `flowd-secrets` ships" — read that as the day-one gate that was met, not a
+  sign the gap remains.
 - **`worker.rs`'s slot-peek race stays open.** A local capacity peek before
   `ci_exec`'s own real acquire leaves a window where a slot fills between
   the two; the shelved docker-label/`docker ps` reconciliation idea (from
   the daemon alternative) is the likely fix, deliberately not part of this
   proposal.
+  **2026-09-08: still open.** No shipped feature touches `worker.rs`'s
+  capacity peek. flowd's own startup reconciliation
+  (`crates/flowd/src/reconcile.rs`, `docker ps --filter label=flowd.run`)
+  is a real, shipped instance of the same *kind* of mechanism this bullet
+  names as "the likely fix" — but it runs once, at flowd startup, to clean
+  up after a crash, not on every claim to close this race. Not the same
+  fix; noted so a future reader doesn't mistake one for the other.
 - **Post-claim refusal has no terminal, operator-visible state.** This
   proposal's claim-outcome contract (release, don't record, log locally)
   avoids stranding a claim, but a step nobody's fleet grants anything for
   will thrash silently around every node forever with nothing surfacing
   that fact to an operator short of reading logs on every node.
+  **2026-09-08: still open.** flowd's run ledger (`daemon.md` §7.3,
+  `/var/log/flowd/runs.jsonl`) records completed runs for `merge-feature`'s
+  own gate check, and the gate audit log records gate requests — neither is
+  a record of a *claimed-then-refused-for-lack-of-grant* run step, which is
+  what this bullet is about. `worker.rs`'s claim-outcome contract (release,
+  don't record, log locally) is unchanged.
 - **Orphaned containers on a mid-step crash.** If `ci_exec` crashes after
   the tmpfs mount is populated and the container started, but before
   teardown, the mount lives as long as the container does — bounded by the
@@ -930,10 +1008,32 @@ above, none are fully closed:
   best-effort way the worktree/slot cleanup already is. Accepted as
   consistent with existing behavior elsewhere in `ci_exec`, not newly
   introduced by this proposal, but worth naming.
+  **2026-09-08: narrowed, not closed.** The daemon shape moved "which
+  process can crash mid-run" from `ci_exec` to flowd itself, and flowd does
+  have a real, tested fix for *that* crash: `crates/flowd/src/reconcile.rs`,
+  called from `main.rs` before the socket ever accepts a connection, removes
+  every `flowd.run`-labeled container and empties `run_root` on the next
+  start (`daemon.md` §8). The residual window this bullet named — between
+  the crash and the next start — still exists exactly as described, now
+  scoped to flowd's own crash rather than `ci_exec`'s. A different, newly
+  named gap surfaced by `flowd-secrets`'s own security review (see the
+  independent-security-pass bullet above) is *not* covered by this
+  mechanism at all: a **client** disconnecting mid-run, with flowd itself
+  staying up, does not kill the container or write an `aborted: true`
+  ledger line — nothing in `crates/flowd/src/server.rs` reacts to that case
+  today, despite `daemon.md` §8 naming the behavior. Carried forward as its
+  own open item, not merged into this one.
 - **`ci.workflow`'s sequential-single-slot restriction is explicitly
   interim.** Whether it's acceptable as a long-term shape or needs
   scheduled (`needs:`) mode before real adoption is an open call, deferred
   to phase 3 landing.
+  **2026-09-08: still open, and shipped exactly as interim.**
+  `flowd-ci-workflow-executor` built `crates/ci/src/workflow.rs` to walk
+  `ci.workflow` sequentially inside one slot, by design — its own module doc
+  comment states the restriction is deliberate, not an oversight, "pending
+  scheduled (`needs:`) mode... which is not built." Phase 3 of
+  `statemachine-dsl-unification.md` has not landed, so this call is exactly
+  as open as it was at proposal stage.
 - **Granting `network` and a secret to the same step still has no added
   friction, though the egress work above narrows the blast radius.**
   `resolve_bound`'s combined-set check is per single request; nothing here
@@ -948,6 +1048,11 @@ above, none are fully closed:
   to `github.com`, say — and reach whatever is watching that side of a
   legitimate service). Left as an accepted, reduced risk at proposal stage —
   revisit if it's ever exploited or an operator asks for the friction.
+  **2026-09-08: still open.** `crates/flowd/src/server.rs`'s
+  `resolve_run_step` runs capability, secret and network resolution as one
+  combined set (per `flowd-secrets`'s own criterion 3), but nothing flags,
+  logs, or adds friction to the specific combination of a granted secret
+  plus a granted `network` on the same step. No shipped feature adds this.
 - **The proxy's own access log is a new place a secret can leak, and this
   proposal does not scrub it.** The output-scrubbing step in
   [Secrets](#secrets-not-the-same-shape-as-capabilities) only reaches
@@ -962,6 +1067,20 @@ above, none are fully closed:
   document can honestly offer is operational (recommend query-string-free
   auth for anything a granted step talks to, keep the proxy on SNI-peek
   rather than termination), not a code fix.
+  **2026-09-08: resolved for the shipped default path; still open for an
+  explicit bring-your-own proxy.** `flowd-network-egress-self-provisioned`
+  made flowd's own proxy the default (`network_grants[].proxy` now optional;
+  omitted means flowd's own proxy). That proxy's logging is genuinely
+  scoped by construction, not by discipline at each call site:
+  `crates/flowd/src/proxy.rs`'s `log_decision` is documented as "the *only*
+  place in this module that writes a log line," and it is called with
+  nothing but a bare hostname and an allow/deny verdict — never a path or
+  query string, for either the HTTPS (SNI-peek) or plain-HTTP path, since
+  the function signature itself has no parameter to carry one. For an
+  operator's own explicit `network_grants[].proxy` override, this proposal's
+  original finding stands unchanged: that proxy's access log is entirely the
+  operator's own infrastructure, outside anything flowd controls or scrubs.
+  `daemon.md` §13 draws the same split.
 - **True per-step destination scoping, not just per-step network *access*,
   needs container-identity plumbing this proposal does not build.** A
   `NetworkGrant`'s `allow` list is enforced by whichever `proxy` address it
@@ -979,6 +1098,13 @@ above, none are fully closed:
   listener) but worth naming as the wall this design hits if an operator
   wants many fine-grained, dynamically-different per-step policies sharing
   one proxy process.
+  **2026-09-08: still open — restated, not solved, by the shipped
+  self-provisioned proxy.** flowd's own proxy (`flowd-network-egress-self-provisioned`)
+  is one proxy process per node, not one per `NetworkGrant` policy; `daemon.md`
+  §13 says so explicitly ("Still true for flowd's own self-provisioned
+  proxy: it is one proxy per node, not one per step, unless a future
+  revision gives each distinct `NetworkGrant` policy its own proxy
+  instance"). No container-identity plumbing was built.
 
 ## Non-goals
 
