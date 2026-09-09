@@ -245,7 +245,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         );
     }
     forge_sandbox::refuse_without_docker()?;
-    let resolved_image = forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref())?;
+    let resolved_image = forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
     let sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),

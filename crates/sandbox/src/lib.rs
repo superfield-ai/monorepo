@@ -323,8 +323,8 @@ pub const DOCKERFILE_PREFIX: &str = "dockerfile:";
 /// that already exists under that tag, which is cheap — and an edited one
 /// gets a new tag instead of a stale image continuing to answer under the
 /// old name. `docker build`'s own layer cache still applies underneath.
-pub fn resolve_image(image: &str) -> Result<String, String> {
-    resolve_image_in(image, None)
+pub fn resolve_image(image: &str, docker_args: &[String]) -> Result<String, String> {
+    resolve_image_in(image, None, docker_args)
 }
 
 /// Same as [`resolve_image`], but a `dockerfile:<path>` spec is read and
@@ -335,7 +335,7 @@ pub fn resolve_image(image: &str) -> Result<String, String> {
 /// sees always come from the same place. `dir: None` is byte-for-byte the
 /// old [`resolve_image`] behaviour (paths resolved against the caller's
 /// CWD), which is what every caller that never runs elsewhere still wants.
-pub fn resolve_image_in(image: &str, dir: Option<&str>) -> Result<String, String> {
+pub fn resolve_image_in(image: &str, dir: Option<&str>, docker_args: &[String]) -> Result<String, String> {
     let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
         return Ok(image.to_string());
     };
@@ -365,8 +365,21 @@ pub fn resolve_image_in(image: &str, dir: Option<&str>) -> Result<String, String
     let bytes = std::fs::read(&read_path)
         .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
     let tag = format!("forge-sandbox/{:016x}", fnv1a(&bytes));
+    
+    let mut args = vec!["build".to_string(), "-f".to_string(), build_path.clone(), "-t".to_string(), tag.clone()];
+    for arg in docker_args {
+        if let Some(proxy_val) = arg.strip_prefix("HTTP_PROXY=") {
+            args.push("--build-arg".to_string());
+            args.push(format!("HTTP_PROXY={}", proxy_val));
+        } else if let Some(proxy_val) = arg.strip_prefix("HTTPS_PROXY=") {
+            args.push("--build-arg".to_string());
+            args.push(format!("HTTPS_PROXY={}", proxy_val));
+        }
+    }
+    args.push(build_context.clone());
+
     let status = Command::new("docker")
-        .args(["build", "-f", &build_path, "-t", &tag, &build_context])
+        .args(args)
         .status()
         .map_err(|e| format!("cannot run docker build: {}", e))?;
     if !status.success() {
@@ -437,7 +450,7 @@ fn docker_argv_with_lifecycle(
     if config.image.is_empty() {
         return Err("no sandbox image configured".to_string());
     }
-    let image = resolve_image(&config.image)?;
+    let image = resolve_image(&config.image, &config.docker_args)?;
     let workdir_str = workdir.display().to_string();
 
     let mut argv: Vec<String> = vec!["docker".into(), "run".into()];
