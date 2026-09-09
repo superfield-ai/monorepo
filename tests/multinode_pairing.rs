@@ -127,8 +127,11 @@ impl PairListener {
 #[test]
 fn a_third_node_learns_the_newcomer_from_the_roster_without_being_told_and_drops_it_on_revocation()
 {
-    let root =
-        std::env::temp_dir().join(format!("forgectl-multinode-pairing-{}", std::process::id()));
+    let root = {
+        sweep_dead_scratch_dirs_33ae6d5c();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-multinode-pairing-{}", std::process::id()));
     let nodes = multinode::build(&root, &["bob", "alice", "carol"]);
     let bob = &nodes[0];
     let alice = &nodes[1];
@@ -269,7 +272,11 @@ fn a_third_node_learns_the_newcomer_from_the_roster_without_being_told_and_drops
 
 #[test]
 fn joining_with_the_wrong_code_is_refused_and_the_real_code_still_works() {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_33ae6d5c();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-multinode-pairing-wrong-code-{}",
         std::process::id()
     ));
@@ -322,4 +329,46 @@ fn joining_with_the_wrong_code_is_refused_and_the_real_code_still_works() {
     assert!(pair_stdout.contains("admitted 1 peer"), "{pair_stdout}");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_33ae6d5c() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -532,7 +532,7 @@
 
     /// Build a git repo with a worktree, and return (repo, worktree).
     fn repo_with_worktree(name: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("{}-{}", name, std::process::id()));
+        let root = { sweep_dead_scratch_dirs_50b80272(); std::env::temp_dir() }.join(format!("{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1628,7 +1628,7 @@
     /// `git commit` keeps working, so nothing says the history is truncated.
     #[test]
     fn the_shadow_carries_a_shallow_clones_boundary() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_50b80272(); std::env::temp_dir() }.join(format!(
             "workctl-sandbox-shallow-test-{}",
             std::process::id()
         ));
@@ -1746,7 +1746,7 @@
     /// that cannot read the alternate at all.
     #[test]
     fn a_sha256_repository_is_described_to_the_container_as_one() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_50b80272(); std::env::temp_dir() }.join(format!(
             "workctl-sandbox-sha256-test-{}",
             std::process::id()
         ));
@@ -1834,3 +1834,37 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_50b80272() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

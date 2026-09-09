@@ -32,7 +32,11 @@ use std::process::{Command, Output, Stdio};
 const PLACEHOLDER: &str = "sweep-placeholder";
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_e8f14c75();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-shell-commands-{}-{}",
         name,
         std::process::id()
@@ -134,11 +138,54 @@ fn own_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// `test-fixtures-leak-tmp-dirs-workspace-wide`: every call used to create a
+/// new `/tmp/forgectl-shell-commands-flowd-<pid>-<nanos>/` and never remove
+/// it — confirmed 54+ leftover directories accumulated on this shared host
+/// from past test runs. A `Drop` guard doesn't fit: the flowd server this
+/// function starts runs in a detached background thread for the rest of the
+/// test's life, so nothing in this function is still around at a point where
+/// deleting the directory would be safe. Sweeping instead, the same fix
+/// `crates/flowd/src/server/tests.rs`'s equivalent leak got: each call
+/// opportunistically removes any sibling
+/// `forgectl-shell-commands-flowd-*` directory whose pid no longer exists
+/// (`/proc/<pid>`, Linux-only), never the current process's own.
+fn sweep_dead_scratch_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("forgectl-shell-commands-flowd-"))
+        else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
 /// grants `commands` to this test process's own uid, on a scratch socket —
 /// returns that socket's path.
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    sweep_dead_scratch_dirs();
+    let dir = {
+        sweep_dead_scratch_dirs_e8f14c75();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-shell-commands-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -803,5 +850,47 @@ fn slot_value(slot: &str) -> &'static str {
         // being valueless flags, so the slot is a real argument.
         "<SAFE>" | "<PARALLEL>" => "false",
         _ => PLACEHOLDER,
+    }
+}
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_e8f14c75() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }

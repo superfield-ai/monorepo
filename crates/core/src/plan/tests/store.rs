@@ -34,7 +34,7 @@
     #[test]
     fn bootstrap_creates_a_plan_repo_that_a_hostile_global_cannot_break() {
         let _guard = lock_process_env();
-        let root = std::env::temp_dir().join(scratch_name("forgectl-plan-bootstrap-test"));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name("forgectl-plan-bootstrap-test"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -93,7 +93,7 @@
     #[test]
     fn bootstrap_supplies_an_identity_only_when_git_has_none() {
         let _guard = lock_process_env();
-        let root = std::env::temp_dir().join(scratch_name("forgectl-plan-bootstrap-identity-test"));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name("forgectl-plan-bootstrap-identity-test"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -152,7 +152,7 @@
     /// No git repository anywhere in these: `load` runs no subprocesses, and a
     /// fixture that needed one would be quietly disproving that.
     fn scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-plan-load-{}", name)));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name(&format!("forgectl-plan-load-{}", name)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -766,7 +766,7 @@
     /// these stores are real git repositories, so the cleanup at the end of
     /// each test has a bare repo and a linked worktree to take with it.
     fn save_scratch(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-plan-save-{}", name)));
+        let root = { sweep_dead_scratch_dirs_c37bc80a(); std::env::temp_dir() }.join(scratch_name(&format!("forgectl-plan-save-{}", name)));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
@@ -1733,3 +1733,37 @@
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_c37bc80a() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

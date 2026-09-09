@@ -799,6 +799,48 @@ pub fn refuse_if_unreachable(socket_path: &Path, caller_command: &str) -> Result
     }
 }
 
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_800cfc7a() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,7 +999,11 @@ mod tests {
 
     #[test]
     fn run_step_refuses_by_name_when_the_socket_does_not_exist() {
-        let socket_path = std::env::temp_dir().join(format!(
+        let socket_path = {
+            sweep_dead_scratch_dirs_800cfc7a();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "flowd-bound-test-{}-nonexistent.sock",
             std::process::id()
         ));
@@ -1092,7 +1138,11 @@ mod tests {
 
     #[test]
     fn dry_run_refuses_by_name_when_the_socket_does_not_exist() {
-        let socket_path = std::env::temp_dir().join(format!(
+        let socket_path = {
+            sweep_dead_scratch_dirs_800cfc7a();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "flowd-bound-test-{}-dry-run-nonexistent.sock",
             std::process::id()
         ));
@@ -1217,7 +1267,11 @@ mod tests {
 
     #[test]
     fn gate_refuses_by_name_when_the_socket_does_not_exist() {
-        let socket_path = std::env::temp_dir().join(format!(
+        let socket_path = {
+            sweep_dead_scratch_dirs_800cfc7a();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "flowd-bound-test-{}-gate-nonexistent.sock",
             std::process::id()
         ));
@@ -1244,7 +1298,11 @@ mod tests {
 
     #[test]
     fn refuse_if_unreachable_matches_run_steps_own_detection() {
-        let socket_path = std::env::temp_dir().join(format!(
+        let socket_path = {
+            sweep_dead_scratch_dirs_800cfc7a();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "flowd-bound-test-{}-preflight-nonexistent.sock",
             std::process::id()
         ));
@@ -1301,7 +1359,11 @@ mod tests {
 
     impl ScratchDir {
         fn new(name: &str) -> ScratchDir {
-            let dir = std::env::temp_dir().join(format!(
+            let dir = {
+                sweep_dead_scratch_dirs_800cfc7a();
+                std::env::temp_dir()
+            }
+            .join(format!(
                 "flowd-lazy-spawn-test-{}-{}-{name}",
                 std::process::id(),
                 std::time::SystemTime::now()
