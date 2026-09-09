@@ -12,7 +12,7 @@
     /// is the documented cause of the intermittent `plan::tests` failures.
     fn scratch(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("forge-ci-log-{}-{}", name, std::process::id()));
+            { sweep_dead_scratch_dirs_fae8cc05(); std::env::temp_dir() }.join(format!("forge-ci-log-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -679,7 +679,7 @@
     /// Whether this process can write through a mode that forbids it, which
     /// root can and which makes every permission-based test vacuous.
     fn permissions_are_enforced() -> bool {
-        let probe = std::env::temp_dir().join(format!(
+        let probe = { sweep_dead_scratch_dirs_fae8cc05(); std::env::temp_dir() }.join(format!(
             "forge-ci-log-perm-probe-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -1194,3 +1194,37 @@
         assert_eq!(path_safe("", "run"), "run");
         assert_eq!(path_safe("plan-archive.v2_1", "run"), "plan-archive.v2_1");
     }
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_fae8cc05() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}

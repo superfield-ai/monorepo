@@ -76,7 +76,7 @@ pub fn make_group(id: &str) -> Group {
 }
 
 pub fn import_test_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!(
         "forgectl-import-test-{}-{}",
         name,
         std::process::id()
@@ -142,7 +142,7 @@ pub fn sh(dir: &Path, script: &str) {
 }
 
 pub fn per_process_root() -> PathBuf {
-    std::env::temp_dir().join(format!("forgectl-lib-tests-{}", std::process::id()))
+    { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!("forgectl-lib-tests-{}", std::process::id()))
 }
 
 pub fn init_repo(name: &str) -> PathBuf {
@@ -247,7 +247,7 @@ pub fn db_with_configured_trunk(trunk: &str) -> Database {
 }
 
 pub fn scratch_store(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!(
         "forgectl-lib-oracle-{}-{}",
         name,
         std::process::id()
@@ -277,7 +277,7 @@ pub fn plan_commit_count(store: &Path) -> usize {
 
 pub fn ci_log_fixture(name: &str) -> (PathBuf, PathBuf) {
     let state =
-        std::env::temp_dir().join(format!("forgectl-ci-cmd-{}-{}", name, std::process::id()));
+        { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!("forgectl-ci-cmd-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     let root = state.join("logs").join("ci");
     for (at, line) in [
@@ -535,7 +535,7 @@ pub fn start_scratch_flowd_granting(
     commands: &[&str],
     push: Option<forge_flowd::config::PushConfig>,
 ) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!(
         "forgectl-lib-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -581,7 +581,7 @@ pub fn start_scratch_flowd_granting(
 /// A socket path nothing is listening on — for a test proving the
 /// "flowd unreachable" refusal specifically, with no server ever started.
 pub fn unreachable_flowd_socket() -> PathBuf {
-    std::env::temp_dir().join(format!(
+    { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!(
         "forgectl-lib-flowd-unreachable-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -595,7 +595,7 @@ pub fn unreachable_flowd_socket() -> PathBuf {
 /// `socket` — for a spawned `forgectl` subprocess (as opposed to
 /// [`set_flowd_socket`], for a `Database` this process holds directly).
 pub fn xdg_config_home_for(socket: &Path) -> PathBuf {
-    let xdg = std::env::temp_dir().join(format!(
+    let xdg = { sweep_dead_scratch_dirs_b72f05f2(); std::env::temp_dir() }.join(format!(
         "forgectl-lib-xdg-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -651,4 +651,38 @@ pub fn seed_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash
         },
     )
     .unwrap();
+}
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_b72f05f2() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

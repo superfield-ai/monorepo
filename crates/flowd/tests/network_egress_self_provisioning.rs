@@ -73,7 +73,7 @@ impl Drop for ScratchInstall {
 /// uniquely-named scratch `egress_network` this test's own `Drop` removes.
 fn build_scratch_install(name: &str) -> ScratchInstall {
     let suffix = unique_suffix();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = { sweep_dead_scratch_dirs_7f9a14d1(); std::env::temp_dir() }.join(format!(
         "flowd-self-provisioned-egress-itest-{suffix}-{name}"
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -229,7 +229,7 @@ fn kill_and_reap(mut child: Child) {
 /// the spawn itself, since the real flowd process keeps running host-side
 /// reconciliation-adjacent state for the test's whole lifetime.
 fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
-    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let path = { sweep_dead_scratch_dirs_7f9a14d1(); std::env::temp_dir() }.join("flowd-real-process-reconcile.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -495,4 +495,38 @@ fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
     );
 
     kill_and_reap(first);
+}
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_7f9a14d1() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }

@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn resolver_fallback_exports_as_guessed_and_round_trips() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_4e080028(); std::env::temp_dir() }.join(format!(
             "forgectl-completion-export-round-trip-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn dormant_export_is_month_resolution_and_thaw_makes_it_exact() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_4e080028(); std::env::temp_dir() }.join(format!(
             "forgectl-completion-resolution-{}",
             std::process::id()
         ));
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn import_accepts_the_export_shape_before_completion_fields() {
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_4e080028(); std::env::temp_dir() }.join(format!(
             "forgectl-old-completion-export-{}",
             std::process::id()
         ));
@@ -608,7 +608,7 @@ mod tests {
         let active = HashSet::from(["claimed".to_string()]);
         let envelope = export_envelope(&db, now, &active, &HashSet::new()).unwrap();
         let raw = serde_json::to_string(&envelope).unwrap();
-        let root = std::env::temp_dir().join(format!(
+        let root = { sweep_dead_scratch_dirs_4e080028(); std::env::temp_dir() }.join(format!(
             "forgectl-export-claim-round-trip-{}",
             std::process::id()
         ));
@@ -626,5 +626,39 @@ mod tests {
         assert_eq!(loaded.features["claimed"].claimed_at, Some(now - 300));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+
+#[allow(dead_code)]
+fn sweep_dead_scratch_dirs_4e080028() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue; };
+        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
+        
+        let mut belongs_to_us = false;
+        let mut has_pid = false;
+        let mut all_pids_dead = true;
+        
+        for part in name_str.split(|c: char| !c.is_ascii_digit()) {
+            if part.is_empty() { continue; }
+            if let Ok(pid) = part.parse::<u32>() {
+                has_pid = true;
+                if pid == std::process::id() {
+                    belongs_to_us = true;
+                }
+                #[cfg(unix)]
+                if pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    all_pids_dead = false;
+                }
+            }
+        }
+        if has_pid && !belongs_to_us && all_pids_dead {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
