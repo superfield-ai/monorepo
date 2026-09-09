@@ -387,7 +387,6 @@ fn read_bounded(mut reader: impl Read, cap: usize) -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_2c196957() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

@@ -265,7 +265,6 @@ pub fn classify_seed(store: &Path, seed: &str) -> Result<(String, String), SeedR
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_99af38f6() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

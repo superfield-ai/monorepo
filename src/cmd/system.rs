@@ -343,7 +343,6 @@ pub(super) fn execute(
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_4e080028() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

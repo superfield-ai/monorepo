@@ -526,7 +526,6 @@ pub fn estimate_for_job(
     JobEstimate::pessimistic(&pessimistic)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_935b1aea() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

@@ -389,7 +389,6 @@ pub fn repo_reachable(dir: &Path) -> bool {
     run(dir, &["rev-parse", "--git-dir"]).ok
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_d9901daa() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

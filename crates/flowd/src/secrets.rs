@@ -301,7 +301,6 @@ pub fn scrub(text: &str, secrets: &[ResolvedSecret]) -> String {
     out
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_14c0f7e3() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

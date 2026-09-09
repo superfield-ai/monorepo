@@ -254,7 +254,6 @@ pub fn prepare_mounts(
     (docker_args, warnings)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_117651d5() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

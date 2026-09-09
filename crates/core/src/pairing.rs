@@ -852,7 +852,6 @@ pub fn join_via_unattended(
 
 // --- Tests ---
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_b0b993f5() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

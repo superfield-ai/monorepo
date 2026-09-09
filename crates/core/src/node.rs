@@ -836,7 +836,6 @@ pub fn ssh_command(key_path: &Path) -> String {
 
 // --- Tests ---
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_6856f2c7() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

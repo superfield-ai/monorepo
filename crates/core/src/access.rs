@@ -437,7 +437,6 @@ pub fn decide(
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_a0d0a2d1() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

@@ -476,7 +476,6 @@ pub fn release_claims_of_dead_agent(
     released
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_f84329f7() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

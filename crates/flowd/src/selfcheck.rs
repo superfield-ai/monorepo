@@ -546,7 +546,6 @@ pub fn self_check(
     check_paths(entries)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_3bb68fc2() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

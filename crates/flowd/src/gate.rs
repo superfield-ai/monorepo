@@ -265,7 +265,6 @@ fn audit(
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_15f238e4() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

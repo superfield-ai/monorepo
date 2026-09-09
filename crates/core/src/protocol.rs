@@ -342,7 +342,6 @@ pub fn capacity_short_reason(
     None
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_30b4ad26() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

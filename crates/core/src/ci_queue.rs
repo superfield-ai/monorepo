@@ -270,7 +270,6 @@ pub fn candidates_with_diagnostics(store: &Path) -> (Vec<QueuedJob>, Vec<Candida
     (jobs, diagnostics)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_c3c9a6c2() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

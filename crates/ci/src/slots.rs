@@ -164,7 +164,6 @@ fn write_holder(
     slot.file.flush()
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_2aaa44bd() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

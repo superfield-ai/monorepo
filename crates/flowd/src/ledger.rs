@@ -154,7 +154,6 @@ pub fn now_ts() -> String {
     format!("{}", secs)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_75b460a3() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

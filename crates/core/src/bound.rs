@@ -799,7 +799,6 @@ pub fn refuse_if_unreachable(socket_path: &Path, caller_command: &str) -> Result
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_800cfc7a() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

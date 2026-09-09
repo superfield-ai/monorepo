@@ -73,7 +73,6 @@ pub fn reconcile_orphans(run_root: &Path) -> Result<ReconcileReport, String> {
     Ok(report)
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_d52548af() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

@@ -391,7 +391,6 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_5ce02478() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

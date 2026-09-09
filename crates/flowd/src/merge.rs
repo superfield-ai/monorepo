@@ -332,7 +332,6 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_b2286a52() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

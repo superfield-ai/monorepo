@@ -171,7 +171,6 @@ pub fn load_policy_config(path: &Path) -> Result<PolicyConfig, String> {
     serde_saphyr::from_str(&text).map_err(|e| format!("{}: YAML parse error: {e}", path.display()))
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_35534773() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

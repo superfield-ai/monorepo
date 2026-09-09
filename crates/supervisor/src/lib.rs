@@ -386,7 +386,6 @@ impl Supervisor {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_246aa9b6() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
