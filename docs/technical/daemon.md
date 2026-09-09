@@ -218,10 +218,15 @@ Semantics the client must honour:
   There is no fallback to an in-process path. The old
   `container_capability::resolve` call site is deleted, not kept behind a
   flag (`flowd-switch-run-executor`).
-- A client that disconnects during a `run_step` aborts it: flowd kills the
-  container (§6.6). A client that disconnects during a `gate` after flowd
-  has begun acting does not abort it — the action is short and the audit
-  line is written regardless.
+- **Amended (`flowd-v1-boundary-repairs`): a client that disconnects during
+  a `run_step` does *not* abort it in v1.** The v1 execution path
+  (`run_step_commands`, `Command::output()`) receives no client connection
+  and runs every command to completion regardless of the caller's presence;
+  flowd discovers the lost caller only when it writes the response, after
+  the run finished and was recorded. The §8 row spells out the ledger
+  consequence. A client that disconnects during a `gate` after flowd has
+  begun acting does not abort it — the action is short and the audit line is
+  written regardless.
 
 ## 5. Configuration
 
@@ -523,8 +528,8 @@ fresh green run.
 | docker not running | flowd `error{docker}`; client exit 1. The step is not marked failed in the plan — it did not run (same as `refuse_without_docker` today). |
 | Policy entry expired | `refused`, naming the entry and its `expires_at`. Audit line written. |
 | No grant for a requested capability/secret | `refused`, zero cost, `fix` names the exact config to add. |
-| Client disconnects mid-run | flowd `docker kill`s the container, cleans the secrets dir, writes a ledger line with `exit_code: null, aborted: true`. |
-| Container exceeds the caller's timeout | The caller's timeout is the caller's; it disconnects; previous row applies. flowd itself imposes no timeout. |
+| Client disconnects mid-run | **Amended (`flowd-v1-boundary-repairs`): nothing is killed.** The v1 run path (`run_step_commands`, `Command::output()`) holds no client connection and cannot react to a disconnect: flowd runs the container to completion, cleans the secrets dir, and writes a normal ledger line with the real `exit_code`. Only the response write then fails (`EPIPE`). Disconnect-aborts-run is a v2 operation-lifecycle contract (`flowd-transports.md` §8.3); the amendment is pinned by `crates/flowd/src/server/tests.rs`'s disconnect-mid-run behavioral test. |
+| Container exceeds the caller's timeout | The caller's timeout is the caller's; it disconnects; previous row applies (v1: the run still completes). flowd itself imposes no timeout. |
 | flowd crashes mid-run | On next start, before accepting: `docker ps --filter label=flowd.run` → `docker rm -f` each; `rm -rf run_root/*` (tmpfs, so also empty after reboot). The caller saw a closed socket and treats the step as not-run. This is the docker-label reconciliation `flowd.md` shelved, landed as a startup step. |
 | Secrets dir cannot be created / chowned | `error{internal}` before spawn; nothing ran. |
 | `merge-feature` with no matching ledger line | `refused`; the fix names `forgectl sync-all <id>`. |

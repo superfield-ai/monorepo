@@ -208,12 +208,25 @@ pub fn serve(
                 // non-blocking for the idle poll below.
                 if let Err(e) = stream.set_nonblocking(false) {
                     eprintln!("flowd: could not set accepted connection blocking: {e}");
+                    continue;
                 }
+                // Each connection runs on its own thread so a slow request
+                // or long run cannot block the accept loop from servicing
+                // the next request (gate, cancel, or otherwise).
+                // `flowd-v1-boundary-repairs` criterion 3.
                 let grants = grants_for_request();
                 let gate_ctx = gate_context_for_request();
-                if let Err(e) = handle_connection(stream, &grants, roots, &gate_ctx) {
-                    eprintln!("flowd: connection error: {e}");
-                }
+                // `roots` is cloned per connection so the spawned thread
+                // owns its copy — the three roots paths plus the proxy URL,
+                // cheap, and the only way a `&ServerRoots` parameter (as
+                // `main.rs` passes a stack-owning local) can hand data to a
+                // `'static` thread.
+                let roots = roots.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_connection(stream, &grants, &roots, &gate_ctx) {
+                        eprintln!("flowd: connection error: {e}");
+                    }
+                });
                 last_activity = Instant::now();
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -247,6 +260,24 @@ fn encode(response: &impl serde::Serialize) -> Vec<u8> {
     })
 }
 
+/// The one identity decision for a connection, resolved fail-closed
+/// (`flowd-v1-boundary-repairs` criterion 2): an unreadable peer credential
+/// is an error the caller turns into a connection refusal, never a synthetic
+/// `(0, 0)` identity. This is the exact mapping the old code got wrong — it
+/// mapped [`peer_cred`] failure to `(0, 0)` and let the request proceed,
+/// which `docs/flowd-transports.md` §2 records as "failed authentication is
+/// represented as a real identity" whose "necessarily narrows authority"
+/// claim is not generally valid (a policy that grants uid 0 — or any
+/// policy in a hardened install — admits the unauthenticated caller as the
+/// real identity).
+fn peer_identity(cred: std::io::Result<crate::peercred::PeerCred>) -> std::io::Result<(u32, u32)> {
+    let cred = cred?;
+    // `pid` is recorded only (§3); the `u32` cast matches the ledger's own
+    // `pid: u32` field (`crate::ledger::RunLedgerLine`). Nothing in flowd
+    // keys policy on pid.
+    Ok((cred.uid, cred.pid.max(0) as u32))
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     grants: &NodeGrants,
@@ -254,15 +285,17 @@ fn handle_connection(
     gate_ctx: &GateContext,
 ) -> std::io::Result<()> {
     // §6 step 1 / §7.1 step 1: peer check. The uid is what policy is keyed
-    // on and what both ledgers record (§3); a peer whose credentials cannot
-    // be read at all is treated as uid 0 having asked for nothing rather
-    // than as a reason to hang up mid-protocol — the capability/policy
-    // checks below still run either way, so an unreadable peer cred narrows
-    // what a request can be granted rather than silently trusting it.
-    let (uid, pid) = match peer_cred(&stream) {
-        Ok(cred) => (cred.uid, cred.pid.max(0) as u32),
-        Err(_) => (0, 0),
-    };
+    // on and what both ledgers record (§3). A peer whose credentials cannot
+    // be read at all is refused outright, before any request is parsed —
+    // fail closed. Nothing is read, nothing is parsed, nothing is decided as
+    // though the caller had any identity at all
+    // (`flowd-v1-boundary-repairs` criterion 2).
+    let (uid, pid) = peer_identity(peer_cred(&stream)).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("could not read peer credentials; connection refused: {e}"),
+        )
+    })?;
 
     let frame = match wire::read_frame(&mut stream) {
         Ok(bytes) => bytes,

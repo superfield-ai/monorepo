@@ -99,11 +99,17 @@ The current implementation has several properties relevant to this proposal:
 | [`gate.rs`](../crates/flowd/src/gate.rs) checks the daemon's run ledger before the push path | A useful existing separation: local plan edits alone are not intended to establish push authority |
 
 These are source observations, not a complete security audit or a reproduction
-of every possible failure. In particular, the spec promises cancellation when a
-run client disconnects, while the inspected execution path waits in
-`Command::output()` without passing the client connection to the executor. That
-promise needs an implementation and an adversarial test; changing the carrier
-does not establish it.
+of every possible failure. Resolution status as implemented by the v1 boundary
+repairs (`flowd-v1-boundary-repairs`):
+
+| Evidence | Resolution |
+|---|---|
+| `peercred.rs` failure → `(0, 0)` | **Fixed, fail-closed.** `server.rs`'s `peer_identity` refuses the connection outright on an unreadable credential; nothing is parsed or decided as a real identity. Tested by `a_failed_peer_credential_read_is_never_the_000_identity`. |
+| `server.rs` accept loop blocks | **Fixed.** Each connection is handled on its own thread. Tested by `a_slow_connection_does_not_block_a_second_request`. |
+| Oversized serialized result; read error classified unreachable | **Fixed, bounded outcome.** `wire::write_frame` refuses a frame over `MAX_FRAME_BYTES` before writing anything; the client classifies a read/write failure inside an established exchange as `Protocol`, never as `Unreachable` ("flowd is not running" is only ever the connect-side failure). Tested by the write-side cap, the oversized-request-refused-before-execution, and the read-error-classification tests. |
+| `spawn.rs` `Command::output()`, no cancellation | **Contract amended, not implemented (criterion 5's amend arm).** The v1 disconnect-aborts-run promise is removed: `daemon.md` §4/§8 now name the implemented behavior — a disconnect mid-run does not abort the run; flowd completes and records it, then fails only the response write. v2's operation lifecycle (§8.3) owns genuine cancellation. Pinned by `a_disconnecting_run_client_is_not_cancelled_the_run_completes`. |
+| `lazy_spawn.rs` direct launch | Unchanged by this feature — process startup, still not an isolation mechanism. |
+| `gate.rs` ledger check | Unchanged — still the useful existing separation §2 describes. |
 
 The implementation also copies request-supplied SHA and workflow-hash values
 into execution records. A ledger being owned by flowd does not establish that

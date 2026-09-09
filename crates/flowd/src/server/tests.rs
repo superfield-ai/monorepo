@@ -6,6 +6,58 @@ fn docker_available() -> bool {
     forge_sandbox::docker_available()
 }
 
+/// The loud variant of this file's old `if !docker_available() { return; }`
+/// silent-skip convention — `flowd-v1-boundary-repairs` criterion 6's own
+/// tests prove the boundary repairs, so a host without docker must *fail* the
+/// test, never silently skip it (the repo's loud-skip rule,
+/// `skills/_shared/test-coverage-policy.md` invariant 1). Only the new
+/// criterion tests use this; the legacy tests above kept their legacy skip so
+/// this feature's diff does not touch every call site.
+fn require_docker() {
+    if !docker_available() {
+        panic!(
+            "docker is required for this behavioral test and is not available — \
+             standing up the flowd boundary-repair proof is not something a host \
+             without docker can silently skip"
+        );
+    }
+}
+
+/// `crate::reconcile::tests::a_labeled_orphan_container_is_removed_...` runs
+/// a real `reconcile_orphans` sweep that removes **every** `flowd.run`-labeled
+/// container — unscoped by design (`reconcile.rs` module doc: a real host runs
+/// one `flowd`, so at startup a labeled container is always a leftover). In
+/// this test *process* that's a live collision: the reconcile sweep can kill
+/// this file's own still-running labeled containers out from under them
+/// (reproduced: `exit_code: 137` at ~2.5 s, exactly the reconcile fixture's
+/// window). The existing cross-test protocol for the same hazard is an `flock`
+/// on `/tmp/flowd-real-process-reconcile.lock`, taken by the reconcile test
+/// itself (`reconcile.rs`, `lock_against_concurrent_real_flowd_starts`) and by
+/// the integration harness (`tests/network_egress_self_provisioning.rs`); the
+/// long-lived docker tests introduced by this feature take that same lock for
+/// the duration of their labeled containers' lives, so the two never sweep
+/// each other. Duplicated here rather than shared because unit-test and
+/// integration-test binaries are separate compilation targets.
+fn lock_against_concurrent_reconcile_sweeps() -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join("flowd-real-process-reconcile.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .expect("open cross-process reconcile test lock file");
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(
+        rc,
+        0,
+        "flock({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    file
+}
+
 /// `server-rs-scratch-roots-leaks-tmp-dirs`: every call used to create a
 /// new `/tmp/flowd-server-test-<pid>-<nanos>-<name>/` and never removed
 /// it — confirmed by hundreds of leftover directories accumulated on
@@ -1575,4 +1627,300 @@ fn sweep_dead_scratch_dirs_f6ca1a06() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+// ---- `flowd-v1-boundary-repairs`: the boundary-repair behavioral tests ----
+
+/// Criterion 2, direct mapping: a failed `SO_PEERCRED` read is an `Err` —
+/// never the synthetic `(0, 0)` identity the pre-fix server carried on with.
+/// This pins the exact line a revert to `Err(_) => (0, 0)` would trip.
+#[test]
+fn a_failed_peer_credential_read_is_never_the_000_identity() {
+    let failure = std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "simulated SO_PEERCRED failure",
+    );
+    match peer_identity(Err(failure)) {
+        Err(e) => assert!(
+            e.to_string().contains("SO_PEERCRED failure"),
+            "the failure must be carried, not swallowed: {e}"
+        ),
+        Ok((uid, pid)) => {
+            panic!("a failed credential read must never become an identity: ({uid}, {pid})")
+        }
+    }
+}
+
+/// Criterion 2, behavioral: a connection whose peer credential cannot be
+/// read is refused **before any request is parsed**. The stream rides a
+/// *kept-open non-socket fd* (`open(2)` on `/dev/null`) — `getsockopt
+/// (SO_PEERCRED)` fails on it deterministically (`ENOTSOCK`), and keeping
+/// the fd open avoids the fd-reuse race an invalid-fd fixture on a parallel
+/// test binary would have. The only way the test passes is the fail-closed
+/// gate firing before `read_frame`, which would otherwise block forever on a
+/// peer that never talks.
+#[test]
+fn a_failed_peer_credential_read_refuses_the_connection_before_any_request() {
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+    assert!(fd >= 0, "open /dev/null as the non-socket fixture fd");
+    // SAFETY: `fd` is still open, ours alone, and not otherwise borrowed.
+    // `UnixStream` is only being used here as the closest std type to "a raw
+    // fd to run SO_PEERCRED against"; that syscall fails before any read,
+    // and the fd is dropped (closed) at the end of the test.
+    use std::os::fd::FromRawFd;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let roots = scratch_roots("peercred-fail-closed");
+    let err = handle_connection(
+        stream,
+        &node_grants(vec![]),
+        &roots,
+        &GateContext::default(),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("peer credentials"), "{msg}");
+    assert!(msg.contains("connection refused"), "{msg}");
+}
+
+/// Criterion 3, behavioral: `serve` handles each connection on its own
+/// thread, so a deliberately slow request (a container whose command sleeps)
+/// occupies only its own handling and does not block a second request behind
+/// it — here a `gate` request, the classic control channel a busy daemon must
+/// keep answering. Under the old serial accept loop the gate would be starved
+/// until the sleep finished; under thread-per-connection serving it round-trips
+/// in well under the sleep.
+#[test]
+fn a_slow_run_does_not_block_a_second_request() {
+    require_docker();
+    // The slow peer's labeled container lives for its whole `sleep 8`; hold
+    // the reconcile-sweep lock for the test's duration so the orphan sweep
+    // cannot kill it mid-measurement (see `lock_against_concurrent_reconcile_sweeps`).
+    let _reconcile_lock = lock_against_concurrent_reconcile_sweeps();
+    let roots = scratch_roots("slow-peer");
+    let socket_path = std::sync::Arc::new(scratch_socket_path("slow-peer"));
+    let listener = UnixListener::bind(&*socket_path).unwrap();
+    std::thread::spawn({
+        let socket_path = std::sync::Arc::clone(&socket_path);
+        move || {
+            serve(
+                listener,
+                &socket_path,
+                Duration::ZERO, // never idles out; the serve thread lives to process end
+                &roots,
+                || node_grants(vec![]),
+                GateContext::default,
+            );
+        }
+    });
+
+    // Client A — the deliberately slow peer: a run whose container sleeps
+    // several seconds. The request is written and the connection held open
+    // (its handler is mid-run) while client B is measured.
+    let mut a = UnixStream::connect(&*socket_path).unwrap();
+    let mut slow = base_request(
+        "slow",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    slow.run_id = format!("slow-peer-run-{}", std::process::id());
+    slow.commands = vec!["sleep 8".to_string()];
+    let payload = serde_json::to_vec(&slow).unwrap();
+    wire::write_frame(&mut a, &payload).unwrap();
+
+    // Let the accept loop pick A up and start its run.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Client B — a `gate` request: empty policy → refused instantly, no
+    // docker, the server-side cousin of a cancel while a run is in flight.
+    let started = Instant::now();
+    let mut b = UnixStream::connect(&*socket_path).unwrap();
+    let gate_request = wire::GateRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: "gate".to_string(),
+        command: "set-ci".to_string(),
+        project: "ctl".to_string(),
+        feature_id: String::new(),
+        repo: "/tmp".to_string(),
+        args: serde_json::json!({}),
+    };
+    let payload = serde_json::to_vec(&gate_request).unwrap();
+    wire::write_frame(&mut b, &payload).unwrap();
+    let response_bytes = wire::read_frame(&mut b).unwrap();
+    let response: wire::GateResponse = serde_json::from_slice(&response_bytes).unwrap();
+    assert!(
+        matches!(response, wire::GateResponse::Refused { .. }),
+        "{response:?}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "a gate request behind an 8s run took {elapsed:?} — the accept loop is still serial"
+    );
+
+    // A is dropped mid-run; its run continues to completion (the amended
+    // disconnect contract, criterion 5) — nothing here reads its response.
+    drop(a);
+}
+
+/// Criterion 4, behavioral: a run whose output exceeds the 16 MiB frame cap
+/// surfaces as an explicit bounded outcome naming the limit — the server's
+/// response write refuses the frame by name, the connection closes with no
+/// frame, and the run that produced the oversized output is recorded
+/// normally. This is the honest v1 semantics: execution happened (2019, of
+/// course the cap is checked post-execution on the response side), and what
+/// is *bounded* — was `0` before this feature — is that 20 MB of output
+/// never goes onto the wire as a claim-anything frame.
+#[test]
+fn an_oversized_result_refuses_with_an_explicit_bounded_outcome_naming_the_limit() {
+    require_docker();
+    // The run this test drives must stay alive past its own container's
+    // output burst; a concurrent reconcile orphan sweep would kill it (see
+    // `lock_against_concurrent_reconcile_sweeps`), so serialize against it.
+    let _reconcile_lock = lock_against_concurrent_reconcile_sweeps();
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    let roots_for_server = scratch_roots("oversized");
+    let roots_for_assert = roots_for_server.clone();
+    let handle = std::thread::spawn(move || {
+        handle_connection(
+            server_side,
+            &node_grants(vec![]),
+            &roots_for_server,
+            &GateContext::default(),
+        )
+    });
+
+    let run_id = format!("oversized-run-{}", std::process::id());
+    let mut request = base_request(
+        "big-tail",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = run_id.clone();
+    // 40 MiB of output (well over the 16 MiB cap), then a pause *while the
+    // process is still running*: docker truncates its stdout copy at
+    // container exit, so without the sleep the 20/40 MiB race depends on
+    // daemon timing and sometimes lands a truncated frame under the cap
+    // (exactly what flaked this test once). The sleep guarantees the full
+    // stream reached the client side of the daemon before the process could
+    // exit, making the refusal deterministic.
+    request.commands = vec!["yes ABCDEFGHIJ | head -c 40000000; sleep 3".to_string()];
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut client, &payload).unwrap();
+    client.flush().unwrap();
+
+    // The client observes the bounded outcome: the exchange closes with no
+    // oversized frame on the wire.
+    let read_result = wire::read_frame(&mut client);
+    assert!(
+        read_result.is_err(),
+        "an oversized result must never be sent as a frame"
+    );
+    let err = read_result.unwrap_err();
+    assert!(
+        matches!(err.kind(), std::io::ErrorKind::UnexpectedEof),
+        "the bounded outcome is a refused frame, not a partially-written one: {err:?}"
+    );
+
+    // The server's own side names the cap.
+    let server_result = handle.join().unwrap();
+    let err = server_result.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("exceeds the 16777216-byte limit"),
+        "the server-side outcome must name the frame cap, got: {msg}"
+    );
+
+    // And the run itself really executed — recorded with its real exit —
+    // documenting honestly that v1 rejects the response *after* execution,
+    // bounded, rather than pretending the cap can be known before it.
+    let ledger_path = roots_for_assert.log_root.join("runs.jsonl");
+    let text = std::fs::read_to_string(&ledger_path).unwrap();
+    assert!(text.contains(&run_id), "{text}");
+    assert!(text.contains("\"exit_code\":0"), "{text}");
+}
+
+/// Criterion 5, amend arm, adversarial: a client that disconnects mid-run is
+/// NOT cancelled — that is the implemented v1 contract this feature names.
+/// The executor (`crate::spawn::run_step_commands`, `Command::output()`) holds
+/// no client connection and cannot react to a disconnect: the container runs
+/// to completion, the ledger records a normal completed line, and only the
+/// response write afterwards discovers the lost caller.
+#[test]
+fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
+    require_docker();
+    // Serialize against the reconcile orphan sweep, which removes every
+    // `flowd.run`-labeled container it finds — including this test's own
+    // still-running one (see `lock_against_concurrent_reconcile_sweeps`).
+    let _reconcile_lock = lock_against_concurrent_reconcile_sweeps();
+    let (mut client, server_side) = UnixStream::pair().unwrap();
+    let roots_for_server = scratch_roots("disconnect-v1");
+    let roots_for_assert = roots_for_server.clone();
+    let handle = std::thread::spawn(move || {
+        handle_connection(
+            server_side,
+            &node_grants(vec![]),
+            &roots_for_server,
+            &GateContext::default(),
+        )
+    });
+
+    let run_id = format!("disconnect-run-{}", std::process::id());
+    let mut request = base_request(
+        "disconnect",
+        vec![],
+        Some(SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..Default::default()
+        }),
+    );
+    request.run_id = run_id.clone();
+    request.commands = vec!["sleep 2 && echo done-disconnect".to_string()];
+    let payload = serde_json::to_vec(&request).unwrap();
+    wire::write_frame(&mut client, &payload).unwrap();
+
+    // The adversarial disconnect: drop the client a moment after the request
+    // is in, while the server is still running `sleep 2` in the container.
+    drop(client);
+
+    // The run must still reach completion: the ledger records exit 0 for the
+    // full command, well after the disconnect happened.
+    let ledger_path = roots_for_assert.log_root.join("runs.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&ledger_path) {
+            if text.contains(&run_id) {
+                assert!(
+                    text.contains("\"exit_code\":0"),
+                    "the disconnected run must complete successfully in v1 (amended contract): {text}"
+                );
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the disconnected run never reached the ledger"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The server's own side: the response write to the dead caller fails —
+    // discovered only after the run finished and was recorded.
+    let server_result = handle.join().unwrap();
+    let err = server_result.unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        "the completed run's response write must fail by the closed connection, got: {err:?}"
+    );
 }
