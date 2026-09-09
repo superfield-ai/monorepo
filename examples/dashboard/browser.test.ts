@@ -292,7 +292,9 @@ describe("layered DAG layout has no overlap", () => {
   async function extractDag(page: any): Promise<{ rects: Box[]; paths: string[] }> {
     const raw = await page.evaluate(() => {
       const svg = document.getElementById("dag")!;
-      const rects = [...svg.querySelectorAll("rect")].map((r) => ({
+      // Nested-mode boxes (rect.dag-box) are containers, not nodes — they
+      // must never count as node rects for overlap purposes.
+      const rects = [...svg.querySelectorAll("rect:not(.dag-box)")].map((r) => ({
         x: Number(r.getAttribute("x")),
         y: Number(r.getAttribute("y")),
         w: Number(r.getAttribute("width")),
@@ -365,6 +367,363 @@ describe("layered DAG layout has no overlap", () => {
     expect(rects.length).toBeGreaterThan(20);
     expect(paths.length).toBeGreaterThan(15);
     assertNoOverlap(rects, paths, "group DAG");
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+
+  test("group DAG: nested groups re-lay out as clusters enclosing their children", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    expect(res.ok).toBe(true);
+    const base = await res.json();
+
+    const page = await openPage();
+    const out = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const template = snap.groups[0];
+      const mk = (id: string, deps: string[], extra: any = {}) => ({
+        ...template,
+        id,
+        name: `Synthetic ${id}`,
+        goal: "",
+        deps,
+        kids: [],
+        n: 0,
+        done: 0,
+        archived: false,
+        archivedAt: null,
+        blockedBy: [],
+        state: "open",
+        groupKids: [],
+        parent: null,
+        ...extra,
+      });
+
+      // A phase-of-groups parent (the phase-flowd shape) with three flat
+      // children, plus unrelated flat groups. f4 depends on the phase so an
+      // edge routes to the phase's box even though nested mode draws no node
+      // there. Same fixture as the flat-view tests, so the two layouts can
+      // be compared for the re-arrangement.
+      const synth: any[] = [
+        mk("phase", [], { name: "Phase: synthetic", groupKids: ["g0", "g1", "g2"] }),
+        mk("g0", [], { parent: "phase" }),
+        mk("g1", ["g0"], { parent: "phase" }),
+        mk("g2", ["g1"], { parent: "phase" }),
+        mk("f1", [], {}),
+        mk("f2", ["f1"], {}),
+        mk("f3", ["f2"], {}),
+        mk("f4", ["phase", "f3"], {}),
+      ];
+
+      snap.groups = synth;
+      snap.generatedAt = Date.now();
+      (window as any).render(snap);
+
+      // The flat (toggle off) layout is the same deterministic call
+      // renderGroupDag makes, so the test never hardcodes coordinates.
+      const flatLayout = computeDagLayout(
+        synth.map((g: any) => g.id),
+        [
+          { from: "g0", to: "g1" },
+          { from: "g1", to: "g2" },
+          { from: "f1", to: "f2" },
+          { from: "f2", to: "f3" },
+          { from: "phase", to: "f4" },
+          { from: "f3", to: "f4" },
+        ],
+        { nodeWidth: 152, nodeHeight: 44, colGap: 46, rowGap: 14, originX: 20, originY: 40 },
+      );
+      const flatPos = (id: string) => flatLayout.positions.get(id);
+
+      const svg = () => document.getElementById("dag")!;
+      const rectBox = (r: Element) => ({
+        x1: Number(r.getAttribute("x")),
+        y1: Number(r.getAttribute("y")),
+        x2: Number(r.getAttribute("x")) + Number(r.getAttribute("width")),
+        y2: Number(r.getAttribute("y")) + Number(r.getAttribute("height")),
+      });
+      const nodeRects = () => [...svg().querySelectorAll("rect:not(.dag-box)")].map(rectBox);
+      const boxRects = () => [...svg().querySelectorAll("rect.dag-box")].map(rectBox);
+      const hasNodeAt = (rects: any[], p: any) => rects.some((r) => r.x1 === p.x && r.y1 === p.y);
+
+      // Flat mode (the default): the phase is an ordinary node, no boxes.
+      const flat = {
+        nodes: nodeRects().length,
+        boxes: boxRects().length,
+        phaseNode: hasNodeAt(nodeRects(), flatPos("phase")),
+      };
+
+      // Nested mode on: the phase becomes a box around g0..g2, its node is
+      // not drawn, and the graph re-lays out — the box is one compound node
+      // of the main layout, so flat groups move to positions that leave room
+      // for it (positions must differ from the flat layout, proving the
+      // toggle re-arranges rather than overlays).
+      (document.getElementById("nested-btn") as HTMLElement).click();
+      const nested = {
+        nodes: nodeRects().length,
+        boxes: boxRects().length,
+        phaseNode: hasNodeAt(nodeRects(), flatPos("phase")),
+        text: svg().textContent ?? "",
+      };
+      const boxList = [...svg().querySelectorAll("rect.dag-box")].map((r) => ({
+        nest: r.getAttribute("data-nest"),
+        ...rectBox(r),
+      }));
+      const flatGroups = ["g0", "g1", "g2", "f1", "f2", "f3", "f4"];
+      const moved = flatGroups.filter((id) => {
+        const p = flatPos(id);
+        return !nodeRects().some((r) => r.x1 === p.x && r.y1 === p.y);
+      });
+      const contains = (b: any, c: any) => b.x1 <= c.x1 && b.y1 <= c.y1 && b.x2 >= c.x2 && b.y2 >= c.y2;
+      const phaseBox = boxList.find((b) => b.nest === "phase");
+      // g0..g2 are the only groups inside the phase, so the box must enclose
+      // exactly three node rects — and no outside rect may touch the box.
+      const boxesOverlap = (a: any, b: any) =>
+        Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1) > 0 && Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1) > 0;
+      const nestedRects = nodeRects();
+      const inside = phaseBox ? nestedRects.filter((r) => contains(phaseBox, r)) : [];
+      const outsideTouching = phaseBox
+        ? nestedRects.filter((r) => !inside.includes(r) && boxesOverlap(phaseBox, r))
+        : [];
+
+      return {
+        flat,
+        nested: {
+          nodes: nested.nodes,
+          boxes: nested.boxes,
+          phaseNode: nested.phaseNode,
+          fullNameShown: nested.text.includes("Phase: synthetic"),
+          progressShown: nested.text.includes("0/3"),
+        },
+        moved,
+        boxList,
+        insideCount: inside.length,
+        outsideTouching: outsideTouching.length,
+      };
+    }, base);
+
+    // Flat mode: 8 ordinary nodes, no boxes, phase drawn as a node.
+    expect(out.flat).toEqual({ nodes: 8, boxes: 0, phaseNode: true });
+    // Nested mode: 7 nodes (phase skipped), one box, full name + completion.
+    expect(out.nested).toMatchObject({
+      nodes: 7,
+      boxes: 1,
+      phaseNode: false,
+      fullNameShown: true,
+      progressShown: true,
+    });
+    expect(out.boxList.map((b: any) => b.nest)).toEqual(["phase"]);
+    // The re-layout proof: at least one flat group moved off its flat-mode
+    // position, because the box is a compound node of the main layout.
+    expect(out.moved.length).toBeGreaterThan(0);
+    expect(out.moved).toContain("g0"); // children move into the box's interior
+    // The box geometrically contains exactly its three children, and nothing
+    // outside it overlaps it.
+    expect(out.insideCount).toBe(3);
+    expect(out.outsideTouching).toBe(0);
+    expect(pageErrors).toEqual([]);
+
+    // The node rects (boxes excluded by extractDag) are still overlap-free
+    // while nested mode is on, and no edge crosses a node box — the engine's
+    // guarantee survives the two-pass compound layout.
+    const { rects, paths } = await extractDag(page);
+    expect(rects.length).toBe(7);
+    assertNoOverlap(rects, paths, "nested group DAG");
+    expect(pageErrors).toEqual([]);
+
+    // Toggling off restores the flat rendering: box gone, parent node back.
+    const off = await page.evaluate(() => {
+      (document.getElementById("nested-btn") as HTMLElement).click();
+      const layout = computeDagLayout(
+        ["phase", "g0", "g1", "g2", "f1", "f2", "f3", "f4"],
+        [
+          { from: "g0", to: "g1" },
+          { from: "g1", to: "g2" },
+          { from: "f1", to: "f2" },
+          { from: "f2", to: "f3" },
+          { from: "phase", to: "f4" },
+          { from: "f3", to: "f4" },
+        ],
+        { nodeWidth: 152, nodeHeight: 44, colGap: 46, rowGap: 14, originX: 20, originY: 40 },
+      );
+      const p = layout.positions.get("phase");
+      const rectBox = (r: Element) => ({
+        x1: Number(r.getAttribute("x")),
+        y1: Number(r.getAttribute("y")),
+        x2: Number(r.getAttribute("x")) + Number(r.getAttribute("width")),
+        y2: Number(r.getAttribute("y")) + Number(r.getAttribute("height")),
+      });
+      const nodeRects = [...document.getElementById("dag")!.querySelectorAll("rect:not(.dag-box)")].map(rectBox);
+      return {
+        nodes: nodeRects.length,
+        boxes: document.querySelectorAll("rect.dag-box").length,
+        phaseNode: nodeRects.some((r) => r.x1 === p.x && r.y1 === p.y),
+      };
+    });
+    expect(off).toEqual({ nodes: 8, boxes: 0, phaseNode: true });
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+
+  test("feature DAG: nested boxes gather a group's drawn features", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    expect(res.ok).toBe(true);
+    const base = await res.json();
+
+    const page = await openPage();
+    const out = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const ids = Object.keys(snap.features);
+      const template = snap.features[ids[0]];
+      const mk = (id: string, deps: string[], group: string | null) => ({
+        ...template,
+        id,
+        deps,
+        group,
+        problem: `synthetic ${id}`,
+        criteria: [],
+        testPlan: [],
+        status: "Proposed",
+        rank: null,
+      });
+
+      // Three groups with dependency chains (so every feature is drawn), one
+      // group with a single drawn feature (no box — a lone feature needs no
+      // container), and an ungrouped pair (stays unboxed).
+      snap.features = {
+        a1: mk("a1", [], "gA"),
+        a2: mk("a2", ["a1"], "gA"),
+        a3: mk("a3", ["a2"], "gA"),
+        b1: mk("b1", [], "gB"),
+        b2: mk("b2", ["b1"], "gB"),
+        s1: mk("s1", [], "gSolo"),
+        u1: mk("u1", [], null),
+        u2: mk("u2", ["u1"], null),
+      };
+      snap.groups = [
+        { ...snap.groups[0], id: "gA", name: "Group Alpha", kids: [], n: 0, done: 0 },
+        { ...snap.groups[0], id: "gB", name: "Group Beta", kids: [], n: 0, done: 0 },
+        { ...snap.groups[0], id: "gSolo", name: "Group Solo", kids: [], n: 0, done: 0 },
+      ];
+      snap.generatedAt = Date.now();
+
+      // Switch to the features view with the view buttons, render the
+      // fixture, then toggle nested — the toggle handler re-renders the
+      // current view itself, which is exactly the path being tested.
+      (document.querySelector('#dag-toggle button[data-v="features"]') as HTMLElement)?.click();
+      (window as any).render(snap);
+      (document.getElementById("nested-btn") as HTMLElement).click();
+
+      const svg = () => document.getElementById("dag")!;
+      const rectBox = (r: Element) => ({
+        x1: Number(r.getAttribute("x")),
+        y1: Number(r.getAttribute("y")),
+        x2: Number(r.getAttribute("x")) + Number(r.getAttribute("width")),
+        y2: Number(r.getAttribute("y")) + Number(r.getAttribute("height")),
+      });
+      const nodeRects = () => [...svg().querySelectorAll("rect:not(.dag-box)")].map(rectBox);
+      const boxRects = () => [...svg().querySelectorAll("rect.dag-box")].map(rectBox);
+      const boxes = [...svg().querySelectorAll("rect.dag-box")].map((r) => ({
+        nest: r.getAttribute("data-nest"),
+        label: (r.nextElementSibling?.textContent ?? "").trim(),
+        ...rectBox(r),
+      }));
+
+      // Expected feature positions come from the same deterministic layout
+      // call renderFeatureDag makes, so the test never hardcodes coordinates.
+      const featLayout = computeDagLayout(
+        ["a1", "a2", "a3", "b1", "b2", "u1", "u2"],
+        [
+          { from: "a1", to: "a2" },
+          { from: "a2", to: "a3" },
+          { from: "b1", to: "b2" },
+          { from: "u1", to: "u2" },
+        ],
+        {
+          nodeWidth: 250, nodeHeight: 26, colGap: 40, rowGap: 8, originX: 20, originY: 56,
+          initialCompare: (a: string, b: string) =>
+            (snap.features[a]?.group ?? "").localeCompare(snap.features[b]?.group ?? "") || a.localeCompare(b),
+        },
+      );
+      const rectOf = (id: string) => {
+        const p = featLayout.positions.get(id);
+        return { x1: p.x, y1: p.y, x2: p.x + 250, y2: p.y + 26 };
+      };
+      const contains = (b: any, c: any) => b.x1 <= c.x1 && b.y1 <= c.y1 && b.x2 >= c.x2 && b.y2 >= c.y2;
+      const boxOf = (nest: string) => boxes.find((b) => b.nest === nest);
+      const ownInside = (nest: string, ids: string[]) =>
+        ids.every((id) => contains(boxOf(nest)!, rectOf(id)));
+
+      const nested = {
+        boxes: boxes.length,
+        nests: boxes.map((b) => b.nest),
+        labels: boxes.map((b) => b.label),
+        aInside: ownInside("gA", ["a1", "a2", "a3"]),
+        bInside: ownInside("gB", ["b1", "b2"]),
+      };
+
+      // Toggle off: boxes gone, all seven drawn features remain.
+      (document.getElementById("nested-btn") as HTMLElement).click();
+      const flat = { boxes: boxRects().length, nodes: nodeRects().length };
+
+      return { nested, flat, allNodes: nodeRects().length };
+    }, base);
+
+    // s1 is isolated (no deps, nothing depends on it) so it is not drawn:
+    // 7 drawn features, not 8.
+    expect(out.allNodes).toBe(7);
+    // Nested on: one box per group with ≥2 drawn features — gA and gB only
+    // (gSolo has a single drawn feature; the ungrouped pair gets no box) —
+    // each labelled with the group's full name and containing its own
+    // features' rects.
+    expect(out.nested).toMatchObject({
+      boxes: 2,
+      nests: ["gA", "gB"],
+      labels: ["Group Alpha", "Group Beta"],
+      aInside: true,
+      bInside: true,
+    });
+    // Nested off: no boxes.
+    expect(out.flat).toEqual({ boxes: 0, nodes: 7 });
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+
+  test("dag-layout: per-node sizes keep wide and narrow nodes apart", async () => {
+    const page = await openPage();
+    const out = await page.evaluate(() => {
+      const sizes = new Map<string, { w: number; h: number }>([
+        ["wide0", { w: 320, h: 80 }],
+        ["narrow0", { w: 60, h: 30 }],
+        ["wide1", { w: 320, h: 80 }],
+        ["narrow1", { w: 60, h: 30 }],
+      ]);
+      const layout = computeDagLayout(
+        ["wide0", "narrow0", "wide1", "narrow1"],
+        [
+          { from: "wide0", to: "narrow1" },
+          { from: "narrow0", to: "wide1" },
+        ],
+        { nodeSizes: sizes, nodeWidth: 152, nodeHeight: 44, colGap: 46, rowGap: 14, originX: 20, originY: 40 },
+      );
+      const rects: any[] = [];
+      for (const [id, s] of sizes) {
+        const p = layout.positions.get(id);
+        rects.push({ x1: p.x, y1: p.y, x2: p.x + s.w, y2: p.y + s.h });
+      }
+      return {
+        rects,
+        paths: [layout.edgePath("wide0", "narrow1"), layout.edgePath("narrow0", "wide1")],
+        // Column 1 must start after the widest occupant of column 0 plus the
+        // gap — the vertical leg of every edge routes inside that gap.
+        col1X: layout.positions.get("narrow1").x,
+        wide0Right: layout.positions.get("wide0").x + 320,
+      };
+    });
+
+    // A 320-wide node in layer 0 pushes layer 1 out by (320 − 152) + 46 —
+    // the gap the vertical edge legs travel in.
+    expect(out.col1X).toBe(out.wide0Right + 46);
+    assertNoOverlap(out.rects, out.paths.filter(Boolean), "per-node sizes");
     expect(pageErrors).toEqual([]);
     await page.close();
   });
