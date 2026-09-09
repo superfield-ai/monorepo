@@ -473,7 +473,7 @@ fn resolve_run_step(
             message,
         };
     }
-    let resolved_image = match forge_sandbox::resolve_image(&sandbox.image) {
+    let resolved_image = match forge_sandbox::resolve_image(&sandbox.image, &sandbox.docker_args) {
         Ok(image) => image,
         Err(message) => {
             return RunStepResponse::Error {

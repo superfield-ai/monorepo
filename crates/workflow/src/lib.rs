@@ -245,7 +245,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         );
     }
     forge_sandbox::refuse_without_docker()?;
-    let resolved_image = forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref())?;
+    let resolved_image =
+        forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
     let sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
@@ -371,7 +372,18 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let capabilities = db.ci_capabilities().to_vec();
     let flowd_socket = db.config().flowd_socket.value.clone();
     let cache = db.ci_cache().to_vec();
-    let project = db.config().store_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(|s| s.trim_end_matches(".plan").trim_end_matches(".plan.git").to_string()).unwrap_or_else(|| "unknown".to_string());
+    let project = db
+        .config()
+        .store_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.trim_end_matches(".plan")
+                .trim_end_matches(".plan.git")
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown".to_string());
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
     let ledger_ctx = forge_ci::exec::RunLedgerContext {
