@@ -151,12 +151,41 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     ))
 }
 
-pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
-    let ci_command = db.effective_ci_command().to_string();
-    if ci_command.is_empty() {
-        return Err("no ci_command configured (use set-ci-command)".to_string());
+/// The CI command `run_ci` actually executes, resolved the same
+/// worktree-aware way [`forge_sandbox::resolve_image_in`] already resolves
+/// the CI image spec (see `worktree`'s own doc comment in [`run_ci`]).
+///
+/// `db.effective_ci_command()` only ever reflects `.forgectl.yaml` as read
+/// by *this process's own* config resolution (`Config::project_root`,
+/// commonly the coordinator's main checkout) — never the target feature's
+/// worktree. That is fine for a flag or environment override: `--ci-command`
+/// / `FORGECTL_CI_COMMAND` name what *this invocation* wants, independent of
+/// any checkout, so those two layers always win outright. Short of that,
+/// `ci.command` is a per-branch setting a feature can (and, per
+/// `eng-plan-tests`, does) change on its own branch — so re-read
+/// `.forgectl.yaml` from the feature's own worktree, when one exists, and
+/// prefer whatever it sets. Falls back to `db.effective_ci_command()` — the
+/// caller's own resolved answer — whenever there is no worktree, the
+/// worktree has no project file, or that file does not set `ci.command`;
+/// this is the same "no worktree" fallback `resolve_image_in`'s `dir: None`
+/// arm already establishes for the image spec, kept consistent here.
+fn resolve_ci_command_in(db: &Database, worktree: Option<&str>) -> Result<String, String> {
+    let fallback = db.effective_ci_command().to_string();
+    let source = db.ci_command_source();
+    if source == forge_core::config::Layer::Flag || source == forge_core::config::Layer::Env {
+        return Ok(fallback);
     }
+    if let Some(dir) = worktree {
+        if let Some(project) = forge_core::config::ProjectConfig::load(std::path::Path::new(dir))? {
+            if !project.ci.command.is_empty() {
+                return Ok(project.ci.command);
+            }
+        }
+    }
+    Ok(fallback)
+}
 
+pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
         .features
         .get(feature_id)
@@ -164,6 +193,34 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let branch = f.branch_name.clone();
     let branch_sha = f.branch_sha.clone();
     let trunk = db.effective_default_branch().to_string();
+
+    // Resolved relative to the feature's own worktree, when one exists — the
+    // same directory `ci_command` itself runs in below (the `Some(dir)` arm
+    // of the `match &worktree` further down), and the same directory
+    // `resolve_ci_command_in` re-reads `.forgectl.yaml` from just below. A
+    // `dockerfile:` spec (or a `ci.command`) read relative to this process's
+    // own CWD/config instead would silently build (or run) from whatever the
+    // *caller* (commonly the main checkout) has at that path, not the
+    // feature branch's, the moment a feature edits its own `ci/Dockerfile`
+    // or `.forgectl.yaml` and `run-ci` is invoked from elsewhere — see
+    // `run-ci-dockerfile-cwd-resolution` and, for the command string itself,
+    // `run-ci-command-not-worktree-scoped`. Computed once, up front — before
+    // the branch-existence check below, which does not depend on it and
+    // would find nothing here anyway for a branch with no worktree — and
+    // reused for the command resolution below plus both `Some`/`None` arms
+    // further down rather than calling `git_worktree_for_branch` twice.
+    let worktree = forge_git::git_worktree_for_branch(&branch);
+
+    // Checked before the branch-existence guard below, same as before the
+    // configuration split introduced `resolve_ci_command_in`: a `run-ci`
+    // with nothing configured anywhere refuses by name regardless of
+    // whether the branch happens to exist yet, rather than reporting
+    // "branch does not exist" for a feature that would have failed the same
+    // way once it did.
+    let ci_command = resolve_ci_command_in(db, worktree.as_deref())?;
+    if ci_command.is_empty() {
+        return Err("no ci_command configured (use set-ci-command)".to_string());
+    }
 
     if !forge_git::git_branch_exists(&branch) {
         return Ok(format!(
@@ -188,17 +245,6 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         );
     }
     forge_sandbox::refuse_without_docker()?;
-    // Resolved relative to the feature's own worktree, when one exists — the
-    // same directory `ci_command` itself runs in below (the `Some(dir)` arm
-    // of the `match &worktree` further down). A `dockerfile:` spec read
-    // relative to this process's own CWD instead would silently build from
-    // whatever the *caller* (commonly the main checkout) has at that path,
-    // not the feature branch's, the moment a feature edits its own
-    // `ci/Dockerfile` and `run-ci` is invoked from elsewhere — see
-    // `run-ci-dockerfile-cwd-resolution`. Computed once, up front, and
-    // reused for both the `Some`/`None` arms below rather than calling
-    // `git_worktree_for_branch` twice.
-    let worktree = forge_git::git_worktree_for_branch(&branch);
     let resolved_image = forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref())?;
     let sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
@@ -709,4 +755,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     include!("tests/sync.rs");
+    // See that file's own header comment for why this is a separate file
+    // `include!`d into the same module rather than a `mod` of its own.
+    include!("tests/ci_command_worktree.rs");
 }
