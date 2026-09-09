@@ -104,6 +104,7 @@ pub fn run_ci_script_in_with_grants(
     sandbox: Option<&SandboxConfig>,
     capabilities: &[String],
     flowd_socket: &Path,
+    ledger_ctx: Option<&exec::RunLedgerContext>,
     cache: &[CacheMount],
     cache_root: Option<&Path>,
 ) -> CiResult {
@@ -136,7 +137,7 @@ pub fn run_ci_script_in_with_grants(
         &extra_env,
         flowd_socket,
         cache_root,
-        &exec::RunLedgerContext::default(),
+        ledger_ctx.unwrap_or(&exec::RunLedgerContext::default()),
     );
 
     let evidence = read_ci_report(&report_path).unwrap_or_default();
@@ -188,7 +189,7 @@ pub fn run_ci_script_in(
     dir: Option<&str>,
     sandbox: Option<&SandboxConfig>,
 ) -> CiResult {
-    run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), &[], None)
+    run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), None, &[], None)
 }
 
 /// Judge a feature's test signal.

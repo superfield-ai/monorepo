@@ -325,6 +325,14 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let capabilities = db.ci_capabilities().to_vec();
     let flowd_socket = db.config().flowd_socket.value.clone();
     let cache = db.ci_cache().to_vec();
+    let project = db.config().store_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(|s| s.trim_end_matches(".plan").trim_end_matches(".plan.git").to_string()).unwrap_or_else(|| "unknown".to_string());
+    let ctx_sha = branch_sha.clone().unwrap_or_default();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
+    let ledger_ctx = forge_ci::exec::RunLedgerContext {
+        project: &project,
+        sha: &ctx_sha,
+        workflow_hash: &workflow_hash,
+    };
     let ci = match &worktree {
         Some(dir) => {
             let sandbox = with_override(sandbox.clone(), Some(dir.as_str()));
@@ -334,6 +342,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 Some(&sandbox),
                 &capabilities,
                 &flowd_socket,
+                Some(&ledger_ctx),
                 &cache,
                 Some(&cache_root),
             )
@@ -349,6 +358,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 Some(&sandbox),
                 &capabilities,
                 &flowd_socket,
+                Some(&ledger_ctx),
                 &cache,
                 Some(&cache_root),
             );
