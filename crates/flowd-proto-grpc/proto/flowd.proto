@@ -1,0 +1,255 @@
+syntax = "proto3";
+
+package flowd.v2;
+
+message OperationId {
+  string value = 1;
+}
+
+message Endpoint {
+  string address = 1;
+  string installation = 2;
+  string trust = 3;
+  string session = 4;
+}
+
+message ResourceLimits {
+  uint64 cpu_millicores = 1;
+  uint64 memory_bytes = 2;
+  uint64 disk_bytes = 3;
+}
+
+message CacheMount {
+  string name = 1;
+  string path = 2;
+}
+
+message ExecutionSpec {
+  string project_id = 1;
+  string workflow_digest = 2;
+  string source_oid = 3;
+  string execution_profile = 4;
+  repeated string commands = 5;
+  map<string, string> env = 6;
+  repeated string capabilities = 7;
+  repeated string secrets = 8;
+  repeated CacheMount cache = 9;
+  uint64 max_runtime_seconds = 10;
+  ResourceLimits resources = 11;
+}
+
+message SessionConstraints {
+  uint32 max_concurrent_runs = 1;
+  uint64 max_runtime_seconds = 2;
+  string source_oid = 3;
+  string workflow_digest = 4;
+  string execution_profile = 5;
+}
+
+message SessionContext {
+  string session_id = 1;
+  string parent_session = 2;
+  string installation = 3;
+  repeated string actions = 4;
+  SessionConstraints constraints = 5;
+  uint64 exp = 6;
+  uint64 nbf = 7;
+  string grant_id = 8;
+}
+
+message ServerInfo {
+  uint32 protocol_version = 1;
+  string build_version = 2;
+  string installation = 3;
+  repeated string profiles = 4;
+}
+
+message OperationResult {
+  int32 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+  uint64 duration_ms = 4;
+}
+
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  STDOUT = 1;
+  STDERR = 2;
+  STATE_CHANGE = 3;
+  PROGRESS = 4;
+  SECRET_REDACTED = 5;
+}
+
+message OperationEvent {
+  uint64 sequence = 1;
+  uint64 timestamp = 2;
+  EventKind kind = 3;
+  string payload = 4;
+}
+
+enum OperationStatus {
+  OPERATION_STATUS_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  RUNNING = 2;
+  SUCCEEDED = 3;
+  FAILED = 4;
+  CANCELLING = 5;
+  CANCELLED = 6;
+  RECONCILING = 7;
+  UNKNOWN = 8;
+}
+
+message OperationState {
+  OperationId operation_id = 1;
+  OperationStatus status = 2;
+  OperationResult result = 3;
+  repeated OperationEvent events = 4;
+  uint64 created_at = 5;
+  uint64 started_at = 6;
+  uint64 finished_at = 7;
+}
+
+enum CancellationResult {
+  CANCELLATION_RESULT_UNSPECIFIED = 0;
+  STOPPING = 1;
+  COMPLETED = 2;
+  TOO_LATE = 3;
+  NOT_FOUND = 4;
+}
+
+message CancelResult {
+  OperationId operation_id = 1;
+  CancellationResult result = 2;
+}
+
+message LeaseRenewal {
+  OperationId operation_id = 1;
+  uint64 new_expiry = 2;
+}
+
+enum ProtocolErrorCode {
+  PROTOCOL_ERROR_UNSPECIFIED = 0;
+  UNAUTHENTICATED = 1;
+  WRONG_IDENTITY = 2;
+  POLICY_DENIED = 3;
+  INVALID_REQUEST = 4;
+  RESOURCE_EXHAUSTED = 5;
+  STALE_PRECONDITION = 6;
+  UNAVAILABLE = 7;
+  EXECUTION_FAILED = 8;
+  CANCELLED_ERROR = 9;
+  UNKNOWN_OUTCOME = 10;
+  PROTOCOL = 11;
+  MESSAGE_TOO_LARGE = 12;
+}
+
+message ProtocolError {
+  ProtocolErrorCode code = 1;
+  string message = 2;
+  string expected = 3;
+  string got = 4;
+}
+
+message GetServerInfoRequest {}
+
+message GetServerInfoResponse {
+  ServerInfo info = 1;
+  ProtocolError error = 2;
+}
+
+message PreviewRunRequest {
+  ExecutionSpec spec = 1;
+}
+
+message PreviewRunResponse {
+  OperationId operation_id = 1;
+  repeated string warnings = 2;
+  ProtocolError error = 3;
+}
+
+message SubmitRunRequest {
+  ExecutionSpec spec = 1;
+  string idempotency_key = 2;
+}
+
+message SubmitRunResponse {
+  OperationId operation_id = 1;
+  ProtocolError error = 2;
+}
+
+enum GateActionType {
+  GATE_ACTION_UNSPECIFIED = 0;
+  SET_CI = 1;
+  SET_REVIEW = 2;
+  MERGE_FEATURE = 3;
+  SET_DEFAULT_BRANCH = 4;
+  IMPORT = 5;
+}
+
+message GateAction {
+  GateActionType type = 1;
+  string feature_id = 2;
+  string config_json = 3;
+  string verdict = 4;
+  string branch = 5;
+  string data_json = 6;
+}
+
+message PerformGateRequest {
+  GateAction action = 1;
+  string idempotency_key = 2;
+}
+
+message PerformGateResponse {
+  string output_json = 1;
+  ProtocolError error = 2;
+}
+
+message GetOperationRequest {
+  OperationId operation_id = 1;
+}
+
+message GetOperationResponse {
+  OperationState state = 1;
+  ProtocolError error = 2;
+}
+
+message WatchOperationRequest {
+  OperationId operation_id = 1;
+  uint64 from_sequence = 2;
+}
+
+message WatchOperationResponse {
+  repeated OperationEvent events = 1;
+  bool more = 2;
+  ProtocolError error = 3;
+}
+
+message CancelOperationRequest {
+  OperationId operation_id = 1;
+}
+
+message CancelOperationResponse {
+  CancelResult result = 1;
+  ProtocolError error = 2;
+}
+
+message RenewOperationLeaseRequest {
+  OperationId operation_id = 1;
+}
+
+message RenewOperationLeaseResponse {
+  LeaseRenewal renewal = 1;
+  ProtocolError error = 2;
+}
+
+service Flowd {
+  rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
+  rpc PreviewRun(PreviewRunRequest) returns (PreviewRunResponse);
+  rpc SubmitRun(SubmitRunRequest) returns (SubmitRunResponse);
+  rpc PerformGate(PerformGateRequest) returns (PerformGateResponse);
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
+  rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
+  rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
+  rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);
+}
