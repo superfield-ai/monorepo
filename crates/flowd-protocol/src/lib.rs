@@ -71,7 +71,7 @@ impl Endpoint {
             address: format!("https://127.0.0.1:{}", port),
             installation: installation.to_string(),
             trust: format!("platform-config://flowd/{}/trust", installation),
-            session: format!("runtime-credential://flowd/current-session"),
+            session: "runtime-credential://flowd/current-session".to_string(),
         }
     }
 }
