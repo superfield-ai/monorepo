@@ -48,7 +48,11 @@ impl Drop for ScratchInstall {
 /// see `dogfood_selfcheck.rs`'s own `build_scratch_install` for the
 /// original, fuller version this borrows the shape of.
 fn build_scratch_install(name: &str) -> ScratchInstall {
-    let dir = { sweep_dead_scratch_dirs_1526000c(); std::env::temp_dir() }.join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_1526000c();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "flowd-gate-policy-reload-itest-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -133,7 +137,11 @@ fn wait_for_socket(socket_path: &Path, timeout: Duration) -> bool {
 /// binaries that each spawn a real flowd (or create such a container) at
 /// once.
 fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
-    let path = { sweep_dead_scratch_dirs_1526000c(); std::env::temp_dir() }.join("flowd-real-process-reconcile.lock");
+    let path = {
+        sweep_dead_scratch_dirs_1526000c();
+        std::env::temp_dir()
+    }
+    .join("flowd-real-process-reconcile.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -241,7 +249,6 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
     let _ = child.wait();
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_1526000c() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -249,15 +256,24 @@ fn sweep_dead_scratch_dirs_1526000c() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

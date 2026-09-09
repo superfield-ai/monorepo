@@ -32,7 +32,11 @@ use std::process::{Command, Output, Stdio};
 const PLACEHOLDER: &str = "sweep-placeholder";
 
 fn scratch(name: &str) -> PathBuf {
-    let root = { sweep_dead_scratch_dirs_e8f14c75(); std::env::temp_dir() }.join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_e8f14c75();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-shell-commands-{}-{}",
         name,
         std::process::id()
@@ -177,7 +181,11 @@ fn sweep_dead_scratch_dirs() {
 /// returns that socket's path.
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
     sweep_dead_scratch_dirs();
-    let dir = { sweep_dead_scratch_dirs_e8f14c75(); std::env::temp_dir() }.join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_e8f14c75();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-shell-commands-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -845,7 +853,6 @@ fn slot_value(slot: &str) -> &'static str {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_e8f14c75() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -853,15 +860,24 @@ fn sweep_dead_scratch_dirs_e8f14c75() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

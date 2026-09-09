@@ -21,7 +21,11 @@ mod support;
 /// one spawns child processes of its own, and a fixed path under the shared
 /// temp directory is how sibling tests in this repo have collided before.
 fn scratch(name: &str) -> PathBuf {
-    let root = { sweep_dead_scratch_dirs_b658be1f(); std::env::temp_dir() }.join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_b658be1f();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-set-problem-{}-{}",
         name,
         std::process::id()
@@ -253,7 +257,6 @@ fn add_feature_refuses_a_blank_problem_as_well() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_b658be1f() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -261,15 +264,24 @@ fn sweep_dead_scratch_dirs_b658be1f() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

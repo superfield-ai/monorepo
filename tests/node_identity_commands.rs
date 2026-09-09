@@ -20,7 +20,11 @@ use std::process::{Command, Output};
 /// run at once, and a fixed path under the shared temp directory is how tests
 /// in this repo have collided before.
 fn scratch(name: &str) -> PathBuf {
-    let root = { sweep_dead_scratch_dirs_e5384410(); std::env::temp_dir() }.join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_e5384410();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-node-identity-{}-{}",
         name,
         std::process::id()
@@ -390,7 +394,6 @@ fn an_unnamed_caller_needs_force_to_release_its_own_claim() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_e5384410() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -398,15 +401,24 @@ fn sweep_dead_scratch_dirs_e5384410() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

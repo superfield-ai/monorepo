@@ -274,7 +274,11 @@ mod tests {
 
     #[test]
     fn hash_files_changes_when_the_named_files_content_changes() {
-        let dir = { sweep_dead_scratch_dirs_117651d5(); std::env::temp_dir() }.join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_117651d5();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-core-cache-hashfiles-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -308,7 +312,11 @@ mod tests {
 
     #[test]
     fn a_missing_hashed_file_still_resolves_rather_than_failing() {
-        let dir = { sweep_dead_scratch_dirs_117651d5(); std::env::temp_dir() }.join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_117651d5();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-core-cache-hashfiles-missing-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -352,7 +360,11 @@ mod tests {
 
     #[test]
     fn prepare_mounts_creates_one_host_directory_per_declared_path_and_returns_no_warnings() {
-        let root = { sweep_dead_scratch_dirs_117651d5(); std::env::temp_dir() }.join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_117651d5();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-core-cache-prepare-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -386,7 +398,11 @@ mod tests {
     /// caller further up never has a reason to fail a step over this.
     #[test]
     fn a_cache_root_that_is_actually_a_file_produces_a_warning_and_no_docker_arg() {
-        let root = { sweep_dead_scratch_dirs_117651d5(); std::env::temp_dir() }.join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_117651d5();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-core-cache-blocked-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -409,7 +425,11 @@ mod tests {
     /// that actually decides it.
     #[test]
     fn changing_the_key_changes_which_host_directory_a_mount_uses() {
-        let root = { sweep_dead_scratch_dirs_117651d5(); std::env::temp_dir() }.join(format!(
+        let root = {
+            sweep_dead_scratch_dirs_117651d5();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-core-cache-key-change-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
@@ -437,7 +457,6 @@ mod tests {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_117651d5() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -445,15 +464,24 @@ fn sweep_dead_scratch_dirs_117651d5() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

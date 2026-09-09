@@ -284,7 +284,11 @@ pub fn write_ref_blob(dir: &Path, ref_name: &str, content: &str) -> Result<(), S
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = { sweep_dead_scratch_dirs_d9901daa(); std::env::temp_dir() }.join(format!(
+    let tmp = {
+        sweep_dead_scratch_dirs_d9901daa();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-ref-blob-{}-{nanos}-{id}.tmp",
         std::process::id()
     ));
@@ -1542,7 +1546,6 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_d9901daa() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -1550,15 +1553,24 @@ fn sweep_dead_scratch_dirs_d9901daa() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

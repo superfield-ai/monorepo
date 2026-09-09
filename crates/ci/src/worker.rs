@@ -402,7 +402,11 @@ mod tests {
     const TEST_IMAGE: &str = "alpine:3";
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = { sweep_dead_scratch_dirs_5ce02478(); std::env::temp_dir() }.join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_5ce02478();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-ci-worker-{}-{}-{:?}",
             name,
             std::process::id(),
@@ -1052,7 +1056,6 @@ mod tests {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_5ce02478() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -1060,15 +1063,24 @@ fn sweep_dead_scratch_dirs_5ce02478() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

@@ -23,7 +23,11 @@ fn script() -> PathBuf {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root = { sweep_dead_scratch_dirs_2ba58eb8(); std::env::temp_dir() }.join(format!("forgectl-plugin-version-{}", name));
+    let root = {
+        sweep_dead_scratch_dirs_2ba58eb8();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-plugin-version-{}", name));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -455,7 +459,6 @@ fn this_repository_satisfies_the_invariant() {
     );
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_2ba58eb8() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -463,15 +466,24 @@ fn sweep_dead_scratch_dirs_2ba58eb8() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

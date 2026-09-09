@@ -825,7 +825,11 @@ mod tests {
     }
 
     fn dirty_repo(name: &str) -> PathBuf {
-        let root = { sweep_dead_scratch_dirs_1e26de7f(); std::env::temp_dir() }.join(scratch_name(name));
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name(name));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -845,7 +849,11 @@ mod tests {
     #[test]
     fn git_commit_with_subject_finds_the_merge_commit_by_exact_subject() {
         let _guard = lock_cwd();
-        let root = { sweep_dead_scratch_dirs_1e26de7f(); std::env::temp_dir() }.join(scratch_name("fg-subject-find"));
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name("fg-subject-find"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -873,7 +881,11 @@ mod tests {
     #[test]
     fn git_commit_with_subject_treats_regex_metacharacters_literally() {
         let _guard = lock_cwd();
-        let root = { sweep_dead_scratch_dirs_1e26de7f(); std::env::temp_dir() }.join(scratch_name("fg-subject-regex"));
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name("fg-subject-regex"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         sh(
@@ -1136,7 +1148,11 @@ mod tests {
             std::env::var(name).is_err(),
             "test variable must not already be set in this process"
         );
-        let dir = { sweep_dead_scratch_dirs_1e26de7f(); std::env::temp_dir() }.join(format!(
+        let dir = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(format!(
             "forge-git-run-inherited-env-test-{}",
             std::process::id()
         ));
@@ -1322,7 +1338,6 @@ mod tests {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_1e26de7f() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -1330,15 +1345,24 @@ fn sweep_dead_scratch_dirs_1e26de7f() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

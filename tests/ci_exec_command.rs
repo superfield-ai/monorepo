@@ -20,7 +20,11 @@ const REFUSED: i32 = 6;
 /// A real, in-process flowd on a scratch socket, for a spawned `forgectl`
 /// subprocess to reach — see [`Node`]'s doc comment.
 fn start_scratch_flowd() -> PathBuf {
-    let dir = { sweep_dead_scratch_dirs_81966172(); std::env::temp_dir() }.join(format!(
+    let dir = {
+        sweep_dead_scratch_dirs_81966172();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-ci-exec-test-flowd-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -70,8 +74,11 @@ fn skip_without_docker() -> bool {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let root =
-        { sweep_dead_scratch_dirs_81966172(); std::env::temp_dir() }.join(format!("forgectl-ci-exec-{}-{}", name, std::process::id()));
+    let root = {
+        sweep_dead_scratch_dirs_81966172();
+        std::env::temp_dir()
+    }
+    .join(format!("forgectl-ci-exec-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -683,7 +690,6 @@ fn a_node_told_it_has_zero_slots_is_refused_before_the_step_is_read() {
     assert_never_looked_for_a_plan(&out);
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_81966172() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -691,15 +697,24 @@ fn sweep_dead_scratch_dirs_81966172() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

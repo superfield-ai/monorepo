@@ -361,8 +361,11 @@ mod tests {
 
     #[test]
     fn runs_inside_the_given_directory() {
-        let dir =
-            { sweep_dead_scratch_dirs_72c11e19(); std::env::temp_dir() }.join(format!("forge-ci-run-dir-test-{}", std::process::id()));
+        let dir = {
+            sweep_dead_scratch_dirs_72c11e19();
+            std::env::temp_dir()
+        }
+        .join(format!("forge-ci-run-dir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("marker.txt"), "x").unwrap();
@@ -466,7 +469,6 @@ mod tests {
     }
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_72c11e19() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -474,15 +476,24 @@ fn sweep_dead_scratch_dirs_72c11e19() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {

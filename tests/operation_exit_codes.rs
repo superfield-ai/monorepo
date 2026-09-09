@@ -32,7 +32,11 @@ const NOT_APPLICABLE: i32 = 128;
 const FAILED: i32 = 1;
 
 fn scratch(name: &str) -> PathBuf {
-    let root = { sweep_dead_scratch_dirs_9c5eafa9(); std::env::temp_dir() }.join(format!(
+    let root = {
+        sweep_dead_scratch_dirs_9c5eafa9();
+        std::env::temp_dir()
+    }
+    .join(format!(
         "forgectl-operation-codes-{}-{}",
         name,
         std::process::id()
@@ -469,7 +473,6 @@ fn an_argument_the_command_rejects_is_refused_not_a_usage_error() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_9c5eafa9() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -477,15 +480,24 @@ fn sweep_dead_scratch_dirs_9c5eafa9() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue; };
-        if !name_str.contains("forge") && !name_str.contains("workctl") && !name_str.contains("trunk") { continue; }
-        
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("forge")
+            && !name_str.contains("workctl")
+            && !name_str.contains("trunk")
+        {
+            continue;
+        }
+
         let mut belongs_to_us = false;
         let mut has_pid = false;
         let mut all_pids_dead = true;
-        
+
         for part in name_str.split(|c: char| !c.is_ascii_digit()) {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Ok(pid) = part.parse::<u32>() {
                 has_pid = true;
                 if pid == std::process::id() {
