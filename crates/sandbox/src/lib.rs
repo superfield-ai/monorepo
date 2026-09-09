@@ -335,7 +335,11 @@ pub fn resolve_image(image: &str, docker_args: &[String]) -> Result<String, Stri
 /// sees always come from the same place. `dir: None` is byte-for-byte the
 /// old [`resolve_image`] behaviour (paths resolved against the caller's
 /// CWD), which is what every caller that never runs elsewhere still wants.
-pub fn resolve_image_in(image: &str, dir: Option<&str>, docker_args: &[String]) -> Result<String, String> {
+pub fn resolve_image_in(
+    image: &str,
+    dir: Option<&str>,
+    docker_args: &[String],
+) -> Result<String, String> {
     let Some(spec) = image.strip_prefix(DOCKERFILE_PREFIX) else {
         return Ok(image.to_string());
     };
@@ -365,8 +369,14 @@ pub fn resolve_image_in(image: &str, dir: Option<&str>, docker_args: &[String]) 
     let bytes = std::fs::read(&read_path)
         .map_err(|e| format!("cannot read Dockerfile {}: {}", read_path.display(), e))?;
     let tag = format!("forge-sandbox/{:016x}", fnv1a(&bytes));
-    
-    let mut args = vec!["build".to_string(), "-f".to_string(), build_path.clone(), "-t".to_string(), tag.clone()];
+
+    let mut args = vec![
+        "build".to_string(),
+        "-f".to_string(),
+        build_path.clone(),
+        "-t".to_string(),
+        tag.clone(),
+    ];
     for arg in docker_args {
         if let Some(proxy_val) = arg.strip_prefix("HTTP_PROXY=") {
             args.push("--build-arg".to_string());
