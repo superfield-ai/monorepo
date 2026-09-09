@@ -119,7 +119,7 @@ pub struct RunStepArgs<'a> {
     /// the caller has none (a flow step outside `ci-exec`'s worktree-per-sha
     /// model).
     pub sha: &'a str,
-    /// `ci_workflow_hash()`, for the same ledger line; empty on the same
+    /// `ci_cost_workflow_hash()`, for the same ledger line; empty on the same
     /// terms as `sha`.
     pub workflow_hash: &'a str,
 }

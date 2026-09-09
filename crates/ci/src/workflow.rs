@@ -4,7 +4,7 @@
 //! project that writes `ci.workflow` has every step's `capabilities:`/
 //! `cache:` parsed and validated (`ProjectConfig::validate`), folded into
 //! [`crate::exec::cost_workflow_hash`]'s sibling
-//! (`Config::ci_workflow_hash`) — and then nothing ever ran any of it. A
+//! (`Config::ci_cost_workflow_hash`) — and then nothing ever ran any of it. A
 //! capability request that reaches no executor is a request silently
 //! dropped, indistinguishable from one silently granted until someone reads
 //! the source, which is exactly the "no ad hoc scheduling mode" mistake this

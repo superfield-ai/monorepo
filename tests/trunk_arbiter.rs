@@ -123,7 +123,7 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));
     set_flowd_socket(&mut db_a, &socket, "concurrent-project");
     set_flowd_socket(&mut db_b, &socket, "concurrent-project");
-    let workflow_hash = db_a.config().ci_workflow_hash();
+    let workflow_hash = db_a.config().ci_cost_workflow_hash();
     seed_passing_run(
         &log_root,
         "concurrent-project",
@@ -264,7 +264,7 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
 
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));
     set_flowd_socket(&mut db, &socket, "arbiter-unreachable-project");
-    let workflow_hash = db.config().ci_workflow_hash();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
     seed_passing_run(
         &log_root,
         "arbiter-unreachable-project",

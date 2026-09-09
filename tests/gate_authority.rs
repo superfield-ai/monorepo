@@ -231,7 +231,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
 fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
     let (root, repo, store) = ready_repo("headline-push");
     let sha = head_sha(&repo, "feature/auth");
-    let workflow_hash = forge_core::config::Config::default().ci_workflow_hash();
+    let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
 
     let (socket, log_root) = start_scratch_flowd_granting(
         &["merge-feature"],
@@ -442,7 +442,7 @@ fn a_push_flowd_rejects_because_trunk_moved_reports_error_and_exits_failed() {
     git(&racer, &["push", "-q", "origin", "main"]);
 
     let sha = head_sha(&repo, "feature/auth");
-    let workflow_hash = forge_core::config::Config::default().ci_workflow_hash();
+    let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
     let (socket, log_root) = start_scratch_flowd_granting(
         &["merge-feature"],
         Some(forge_flowd::config::PushConfig {

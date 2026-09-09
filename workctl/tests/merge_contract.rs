@@ -292,7 +292,7 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
     )
     .trim()
     .to_string();
-    let workflow_hash = forge_core::config::Config::default().ci_workflow_hash();
+    let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
     let log_root = flowd.log_root();
     std::fs::create_dir_all(&log_root).unwrap();
     let ledger_line = serde_json::json!({

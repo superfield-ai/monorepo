@@ -79,7 +79,7 @@ pub const WORKFLOW_NAME: &str = "ci";
 pub struct ResultKey {
     pub sha: String,
     pub workflow: String,
-    /// `Config::ci_workflow_hash()` at the moment this key was computed.
+    /// `Config::ci_cost_workflow_hash()` at the moment this key was computed.
     pub workflow_hash: String,
     /// `Config::effective_ci_image()` at the moment this key was computed.
     pub image: String,
@@ -516,7 +516,7 @@ mod tests {
         // The literal test-plan claim, through the production gate
         // (`Database::check_merge_ready`) rather than the low-level reader
         // above. `key`'s `workflow_hash`/`image` are literal fixture strings
-        // `record` wrote directly, not a real `ci_workflow_hash()`/
+        // `record` wrote directly, not a real `ci_cost_workflow_hash()`/
         // `effective_ci_image()` output, so a *second* record is written —
         // this time under a real `Config`'s own real key, since a hash cannot
         // be reverse-engineered to match a config to it. Node B is given
@@ -535,7 +535,7 @@ mod tests {
         let real_key = ResultKey {
             sha: "shaCD".to_string(),
             workflow: WORKFLOW_NAME.to_string(),
-            workflow_hash: config.ci_workflow_hash(),
+            workflow_hash: config.ci_cost_workflow_hash(),
             image: config.effective_ci_image().to_string(),
         };
         write_step_result(

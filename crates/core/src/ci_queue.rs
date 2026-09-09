@@ -109,7 +109,7 @@ pub struct QueuedJob {
     pub sha: String,
     pub workflow: String,
     /// Folded from the step definition itself (see the module doc on why this
-    /// is not `Config::ci_workflow_hash()`), so `crate::plan::results`'s
+    /// is not `Config::ci_cost_workflow_hash()`), so `crate::plan::results`'s
     /// `(sha, workflow, workflow_hash, image)` key means the same thing for a
     /// job that ran through this queue as for one that ran through
     /// `run-ci`: the same step run against the same sha and image is the

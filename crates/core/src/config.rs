@@ -1372,38 +1372,19 @@ impl Config {
         }
     }
 
-    /// A hash of the parts of this project's CI configuration that determine
-    /// what running a step actually *means* — `ci-results-keyed-by-config`'s
-    /// half of a result's identity that is not the commit and not the image.
+    /// **Deprecated.** Disagrees with `forge_ci::exec::cost_workflow_hash`
+    /// (what `run-ci` records under); results written by `run-ci` can never
+    /// satisfy a lookup built here. Use [`Self::ci_cost_workflow_hash`]
+    /// wherever a hash is compared against a `run-ci` result.
     ///
-    /// `ci_command` and `ci_workflow` are what runs; `ci_env` and
-    /// `ci_docker_args` are named/flagged inputs to the container that can
-    /// change a run's outcome without touching either of those.
-    /// `ci_capabilities` (the single desugared `ci.command` step's own
-    /// request) and, as of `flowd-secrets`, each named `ci.workflow` step's
-    /// own `capabilities`/`secrets` are folded in too: what a step is
-    /// confined by and what it can read is exactly the kind of "what
-    /// running a step actually means" this hash exists to key a result on —
-    /// a step whose confinement or secret request changed needs a fresh
-    /// green run, not one recorded under a looser or tighter request.
-    /// Two fields on
-    /// this same struct are deliberately **excluded**, and both exclusions are
-    /// load-bearing rather than oversights:
-    ///
-    /// - `required_checks` says which recorded steps must be green to merge;
-    ///   it names nothing about what a step's own execution consists of, so
-    ///   toggling a check in or out of that list must not silently invalidate
-    ///   every result already recorded for it.
-    /// - `ci_image`/`sandbox_image` are tracked as the *other* half of a
-    ///   result's key (see [`Self::effective_ci_image`]) — folding it in here
-    ///   would collapse "different workflow" and "different image" into one
-    ///   indistinguishable hash, which is exactly the distinction
-    ///   `docs/technical/multimaster-forge.md` §6 keys a result on.
-    ///
-    /// Not cryptographic, and not meant to be: like `forge_sandbox`'s content
-    /// tag for a built `dockerfile:` image, this only has to change when the
-    /// definition does, not resist being forged by anyone who already has
-    /// write access to `.forgectl.yaml`.
+    /// Hashes `ci_command`, `ci_capabilities`, named `ci.workflow` step
+    /// `name`/`run`/`capabilities`/`secrets`, `ci_env`, and `ci_docker_args`.
+    /// Excludes `required_checks` and `ci_image`/`sandbox_image` (see
+    /// [`Self::effective_ci_image`]).
+    #[deprecated(
+        since = "0.1.0",
+        note = "disagrees with cost_workflow_hash; use ci_cost_workflow_hash instead"
+    )]
     pub fn ci_workflow_hash(&self) -> String {
         let mut bytes = Vec::new();
         bytes.extend(self.ci_command.value.as_bytes());
@@ -1417,18 +1398,6 @@ impl Config {
             bytes.push(0);
             bytes.extend(step.run.as_bytes());
             bytes.push(0);
-            // `flowd-secrets`, criterion 7: a named workflow step's own
-            // `capabilities`/`secrets` were not folded in before this
-            // feature — only the single desugared `ci.command` step's
-            // top-level `ci_capabilities` was (below). That gap meant two
-            // `ci.workflow` steps differing only in which capability or
-            // secret they request hashed identically, so a result recorded
-            // under the looser request would satisfy a merge gate for the
-            // tighter one and vice versa. Folded alongside `name`/`run` —
-            // "the parts of this project's CI configuration that determine
-            // what running a step actually means" (this method's own doc
-            // comment) includes exactly this for a named step, the same way
-            // it already does for the string-list fields below.
             for capability in &step.capabilities {
                 bytes.extend(capability.as_bytes());
                 bytes.push(0);
@@ -1450,6 +1419,61 @@ impl Config {
             bytes.push(0);
         }
         fnv1a_hex(&bytes)
+    }
+
+    /// The canonical workflow hash that `run-ci` records CI results under and
+    /// that the merge/lookup paths use to check them (`check-merge-ready`,
+    /// `merge-feature`, `sync_all`'s write-back).
+    ///
+    /// Replicates `forge_ci::exec::cost_workflow_hash` inline (forge-core
+    /// cannot depend on forge-ci): serializes the desugared `ci_command` step
+    /// as JSON via `serde_json`, then appends `ci_env` names and
+    /// `ci_docker_args` as NUL-terminated raw bytes when either list is
+    /// non-empty. `required_checks` and `ci_image`/`sandbox_image` are
+    /// excluded for the same reasons as in the deprecated [`ci_workflow_hash`].
+    ///
+    /// [`ci_workflow_hash`]: Self::ci_workflow_hash
+    pub fn ci_cost_workflow_hash(&self) -> String {
+        // Build the FlowStep that forge_ci::exec::ci_command_step produces.
+        // forge-core cannot depend on forge-ci (it is a dependency of it),
+        // so the step is constructed inline using forge-core's own type.
+        let step = crate::FlowStep {
+            id: "ci".to_string(),
+            prompt: String::new(),
+            expect: crate::FlowExpect::Json,
+            branches: Vec::new(),
+            default: None,
+            output: None,
+            if_condition: None,
+            run: vec![self.ci_command.value.clone()],
+            needs: Vec::new(),
+            runs_on: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            working_directory: None,
+            shell: None,
+            timeout_minutes: None,
+            container: None,
+            capabilities: self.ci_capabilities.value.clone(),
+            secrets: Vec::new(),
+            cache: self.ci_cache.value.clone(),
+        };
+        let mut encoded = match serde_json::to_vec(&step) {
+            Ok(b) => b,
+            Err(_) => return String::new(),
+        };
+        if !self.ci_env.value.is_empty() || !self.ci_docker_args.value.is_empty() {
+            encoded.push(0);
+            for name in &self.ci_env.value {
+                encoded.extend(name.as_bytes());
+                encoded.push(0);
+            }
+            encoded.push(0);
+            for arg in &self.ci_docker_args.value {
+                encoded.extend(arg.as_bytes());
+                encoded.push(0);
+            }
+        }
+        fnv1a_hex(&encoded)
     }
 }
 

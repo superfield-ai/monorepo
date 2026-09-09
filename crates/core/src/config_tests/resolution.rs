@@ -212,10 +212,11 @@
 
     /// The half of a result's key that lives in `ci_workflow_hash` changes
     /// when what a step *does* changes, and only then — this is
-    /// `ci-results-keyed-by-config`'s AC1 ("keyed by ... workflow definition
-    /// hash ... not sha alone"), pinned directly against the method rather
+    /// `ci-results-keyed-by-config`'s AC1 (\"keyed by ... workflow definition
+    /// hash ... not sha alone\"), pinned directly against the method rather
     /// than inferred from the merge-ready gate that consumes it.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_changes_with_the_command() {
         let mut config = Config::default();
         let base = config.ci_workflow_hash();
@@ -247,6 +248,7 @@
     }
 
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_changes_with_the_named_steps() {
         let mut config = Config::default();
         let base = config.ci_workflow_hash();
@@ -275,6 +277,7 @@
     /// itself, meaning a merge gate would accept a stale green run for a
     /// step that now asks for more (or less) than what actually ran.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_changes_when_a_named_steps_capabilities_or_secrets_change() {
         let base_step = CiStep {
             name: "push".to_string(),
@@ -345,6 +348,7 @@
     /// comment rather than assumed: toggling it must leave every already
     /// recorded result's key exactly as it was.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_is_unaffected_by_required_checks() {
         let mut config = Config {
             ci_command: Resolved {
@@ -367,8 +371,9 @@
 
     /// The image is tracked as a separate key component
     /// (`effective_ci_image`), not folded into this hash — otherwise
-    /// "different workflow" and "different image" would be indistinguishable.
+    /// \"different workflow\" and \"different image\" would be indistinguishable.
     #[test]
+    #[allow(deprecated)]
     fn workflow_hash_is_unaffected_by_the_image() {
         let mut config = Config {
             ci_command: Resolved {
@@ -383,6 +388,132 @@
             layer: Layer::Project,
         };
         assert_eq!(base, config.ci_workflow_hash());
+    }
+
+    // --- ci_cost_workflow_hash tests ---
+    // These pin the same key properties for the canonical hash that run-ci
+    // records under and that the merge/lookup paths now use.
+
+    /// `ci_cost_workflow_hash` changes when the command changes — the only
+    /// thing that determines what running a step actually does.
+    #[test]
+    fn cost_workflow_hash_changes_with_the_command() {
+        let mut config = Config::default();
+        let base = config.ci_cost_workflow_hash();
+        config.ci_command = Resolved {
+            value: "cargo test --workspace".to_string(),
+            layer: Layer::Project,
+        };
+        let changed = config.ci_cost_workflow_hash();
+        assert_ne!(
+            base, changed,
+            "a different ci_command must hash differently"
+        );
+        let same = Config {
+            ci_command: Resolved {
+                value: "cargo test --workspace".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            changed,
+            same.ci_cost_workflow_hash(),
+            "the same command must hash the same way every time"
+        );
+    }
+
+    /// `ci_cost_workflow_hash` changes when capabilities change (they are
+    /// folded into the desugared step and affect what the container gets).
+    #[test]
+    fn cost_workflow_hash_changes_with_capabilities() {
+        let base = Config::default().ci_cost_workflow_hash();
+        let with_cap = Config {
+            ci_capabilities: Resolved {
+                value: vec!["network".to_string()],
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_ne!(
+            base,
+            with_cap.ci_cost_workflow_hash(),
+            "capabilities change what the step is confined by"
+        );
+    }
+
+    /// Image is tracked as the other half of the result key — folding it
+    /// into this hash would collapse \"different workflow\" and \"different
+    /// image\" into one indistinguishable hash.
+    #[test]
+    fn cost_workflow_hash_is_unaffected_by_the_image() {
+        let config = Config {
+            ci_command: Resolved {
+                value: "make ci".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base = config.ci_cost_workflow_hash();
+        let with_image = Config {
+            ci_image: Resolved {
+                value: "rust:1.75".to_string(),
+                layer: Layer::Project,
+            },
+            ..config
+        };
+        assert_eq!(base, with_image.ci_cost_workflow_hash());
+    }
+
+    /// `required_checks` names *which* steps gate a merge, not what any one
+    /// step does — toggling it must not change the hash of an existing step.
+    #[test]
+    fn cost_workflow_hash_is_unaffected_by_required_checks() {
+        let config = Config {
+            ci_command: Resolved {
+                value: "make ci".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        let base = config.ci_cost_workflow_hash();
+        let with_checks = Config {
+            required_checks: Resolved {
+                value: vec!["ci".to_string(), "lint".to_string()],
+                layer: Layer::Project,
+            },
+            ..config
+        };
+        assert_eq!(
+            base,
+            with_checks.ci_cost_workflow_hash(),
+            "required_checks names which steps gate a merge, not what a step does"
+        );
+    }
+
+    /// `ci_cost_workflow_hash` and `ci_workflow_hash` are different algorithms
+    /// and produce different hashes for the same config — this is the root of
+    /// the bug this feature (`ci-workflow-hash-unification`) fixes, documented
+    /// as a regression guard so a future refactor cannot accidentally merge
+    /// the two back into one identical function and make this test vacuous.
+    #[test]
+    #[allow(deprecated)]
+    fn cost_workflow_hash_differs_from_legacy_workflow_hash() {
+        // Use a non-empty command so both hashes cover non-trivial input.
+        let config = Config {
+            ci_command: Resolved {
+                value: "cargo test --workspace".to_string(),
+                layer: Layer::Project,
+            },
+            ..Config::default()
+        };
+        assert_ne!(
+            config.ci_workflow_hash(),
+            config.ci_cost_workflow_hash(),
+            "the two hash functions use different algorithms and must produce different values \
+             for the same config; if they ever agree on all inputs, one of them is a dead \
+             duplicate of the other"
+        );
     }
 
     /// `ci.require_test_evidence` reaches `Config` the way every other

@@ -461,7 +461,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             let key = forge_core::plan::results::ResultKey {
                 sha,
                 workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
-                workflow_hash: db.config().ci_workflow_hash(),
+                workflow_hash: db.config().ci_cost_workflow_hash(),
                 image: db.effective_ci_image().to_string(),
             };
             let record = forge_core::plan::results::StepResultFile {

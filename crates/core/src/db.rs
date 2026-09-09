@@ -891,7 +891,7 @@ impl Database {
         let key = crate::plan::results::ResultKey {
             sha,
             workflow: crate::plan::results::WORKFLOW_NAME.to_string(),
-            workflow_hash: self.config.ci_workflow_hash(),
+            workflow_hash: self.config.ci_cost_workflow_hash(),
             image: self.config.effective_ci_image().to_string(),
         };
         required

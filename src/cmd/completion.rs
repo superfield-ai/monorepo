@@ -139,7 +139,7 @@ pub(super) fn execute(
             // force-with-lease, now sent to flowd as `expected_trunk_sha`
             // instead of being used for a local push.
             let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
-            let workflow_hash = db.config().ci_workflow_hash();
+            let workflow_hash = db.config().ci_cost_workflow_hash();
             let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let gate_result = forge_core::bound::gate(
                 forge_core::bound::GateArgs {

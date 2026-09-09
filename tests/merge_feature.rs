@@ -37,7 +37,7 @@ fn merge_feature_pushes_trunk_when_origin_is_configured() {
     sh(&repo, "git push -q origin main");
 
     let head_sha = db.features["a"].branch_sha.clone().unwrap();
-    let workflow_hash = db.config().ci_workflow_hash();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
     let (socket, log_root) =
         start_scratch_flowd_granting(&["merge-feature"], Some(push_config("origin")));
     set_flowd_socket(&mut db, &socket, "merge-push-test");
@@ -201,7 +201,7 @@ fn merge_feature_without_a_push_config_fails_cleanly_and_merges_nothing() {
     let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-no-push-config-test", "a");
 
     let head_sha = db.features["a"].branch_sha.clone().unwrap();
-    let workflow_hash = db.config().ci_workflow_hash();
+    let workflow_hash = db.config().ci_cost_workflow_hash();
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], None);
     set_flowd_socket(&mut db, &socket, "merge-no-push-config-test");
     seed_passing_run(
