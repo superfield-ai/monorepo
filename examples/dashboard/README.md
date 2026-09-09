@@ -326,6 +326,25 @@ effect of the crossing-minimisation heuristic: every row in every layer
 belongs to exactly one occupant, so an edge segment only ever travels at the
 y of a row it owns, and it can never cut through an unrelated node's box.
 
+The groups view also has a **nested groups** toggle, next to the view
+buttons. A group whose children are themselves groups — the phase-of-groups
+pattern, like `phase-flowd` — stops being a 0/0 node and renders as a light
+bounding box around its child groups, labelled with the parent's full name
+and a completion line derived from its children's states (all children done
+reads as complete). Nesting is a two-pass compound layout, not a static
+overlay: the box's children are laid out on their own graph, the box becomes
+one compound node of the main layout (sized to contain them), and dependency
+edges touching a box's children route to the box — so toggling visibly
+re-arranges the graph, with the flat groups moving into positions that leave
+room for the box, and the engine's no-edge-through-node-box guarantee
+extends to the boxes themselves. The features view honours the same toggle:
+a group with two or more drawn features gets a light box around them,
+labelled with the group's full name, while ungrouped features stay unboxed.
+The toggle is off by default. Static assets are served with
+`Cache-Control: no-store`, so a reload always gets the current code after a
+deploy — the browser can never keep serving a stale `app.js` or
+`dag-layout.js`.
+
 This replaced an earlier version where group positions and edge routes were a
 hand-maintained table (`LAYOUT`/`EDGES` in `public/app.js`) tuned for the
 ~14 groups the plan had at the time. It stopped scaling well before the plan

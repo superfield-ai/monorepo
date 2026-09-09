@@ -141,6 +141,7 @@ async function snapshot() {
   const leaseLength = parsed.lease_length ?? null;
 
   const groupOf: Record<string, string> = {};
+  const parentOf: Record<string, string> = {};
   const groups = Object.entries(db.groups).map(([id, g]: [string, any]) => {
     // Export today: [{Feature: "id"}]. File shape: [{kind:"feature",id:"…"}].
     // Accept both so a future export switch doesn't silently empty every group.
@@ -156,6 +157,23 @@ async function snapshot() {
       })
       .filter((x: any): x is string => Boolean(x));
     kids.forEach((k) => (groupOf[k] = id));
+    // A group's children can themselves be groups — a "phase" group whose
+    // kids are whole groups (phase-flowd today). Expose that nesting, in the
+    // same three shapes the feature mapping accepts, so the dashboard can
+    // draw a phase as a box around its children instead of a 0/0 node.
+    // Group progress above stays feature-only; this list is parentage, not
+    // progress.
+    const groupKids: string[] = g.children
+      .map((c: any) => {
+        if (c && typeof c === "object") {
+          if ("Group" in c) return c.Group;
+          if (c.kind === "group" && typeof c.id === "string") return c.id;
+          if (typeof c.id === "string" && !c.kind) return c.id;
+        }
+        return null;
+      })
+      .filter((x: any): x is string => Boolean(x));
+    groupKids.forEach((k) => (parentOf[k] = id));
     const done = kids.filter((k) => DONE.has(db.features[k]?.status)).length;
     return {
       id,
@@ -163,6 +181,7 @@ async function snapshot() {
       goal: g.goal,
       deps: g.depends_on ?? g.dependsOn ?? [],
       kids,
+      groupKids,
       done,
       n: kids.length,
       archived: g.active === false,
@@ -172,6 +191,7 @@ async function snapshot() {
 
   const byId = new Map(groups.map((g) => [g.id, g]));
   for (const g of groups as any[]) {
+    g.parent = parentOf[g.id] ?? null;
     g.blockedBy = g.deps.filter((d: string) => {
       const dep = byId.get(d);
       return dep && dep.done < dep.n;
@@ -507,12 +527,15 @@ const server = Bun.serve({
       });
     }
 
-    // Other static files out of public/, with a traversal guard.
+    // Other static files out of public/, with a traversal guard. no-store so
+    // a browser can never keep serving a stale app.js/dag-layout.js after a
+    // deploy — the JS drives the whole DAG view, so a cached copy would pin
+    // the page to an old layout while the server runs new code.
     const target = resolve(PUBLIC_DIR, pathname.slice(1));
     if (target.startsWith(PUBLIC_DIR)) {
       const file = Bun.file(target);
       if (await file.exists()) {
-        return new Response(file, { headers: { "cache-control": "no-cache" } });
+        return new Response(file, { headers: { "cache-control": "no-store" } });
       }
     }
 
