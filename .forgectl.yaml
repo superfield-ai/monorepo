@@ -10,5 +10,18 @@ ci:
   workflow: []
   required_checks: []
   capabilities: ['network', 'nested_containers']
+  docker_args:
+    - -e
+    - CARGO_TARGET_DIR=/workspace/target
+  cache:
+    - name: cargo-registry
+      paths:
+        - /usr/local/cargo/registry
+    - name: cargo-git
+      paths:
+        - /usr/local/cargo/git
+    - name: target
+      paths:
+        - /workspace/target
 sandbox:
   image: ''
