@@ -158,6 +158,7 @@ pub trait Transport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Response, ClientError>> + Send>>;
 
     /// Send a request and receive a stream of responses (server streaming).
+    #[allow(clippy::type_complexity)]
     fn server_stream(
         &self,
         conn: &mut Self::Connection,
@@ -281,7 +282,6 @@ pub mod json_codec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_flowd_protocol::*;
 
     #[test]
     fn client_config_default_constructs() {
