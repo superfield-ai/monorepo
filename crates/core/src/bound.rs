@@ -164,8 +164,16 @@ pub enum BoundError {
     /// The message is the fixed shape §4 specifies: the socket path, the
     /// command that needed it, and the check to run.
     Unreachable(String),
-    /// A response flowd sent could not be parsed as this protocol expects
-    /// (a length prefix but malformed/foreign JSON, an unrecognized `kind`).
+    /// A failure inside an established exchange, or a response flowd sent
+    /// that could not be parsed as this protocol expects: a length prefix
+    /// but malformed/foreign JSON, an unrecognized kind, a request frame
+    /// refused by this side's own size check, or a connection that closed
+    /// (or a response frame refused) between request and response.
+    /// Deliberately **not** [`BoundError::Unreachable`]: for any of these
+    /// the socket demonstrably answered, so the "flowd is not running"
+    /// diagnosis is wrong
+    /// (`flowd-v1-boundary-repairs` criterion 4: "the client read error is
+    /// not classified as unreachable").
     Protocol(String),
 }
 
@@ -325,7 +333,18 @@ pub mod wire {
     }
 
     /// Write one length-prefixed JSON frame: 4-byte big-endian length, then
-    /// that many bytes of `serde_json` (§4's framing).
+    /// that many bytes of `serde_json` (§4's framing). Refuses a payload
+    /// over [`MAX_FRAME_BYTES`] **before** writing anything, so an
+    /// oversized serialized result produces an explicit bounded outcome
+    /// rather than a half-written frame whose length prefix claims bytes the
+    /// reader is allowed to refuse — the write side of the same bounded-
+    /// memory property `read_frame` already enforces on the read side
+    /// (`flowd-v1-boundary-repairs` criterion 4: "the 16 MiB frame limit is
+    /// either enforced before execution or its failure mode is fixed and
+    /// tested"). `payload.len()` is already known here; comparing it costs
+    /// nothing before the syscalls, so the fixed failure mode is the safe
+    /// default even for a caller (like the server's response path) that, in
+    /// v1, cannot know the size until after execution.
     pub fn write_frame<W: std::io::Write>(writer: &mut W, payload: &[u8]) -> std::io::Result<()> {
         let len = u32::try_from(payload.len()).map_err(|_| {
             std::io::Error::new(
@@ -333,6 +352,12 @@ pub mod wire {
                 "frame too large for a u32 length prefix",
             )
         })?;
+        if len > MAX_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("frame of {len} bytes exceeds the {MAX_FRAME_BYTES}-byte limit"),
+            ));
+        }
         writer.write_all(&len.to_be_bytes())?;
         writer.write_all(payload)?;
         writer.flush()
@@ -522,6 +547,40 @@ fn unreachable_message(
     )
 }
 
+/// The `Protocol` error for a request that could not be written after the
+/// connection had already succeeded — including an oversized request frame,
+/// which [`wire::write_frame`]'s size check now refuses up front instead of
+/// only on the read side after execution. The socket demonstrably was
+/// reachable (connect succeeded), so this is a request/protocol failure,
+/// never an "unreachable" condition
+/// (`flowd-v1-boundary-repairs` criterion 4).
+fn request_write_error(socket_path: &Path, io_error: &std::io::Error) -> String {
+    format!(
+        "could not write the request frame to flowd at {} ({io_error}).\n  \
+         This is not an 'unreachable' condition — the socket answered and the request is \
+         being refused here, before any execution.",
+        socket_path.display()
+    )
+}
+
+/// The `Protocol` error for a response that never arrived after a
+/// successfully-written request. A read failure on an established exchange is
+/// not "flowd is not running": the socket demonstrably was reachable and the
+/// request was written, so the loss happened in the exchange itself — flowd
+/// closed the connection without a response, or the response frame was
+/// refused past this protocol's [`wire::MAX_FRAME_BYTES`] limit. Naming it a
+/// protocol/transport failure is exactly the honest classification this
+/// feature's criterion demands ("the client read error is not classified as
+/// unreachable").
+fn response_read_error(socket_path: &Path, io_error: &std::io::Error) -> String {
+    format!(
+        "flowd did not send a response on the established connection at {} ({io_error}).\n  \
+         This is not an 'unreachable' condition — the socket answered and the request was \
+         written; the exchange failed or the response was refused for exceeding the frame limit.",
+        socket_path.display()
+    )
+}
+
 /// Speak `docs/technical/daemon.md` §4's `run_step` protocol: send `args` to
 /// flowd at `socket_path` and return the finished run, or why it did not
 /// happen. `caller_command` names the command in the socket-unreachable
@@ -562,13 +621,11 @@ pub fn run_step(
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
-    wire::write_frame(&mut stream, &payload).map_err(|e| {
-        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
-    })?;
+    wire::write_frame(&mut stream, &payload)
+        .map_err(|e| BoundError::Protocol(request_write_error(socket_path, &e)))?;
 
-    let response_bytes = wire::read_frame(&mut stream).map_err(|e| {
-        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
-    })?;
+    let response_bytes = wire::read_frame(&mut stream)
+        .map_err(|e| BoundError::Protocol(response_read_error(socket_path, &e)))?;
     let response: wire::RunStepResponse = serde_json::from_slice(&response_bytes)
         .map_err(|e| BoundError::Protocol(format!("failed to decode response: {e}")))?;
 
@@ -674,13 +731,11 @@ pub fn dry_run(
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
-    wire::write_frame(&mut stream, &payload).map_err(|e| {
-        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
-    })?;
+    wire::write_frame(&mut stream, &payload)
+        .map_err(|e| BoundError::Protocol(request_write_error(socket_path, &e)))?;
 
-    let response_bytes = wire::read_frame(&mut stream).map_err(|e| {
-        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
-    })?;
+    let response_bytes = wire::read_frame(&mut stream)
+        .map_err(|e| BoundError::Protocol(response_read_error(socket_path, &e)))?;
     let response: wire::RunStepResponse = serde_json::from_slice(&response_bytes)
         .map_err(|e| BoundError::Protocol(format!("failed to decode response: {e}")))?;
 
@@ -759,13 +814,11 @@ pub fn gate(
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
-    wire::write_frame(&mut stream, &payload).map_err(|e| {
-        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
-    })?;
+    wire::write_frame(&mut stream, &payload)
+        .map_err(|e| BoundError::Protocol(request_write_error(socket_path, &e)))?;
 
-    let response_bytes = wire::read_frame(&mut stream).map_err(|e| {
-        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
-    })?;
+    let response_bytes = wire::read_frame(&mut stream)
+        .map_err(|e| BoundError::Protocol(response_read_error(socket_path, &e)))?;
     let response: wire::GateResponse = serde_json::from_slice(&response_bytes)
         .map_err(|e| BoundError::Protocol(format!("failed to decode response: {e}")))?;
 
@@ -1576,4 +1629,145 @@ mod tests {
     // is nothing left to test at that level here beyond what the pure
     // `resolve_flowd_binary` and `claim_unix_socket` tests above already
     // cover.
+
+    // ---- `flowd-v1-boundary-repairs` criterion 4: honest frame limits ----
+
+    /// The write side of the 16 MiB frame cap: a payload at or under
+    /// `MAX_FRAME_BYTES` goes through untouched, a payload one byte over is
+    /// refused by name **before** a single byte reaches the wire. This is the
+    /// fixed, bounded failure mode criterion 4 requires — an oversized
+    /// serialized result is not emitted as a half-written frame whose length
+    /// prefix claims more than the reader is allowed to take.
+    #[test]
+    fn write_frame_refuses_a_payload_over_max_frame_bytes_before_writing() {
+        let mut sink = Vec::new();
+
+        let at_limit = vec![0u8; wire::MAX_FRAME_BYTES as usize];
+        wire::write_frame(&mut sink, &at_limit).unwrap();
+        assert_eq!(sink.len(), 4 + wire::MAX_FRAME_BYTES as usize);
+
+        let mut ground = Vec::new();
+        let over_limit = vec![0u8; wire::MAX_FRAME_BYTES as usize + 1];
+        let err = wire::write_frame(&mut ground, &over_limit).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("16777216-byte limit"),
+            "the refusal must name the cap, got: {err}"
+        );
+        assert!(
+            ground.is_empty(),
+            "an oversized frame must be refused before writing a single byte"
+        );
+    }
+
+    /// Criterion 4's client-side half: a request whose serialized frame
+    /// would exceed the cap is refused **before execution** — `run_step`
+    /// fails locally at the write, nothing is delivered to the socket, and
+    /// the classification is `Protocol` (this end refused it), never
+    /// `Unreachable`.
+    #[test]
+    fn an_oversized_request_is_refused_client_side_before_any_execution() {
+        let (_scratch, socket_path) = scratch_socket("oversized-request");
+        // A real listener exists — so connect() succeeds and the only way
+        // `run_step` can fail is its own pre-write size refusal, not an
+        // unreachable socket.
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let commands = vec!["x".repeat(wire::MAX_FRAME_BYTES as usize + 1)];
+        let workdir = PathBuf::from("/tmp");
+        let err = run_step(
+            args(&sandbox, &commands, &workdir),
+            &socket_path,
+            "forgectl ci-exec",
+        )
+        .unwrap_err();
+        match err {
+            BoundError::Protocol(msg) => {
+                assert!(msg.contains("exceeds the 16777216-byte limit"), "{msg}");
+                assert!(msg.contains("before any execution"), "{msg}");
+                assert!(msg.contains("not an 'unreachable' condition"), "{msg}");
+            }
+            BoundError::Unreachable(_) => panic!(
+                "an oversized request refused locally is Protocol (this end refused it), \
+                 never Unreachable"
+            ),
+            other => panic!("expected Protocol, got {other:?}"),
+        }
+
+        // Nothing reached the server side: the queued connection (Linux keeps
+        // the connected-but-unaccepted peer in the backlog) carries no bytes —
+        // an EOF read before a single frame byte. (Reader side is that
+        // connection; writer side is the client stream `run_step` just
+        // dropped.)
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match listener.accept() {
+                Ok((mut conn, _addr)) => {
+                    let mut buf = [0u8; 16];
+                    let n = conn.read(&mut buf).unwrap();
+                    assert_eq!(
+                        n, 0,
+                        "no frame byte may reach the server for an oversized request"
+                    );
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the client connection never reached the backlog"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    }
+
+    /// Criterion 4's other half: a read failure inside an *established*
+    /// exchange — flowd demonstrably answered (it accepted the connection
+    /// and read the request), then the connection closed without a response —
+    /// is `Protocol`, never `Unreachable` ("flowd is not running"). The
+    /// socket-unreachable diagnosis is exactly wrong for this case, and the
+    /// test pins that the classification no longer collapses the two.
+    #[test]
+    fn run_step_read_failure_after_a_successful_write_is_protocol_not_unreachable() {
+        let (_scratch, socket_path) = scratch_socket("read-failure");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _addr) = listener.accept().unwrap();
+            // Read the request, then die without answering — flowd accepted
+            // the exchange and disappeared mid-way.
+            let _ = wire::read_frame(&mut conn);
+            drop(conn);
+        });
+
+        let sandbox = SandboxConfig {
+            image: "ci:1".to_string(),
+            ..Default::default()
+        };
+        let commands = vec!["true".to_string()];
+        let workdir = PathBuf::from("/tmp");
+        let err = run_step(
+            args(&sandbox, &commands, &workdir),
+            &socket_path,
+            "forgectl ci-exec",
+        )
+        .unwrap_err();
+        match err {
+            BoundError::Protocol(msg) => {
+                assert!(msg.contains("not an 'unreachable' condition"), "{msg}");
+                assert!(msg.contains("response"), "{msg}");
+            }
+            BoundError::Unreachable(_) => panic!(
+                "a read failure on an exchange flowd already acknowledged must be Protocol, \
+                 not Unreachable"
+            ),
+            other => panic!("expected Protocol, got {other:?}"),
+        }
+    }
 }

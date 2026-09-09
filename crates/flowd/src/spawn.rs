@@ -14,6 +14,26 @@
 //! matching `run_commands_env`'s existing contract, which every caller on
 //! the other side of the socket was already relying on.
 //!
+//! ## The disconnect-aborts-run contract, amended
+//!
+//! `docs/technical/daemon.md` §4 and §8 once promised "a client that
+//! disconnects during a `run_step` aborts it: flowd kills the container".
+//! That promise is **not implemented in v1, and the contract is hereby
+//! amended to name what is**: `run_step_commands` runs every command to
+//! completion with `Command::output()` — a synchronous wait that receives no
+//! client connection and reacts to nothing until the process exits. A client
+//! that disconnects mid-run is therefore *not* cancelled: flowd keeps
+//! executing the container to completion, records the completed run in the
+//! ledger, and only then discovers (at the response write) that the caller
+//! is gone. See the resolution row in `docs/flowd-transports.md` §2 and the
+//! amended rows in `daemon.md` §4/§8 (`flowd-v1-boundary-repairs`
+//! criterion 5 — this feature chose the "amend the documented contract"
+//! arm, not the "receive the connection and kill on disconnect" arm, which
+//! v2's operation lifecycle owns). The behavioral test
+//! `a_disconnecting_run_client_is_not_cancelled_the_run_completes` pins the
+//! amended contract: dropping a client mid-run never aborts the owned
+//! process tree.
+//!
 //! ## What this deliberately does not port from `run_confined`
 //!
 //! `crates/ci/src/exec.rs::run_confined` also measured CPU-usec and
