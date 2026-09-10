@@ -1,11 +1,12 @@
 # Communication and authority for agent-operated workflows
 
-Status: design proposal, 2026-09-09. This paper proposes changes; it does not
+Status: revised design proposal, 2026-09-10. This paper proposes changes; it does not
 describe a completed migration or supersede the current
 [daemon specification](technical/daemon.md). Implementation observations are
-based on source at `8e798f9638124509de462f9950eb8b661578af4f`. The transport,
-authorization, execution lifecycle, and portability decisions below should be
-adopted together rather than inferred from changing a socket type.
+initially based on `8e798f9638124509de462f9950eb8b661578af4f`; the v1 repair
+status below was checked against `3a792cb345f6aa1a5433a217272e2e6804cafc76`.
+The proposal distinguishes the chosen architecture from implementation and
+platform support that still need qualification.
 
 ## Abstract
 
@@ -20,8 +21,10 @@ The current Unix socket is a reasonable Linux IPC mechanism. Its peer UID is
 insufficient as the primary identity for these workloads. Replacing it with raw
 TCP would improve connectivity portability but leave authorization, execution
 integrity, and lifecycle problems unresolved. This paper proposes gRPC over
-HTTP/2 and mutually authenticated TLS/TCP as the portable baseline, with scoped
-session authorization checked by flowd on every operation. Unix sockets may
+HTTP/2 and server-authenticated TLS/TCP as the portable baseline, with opaque,
+scoped session credentials checked against flowd's state on every operation.
+Per-session certificates and signed authorization tokens are unnecessary for
+the initial design. Unix sockets may
 remain a compatibility transport, but connecting through one must not create
 authority unavailable through TCP.
 
@@ -32,6 +35,30 @@ enforcement requires placing the authority and protected resources beyond the
 worker's administrative reach. A same-user developer installation remains
 useful, but cannot honestly promise resistance to a hostile process with that
 user's full privileges.
+
+## Decision after review
+
+The product needs inexpensive local CLI operations, autonomous workflows,
+parallel CI across equivalent nodes, portable clients, and explicit control of
+privileged resources. These goals justify a portable service protocol. They do
+not justify an identity platform, a second work scheduler, or making every plan
+query depend on a running daemon.
+
+| Original proposal | Review finding | Revised decision |
+|---|---|---|
+| gRPC/TLS/TCP | Fits typed control calls and streaming across OS/container boundaries; speed and build cost were assumed | Retain one gRPC implementation and require a measured prototype before production adoption |
+| Session certificates plus signed grants plus live revocation state | Two credential lifecycles while flowd already has to consult its database | Server TLS plus opaque credentials; scope and delegation live in flowd |
+| Durable pending execution queue | Duplicates existing work selection and CI pull/retry ownership | Reserve capacity and admit, or immediately return busy |
+| Trust only the executing daemon's local ledger | Leaves peer CI unusable or implicitly trusted under the multimaster design | Protected executors sign receipts that existing git result sync can carry |
+| Short credential expiry and run cancellation | Renewal could extend authority indefinitely; RPC cancellation and daemon crashes had ambiguous effects | Absolute delegation horizons, durable admission, explicit cancel, and an independent execution watchdog |
+| Source/workflow hashes prove a passing gate | Caller labels, mutable workspaces, Dockerfile builds, and mixed attempts can break the binding | Authority-resolved execution manifests and complete attempt evidence; no claim that tests prove correctness |
+
+Signatures remain useful for execution receipts because a different node may
+verify them later. Session permissions are checked online by their issuer, so
+signed grants have no comparable requirement here. External identity issuers,
+mandatory client certificates, remote artifact upload, and a general workflow
+service are deferred. This choice retains an upgrade path without making those
+systems installation prerequisites.
 
 ## 1. The problem
 
@@ -66,8 +93,8 @@ does not grant secrets, container privileges, or permission to advance trunk.
 | Responsibility | Question | Proposed mechanism |
 |---|---|---|
 | Transport | Can endpoints exchange bounded messages? | HTTP/2 RPC over TLS/TCP |
-| Authentication | Which enrolled key controls this connection? | Mutual TLS with session identities |
-| Authorization | What may this session do now? | Scoped grants, live policy, resource checks |
+| Authentication | Which server is contacted, and which issued credential is presented? | Server TLS verification plus an opaque session credential |
+| Authorization | What may this session do now? | Live session scope, parent policy, resource checks |
 | Enforcement | Can the requester bypass that decision? | Protected execution and credentials outside its control |
 
 TCP provides a reliable, ordered byte stream, not application message boundaries
@@ -86,7 +113,8 @@ the run ledger, and a trunk-push credential. The original
 correctly identifies why putting that logic inside the caller's process did not
 protect resources from the caller.
 
-The current implementation has several properties relevant to this proposal:
+The initial implementation review found these properties; the following
+resolution table distinguishes them from the repairs now on main:
 
 | Evidence | Consequence |
 |---|---|
@@ -128,8 +156,8 @@ resources. A container may execute arbitrary code within its granted rights.
 OS identity remains useful for filesystem protection and transport admission.
 It does not separate two agents sharing an account. A software credential stored
 under that same account is also not an isolation boundary against unrestricted
-processes that can read it or control its owner. TLS authenticates possession
-of a key, not human intent.
+processes that can read it or control its owner. TLS authenticates the server;
+a bearer credential identifies a session by possession, not human intent.
 
 ### 3.1 Three supported deployment profiles
 
@@ -152,11 +180,11 @@ external authority must validate the operation and retain the protected
 resource, rather than merely sign whatever the worker asks it to sign.
 
 An external authority can constrain a compromised worker to its delegated
-rights, but root on that worker can use any session keys accessible there.
+rights, but root on that worker can use any session credentials accessible there.
 Treat the combined authority of all credentials resident on a worker as that
 worker's compromise budget. Distinguishing hostile sibling agents requires
 separate protected credential holders or separate worker isolation domains;
-issuing several certificates into one unrestricted account does not provide it.
+issuing several credentials into one unrestricted account does not provide it.
 
 For example, an external flowd cannot protect a trunk that root on the worker
 can already rewrite through another accepted credential or a local bare repo.
@@ -247,21 +275,25 @@ workflow protocol.
 Queues and brokers are appropriate when independent services need durable
 asynchronous delivery. Adopting one here would add another service and a second
 place to reason about authorization, acknowledgment, and scheduling. flowd
-needs a bounded execution admission queue, not a replacement for workctl or the
-git-backed plan. Shared memory and file/FIFO mailboxes similarly offer little
+needs bounded admission, not a pending work queue or a replacement for workctl
+or the git-backed plan. Shared memory and file/FIFO mailboxes similarly offer little
 advantage for this control-heavy workload once synchronization, ownership, and
 recovery are included.
 
 ### 4.6 Decision
 
-Use gRPC over mutually authenticated TLS/TCP as the v2 baseline on every client
+Use gRPC over server-authenticated TLS/TCP as the v2 baseline on every client
 platform. Default to loopback; enable a specific non-loopback listener only for
 an explicitly enrolled container, VM, or remote deployment. Keep raw TCP,
 unauthenticated loopback, and implicit credential downgrade out of the v2
 contract.
 
 The decisive advantage is a common endpoint across processes, containers, and
-OS boundaries once session authorization is required anyway. Unix sockets may
+OS boundaries once session authorization is required anyway. gRPC earns its
+place through shared schemas, explicit compatibility, streaming, and standard
+status/deadline machinery, not a throughput claim. HTTP with JSON remains a
+credible alternative if the prototype cannot meet the CLI/packaging budget;
+do not ship both public protocols. Unix sockets may
 remain for migration or a demonstrated local integration need. Do not require
 three native IPC implementations before shipping the portable client.
 
@@ -274,7 +306,7 @@ The project boundaries from [architecture.md](architecture.md) and
 |---|---|
 | workctl | Choose work, manage worker lifetimes, invoke vendors, and correlate generic session IDs with agent sessions; obtain only delegated authority |
 | forgectl / forge-ci | Read the local plan, derive forge facts, translate run and gate operations, and use the shared flowd client; remain unaware of models and prompts |
-| flowd | Authenticate sessions, enforce grants and limits, execute confined steps and protected git actions, and own durable operation records |
+| flowd | Authenticate sessions, enforce scope and limits, execute confined steps and protected git actions, and own durable operation records and receipts |
 | forge-sandbox | Implement confinement for the selected runtime; keep one shared mechanism rather than a new isolation implementation in the RPC layer |
 
 Add a small protocol package and client package without plan, vendor, or
@@ -289,7 +321,7 @@ flowchart LR
     O[Operator enrollment and policy] --> F[flowd authority]
     W[workctl orchestration] --> C[forgectl / forge-ci client]
     A[Worker subprocess] --> C
-    C -->|mTLS plus scoped session grant| F
+    C -->|TLS plus scoped session credential| F
     F --> R[Confined runtime and execution storage]
     F --> L[Operation journal and scrubbed logs]
     F --> G[Protected git push]
@@ -302,6 +334,13 @@ flowd still does not discover peers, synchronize plans, select features, or
 schedule a workflow DAG. Cross-machine access is an explicit amendment to the
 current local-only daemon contract, not a central coordinator.
 
+`show-plan`, status, feature selection, ordinary plan editing, and readiness
+computed from cached facts remain local even when flowd is unavailable. Only
+protected effects and explicitly requested operation inspection need RPC.
+forgectl remains the owner of merge readiness; flowd enforces the narrower
+authorization, execution-evidence, and ref-update conditions for the protected
+push. A proposal or cached readiness result is not permission to push.
+
 ## 6. Enrollment, session identity, and authorization
 
 ### 6.1 A small authority without a mandatory identity service
@@ -312,74 +351,58 @@ credential through a trusted installer or an independently verified fingerprint.
 Do not trust the first process listening on the configured port. A discovered
 address is a routing hint; server authentication remains mandatory.
 
-For a single installation, flowd can issue short-lived session certificates and
-authorization grants under operator-configured policy. No OAuth server or
-organization-wide CA is required. Organizations can configure a trusted
-external issuer later, but accepting that issuer must not bypass flowd's own
-policy. Keep TLS CA keys, grant-signing keys, trunk-push keys, and existing
-forgectl node-pairing keys separate in purpose and custody.
+For a single installation, flowd issues opaque session credentials under its
+own policy. No OAuth server, client-certificate CA, or external issuer is
+required. Keep server TLS keys, execution-receipt signing keys, trunk-push keys,
+and existing forgectl node-pairing keys separate in purpose and custody.
+The credential is valid only at the installation that issued it; clients
+associate it with that installation's authenticated endpoint and never forward
+it following a redirect or to a different peer.
 
 The operator enrolls a controller with a bounded maximum scope. workctl may use
-that controller credential to request child sessions, but it cannot sign or
-expand grants itself. flowd verifies the parent and issues the intersection of
+that controller credential to request child sessions, but it cannot create or
+expand authority itself. flowd verifies the parent and issues the intersection of
 parent authority, requested scope, and current local policy. Revoking a parent
 revokes its descendants. A controller is only protected from its children when
 deployment isolation actually prevents them reading or exercising its
 credentials. In developer mode that is an acknowledged limitation.
 
-Certificates authenticate sessions. Authorization additionally names permitted
-operations, resource bindings, expiration, and limits. A human-readable agent
-name is metadata associated with an issued session, not the authentication
-mechanism. A shell user may enroll through the same generic mechanism without
-flowd needing to know an LLM exists.
+Bootstrap creates the first operator credential through a trusted installer
+or an out-of-band administrative command. It is not an unauthenticated network
+method. On a protected installation only an enrolled administrator may create
+controllers; ordinary worker sessions cannot access that administrative route.
+One-time pairing, if later offered, needs expiry, attempt limits, explicit
+server identity verification, and atomic consumption before enabling it.
 
-The enrolling client generates its session key and proves possession during
-enrollment; flowd need not distribute private keys. Renewal requires a still
-authorized session or controller, preserves or narrows scope, and issues a new
-certificate-bound grant when the certificate changes. Keep overlapping server
-trust anchors for deliberate rotation, with a bounded transition period.
-Failure to renew never re-enrolls the client automatically as an operator.
+### 6.2 Session representation and checking
 
-### 6.2 Grant representation and checking
+Generate at least 256 bits of random secret material using the OS cryptographic
+random generator. Return a new credential once over authenticated TLS; store a
+SHA-256 verifier rather than its raw secret. This is a random machine secret,
+not a user-chosen password. A public credential ID may select its verifier;
+compare verifiers in constant time. A credential version belongs to one stable
+session ID, which survives rotation. The session ID itself authorizes nothing.
 
-There are several plausible authorization representations. Static roles on
-client certificates are simple but too coarse for exact revisions and live
-delegation. An opaque grant ID bound to the authenticated session, with all
-scope held in flowd's database, is a strong and simpler alternative for a
-single authority. Signed grants make the delegated scope an independently
-verifiable artifact and support an external issuer later, but introduce signing
-key rotation and parser requirements. They do not remove the live state needed
-for revocation, quotas, or single-action admission. This proposal prefers
-signed grants for explicit delegation; the prototype should compare their
-operational cost against opaque grants before fixing the wire representation.
+Send the credential in gRPC authorization metadata using the Bearer convention,
+never in URLs or process command arguments. This follows the possession and
+transport considerations of [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html)
+without requiring OAuth. Theft of the credential permits its scoped actions;
+this design makes no proof-of-possession claim beyond possession of that secret.
+Client certificates could mitigate token-only theft when their keys have
+independent protection, but are deferred until a deployment requires it.
 
-Use a narrowly specified signed grant format implemented with maintained
-cryptographic libraries. A JWT/JWS profile is a plausible concrete choice:
-pin allowed algorithms and issuer keys, require issuer/audience/type/time
-validation, and reject unsupported critical semantics. These requirements
-follow [JWT best practices, RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html);
-they are not fulfilled by merely decoding JSON.
-
-Bind a grant to the session's client certificate so copying the grant alone
-does not permit use on a different authenticated connection. The certificate
-thumbprint mechanism in
-[RFC 8705](https://www.rfc-editor.org/info/rfc8705/) provides a standard pattern.
-Adopting that binding does not require implementing the entire OAuth protocol
-or claim OAuth interoperability for this project-specific grant. A stolen
-grant and its associated usable private key still carry the delegated rights.
-
-An illustrative grant payload, before signing, is:
+The authoritative record lives in flowd, for example:
 
 ```json
 {
-  "iss": "flowd:installation-42",
-  "aud": "flowd:installation-42",
-  "sub": "session-8f31",
-  "jti": "grant-c612",
-  "parent": "controller-session-19",
-  "nbf": 1788955200,
-  "exp": 1788955500,
-  "cnf": { "x5t#S256": "<session-certificate-thumbprint>" },
+  "installation": "installation-42",
+  "session_id": "session-8f31",
+  "credential_id": "credential-c612",
+  "credential_verifier": "sha256:<random-secret-verifier>",
+  "parent_session": "controller-session-19",
+  "expires_at": "2026-09-10T12:15:00Z",
+  "absolute_not_after": "2026-09-10T16:00:00Z",
+  "may_delegate": false,
   "project_id": "project-ctl-registered-id",
   "actions": ["run.submit", "operation.read", "operation.cancel"],
   "constraints": {
@@ -392,34 +415,48 @@ An illustrative grant payload, before signing, is:
 }
 ```
 
-flowd checks signature, audience, certificate binding, session/parent status,
-expiry, action, project, resource scope, and the current policy before admitting
-an operation. Recheck relevant policy and grant validity before a queued
-operation starts. Authority is always the intersection, never a union that lets
-one permissive layer override another. UID, SID, and PID can enrich records or
-restrict admission further; they cannot manufacture missing session authority.
+This is illustrative storage data, not a request a caller can submit to grant
+itself scope. flowd resolves the credential to the record and checks the live
+session and all ancestors, current policy, action, project, exact resource
+bindings, and quotas on every call. Unknown credentials and unsupported scope
+semantics fail closed. OS peer data can restrict access further or enrich logs;
+it never creates missing session authority. Checks and resource reservation
+must share a transaction/policy generation so concurrent revocation cannot be
+lost between a check and admission.
 
 Charge concurrency and cumulative resource budgets to the parent session tree
 as well as each child. Creating more child sessions or requesting another token
 must not multiply a controller's allocation. Long-lived watches recheck session
 expiry and revocation and close when access ends; authentication at the start
-of a stream is not permission to read indefinitely.
+of a stream is not permission to read indefinitely. Reject new actions after a
+revocation transaction commits. Watchers stop at their next authorization
+check, no later than one second after it; bytes already delivered cannot be
+withdrawn. Cap delegation depth (initially four) and session creation rates.
 
-Short expiry bounds use when disconnected, but is not immediate revocation.
-Keep active sessions, parent relationships, and revocations in flowd's durable
-local authority state. Initially use installation-local issuance so every
-request sees local revocation state. An external issuer integration must define
-its revocation freshness and fail-closed behavior before being enabled.
+Renewal requires a valid session or its authorized controller and cannot move
+`absolute_not_after`, enlarge scope, or exceed any ancestor's lifetime. Only
+an administrator may establish a new controller horizon. Short credential
+expiry alone does not bound authority if renewal can extend it forever.
+Rotate credentials on a stable session with a bounded overlap (initially at
+most 60 seconds); emergency revocation invalidates both versions. Use server
+time for authorization and monotonic timers for active deadlines; after a
+detected backward clock jump, stop new admissions until time is trustworthy.
+Expiry/revocation checks run on every RPC even over a reused TLS connection.
 
-A grant may allow repeated bounded run submissions. A merge authorization
-should instead bind the exact project, feature, head object, approved workflow,
-expected trunk object, and destination. Restricting that operation does not
-require human approval for every merge: an enrolled controller can request it
-under standing policy, subject to flowd's own execution evidence and checks.
-Expiry controls admission; accepted runs have separately enforced runtime and
-lease limits. Emergency revocation prevents new work and requests cancellation
-of running work where cancellation is safe. A push already in progress may
-complete; its result must still be reconciled and recorded.
+A session may allow repeated bounded run submissions. A merge request binds
+the exact project, feature, head object, approved workflow, expected trunk
+object, and destination. Standing controller policy can authorize this without
+an operator prompt per merge. When a one-action delegation is needed, store its
+exact request binding and consumed operation ID in flowd, atomically with
+admission; no signed token is needed. A consumed delegation can recover that
+same operation with valid read authority but never authorize another effect.
+
+Expiry controls admission and lease renewal. Accepted work has a bounded
+execution lifetime recorded at admission. Revocation prevents new actions and
+requests cancellation of existing runs; an already initiated push may still
+complete. Recheck policy immediately before the push, record that decision,
+and report any later completion even if revocation raced it. Neither credential
+expiry nor revocation can undo an external effect.
 
 ### 6.3 Credential handling and confused authority
 
@@ -428,12 +465,12 @@ environment dumps, prompts, logs, or image layers. Supply only the child
 session's required credential to its client, using an inherited handle or
 restricted runtime credential location suitable for that deployment. Handle
 inheritance reduces accidental disclosure; it does not isolate an unrestricted
-same-user attacker. Do not pass the client's grant into the CI subprocess just
+same-user attacker. Do not pass the client's credential into the CI subprocess just
 because that subprocess was launched by the client.
 
 A container genuinely needing further operations receives an explicitly
 delegated child session with a strict subset of rights. A generic broker that
-accepts arbitrary requests and signs them with a stronger credential would
+accepts arbitrary requests and relays them using a stronger credential would
 defeat this scheme. Enrollment is a separate administrative surface with
 separate permissions, unavailable to ordinary run credentials.
 
@@ -445,43 +482,71 @@ locations, approved execution policies, and fixed push destinations. A caller
 cannot nominate an arbitrary host path or git URL and thereby enlist flowd's
 privileged credentials against it.
 
+### 7.1 Authority-resolved execution
+
 For gate-quality runs, flowd fetches the named immutable source object into its
-own execution storage and verifies the object it checked out. It validates the
-workflow against the project's approved policy and computes the executed
-workflow digest itself. A requested hash is an expected value to compare,
-never a fact to copy into the ledger. The workflow parser can be shared without
-teaching flowd about feature scheduling or prompt execution.
+own fresh execution storage and verifies the object it checked out. It resolves
+the workflow, commands, defaults, allowed parameter values, environment, secret
+references, mounts, network policy, and runtime profile from registered project
+policy and verified source. Caller-supplied rendered commands cannot become
+trusted merely by accompanying an approved workflow hash. Dependency fetching,
+submodules, git filters/hooks, and image resolution must not execute candidate
+code with the authority's credentials. They are disabled or explicitly handled
+by the execution policy in the confined preparation stage.
 
-Execution evidence binds at least project ID, source object and object format,
-workflow digest, resolved image digest and target platform, execution profile,
-operation ID, and outcome. Policy defines whether CI must cover a feature head
-or the exact merge candidate. If the latter, materialize and test that candidate
-before pushing it; a passing feature head does not automatically prove a new
-merge commit. flowd verifies the actual pushed object against the accepted
-evidence and expected trunk ref.
+A requested hash is an expected value to compare, never a fact to copy into the
+ledger. The shared workflow parser resolves `run:` steps; this does not give
+flowd prompt execution or feature scheduling. Candidate tests can change under
+the project's normal rules. The top-level gate definition comes from registered
+policy or an explicitly permitted policy-update rule, so changing a candidate's
+CI file cannot silently remove required checks. This needs no new human review
+gate for each change.
 
-For a workflow with several required steps, a single successful step is not a
-passing workflow. Bind each step result to the same verified execution manifest
-and require the entire policy-designated set before allowing a merge. workctl
-or forge-ci still orders those submissions; flowd validates completeness for a
-gate without selecting work from the plan. Trusted workflow changes require an
-operator-approved policy update, or a pre-authorized rule for adopting them;
-editing the candidate branch's CI file cannot silently redefine a passing gate.
+Preserve the sequential CI semantics in
+[`workflow.rs`](../crates/ci/src/workflow.rs): one admitted **execution
+attempt** reserves one slot and owns one shared workspace for its required
+steps. `BeginExecution` resolves its immutable manifest and returns an execution
+ID. forge-ci/workctl submits each next step against that ID; flowd accepts only
+the next permitted step from the manifest, never arbitrary replacement commands.
+An attempt is ready for submissions only after preparation succeeds. Intermediate
+workspace changes belong to this attempt. They are not a new
+checkout, nor may another session mount or mutate it. A failed, cancelled, or
+abandoned attempt cannot later become passing by retrying only its failed step.
+A new attempt starts fresh and reruns the complete required sequence. A bounded
+lease covers gaps between submissions as well as execution. This is an execution
+context, not a durable pending-work queue or a workflow DAG scheduler. Terminal
+failure starts cleanup; final required-step success starts finalization and
+receipt creation. Release the slot only after owned processes and required
+cleanup are confirmed. The shared client must remove its old independent slot
+and worktree ownership on this v2 path: a client-side lock that disappears on
+disconnect must not advertise the daemon's still-running capacity as free.
+
+Dockerfile builds are executions too. A pinned resulting image digest alone
+does not prove that an approved recipe, context, base image, entrypoint, or test
+command produced the result. Resolve and record those inputs and build in a
+separately confined builder, without authority-host mounts or push credentials.
+Do not silently replace `dockerfile:` support with a prebuilt-image-only service;
+this repository uses a Dockerfile for CI. Developer-provided images can be useful
+without qualifying as approved gate inputs.
 
 To bind authorization to structured operation arguments, define one versioned
 normalization of the execution specification, including defaults. Do not hash
-arbitrary protobuf serialization and assume canonical bytes. One workable
-option is a restricted JSON representation serialized through
+arbitrary protobuf serialization and assume canonical bytes. Use a restricted,
+versioned JSON representation serialized through
 [RFC 8785 JCS](https://www.rfc-editor.org/rfc/rfc8785.html), with cross-language
-test vectors. Hash algorithm, schema version, and git object format are
-explicit. Sensitive environment values must not leak into public digest
-manifests; use protected secret references and authority-recorded versions.
+test vectors. Define integers within its interoperable range, explicit string
+encodings for larger counters, absent/default handling, and reject duplicate
+keys and unknown security-relevant fields. Protobuf's deterministic output is
+[not a canonical serialization](https://protobuf.dev/programming-guides/serialization-not-canonical/).
+Hash algorithm, schema version, and git object format are explicit. Sensitive
+environment values must not leak into public digest manifests; use protected
+secret references and authority-recorded versions.
 
 Developer runs may use registered mutable workspaces for iteration, but those
-results must not satisfy a protected merge gate. Remote runs accept source
-objects or explicitly bounded artifact uploads, not a laptop's absolute path.
-Workspace edits and results return as authorized artifacts or git objects. Any
-archive importer rejects traversal, escaping links, and excessive expansion.
+results must not satisfy a protected merge gate. Initial remote runs use git
+objects reachable from registered repositories, not a laptop's absolute path.
+General artifact upload and workspace synchronization are deferred; adding them
+would require separate traversal, link, size, and credential-boundary rules.
 
 Containers receive only the selected workspace, scoped caches, named secret
 deliveries, and permitted network routes. No host Docker socket or controller
@@ -498,6 +563,64 @@ disposable execution VM for those grants. Cache access likewise needs project
 and trust-level separation; an untrusted writable cache must not silently
 become a trusted input for a privileged run.
 
+### 7.2 Evidence across equivalent nodes
+
+The product allows CI on peer nodes and exchanges forge facts through git.
+Requiring every merge authority to have executed the tests itself would break
+that model. Each protected executor therefore signs a versioned execution
+receipt with a dedicated [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html)
+key held outside worker access. Each project's
+merge policy explicitly lists trusted executor keys and allowed profiles. This
+is project trust configuration, not a new federation service. Existing git
+result sync carries receipts; it does not confer trust on them.
+
+Sign a domain-separated canonical payload (for example
+`flowd.execution-receipt.v1` followed by a NUL byte and the JCS payload). It binds
+issuer/key ID, project ID, source object and object format, execution and attempt
+IDs, resolved manifest digest, policy version, ordered required step IDs and
+results, image/build provenance and platform, execution profile, timestamps,
+and final outcome. A receipt is issued only from committed execution records
+after required termination/cleanup checks. Verification rejects unsupported
+schemas, algorithms, duplicate fields, and untrusted keys. Publish the manifest
+alongside the receipt, without secrets, so the verifier can check its contents
+against policy instead of trusting an unexplained digest.
+
+A gate verifies the signature, current executor trust/revocation policy, exact
+project/source binding, allowed manifest/policy version and runtime profile,
+freshness under configured clock skew, and the entire required step sequence
+from **one successful attempt**. Mixing successes from different retries or
+nodes is not a passing execution. Candidate-dependent policy may permit several
+whole executions, but must state that rule explicitly. Worker-writable plan
+facts, self-reported node names, and existing worker-readable node signing keys
+are not substitutes for a protected executor signature.
+
+This proves that a trusted executor ran the specified inputs and observed the
+recorded outcome. It does not prove tests are meaningful, dependencies are
+reproducible, or code is correct. It also cannot protect against an executor's
+own administrator falsifying evidence. Developer-mode receipts must not satisfy
+an isolated gate merely because they have a cryptographically valid signature.
+
+### 7.3 Exact protected ref updates
+
+Default protected merge policy tests the exact candidate object that will be
+pushed, with the expected trunk object as its required parent (or an explicitly
+allowed fast-forward ancestor). Feature-head-only testing is a weaker opt-in
+policy, not equivalent evidence. A moved trunk means conflict and rebuilding
+and retesting the candidate; a fresh merge commit cannot borrow the old result.
+The caller can prepare the candidate and publish it to an allowed staging ref
+in the registered repository before testing. flowd fetches and verifies that
+exact object; it need not become a merge planner or accept arbitrary uploads.
+
+Resolve the destination from the project registry, use the full ref name, and
+push the exact new object ID with an explicit expected-old-object condition.
+Git's [explicit force-with-lease form](https://git-scm.com/docs/git-push)
+provides a ref precondition, not an ancestry guarantee: separately reject
+rewinds and unauthorized histories. Persist old/new IDs, destination, receipt
+bindings, and the decision before issuing the push. Recheck live gate policy
+immediately before that effect. An uncertain response is reconciled, never
+automatically converted into a new push request. Protection also requires that
+the worker cannot bypass flowd using its own credential to update that ref.
+
 ## 8. RPC and operation lifecycle
 
 ### 8.1 A bounded service surface
@@ -512,17 +635,37 @@ source or interpreting an agent's intentions.
 |---|---|
 | `GetServerInfo` | Authenticated protocol/build/profile information; no plan or grant enumeration |
 | `PreviewRun` | Resolve one concrete request without starting it; still requires scoped authorization |
-| `SubmitRun` | Validate and durably admit a bounded execution; return its operation ID |
+| `BeginExecution` | Admit preparation of a run-only manifest and reserve capacity, or return busy; return durable execution and preparation-operation IDs |
+| `SubmitRun` | Durably admit the next manifest step in that execution; return its operation ID |
+| `GetExecution` | Read authorized attempt state, readiness, step IDs, and final receipt |
 | `PerformGate` | Admit a typed gate action with exact arguments and an idempotency key |
 | `GetOperation` | Return authorized state/result for an admitted operation |
+| `LookupRequest` | Recover an admission by session and idempotency key after its reply was lost; requires read authority |
 | `WatchOperation` | Stream authorized, scrubbed events after a sequence number |
 | `CancelOperation` | Request cancellation with an explicit result such as stopping, completed, or too late |
-| `RenewOperationLease` | Extend a renewable run lease within policy; never expand authorization |
+| `CancelExecution` | Cancel the entire attempt, including between steps; invalidate it for passing evidence |
+| `RenewExecutionLease` | Extend the attempt lease within its admitted absolute deadline and current authority |
 
 Enrollment/session administration has separate methods and credentials. Method
-names are proposed interfaces, not currently available commands.
+names are proposed interfaces, not currently available commands. All effectful
+admissions, including `BeginExecution`, require caller-generated idempotency
+keys. Beginning an execution is itself a recoverable operation; its admission
+record names the execution context before preparation starts. Preview is neither
+a reservation nor permission to skip admission checks. Cancellation is idempotent;
+lease renewal names an
+absolute requested deadline, not an additive duration that retries could extend.
+Cancelling a required step also invalidates its attempt. Attempt state covers
+preparation, ready/between-step periods, running a step, finalization/cleanup,
+and the terminal or uncertain outcomes; operation state below describes each
+individual admitted effect. Cancelling an already successful preparation call
+does not cancel the whole attempt: use `CancelExecution` for that intent.
 
-`GetOperation` and `WatchOperation` intentionally amend daemon.md's blanket
+Version the RPC package and manifest schemas explicitly. New security semantics
+require a supported version or an explicit required-capability check, not just
+an optional protobuf field an older server may silently discard. Recheck the
+required capabilities on admission; a prior `GetServerInfo` is only discovery.
+
+These operation/execution read methods intentionally amend daemon.md's blanket
 “no query surface” restriction. They answer questions about operations flowd
 already owns, enabling recovery and bounded streaming. They do not expose the
 plan DAG, enumerate policy, or make flowd a forge status server. An operation ID
@@ -533,30 +676,47 @@ on every read, cancellation, and watch.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Accepted: authorize and journal
-    Accepted --> Running: recheck and allocate
-    Accepted --> Refused: expired or policy changed
+    [*] --> Accepted: authorize, reserve capacity, journal
+    Accepted --> Running: recheck and dispatch
+    Accepted --> Refused: pre-effect policy or preparation refusal
     Accepted --> Cancelled: cancel before execution
+    Accepted --> Reconciling: crash during dispatch
     Running --> Succeeded
     Running --> Failed
     Running --> Cancelling: cancel or lease expires
     Cancelling --> Cancelled: process termination confirmed
+    Cancelling --> Reconciling: termination uncertain
     Running --> Reconciling: daemon crash or uncertain effect
+    Reconciling --> Running: surviving execution safely reattached
+    Reconciling --> Cancelled: termination verified
+    Reconciling --> Refused: effect proven not started and now forbidden
     Reconciling --> Succeeded: completion verified
     Reconciling --> Failed: failure verified
     Reconciling --> Unknown: effect cannot be established
 ```
 
 flowd durably records an accepted request before acknowledging it or starting
-its effect. Use transactional local storage for operation state, idempotency
-keys, session revocation, and resource reservations; an embedded journal/store
-such as SQLite is sufficient and does not replace the git-backed plan. Emit
-JSONL audit output from committed records rather than relying on unrelated
-file appends to be one atomic transaction. Protect the database and spool under
-the same authority boundary as the keys.
+its effect. Capacity is reserved in that transaction: without capacity, return
+`RESOURCE_EXHAUSTED` with retry guidance and admit nothing. There is no durable
+pending scheduler queue. Existing orchestration retries busy requests with
+bounded backoff. Preparation and gaps between an attempt's steps consume its
+reservation; there is never a second slot allocated per sequential step.
 
-Audit events record the authenticated session, its issuing controller and grant
-ID, the matched policy version, verified request digest, optional OS peer
+Choose SQLite on authority-local storage for operation state, idempotency keys,
+session revocation, and reservations. Use WAL with `synchronous=FULL`, check
+every commit, and refuse new effects when durable storage is unavailable. WAL
+[requires same-host storage](https://www.sqlite.org/wal.html); the durability
+claim depends on the filesystem/device honoring synchronization, as described
+by [SQLite's synchronous setting](https://www.sqlite.org/pragma.html#pragma_synchronous).
+Do not put this database on the git plan store or a shared network filesystem.
+Emit JSONL audit output from committed records rather than relying on unrelated
+file appends to be one atomic transaction. Protect the database and spool under
+the same authority boundary as the keys. Reserve space for terminal records;
+output must not consume it. Loss of the database fails closed and requires
+operator recovery and reconciliation, not an empty replacement ledger.
+
+Audit events record the authenticated session, its issuing controller and
+delegation ID, the matched policy version, verified request digest, optional OS peer
 identity, executor installation, operation ID, and outcome. Do not log usable
 tokens or secret values. For caller-local writes such as `set-ci` and `import`,
 record permission to write rather than falsely claiming flowd performed the
@@ -565,24 +725,41 @@ evidence, not that local declaration. In developer mode the local audit is
 editable by the operator's account; independent retention is needed if records
 must survive compromise of that account.
 
-Associate `(issuer, subject, idempotency_key)` with a normalized request digest
-and operation ID. An identical authorized retry returns the existing operation;
-the same key with different arguments is a conflict. Persist that association
-across restart. A single-action grant is consumed atomically by admission and
-bound to that operation, so retrying it does not create another action. Rejected
-authentication must not reserve a valid caller's keys. Limit retained keys and
-operations through policy; after documented retention expiry return an explicit
-expired/unknown result rather than promise deduplication forever.
+Associate `(installation, session_id, idempotency_key)` with the method,
+normalized request digest, and operation ID. With valid read authorization,
+look up that association **before** reevaluating mutable execution preconditions
+or one-action consumption. Identical retries recover the original operation;
+different arguments conflict. Otherwise a successful merge retry could be
+refused because its own push moved trunk or consumed its delegation. New
+admission still requires all current execution permissions. An expired session
+does not regain read access through retry; an authorized controller can recover
+the old request using its own read scope. Rejected authentication reserves no
+keys. Credential rotation preserves the logical session and history.
 
-Include an authority-issued admission epoch in idempotency keys and reject new
-admissions from retired epochs. Keep records for the entire accepted retry
-window before retiring that epoch. This makes a retry after garbage collection
-recognizably stale instead of indistinguishable from a new request. Certificate
-renewal preserves the logical session ID; it does not reset that retry history.
+The request digest covers the canonical submitted intent, including expected
+source/policy constraints; it is distinct from the resolved execution-manifest
+digest established during preparation. Replays compare the stored intent, not
+a newly resolved manifest whose dependencies or policy may have changed.
+
+Keep request mappings while their session can ever admit work, and for at least
+the result retention window after completion (initial default seven days).
+After a session's absolute horizon, it can never be revived for admission;
+new controller enrollment creates a new session ID. This permits eventual
+collection without accepting an old key as new work. Bound record counts and
+refuse further admissions at the limit rather than evicting live deduplication
+records. Lookups beyond retention return explicit `RESULT_EXPIRED`, never
+permission to resubmit an uncertain effect under a new key.
 
 There is no general exactly-once guarantee across the journal, Docker, and git.
 Use operation IDs in runtime labels; reconcile containers and reserved slots
-after a crash. For a push, record the intended new object and expected old ref,
+after a crash. Persist a deterministic runtime name before creating it and
+separate create/start/wait/stop, using the
+[runtime API](https://docs.docker.com/reference/api/engine/). Existence of a
+named container is not proof its command ran or succeeded. If a start/result
+cannot be reconciled, do not run it again; arbitrary test commands can have
+external side effects too. A conclusively never-started operation can be
+dispatched after revalidation within its original lifetime. For a push, record
+the intended new object and expected old ref,
 perform the conditional ref update, and inspect the authoritative destination
 when the response is lost. If later ref changes prevent a conclusive result,
 report uncertainty. Never blindly re-run a possibly completed privileged action
@@ -597,22 +774,46 @@ default; its server application must stop work it spawned. See the
 [deadline guide](https://grpc.io/docs/guides/deadlines/) and
 [cancellation guide](https://grpc.io/docs/guides/cancellation/).
 
-In v2, losing a watch connection does not terminate a durably admitted run.
+Losing any RPC connection, including the submission reply, does not terminate
+a durably admitted run. Before admission, cancelling a handler may prevent
+admission; a client observing a timeout still uses `LookupRequest` to resolve
+the race. Accepted effects belong to an executor task independent of the RPC
+handler, not to a future destroyed by gRPC cancellation.
+
 An operation lease and runtime limit bound unattended work, and explicit
-cancellation terminates the owned process tree/container. This deliberately
-changes v1's disconnect-aborts-run contract to support short-lived CLI callers
-and reconnection. The caller can request a short renewable lease for attached
-behavior; detached runs require a policy-granted lifetime. The daemon must keep
-working until termination is confirmed, rather than equating cancelled RPC
-delivery with a cancelled container.
+cancellation requests termination of the owned process tree/container. The
+amended v1 contract already completes a run after disconnect; v2 adds durable
+recovery, genuine cancellation, and enforceable lifetimes. The caller can
+request a short renewable lease for attached behavior; detached runs require a
+policy-granted lifetime. Renewal cannot exceed the admitted absolute deadline,
+the session/ancestor horizon, or project policy. Attempt deadlines include
+preparation, step gaps, and cleanup, not just the child command's runtime.
+
+flowd process death does not necessarily stop a Docker container. An
+authority-controlled watchdog outside the flowd process must enforce admitted
+deadlines and terminate owned workloads without client cooperation, including
+builders. Arm it before execution; persist the deadline and runtime identity.
+Its lease cannot be renewed by code inside the workload. The Linux executor
+must qualify watchdog/service restart, process-tree cleanup, and container
+termination under fault injection before claiming bounded unattended execution.
+Other platforms must independently qualify an equivalent mechanism.
+
+No software timer guarantees timely termination while the host/runtime is
+unresponsive. If termination cannot be confirmed, report `Reconciling` or
+`Unknown`, retain the reservation, and mark that executor degraded; refuse new
+work that depends on the uncertain capacity. Do not label a request `Cancelled`
+merely because a signal was sent. Unknown is an unresolved outcome, not success
+or permission to replay; later verified evidence may resolve it.
 
 Serve connections concurrently with bounded per-session and global admission,
-message sizes, handshake costs, queue lengths, and event subscriptions. Use
-separate capacity for small control requests so builds cannot exhaust the
+message sizes, handshake costs, and event subscriptions. Bounded network buffers
+are not an execution queue. Use separate capacity for small control requests
+so builds cannot exhaust the
 service needed to cancel them. Serialize mutations within each protected
-project clone; unrelated projects may proceed concurrently. Runtime processes
-execute outside the network event loop. Durable reservations prevent restart
-from forgetting the resources already in use.
+project ref; use per-attempt workspaces so read-only tests on the same project
+can run in parallel. Do not hold a project-wide lock for a whole CI run. Runtime
+processes execute outside the network event loop. Durable reservations prevent
+restart from forgetting the resources already in use.
 
 ### 8.4 Output and errors
 
@@ -624,11 +825,16 @@ Disconnect a slow watcher when necessary and allow it to resume from retained
 events. When retention has removed events, return an explicit gap.
 
 Set separate limits for request metadata, event chunks, total retained output,
-and per-run storage. On output quota exhaustion, terminate the run with
+and per-run storage, including raw bytes, encoded message size, and in-memory
+buffers. Handle arbitrary non-UTF-8 output explicitly as bytes. On output quota
+exhaustion, request termination of the run with
 `OUTPUT_LIMIT_EXCEEDED` and retain a diagnostic marker; do not exhaust memory
-or silently report success with missing evidence. Protocol flow control helps
-manage delivery but does not bound application spools or subprocess output by
-itself. See [gRPC flow control](https://grpc.io/docs/guides/flow-control/).
+or silently report success with missing evidence. Confirm termination under
+the same lifecycle rules. Audit/state durability and optional log retention are
+separate; pruned logs produce a gap, not a rewritten successful run. Protocol
+flow control helps manage delivery but does not bound application spools or
+subprocess output by itself. See
+[gRPC flow control](https://grpc.io/docs/guides/flow-control/).
 
 Distinguish unauthenticated, policy-denied, invalid request, unsupported
 protocol, resource-exhausted, stale precondition, unavailable, execution-failed,
@@ -645,11 +851,24 @@ identity, not a `PathBuf`. A proposed global configuration is:
 flowd:
   endpoint: https://127.0.0.1:7443
   installation: installation-42
-  trust: platform-config://flowd/installation-42/trust
-  session: runtime-credential://flowd/current-session
+  trust_file: /operator/config/flowd/server-ca.pem
+  credential_file: /session/runtime/flowd/credential
 ```
 
-The port and credential URI schemes are illustrative design values. Dynamic
+This is a proposed schema, not accepted configuration today. Port and paths
+are illustrative; installers supply platform-appropriate protected locations.
+The trust file pins the enrolled installation's server CA (or an explicitly
+provisioned leaf certificate), and normal certificate validity and DNS/IP name
+verification still apply. Do not rely on the server's self-reported installation
+ID or accept any public-CA certificate as the enrolled authority. Trust changes
+require the administrative provisioning path; never offer an insecure
+verification bypass. Planned server-key rotation uses bounded trust overlap;
+emergency trust removal also closes pooled connections. Application credentials
+remain subject to live checks regardless of TLS connection lifetime.
+
+Do not forward credentials through redirects or to other peer endpoints. Direct
+end-to-end TLS is the initial supported topology; adding a TLS-terminating proxy
+would make it part of the credential trust boundary. Dynamic
 local ports are also valid: a trusted launcher publishes an atomic endpoint
 record containing address, installation ID, build, and startup generation.
 Discovery records contain no enrollment secret. Even if an attacker changes
@@ -662,14 +881,17 @@ Bind loopback explicitly, including deliberate IPv4/IPv6 behavior. Do not use
 `0.0.0.0` merely to make a container connect. A container's `localhost` names its
 own network namespace; provision its reachable endpoint and scoped credential
 as part of launch. Keep authentication even on a private bridge. Do not expose
-enrollment on the worker-facing route, forward a host client certificate to all
+enrollment on the worker-facing route, forward a controller credential to all
 containers, or enable a permissive browser gateway.
 
 Linux can retain a protected system service. macOS and Windows need service
 lifecycle, credential storage, ACL, path, process termination, and runtime
 adapters beyond the portable RPC stack. A native client connecting to a Linux
 execution authority is an earlier support milestone than a native flowd server
-with all enforcement claims validated. WSL support is Linux execution support,
+with all enforcement claims validated. Portable transport does not make the
+whole forgectl/workctl CLI compile on Windows: Unix-specific process, signal,
+filesystem, and sandbox code needs its own build and behavioral qualification.
+WSL support is Linux execution support,
 not proof of a native Windows service implementation.
 
 Docker Desktop adds another boundary: on macOS, the Docker daemon and Linux
@@ -691,22 +913,28 @@ in this checkout's AGENTS.md; they are not a substitute for service enrollment.
 ## 10. Migration and validation
 
 Adopt this as a sequence of explicit plan features, with acceptance criteria and
-tests. Authoring this proposal does not itself create or claim those features.
+tests. The existing `flowd-v2-transport` group was created from the original
+paper. Its mTLS/signed-session assumptions and affected acceptance criteria need
+reconciliation with this revision before those implementations are accepted.
+This document edit does not mutate, claim, or declare those features complete.
 Use this repository's forgectl plan and feature merge workflow; no GitHub issue
 or PR gate is introduced.
 
-1. **Define guarantees and repair v1 boundaries.** Document the three profiles;
-   fail closed on credential lookup errors; address blocking connections,
-   bounded output, and cancellation discrepancies with behavioral tests.
+1. **Preserve the shipped v1 repairs.** Section 2 records what landed. Keep their
+   regression tests; do not mistake connection concurrency or bounded response
+   framing for bounded total execution output or durable cancellation.
 2. **Extract the protocol/client seam and prototype v2.** Implement authenticated
    TLS/TCP and typed RPC in isolation. Compare gRPC with the JSON/HTTP alternative
    using actual CLI startup, build, streaming, and packaging measurements.
 3. **Implement enrollment and scoped sessions.** Add delegation, revocation,
-   certificate rotation, policy intersection, and separate administrative access.
+   opaque credential rotation, server trust rotation, absolute horizons, policy
+   intersection, and separate administrative access.
    Keep controller credentials out of spawned workers.
 4. **Implement durable operations and execution provenance.** Add transactional
-   admission, resumable events, cancellation/leases, server-owned source
-   materialization, registered project policy, and verified merge evidence.
+   admit-or-busy behavior, resumable events, independent watchdog enforcement,
+   server-owned source/build preparation, complete execution attempts, registered
+   policy, peer receipts, and verified conditional merge updates. These are
+   substantial implementation slices, not benefits supplied by gRPC itself.
 5. **Migrate the shared forge-ci/forgectl client.** Preserve opaque CI commands,
    plan ownership, and workctl's orchestration boundary. Add precise CLI errors
    and explicit v1 endpoint configuration during a bounded transition.
@@ -721,26 +949,43 @@ or PR gate is introduced.
 The following are required behavioral tests, not claims that the chosen
 framework already provides them:
 
-- Two sessions under one UID receive different rights; forged names do not
-  change them. A copied grant without its bound key fails. A stolen key is
-  tested as exercising, but not expanding, that session's rights.
-- Wrong issuer/audience, stale certificate, expired grants, revoked parents,
-  missing scope, and attempted privilege expansion fail on every RPC, including
-  operation reads. Queue admission is revalidated at execution time.
+- Two sessions under one UID receive different rights through the API; forged
+  names do not change them. A copied bearer credential can exercise that
+  session's scope, but cannot expand it. An unrestricted same-user worker able
+  to steal both credentials is treated as possessing both, not as isolated.
+- Wrong server identity, stale server certificate, unknown/expired credentials,
+  revoked parents, missing scope, and attempted privilege expansion fail,
+  including on reads. Watches stop within the revocation bound. Renewal cannot
+  extend an absolute horizon, reset request history, or multiply parent quotas.
+- Full capacity returns busy without a queued operation. Concurrent admissions
+  and policy revocation have a tested serialization boundary. Before dispatch,
+  changed policy or expired execution leases prevent effects without losing the
+  admitted record. A replay retrieves an already committed result before
+  checking execution preconditions that the original action changed.
 - A partial request, slow TLS client, long build, and slow watcher cannot block
   a separate authorized gate/cancel request. Oversized input and output have
   bounded memory and explicit outcomes.
 - Duplicate submissions, restart after durable admission, and crash after a
   successful push but before acknowledgment reconcile without an automatic
-  duplicate effect. Concurrency tests cover competing trunk updates.
+  duplicate effect. Cover failure before and after container create/start,
+  database commits, single-use consumption, and result retention. A timed-out
+  submit is recovered by key, never blindly submitted under a new key.
+  Concurrency tests cover competing trunk updates and reject non-descendant
+  pushes even when the expected-old-ref condition matches.
 - A substituted workspace, false SHA, altered workflow, redirected remote,
-  malicious archive, escaping symlink, and cache contamination cannot produce
-  trusted evidence for another execution.
+  substituted rendered command, escaping symlink, unsafe Dockerfile build, and
+  cache contamination cannot produce trusted evidence for another execution.
+  Missing steps and mixed attempts cannot pass. Peer receipts require trusted
+  executor keys and matching manifest/source/policy; signatures using an
+  ordinary worker's node key are insufficient.
 - Secrets split at every stream boundary are scrubbed; cancellation confirms
   child termination; lost watchers resume with sequence numbers; missing events
-  and uncertain operations remain visible.
+  and uncertain operations remain visible. Kill flowd during preparation,
+  execution, and cancellation and verify the independent watchdog. Simulate
+  runtime unavailability, disk exhaustion, clock jumps, and restart; no test
+  equates a missing response or sent kill signal with confirmed termination.
 - Protocol compatibility tests cover old/new clients, unknown enum values and
-  security fields, explicit version refusal, certificate rotation, and absence
+  security fields, explicit version refusal, trust/credential rotation, and absence
   of downgrade. Unsupported security semantics must refuse rather than be
   silently ignored as harmless protobuf additions.
 - Each claimed deployment profile verifies runtime access, credential custody,
@@ -762,16 +1007,26 @@ The implementation must also pass the repository's host gates:
 
 ## 11. Design commitments and remaining decisions
 
-This proposal selects portable authenticated RPC, session-scoped delegation,
-explicit deployment guarantees, durable operations, and authority-owned
-execution evidence. It keeps the plan distributed through git and preserves
+This proposal selects gRPC over server-authenticated TLS/TCP, opaque online
+session credentials, bounded delegation, admit-or-busy execution contexts,
+SQLite-backed durable operations, and authority-owned evidence with signed
+peer receipts. It keeps the plan distributed through git and preserves
 the division between orchestration, forge facts, and privileged execution.
 Credentials identify and constrain a session; only deployment isolation makes
 those constraints resistant to bypass.
 
 Before implementation is considered production-ready, record the selected Rust
-RPC/TLS and grant libraries, certificate lifetimes and renewal behavior,
-resource limits, trusted workflow update policy, operation retention, and each
-platform's runtime support matrix. The prototype may justify JSON/HTTP instead
-of gRPC without changing the authorization or enforcement design. No transport
-choice can justify treating a worker-controlled host as a trusted authority.
+RPC/TLS and receipt-signing libraries, measured performance budgets, server trust
+rotation procedure, watchdog mechanism and termination bounds, concrete resource
+limits, trusted workflow update rules, canonical manifest/receipt schemas, and
+each platform's tested support matrix. The initial seven-day result retention,
+four-level delegation limit, one-second watch revocation check, and sixty-second
+credential overlap are explicit starting values, not measured product promises.
+Validate or amend them in implementation acceptance criteria. None of these
+limits permits authority to outlive its absolute horizon.
+
+The prototype may justify replacing gRPC with HTTP/JSON only if measured
+startup/build/packaging costs violate recorded budgets; that changes the one
+selected carrier, not the authorization and enforcement design. Do not ship two
+v2 protocol stacks as an unresolved experiment. No transport choice can justify
+treating a worker-controlled host as a trusted authority.
