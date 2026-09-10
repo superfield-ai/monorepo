@@ -1,0 +1,441 @@
+//! flowd v2 protocol types — the minimal shared surface between client and server.
+//!
+//! This crate carries no plan, vendor, or server-side credential dependencies.
+//! It compiles standalone and is the single surface the later client-migration
+//! feature builds on.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Unique identifier for an operation admitted by flowd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OperationId(pub Uuid);
+
+impl OperationId {
+    pub fn new() -> Self {
+        OperationId(Uuid::new_v4())
+    }
+
+    pub fn from_uuid(uuid: Uuid) -> Self {
+        OperationId(uuid)
+    }
+
+    pub fn as_uuid(&self) -> Uuid {
+        self.0
+    }
+}
+
+impl Default for OperationId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for OperationId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::str::FromStr for OperationId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(OperationId(Uuid::parse_str(s)?))
+    }
+}
+
+/// Transport-aware endpoint address with expected installation identity.
+///
+/// Per docs/flowd-transports.md §9: "Represent an endpoint as a
+/// transport-aware address and expected installation identity, not a
+/// `PathBuf`."
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Endpoint {
+    /// The transport scheme and address (e.g., "https://127.0.0.1:7443").
+    pub address: String,
+    /// The expected installation identity (e.g., "installation-42").
+    pub installation: String,
+    /// Trust anchor source (platform config, file, etc.).
+    pub trust: String,
+    /// Session credential source (runtime credential, file, etc.).
+    pub session: String,
+}
+
+impl Endpoint {
+    /// Create a new endpoint for loopback development.
+    pub fn loopback(installation: &str, port: u16) -> Self {
+        Endpoint {
+            address: format!("https://127.0.0.1:{}", port),
+            installation: installation.to_string(),
+            trust: format!("platform-config://flowd/{}/trust", installation),
+            session: "runtime-credential://flowd/current-session".to_string(),
+        }
+    }
+}
+
+/// Execution specification for a run request.
+///
+/// This is the normalized, versioned representation that flowd validates
+/// against registered project policy. Per docs/flowd-transports.md §7:
+/// "Define one versioned normalization of the execution specification,
+/// including defaults. Do not hash arbitrary protobuf serialization and
+/// assume canonical bytes."
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionSpec {
+    /// Project identifier registered with flowd.
+    pub project_id: String,
+    /// Workflow digest (sha256 of approved workflow).
+    pub workflow_digest: String,
+    /// Source object ID (full git object ID).
+    pub source_oid: String,
+    /// Execution profile name (e.g., "ci-unprivileged").
+    pub execution_profile: String,
+    /// Commands to execute.
+    pub commands: Vec<String>,
+    /// Environment variables.
+    pub env: HashMap<String, String>,
+    /// Capability requests (e.g., ["network"]).
+    pub capabilities: Vec<String>,
+    /// Secret names requested.
+    pub secrets: Vec<String>,
+    /// Cache mounts requested.
+    pub cache: Vec<CacheMount>,
+    /// Maximum runtime in seconds.
+    pub max_runtime_seconds: u64,
+    /// Resource limits.
+    pub resources: ResourceLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheMount {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ResourceLimits {
+    pub cpu_millicores: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub disk_bytes: Option<u64>,
+}
+
+/// Session context carried on every request.
+///
+/// Contains the authenticated session identity and its authorization grant.
+/// Per docs/flowd-transports.md §6.2: "Bind a grant to the session's client
+/// certificate so copying the grant alone does not permit use on a different
+/// authenticated connection."
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContext {
+    /// Session identifier.
+    pub session_id: String,
+    /// Parent controller session (if delegated).
+    pub parent_session: Option<String>,
+    /// Installation this session belongs to.
+    pub installation: String,
+    /// Actions this session is granted (e.g., ["run.submit", "operation.read"]).
+    pub actions: Vec<String>,
+    /// Resource constraints on this session.
+    pub constraints: SessionConstraints,
+    /// Grant expiry (Unix seconds).
+    pub exp: u64,
+    /// Grant not-before (Unix seconds).
+    pub nbf: u64,
+    /// Grant ID (JTI).
+    pub grant_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionConstraints {
+    pub max_concurrent_runs: Option<u32>,
+    pub max_runtime_seconds: Option<u64>,
+    pub source_oid: Option<String>,
+    pub workflow_digest: Option<String>,
+    pub execution_profile: Option<String>,
+}
+
+/// Server information returned by GetServerInfo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub protocol_version: u32,
+    pub build_version: String,
+    pub installation: String,
+    pub profiles: Vec<String>,
+}
+
+/// Operation state returned by GetOperation/WatchOperation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationState {
+    pub operation_id: OperationId,
+    pub status: OperationStatus,
+    pub result: Option<OperationResult>,
+    pub events: Vec<OperationEvent>,
+    pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    Accepted,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelling,
+    Cancelled,
+    Reconciling,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationEvent {
+    pub sequence: u64,
+    pub timestamp: u64,
+    pub kind: EventKind,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Stdout,
+    Stderr,
+    StateChange,
+    Progress,
+    SecretRedacted,
+}
+
+/// Cancellation result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelResult {
+    pub operation_id: OperationId,
+    pub result: CancellationResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancellationResult {
+    Stopping,
+    Completed,
+    TooLate,
+    NotFound,
+}
+
+/// Lease renewal result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseRenewal {
+    pub operation_id: OperationId,
+    pub new_expiry: u64,
+}
+
+/// Protocol errors.
+#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProtocolError {
+    #[error("unauthenticated: {0}")]
+    Unauthenticated(String),
+    #[error("wrong identity: expected {expected}, got {got}")]
+    WrongIdentity { expected: String, got: String },
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("resource exhausted: {0}")]
+    ResourceExhausted(String),
+    #[error("stale precondition: {0}")]
+    StalePrecondition(String),
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    #[error("execution failed: {0}")]
+    ExecutionFailed(String),
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+    #[error("unknown outcome: {0}")]
+    UnknownOutcome(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("message too large: {0}")]
+    MessageTooLarge(String),
+}
+
+/// Request/Response envelopes for the minimal RPC surface.
+///
+/// Per docs/flowd-transports.md §8.1: "Define typed run and gate requests,
+/// rather than a privileged generic shell RPC."
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Request {
+    GetServerInfo,
+    PreviewRun {
+        spec: ExecutionSpec,
+    },
+    SubmitRun {
+        spec: ExecutionSpec,
+        idempotency_key: String,
+    },
+    PerformGate {
+        action: GateAction,
+        idempotency_key: String,
+    },
+    GetOperation {
+        operation_id: OperationId,
+    },
+    WatchOperation {
+        operation_id: OperationId,
+        from_sequence: u64,
+    },
+    CancelOperation {
+        operation_id: OperationId,
+    },
+    RenewOperationLease {
+        operation_id: OperationId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GateAction {
+    SetCi {
+        feature_id: String,
+        config: serde_json::Value,
+    },
+    SetReview {
+        feature_id: String,
+        verdict: String,
+    },
+    MergeFeature {
+        feature_id: String,
+    },
+    SetDefaultBranch {
+        branch: String,
+    },
+    Import {
+        data: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Response {
+    ServerInfo(ServerInfo),
+    PreviewRun {
+        operation_id: OperationId,
+        warnings: Vec<String>,
+    },
+    SubmitRun {
+        operation_id: OperationId,
+    },
+    PerformGate {
+        output: serde_json::Value,
+    },
+    GetOperation(OperationState),
+    WatchOperation {
+        events: Vec<OperationEvent>,
+        more: bool,
+    },
+    CancelOperation(CancelResult),
+    RenewOperationLease(LeaseRenewal),
+    Error(ProtocolError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_id_roundtrips() {
+        let id = OperationId::new();
+        let s = id.to_string();
+        let parsed: OperationId = s.parse().unwrap();
+        assert_eq!(id, parsed);
+    }
+
+    #[test]
+    fn endpoint_loopback_constructs_correctly() {
+        let ep = Endpoint::loopback("installation-42", 7443);
+        assert_eq!(ep.address, "https://127.0.0.1:7443");
+        assert_eq!(ep.installation, "installation-42");
+        assert!(ep.trust.contains("installation-42"));
+    }
+
+    #[test]
+    fn execution_spec_serializes() {
+        let spec = ExecutionSpec {
+            project_id: "test-project".to_string(),
+            workflow_digest: "sha256:abc".to_string(),
+            source_oid: "oid123".to_string(),
+            execution_profile: "ci-unprivileged".to_string(),
+            commands: vec!["echo hello".to_string()],
+            env: HashMap::new(),
+            capabilities: vec![],
+            secrets: vec![],
+            cache: vec![],
+            max_runtime_seconds: 900,
+            resources: ResourceLimits::default(),
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        let parsed: ExecutionSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(spec, parsed);
+    }
+
+    #[test]
+    fn session_context_carries_constraints() {
+        let ctx = SessionContext {
+            session_id: "session-1".to_string(),
+            parent_session: None,
+            installation: "installation-42".to_string(),
+            actions: vec!["run.submit".to_string(), "operation.read".to_string()],
+            constraints: SessionConstraints {
+                max_concurrent_runs: Some(2),
+                max_runtime_seconds: Some(900),
+                ..Default::default()
+            },
+            exp: 1788955500,
+            nbf: 1788955200,
+            grant_id: "grant-1".to_string(),
+        };
+        let json = serde_json::to_string(&ctx).unwrap();
+        let parsed: SessionContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(ctx, parsed);
+    }
+
+    #[test]
+    fn request_response_roundtrip() {
+        let req = Request::GetServerInfo;
+        let json = serde_json::to_string(&req).unwrap();
+        let parsed: Request = serde_json::from_str(&json).unwrap();
+        assert_eq!(req, parsed);
+
+        let resp = Response::ServerInfo(ServerInfo {
+            protocol_version: 2,
+            build_version: "0.1.0".to_string(),
+            installation: "installation-42".to_string(),
+            profiles: vec!["ci-unprivileged".to_string()],
+        });
+        let json = serde_json::to_string(&resp).unwrap();
+        let parsed: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(resp, parsed);
+    }
+
+    #[test]
+    fn protocol_error_serializes() {
+        let err = ProtocolError::WrongIdentity {
+            expected: "installation-42".to_string(),
+            got: "installation-99".to_string(),
+        };
+        let json = serde_json::to_string(&err).unwrap();
+        eprintln!("ProtocolError JSON: {}", json);
+        // serde serializes enum variants with their field names
+        assert!(json.contains("WrongIdentity"));
+        assert!(json.contains("installation-42"));
+        assert!(json.contains("installation-99"));
+    }
+}

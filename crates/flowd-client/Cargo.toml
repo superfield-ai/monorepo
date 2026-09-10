@@ -1,0 +1,28 @@
+[package]
+name = "forge-flowd-client"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "forge_flowd_client"
+path = "src/lib.rs"
+
+[dependencies]
+forge-flowd-protocol = { path = "../flowd-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net"] }
+tokio-stream = "0.1"
+tokio-rustls = "0.26"
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+rustls = "0.23"
+rustls-pemfile = "1"
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+uuid = { version = "1", features = ["serde", "v4"] }
+async-trait = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"

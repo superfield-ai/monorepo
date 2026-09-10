@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*", "workctl"]
+exclude = ["crates/flowd-proto-grpc", "crates/flowd-proto-http"]
 
 [package]
 name = "forgectl"
