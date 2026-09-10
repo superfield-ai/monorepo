@@ -1,1 +1,1 @@
-../../plugins/common/commands/replan.md
+../../plugins/forgectl/skills/replan/SKILL.md

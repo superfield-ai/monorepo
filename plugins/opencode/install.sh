@@ -2,7 +2,7 @@
 #
 # Wire the forgectl plugin's opencode surfaces into ~/.config/opencode:
 #
-#   - commands/forgectl-<name>.md       symlinks to plugins/common/commands/<name>.md
+#   - commands/forgectl-<name>.md       symlinks to plugins/forgectl/skills/<name>/SKILL.md
 #   - plugins/forgectl-trunk-check.ts   copy (not symlink) of the session.idle
 #                                       hook plugin, with the repo root baked in
 #   - agent/forgectl-demo-loop.md       copy (not symlink) of the demo-loop
@@ -34,6 +34,11 @@ link_path() {
       printf 'already linked: %s\n' "$target"
       return
     fi
+    if [[ "$(readlink "$target")" == *"/plugins/common/commands/"* ]]; then
+      ln -sfn "$source" "$target"
+      printf 'migrated link: %s -> %s\n' "$target" "$source"
+      return
+    fi
     printf 'refusing to replace existing symlink: %s -> %s\n' "$target" "$(readlink "$target")" >&2
     exit 2
   fi
@@ -45,9 +50,9 @@ link_path() {
   printf 'linked: %s -> %s\n' "$target" "$source"
 }
 
-for command in "$repo_root"/plugins/common/commands/*.md; do
-  name="$(basename "$command")"
-  link_path "$command" "$config/commands/forgectl-$name"
+for skill in "$repo_root"/plugins/forgectl/skills/*/SKILL.md; do
+  name="$(basename "$(dirname "$skill")")"
+  link_path "$skill" "$config/commands/forgectl-$name.md"
 done
 
 mkdir -p "$config/plugins"

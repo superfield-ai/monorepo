@@ -1,6 +1,6 @@
 // opencode plugin: refuse to let a session end with work the forgectl loop
 // will not pick up — the same contract as the Claude Stop hook, driven by the
-// same script (plugins/common/scripts/trunk-clean-check.sh).
+// same script (plugins/forgectl/scripts/trunk-clean-check.sh).
 //
 // The script answers in two channels, both handled here:
 //
@@ -25,7 +25,7 @@ export const ForgectlTrunkCheck = async ({ $ }) => {
   const repoRoot = REPO_ROOT.startsWith("/")
     ? REPO_ROOT
     : resolve(import.meta.dir, "../..")
-  const script = `${repoRoot}/plugins/common/scripts/trunk-clean-check.sh`
+  const script = `${repoRoot}/plugins/forgectl/scripts/trunk-clean-check.sh`
 
   return {
     "session.idle": async () => {

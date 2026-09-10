@@ -1,1 +1,1 @@
-../../plugins/common/commands/demo-loop.md
+../../plugins/forgectl/skills/demo-loop/SKILL.md

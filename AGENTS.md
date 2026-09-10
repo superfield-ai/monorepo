@@ -41,7 +41,7 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 - Everything above and below — which build gets promoted, when to rebuild it,
   how to tell it went stale — is a property of *this checkout*, and belongs in
   this file.
-- It does not belong in `plugins/common/`. That plugin ships to repos that
+- It does not belong in `plugins/forgectl/`. That plugin ships to repos that
   merely *use* forgectl: they have no `target/release` of their own, no
   release binary to promote, and no stake in which of two builds this repo is
   running. The plugin resolves a binary and says outright that it builds none;
@@ -70,7 +70,7 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   can identify — which is the single thing the banner exists to prevent. This
   has already happened: `target/release/forgectl` held every merged line of Rust
   yet reported `(37cc02f-dirty)`, a commit trunk had already moved past.
-- `/forgectl:done` will not do this for you. The plugin resolves the binary and
+- The plugin's `done` skill will not do this for you. The plugin resolves the binary and
   says so outright: building it is the operator's job. The merge is the moment
   it matters, and nothing downstream of the merge will remind you.
 
@@ -128,13 +128,16 @@ git rev-parse --short HEAD
 
 ## The hazard that still bites
 
-### The Claude Code plugin is served from a version-keyed cache
+### Vendor plugins are served from version-keyed caches
 
-- Editing anything under `plugins/common/` **requires** running
-  `scripts/sync-plugin-vendors.sh`, which regenerates the per-vendor copies
-  under `plugins/claude/forgectl/` and `plugins/codex/forgectl/` and bumps the
-  `version` in each vendor manifest — the Claude one to a number that plugin
-  has never carried, the Codex one to a fresh `+codex.<cachebuster>` key.
+- Claude Code and Codex both install the single source package at
+  `plugins/forgectl/` into vendor-owned caches. There are no committed vendor
+  copies to synchronize, and the two marketplace manifests both name that
+  same source directory.
+- Editing a shared skill under `plugins/forgectl/skills/` requires bumping both
+  manifests: the Claude version to a number that plugin has never carried and
+  the Codex version to a fresh `+codex.<cachebuster>` key. A vendor-specific
+  manifest or adapter change requires only that vendor's key.
 - Without the bump the cache never turns over and your edits are invisible.
   Confirmed against the real CLI, not inferred: a changed plugin whose version
   stayed put survived a marketplace update, a plugin update and a reinstall
@@ -150,8 +153,8 @@ git rev-parse --short HEAD
   merging a plugin change, confirm the served copy is the merged one:
   ```sh
   diff -rq "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/superfield-forgectl/forgectl/$(
-    git show HEAD:plugins/claude/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
-  )" plugins/claude/forgectl
+    git show HEAD:plugins/forgectl/.claude-plugin/plugin.json | grep -o '"version"[^,]*' | cut -d'"' -f4
+  )" plugins/forgectl
   ```
   Silence means the plugin driving your workflow is the plugin on trunk. A
   missing directory means the new version was never installed — that session
@@ -270,9 +273,9 @@ survived in a codebase whose docs describe confinement at length.
   a session while any feature worktree in the repo carries commits of its own
   that no live claim covers, and it looks from wherever the session stands —
   the trunk checkout that committed into `../wt-<id>` as much as the worktree
-  itself. See `plugins/common/scripts/trunk-clean-check.sh`.
+  itself. See `plugins/forgectl/scripts/trunk-clean-check.sh`.
 - Green gates and a merge still leave the change invisible to the workflow.
   The last step of finishing a feature is promoting it into the tools that run
   the next one: rebuild `target/release/forgectl`, and — if the feature touched
-  `plugins/common/` — check that the bumped plugin is the one being served.
+  `plugins/forgectl/` — check that the bumped plugin is the one being served.
   Both checks are two lines and are written out above.

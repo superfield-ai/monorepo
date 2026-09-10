@@ -135,7 +135,7 @@ fn resolve_flowd_binary_from_env() -> Option<PathBuf> {
 
 /// `git rev-parse --show-toplevel` from the current directory — the same
 /// resolution `forgectl`'s own binary lookup uses for its position 2
-/// (`plugins/common/commands/demo-loop.md`, "Binary resolution"). Goes
+/// (`plugins/forgectl/skills/demo-loop/SKILL.md`, "Binary resolution"). Goes
 /// through [`forge_git::run_in`] rather than a bare `Command::new("git")`:
 /// `forge-git` is this codebase's one declared owner of git-spawning
 /// (`docs/architecture.md`'s dependency table), and this crate already uses

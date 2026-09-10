@@ -1,1 +1,1 @@
-../../plugins/common/commands/next.md
+../../plugins/forgectl/skills/next/SKILL.md

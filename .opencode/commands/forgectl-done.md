@@ -1,1 +1,1 @@
-../../plugins/common/commands/done.md
+../../plugins/forgectl/skills/done/SKILL.md

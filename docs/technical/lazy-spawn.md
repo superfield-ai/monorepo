@@ -91,7 +91,7 @@ flowd adopts the same shape:
 
 The client resolves which `flowd` binary to spawn the same three-tier way
 `forgectl`'s own plugin resolves `forgectl` itself
-(`plugins/common/commands/demo-loop.md`, "Binary resolution"), so the
+(`plugins/forgectl/skills/demo-loop/SKILL.md`, "Binary resolution"), so the
 precedent is consistent across both binaries in this repo:
 
 1. `$FLOWD_BIN` — explicit override, always wins.

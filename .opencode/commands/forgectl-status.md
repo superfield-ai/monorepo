@@ -1,1 +1,1 @@
-../../plugins/common/commands/status.md
+../../plugins/forgectl/skills/status/SKILL.md

@@ -1,1 +1,1 @@
-../../plugins/common/commands/capture.md
+../../plugins/forgectl/skills/capture/SKILL.md
