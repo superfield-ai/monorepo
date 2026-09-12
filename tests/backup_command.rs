@@ -165,7 +165,7 @@ fn a_failed_backup_exits_non_zero_with_gits_error() {
 #[test]
 fn the_plugin_prompt_composes_no_git_of_its_own() {
     let prompt = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/common/commands/backup.md"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/forgectl/skills/backup/SKILL.md"),
     )
     .expect("the backup command file must exist");
 

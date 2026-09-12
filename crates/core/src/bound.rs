@@ -451,7 +451,7 @@ pub enum ClaimError {
 }
 
 /// `docs/technical/lazy-spawn.md` §3's three-tier binary resolution, mirrored
-/// exactly from `forgectl`'s own (`plugins/common/commands/demo-loop.md`,
+/// exactly from `forgectl`'s own (`plugins/forgectl/skills/demo-loop/SKILL.md`,
 /// "Binary resolution"): `$FLOWD_BIN` override, always wins; then
 /// `<repo-root>/target/release/flowd` via `git rev-parse --show-toplevel`;
 /// then `flowd` on `$PATH`. `target/debug/flowd` is excluded **at every
