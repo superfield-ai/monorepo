@@ -2,21 +2,21 @@
 
 OpenCode is the third surface served by the shared [`forgectl`](../forgectl)
 plugin source. It gets **no materialized workflow copy**: OpenCode reads the
-project tree live, so its command entries link directly to the same native
-skills Claude Code and Codex install. There is no OpenCode plugin bundle to
-regenerate and no OpenCode version to bump.
+project tree live. Its command entries are thin naming adapters that include
+the same native skills Claude Code and Codex install. There is no duplicated
+workflow body, no OpenCode plugin bundle to regenerate, and no OpenCode
+version to bump.
 
 Three surfaces, and how this adapter wires each:
 
-1. **Commands** — OpenCode command names come from filenames, and the shared
-   skills use bare names such as `status`, `next`, `add`, `done`, and
-   `demo-loop` that would collide with other tools'
-   `/status`, `/add`, `/done`, `/next` and so on. They are therefore exposed as
-   `forgectl-<name>.md` (`/forgectl-status`, `/forgectl-next`, …), with the
-   demo loop at `/forgectl-demo-loop`. The repo-level `.opencode/commands/`
-   symlinks point directly at `plugins/forgectl/skills/<name>/SKILL.md` and are
-   committed; `install.sh` mirrors the same links into
-   `~/.config/opencode/commands/`.
+1. **Commands** — OpenCode 1.18 resolves a command's name from its loaded
+   Markdown metadata; symlinking a shared skill therefore exposes its bare
+   `name` (`/status`, `/add`, …), regardless of the symlink filename. The
+   committed `.opencode/commands/forgectl-<name>.md` adapters declare the
+   namespaced name, include `plugins/forgectl/skills/<name>/SKILL.md` with
+   OpenCode's `@file` syntax, and forward `$ARGUMENTS`. `install.sh` copies
+   those tiny adapters into `~/.config/opencode/commands/`, replacing the
+   skill reference with an absolute path so it also works in other repos.
 2. **Hook plugin** — the closest opencode analog of the Claude Stop hook is a
    plugin listening on `session.idle`. `forgectl-trunk-check.ts` runs
    `plugins/forgectl/scripts/trunk-clean-check.sh` when the session goes idle and
@@ -38,9 +38,10 @@ Three surfaces, and how this adapter wires each:
 bash plugins/opencode/install.sh
 ```
 
-Idempotent: already-pointing symlinks are left alone. Refuses (exit 2) to
-replace a symlink pointing elsewhere or a real file standing where a link
-should go, mirroring `install-vendor-adapter.sh`.
+Idempotent: adapters carrying forgectl's ownership marker are refreshed in
+place. Refuses (exit 2) to replace a symlink pointing elsewhere or an
+unmarked real file standing where an adapter should go. Direct-to-skill links
+from the previous installer are migrated automatically.
 
 ## Why install.sh copies the hook plugin instead of symlinking it
 
@@ -54,8 +55,8 @@ exists to survive.
 
 ## Two loop entry points, and which one this is
 
-`/forgectl-demo-loop` loads the canonical
-`plugins/forgectl/skills/demo-loop/SKILL.md` directly. That skill owns the full
+`/forgectl-demo-loop` includes the canonical
+`plugins/forgectl/skills/demo-loop/SKILL.md`. That skill owns the full
 demo protocol and its distinction from the production `workctl run` loop; the
 OpenCode agent file only selects coordinator mode.
 

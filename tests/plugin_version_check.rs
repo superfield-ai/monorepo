@@ -168,7 +168,8 @@ fn editing_a_shared_skill_requires_a_fresh_codex_cachebuster() {
 
     let (ok, out) = check(&dir);
     assert!(!ok, "the Codex cachebuster must move too:\n{out}");
-    assert!(out.contains("skills/ changed after Codex version"), "{out}");
+    assert!(out.contains("Codex plugin content changed"), "{out}");
+    assert!(out.contains("skills/demo/SKILL.md"), "{out}");
 
     write(
         &dir,
@@ -226,6 +227,47 @@ fn vendor_specific_changes_use_independent_cache_keys() {
     assert!(
         ok,
         "a Codex-only change must not require a Claude version bump:\n{out}"
+    );
+}
+
+#[test]
+fn codex_manifest_metadata_requires_a_fresh_codex_cachebuster() {
+    let dir = repo_with_plugin("codex-manifest-metadata");
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0+codex.initial\",\n  \"description\": \"generation 1\"\n}\n",
+    );
+    write(
+        &dir,
+        "plugins/demo/.claude-plugin/plugin.json",
+        &manifest("1.1.0"),
+    );
+    commit(&dir, "add Codex metadata");
+
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0+codex.initial\",\n  \"description\": \"generation 2\"\n}\n",
+    );
+    commit(&dir, "edit Codex metadata without refreshing its key");
+
+    let (ok, out) = check(&dir);
+    assert!(!ok, "stale Codex manifest metadata must fail:\n{out}");
+    assert!(out.contains("Codex plugin content changed"), "{out}");
+    assert!(out.contains(".codex-plugin/plugin.json"), "{out}");
+
+    write(
+        &dir,
+        "plugins/demo/.codex-plugin/plugin.json",
+        "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0+codex.refreshed\",\n  \"description\": \"generation 2\"\n}\n",
+    );
+    commit(&dir, "refresh only the Codex key");
+
+    let (ok, out) = check(&dir);
+    assert!(
+        ok,
+        "the Codex setter commit must pass without a Claude bump:\n{out}"
     );
 }
 

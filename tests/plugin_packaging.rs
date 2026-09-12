@@ -89,11 +89,27 @@ fn no_vendor_owns_a_materialized_workflow_copy() {
         let link = root()
             .join(".opencode/commands")
             .join(format!("forgectl-{name}.md"));
-        let target = std::fs::read_link(&link)
-            .unwrap_or_else(|e| panic!("{} must be a symlink: {e}", link.display()));
-        assert_eq!(
-            target,
-            PathBuf::from(format!("../../plugins/forgectl/skills/{name}/SKILL.md"))
+        let text = std::fs::read_to_string(&link)
+            .unwrap_or_else(|e| panic!("read {}: {e}", link.display()));
+        let resolved_name = text
+            .lines()
+            .find_map(|line| line.strip_prefix("name: "))
+            .unwrap_or_else(|| panic!("{} has no OpenCode command name", link.display()));
+        assert_eq!(resolved_name, format!("forgectl-{name}"));
+        assert!(
+            text.contains(&format!("@plugins/forgectl/skills/{name}/SKILL.md")),
+            "{} must include the canonical workflow body",
+            link.display()
+        );
+        assert!(
+            text.contains("$ARGUMENTS"),
+            "{} must forward arguments",
+            link.display()
+        );
+        assert!(
+            text.lines().count() <= 9,
+            "{} must remain a naming adapter, not a workflow copy",
+            link.display()
         );
     }
 

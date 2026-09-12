@@ -38,6 +38,24 @@ version_at() {
   fi
 }
 
+# Render all manifest metadata except the cache key itself. A change to the
+# version field is the setter and must be allowed; any other Codex manifest
+# change after that setter is content shipped under a stale snapshot key.
+manifest_metadata_at() {
+  local content blob
+  content=$(git show "$1:$2" 2>/dev/null) || {
+    printf 'missing:%s:%s' "$1" "$2"
+    return
+  }
+  blob=$(git rev-parse "$1:$2" 2>/dev/null) || blob="$1:$2"
+  printf '%s' "$content" | python3 -c '
+import json, sys
+manifest = json.load(sys.stdin)
+manifest.pop("version", None)
+json.dump(manifest, sys.stdout, sort_keys=True, separators=(",", ":"))
+' 2>/dev/null || printf 'invalid:%s' "$blob"
+}
+
 fail() {
   echo "plugin-version: FAIL — $1"
   echo
@@ -204,10 +222,16 @@ while IFS= read -r manifest; do
     fi
 
     changed=$(git diff --name-only "$codex_setter" "$rev" -- "${plugin_dir}skills/")
-    if [ -n "$changed" ]; then
-      fail "${plugin_dir}skills/ changed after Codex version $codex_current was set." \
+    codex_manifest_changed=""
+    if [ "$(manifest_metadata_at "$codex_setter" "$codex_manifest")" != \
+         "$(manifest_metadata_at "$rev" "$codex_manifest")" ]; then
+      codex_manifest_changed="$codex_manifest"
+    fi
+    codex_changed="${changed}${changed:+$'\n'}${codex_manifest_changed}"
+    if [ -n "$codex_changed" ]; then
+      fail "Codex plugin content changed after version $codex_current was set." \
         "Changed since $codex_setter:" \
-        "  ${changed//$'\n'/$'\n'  }" \
+        "  ${codex_changed//$'\n'/$'\n'  }" \
         "" \
         "Refresh the Codex cachebuster in $codex_manifest."
     fi
