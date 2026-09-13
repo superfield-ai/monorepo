@@ -1,28 +1,27 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let proto_file = cwd.join("proto/flowd.proto");
-    let proto_dir = cwd.join("proto");
-    
-    // Use system protoc - ensure it's in PATH
-    std::env::set_var("PATH", format!("{}:{}", "/usr/local/bin", std::env::var("PATH").unwrap()));
-    std::env::set_var("PROTOC", "/usr/local/bin/protoc");
-    
-    eprintln!("PATH: {:?}", std::env::var("PATH"));
-    eprintln!("PROTOC: {:?}", std::env::var("PROTOC"));
-    eprintln!("proto_file: {:?}", proto_file);
-    eprintln!("proto_file exists: {:?}", proto_file.exists());
-    eprintln!("proto_dir: {:?}", proto_dir);
-    eprintln!("proto_dir exists: {:?}", proto_dir.exists());
-    eprintln!("cwd: {:?}", cwd);
-    
-    // Change to the crate directory before running protoc
-    std::env::set_current_dir(&cwd)?;
-    
-    // Use tonic_build with system protoc
-    tonic_build::configure()
-        .build_server(true)
-        .build_client(true)
-        .out_dir("src/pb")
-        .compile_protos(&["proto/flowd.proto"], &["proto"])?;
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    let proto_dir = manifest_dir.join("proto");
+    let proto_file = proto_dir.join("flowd.proto");
+    let out_dir = manifest_dir.join("src/pb");
+
+    println!("cargo:rerun-if-changed={}", proto_file.display());
+
+    // Use system protoc if available
+    if std::env::var("PROTOC").is_err() && std::path::Path::new("/usr/local/bin/protoc").exists() {
+        std::env::set_var("PROTOC", "/usr/local/bin/protoc");
+    }
+
+    let protoc_available =
+        std::env::var("PROTOC").is_ok() || std::path::Path::new("/usr/local/bin/protoc").exists();
+
+    if protoc_available {
+        std::fs::create_dir_all(&out_dir)?;
+        tonic_build::configure()
+            .build_server(true)
+            .build_client(true)
+            .out_dir(&out_dir)
+            .compile_protos(&[proto_file], &[proto_dir])?;
+    }
+
     Ok(())
 }

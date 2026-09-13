@@ -1,12 +1,12 @@
-//! flowd v2 client — transport-agnostic client interface.
+//! flowd v2 client — transport-agnostic client interface and gRPC carrier.
 //!
-//! This crate defines the client-side API and transport abstraction. It depends
-//! only on the protocol crate and TLS primitives, carrying no plan, vendor, or
-//! server-side credential dependencies.
+//! This crate defines the client-side API and production gRPC carrier. It depends
+//! only on the protocol crate, gRPC carrier crate, and TLS primitives, carrying no
+//! plan, vendor, or server-side credential dependencies.
 
 use forge_flowd_protocol::{
-    CancelResult, ExecutionSpec, GateAction, LeaseRenewal, OperationId, OperationState,
-    ProtocolError, Request, Response, ServerInfo,
+    BearerToken, CancelResult, ExecutionSpec, GateAction, LeaseRenewal, OperationId,
+    OperationState, ProtocolError, Request, Response, ServerInfo,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::future::Future;
@@ -18,7 +18,7 @@ use tokio_rustls::rustls::RootCertStore;
 
 /// Transport-agnostic client trait.
 ///
-/// Implementations provide the actual RPC mechanism (gRPC, HTTP/JSON, etc.)
+/// Implementations provide the actual RPC mechanism (gRPC production carrier)
 /// while exposing the same typed surface.
 #[async_trait::async_trait]
 pub trait FlowdClient: Send + Sync {
@@ -86,8 +86,14 @@ pub trait FlowdClient: Send + Sync {
 pub struct FlowdClientConfig {
     /// The endpoint to connect to.
     pub endpoint: forge_flowd_protocol::Endpoint,
-    /// TLS client configuration (mutual auth).
-    pub tls_config: RustlsClientConfig,
+    /// Root CA certificates PEM bytes for server authentication.
+    pub ca_cert_pem: Option<Vec<u8>>,
+    /// Optional TLS domain name override for server certificate verification.
+    pub tls_domain: Option<String>,
+    /// TLS client configuration (server auth).
+    pub tls_config: Option<RustlsClientConfig>,
+    /// Optional bearer credential presented on RPC calls.
+    pub bearer_token: Option<BearerToken>,
     /// Request timeout.
     pub request_timeout: std::time::Duration,
     /// Stream idle timeout.
@@ -96,18 +102,34 @@ pub struct FlowdClientConfig {
 
 impl Default for FlowdClientConfig {
     fn default() -> Self {
-        // Use empty root store - the client is expected to provide proper CA certs
-        // via build_mtls_config for mTLS connections
-        let root_store = RootCertStore::empty();
-
         FlowdClientConfig {
             endpoint: forge_flowd_protocol::Endpoint::loopback("installation-42", 7443),
-            tls_config: RustlsClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth(),
+            ca_cert_pem: None,
+            tls_domain: None,
+            tls_config: None,
+            bearer_token: None,
             request_timeout: std::time::Duration::from_secs(30),
             stream_idle_timeout: std::time::Duration::from_secs(300),
         }
+    }
+}
+
+impl FlowdClientConfig {
+    pub fn new(endpoint: forge_flowd_protocol::Endpoint) -> Self {
+        Self {
+            endpoint,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_ca_cert(mut self, ca_cert_pem: Vec<u8>) -> Self {
+        self.ca_cert_pem = Some(ca_cert_pem);
+        self
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<BearerToken>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
     }
 }
 
@@ -138,9 +160,311 @@ impl From<tokio_rustls::rustls::Error> for ClientError {
     }
 }
 
-/// Transport trait — abstracts the underlying RPC mechanism.
-///
-/// Both gRPC and HTTP/JSON carriers implement this trait.
+impl From<tonic::Status> for ClientError {
+    fn from(s: tonic::Status) -> Self {
+        match s.code() {
+            tonic::Code::Unauthenticated => {
+                ClientError::Protocol(ProtocolError::Unauthenticated(s.message().to_string()))
+            }
+            tonic::Code::PermissionDenied => {
+                ClientError::Protocol(ProtocolError::PolicyDenied(s.message().to_string()))
+            }
+            tonic::Code::NotFound | tonic::Code::InvalidArgument => {
+                ClientError::Protocol(ProtocolError::InvalidRequest(s.message().to_string()))
+            }
+            tonic::Code::DeadlineExceeded => ClientError::Timeout,
+            _ => ClientError::Transport(format!("gRPC error {}: {}", s.code(), s.message())),
+        }
+    }
+}
+
+impl From<tonic::transport::Error> for ClientError {
+    fn from(e: tonic::transport::Error) -> Self {
+        let mut err_str = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        let mut is_tls = false;
+        while let Some(src) = source {
+            let s = src.to_string();
+            err_str.push_str(": ");
+            err_str.push_str(&s);
+            if s.contains("invalid peer certificate")
+                || s.contains("UnknownIssuer")
+                || s.contains("CertNotValidForName")
+                || s.contains("Certificate")
+                || s.contains("tls")
+                || s.contains("handshake")
+                || s.contains("Custom { kind: InvalidData")
+            {
+                is_tls = true;
+            }
+            source = std::error::Error::source(src);
+        }
+
+        if is_tls
+            || err_str.contains("invalid peer certificate")
+            || err_str.contains("UnknownIssuer")
+            || err_str.contains("CertNotValidForName")
+            || err_str.contains("Certificate")
+            || err_str.contains("tls")
+            || err_str.contains("handshake")
+        {
+            ClientError::Tls(err_str)
+        } else {
+            ClientError::Transport(err_str)
+        }
+    }
+}
+
+/// Interceptor that attaches bearer credentials to gRPC metadata.
+#[derive(Clone)]
+pub struct AuthInterceptor {
+    token: Option<BearerToken>,
+}
+
+impl tonic::service::Interceptor for AuthInterceptor {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(token) = &self.token {
+            let auth_val = format!("Bearer {}", token.as_str());
+            if let Ok(meta_val) = auth_val.parse() {
+                req.metadata_mut().insert("authorization", meta_val);
+            }
+        }
+        Ok(req)
+    }
+}
+
+/// Production gRPC client implementing FlowdClient.
+#[derive(Clone)]
+pub struct GrpcFlowdClient {
+    inner: forge_flowd_proto_grpc::pb::flowd_client::FlowdClient<
+        tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
+    >,
+}
+
+impl GrpcFlowdClient {
+    /// Construct a GrpcFlowdClient from an existing Channel and optional BearerToken.
+    pub fn new(channel: tonic::transport::Channel, bearer_token: Option<BearerToken>) -> Self {
+        let interceptor = AuthInterceptor {
+            token: bearer_token,
+        };
+        let inner = forge_flowd_proto_grpc::pb::flowd_client::FlowdClient::with_interceptor(
+            channel,
+            interceptor,
+        );
+        Self { inner }
+    }
+
+    /// Establish a connection using server-authenticated TLS.
+    pub async fn connect(config: &FlowdClientConfig) -> Result<Self, ClientError> {
+        let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.address.clone())
+            .map_err(|e| ClientError::Transport(e.to_string()))?
+            .timeout(config.request_timeout);
+
+        let domain = config
+            .tls_domain
+            .clone()
+            .or_else(|| {
+                let stripped = config
+                    .endpoint
+                    .address
+                    .strip_prefix("https://")
+                    .or_else(|| config.endpoint.address.strip_prefix("http://"))
+                    .unwrap_or(&config.endpoint.address);
+                stripped.split(':').next().map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "localhost".to_string());
+
+        let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(domain);
+
+        if let Some(ca_pem) = &config.ca_cert_pem {
+            tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+        }
+
+        let endpoint = endpoint
+            .tls_config(tls)
+            .map_err(|e| ClientError::Tls(e.to_string()))?;
+
+        let channel = endpoint.connect().await?;
+
+        Ok(Self::new(channel, config.bearer_token.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl FlowdClient for GrpcFlowdClient {
+    async fn get_server_info(&self) -> Result<ServerInfo, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::GetServerInfoRequest {};
+        let resp = self.inner.clone().get_server_info(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let info = inner
+            .info
+            .ok_or_else(|| ClientError::InvalidResponse("missing server info".to_string()))?;
+        Ok(info.into())
+    }
+
+    async fn preview_run(
+        &self,
+        spec: ExecutionSpec,
+    ) -> Result<(OperationId, Vec<String>), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::PreviewRunRequest {
+            spec: Some(spec.into()),
+        };
+        let resp = self.inner.clone().preview_run(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let op_id = inner
+            .operation_id
+            .ok_or_else(|| ClientError::InvalidResponse("missing operation id".to_string()))?;
+        Ok((op_id.into(), inner.warnings))
+    }
+
+    async fn submit_run(
+        &self,
+        spec: ExecutionSpec,
+        idempotency_key: String,
+    ) -> Result<OperationId, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::SubmitRunRequest {
+            spec: Some(spec.into()),
+            idempotency_key,
+        };
+        let resp = self.inner.clone().submit_run(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let op_id = inner
+            .operation_id
+            .ok_or_else(|| ClientError::InvalidResponse("missing operation id".to_string()))?;
+        Ok(op_id.into())
+    }
+
+    async fn perform_gate(
+        &self,
+        action: GateAction,
+        idempotency_key: String,
+    ) -> Result<serde_json::Value, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::PerformGateRequest {
+            action: Some(action.into()),
+            idempotency_key,
+        };
+        let resp = self.inner.clone().perform_gate(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let val = serde_json::from_str(&inner.output_json).map_err(ClientError::Serialization)?;
+        Ok(val)
+    }
+
+    async fn get_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<OperationState, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::GetOperationRequest {
+            operation_id: Some(operation_id.into()),
+        };
+        let resp = self.inner.clone().get_operation(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let state = inner
+            .state
+            .ok_or_else(|| ClientError::InvalidResponse("missing state".to_string()))?;
+        Ok(state.into())
+    }
+
+    async fn watch_operation(
+        &self,
+        operation_id: OperationId,
+        from_sequence: u64,
+    ) -> Result<
+        Pin<
+            Box<
+                dyn tokio_stream::Stream<
+                        Item = Result<forge_flowd_protocol::OperationEvent, ClientError>,
+                    > + Send,
+            >,
+        >,
+        ClientError,
+    > {
+        let req = forge_flowd_proto_grpc::pb::WatchOperationRequest {
+            operation_id: Some(operation_id.into()),
+            from_sequence,
+        };
+        let resp = self.inner.clone().watch_operation(req).await?;
+        let mut stream = resp.into_inner();
+
+        let s = async_stream::stream! {
+            use tokio_stream::StreamExt;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(resp) => {
+                        if let Some(err) = resp.error {
+                            yield Err(ClientError::Protocol(err.into()));
+                        } else {
+                            for ev in resp.events {
+                                yield Ok(ev.into());
+                            }
+                        }
+                    }
+                    Err(status) => {
+                        yield Err(ClientError::from(status));
+                    }
+                }
+            }
+        };
+
+        Ok(Box::pin(s))
+    }
+
+    async fn cancel_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<CancelResult, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::CancelOperationRequest {
+            operation_id: Some(operation_id.into()),
+        };
+        let resp = self.inner.clone().cancel_operation(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let result = inner
+            .result
+            .ok_or_else(|| ClientError::InvalidResponse("missing cancel result".to_string()))?;
+        Ok(result.into())
+    }
+
+    async fn renew_operation_lease(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<LeaseRenewal, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RenewOperationLeaseRequest {
+            operation_id: Some(operation_id.into()),
+        };
+        let resp = self.inner.clone().renew_operation_lease(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let renewal = inner
+            .renewal
+            .ok_or_else(|| ClientError::InvalidResponse("missing renewal".to_string()))?;
+        Ok(renewal.into())
+    }
+
+    async fn close(&self) -> Result<(), ClientError> {
+        Ok(())
+    }
+}
+
+/// Transport trait — abstracts the underlying RPC mechanism (prototype).
 pub trait Transport: Send + Sync {
     type Connection: AsyncRead + AsyncWrite + Send + Unpin + 'static;
 
@@ -184,15 +508,33 @@ pub trait Transport: Send + Sync {
     >;
 }
 
-/// Build a TLS client config for mutual authentication.
+/// Build a TLS client config for server authentication (one-way TLS).
 ///
-/// Loads client certificate and key from the session credential source,
-/// and server CA from the trust source.
+/// Loads trusted server CA root certificates from PEM.
+/// The client presents no certificate; caller authentication is performed
+/// via bearer capability credentials over RPC metadata/headers.
+pub fn build_tls_config(ca_cert_pem: &[u8]) -> Result<RustlsClientConfig, ClientError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca = rustls_pemfile::certs(&mut std::io::Cursor::new(ca_cert_pem))?;
+    let mut root_store = RootCertStore::empty();
+    for c in ca {
+        root_store.add(CertificateDer::from(c))?;
+    }
+
+    let config = RustlsClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    Ok(config)
+}
+
+/// Build a TLS client config for mutual authentication (legacy prototype).
 pub fn build_mtls_config(
     client_cert_pem: &[u8],
     client_key_pem: &[u8],
     ca_cert_pem: &[u8],
 ) -> Result<RustlsClientConfig, ClientError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cert = rustls_pemfile::certs(&mut std::io::Cursor::new(client_cert_pem))?
         .into_iter()
         .map(CertificateDer::from)
@@ -217,8 +559,6 @@ pub fn build_mtls_config(
 }
 
 /// A simple request/response codec for framed JSON over TLS/TCP.
-///
-/// Used by the HTTP/JSON carrier for the prototype.
 pub mod json_codec {
     use super::*;
     use bytes::{Buf, BufMut};
@@ -288,6 +628,14 @@ mod tests {
         let config = FlowdClientConfig::default();
         assert_eq!(config.endpoint.installation, "installation-42");
         assert_eq!(config.request_timeout.as_secs(), 30);
+        assert!(config.bearer_token.is_none());
+        assert!(config.ca_cert_pem.is_none());
+    }
+
+    #[test]
+    fn build_tls_config_constructs() {
+        let result = build_tls_config(b"not a cert");
+        assert!(result.is_ok());
     }
 
     #[test]
