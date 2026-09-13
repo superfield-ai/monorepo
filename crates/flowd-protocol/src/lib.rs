@@ -122,39 +122,62 @@ pub struct ResourceLimits {
     pub disk_bytes: Option<u64>,
 }
 
-/// Session context carried on every request.
+/// Opaque bearer credential for transport authorization metadata.
 ///
-/// Contains the authenticated session identity and its authorization grant.
-/// Per docs/flowd-transports.md §6.2: "Bind a grant to the session's client
-/// certificate so copying the grant alone does not permit use on a different
-/// authenticated connection."
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionContext {
-    /// Session identifier.
-    pub session_id: String,
-    /// Parent controller session (if delegated).
-    pub parent_session: Option<String>,
-    /// Installation this session belongs to.
-    pub installation: String,
-    /// Actions this session is granted (e.g., ["run.submit", "operation.read"]).
-    pub actions: Vec<String>,
-    /// Resource constraints on this session.
-    pub constraints: SessionConstraints,
-    /// Grant expiry (Unix seconds).
-    pub exp: u64,
-    /// Grant not-before (Unix seconds).
-    pub nbf: u64,
-    /// Grant ID (JTI).
-    pub grant_id: String,
+/// Per docs/flowd-transports.md §6.2: "Send the credential in gRPC
+/// authorization metadata using the Bearer convention, never in URLs or
+/// process command arguments."
+///
+/// Debug and Display implementations redact the secret material to
+/// ensure diagnostic output and logs do not leak credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BearerToken(String);
+
+impl BearerToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        BearerToken(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn authorization_header_value(&self) -> String {
+        format!("Bearer {}", self.0)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct SessionConstraints {
-    pub max_concurrent_runs: Option<u32>,
-    pub max_runtime_seconds: Option<u64>,
-    pub source_oid: Option<String>,
-    pub workflow_digest: Option<String>,
-    pub execution_profile: Option<String>,
+impl std::fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BearerToken([REDACTED])")
+    }
+}
+
+impl std::fmt::Display for BearerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[REDACTED]")
+    }
+}
+
+/// Session context carried on requests for correlation only.
+///
+/// Per docs/flowd-transports.md §1 & §6.2:
+/// "Session identifiers are correlation values only... flowd resolves the
+/// credential to the record and checks the live session and all ancestors,
+/// current policy, action, project, exact resource bindings, and quotas on
+/// every call. Caller-asserted grants are never accepted as authority."
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContext {
+    /// Session identifier for correlation and audit only.
+    pub session_id: String,
+}
+
+impl SessionContext {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        SessionContext {
+            session_id: session_id.into(),
+        }
+    }
 }
 
 /// Server information returned by GetServerInfo.
@@ -387,24 +410,69 @@ mod tests {
     }
 
     #[test]
-    fn session_context_carries_constraints() {
-        let ctx = SessionContext {
-            session_id: "session-1".to_string(),
-            parent_session: None,
-            installation: "installation-42".to_string(),
-            actions: vec!["run.submit".to_string(), "operation.read".to_string()],
-            constraints: SessionConstraints {
-                max_concurrent_runs: Some(2),
-                max_runtime_seconds: Some(900),
-                ..Default::default()
-            },
-            exp: 1788955500,
-            nbf: 1788955200,
-            grant_id: "grant-1".to_string(),
-        };
+    fn session_context_is_correlation_only() {
+        let ctx = SessionContext::new("session-corr-12345");
         let json = serde_json::to_string(&ctx).unwrap();
+        assert_eq!(json, r#"{"session_id":"session-corr-12345"}"#);
         let parsed: SessionContext = serde_json::from_str(&json).unwrap();
         assert_eq!(ctx, parsed);
+    }
+
+    #[test]
+    fn caller_request_cannot_assert_grants_or_credentials() {
+        // Attempting to deserialize a JSON payload containing caller-asserted
+        // grants, actions, constraints, expiry, or tokens into SessionContext
+        // will not provide any authority: SessionContext only retains session_id.
+        let forged_json = r#"{
+            "session_id": "session-1",
+            "actions": ["run.submit", "gate.perform"],
+            "constraints": {"max_runtime_seconds": 999999},
+            "exp": 9999999999,
+            "nbf": 0,
+            "grant_id": "root-admin-grant",
+            "bearer_token": "secret-token-xyz"
+        }"#;
+        let parsed: SessionContext = serde_json::from_str(forged_json).unwrap();
+        assert_eq!(parsed.session_id, "session-1");
+
+        // The serialized form contains only the correlation session_id
+        let re_serialized = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(re_serialized, r#"{"session_id":"session-1"}"#);
+        assert!(!re_serialized.contains("actions"));
+        assert!(!re_serialized.contains("constraints"));
+        assert!(!re_serialized.contains("grant_id"));
+        assert!(!re_serialized.contains("bearer_token"));
+    }
+
+    #[test]
+    fn bearer_token_redaction() {
+        let secret = "opaque-secret-credential-value-999";
+        let token = BearerToken::new(secret);
+
+        // Header value format
+        assert_eq!(
+            token.authorization_header_value(),
+            format!("Bearer {}", secret)
+        );
+        assert_eq!(token.as_str(), secret);
+
+        // Debug output MUST NOT contain the secret
+        let debug_str = format!("{:?}", token);
+        assert!(
+            !debug_str.contains(secret),
+            "Debug output leaked credential: {}",
+            debug_str
+        );
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Display output MUST NOT contain the secret
+        let display_str = format!("{}", token);
+        assert!(
+            !display_str.contains(secret),
+            "Display output leaked credential: {}",
+            display_str
+        );
+        assert_eq!(display_str, "[REDACTED]");
     }
 
     #[test]

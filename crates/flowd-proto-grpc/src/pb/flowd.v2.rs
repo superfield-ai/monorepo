@@ -59,37 +59,14 @@ pub struct ExecutionSpec {
     #[prost(message, optional, tag = "11")]
     pub resources: ::core::option::Option<ResourceLimits>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SessionConstraints {
-    #[prost(uint32, tag = "1")]
-    pub max_concurrent_runs: u32,
-    #[prost(uint64, tag = "2")]
-    pub max_runtime_seconds: u64,
-    #[prost(string, tag = "3")]
-    pub source_oid: ::prost::alloc::string::String,
-    #[prost(string, tag = "4")]
-    pub workflow_digest: ::prost::alloc::string::String,
-    #[prost(string, tag = "5")]
-    pub execution_profile: ::prost::alloc::string::String,
-}
+/// Session context carried for request correlation only.
+/// Authority, scope, constraints, and expiration live entirely within flowd's
+/// authoritative state and are resolved via the opaque bearer credential in
+/// transport authorization metadata. Caller-asserted grants are never accepted.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionContext {
     #[prost(string, tag = "1")]
     pub session_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub parent_session: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub installation: ::prost::alloc::string::String,
-    #[prost(string, repeated, tag = "4")]
-    pub actions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(message, optional, tag = "5")]
-    pub constraints: ::core::option::Option<SessionConstraints>,
-    #[prost(uint64, tag = "6")]
-    pub exp: u64,
-    #[prost(uint64, tag = "7")]
-    pub nbf: u64,
-    #[prost(string, tag = "8")]
-    pub grant_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerInfo {

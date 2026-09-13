@@ -9,7 +9,6 @@ path = "src/lib.rs"
 
 [dependencies]
 forge-flowd-protocol = { path = "../flowd-protocol" }
-forge-flowd-client = { path = "../flowd-client" }
 axum = { version = "0.7", features = ["ws", "json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "signal", "fs"] }
 tokio-stream = "0.1"

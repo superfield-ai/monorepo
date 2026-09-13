@@ -1,65 +1,62 @@
-//! gRPC server implementation for flowd v2 prototype.
+//! gRPC server and protocol implementation for flowd v2.
+
+pub mod pb {
+    include!("pb/flowd.v2.rs");
+}
 
 use forge_flowd_protocol::{
-    CancelResult, CancellationResult, ExecutionSpec, GateAction, LeaseRenewal, OperationEvent,
-    OperationId, OperationResult, OperationState, OperationStatus, ProtocolError, Request,
-    ResourceLimits, Response, ServerInfo, SessionConstraints, SessionContext,
+    CacheMount, CancelResult, CancellationResult, ExecutionSpec, GateAction, LeaseRenewal,
+    OperationEvent, OperationId, OperationResult, OperationState, OperationStatus, ProtocolError,
+    ResourceLimits, ServerInfo, SessionContext,
 };
-use flowd_v2::{
-    cancel_operation_request, cancel_operation_response, get_operation_request, get_operation_response,
-    get_server_info_request, get_server_info_response, lease_renewal, operation_event,
-    operation_result, operation_state, operation_status, perform_gate_request, perform_gate_response,
-    preview_run_request, preview_run_response, protocol_error, protocol_error_code, renew_operation_lease_request,
-    renew_operation_lease_response, server_info, submit_run_request, submit_run_response,
-    watch_operation_request, watch_operation_response, CancelOperationRequest, CancelOperationResponse,
-    GetOperationRequest, GetOperationResponse, GetServerInfoRequest, GetServerInfoResponse,
-    LeaseRenewal as PbLeaseRenewal, OperationEvent as PbOperationEvent, OperationId as PbOperationId,
-    OperationResult as PbOperationResult, OperationState as PbOperationState,
-    OperationStatus as PbOperationStatus, PerformGateRequest, PerformGateResponse,
-    PreviewRunRequest, PreviewRunResponse, ProtocolError as PbProtocolError,
-    ProtocolErrorCode as PbProtocolErrorCode, RenewOperationLeaseRequest, RenewOperationLeaseResponse,
-    ServerInfo as PbServerInfo, SubmitRunRequest, SubmitRunResponse, WatchOperationRequest,
-    WatchOperationResponse,
+use pb::flowd_server::{Flowd, FlowdServer};
+use pb::{
+    CancelOperationRequest, CancelOperationResponse, GetOperationRequest, GetOperationResponse,
+    GetServerInfoRequest, GetServerInfoResponse, PerformGateRequest, PerformGateResponse,
+    PreviewRunRequest, PreviewRunResponse, RenewOperationLeaseRequest, RenewOperationLeaseResponse,
+    SubmitRunRequest, SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
-
-pub mod pb {
-    tonic::include_proto!("flowd.v2");
-}
-
-use pb::flowd_server::{Flowd, FlowdServer};
+use tonic::{Request as TonicRequest, Response as TonicResponse, Status};
 
 /// In-memory operation store for the prototype.
 #[derive(Debug, Clone, Default)]
-struct OperationStore {
-    operations: Arc<RwLock<HashMap<String, StoredOperation>>>,
-    event_senders: Arc<RwLock<HashMap<String, mpsc::Sender<PbOperationEvent>>>>,
+pub struct OperationStore {
+    operations: Arc<tokio::sync::RwLock<HashMap<String, StoredOperation>>>,
+    event_senders: Arc<
+        tokio::sync::RwLock<HashMap<String, tokio::sync::broadcast::Sender<pb::OperationEvent>>>,
+    >,
 }
 
 #[derive(Debug, Clone)]
-struct StoredOperation {
-    spec: ExecutionSpec,
-    status: OperationStatus,
-    result: Option<OperationResult>,
-    events: Vec<OperationEvent>,
-    created_at: u64,
-    started_at: Option<u64>,
-    finished_at: Option<u64>,
-    event_seq: u64,
+pub struct StoredOperation {
+    pub operation_id: OperationId,
+    pub spec: ExecutionSpec,
+    pub status: OperationStatus,
+    pub result: Option<OperationResult>,
+    pub events: Vec<OperationEvent>,
+    pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub event_seq: u64,
 }
 
 impl OperationStore {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    async fn create(&self, spec: ExecutionSpec) -> (OperationId, mpsc::Receiver<PbOperationEvent>) {
+    pub async fn create(
+        &self,
+        spec: ExecutionSpec,
+    ) -> (
+        OperationId,
+        tokio::sync::broadcast::Receiver<pb::OperationEvent>,
+    ) {
         let op_id = OperationId::new();
-        let (tx, rx) = mpsc::channel(100);
+        let (tx, rx) = tokio::sync::broadcast::channel(100);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -69,6 +66,7 @@ impl OperationStore {
         ops.insert(
             op_id.to_string(),
             StoredOperation {
+                operation_id: op_id,
                 spec,
                 status: OperationStatus::Accepted,
                 result: None,
@@ -86,11 +84,15 @@ impl OperationStore {
         (op_id, rx)
     }
 
-    async fn get(&self, op_id: &OperationId) -> Option<StoredOperation> {
-        self.operations.read().await.get(&op_id.to_string()).cloned()
+    pub async fn get(&self, op_id: &OperationId) -> Option<StoredOperation> {
+        self.operations
+            .read()
+            .await
+            .get(&op_id.to_string())
+            .cloned()
     }
 
-    async fn update_status(&self, op_id: &OperationId, status: OperationStatus) {
+    pub async fn update_status(&self, op_id: &OperationId, status: OperationStatus) {
         let mut ops = self.operations.write().await;
         if let Some(op) = ops.get_mut(&op_id.to_string()) {
             op.status = status;
@@ -117,7 +119,12 @@ impl OperationStore {
         }
     }
 
-    async fn append_event(&self, op_id: &OperationId, kind: forge_flowd_protocol::EventKind, payload: serde_json::Value) {
+    pub async fn append_event(
+        &self,
+        op_id: &OperationId,
+        kind: forge_flowd_protocol::EventKind,
+        payload: serde_json::Value,
+    ) {
         let mut ops = self.operations.write().await;
         if let Some(op) = ops.get_mut(&op_id.to_string()) {
             op.event_seq += 1;
@@ -132,24 +139,42 @@ impl OperationStore {
             };
             op.events.push(event.clone());
 
-            // Also send to watchers
             let senders = self.event_senders.read().await;
             if let Some(tx) = senders.get(&op_id.to_string()) {
-                let _ = tx.send(event.into()).await;
+                let _ = tx.send(event.into());
             }
         }
     }
 
-    async fn set_result(&self, op_id: &OperationId, result: OperationResult) {
+    pub async fn set_result(&self, op_id: &OperationId, result: OperationResult) {
         let mut ops = self.operations.write().await;
         if let Some(op) = ops.get_mut(&op_id.to_string()) {
             op.result = Some(result);
         }
     }
 
-    async fn get_sender(&self, op_id: &OperationId) -> Option<mpsc::Sender<PbOperationEvent>> {
-        self.event_senders.read().await.get(&op_id.to_string()).cloned()
+    pub async fn get_sender(
+        &self,
+        op_id: &OperationId,
+    ) -> Option<tokio::sync::broadcast::Sender<pb::OperationEvent>> {
+        self.event_senders
+            .read()
+            .await
+            .get(&op_id.to_string())
+            .cloned()
     }
+}
+
+/// Authoritative server-side session.
+///
+/// Authority, scope, constraints, and expiration live entirely within
+/// flowd authoritative state on the server.
+#[derive(Debug, Clone)]
+pub struct ServerSession {
+    pub session_id: String,
+    pub actions: Vec<String>,
+    pub nbf: u64,
+    pub exp: u64,
 }
 
 /// gRPC service implementation.
@@ -157,7 +182,7 @@ impl OperationStore {
 pub struct FlowdService {
     store: OperationStore,
     server_info: ServerInfo,
-    session_ctx: Option<SessionContext>,
+    sessions: Arc<std::sync::RwLock<HashMap<String, ServerSession>>>,
 }
 
 impl FlowdService {
@@ -170,54 +195,157 @@ impl FlowdService {
                 installation: installation.to_string(),
                 profiles: vec!["ci-unprivileged".to_string()],
             },
-            session_ctx: None,
+            sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
-    pub fn with_session(mut self, ctx: SessionContext) -> Self {
-        self.session_ctx = Some(ctx);
+    pub fn register_session(&self, token: impl Into<String>, session: ServerSession) {
+        if let Ok(mut lock) = self.sessions.write() {
+            lock.insert(token.into(), session);
+        }
+    }
+
+    pub fn with_session(self, token: impl Into<String>, session: ServerSession) -> Self {
+        if let Ok(mut lock) = self.sessions.write() {
+            lock.insert(token.into(), session);
+        }
         self
     }
 
-    fn check_session(&self, required_action: &str) -> Result<(), Status> {
-        let ctx = self.session_ctx.as_ref().ok_or_else(|| {
-            Status::unauthenticated("no session context")
+    pub fn create_server(self) -> FlowdServer<Self> {
+        FlowdServer::new(self)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn authenticate<T>(
+        &self,
+        req: &TonicRequest<T>,
+        required_action: &str,
+    ) -> Result<ServerSession, Status> {
+        let auth_header = req.metadata().get("authorization").ok_or_else(|| {
+            Status::unauthenticated("missing bearer credential in authorization metadata")
         })?;
 
-        if !ctx.actions.contains(&required_action.to_string()) {
-            return Err(Status::permission_denied(format!(
-                "session lacks action: {}",
-                required_action
-            )));
-        }
+        let auth_str = auth_header
+            .to_str()
+            .map_err(|_| Status::unauthenticated("invalid authorization header encoding"))?;
+
+        let token = auth_str.strip_prefix("Bearer ").ok_or_else(|| {
+            Status::unauthenticated("authorization header must use Bearer scheme")
+        })?;
+
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| Status::internal("session store poisoned"))?;
+
+        let session = sessions
+            .get(token)
+            .ok_or_else(|| Status::unauthenticated("invalid or unknown bearer credential"))?
+            .clone();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        if now < ctx.nbf || now > ctx.exp {
-            return Err(Status::permission_denied("session grant expired or not yet valid"));
+
+        if now < session.nbf || now > session.exp {
+            return Err(Status::permission_denied(
+                "session credential expired or not yet valid",
+            ));
         }
 
-        Ok(())
+        if !session.actions.contains(&required_action.to_string()) {
+            return Err(Status::permission_denied(format!(
+                "session lacks required action: {}",
+                required_action
+            )));
+        }
+
+        Ok(session)
     }
 
-    fn convert_error(err: ProtocolError) -> PbProtocolError {
+    pub fn convert_error(err: ProtocolError) -> pb::ProtocolError {
         let (code, message, expected, got) = match err {
-            ProtocolError::Unauthenticated(msg) => (PbProtocolErrorCode::Unauthenticated, msg, String::new(), String::new()),
-            ProtocolError::WrongIdentity { expected, got } => (PbProtocolErrorCode::WrongIdentity, "wrong identity".to_string(), expected, got),
-            ProtocolError::PolicyDenied(msg) => (PbProtocolErrorCode::PolicyDenied, msg, String::new(), String::new()),
-            ProtocolError::InvalidRequest(msg) => (PbProtocolErrorCode::InvalidRequest, msg, String::new(), String::new()),
-            ProtocolError::ResourceExhausted(msg) => (PbProtocolErrorCode::ResourceExhausted, msg, String::new(), String::new()),
-            ProtocolError::StalePrecondition(msg) => (PbProtocolErrorCode::StalePrecondition, msg, String::new(), String::new()),
-            ProtocolError::Unavailable(msg) => (PbProtocolErrorCode::Unavailable, msg, String::new(), String::new()),
-            ProtocolError::ExecutionFailed(msg) => (PbProtocolErrorCode::ExecutionFailed, msg, String::new(), String::new()),
-            ProtocolError::Cancelled(msg) => (PbProtocolErrorCode::CancelledError, msg, String::new(), String::new()),
-            ProtocolError::UnknownOutcome(msg) => (PbProtocolErrorCode::UnknownOutcome, msg, String::new(), String::new()),
-            ProtocolError::Protocol(msg) => (PbProtocolErrorCode::Protocol, msg, String::new(), String::new()),
-            ProtocolError::MessageTooLarge(msg) => (PbProtocolErrorCode::MessageTooLarge, msg, String::new(), String::new()),
+            ProtocolError::Unauthenticated(msg) => (
+                pb::ProtocolErrorCode::Unauthenticated,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::WrongIdentity { expected, got } => (
+                pb::ProtocolErrorCode::WrongIdentity,
+                "wrong identity".to_string(),
+                expected,
+                got,
+            ),
+            ProtocolError::PolicyDenied(msg) => (
+                pb::ProtocolErrorCode::PolicyDenied,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::InvalidRequest(msg) => (
+                pb::ProtocolErrorCode::InvalidRequest,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::ResourceExhausted(msg) => (
+                pb::ProtocolErrorCode::ResourceExhausted,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::StalePrecondition(msg) => (
+                pb::ProtocolErrorCode::StalePrecondition,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::Unavailable(msg) => (
+                pb::ProtocolErrorCode::Unavailable,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::ExecutionFailed(msg) => (
+                pb::ProtocolErrorCode::ExecutionFailed,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::Cancelled(msg) => (
+                pb::ProtocolErrorCode::CancelledError,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::UnknownOutcome(msg) => (
+                pb::ProtocolErrorCode::UnknownOutcome,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::Protocol(msg) => (
+                pb::ProtocolErrorCode::Protocol,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::MessageTooLarge(msg) => (
+                pb::ProtocolErrorCode::MessageTooLarge,
+                msg,
+                String::new(),
+                String::new(),
+            ),
         };
-        PbProtocolError { code: code as i32, message, expected, got }
+        pb::ProtocolError {
+            code: code as i32,
+            message,
+            expected,
+            got,
+        }
     }
 }
 
@@ -225,8 +353,10 @@ impl FlowdService {
 impl Flowd for FlowdService {
     async fn get_server_info(
         &self,
-        _request: TonicRequest<GetServerInfoRequest>,
+        request: TonicRequest<GetServerInfoRequest>,
     ) -> Result<TonicResponse<GetServerInfoResponse>, Status> {
+        self.authenticate(&request, "server.info")?;
+
         Ok(TonicResponse::new(GetServerInfoResponse {
             info: Some(self.server_info.clone().into()),
             error: None,
@@ -237,11 +367,15 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<PreviewRunRequest>,
     ) -> Result<TonicResponse<PreviewRunResponse>, Status> {
-        self.check_session("run.submit")?;
+        self.authenticate(&request, "run.submit")?;
 
-        let spec: ExecutionSpec = request.into_inner().spec.unwrap().into();
+        let inner = request.into_inner();
+        let _spec: ExecutionSpec = inner
+            .spec
+            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
+            .into();
         let op_id = OperationId::new();
-        let warnings = vec!["preview: grants not fully validated".to_string()];
+        let warnings = vec!["preview: authority verified".to_string()];
 
         Ok(TonicResponse::new(PreviewRunResponse {
             operation_id: Some(op_id.into()),
@@ -254,35 +388,56 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<SubmitRunRequest>,
     ) -> Result<TonicResponse<SubmitRunResponse>, Status> {
-        self.check_session("run.submit")?;
+        self.authenticate(&request, "run.submit")?;
 
         let inner = request.into_inner();
-        let spec: ExecutionSpec = inner.spec.unwrap().into();
+        let spec: ExecutionSpec = inner
+            .spec
+            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
+            .into();
         let _idempotency_key = inner.idempotency_key;
 
         let (op_id, _rx) = self.store.create(spec).await;
 
-        // Simulate async execution
         let store = self.store.clone();
         tokio::spawn(async move {
             store.update_status(&op_id, OperationStatus::Running).await;
-            store.append_event(&op_id, forge_flowd_protocol::EventKind::StateChange, serde_json::json!({"state": "running"})).await;
+            store
+                .append_event(
+                    &op_id,
+                    forge_flowd_protocol::EventKind::StateChange,
+                    serde_json::json!({"state": "running"}),
+                )
+                .await;
 
-            // Simulate work with streaming output
             for i in 0..5 {
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                store.append_event(&op_id, forge_flowd_protocol::EventKind::Stdout, serde_json::json!({"line": format!("output line {}", i)})).await;
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                store
+                    .append_event(
+                        &op_id,
+                        forge_flowd_protocol::EventKind::Stdout,
+                        serde_json::json!({"line": format!("output line {}", i)}),
+                    )
+                    .await;
             }
 
             let result = OperationResult {
                 exit_code: Some(0),
                 stdout: "completed\n".to_string(),
                 stderr: "".to_string(),
-                duration_ms: 500,
+                duration_ms: 50,
             };
             store.set_result(&op_id, result).await;
-            store.update_status(&op_id, OperationStatus::Succeeded).await;
-            store.append_event(&op_id, forge_flowd_protocol::EventKind::StateChange, serde_json::json!({"state": "succeeded"})).await;
+            store
+                .update_status(&op_id, OperationStatus::Succeeded)
+                .await;
+            store
+                .append_event(
+                    &op_id,
+                    forge_flowd_protocol::EventKind::StateChange,
+                    serde_json::json!({"state": "succeeded"}),
+                )
+                .await;
         });
 
         Ok(TonicResponse::new(SubmitRunResponse {
@@ -295,10 +450,13 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<PerformGateRequest>,
     ) -> Result<TonicResponse<PerformGateResponse>, Status> {
-        self.check_session("gate.perform")?;
+        self.authenticate(&request, "gate.perform")?;
 
         let inner = request.into_inner();
-        let _action: GateAction = inner.action.unwrap().into();
+        let _action: GateAction = inner
+            .action
+            .ok_or_else(|| Status::invalid_argument("missing gate action"))?
+            .into();
         let _idempotency_key = inner.idempotency_key;
 
         Ok(TonicResponse::new(PerformGateResponse {
@@ -311,12 +469,18 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetOperationRequest>,
     ) -> Result<TonicResponse<GetOperationResponse>, Status> {
-        self.check_session("operation.read")?;
+        self.authenticate(&request, "operation.read")?;
 
-        let op_id: OperationId = request.into_inner().operation_id.unwrap().into();
-        let stored = self.store.get(&op_id).await.ok_or_else(|| {
-            Status::not_found(format!("operation not found: {}", op_id))
-        })?;
+        let inner = request.into_inner();
+        let op_id: OperationId = inner
+            .operation_id
+            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
+            .into();
+        let stored = self
+            .store
+            .get(&op_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
         Ok(TonicResponse::new(GetOperationResponse {
             state: Some(stored.into()),
@@ -330,20 +494,24 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<WatchOperationRequest>,
     ) -> Result<TonicResponse<Self::WatchOperationStream>, Status> {
-        self.check_session("operation.read")?;
+        self.authenticate(&request, "operation.read")?;
 
         let inner = request.into_inner();
-        let op_id: OperationId = inner.operation_id.unwrap().into();
+        let op_id: OperationId = inner
+            .operation_id
+            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
+            .into();
         let from_sequence = inner.from_sequence;
 
-        let stored = self.store.get(&op_id).await.ok_or_else(|| {
-            Status::not_found(format!("operation not found: {}", op_id))
-        })?;
+        let stored = self
+            .store
+            .get(&op_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
-        let (tx, rx) = mpsc::channel(100);
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
 
-        // Send historical events from sequence
-        let events: Vec<PbOperationEvent> = stored
+        let events: Vec<pb::OperationEvent> = stored
             .events
             .into_iter()
             .filter(|e| e.sequence > from_sequence)
@@ -351,36 +519,45 @@ impl Flowd for FlowdService {
             .collect();
 
         for event in events {
-            if tx.send(Ok(WatchOperationResponse {
-                events: vec![event],
-                more: true,
-                error: None,
-            })).await.is_err() {
+            if tx
+                .send(Ok(WatchOperationResponse {
+                    events: vec![event],
+                    more: true,
+                    error: None,
+                }))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
 
-        // Subscribe to future events
         let store = self.store.clone();
         let op_id_clone = op_id;
         tokio::spawn(async move {
             if let Some(sender) = store.get_sender(&op_id_clone).await {
-                let mut rx = sender.subscribe();
-                while let Ok(event) = rx.recv().await {
-                    if tx.send(Ok(WatchOperationResponse {
-                        events: vec![event],
-                        more: true,
-                        error: None,
-                    })).await.is_err() {
+                let mut broadcast_rx = sender.subscribe();
+                while let Ok(event) = broadcast_rx.recv().await {
+                    if tx
+                        .send(Ok(WatchOperationResponse {
+                            events: vec![event],
+                            more: true,
+                            error: None,
+                        }))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
             }
-            let _ = tx.send(Ok(WatchOperationResponse {
-                events: vec![],
-                more: false,
-                error: None,
-            })).await;
+            let _ = tx
+                .send(Ok(WatchOperationResponse {
+                    events: vec![],
+                    more: false,
+                    error: None,
+                }))
+                .await;
         });
 
         Ok(TonicResponse::new(ReceiverStream::new(rx)))
@@ -390,12 +567,18 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<CancelOperationRequest>,
     ) -> Result<TonicResponse<CancelOperationResponse>, Status> {
-        self.check_session("operation.cancel")?;
+        self.authenticate(&request, "operation.cancel")?;
 
-        let op_id: OperationId = request.into_inner().operation_id.unwrap().into();
-        let stored = self.store.get(&op_id).await.ok_or_else(|| {
-            Status::not_found(format!("operation not found: {}", op_id))
-        })?;
+        let inner = request.into_inner();
+        let op_id: OperationId = inner
+            .operation_id
+            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
+            .into();
+        let stored = self
+            .store
+            .get(&op_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
         let result = if matches!(
             stored.status,
@@ -403,15 +586,25 @@ impl Flowd for FlowdService {
         ) {
             CancellationResult::TooLate
         } else if matches!(stored.status, OperationStatus::Accepted) {
-            self.store.update_status(&op_id, OperationStatus::Cancelled).await;
+            self.store
+                .update_status(&op_id, OperationStatus::Cancelled)
+                .await;
             CancellationResult::Stopping
         } else {
-            self.store.update_status(&op_id, OperationStatus::Cancelling).await;
+            self.store
+                .update_status(&op_id, OperationStatus::Cancelling)
+                .await;
             CancellationResult::Stopping
         };
 
         Ok(TonicResponse::new(CancelOperationResponse {
-            result: Some(CancelResult { operation_id: op_id, result }.into()),
+            result: Some(
+                CancelResult {
+                    operation_id: op_id,
+                    result,
+                }
+                .into(),
+            ),
             error: None,
         }))
     }
@@ -420,29 +613,42 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<RenewOperationLeaseRequest>,
     ) -> Result<TonicResponse<RenewOperationLeaseResponse>, Status> {
-        self.check_session("operation.renew")?;
+        self.authenticate(&request, "operation.renew")?;
 
-        let op_id: OperationId = request.into_inner().operation_id.unwrap().into();
-        let _stored = self.store.get(&op_id).await.ok_or_else(|| {
-            Status::not_found(format!("operation not found: {}", op_id))
-        })?;
+        let inner = request.into_inner();
+        let op_id: OperationId = inner
+            .operation_id
+            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
+            .into();
+        let _stored = self
+            .store
+            .get(&op_id)
+            .await
+            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
         let new_expiry = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs() + 3600;
+            .as_secs()
+            + 3600;
 
         Ok(TonicResponse::new(RenewOperationLeaseResponse {
-            renewal: Some(LeaseRenewal { operation_id: op_id, new_expiry }.into()),
+            renewal: Some(
+                LeaseRenewal {
+                    operation_id: op_id,
+                    new_expiry,
+                }
+                .into(),
+            ),
             error: None,
         }))
     }
 }
 
 // Conversion implementations
-impl From<ServerInfo> for PbServerInfo {
+impl From<ServerInfo> for pb::ServerInfo {
     fn from(s: ServerInfo) -> Self {
-        PbServerInfo {
+        pb::ServerInfo {
             protocol_version: s.protocol_version,
             build_version: s.build_version,
             installation: s.installation,
@@ -451,8 +657,8 @@ impl From<ServerInfo> for PbServerInfo {
     }
 }
 
-impl From<PbServerInfo> for ServerInfo {
-    fn from(s: PbServerInfo) -> Self {
+impl From<pb::ServerInfo> for ServerInfo {
+    fn from(s: pb::ServerInfo) -> Self {
         ServerInfo {
             protocol_version: s.protocol_version,
             build_version: s.build_version,
@@ -462,14 +668,16 @@ impl From<PbServerInfo> for ServerInfo {
     }
 }
 
-impl From<OperationId> for PbOperationId {
+impl From<OperationId> for pb::OperationId {
     fn from(id: OperationId) -> Self {
-        PbOperationId { value: id.to_string() }
+        pb::OperationId {
+            value: id.to_string(),
+        }
     }
 }
 
-impl From<PbOperationId> for OperationId {
-    fn from(id: PbOperationId) -> Self {
+impl From<pb::OperationId> for OperationId {
+    fn from(id: pb::OperationId) -> Self {
         id.value.parse().unwrap_or_else(|_| OperationId::new())
     }
 }
@@ -512,13 +720,19 @@ impl From<pb::ExecutionSpec> for ExecutionSpec {
 
 impl From<CacheMount> for pb::CacheMount {
     fn from(c: CacheMount) -> Self {
-        pb::CacheMount { name: c.name, path: c.path }
+        pb::CacheMount {
+            name: c.name,
+            path: c.path,
+        }
     }
 }
 
 impl From<pb::CacheMount> for CacheMount {
     fn from(c: pb::CacheMount) -> Self {
-        CacheMount { name: c.name, path: c.path }
+        CacheMount {
+            name: c.name,
+            path: c.path,
+        }
     }
 }
 
@@ -535,16 +749,28 @@ impl From<ResourceLimits> for pb::ResourceLimits {
 impl From<pb::ResourceLimits> for ResourceLimits {
     fn from(r: pb::ResourceLimits) -> Self {
         ResourceLimits {
-            cpu_millicores: if r.cpu_millicores > 0 { Some(r.cpu_millicores) } else { None },
-            memory_bytes: if r.memory_bytes > 0 { Some(r.memory_bytes) } else { None },
-            disk_bytes: if r.disk_bytes > 0 { Some(r.disk_bytes) } else { None },
+            cpu_millicores: if r.cpu_millicores > 0 {
+                Some(r.cpu_millicores)
+            } else {
+                None
+            },
+            memory_bytes: if r.memory_bytes > 0 {
+                Some(r.memory_bytes)
+            } else {
+                None
+            },
+            disk_bytes: if r.disk_bytes > 0 {
+                Some(r.disk_bytes)
+            } else {
+                None
+            },
         }
     }
 }
 
-impl From<OperationResult> for PbOperationResult {
+impl From<OperationResult> for pb::OperationResult {
     fn from(r: OperationResult) -> Self {
-        PbOperationResult {
+        pb::OperationResult {
             exit_code: r.exit_code.unwrap_or(-1),
             stdout: r.stdout,
             stderr: r.stderr,
@@ -553,10 +779,14 @@ impl From<OperationResult> for PbOperationResult {
     }
 }
 
-impl From<PbOperationResult> for OperationResult {
-    fn from(r: PbOperationResult) -> Self {
+impl From<pb::OperationResult> for OperationResult {
+    fn from(r: pb::OperationResult) -> Self {
         OperationResult {
-            exit_code: if r.exit_code >= 0 { Some(r.exit_code) } else { None },
+            exit_code: if r.exit_code >= 0 {
+                Some(r.exit_code)
+            } else {
+                None
+            },
             stdout: r.stdout,
             stderr: r.stderr,
             duration_ms: r.duration_ms,
@@ -564,7 +794,7 @@ impl From<PbOperationResult> for OperationResult {
     }
 }
 
-impl From<OperationEvent> for PbOperationEvent {
+impl From<OperationEvent> for pb::OperationEvent {
     fn from(e: OperationEvent) -> Self {
         let kind = match e.kind {
             forge_flowd_protocol::EventKind::Stdout => pb::EventKind::Stdout,
@@ -573,7 +803,7 @@ impl From<OperationEvent> for PbOperationEvent {
             forge_flowd_protocol::EventKind::Progress => pb::EventKind::Progress,
             forge_flowd_protocol::EventKind::SecretRedacted => pb::EventKind::SecretRedacted,
         };
-        PbOperationEvent {
+        pb::OperationEvent {
             sequence: e.sequence,
             timestamp: e.timestamp,
             kind: kind as i32,
@@ -582,8 +812,8 @@ impl From<OperationEvent> for PbOperationEvent {
     }
 }
 
-impl From<PbOperationEvent> for OperationEvent {
-    fn from(e: PbOperationEvent) -> Self {
+impl From<pb::OperationEvent> for OperationEvent {
+    fn from(e: pb::OperationEvent) -> Self {
         let kind = match pb::EventKind::try_from(e.kind).unwrap_or(pb::EventKind::Unspecified) {
             pb::EventKind::Stdout => forge_flowd_protocol::EventKind::Stdout,
             pb::EventKind::Stderr => forge_flowd_protocol::EventKind::Stderr,
@@ -601,10 +831,10 @@ impl From<PbOperationEvent> for OperationEvent {
     }
 }
 
-impl From<StoredOperation> for PbOperationState {
+impl From<StoredOperation> for pb::OperationState {
     fn from(s: StoredOperation) -> Self {
-        PbOperationState {
-            operation_id: Some(s.spec.project_id.clone().into()), // FIXME: use actual op_id
+        pb::OperationState {
+            operation_id: Some(s.operation_id.into()),
             status: match s.status {
                 OperationStatus::Accepted => pb::OperationStatus::Accepted as i32,
                 OperationStatus::Running => pb::OperationStatus::Running as i32,
@@ -624,9 +854,11 @@ impl From<StoredOperation> for PbOperationState {
     }
 }
 
-impl From<PbOperationState> for OperationState {
-    fn from(s: PbOperationState) -> Self {
-        let status = match pb::OperationStatus::try_from(s.status).unwrap_or(pb::OperationStatus::Unspecified) {
+impl From<pb::OperationState> for OperationState {
+    fn from(s: pb::OperationState) -> Self {
+        let status = match pb::OperationStatus::try_from(s.status)
+            .unwrap_or(pb::OperationStatus::Unspecified)
+        {
             pb::OperationStatus::Accepted => OperationStatus::Accepted,
             pb::OperationStatus::Running => OperationStatus::Running,
             pb::OperationStatus::Succeeded => OperationStatus::Succeeded,
@@ -642,8 +874,16 @@ impl From<PbOperationState> for OperationState {
             result: s.result.map(|r| r.into()),
             events: s.events.into_iter().map(|e| e.into()).collect(),
             created_at: s.created_at,
-            started_at: if s.started_at > 0 { Some(s.started_at) } else { None },
-            finished_at: if s.finished_at > 0 { Some(s.finished_at) } else { None },
+            started_at: if s.started_at > 0 {
+                Some(s.started_at)
+            } else {
+                None
+            },
+            finished_at: if s.finished_at > 0 {
+                Some(s.finished_at)
+            } else {
+                None
+            },
         }
     }
 }
@@ -664,7 +904,9 @@ impl From<CancelResult> for pb::CancelResult {
 
 impl From<pb::CancelResult> for CancelResult {
     fn from(c: pb::CancelResult) -> Self {
-        let result = match pb::CancellationResult::try_from(c.result).unwrap_or(pb::CancellationResult::Unspecified) {
+        let result = match pb::CancellationResult::try_from(c.result)
+            .unwrap_or(pb::CancellationResult::Unspecified)
+        {
             pb::CancellationResult::Stopping => CancellationResult::Stopping,
             pb::CancellationResult::Completed => CancellationResult::Completed,
             pb::CancellationResult::TooLate => CancellationResult::TooLate,
@@ -678,17 +920,17 @@ impl From<pb::CancelResult> for CancelResult {
     }
 }
 
-impl From<LeaseRenewal> for PbLeaseRenewal {
+impl From<LeaseRenewal> for pb::LeaseRenewal {
     fn from(l: LeaseRenewal) -> Self {
-        PbLeaseRenewal {
+        pb::LeaseRenewal {
             operation_id: Some(l.operation_id.into()),
             new_expiry: l.new_expiry,
         }
     }
 }
 
-impl From<PbLeaseRenewal> for LeaseRenewal {
-    fn from(l: PbLeaseRenewal) -> Self {
+impl From<pb::LeaseRenewal> for LeaseRenewal {
+    fn from(l: pb::LeaseRenewal) -> Self {
         LeaseRenewal {
             operation_id: l.operation_id.map(|id| id.into()).unwrap_or_default(),
             new_expiry: l.new_expiry,
@@ -705,7 +947,10 @@ impl From<GateAction> for pb::GateAction {
                 config_json: config.to_string(),
                 ..Default::default()
             },
-            GateAction::SetReview { feature_id, verdict } => pb::GateAction {
+            GateAction::SetReview {
+                feature_id,
+                verdict,
+            } => pb::GateAction {
                 r#type: pb::GateActionType::SetReview as i32,
                 feature_id,
                 verdict,
@@ -732,7 +977,9 @@ impl From<GateAction> for pb::GateAction {
 
 impl From<pb::GateAction> for GateAction {
     fn from(a: pb::GateAction) -> Self {
-        match pb::GateActionType::try_from(a.r#type).unwrap_or(pb::GateActionType::Unspecified) {
+        match pb::GateActionType::try_from(a.r#type)
+            .unwrap_or(pb::GateActionType::GateActionUnspecified)
+        {
             pb::GateActionType::SetCi => GateAction::SetCi {
                 feature_id: a.feature_id,
                 config: serde_json::from_str(&a.config_json).unwrap_or_default(),
@@ -744,13 +991,150 @@ impl From<pb::GateAction> for GateAction {
             pb::GateActionType::MergeFeature => GateAction::MergeFeature {
                 feature_id: a.feature_id,
             },
-            pb::GateActionType::SetDefaultBranch => GateAction::SetDefaultBranch {
-                branch: a.branch,
-            },
+            pb::GateActionType::SetDefaultBranch => {
+                GateAction::SetDefaultBranch { branch: a.branch }
+            }
             pb::GateActionType::Import => GateAction::Import {
                 data: serde_json::from_str(&a.data_json).unwrap_or_default(),
             },
-            _ => GateAction::Import { data: serde_json::json!({}) },
+            _ => GateAction::Import {
+                data: serde_json::json!({}),
+            },
         }
+    }
+}
+
+impl From<SessionContext> for pb::SessionContext {
+    fn from(s: SessionContext) -> Self {
+        pb::SessionContext {
+            session_id: s.session_id,
+        }
+    }
+}
+
+impl From<pb::SessionContext> for SessionContext {
+    fn from(s: pb::SessionContext) -> Self {
+        SessionContext {
+            session_id: s.session_id,
+        }
+    }
+}
+
+impl From<pb::ProtocolError> for ProtocolError {
+    fn from(err: pb::ProtocolError) -> Self {
+        let code = pb::ProtocolErrorCode::try_from(err.code)
+            .unwrap_or(pb::ProtocolErrorCode::ProtocolErrorUnspecified);
+        match code {
+            pb::ProtocolErrorCode::Unauthenticated => ProtocolError::Unauthenticated(err.message),
+            pb::ProtocolErrorCode::WrongIdentity => ProtocolError::WrongIdentity {
+                expected: err.expected,
+                got: err.got,
+            },
+            pb::ProtocolErrorCode::PolicyDenied => ProtocolError::PolicyDenied(err.message),
+            pb::ProtocolErrorCode::InvalidRequest => ProtocolError::InvalidRequest(err.message),
+            pb::ProtocolErrorCode::ResourceExhausted => {
+                ProtocolError::ResourceExhausted(err.message)
+            }
+            pb::ProtocolErrorCode::StalePrecondition => {
+                ProtocolError::StalePrecondition(err.message)
+            }
+            pb::ProtocolErrorCode::Unavailable => ProtocolError::Unavailable(err.message),
+            pb::ProtocolErrorCode::ExecutionFailed => ProtocolError::ExecutionFailed(err.message),
+            pb::ProtocolErrorCode::CancelledError => ProtocolError::Cancelled(err.message),
+            pb::ProtocolErrorCode::UnknownOutcome => ProtocolError::UnknownOutcome(err.message),
+            pb::ProtocolErrorCode::Protocol => ProtocolError::Protocol(err.message),
+            pb::ProtocolErrorCode::MessageTooLarge => ProtocolError::MessageTooLarge(err.message),
+            _ => ProtocolError::Protocol(err.message),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_context_conversion_roundtrip() {
+        let sc = SessionContext {
+            session_id: "sess-12345".to_string(),
+        };
+        let pb_sc: pb::SessionContext = sc.clone().into();
+        assert_eq!(pb_sc.session_id, "sess-12345");
+        let back: SessionContext = pb_sc.into();
+        assert_eq!(back, sc);
+    }
+
+    #[test]
+    fn convert_error_unauthenticated() {
+        let err = ProtocolError::Unauthenticated("missing token".to_string());
+        let pb_err = FlowdService::convert_error(err);
+        assert_eq!(pb_err.code, pb::ProtocolErrorCode::Unauthenticated as i32);
+        assert_eq!(pb_err.message, "missing token");
+    }
+
+    #[test]
+    fn gate_action_conversion_roundtrip() {
+        let action = GateAction::MergeFeature {
+            feature_id: "feat-auth-1".to_string(),
+        };
+        let pb_action: pb::GateAction = action.clone().into();
+        assert_eq!(pb_action.r#type, pb::GateActionType::MergeFeature as i32);
+        let back: GateAction = pb_action.into();
+        assert_eq!(back, action);
+    }
+
+    #[test]
+    fn service_auth_checks() {
+        let svc = FlowdService::new("test-inst").with_session(
+            "valid-token-secret",
+            ServerSession {
+                session_id: "sess-1".to_string(),
+                actions: vec!["server.info".to_string()],
+                nbf: 0,
+                exp: u64::MAX,
+            },
+        );
+
+        // 1. Missing header
+        let req1 = TonicRequest::new(GetServerInfoRequest {});
+        let err1 = svc.authenticate(&req1, "server.info").unwrap_err();
+        assert_eq!(err1.code(), tonic::Code::Unauthenticated);
+        assert!(err1.message().contains("missing bearer credential"));
+
+        // 2. Invalid scheme
+        let mut req2 = TonicRequest::new(GetServerInfoRequest {});
+        req2.metadata_mut()
+            .insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
+        let err2 = svc.authenticate(&req2, "server.info").unwrap_err();
+        assert_eq!(err2.code(), tonic::Code::Unauthenticated);
+        assert!(err2.message().contains("must use Bearer scheme"));
+
+        // 3. Unknown token
+        let mut req3 = TonicRequest::new(GetServerInfoRequest {});
+        req3.metadata_mut()
+            .insert("authorization", "Bearer wrong-token".parse().unwrap());
+        let err3 = svc.authenticate(&req3, "server.info").unwrap_err();
+        assert_eq!(err3.code(), tonic::Code::Unauthenticated);
+        assert!(err3
+            .message()
+            .contains("invalid or unknown bearer credential"));
+
+        // 4. Valid token, correct action
+        let mut req4 = TonicRequest::new(GetServerInfoRequest {});
+        req4.metadata_mut().insert(
+            "authorization",
+            "Bearer valid-token-secret".parse().unwrap(),
+        );
+        let session = svc.authenticate(&req4, "server.info").unwrap();
+        assert_eq!(session.session_id, "sess-1");
+
+        // 5. Valid token, missing action
+        let mut req5 = TonicRequest::new(GetServerInfoRequest {});
+        req5.metadata_mut().insert(
+            "authorization",
+            "Bearer valid-token-secret".parse().unwrap(),
+        );
+        let err5 = svc.authenticate(&req5, "run.submit").unwrap_err();
+        assert_eq!(err5.code(), tonic::Code::PermissionDenied);
     }
 }

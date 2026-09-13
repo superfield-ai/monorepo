@@ -38,23 +38,12 @@ message ExecutionSpec {
   ResourceLimits resources = 11;
 }
 
-message SessionConstraints {
-  uint32 max_concurrent_runs = 1;
-  uint64 max_runtime_seconds = 2;
-  string source_oid = 3;
-  string workflow_digest = 4;
-  string execution_profile = 5;
-}
-
+// Session context carried for request correlation only.
+// Authority, scope, constraints, and expiration live entirely within flowd's
+// authoritative state and are resolved via the opaque bearer credential in
+// transport authorization metadata. Caller-asserted grants are never accepted.
 message SessionContext {
   string session_id = 1;
-  string parent_session = 2;
-  string installation = 3;
-  repeated string actions = 4;
-  SessionConstraints constraints = 5;
-  uint64 exp = 6;
-  uint64 nbf = 7;
-  string grant_id = 8;
 }
 
 message ServerInfo {
