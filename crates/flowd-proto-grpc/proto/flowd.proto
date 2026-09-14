@@ -86,6 +86,7 @@ enum OperationStatus {
   CANCELLED = 6;
   RECONCILING = 7;
   UNKNOWN = 8;
+  REFUSED = 9;
 }
 
 message OperationState {
@@ -130,6 +131,7 @@ enum ProtocolErrorCode {
   UNKNOWN_OUTCOME = 10;
   PROTOCOL = 11;
   MESSAGE_TOO_LARGE = 12;
+  RESULT_EXPIRED = 13;
 }
 
 message ProtocolError {
@@ -199,6 +201,16 @@ message GetOperationRequest {
 }
 
 message GetOperationResponse {
+  OperationState state = 1;
+  ProtocolError error = 2;
+}
+
+message LookupRequestRequest {
+  string session_id = 1;
+  string idempotency_key = 2;
+}
+
+message LookupRequestResponse {
   OperationState state = 1;
   ProtocolError error = 2;
 }
@@ -328,6 +340,7 @@ service Flowd {
   rpc SubmitRun(SubmitRunRequest) returns (SubmitRunResponse);
   rpc PerformGate(PerformGateRequest) returns (PerformGateResponse);
   rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
+  rpc LookupRequest(LookupRequestRequest) returns (LookupRequestResponse);
   rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
   rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
   rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);

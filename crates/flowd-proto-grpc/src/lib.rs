@@ -6,7 +6,9 @@ pub mod pb {
     include!("pb/services.rs");
 }
 
+pub mod durable;
 pub mod session;
+pub use durable::{AuditRecord, DurableConfig, DurableError, DurableStore};
 pub use forge_flowd_protocol::{OneActionBinding, SessionConstraints, SessionInfo};
 pub use session::{AuthorizedContext, SessionStore, StoredSession};
 
@@ -21,10 +23,10 @@ use pb::{
     CancelOperationRequest, CancelOperationResponse, CreateChildSessionRequest,
     CreateChildSessionResponse, EnrollControllerRequest, EnrollControllerResponse,
     GetOperationRequest, GetOperationResponse, GetServerInfoRequest, GetServerInfoResponse,
-    PerformGateRequest, PerformGateResponse, PreviewRunRequest, PreviewRunResponse,
-    RenewOperationLeaseRequest, RenewOperationLeaseResponse, RevokeSessionRequest,
-    RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse, SubmitRunRequest,
-    SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
+    LookupRequestRequest, LookupRequestResponse, PerformGateRequest, PerformGateResponse,
+    PreviewRunRequest, PreviewRunResponse, RenewOperationLeaseRequest, RenewOperationLeaseResponse,
+    RevokeSessionRequest, RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse,
+    SubmitRunRequest, SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -220,7 +222,6 @@ pub struct ServerSession {
 /// gRPC service implementation.
 #[derive(Debug, Clone)]
 pub struct FlowdService {
-    store: OperationStore,
     server_info: ServerInfo,
     session_store: SessionStore,
 }
@@ -228,7 +229,6 @@ pub struct FlowdService {
 impl FlowdService {
     pub fn new(installation: &str) -> Self {
         FlowdService {
-            store: OperationStore::new(),
             server_info: ServerInfo {
                 protocol_version: 2,
                 build_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -241,7 +241,6 @@ impl FlowdService {
 
     pub fn new_with_session_store(installation: &str, session_store: SessionStore) -> Self {
         FlowdService {
-            store: OperationStore::new(),
             server_info: ServerInfo {
                 protocol_version: 2,
                 build_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -250,6 +249,10 @@ impl FlowdService {
             },
             session_store,
         }
+    }
+
+    pub fn with_durable(installation: &str, durable: Arc<DurableStore>) -> Self {
+        Self::new_with_session_store(installation, SessionStore::with_durable(durable))
     }
 
     pub fn with_session_store(mut self, session_store: SessionStore) -> Self {
@@ -376,6 +379,12 @@ impl FlowdService {
             ),
             ProtocolError::MessageTooLarge(msg) => (
                 pb::ProtocolErrorCode::MessageTooLarge,
+                msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::ResultExpired(msg) => (
+                pb::ProtocolErrorCode::ResultExpired,
                 msg,
                 String::new(),
                 String::new(),
@@ -539,34 +548,26 @@ impl Flowd for FlowdService {
             }));
         }
 
-        let _rx = self.store.create_with_id(op_id, spec).await;
-
-        let store = self.store.clone();
+        let durable = self.session_store.durable_arc();
         let session_store = self.session_store.clone();
         let op_id_clone = op_id;
         let session_id_clone = session_id;
 
         tokio::spawn(async move {
-            store
-                .update_status(&op_id_clone, OperationStatus::Running)
-                .await;
-            store
-                .append_event(
-                    &op_id_clone,
-                    forge_flowd_protocol::EventKind::StateChange,
-                    serde_json::json!({"state": "running"}),
-                )
-                .await;
+            let _ = durable.transition_operation_status(&op_id_clone, OperationStatus::Running);
+            let _ = durable.append_event(
+                &op_id_clone,
+                forge_flowd_protocol::EventKind::StateChange,
+                serde_json::json!({"state": "running"}),
+            );
 
             for i in 0..5 {
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-                store
-                    .append_event(
-                        &op_id_clone,
-                        forge_flowd_protocol::EventKind::Stdout,
-                        serde_json::json!({"line": format!("output line {}", i)}),
-                    )
-                    .await;
+                let _ = durable.append_event(
+                    &op_id_clone,
+                    forge_flowd_protocol::EventKind::Stdout,
+                    serde_json::json!({"line": format!("output line {}", i)}),
+                );
             }
 
             let result = OperationResult {
@@ -575,17 +576,13 @@ impl Flowd for FlowdService {
                 stderr: "".to_string(),
                 duration_ms: 50,
             };
-            store.set_result(&op_id_clone, result).await;
-            store
-                .update_status(&op_id_clone, OperationStatus::Succeeded)
-                .await;
-            store
-                .append_event(
-                    &op_id_clone,
-                    forge_flowd_protocol::EventKind::StateChange,
-                    serde_json::json!({"state": "succeeded"}),
-                )
-                .await;
+            let _ = durable.set_operation_result(&op_id_clone, result);
+            let _ = durable.transition_operation_status(&op_id_clone, OperationStatus::Succeeded);
+            let _ = durable.append_event(
+                &op_id_clone,
+                forge_flowd_protocol::EventKind::StateChange,
+                serde_json::json!({"state": "succeeded"}),
+            );
 
             // Release reserved concurrency capacity
             session_store.release_capacity(&session_id_clone);
@@ -633,23 +630,73 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetOperationRequest>,
     ) -> Result<TonicResponse<GetOperationResponse>, Status> {
-        self.authenticate(&request, "operation.read")?;
+        let auth_ctx = self.authenticate(&request, "operation.read")?;
 
         let inner = request.into_inner();
         let op_id: OperationId = inner
             .operation_id
             .ok_or_else(|| Status::invalid_argument("missing operation id"))?
             .into();
-        let stored = self
-            .store
-            .get(&op_id)
-            .await
+
+        let op_session_id = self
+            .session_store
+            .durable()
+            .get_operation_session_id(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
+
+        self.session_store
+            .durable()
+            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
+
+        let state = self
+            .session_store
+            .durable()
+            .get_operation(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
         Ok(TonicResponse::new(GetOperationResponse {
-            state: Some(stored.into()),
+            state: Some(state.into()),
             error: None,
         }))
+    }
+
+    async fn lookup_request(
+        &self,
+        request: TonicRequest<LookupRequestRequest>,
+    ) -> Result<TonicResponse<LookupRequestResponse>, Status> {
+        let auth_ctx = self.authenticate(&request, "operation.read")?;
+        let inner = request.into_inner();
+
+        let target_session_id = if inner.session_id.is_empty() {
+            auth_ctx.session_id.clone()
+        } else {
+            inner.session_id
+        };
+
+        self.session_store
+            .durable()
+            .check_read_scope(&auth_ctx.session_id, &target_session_id)?;
+
+        match self
+            .session_store
+            .durable()
+            .lookup_request(&target_session_id, &inner.idempotency_key)
+        {
+            Ok(state) => Ok(TonicResponse::new(LookupRequestResponse {
+                state: Some(state.into()),
+                error: None,
+            })),
+            Err(DurableError::NotFound(_)) => {
+                Err(Status::not_found("no request found for idempotency key"))
+            }
+            Err(DurableError::ResultExpired(msg)) => Err(Status::failed_precondition(format!(
+                "result expired: {}",
+                msg
+            ))),
+            Err(e) => Err(Status::internal(e.to_string())),
+        }
     }
 
     type WatchOperationStream = ReceiverStream<Result<WatchOperationResponse, Status>>;
@@ -668,77 +715,149 @@ impl Flowd for FlowdService {
             .into();
         let from_sequence = inner.from_sequence;
 
-        let stored = self
-            .store
-            .get(&op_id)
-            .await
+        let current_op = self
+            .session_store
+            .durable()
+            .get_operation(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
+        let op_session_id = self
+            .session_store
+            .durable()
+            .get_operation_session_id(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
+
+        self.session_store
+            .durable()
+            .check_read_scope(&session_id, &op_session_id)?;
+
+        // Subscribe to live broadcast before reading historical events to avoid missing events
+        let mut broadcast_rx = self
+            .session_store
+            .durable()
+            .get_or_create_event_channel(&op_id);
+
+        let (historic_events, retention_gap) = self
+            .session_store
+            .durable()
+            .get_events_after(&op_id, from_sequence)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
         let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let mut highest_sent_seq = 0u64;
 
-        let events: Vec<pb::OperationEvent> = stored
-            .events
-            .into_iter()
-            .filter(|e| e.sequence > from_sequence)
-            .map(|e| e.into())
-            .collect();
+        if let Some(first_available) = retention_gap {
+            let gap_event = pb::OperationEvent {
+                sequence: 0,
+                timestamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                kind: pb::EventKind::Progress as i32,
+                payload: serde_json::json!({
+                    "retention_gap": true,
+                    "requested_sequence": from_sequence,
+                    "first_available_sequence": first_available
+                })
+                .to_string(),
+            };
+            let _ = tx
+                .send(Ok(WatchOperationResponse {
+                    events: vec![gap_event],
+                    more: true,
+                    error: None,
+                }))
+                .await;
+        }
 
-        for event in events {
+        for event in historic_events {
+            let seq = event.sequence;
+            if seq > highest_sent_seq {
+                highest_sent_seq = seq;
+            }
             if tx
                 .send(Ok(WatchOperationResponse {
-                    events: vec![event],
+                    events: vec![event.into()],
                     more: true,
                     error: None,
                 }))
                 .await
                 .is_err()
             {
-                break;
+                return Ok(TonicResponse::new(ReceiverStream::new(rx)));
             }
         }
 
-        let store = self.store.clone();
+        if current_op.status.is_terminal() {
+            let _ = tx
+                .send(Ok(WatchOperationResponse {
+                    events: vec![],
+                    more: false,
+                    error: None,
+                }))
+                .await;
+            return Ok(TonicResponse::new(ReceiverStream::new(rx)));
+        }
+
         let session_store = self.session_store.clone();
-        let op_id_clone = op_id;
         tokio::spawn(async move {
             let mut check_interval = tokio::time::interval(tokio::time::Duration::from_millis(250));
-            if let Some(sender) = store.get_sender(&op_id_clone).await {
-                let mut broadcast_rx = sender.subscribe();
-                loop {
-                    tokio::select! {
-                        _ = check_interval.tick() => {
-                            // Check live session validity: closes within <=1s of expiry or revocation
-                            if session_store.check_session_alive(&session_id).is_err() {
-                                let _ = tx.send(Err(Status::permission_denied("session expired or revoked"))).await;
-                                return;
-                            }
+            loop {
+                tokio::select! {
+                    _ = check_interval.tick() => {
+                        // Check live session validity: closes within <=1s of expiry or revocation
+                        if session_store.check_session_alive(&session_id).is_err() {
+                            let _ = tx
+                                .send(Err(Status::permission_denied("session expired or revoked")))
+                                .await;
+                            return;
                         }
-                        recv_res = broadcast_rx.recv() => {
-                            match recv_res {
-                                Ok(event) => {
-                                    if tx
-                                        .send(Ok(WatchOperationResponse {
-                                            events: vec![event],
-                                            more: true,
-                                            error: None,
-                                        }))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                    break;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    }
+                    recv_res = broadcast_rx.recv() => {
+                        match recv_res {
+                            Ok(event) => {
+                                if event.sequence > 0 && event.sequence <= highest_sent_seq {
                                     continue;
                                 }
+                                if event.sequence > highest_sent_seq {
+                                    highest_sent_seq = event.sequence;
+                                }
+                                let is_terminal = event.kind == pb::EventKind::StateChange as i32
+                                    && (event.payload.contains("succeeded")
+                                        || event.payload.contains("failed")
+                                        || event.payload.contains("cancelled")
+                                        || event.payload.contains("refused"));
+
+                                if tx
+                                    .send(Ok(WatchOperationResponse {
+                                        events: vec![event],
+                                        more: !is_terminal,
+                                        error: None,
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    // Watch disconnect survival: client disconnect does not stop operation
+                                    return;
+                                }
+
+                                if is_terminal {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                continue;
                             }
                         }
                     }
                 }
             }
+
             let _ = tx
                 .send(Ok(WatchOperationResponse {
                     events: vec![],
@@ -755,44 +874,33 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<CancelOperationRequest>,
     ) -> Result<TonicResponse<CancelOperationResponse>, Status> {
-        self.authenticate(&request, "operation.cancel")?;
+        let auth_ctx = self.authenticate(&request, "operation.cancel")?;
 
         let inner = request.into_inner();
         let op_id: OperationId = inner
             .operation_id
             .ok_or_else(|| Status::invalid_argument("missing operation id"))?
             .into();
-        let stored = self
-            .store
-            .get(&op_id)
-            .await
+
+        let op_session_id = self
+            .session_store
+            .durable()
+            .get_operation_session_id(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
-        let result = if matches!(
-            stored.status,
-            OperationStatus::Succeeded | OperationStatus::Failed | OperationStatus::Cancelled
-        ) {
-            CancellationResult::TooLate
-        } else if matches!(stored.status, OperationStatus::Accepted) {
-            self.store
-                .update_status(&op_id, OperationStatus::Cancelled)
-                .await;
-            CancellationResult::Stopping
-        } else {
-            self.store
-                .update_status(&op_id, OperationStatus::Cancelling)
-                .await;
-            CancellationResult::Stopping
-        };
+        self.session_store
+            .durable()
+            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
+
+        let cancel_result = self
+            .session_store
+            .durable()
+            .cancel_operation(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(TonicResponse::new(CancelOperationResponse {
-            result: Some(
-                CancelResult {
-                    operation_id: op_id,
-                    result,
-                }
-                .into(),
-            ),
+            result: Some(cancel_result.into()),
             error: None,
         }))
     }
@@ -801,24 +909,30 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<RenewOperationLeaseRequest>,
     ) -> Result<TonicResponse<RenewOperationLeaseResponse>, Status> {
-        self.authenticate(&request, "operation.renew")?;
+        let auth_ctx = self.authenticate(&request, "operation.renew")?;
 
         let inner = request.into_inner();
         let op_id: OperationId = inner
             .operation_id
             .ok_or_else(|| Status::invalid_argument("missing operation id"))?
             .into();
-        let _stored = self
-            .store
-            .get(&op_id)
-            .await
+
+        let op_session_id = self
+            .session_store
+            .durable()
+            .get_operation_session_id(&op_id)
+            .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
 
-        let new_expiry = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
+        self.session_store
+            .durable()
+            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
+
+        let new_expiry = self
+            .session_store
+            .durable()
+            .renew_operation_lease(&op_id, 3600)
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(TonicResponse::new(RenewOperationLeaseResponse {
             renewal: Some(
@@ -1110,6 +1224,31 @@ impl From<StoredOperation> for pb::OperationState {
                 OperationStatus::Cancelling => pb::OperationStatus::Cancelling as i32,
                 OperationStatus::Cancelled => pb::OperationStatus::Cancelled as i32,
                 OperationStatus::Reconciling => pb::OperationStatus::Reconciling as i32,
+                OperationStatus::Refused => pb::OperationStatus::Refused as i32,
+                OperationStatus::Unknown => pb::OperationStatus::Unspecified as i32,
+            },
+            result: s.result.map(|r| r.into()),
+            events: s.events.into_iter().map(|e| e.into()).collect(),
+            created_at: s.created_at,
+            started_at: s.started_at.unwrap_or(0),
+            finished_at: s.finished_at.unwrap_or(0),
+        }
+    }
+}
+
+impl From<OperationState> for pb::OperationState {
+    fn from(s: OperationState) -> Self {
+        pb::OperationState {
+            operation_id: Some(s.operation_id.into()),
+            status: match s.status {
+                OperationStatus::Accepted => pb::OperationStatus::Accepted as i32,
+                OperationStatus::Running => pb::OperationStatus::Running as i32,
+                OperationStatus::Succeeded => pb::OperationStatus::Succeeded as i32,
+                OperationStatus::Failed => pb::OperationStatus::Failed as i32,
+                OperationStatus::Cancelling => pb::OperationStatus::Cancelling as i32,
+                OperationStatus::Cancelled => pb::OperationStatus::Cancelled as i32,
+                OperationStatus::Reconciling => pb::OperationStatus::Reconciling as i32,
+                OperationStatus::Refused => pb::OperationStatus::Refused as i32,
                 OperationStatus::Unknown => pb::OperationStatus::Unspecified as i32,
             },
             result: s.result.map(|r| r.into()),
@@ -1133,6 +1272,7 @@ impl From<pb::OperationState> for OperationState {
             pb::OperationStatus::Cancelling => OperationStatus::Cancelling,
             pb::OperationStatus::Cancelled => OperationStatus::Cancelled,
             pb::OperationStatus::Reconciling => OperationStatus::Reconciling,
+            pb::OperationStatus::Refused => OperationStatus::Refused,
             _ => OperationStatus::Unknown,
         };
         OperationState {
@@ -1426,6 +1566,7 @@ impl From<pb::ProtocolError> for ProtocolError {
             pb::ProtocolErrorCode::UnknownOutcome => ProtocolError::UnknownOutcome(err.message),
             pb::ProtocolErrorCode::Protocol => ProtocolError::Protocol(err.message),
             pb::ProtocolErrorCode::MessageTooLarge => ProtocolError::MessageTooLarge(err.message),
+            pb::ProtocolErrorCode::ResultExpired => ProtocolError::ResultExpired(err.message),
             _ => ProtocolError::Protocol(err.message),
         }
     }

@@ -222,6 +222,20 @@ pub struct GetOperationResponse {
     pub error: ::core::option::Option<ProtocolError>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LookupRequestRequest {
+    #[prost(string, tag = "1")]
+    pub session_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub idempotency_key: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LookupRequestResponse {
+    #[prost(message, optional, tag = "1")]
+    pub state: ::core::option::Option<OperationState>,
+    #[prost(message, optional, tag = "2")]
+    pub error: ::core::option::Option<ProtocolError>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchOperationRequest {
     #[prost(message, optional, tag = "1")]
     pub operation_id: ::core::option::Option<OperationId>,
@@ -448,6 +462,7 @@ pub enum OperationStatus {
     Cancelled = 6,
     Reconciling = 7,
     Unknown = 8,
+    Refused = 9,
 }
 impl OperationStatus {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -465,6 +480,7 @@ impl OperationStatus {
             Self::Cancelled => "CANCELLED",
             Self::Reconciling => "RECONCILING",
             Self::Unknown => "UNKNOWN",
+            Self::Refused => "REFUSED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -479,6 +495,7 @@ impl OperationStatus {
             "CANCELLED" => Some(Self::Cancelled),
             "RECONCILING" => Some(Self::Reconciling),
             "UNKNOWN" => Some(Self::Unknown),
+            "REFUSED" => Some(Self::Refused),
             _ => None,
         }
     }
@@ -534,6 +551,7 @@ pub enum ProtocolErrorCode {
     UnknownOutcome = 10,
     Protocol = 11,
     MessageTooLarge = 12,
+    ResultExpired = 13,
 }
 impl ProtocolErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -555,6 +573,7 @@ impl ProtocolErrorCode {
             Self::UnknownOutcome => "UNKNOWN_OUTCOME",
             Self::Protocol => "PROTOCOL",
             Self::MessageTooLarge => "MESSAGE_TOO_LARGE",
+            Self::ResultExpired => "RESULT_EXPIRED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -573,6 +592,7 @@ impl ProtocolErrorCode {
             "UNKNOWN_OUTCOME" => Some(Self::UnknownOutcome),
             "PROTOCOL" => Some(Self::Protocol),
             "MESSAGE_TOO_LARGE" => Some(Self::MessageTooLarge),
+            "RESULT_EXPIRED" => Some(Self::ResultExpired),
             _ => None,
         }
     }

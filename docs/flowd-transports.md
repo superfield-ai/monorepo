@@ -724,18 +724,52 @@ pending scheduler queue. Existing orchestration retries busy requests with
 bounded backoff. Preparation and gaps between an attempt's steps consume its
 reservation; there is never a second slot allocated per sequential step.
 
-Choose SQLite on authority-local storage for operation state, idempotency keys,
-session revocation, and reservations. Use WAL with `synchronous=FULL`, check
-every commit, and refuse new effects when durable storage is unavailable. WAL
-[requires same-host storage](https://www.sqlite.org/wal.html); the durability
-claim depends on the filesystem/device honoring synchronization, as described
-by [SQLite's synchronous setting](https://www.sqlite.org/pragma.html#pragma_synchronous).
-Do not put this database on the git plan store or a shared network filesystem.
-Emit JSONL audit output from committed records rather than relying on unrelated
-file appends to be one atomic transaction. Protect the database and spool under
-the same authority boundary as the keys. Reserve space for terminal records;
-output must not consume it. Loss of the database fails closed and requires
-operator recovery and reconciliation, not an empty replacement ledger.
+Choose authority-local atomic file-per-object checkpointing (see 2026-09-14 Amendment below)
+for operation state, idempotency keys, session revocation, and reservations. Check every write,
+and refuse new effects when durable storage is unavailable. Do not put this store on the git plan
+store or a shared network filesystem. Emit JSONL audit output from committed records rather than
+relying on unrelated file appends to be one atomic transaction. Protect the storage directory
+and spool under the same authority boundary as the keys. Reserve space for terminal records;
+output must not consume it. Loss of durable storage fails closed and requires operator recovery
+and reconciliation, not an empty replacement ledger.
+
+### 2026-09-14 Amendment: Atomic File-per-Object Checkpointing Store over SQLite
+
+**Context & Rationale:**
+The original transport architecture proposed authority-local SQLite for operation state, idempotency
+keys, and resource reservations. However, in accordance with the repository's core architectural
+principles (see `docs/technical/unix-data-store.md`), single-daemon authority model, and strict pure-Rust /
+minimal external dependency requirements, SQLite introduces unnecessary C bindings (`rusqlite`), opaque
+binary file formats, and complex multi-threaded concurrency controls for an engine operated by a single
+local authority process. Modern Unix system components (such as Kubelet checkpointing, containerd, and
+systemd runtime state stores) manage local operational lifecycle state via atomic file-per-object
+JSON/plain-text records.
+
+**Selected Model: Kubelet-Style Atomic File Checkpointing:**
+1. **Single-Daemon Authority**: Exactly one `flowd` instance binds `/run/flowd/flowd.sock` per node.
+   No inter-process concurrent writers exist on local state directories.
+2. **Directory Layout**:
+   - `/var/lib/flowd/operations/<operation-id>.json`: Canonical durable state for each admitted operation.
+   - `/var/lib/flowd/idempotency/<session-id>__<key>.json`: Idempotency association mapping
+     `(installation, session_id, idempotency_key)` to operation ID, method, and request digest.
+   - `/var/lib/flowd/sessions/<session-id>.json`: Durable session state and credential verifiers.
+   - `/var/log/flowd/audit.jsonl`: Projected JSONL audit trail derived from committed operations.
+3. **Write Atomicity & Durability**:
+   - Write new/updated record to `<target-path>.tmp.<pid>`.
+   - Flush and `fsync(2)` file contents.
+   - Atomically replace target via POSIX `rename(2)` within the same filesystem.
+   - Synchronize parent directory to ensure directory entry durability.
+4. **Crash Recovery & Reconciliation**:
+   - On daemon startup, sweep and remove any dangling `*.tmp.*` files left by interrupted processes.
+   - Scan and deserialize all committed operation records into an in-memory index (`RwLock<HashMap<OperationId, OperationRecord>>`).
+   - Any operation found in `Accepted` or `Running` state is transitioned to `Reconciling` per the §8.2
+     lifecycle state diagram; execution recovery reattaches surviving processes or confirms termination.
+5. **Capacity & Idempotency Guarantees**:
+   - Capacity reservations and rate limiting are checked in-memory before writing files.
+   - Storage write failures fail closed (refusing admission with `RESOURCE_EXHAUSTED` / storage failure error).
+   - Space is reserved for terminal state transitions.
+   - Zero C/SQLite dependencies: removes `rusqlite` from `crates/flowd-proto-grpc` and `flowd`.
+
 
 Audit events record the authenticated session, its issuing controller and
 delegation ID, the matched policy version, verified request digest, optional OS peer
@@ -1031,7 +1065,7 @@ The implementation must also pass the repository's host gates:
 
 This proposal selects gRPC over server-authenticated TLS/TCP, opaque online
 session credentials, bounded delegation, admit-or-busy execution contexts,
-SQLite-backed durable operations, and authority-owned evidence with signed
+atomic file-per-object durable operations (per 2026-09-14 amendment), and authority-owned evidence with signed
 peer receipts. It keeps the plan distributed through git and preserves
 the division between orchestration, forge facts, and privileged execution.
 Credentials identify and constrain a session; only deployment isolation makes

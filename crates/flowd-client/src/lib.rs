@@ -101,6 +101,13 @@ pub trait FlowdClient: Send + Sync {
         emergency: bool,
     ) -> Result<(String, u64, u32), ClientError>;
 
+    /// Lookup an admitted request by idempotency key (and optional session ID).
+    async fn lookup_request(
+        &self,
+        session_id: String,
+        idempotency_key: String,
+    ) -> Result<OperationState, ClientError>;
+
     /// Close the client and release resources.
     async fn close(&self) -> Result<(), ClientError>;
 }
@@ -203,7 +210,11 @@ impl From<tonic::Status> for ClientError {
                 ClientError::Protocol(ProtocolError::Unavailable(s.message().to_string()))
             }
             tonic::Code::FailedPrecondition => {
-                ClientError::Protocol(ProtocolError::StalePrecondition(s.message().to_string()))
+                if s.message().to_lowercase().contains("result expired") {
+                    ClientError::Protocol(ProtocolError::ResultExpired(s.message().to_string()))
+                } else {
+                    ClientError::Protocol(ProtocolError::StalePrecondition(s.message().to_string()))
+                }
             }
             tonic::Code::DeadlineExceeded => ClientError::Timeout,
             _ => ClientError::Transport(format!("gRPC error {}: {}", s.code(), s.message())),
@@ -437,6 +448,26 @@ impl FlowdClient for GrpcFlowdClient {
             operation_id: Some(operation_id.into()),
         };
         let resp = self.inner.clone().get_operation(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let state = inner
+            .state
+            .ok_or_else(|| ClientError::InvalidResponse("missing state".to_string()))?;
+        Ok(state.into())
+    }
+
+    async fn lookup_request(
+        &self,
+        session_id: String,
+        idempotency_key: String,
+    ) -> Result<OperationState, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::LookupRequestRequest {
+            session_id,
+            idempotency_key,
+        };
+        let resp = self.inner.clone().lookup_request(req).await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));

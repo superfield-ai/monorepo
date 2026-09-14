@@ -96,6 +96,8 @@ cannot alter):
 | `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
 | `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
 | `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
+| `/var/lib/flowd/operations/` | `flowd:flowd` | `0700` | Durable operation state checkpoints (atomic JSON files) |
+| `/var/lib/flowd/idempotency/` | `flowd:flowd` | `0700` | Durable idempotency associations (atomic JSON files) |
 | `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
 | `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
 | `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
