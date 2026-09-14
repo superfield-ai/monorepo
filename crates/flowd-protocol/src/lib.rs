@@ -320,6 +320,85 @@ pub enum OperationStatus {
     Cancelled,
     Reconciling,
     Unknown,
+    Refused,
+}
+
+impl OperationStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Refused | Self::Unknown
+        )
+    }
+
+    pub fn can_transition_to(&self, next: OperationStatus) -> bool {
+        match (self, next) {
+            // Accepted transitions
+            (OperationStatus::Accepted, OperationStatus::Running) => true,
+            (OperationStatus::Accepted, OperationStatus::Refused) => true,
+            (OperationStatus::Accepted, OperationStatus::Cancelled) => true,
+            (OperationStatus::Accepted, OperationStatus::Reconciling) => true,
+
+            // Running transitions
+            (OperationStatus::Running, OperationStatus::Succeeded) => true,
+            (OperationStatus::Running, OperationStatus::Failed) => true,
+            (OperationStatus::Running, OperationStatus::Cancelling) => true,
+            (OperationStatus::Running, OperationStatus::Reconciling) => true,
+
+            // Cancelling transitions
+            (OperationStatus::Cancelling, OperationStatus::Cancelled) => true,
+            (OperationStatus::Cancelling, OperationStatus::Reconciling) => true,
+
+            // Reconciling transitions
+            (OperationStatus::Reconciling, OperationStatus::Running) => true,
+            (OperationStatus::Reconciling, OperationStatus::Cancelled) => true,
+            (OperationStatus::Reconciling, OperationStatus::Refused) => true,
+            (OperationStatus::Reconciling, OperationStatus::Succeeded) => true,
+            (OperationStatus::Reconciling, OperationStatus::Failed) => true,
+            (OperationStatus::Reconciling, OperationStatus::Unknown) => true,
+
+            // All other transitions are rejected
+            _ => false,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelling => "cancelling",
+            Self::Cancelled => "cancelled",
+            Self::Reconciling => "reconciling",
+            Self::Unknown => "unknown",
+            Self::Refused => "refused",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "accepted" => Some(Self::Accepted),
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelling" => Some(Self::Cancelling),
+            "cancelled" => Some(Self::Cancelled),
+            "reconciling" => Some(Self::Reconciling),
+            "unknown" => Some(Self::Unknown),
+            "refused" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for OperationStatus {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s).ok_or(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,6 +477,8 @@ pub enum ProtocolError {
     Protocol(String),
     #[error("message too large: {0}")]
     MessageTooLarge(String),
+    #[error("result expired: {0}")]
+    ResultExpired(String),
 }
 
 /// Request/Response envelopes for the minimal RPC surface.
@@ -420,6 +501,10 @@ pub enum Request {
     },
     GetOperation {
         operation_id: OperationId,
+    },
+    LookupRequest {
+        session_id: String,
+        idempotency_key: String,
     },
     WatchOperation {
         operation_id: OperationId,
@@ -472,6 +557,7 @@ pub enum Response {
         output: serde_json::Value,
     },
     GetOperation(OperationState),
+    LookupRequest(OperationState),
     WatchOperation {
         events: Vec<OperationEvent>,
         more: bool,

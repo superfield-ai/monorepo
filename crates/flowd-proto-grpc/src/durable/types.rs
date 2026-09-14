@@ -1,0 +1,354 @@
+//! Types and atomic filesystem utilities for the durable operations store.
+
+use forge_flowd_protocol::{
+    OneActionBinding as ProtoOneActionBinding, OperationEvent, OperationId, OperationResult,
+    OperationStatus, SessionConstraints, SessionInfo,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use thiserror::Error;
+use tonic::Status;
+
+#[derive(Debug, Error)]
+pub enum DurableError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database missing: {0}")]
+    MissingDatabase(String),
+    #[error("storage full: {0}")]
+    StorageFull(String),
+    #[error("commit failed: {0}")]
+    CommitFailed(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("invalid transition from {from:?} to {to:?}")]
+    InvalidTransition {
+        from: OperationStatus,
+        to: OperationStatus,
+    },
+    #[error("result expired: {0}")]
+    ResultExpired(String),
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
+    #[error("resource exhausted: {0}")]
+    ResourceExhausted(String),
+    #[error("internal serialization error: {0}")]
+    Serialization(String),
+}
+
+impl From<DurableError> for Status {
+    fn from(err: DurableError) -> Self {
+        match err {
+            DurableError::MissingDatabase(msg) => Status::unavailable(msg),
+            DurableError::StorageFull(msg) => Status::resource_exhausted(msg),
+            DurableError::CommitFailed(msg) => Status::unavailable(msg),
+            DurableError::NotFound(msg) => Status::not_found(msg),
+            DurableError::Conflict(msg) => Status::already_exists(msg),
+            DurableError::InvalidTransition { from, to } => Status::failed_precondition(format!(
+                "invalid state transition from {:?} to {:?}",
+                from, to
+            )),
+            DurableError::ResultExpired(msg) => {
+                let text = if msg.to_lowercase().contains("result expired") {
+                    msg
+                } else {
+                    format!("result expired: {}", msg)
+                };
+                Status::failed_precondition(text)
+            }
+            DurableError::PolicyDenied(msg) => Status::permission_denied(msg),
+            DurableError::ResourceExhausted(msg) => Status::resource_exhausted(msg),
+            DurableError::Serialization(msg) => Status::internal(msg),
+            DurableError::Io(err) => Status::internal(err.to_string()),
+        }
+    }
+}
+
+/// Configuration parameters for durable operations store.
+#[derive(Debug, Clone)]
+pub struct DurableConfig {
+    pub max_concurrent_operations: usize,
+    pub control_reserved_slots: usize,
+    pub max_idempotency_records: usize,
+    pub result_retention_seconds: u64,
+    pub max_storage_bytes: Option<u64>,
+    pub max_db_bytes: Option<u64>, // backwards-compatible alias
+    pub simulate_disk_full: Arc<AtomicBool>,
+    pub simulate_commit_failure: Arc<AtomicBool>,
+}
+
+impl Default for DurableConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_operations: 10,
+            control_reserved_slots: 2,
+            max_idempotency_records: 10000,
+            result_retention_seconds: 7 * 86400, // 7 days default
+            max_storage_bytes: None,
+            max_db_bytes: None,
+            simulate_disk_full: Arc::new(AtomicBool::new(false)),
+            simulate_commit_failure: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredCredentialVersion {
+    pub credential_id: String,
+    pub session_id: String,
+    pub verifier_sha256: [u8; 32],
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredOneAction {
+    pub canonical_request_digest: String,
+    pub consumed_operation_id: Option<OperationId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub depth: u32,
+    pub actions: HashSet<String>,
+    pub project_id: Option<String>,
+    pub constraints: SessionConstraints,
+    pub may_delegate: bool,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub absolute_not_after: u64,
+    pub revoked_at: Option<u64>,
+    pub credential_versions: Vec<StoredCredentialVersion>,
+    pub one_action: Option<StoredOneAction>,
+    pub delegation_history: Vec<u64>,
+}
+
+impl StoredSession {
+    pub fn to_session_info(&self) -> SessionInfo {
+        SessionInfo {
+            session_id: self.session_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            depth: self.depth,
+            actions: self.actions.iter().cloned().collect(),
+            project_id: self.project_id.clone(),
+            constraints: self.constraints.clone(),
+            may_delegate: self.may_delegate,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            absolute_not_after: self.absolute_not_after,
+            revoked: self.revoked_at.is_some(),
+            one_action_binding: self.one_action.as_ref().map(|oa| ProtoOneActionBinding {
+                canonical_request_digest: oa.canonical_request_digest.clone(),
+                consumed_operation_id: oa.consumed_operation_id,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredOperationRecord {
+    pub operation_id: OperationId,
+    pub session_id: String,
+    pub method: String,
+    pub project_id: Option<String>,
+    pub canonical_intent_digest: String,
+    pub request_spec_json: String,
+    pub status: OperationStatus,
+    pub result: Option<OperationResult>,
+    pub events: Vec<OperationEvent>,
+    pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub last_updated_at: u64,
+    pub execution_lease_until: Option<u64>,
+    pub capacity_reserved: bool,
+    pub control_reserved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredIdempotencyRecord {
+    pub installation: String,
+    pub session_id: String,
+    pub idempotency_key: String,
+    pub method: String,
+    pub canonical_intent_digest: String,
+    pub operation_id: OperationId,
+    pub created_at: u64,
+    pub completed_at: Option<u64>,
+    pub retention_until: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub session_id: String,
+    pub issuing_controller: Option<String>,
+    pub delegation_id: Option<String>,
+    pub policy_version: u64,
+    pub request_digest: String,
+    pub peer_identity: Option<String>,
+    pub executor: String,
+    pub operation_id: String,
+    pub method: String,
+    pub outcome: String,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthorizedContext {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub depth: u32,
+    pub actions: HashSet<String>,
+    pub project_id: Option<String>,
+    pub policy_generation: u64,
+}
+
+/// Hex encode bytes.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{:02x}", b);
+    }
+    s
+}
+
+/// SHA-256 digest computation.
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// Generate >=256 bits of cryptographic random secret material and its SHA-256 verifier.
+pub fn generate_credential() -> (String, [u8; 32]) {
+    let mut secret_bytes = [0u8; 32];
+    let rng = ring::rand::SystemRandom::new();
+    ring::rand::SecureRandom::fill(&rng, &mut secret_bytes)
+        .expect("system crypto RNG must be available");
+    let token = hex_encode(&secret_bytes);
+    let verifier = sha256_digest(token.as_bytes());
+    (token, verifier)
+}
+
+/// Atomically write data to target path using Kubelet-style rename and fsync.
+/// Writes to `<target_path>.tmp.<pid>_<counter>`, flushes, `sync_all()`,
+/// atomically renames to `<target_path>`, and syncs parent directory.
+pub fn write_atomic(target_path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+
+    let parent = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "target has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("object");
+    let tmp_path = parent.join(format!("{}.tmp.{}_{}", file_name, pid, counter));
+
+    let write_res = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+
+        use std::io::Write;
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+
+        std::fs::rename(&tmp_path, target_path)?;
+
+        if let Ok(parent_dir) = std::fs::File::open(parent) {
+            let _ = parent_dir.sync_all();
+        }
+
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    write_res
+}
+
+/// Recursively sweep and delete any leftover `*.tmp.*` files in a directory.
+pub fn sweep_temp_files(dir: &Path) -> Result<usize, std::io::Error> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut swept = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if name.contains(".tmp.") {
+                    let _ = std::fs::remove_file(&path);
+                    swept += 1;
+                }
+            }
+        } else if path.is_dir() {
+            swept += sweep_temp_files(&path)?;
+        }
+    }
+    Ok(swept)
+}
+
+/// Calculate total byte size of files in a directory recursively.
+pub fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            } else if p.is_dir() {
+                total += dir_size(&p);
+            }
+        }
+    }
+    total
+}
+
+/// Map session_id and idempotency_key to safe filename.
+pub fn safe_idempotency_filename(session_id: &str, key: &str) -> String {
+    if key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        format!("{}__{}.json", session_id, key)
+    } else {
+        let mut safe_key = String::new();
+        for b in key.as_bytes() {
+            if b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' {
+                safe_key.push(*b as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(safe_key, "%{:02X}", b);
+            }
+        }
+        format!("{}__{}.json", session_id, safe_key)
+    }
+}
