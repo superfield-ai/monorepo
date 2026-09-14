@@ -232,6 +232,96 @@ message RenewOperationLeaseResponse {
   ProtocolError error = 2;
 }
 
+message SessionConstraints {
+  uint32 max_concurrent_runs = 1;
+  uint64 max_runtime_seconds = 2;
+  string source_oid = 3;
+  string workflow_digest = 4;
+  string execution_profile = 5;
+}
+
+message OneActionBinding {
+  string canonical_request_digest = 1;
+  string consumed_operation_id = 2;
+}
+
+message SessionInfo {
+  string session_id = 1;
+  string parent_session_id = 2;
+  uint32 depth = 3;
+  repeated string actions = 4;
+  string project_id = 5;
+  SessionConstraints constraints = 6;
+  bool may_delegate = 7;
+  uint64 created_at = 8;
+  uint64 expires_at = 9;
+  uint64 absolute_not_after = 10;
+  bool revoked = 11;
+  OneActionBinding one_action_binding = 12;
+}
+
+message EnrollControllerRequest {
+  string requested_session_id = 1;
+  repeated string actions = 2;
+  string project_id = 3;
+  SessionConstraints constraints = 4;
+  bool may_delegate = 5;
+  uint64 duration_seconds = 6;
+  uint64 absolute_duration_seconds = 7;
+}
+
+message EnrollControllerResponse {
+  SessionInfo session = 1;
+  string credential_id = 2;
+  string bearer_token = 3;
+  ProtocolError error = 4;
+}
+
+message CreateChildSessionRequest {
+  repeated string actions = 1;
+  string project_id = 2;
+  SessionConstraints constraints = 3;
+  bool may_delegate = 4;
+  uint64 duration_seconds = 5;
+  string one_action_request_digest = 6;
+}
+
+message CreateChildSessionResponse {
+  SessionInfo session = 1;
+  string credential_id = 2;
+  string bearer_token = 3;
+  ProtocolError error = 4;
+}
+
+message RotateCredentialRequest {
+  uint64 overlap_seconds = 1;
+}
+
+message RotateCredentialResponse {
+  string session_id = 1;
+  string new_credential_id = 2;
+  string new_bearer_token = 3;
+  uint64 old_credential_expires_at = 4;
+  ProtocolError error = 5;
+}
+
+message RevokeSessionRequest {
+  string session_id = 1;
+  bool emergency = 2;
+}
+
+message RevokeSessionResponse {
+  string session_id = 1;
+  uint64 revoked_at = 2;
+  uint32 descendant_count = 3;
+  ProtocolError error = 4;
+}
+
+service FlowdAdmin {
+  rpc EnrollController(EnrollControllerRequest) returns (EnrollControllerResponse);
+  rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
+}
+
 service Flowd {
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
   rpc PreviewRun(PreviewRunRequest) returns (PreviewRunResponse);
@@ -241,4 +331,7 @@ service Flowd {
   rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
   rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
   rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);
+  rpc CreateChildSession(CreateChildSessionRequest) returns (CreateChildSessionResponse);
+  rpc RotateCredential(RotateCredentialRequest) returns (RotateCredentialResponse);
+  rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
 }

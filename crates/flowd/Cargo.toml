@@ -33,3 +33,5 @@ serde-saphyr = "1"
 # reaches it directly via `getsockopt`/`libc::ucred`. Already present in this
 # machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
 libc = "0.2"
+forge-flowd-protocol = { path = "../flowd-protocol" }
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }

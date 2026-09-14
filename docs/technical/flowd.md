@@ -124,6 +124,27 @@ something has drifted.
   workctl never links flowd's server side and never opens the socket
   directly — the boundary stays one hop wide.
 
+### Developer profile limitations on resident bearer credentials
+
+Under the Developer profile (`docs/flowd-transports.md` §3.1), flowd, workctl,
+and worker processes operate within a single user account without OS privilege
+separation. Bearer credentials reside in process memory or local filesystem
+paths accessible to all processes under that UID.
+
+- **No hostile same-user isolation**: Any process running under the user's account
+  (including third-party scripts, compromised build dependencies, or adversarial subagents)
+  can read or reuse resident bearer credentials.
+- **Accidental misuse vs. isolation**: Scoped child delegations and bounded lifetimes
+  prevent accidental misuse by cooperating processes, but do not provide cryptographic
+  isolation against same-user attackers.
+- **Compromise budget**: The compromise budget of any running component in the developer
+  profile is the full set of resident bearer credentials present in the environment.
+- **Production requirement**: Environments requiring hostile worker isolation must deploy
+  under the **Isolated local** profile (dedicated `flowd` user with filesystem/IPC controls)
+  or the **External authority** profile (independently administered remote host).
+
+### Phased implementation plan
+
 ### What moves in the phased migration
 
 Each step still ships independently and leaves the tree green. The ledger

@@ -6,7 +6,7 @@
 
 use forge_flowd_protocol::{
     BearerToken, CancelResult, ExecutionSpec, GateAction, LeaseRenewal, OperationId,
-    OperationState, ProtocolError, Request, Response, ServerInfo,
+    OperationState, ProtocolError, Request, Response, ServerInfo, SessionConstraints, SessionInfo,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::future::Future;
@@ -76,6 +76,30 @@ pub trait FlowdClient: Send + Sync {
         &self,
         operation_id: OperationId,
     ) -> Result<LeaseRenewal, ClientError>;
+
+    /// Delegate a bounded child session.
+    async fn create_child_session(
+        &self,
+        actions: Vec<String>,
+        project_id: Option<String>,
+        constraints: Option<SessionConstraints>,
+        may_delegate: bool,
+        duration_seconds: u64,
+        one_action_request_digest: Option<String>,
+    ) -> Result<(SessionInfo, String, BearerToken), ClientError>;
+
+    /// Rotate credentials for the calling session.
+    async fn rotate_credential(
+        &self,
+        overlap_seconds: u64,
+    ) -> Result<(String, String, BearerToken, u64), ClientError>;
+
+    /// Revoke a session and all its descendants.
+    async fn revoke_session(
+        &self,
+        session_id: String,
+        emergency: bool,
+    ) -> Result<(String, u64, u32), ClientError>;
 
     /// Close the client and release resources.
     async fn close(&self) -> Result<(), ClientError>;
@@ -169,8 +193,17 @@ impl From<tonic::Status> for ClientError {
             tonic::Code::PermissionDenied => {
                 ClientError::Protocol(ProtocolError::PolicyDenied(s.message().to_string()))
             }
-            tonic::Code::NotFound | tonic::Code::InvalidArgument => {
+            tonic::Code::NotFound | tonic::Code::InvalidArgument | tonic::Code::AlreadyExists => {
                 ClientError::Protocol(ProtocolError::InvalidRequest(s.message().to_string()))
+            }
+            tonic::Code::ResourceExhausted => {
+                ClientError::Protocol(ProtocolError::ResourceExhausted(s.message().to_string()))
+            }
+            tonic::Code::Unavailable => {
+                ClientError::Protocol(ProtocolError::Unavailable(s.message().to_string()))
+            }
+            tonic::Code::FailedPrecondition => {
+                ClientError::Protocol(ProtocolError::StalePrecondition(s.message().to_string()))
             }
             tonic::Code::DeadlineExceeded => ClientError::Timeout,
             _ => ClientError::Transport(format!("gRPC error {}: {}", s.code(), s.message())),
@@ -239,11 +272,21 @@ pub struct GrpcFlowdClient {
     inner: forge_flowd_proto_grpc::pb::flowd_client::FlowdClient<
         tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
     >,
+    expected_installation: Option<String>,
 }
 
 impl GrpcFlowdClient {
     /// Construct a GrpcFlowdClient from an existing Channel and optional BearerToken.
     pub fn new(channel: tonic::transport::Channel, bearer_token: Option<BearerToken>) -> Self {
+        Self::new_with_installation(channel, bearer_token, None)
+    }
+
+    /// Construct a GrpcFlowdClient with expected installation validation.
+    pub fn new_with_installation(
+        channel: tonic::transport::Channel,
+        bearer_token: Option<BearerToken>,
+        expected_installation: Option<String>,
+    ) -> Self {
         let interceptor = AuthInterceptor {
             token: bearer_token,
         };
@@ -251,11 +294,15 @@ impl GrpcFlowdClient {
             channel,
             interceptor,
         );
-        Self { inner }
+        Self {
+            inner,
+            expected_installation,
+        }
     }
 
     /// Establish a connection using server-authenticated TLS.
     pub async fn connect(config: &FlowdClientConfig) -> Result<Self, ClientError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.address.clone())
             .map_err(|e| ClientError::Transport(e.to_string()))?
             .timeout(config.request_timeout);
@@ -286,7 +333,17 @@ impl GrpcFlowdClient {
 
         let channel = endpoint.connect().await?;
 
-        Ok(Self::new(channel, config.bearer_token.clone()))
+        let expected_installation = if config.endpoint.installation.is_empty() {
+            None
+        } else {
+            Some(config.endpoint.installation.clone())
+        };
+
+        Ok(Self::new_with_installation(
+            channel,
+            config.bearer_token.clone(),
+            expected_installation,
+        ))
     }
 }
 
@@ -299,10 +356,21 @@ impl FlowdClient for GrpcFlowdClient {
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
         }
-        let info = inner
+        let info_pb = inner
             .info
             .ok_or_else(|| ClientError::InvalidResponse("missing server info".to_string()))?;
-        Ok(info.into())
+        let info: ServerInfo = info_pb.into();
+
+        if let Some(expected) = &self.expected_installation {
+            if &info.installation != expected {
+                return Err(ClientError::Protocol(ProtocolError::WrongIdentity {
+                    expected: expected.clone(),
+                    got: info.installation,
+                }));
+            }
+        }
+
+        Ok(info)
     }
 
     async fn preview_run(
@@ -457,6 +525,218 @@ impl FlowdClient for GrpcFlowdClient {
             .renewal
             .ok_or_else(|| ClientError::InvalidResponse("missing renewal".to_string()))?;
         Ok(renewal.into())
+    }
+
+    async fn create_child_session(
+        &self,
+        actions: Vec<String>,
+        project_id: Option<String>,
+        constraints: Option<SessionConstraints>,
+        may_delegate: bool,
+        duration_seconds: u64,
+        one_action_request_digest: Option<String>,
+    ) -> Result<(SessionInfo, String, BearerToken), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::CreateChildSessionRequest {
+            actions,
+            project_id: project_id.unwrap_or_default(),
+            constraints: constraints.map(|c| c.into()),
+            may_delegate,
+            duration_seconds,
+            one_action_request_digest: one_action_request_digest.unwrap_or_default(),
+        };
+        let resp = self.inner.clone().create_child_session(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let session = inner
+            .session
+            .ok_or_else(|| ClientError::InvalidResponse("missing session info".to_string()))?;
+        Ok((
+            session.into(),
+            inner.credential_id,
+            BearerToken::new(inner.bearer_token),
+        ))
+    }
+
+    async fn rotate_credential(
+        &self,
+        overlap_seconds: u64,
+    ) -> Result<(String, String, BearerToken, u64), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RotateCredentialRequest { overlap_seconds };
+        let resp = self.inner.clone().rotate_credential(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        Ok((
+            inner.session_id,
+            inner.new_credential_id,
+            BearerToken::new(inner.new_bearer_token),
+            inner.old_credential_expires_at,
+        ))
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: String,
+        emergency: bool,
+    ) -> Result<(String, u64, u32), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RevokeSessionRequest {
+            session_id,
+            emergency,
+        };
+        let resp = self.inner.clone().revoke_session(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        Ok((inner.session_id, inner.revoked_at, inner.descendant_count))
+    }
+
+    async fn close(&self) -> Result<(), ClientError> {
+        Ok(())
+    }
+}
+
+/// Administrative client trait for controller enrollment and revocation.
+#[async_trait::async_trait]
+pub trait FlowdAdminClient: Send + Sync {
+    /// Enroll a new controller.
+    #[allow(clippy::too_many_arguments)]
+    async fn enroll_controller(
+        &self,
+        requested_session_id: String,
+        actions: Vec<String>,
+        project_id: Option<String>,
+        constraints: Option<SessionConstraints>,
+        may_delegate: bool,
+        duration_seconds: u64,
+        absolute_duration_seconds: u64,
+    ) -> Result<(SessionInfo, String, BearerToken), ClientError>;
+
+    /// Revoke a session and all its descendants.
+    async fn revoke_session(
+        &self,
+        session_id: String,
+        emergency: bool,
+    ) -> Result<(String, u64, u32), ClientError>;
+
+    /// Close the admin client.
+    async fn close(&self) -> Result<(), ClientError>;
+}
+
+/// Production gRPC administrative client implementing FlowdAdminClient.
+#[derive(Clone)]
+pub struct GrpcFlowdAdminClient {
+    inner: forge_flowd_proto_grpc::pb::flowd_admin_client::FlowdAdminClient<
+        tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
+    >,
+}
+
+impl GrpcFlowdAdminClient {
+    /// Construct a GrpcFlowdAdminClient from an existing Channel and optional BearerToken.
+    pub fn new(channel: tonic::transport::Channel, bearer_token: Option<BearerToken>) -> Self {
+        let interceptor = AuthInterceptor {
+            token: bearer_token,
+        };
+        let inner =
+            forge_flowd_proto_grpc::pb::flowd_admin_client::FlowdAdminClient::with_interceptor(
+                channel,
+                interceptor,
+            );
+        Self { inner }
+    }
+
+    /// Establish a connection to the administrative surface using server-authenticated TLS.
+    pub async fn connect(config: &FlowdClientConfig) -> Result<Self, ClientError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.address.clone())
+            .map_err(|e| ClientError::Transport(e.to_string()))?
+            .timeout(config.request_timeout);
+
+        let domain = config
+            .tls_domain
+            .clone()
+            .or_else(|| {
+                let stripped = config
+                    .endpoint
+                    .address
+                    .strip_prefix("https://")
+                    .or_else(|| config.endpoint.address.strip_prefix("http://"))
+                    .unwrap_or(&config.endpoint.address);
+                stripped.split(':').next().map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "localhost".to_string());
+
+        let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(domain);
+
+        if let Some(ca_pem) = &config.ca_cert_pem {
+            tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+        }
+
+        let endpoint = endpoint
+            .tls_config(tls)
+            .map_err(|e| ClientError::Tls(e.to_string()))?;
+
+        let channel = endpoint.connect().await?;
+
+        Ok(Self::new(channel, config.bearer_token.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl FlowdAdminClient for GrpcFlowdAdminClient {
+    #[allow(clippy::too_many_arguments)]
+    async fn enroll_controller(
+        &self,
+        requested_session_id: String,
+        actions: Vec<String>,
+        project_id: Option<String>,
+        constraints: Option<SessionConstraints>,
+        may_delegate: bool,
+        duration_seconds: u64,
+        absolute_duration_seconds: u64,
+    ) -> Result<(SessionInfo, String, BearerToken), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::EnrollControllerRequest {
+            requested_session_id,
+            actions,
+            project_id: project_id.unwrap_or_default(),
+            constraints: constraints.map(|c| c.into()),
+            may_delegate,
+            duration_seconds,
+            absolute_duration_seconds,
+        };
+        let resp = self.inner.clone().enroll_controller(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let session = inner
+            .session
+            .ok_or_else(|| ClientError::InvalidResponse("missing session info".to_string()))?;
+        Ok((
+            session.into(),
+            inner.credential_id,
+            BearerToken::new(inner.bearer_token),
+        ))
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: String,
+        emergency: bool,
+    ) -> Result<(String, u64, u32), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::RevokeSessionRequest {
+            session_id,
+            emergency,
+        };
+        let resp = self.inner.clone().revoke_session(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        Ok((inner.session_id, inner.revoked_at, inner.descendant_count))
     }
 
     async fn close(&self) -> Result<(), ClientError> {

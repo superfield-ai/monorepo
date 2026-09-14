@@ -83,7 +83,7 @@ impl Endpoint {
 /// "Define one versioned normalization of the execution specification,
 /// including defaults. Do not hash arbitrary protobuf serialization and
 /// assume canonical bytes."
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ExecutionSpec {
     /// Project identifier registered with flowd.
     pub project_id: String,
@@ -109,7 +109,7 @@ pub struct ExecutionSpec {
     pub resources: ResourceLimits,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CacheMount {
     pub name: String,
     pub path: String,
@@ -130,7 +130,7 @@ pub struct ResourceLimits {
 ///
 /// Debug and Display implementations redact the secret material to
 /// ensure diagnostic output and logs do not leak credentials.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BearerToken(String);
 
 impl BearerToken {
@@ -178,6 +178,114 @@ impl SessionContext {
             session_id: session_id.into(),
         }
     }
+}
+
+/// Constraints bounding execution rights for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SessionConstraints {
+    pub max_concurrent_runs: Option<u32>,
+    pub max_runtime_seconds: Option<u64>,
+    pub source_oid: Option<String>,
+    pub workflow_digest: Option<String>,
+    pub execution_profile: Option<String>,
+}
+
+/// One-action delegation binding.
+///
+/// Binds a single exact canonical request and is atomically consumed
+/// upon admission of that operation. Identical retries recover the operation,
+/// but a second effect cannot be authorized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneActionBinding {
+    pub canonical_request_digest: String,
+    pub consumed_operation_id: Option<OperationId>,
+}
+
+/// Authoritative session summary information.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub depth: u32,
+    pub actions: Vec<String>,
+    pub project_id: Option<String>,
+    pub constraints: SessionConstraints,
+    pub may_delegate: bool,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub absolute_not_after: u64,
+    pub revoked: bool,
+    pub one_action_binding: Option<OneActionBinding>,
+}
+
+/// Administrative request to enroll a controller with a bounded maximum scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollControllerRequest {
+    pub requested_session_id: String,
+    pub actions: Vec<String>,
+    pub project_id: Option<String>,
+    pub constraints: SessionConstraints,
+    pub may_delegate: bool,
+    pub duration_seconds: u64,
+    pub absolute_duration_seconds: u64,
+}
+
+/// Administrative enrollment response with initial secret returned once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollControllerResponse {
+    pub session: SessionInfo,
+    pub credential_id: String,
+    pub token: BearerToken,
+}
+
+/// Request to create a bounded child session under an existing authorized session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChildSessionRequest {
+    pub actions: Vec<String>,
+    pub project_id: Option<String>,
+    pub constraints: SessionConstraints,
+    pub may_delegate: bool,
+    pub duration_seconds: u64,
+    pub one_action_request_digest: Option<String>,
+}
+
+/// Child session creation response with initial child secret returned once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChildSessionResponse {
+    pub session: SessionInfo,
+    pub credential_id: String,
+    pub token: BearerToken,
+}
+
+/// Request to rotate the credential of the calling session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateCredentialRequest {
+    /// Overlap period in seconds where both credentials remain valid (max 60s).
+    pub overlap_seconds: u64,
+}
+
+/// Credential rotation response returning new token once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateCredentialResponse {
+    pub session_id: String,
+    pub new_credential_id: String,
+    pub new_token: BearerToken,
+    pub old_credential_expires_at: u64,
+}
+
+/// Request to revoke a session (and all its descendants).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeSessionRequest {
+    pub session_id: String,
+    pub emergency: bool,
+}
+
+/// Revocation response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeSessionResponse {
+    pub session_id: String,
+    pub revoked_at: u64,
+    pub descendant_count: u32,
 }
 
 /// Server information returned by GetServerInfo.
@@ -323,6 +431,10 @@ pub enum Request {
     RenewOperationLease {
         operation_id: OperationId,
     },
+    EnrollController(EnrollControllerRequest),
+    CreateChildSession(CreateChildSessionRequest),
+    RotateCredential(RotateCredentialRequest),
+    RevokeSession(RevokeSessionRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -366,6 +478,10 @@ pub enum Response {
     },
     CancelOperation(CancelResult),
     RenewOperationLease(LeaseRenewal),
+    EnrollController(EnrollControllerResponse),
+    CreateChildSession(CreateChildSessionResponse),
+    RotateCredential(RotateCredentialResponse),
+    RevokeSession(RevokeSessionResponse),
     Error(ProtocolError),
 }
 
@@ -505,5 +621,64 @@ mod tests {
         assert!(json.contains("WrongIdentity"));
         assert!(json.contains("installation-42"));
         assert!(json.contains("installation-99"));
+    }
+
+    #[test]
+    fn session_info_and_requests_roundtrip() {
+        let session = SessionInfo {
+            session_id: "sess-child-1".to_string(),
+            parent_session_id: Some("sess-root-0".to_string()),
+            depth: 1,
+            actions: vec!["run.submit".to_string(), "operation.read".to_string()],
+            project_id: Some("project-1".to_string()),
+            constraints: SessionConstraints {
+                max_concurrent_runs: Some(2),
+                max_runtime_seconds: Some(600),
+                source_oid: None,
+                workflow_digest: None,
+                execution_profile: Some("ci-unprivileged".to_string()),
+            },
+            may_delegate: false,
+            created_at: 1000,
+            expires_at: 2000,
+            absolute_not_after: 3000,
+            revoked: false,
+            one_action_binding: Some(OneActionBinding {
+                canonical_request_digest: "sha256:abc123canonical".to_string(),
+                consumed_operation_id: None,
+            }),
+        };
+
+        let json = serde_json::to_string(&session).unwrap();
+        let parsed: SessionInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(session, parsed);
+
+        let enroll_req = EnrollControllerRequest {
+            requested_session_id: "ctrl-1".to_string(),
+            actions: vec!["run.submit".to_string(), "session.delegate".to_string()],
+            project_id: None,
+            constraints: SessionConstraints::default(),
+            may_delegate: true,
+            duration_seconds: 3600,
+            absolute_duration_seconds: 14400,
+        };
+        let enroll_json = serde_json::to_string(&enroll_req).unwrap();
+        let enroll_parsed: EnrollControllerRequest = serde_json::from_str(&enroll_json).unwrap();
+        assert_eq!(enroll_req, enroll_parsed);
+
+        let rot_req = RotateCredentialRequest {
+            overlap_seconds: 45,
+        };
+        let rot_json = serde_json::to_string(&rot_req).unwrap();
+        let rot_parsed: RotateCredentialRequest = serde_json::from_str(&rot_json).unwrap();
+        assert_eq!(rot_req, rot_parsed);
+
+        let rev_req = RevokeSessionRequest {
+            session_id: "sess-target".to_string(),
+            emergency: true,
+        };
+        let rev_json = serde_json::to_string(&rev_req).unwrap();
+        let rev_parsed: RevokeSessionRequest = serde_json::from_str(&rev_json).unwrap();
+        assert_eq!(rev_req, rev_parsed);
     }
 }

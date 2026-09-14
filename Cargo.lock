@@ -428,6 +428,8 @@ name = "forge-flowd"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-flowd-proto-grpc",
+ "forge-flowd-protocol",
  "forge-sandbox",
  "libc",
  "serde",
@@ -469,10 +471,12 @@ dependencies = [
  "forge-flowd-protocol",
  "futures",
  "prost",
+ "ring",
  "rustls",
  "rustls-pemfile 1.0.4",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",

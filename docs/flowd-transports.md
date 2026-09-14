@@ -198,6 +198,28 @@ not facts inferable from `getuid()`. Local records can report the configured
 profile but cannot prove that the host is uncompromised. No automatic fallback
 from an unavailable external authority to a local developer daemon is allowed.
 
+### 3.2 Developer profile limitations on resident bearer credentials
+
+In the Developer deployment profile, flowd, workctl, and worker processes share a
+single operating system user account. Within this profile, bearer credentials
+reside in process memory, local runtime directories, or configuration paths accessible
+to any code running under that UID.
+
+As a consequence:
+- **No hostile same-user isolation**: An adversarial process, compromised dependency,
+  or rogue subagent sharing the user account can read, intercept, or copy resident
+  bearer credentials.
+- **Accidental disclosure prevention vs. security boundary**: Bounded child delegations
+  and credential scopes prevent accidental privilege misuse by cooperating tools, but
+  they do not constitute a cryptographic security boundary against code sharing the
+  host account.
+- **Compromise budget**: The compromise budget of any running component in the developer
+  profile is the full set of resident bearer credentials accessible under that user account.
+- **Promotion requirement**: Deployments that require genuine containment against hostile
+  or untrusted worker code must run under the **Isolated local** profile (where flowd and
+  enrollment credentials run under a dedicated daemon user outside worker reach) or the
+  **External authority** profile (where flowd runs on an independently administered remote host).
+
 ## 4. Plausible communication designs
 
 ### 4.1 Native local IPC
