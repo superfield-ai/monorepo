@@ -1,20 +1,30 @@
 //! gRPC server and protocol implementation for flowd v2.
+#![allow(clippy::result_large_err)]
 
 pub mod pb {
     include!("pb/flowd.v2.rs");
+    include!("pb/services.rs");
 }
+
+pub mod session;
+pub use forge_flowd_protocol::{OneActionBinding, SessionConstraints, SessionInfo};
+pub use session::{AuthorizedContext, SessionStore, StoredSession};
 
 use forge_flowd_protocol::{
     CacheMount, CancelResult, CancellationResult, ExecutionSpec, GateAction, LeaseRenewal,
     OperationEvent, OperationId, OperationResult, OperationState, OperationStatus, ProtocolError,
     ResourceLimits, ServerInfo, SessionContext,
 };
+use pb::flowd_admin_server::{FlowdAdmin, FlowdAdminServer};
 use pb::flowd_server::{Flowd, FlowdServer};
 use pb::{
-    CancelOperationRequest, CancelOperationResponse, GetOperationRequest, GetOperationResponse,
-    GetServerInfoRequest, GetServerInfoResponse, PerformGateRequest, PerformGateResponse,
-    PreviewRunRequest, PreviewRunResponse, RenewOperationLeaseRequest, RenewOperationLeaseResponse,
-    SubmitRunRequest, SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
+    CancelOperationRequest, CancelOperationResponse, CreateChildSessionRequest,
+    CreateChildSessionResponse, EnrollControllerRequest, EnrollControllerResponse,
+    GetOperationRequest, GetOperationResponse, GetServerInfoRequest, GetServerInfoResponse,
+    PerformGateRequest, PerformGateResponse, PreviewRunRequest, PreviewRunResponse,
+    RenewOperationLeaseRequest, RenewOperationLeaseResponse, RevokeSessionRequest,
+    RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse, SubmitRunRequest,
+    SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,6 +92,39 @@ impl OperationStore {
         senders.insert(op_id.to_string(), tx);
 
         (op_id, rx)
+    }
+
+    pub async fn create_with_id(
+        &self,
+        op_id: OperationId,
+        spec: ExecutionSpec,
+    ) -> tokio::sync::broadcast::Receiver<pb::OperationEvent> {
+        let (tx, rx) = tokio::sync::broadcast::channel(100);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let mut ops = self.operations.write().await;
+        ops.insert(
+            op_id.to_string(),
+            StoredOperation {
+                operation_id: op_id,
+                spec,
+                status: OperationStatus::Accepted,
+                result: None,
+                events: vec![],
+                created_at: now,
+                started_at: None,
+                finished_at: None,
+                event_seq: 0,
+            },
+        );
+
+        let mut senders = self.event_senders.write().await;
+        senders.insert(op_id.to_string(), tx);
+
+        rx
     }
 
     pub async fn get(&self, op_id: &OperationId) -> Option<StoredOperation> {
@@ -165,10 +208,7 @@ impl OperationStore {
     }
 }
 
-/// Authoritative server-side session.
-///
-/// Authority, scope, constraints, and expiration live entirely within
-/// flowd authoritative state on the server.
+/// Authoritative server-side session descriptor for backwards-compatible setup.
 #[derive(Debug, Clone)]
 pub struct ServerSession {
     pub session_id: String,
@@ -182,7 +222,7 @@ pub struct ServerSession {
 pub struct FlowdService {
     store: OperationStore,
     server_info: ServerInfo,
-    sessions: Arc<std::sync::RwLock<HashMap<String, ServerSession>>>,
+    session_store: SessionStore,
 }
 
 impl FlowdService {
@@ -195,20 +235,43 @@ impl FlowdService {
                 installation: installation.to_string(),
                 profiles: vec!["ci-unprivileged".to_string()],
             },
-            sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            session_store: SessionStore::new(installation),
         }
+    }
+
+    pub fn new_with_session_store(installation: &str, session_store: SessionStore) -> Self {
+        FlowdService {
+            store: OperationStore::new(),
+            server_info: ServerInfo {
+                protocol_version: 2,
+                build_version: env!("CARGO_PKG_VERSION").to_string(),
+                installation: installation.to_string(),
+                profiles: vec!["ci-unprivileged".to_string()],
+            },
+            session_store,
+        }
+    }
+
+    pub fn with_session_store(mut self, session_store: SessionStore) -> Self {
+        self.session_store = session_store;
+        self
+    }
+
+    pub fn session_store(&self) -> &SessionStore {
+        &self.session_store
     }
 
     pub fn register_session(&self, token: impl Into<String>, session: ServerSession) {
-        if let Ok(mut lock) = self.sessions.write() {
-            lock.insert(token.into(), session);
-        }
+        self.session_store.register_simple_session(
+            &token.into(),
+            &session.session_id,
+            session.actions,
+            session.exp,
+        );
     }
 
     pub fn with_session(self, token: impl Into<String>, session: ServerSession) -> Self {
-        if let Ok(mut lock) = self.sessions.write() {
-            lock.insert(token.into(), session);
-        }
+        self.register_session(token, session);
         self
     }
 
@@ -216,12 +279,7 @@ impl FlowdService {
         FlowdServer::new(self)
     }
 
-    #[allow(clippy::result_large_err)]
-    pub fn authenticate<T>(
-        &self,
-        req: &TonicRequest<T>,
-        required_action: &str,
-    ) -> Result<ServerSession, Status> {
+    pub fn extract_bearer_token<T>(req: &TonicRequest<T>) -> Result<String, Status> {
         let auth_header = req.metadata().get("authorization").ok_or_else(|| {
             Status::unauthenticated("missing bearer credential in authorization metadata")
         })?;
@@ -234,35 +292,18 @@ impl FlowdService {
             Status::unauthenticated("authorization header must use Bearer scheme")
         })?;
 
-        let sessions = self
-            .sessions
-            .read()
-            .map_err(|_| Status::internal("session store poisoned"))?;
+        Ok(token.to_string())
+    }
 
-        let session = sessions
-            .get(token)
-            .ok_or_else(|| Status::unauthenticated("invalid or unknown bearer credential"))?
-            .clone();
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        if now < session.nbf || now > session.exp {
-            return Err(Status::permission_denied(
-                "session credential expired or not yet valid",
-            ));
-        }
-
-        if !session.actions.contains(&required_action.to_string()) {
-            return Err(Status::permission_denied(format!(
-                "session lacks required action: {}",
-                required_action
-            )));
-        }
-
-        Ok(session)
+    #[allow(clippy::result_large_err)]
+    pub fn authenticate<T>(
+        &self,
+        req: &TonicRequest<T>,
+        required_action: &str,
+    ) -> Result<AuthorizedContext, Status> {
+        let token = Self::extract_bearer_token(req)?;
+        self.session_store
+            .authenticate_and_authorize(&token, required_action, None)
     }
 
     pub fn convert_error(err: ProtocolError) -> pb::ProtocolError {
@@ -349,6 +390,85 @@ impl FlowdService {
     }
 }
 
+/// gRPC administrative service implementation for controller enrollment and revocation.
+#[derive(Debug, Clone)]
+pub struct FlowdAdminService {
+    session_store: SessionStore,
+}
+
+impl FlowdAdminService {
+    pub fn new(session_store: SessionStore) -> Self {
+        FlowdAdminService { session_store }
+    }
+
+    pub fn create_server(self) -> FlowdAdminServer<Self> {
+        FlowdAdminServer::new(self)
+    }
+
+    pub fn extract_bearer_token<T>(req: &TonicRequest<T>) -> Result<String, Status> {
+        FlowdService::extract_bearer_token(req)
+    }
+}
+
+#[tonic::async_trait]
+impl FlowdAdmin for FlowdAdminService {
+    async fn enroll_controller(
+        &self,
+        request: TonicRequest<EnrollControllerRequest>,
+    ) -> Result<TonicResponse<EnrollControllerResponse>, Status> {
+        let token = FlowdService::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+
+        let actions = inner.actions;
+        let project_id = if inner.project_id.is_empty() {
+            None
+        } else {
+            Some(inner.project_id)
+        };
+        let constraints = inner.constraints.map(|c| c.into()).unwrap_or_default();
+        let may_delegate = inner.may_delegate;
+        let duration_seconds = inner.duration_seconds;
+        let absolute_duration_seconds = inner.absolute_duration_seconds;
+
+        let (info, cred_id, bearer_token) = self.session_store.enroll_controller(
+            &token,
+            &inner.requested_session_id,
+            actions,
+            project_id,
+            constraints,
+            may_delegate,
+            duration_seconds,
+            absolute_duration_seconds,
+        )?;
+
+        Ok(TonicResponse::new(EnrollControllerResponse {
+            session: Some(info.into()),
+            credential_id: cred_id,
+            bearer_token: bearer_token.as_str().to_string(),
+            error: None,
+        }))
+    }
+
+    async fn revoke_session(
+        &self,
+        request: TonicRequest<RevokeSessionRequest>,
+    ) -> Result<TonicResponse<RevokeSessionResponse>, Status> {
+        let token = FlowdService::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+
+        let (session_id, revoked_at, descendant_count) =
+            self.session_store
+                .revoke_session(&token, &inner.session_id, inner.emergency)?;
+
+        Ok(TonicResponse::new(RevokeSessionResponse {
+            session_id,
+            revoked_at,
+            descendant_count,
+            error: None,
+        }))
+    }
+}
+
 #[tonic::async_trait]
 impl Flowd for FlowdService {
     async fn get_server_info(
@@ -388,23 +508,51 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<SubmitRunRequest>,
     ) -> Result<TonicResponse<SubmitRunResponse>, Status> {
-        self.authenticate(&request, "run.submit")?;
-
+        let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
         let spec: ExecutionSpec = inner
             .spec
             .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
             .into();
-        let _idempotency_key = inner.idempotency_key;
+        let idempotency_key = inner.idempotency_key;
 
-        let (op_id, _rx) = self.store.create(spec).await;
+        // Canonical digest for one-action binding and idempotency checking
+        let canonical_digest = {
+            let json = serde_json::to_string(&spec).unwrap_or_default();
+            session::hex_encode(&session::sha256_digest(json.as_bytes()))
+        };
+
+        // Transactional admission: checks quota, policy, one-action, and recovers idempotency
+        let (op_id, recovered, session_id) = self.session_store.admit_operation(
+            &token,
+            "run.submit",
+            Some(&spec.project_id),
+            &idempotency_key,
+            &canonical_digest,
+            true,
+        )?;
+
+        if recovered {
+            return Ok(TonicResponse::new(SubmitRunResponse {
+                operation_id: Some(op_id.into()),
+                error: None,
+            }));
+        }
+
+        let _rx = self.store.create_with_id(op_id, spec).await;
 
         let store = self.store.clone();
+        let session_store = self.session_store.clone();
+        let op_id_clone = op_id;
+        let session_id_clone = session_id;
+
         tokio::spawn(async move {
-            store.update_status(&op_id, OperationStatus::Running).await;
+            store
+                .update_status(&op_id_clone, OperationStatus::Running)
+                .await;
             store
                 .append_event(
-                    &op_id,
+                    &op_id_clone,
                     forge_flowd_protocol::EventKind::StateChange,
                     serde_json::json!({"state": "running"}),
                 )
@@ -414,7 +562,7 @@ impl Flowd for FlowdService {
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
                 store
                     .append_event(
-                        &op_id,
+                        &op_id_clone,
                         forge_flowd_protocol::EventKind::Stdout,
                         serde_json::json!({"line": format!("output line {}", i)}),
                     )
@@ -427,17 +575,20 @@ impl Flowd for FlowdService {
                 stderr: "".to_string(),
                 duration_ms: 50,
             };
-            store.set_result(&op_id, result).await;
+            store.set_result(&op_id_clone, result).await;
             store
-                .update_status(&op_id, OperationStatus::Succeeded)
+                .update_status(&op_id_clone, OperationStatus::Succeeded)
                 .await;
             store
                 .append_event(
-                    &op_id,
+                    &op_id_clone,
                     forge_flowd_protocol::EventKind::StateChange,
                     serde_json::json!({"state": "succeeded"}),
                 )
                 .await;
+
+            // Release reserved concurrency capacity
+            session_store.release_capacity(&session_id_clone);
         });
 
         Ok(TonicResponse::new(SubmitRunResponse {
@@ -450,14 +601,27 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<PerformGateRequest>,
     ) -> Result<TonicResponse<PerformGateResponse>, Status> {
-        self.authenticate(&request, "gate.perform")?;
-
+        let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
-        let _action: GateAction = inner
+        let action: GateAction = inner
             .action
             .ok_or_else(|| Status::invalid_argument("missing gate action"))?
             .into();
-        let _idempotency_key = inner.idempotency_key;
+        let idempotency_key = inner.idempotency_key;
+
+        let canonical_digest = {
+            let json = serde_json::to_string(&action).unwrap_or_default();
+            session::hex_encode(&session::sha256_digest(json.as_bytes()))
+        };
+
+        let (_op_id, _recovered, _session_id) = self.session_store.admit_operation(
+            &token,
+            "gate.perform",
+            None,
+            &idempotency_key,
+            &canonical_digest,
+            false,
+        )?;
 
         Ok(TonicResponse::new(PerformGateResponse {
             output_json: serde_json::json!({"status": "ok"}).to_string(),
@@ -494,7 +658,8 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<WatchOperationRequest>,
     ) -> Result<TonicResponse<Self::WatchOperationStream>, Status> {
-        self.authenticate(&request, "operation.read")?;
+        let auth_ctx = self.authenticate(&request, "operation.read")?;
+        let session_id = auth_ctx.session_id;
 
         let inner = request.into_inner();
         let op_id: OperationId = inner
@@ -533,21 +698,44 @@ impl Flowd for FlowdService {
         }
 
         let store = self.store.clone();
+        let session_store = self.session_store.clone();
         let op_id_clone = op_id;
         tokio::spawn(async move {
+            let mut check_interval = tokio::time::interval(tokio::time::Duration::from_millis(250));
             if let Some(sender) = store.get_sender(&op_id_clone).await {
                 let mut broadcast_rx = sender.subscribe();
-                while let Ok(event) = broadcast_rx.recv().await {
-                    if tx
-                        .send(Ok(WatchOperationResponse {
-                            events: vec![event],
-                            more: true,
-                            error: None,
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                loop {
+                    tokio::select! {
+                        _ = check_interval.tick() => {
+                            // Check live session validity: closes within <=1s of expiry or revocation
+                            if session_store.check_session_alive(&session_id).is_err() {
+                                let _ = tx.send(Err(Status::permission_denied("session expired or revoked"))).await;
+                                return;
+                            }
+                        }
+                        recv_res = broadcast_rx.recv() => {
+                            match recv_res {
+                                Ok(event) => {
+                                    if tx
+                                        .send(Ok(WatchOperationResponse {
+                                            events: vec![event],
+                                            more: true,
+                                            error: None,
+                                        }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    break;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -640,6 +828,85 @@ impl Flowd for FlowdService {
                 }
                 .into(),
             ),
+            error: None,
+        }))
+    }
+
+    async fn create_child_session(
+        &self,
+        request: TonicRequest<CreateChildSessionRequest>,
+    ) -> Result<TonicResponse<CreateChildSessionResponse>, Status> {
+        let token = Self::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+
+        let actions = inner.actions;
+        let project_id = if inner.project_id.is_empty() {
+            None
+        } else {
+            Some(inner.project_id)
+        };
+        let constraints = inner.constraints.map(|c| c.into()).unwrap_or_default();
+        let may_delegate = inner.may_delegate;
+        let duration_seconds = inner.duration_seconds;
+        let one_action_digest = if inner.one_action_request_digest.is_empty() {
+            None
+        } else {
+            Some(inner.one_action_request_digest)
+        };
+
+        let (info, cred_id, bearer_token) = self.session_store.create_child_session(
+            &token,
+            actions,
+            project_id,
+            constraints,
+            may_delegate,
+            duration_seconds,
+            one_action_digest,
+        )?;
+
+        Ok(TonicResponse::new(CreateChildSessionResponse {
+            session: Some(info.into()),
+            credential_id: cred_id,
+            bearer_token: bearer_token.as_str().to_string(),
+            error: None,
+        }))
+    }
+
+    async fn rotate_credential(
+        &self,
+        request: TonicRequest<RotateCredentialRequest>,
+    ) -> Result<TonicResponse<RotateCredentialResponse>, Status> {
+        let token = Self::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+
+        let (session_id, cred_id, bearer_token, old_exp) = self
+            .session_store
+            .rotate_credential(&token, inner.overlap_seconds)?;
+
+        Ok(TonicResponse::new(RotateCredentialResponse {
+            session_id,
+            new_credential_id: cred_id,
+            new_bearer_token: bearer_token.as_str().to_string(),
+            old_credential_expires_at: old_exp,
+            error: None,
+        }))
+    }
+
+    async fn revoke_session(
+        &self,
+        request: TonicRequest<RevokeSessionRequest>,
+    ) -> Result<TonicResponse<RevokeSessionResponse>, Status> {
+        let token = Self::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+
+        let (session_id, revoked_at, descendant_count) =
+            self.session_store
+                .revoke_session(&token, &inner.session_id, inner.emergency)?;
+
+        Ok(TonicResponse::new(RevokeSessionResponse {
+            session_id,
+            revoked_at,
+            descendant_count,
             error: None,
         }))
     }
@@ -1000,6 +1267,121 @@ impl From<pb::GateAction> for GateAction {
             _ => GateAction::Import {
                 data: serde_json::json!({}),
             },
+        }
+    }
+}
+
+impl From<SessionConstraints> for pb::SessionConstraints {
+    fn from(c: SessionConstraints) -> Self {
+        pb::SessionConstraints {
+            max_concurrent_runs: c.max_concurrent_runs.unwrap_or(0),
+            max_runtime_seconds: c.max_runtime_seconds.unwrap_or(0),
+            source_oid: c.source_oid.unwrap_or_default(),
+            workflow_digest: c.workflow_digest.unwrap_or_default(),
+            execution_profile: c.execution_profile.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<pb::SessionConstraints> for SessionConstraints {
+    fn from(c: pb::SessionConstraints) -> Self {
+        SessionConstraints {
+            max_concurrent_runs: if c.max_concurrent_runs > 0 {
+                Some(c.max_concurrent_runs)
+            } else {
+                None
+            },
+            max_runtime_seconds: if c.max_runtime_seconds > 0 {
+                Some(c.max_runtime_seconds)
+            } else {
+                None
+            },
+            source_oid: if !c.source_oid.is_empty() {
+                Some(c.source_oid)
+            } else {
+                None
+            },
+            workflow_digest: if !c.workflow_digest.is_empty() {
+                Some(c.workflow_digest)
+            } else {
+                None
+            },
+            execution_profile: if !c.execution_profile.is_empty() {
+                Some(c.execution_profile)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+impl From<OneActionBinding> for pb::OneActionBinding {
+    fn from(o: OneActionBinding) -> Self {
+        pb::OneActionBinding {
+            canonical_request_digest: o.canonical_request_digest,
+            consumed_operation_id: o
+                .consumed_operation_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl From<pb::OneActionBinding> for OneActionBinding {
+    fn from(o: pb::OneActionBinding) -> Self {
+        OneActionBinding {
+            canonical_request_digest: o.canonical_request_digest,
+            consumed_operation_id: if !o.consumed_operation_id.is_empty() {
+                o.consumed_operation_id.parse().ok()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+impl From<SessionInfo> for pb::SessionInfo {
+    fn from(s: SessionInfo) -> Self {
+        pb::SessionInfo {
+            session_id: s.session_id,
+            parent_session_id: s.parent_session_id.unwrap_or_default(),
+            depth: s.depth,
+            actions: s.actions,
+            project_id: s.project_id.unwrap_or_default(),
+            constraints: Some(s.constraints.into()),
+            may_delegate: s.may_delegate,
+            created_at: s.created_at,
+            expires_at: s.expires_at,
+            absolute_not_after: s.absolute_not_after,
+            revoked: s.revoked,
+            one_action_binding: s.one_action_binding.map(|o| o.into()),
+        }
+    }
+}
+
+impl From<pb::SessionInfo> for SessionInfo {
+    fn from(s: pb::SessionInfo) -> Self {
+        SessionInfo {
+            session_id: s.session_id,
+            parent_session_id: if !s.parent_session_id.is_empty() {
+                Some(s.parent_session_id)
+            } else {
+                None
+            },
+            depth: s.depth,
+            actions: s.actions,
+            project_id: if !s.project_id.is_empty() {
+                Some(s.project_id)
+            } else {
+                None
+            },
+            constraints: s.constraints.map(|c| c.into()).unwrap_or_default(),
+            may_delegate: s.may_delegate,
+            created_at: s.created_at,
+            expires_at: s.expires_at,
+            absolute_not_after: s.absolute_not_after,
+            revoked: s.revoked,
+            one_action_binding: s.one_action_binding.map(|o| o.into()),
         }
     }
 }

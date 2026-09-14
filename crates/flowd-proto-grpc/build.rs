@@ -21,6 +21,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build_client(true)
             .out_dir(&out_dir)
             .compile_protos(&[proto_file], &[proto_dir])?;
+
+        let generated_file = out_dir.join("flowd.v2.rs");
+        if generated_file.exists() {
+            let content = std::fs::read_to_string(&generated_file)?;
+            if let Some(pos) = content.find("/// Generated client implementations.") {
+                let (messages, services) = content.split_at(pos);
+                std::fs::write(&generated_file, messages)?;
+                std::fs::write(out_dir.join("services.rs"), services)?;
+            }
+        }
     }
 
     Ok(())
