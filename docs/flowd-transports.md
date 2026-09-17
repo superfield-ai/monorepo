@@ -1,5 +1,9 @@
 # Communication and authority for agent-operated workflows
 
+Implementation status: [Architecture status after the Astra review](architecture-status.md).
+The contracts below are target behavior until the served-daemon and fault-test
+criteria in that status page are complete.
+
 Status: revised design proposal, 2026-09-10. This paper proposes changes; it does not
 describe a completed migration or supersede the current
 [daemon specification](technical/daemon.md). Implementation observations are

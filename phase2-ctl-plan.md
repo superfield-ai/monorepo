@@ -4,6 +4,11 @@
 Scope is the three shipped binaries — `flowd`, `forgectl`, `workctl`.
 `contextctl` is out of scope: unspecified, mentioned only in README.md.
 
+The dated cross-cutting implementation overlay is [Architecture status after
+the Astra review](docs/architecture-status.md). It is authoritative for the
+distinction between specified behavior and behavior proven by the installed
+binary.
+
 ## Why this rewrite
 
 The first draft was derived from `forgectl show-plan` — "what is still open

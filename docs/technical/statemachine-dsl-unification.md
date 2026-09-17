@@ -1,5 +1,10 @@
 # One state machine: unifying agent flows and CI workflows
 
+The intended shared transition model is documented here; current parity and
+known flow-engine discrepancies are tracked in the [Astra implementation
+status](../architecture-status.md). Until parity is proven, do not treat the
+standalone executor and persisted workctl path as interchangeable.
+
 **Status: adopted 2026-08-22, and most of it shipped since.** Written
 2026-08-21, accepted with [`multimaster-forge.md`](multimaster-forge.md) —
 which decides *where* state lives, where this decides *what drives it*.
