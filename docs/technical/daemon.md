@@ -1,5 +1,10 @@
 # flowd: the daemon
 
+The definitive specification is paired with the [Astra implementation
+status](../architecture-status.md). The installed daemon must be qualified
+separately from in-process gRPC library tests; canned operation responses do
+not prove authority-owned execution.
+
 **Status: definitive specification, 2026-09-03.** This is what to build.
 The reasoning that led here — why an in-process module could not be a
 boundary, why one daemon rather than two — lives in

@@ -1,5 +1,10 @@
 # Universal isolation: one confinement policy for agents and CI
 
+See the [Astra implementation status](../architecture-status.md) for the
+remaining runtime and cancellation gaps. Isolation claims apply only after
+the authority-selected image, mounts, uid, environment, network policy and
+runtime identity are enforced by the installed flowd service.
+
 **Status: adopted 2026-08-24, implemented by `ci-runs-unconfined`.** Decided
 by the operator after a review found that the sandbox confines the agent that
 writes code and nothing confines the command that judges it.

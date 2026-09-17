@@ -1,5 +1,10 @@
 # Architecture
 
+The current implementation status and the gaps separating the design from a
+production claim are maintained in [Architecture status after the Astra
+review](architecture-status.md). Read that page alongside this document when
+evaluating whether a boundary is implemented or only specified.
+
 ## Plan Repo
 
 The plan is not a single opaque database file. It lives in a **plan repo** — a directory (`<store>`, `<code-repo-stem>.plan` by default, a sibling of the code repo; `.forgectl.plan` outside a git repo; anywhere `--db <path>` names) that is a linked git **worktree**, checked out on a dedicated `plan` branch, of a bare repository at `<store>.git`. `plan.yaml` holds project-wide settings, and every feature, group and roster entry is its own YAML file (`features/<id>.yaml`, `groups/<id>.yaml`, `peers/<node-id>.yaml`), moved into `archive/<YYYY>/<MM>/` once it reaches `merged` or `wontfix`. `--db` still names *the store*, exactly as it always named `.forgectl.db` — it just names a directory now. See `crates/core/src/plan/paths.rs` for the full resolution table (including the `.plan`/`.plan.git` handling for a shell standing inside the store itself) and `crates/core/src/plan/mod.rs` for the module overview.

@@ -21,7 +21,9 @@ Two things route through flowd rather than existing inside `forgectl` or `workct
 
 forgectl can be driven two ways. Pair it with `workctl` below for an unattended agent loop, or skip workctl entirely and drive it from an interactive Claude Code, Codex, or OpenCode session via the shared [`plugins/forgectl`](plugins/forgectl) package — a plugin that makes forgectl the repo's task-planning source of truth, replacing GitHub-style project management, PR merges, and CI review with native agent skills that run `forgectl` directly.
 
-See [`docs/architecture.md`](docs/architecture.md) for the full design.
+See [`docs/architecture.md`](docs/architecture.md) for the full design and
+[`docs/architecture-status.md`](docs/architecture-status.md) for the current
+implementation evidence and remaining production gaps.
 
 ## workctl
 
