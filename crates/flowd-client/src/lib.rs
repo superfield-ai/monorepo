@@ -5,8 +5,9 @@
 //! plan, vendor, or server-side credential dependencies.
 
 use forge_flowd_protocol::{
-    BearerToken, CancelResult, ExecutionSpec, GateAction, LeaseRenewal, OperationId,
-    OperationState, ProtocolError, Request, Response, ServerInfo, SessionConstraints, SessionInfo,
+    BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction, LeaseRenewal,
+    OperationId, OperationState, ProtocolError, Request, Response, ServerInfo, SessionConstraints,
+    SessionInfo,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::future::Future;
@@ -37,6 +38,23 @@ pub trait FlowdClient: Send + Sync {
         spec: ExecutionSpec,
         idempotency_key: String,
     ) -> Result<OperationId, ClientError>;
+
+    /// Begin an execution attempt: admit preparation, reserve slot, return execution and preparation IDs.
+    async fn begin_execution(
+        &self,
+        spec: ExecutionSpec,
+        idempotency_key: String,
+    ) -> Result<(OperationId, OperationId, String, Vec<String>), ClientError>;
+
+    /// Get execution attempt state.
+    async fn get_execution(&self, execution_id: OperationId)
+        -> Result<ExecutionState, ClientError>;
+
+    /// Cancel an entire execution attempt (invalidates for passing evidence).
+    async fn cancel_execution(
+        &self,
+        execution_id: OperationId,
+    ) -> Result<CancelResult, ClientError>;
 
     /// Perform a gate action.
     async fn perform_gate(
@@ -556,6 +574,70 @@ impl FlowdClient for GrpcFlowdClient {
             .renewal
             .ok_or_else(|| ClientError::InvalidResponse("missing renewal".to_string()))?;
         Ok(renewal.into())
+    }
+
+    async fn begin_execution(
+        &self,
+        spec: ExecutionSpec,
+        idempotency_key: String,
+    ) -> Result<(OperationId, OperationId, String, Vec<String>), ClientError> {
+        let req = forge_flowd_proto_grpc::pb::BeginExecutionRequest {
+            spec: Some(spec.into()),
+            idempotency_key,
+        };
+        let resp = self.inner.clone().begin_execution(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let execution_id = inner
+            .execution_id
+            .ok_or_else(|| ClientError::InvalidResponse("missing execution id".to_string()))?;
+        let preparation_operation_id = inner.preparation_operation_id.ok_or_else(|| {
+            ClientError::InvalidResponse("missing preparation operation id".to_string())
+        })?;
+        Ok((
+            execution_id.into(),
+            preparation_operation_id.into(),
+            inner.resolved_manifest_digest,
+            inner.required_step_ids,
+        ))
+    }
+
+    async fn get_execution(
+        &self,
+        execution_id: OperationId,
+    ) -> Result<ExecutionState, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::GetExecutionRequest {
+            execution_id: Some(execution_id.into()),
+        };
+        let resp = self.inner.clone().get_execution(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let state = inner
+            .state
+            .ok_or_else(|| ClientError::InvalidResponse("missing execution state".to_string()))?;
+        Ok(state.into())
+    }
+
+    async fn cancel_execution(
+        &self,
+        execution_id: OperationId,
+    ) -> Result<CancelResult, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::CancelExecutionRequest {
+            execution_id: Some(execution_id.into()),
+        };
+        let resp = self.inner.clone().cancel_execution(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let result = inner
+            .result
+            .ok_or_else(|| ClientError::InvalidResponse("missing cancel result".to_string()))?;
+        Ok(result.into())
     }
 
     async fn create_child_session(

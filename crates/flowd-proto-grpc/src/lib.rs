@@ -9,25 +9,26 @@ pub mod pb {
 pub mod durable;
 pub mod session;
 pub use durable::{AuditRecord, DurableConfig, DurableError, DurableStore};
-pub use forge_flowd_protocol::{OneActionBinding, SessionConstraints, SessionInfo};
-pub use session::{AuthorizedContext, SessionStore, StoredSession};
-
-use forge_flowd_protocol::{
-    CacheMount, CancelResult, CancellationResult, ExecutionSpec, GateAction, LeaseRenewal,
-    OperationEvent, OperationId, OperationResult, OperationState, OperationStatus, ProtocolError,
-    ResourceLimits, ServerInfo, SessionContext,
+pub use forge_flowd_protocol::{
+    BearerToken, CacheMount, CancelResult, CancellationResult, ExecutionSpec, ExecutionState,
+    GateAction, LeaseRenewal, OneActionBinding, OperationEvent, OperationId, OperationResult,
+    OperationState, OperationStatus, ProtocolError, ResourceLimits, ServerInfo, SessionConstraints,
+    SessionContext, SessionInfo, StepState,
 };
 use pb::flowd_admin_server::{FlowdAdmin, FlowdAdminServer};
 use pb::flowd_server::{Flowd, FlowdServer};
 use pb::{
+    BeginExecutionRequest, BeginExecutionResponse, CancelExecutionRequest, CancelExecutionResponse,
     CancelOperationRequest, CancelOperationResponse, CreateChildSessionRequest,
     CreateChildSessionResponse, EnrollControllerRequest, EnrollControllerResponse,
-    GetOperationRequest, GetOperationResponse, GetServerInfoRequest, GetServerInfoResponse,
-    LookupRequestRequest, LookupRequestResponse, PerformGateRequest, PerformGateResponse,
-    PreviewRunRequest, PreviewRunResponse, RenewOperationLeaseRequest, RenewOperationLeaseResponse,
-    RevokeSessionRequest, RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse,
-    SubmitRunRequest, SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
+    GetExecutionRequest, GetExecutionResponse, GetOperationRequest, GetOperationResponse,
+    GetServerInfoRequest, GetServerInfoResponse, LookupRequestRequest, LookupRequestResponse,
+    PerformGateRequest, PerformGateResponse, PreviewRunRequest, PreviewRunResponse,
+    RenewOperationLeaseRequest, RenewOperationLeaseResponse, RevokeSessionRequest,
+    RevokeSessionResponse, RotateCredentialRequest, RotateCredentialResponse, SubmitRunRequest,
+    SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
+pub use session::{AuthorizedContext, SessionStore, StoredSession};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -946,6 +947,281 @@ impl Flowd for FlowdService {
         }))
     }
 
+    async fn begin_execution(
+        &self,
+        request: TonicRequest<BeginExecutionRequest>,
+    ) -> Result<TonicResponse<BeginExecutionResponse>, Status> {
+        let token = Self::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+        let spec: ExecutionSpec = inner
+            .spec
+            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
+            .into();
+        let idempotency_key = inner.idempotency_key;
+
+        // Canonical digest for one-action binding and idempotency checking
+        let canonical_digest = {
+            let json = serde_json::to_string(&spec).unwrap_or_default();
+            session::hex_encode(&session::sha256_digest(json.as_bytes()))
+        };
+
+        // Transactional admission: checks quota, policy, one-action, and recovers idempotency
+        let (execution_id, recovered, session_id) = self.session_store.admit_operation(
+            &token,
+            "run.submit",
+            Some(&spec.project_id),
+            &idempotency_key,
+            &canonical_digest,
+            true,
+        )?;
+
+        // For a recovered execution, return the existing execution state
+        if recovered {
+            // Try to get existing execution state
+            let exec_state = self
+                .session_store
+                .durable()
+                .get_operation(&execution_id)
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            let required_step_ids = exec_state
+                .as_ref()
+                .map(|s| {
+                    s.events
+                        .iter()
+                        .filter(|e| e.kind == forge_flowd_protocol::EventKind::StateChange)
+                        .filter_map(|e| {
+                            let payload = &e.payload;
+                            payload
+                                .get("step_id")
+                                .and_then(|v| v.as_str())
+                                .map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            return Ok(TonicResponse::new(BeginExecutionResponse {
+                execution_id: Some(execution_id.into()),
+                preparation_operation_id: Some(execution_id.into()),
+                resolved_manifest_digest: canonical_digest,
+                required_step_ids,
+                error: None,
+            }));
+        }
+
+        // For a new execution, we need to:
+        // 1. Resolve the authority-owned manifest (project, source, workflow, commands, etc.)
+        // 2. Create preparation operation
+        // 3. Record the resolved manifest digest and required steps
+        let durable = self.session_store.durable_arc();
+        let session_store = self.session_store.clone();
+        let execution_id_clone = execution_id;
+        let session_id_clone = session_id;
+        let spec_clone = spec.clone();
+
+        // Spawn preparation as a separate operation
+        let _prep_op_id = OperationId::new();
+        let _ = durable.transition_operation_status(&execution_id_clone, OperationStatus::Running);
+        let _ = durable.append_event(
+            &execution_id_clone,
+            forge_flowd_protocol::EventKind::StateChange,
+            serde_json::json!({"state": "preparing"}),
+        );
+
+        // In a full implementation, this would:
+        // - Fetch the registered project identity and repository
+        // - Fetch the immutable source object (git object ID)
+        // - Resolve workflow, commands, defaults, allowed parameters from registered policy
+        // - Verify source object matches expected hash
+        // - Record resolved manifest digest
+        // - Create isolated workspace
+        // - Reserve execution slot
+        // For now, we simulate this with a simple transition
+
+        tokio::spawn(async move {
+            // Simulate preparation work
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+
+            let _ = durable.append_event(
+                &execution_id_clone,
+                forge_flowd_protocol::EventKind::StateChange,
+                serde_json::json!({"state": "prepared", "step_ids": spec_clone.commands.iter().enumerate().map(|(i, _)| format!("step-{}", i)).collect::<Vec<_>>()}),
+            );
+
+            let _ =
+                durable.transition_operation_status(&execution_id_clone, OperationStatus::Accepted);
+
+            // Release reserved concurrency capacity for preparation
+            session_store.release_capacity(&session_id_clone);
+        });
+
+        let required_step_ids: Vec<String> = spec
+            .commands
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("step-{}", i))
+            .collect();
+
+        Ok(TonicResponse::new(BeginExecutionResponse {
+            execution_id: Some(execution_id.into()),
+            preparation_operation_id: Some(execution_id.into()),
+            resolved_manifest_digest: canonical_digest,
+            required_step_ids,
+            error: None,
+        }))
+    }
+
+    async fn get_execution(
+        &self,
+        request: TonicRequest<GetExecutionRequest>,
+    ) -> Result<TonicResponse<GetExecutionResponse>, Status> {
+        let auth_ctx = self.authenticate(&request, "operation.read")?;
+
+        let inner = request.into_inner();
+        let execution_id: OperationId = inner
+            .execution_id
+            .ok_or_else(|| Status::invalid_argument("missing execution id"))?
+            .into();
+
+        let op_session_id = self
+            .session_store
+            .durable()
+            .get_operation_session_id(&execution_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("execution not found: {}", execution_id)))?;
+
+        self.session_store
+            .durable()
+            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
+
+        let op_state = self
+            .session_store
+            .durable()
+            .get_operation(&execution_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("execution not found: {}", execution_id)))?;
+
+        // Extract step states from events
+        let step_states = Vec::new();
+        let mut current_step_id = String::new();
+        let mut current_step_operation_id = OperationId::default();
+        let mut required_step_ids = Vec::new();
+        let mut resolved_manifest_digest = String::new();
+        let mut failure_reason = String::new();
+        let workspace_path = String::new();
+        let source_oid = String::new();
+        let workflow_digest = String::new();
+
+        for event in &op_state.events {
+            if event.kind == forge_flowd_protocol::EventKind::StateChange {
+                let payload = &event.payload;
+
+                if let Some(step_id) = payload.get("step_id").and_then(|v| v.as_str()) {
+                    required_step_ids.push(step_id.to_string());
+                }
+
+                if let Some(digest) = payload
+                    .get("resolved_manifest_digest")
+                    .and_then(|v| v.as_str())
+                {
+                    resolved_manifest_digest = digest.to_string();
+                }
+
+                if let Some(step_id) = payload.get("step_id").and_then(|v| v.as_str()) {
+                    current_step_id = step_id.to_string();
+                }
+
+                if let Some(op_id_str) = payload.get("operation_id").and_then(|v| v.as_str()) {
+                    if let Ok(op_id) = op_id_str.parse::<OperationId>() {
+                        current_step_operation_id = op_id;
+                    }
+                }
+
+                if let Some(reason) = payload.get("failure_reason").and_then(|v| v.as_str()) {
+                    failure_reason = reason.to_string();
+                }
+            }
+        }
+
+        let status_str = match op_state.status {
+            OperationStatus::Accepted => "accepted",
+            OperationStatus::Running => "running",
+            OperationStatus::Succeeded => "succeeded",
+            OperationStatus::Failed => "failed",
+            OperationStatus::Cancelling => "cancelling",
+            OperationStatus::Cancelled => "cancelled",
+            OperationStatus::Reconciling => "reconciling",
+            OperationStatus::Refused => "refused",
+            OperationStatus::Unknown => "unknown",
+        };
+
+        let exec_state = pb::ExecutionState {
+            execution_id: Some(execution_id.into()),
+            status: status_str.to_string(),
+            resolved_manifest_digest,
+            required_step_ids,
+            steps: step_states,
+            current_step_operation_id: Some(current_step_operation_id.into()),
+            current_step_id,
+            created_at: op_state.created_at,
+            started_at: op_state.started_at.unwrap_or(0),
+            finished_at: op_state.finished_at.unwrap_or(0),
+            failure_reason,
+            workspace_path,
+            source_oid,
+            workflow_digest,
+        };
+
+        Ok(TonicResponse::new(GetExecutionResponse {
+            state: Some(exec_state),
+            error: None,
+        }))
+    }
+
+    async fn cancel_execution(
+        &self,
+        request: TonicRequest<CancelExecutionRequest>,
+    ) -> Result<TonicResponse<CancelExecutionResponse>, Status> {
+        let auth_ctx = self.authenticate(&request, "operation.cancel")?;
+
+        let inner = request.into_inner();
+        let execution_id: OperationId = inner
+            .execution_id
+            .ok_or_else(|| Status::invalid_argument("missing execution id"))?
+            .into();
+
+        let op_session_id = self
+            .session_store
+            .durable()
+            .get_operation_session_id(&execution_id)
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("execution not found: {}", execution_id)))?;
+
+        self.session_store
+            .durable()
+            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
+
+        // Cancel execution transitions to Cancelled and invalidates for passing evidence
+        let cancel_result = self
+            .session_store
+            .durable()
+            .cancel_operation(&execution_id)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        // Also mark execution as invalidated for passing evidence
+        let _ = self.session_store.durable().append_event(
+            &execution_id,
+            forge_flowd_protocol::EventKind::StateChange,
+            serde_json::json!({"state": "cancelled", "invalidated_for_passing": true}),
+        );
+
+        Ok(TonicResponse::new(CancelExecutionResponse {
+            result: Some(cancel_result.into()),
+            error: None,
+        }))
+    }
+
     async fn create_child_session(
         &self,
         request: TonicRequest<CreateChildSessionRequest>,
@@ -1522,6 +1798,113 @@ impl From<pb::SessionInfo> for SessionInfo {
             absolute_not_after: s.absolute_not_after,
             revoked: s.revoked,
             one_action_binding: s.one_action_binding.map(|o| o.into()),
+        }
+    }
+}
+
+impl From<ExecutionState> for pb::ExecutionState {
+    fn from(s: ExecutionState) -> Self {
+        pb::ExecutionState {
+            execution_id: Some(s.execution_id.into()),
+            status: s.status,
+            resolved_manifest_digest: s.resolved_manifest_digest,
+            required_step_ids: s.required_step_ids,
+            steps: s.steps.into_iter().map(|step| step.into()).collect(),
+            current_step_operation_id: Some(s.current_step_operation_id.into()),
+            current_step_id: s.current_step_id,
+            created_at: s.created_at,
+            started_at: s.started_at,
+            finished_at: s.finished_at,
+            failure_reason: s.failure_reason,
+            workspace_path: s.workspace_path,
+            source_oid: s.source_oid,
+            workflow_digest: s.workflow_digest,
+        }
+    }
+}
+
+impl From<pb::ExecutionState> for ExecutionState {
+    fn from(s: pb::ExecutionState) -> Self {
+        ExecutionState {
+            execution_id: s.execution_id.map(|id| id.into()).unwrap_or_default(),
+            status: s.status,
+            resolved_manifest_digest: s.resolved_manifest_digest,
+            required_step_ids: s.required_step_ids,
+            steps: s.steps.into_iter().map(|step| step.into()).collect(),
+            current_step_operation_id: s
+                .current_step_operation_id
+                .map(|id| id.into())
+                .unwrap_or_default(),
+            current_step_id: s.current_step_id,
+            created_at: s.created_at,
+            started_at: s.started_at,
+            finished_at: s.finished_at,
+            failure_reason: s.failure_reason,
+            workspace_path: s.workspace_path,
+            source_oid: s.source_oid,
+            workflow_digest: s.workflow_digest,
+        }
+    }
+}
+
+impl From<StepState> for pb::StepState {
+    fn from(s: StepState) -> Self {
+        let status = match s.status {
+            OperationStatus::Accepted => pb::OperationStatus::Accepted as i32,
+            OperationStatus::Running => pb::OperationStatus::Running as i32,
+            OperationStatus::Succeeded => pb::OperationStatus::Succeeded as i32,
+            OperationStatus::Failed => pb::OperationStatus::Failed as i32,
+            OperationStatus::Cancelling => pb::OperationStatus::Cancelling as i32,
+            OperationStatus::Cancelled => pb::OperationStatus::Cancelled as i32,
+            OperationStatus::Reconciling => pb::OperationStatus::Reconciling as i32,
+            OperationStatus::Refused => pb::OperationStatus::Refused as i32,
+            OperationStatus::Unknown => pb::OperationStatus::Unspecified as i32,
+        };
+        pb::StepState {
+            step_id: s.step_id,
+            status,
+            operation_id: Some(s.operation_id.into()),
+            exit_code: s.exit_code.unwrap_or(-1),
+            started_at: s.started_at.unwrap_or(0),
+            finished_at: s.finished_at.unwrap_or(0),
+        }
+    }
+}
+
+impl From<pb::StepState> for StepState {
+    fn from(s: pb::StepState) -> Self {
+        let status = match pb::OperationStatus::try_from(s.status)
+            .unwrap_or(pb::OperationStatus::Unspecified)
+        {
+            pb::OperationStatus::Accepted => OperationStatus::Accepted,
+            pb::OperationStatus::Running => OperationStatus::Running,
+            pb::OperationStatus::Succeeded => OperationStatus::Succeeded,
+            pb::OperationStatus::Failed => OperationStatus::Failed,
+            pb::OperationStatus::Cancelling => OperationStatus::Cancelling,
+            pb::OperationStatus::Cancelled => OperationStatus::Cancelled,
+            pb::OperationStatus::Reconciling => OperationStatus::Reconciling,
+            pb::OperationStatus::Refused => OperationStatus::Refused,
+            _ => OperationStatus::Unknown,
+        };
+        StepState {
+            step_id: s.step_id,
+            status,
+            operation_id: s.operation_id.map(|id| id.into()).unwrap_or_default(),
+            exit_code: if s.exit_code >= 0 {
+                Some(s.exit_code)
+            } else {
+                None
+            },
+            started_at: if s.started_at > 0 {
+                Some(s.started_at)
+            } else {
+                None
+            },
+            finished_at: if s.finished_at > 0 {
+                Some(s.finished_at)
+            } else {
+                None
+            },
         }
     }
 }

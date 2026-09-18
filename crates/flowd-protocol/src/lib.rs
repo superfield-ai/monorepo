@@ -309,6 +309,36 @@ pub struct OperationState {
     pub finished_at: Option<u64>,
 }
 
+/// Step state within an execution attempt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepState {
+    pub step_id: String,
+    pub status: OperationStatus,
+    pub operation_id: OperationId,
+    pub exit_code: Option<i32>,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+}
+
+/// Execution attempt state returned by GetExecution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionState {
+    pub execution_id: OperationId,
+    pub status: String,
+    pub resolved_manifest_digest: String,
+    pub required_step_ids: Vec<String>,
+    pub steps: Vec<StepState>,
+    pub current_step_operation_id: OperationId,
+    pub current_step_id: String,
+    pub created_at: u64,
+    pub started_at: u64,
+    pub finished_at: u64,
+    pub failure_reason: String,
+    pub workspace_path: String,
+    pub source_oid: String,
+    pub workflow_digest: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationStatus {

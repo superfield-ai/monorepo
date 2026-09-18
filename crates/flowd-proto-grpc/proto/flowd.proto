@@ -168,6 +168,63 @@ message SubmitRunResponse {
   ProtocolError error = 2;
 }
 
+message BeginExecutionRequest {
+  ExecutionSpec spec = 1;
+  string idempotency_key = 2;
+}
+
+message BeginExecutionResponse {
+  OperationId execution_id = 1;
+  OperationId preparation_operation_id = 2;
+  string resolved_manifest_digest = 3;
+  repeated string required_step_ids = 4;
+  ProtocolError error = 5;
+}
+
+message GetExecutionRequest {
+  OperationId execution_id = 1;
+}
+
+message GetExecutionResponse {
+  ExecutionState state = 1;
+  ProtocolError error = 2;
+}
+
+message ExecutionState {
+  OperationId execution_id = 1;
+  string status = 2;
+  string resolved_manifest_digest = 3;
+  repeated string required_step_ids = 4;
+  repeated StepState steps = 5;
+  OperationId current_step_operation_id = 6;
+  string current_step_id = 7;
+  uint64 created_at = 8;
+  uint64 started_at = 9;
+  uint64 finished_at = 10;
+  string failure_reason = 11;
+  string workspace_path = 12;
+  string source_oid = 13;
+  string workflow_digest = 14;
+}
+
+message StepState {
+  string step_id = 1;
+  OperationStatus status = 2;
+  OperationId operation_id = 3;
+  int32 exit_code = 4;
+  uint64 started_at = 5;
+  uint64 finished_at = 6;
+}
+
+message CancelExecutionRequest {
+  OperationId execution_id = 1;
+}
+
+message CancelExecutionResponse {
+  CancelResult result = 1;
+  ProtocolError error = 2;
+}
+
 enum GateActionType {
   GATE_ACTION_UNSPECIFIED = 0;
   SET_CI = 1;
@@ -337,12 +394,15 @@ service FlowdAdmin {
 service Flowd {
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
   rpc PreviewRun(PreviewRunRequest) returns (PreviewRunResponse);
+  rpc BeginExecution(BeginExecutionRequest) returns (BeginExecutionResponse);
   rpc SubmitRun(SubmitRunRequest) returns (SubmitRunResponse);
+  rpc GetExecution(GetExecutionRequest) returns (GetExecutionResponse);
   rpc PerformGate(PerformGateRequest) returns (PerformGateResponse);
   rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
   rpc LookupRequest(LookupRequestRequest) returns (LookupRequestResponse);
   rpc WatchOperation(WatchOperationRequest) returns (stream WatchOperationResponse);
   rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
+  rpc CancelExecution(CancelExecutionRequest) returns (CancelExecutionResponse);
   rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);
   rpc CreateChildSession(CreateChildSessionRequest) returns (CreateChildSessionResponse);
   rpc RotateCredential(RotateCredentialRequest) returns (RotateCredentialResponse);

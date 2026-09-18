@@ -181,6 +181,96 @@ pub struct SubmitRunResponse {
     pub error: ::core::option::Option<ProtocolError>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeginExecutionRequest {
+    #[prost(message, optional, tag = "1")]
+    pub spec: ::core::option::Option<ExecutionSpec>,
+    #[prost(string, tag = "2")]
+    pub idempotency_key: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BeginExecutionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub execution_id: ::core::option::Option<OperationId>,
+    #[prost(message, optional, tag = "2")]
+    pub preparation_operation_id: ::core::option::Option<OperationId>,
+    #[prost(string, tag = "3")]
+    pub resolved_manifest_digest: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub required_step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "5")]
+    pub error: ::core::option::Option<ProtocolError>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetExecutionRequest {
+    #[prost(message, optional, tag = "1")]
+    pub execution_id: ::core::option::Option<OperationId>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetExecutionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub state: ::core::option::Option<ExecutionState>,
+    #[prost(message, optional, tag = "2")]
+    pub error: ::core::option::Option<ProtocolError>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExecutionState {
+    #[prost(message, optional, tag = "1")]
+    pub execution_id: ::core::option::Option<OperationId>,
+    #[prost(string, tag = "2")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub resolved_manifest_digest: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub required_step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "5")]
+    pub steps: ::prost::alloc::vec::Vec<StepState>,
+    #[prost(message, optional, tag = "6")]
+    pub current_step_operation_id: ::core::option::Option<OperationId>,
+    #[prost(string, tag = "7")]
+    pub current_step_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "8")]
+    pub created_at: u64,
+    #[prost(uint64, tag = "9")]
+    pub started_at: u64,
+    #[prost(uint64, tag = "10")]
+    pub finished_at: u64,
+    #[prost(string, tag = "11")]
+    pub failure_reason: ::prost::alloc::string::String,
+    #[prost(string, tag = "12")]
+    pub workspace_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "13")]
+    pub source_oid: ::prost::alloc::string::String,
+    #[prost(string, tag = "14")]
+    pub workflow_digest: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StepState {
+    #[prost(string, tag = "1")]
+    pub step_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "OperationStatus", tag = "2")]
+    pub status: i32,
+    #[prost(message, optional, tag = "3")]
+    pub operation_id: ::core::option::Option<OperationId>,
+    #[prost(int32, tag = "4")]
+    pub exit_code: i32,
+    #[prost(uint64, tag = "5")]
+    pub started_at: u64,
+    #[prost(uint64, tag = "6")]
+    pub finished_at: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelExecutionRequest {
+    #[prost(message, optional, tag = "1")]
+    pub execution_id: ::core::option::Option<OperationId>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelExecutionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub result: ::core::option::Option<CancelResult>,
+    #[prost(message, optional, tag = "2")]
+    pub error: ::core::option::Option<ProtocolError>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GateAction {
     #[prost(enumeration = "GateActionType", tag = "1")]
     pub r#type: i32,
