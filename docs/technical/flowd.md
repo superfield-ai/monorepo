@@ -1,5 +1,11 @@
 # flowd: sealed capability and secret resolution for step execution
 
+> **Superseded for behaviour.** The canonical specification of the flowd
+> daemon is [`daemon.md`](daemon.md); this document is the design rationale
+> for the module-shaped design that preceded the daemon and explains the
+> reasoning that survived the revision. See the [documentation
+> index](../README.md) for the full owner map.
+
 **Status: shipped, 2026-09-08.** All seven phased-migration features this
 document and `daemon.md` describe — `flowd-bound-scaffold`,
 `flowd-switch-run-executor`, `flowd-secrets`, `flowd-network-egress` (plus

@@ -1,5 +1,10 @@
 # The data store is the filesystem, not a database server
 
+> **Kept as rationale.** The decision it explains is made in
+> [`multimaster-forge.md`](multimaster-forge.md) §1 and the format-level
+> choices are decided in [`store-formats.md`](store-formats.md). See the
+> [documentation index](../README.md) for the full owner map.
+
 **Status:** rationale for a decision already taken. The choice itself is
 [`multimaster-forge.md`](multimaster-forge.md) §1, adopted 2026-08-22; this
 document records *why* it was taken, in terms that outlive the specific

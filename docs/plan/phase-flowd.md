@@ -1,5 +1,11 @@
 # Phase: flowd
 
+> **Superseded.** The current delivery roadmap is
+> [`phase2-ctl-plan.md`](../../phase2-ctl-plan.md) at the repository root;
+> this document is kept as the reading order and exit criteria for the flowd
+> phase it planned. See the [documentation index](../README.md) for the full
+> owner map.
+
 **Status: active engineering plan, 2026-09-03.** This is the reading order
 and the exit criteria for one phase of work. It decides nothing:
 [`daemon.md`](../technical/daemon.md) is the specification,
