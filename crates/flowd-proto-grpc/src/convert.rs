@@ -2,9 +2,8 @@
 
 use super::pb;
 use super::StoredOperation;
-use forge_flowd_protocol::AttemptStatus;
-use forge_flowd_protocol::AttemptStepStatus;
 use forge_flowd_protocol::AttemptRecord;
+use forge_flowd_protocol::AttemptStepStatus;
 use forge_flowd_protocol::{
     CacheMount, CancelResult, CancellationResult, ExecutionSpec, ExecutionState, GateAction,
     LeaseRenewal, OneActionBinding, OperationEvent, OperationId, OperationResult, OperationState,

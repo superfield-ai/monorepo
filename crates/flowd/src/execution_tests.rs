@@ -108,6 +108,7 @@ fn project(project_id: &str, repository: &str, steps: Vec<ManifestStep>) -> Regi
 struct ScriptStepRunner {
     fail_commands: Mutex<HashSet<String>>,
     canned: Mutex<Vec<(String, String)>>,
+    #[allow(clippy::type_complexity)]
     calls: Mutex<Vec<(String, Vec<(String, String)>, SandboxConfig)>>,
 }
 
@@ -271,7 +272,7 @@ fn begin_resolves_the_registered_project_and_verifies_the_source_object() {
             OperationId::new(),
         )
         .expect("begin");
-    assert_eq!(outcome.gate_eligible, true);
+    assert!(outcome.gate_eligible);
     assert_eq!(outcome.required_step_ids, vec!["build"]);
     assert!(outcome.manifest_digest.starts_with("sha256:"));
 
@@ -420,7 +421,8 @@ fn one_slot_and_one_workspace_cover_every_sequential_step() {
         .expect("first begin");
 
     // A second begin for the same project is RESOURCE_EXHAUSTED — one
-    // execution slot per project — and creates no pending work.
+    // execution slot per project — and creates no pending work: no attempt
+    // record, and the refused admission's operations are settled terminal.
     let err = h
         .engine
         .begin(
@@ -431,6 +433,11 @@ fn one_slot_and_one_workspace_cover_every_sequential_step() {
         .unwrap_err();
     assert!(matches!(err, ProtocolError::ResourceExhausted(_)), "{:?}", err);
     assert!(err.to_string().contains("one execution slot"), "{}", err);
+    assert_eq!(
+        h.engine.durable().list_attempts().unwrap().len(),
+        1,
+        "a refused begin must not create an attempt record"
+    );
 
     // Both steps run in the same workspace.
     let w1 = first.workspace.clone();
@@ -766,7 +773,7 @@ fn developer_mutable_workspace_runs_are_labeled_non_gating() {
 // --- policy adoption ---------------------------------------------------------
 
 fn repo_with_ci_workflow(root: &Path, name: &str, workflow_yaml: &str) -> (PathBuf, String) {
-    let (repo, oid) = init_repo(root, name);
+    let (repo, _oid) = init_repo(root, name);
     let config = format!(
         "ci:\n  workflow:\n{}\n",
         workflow_yaml
@@ -996,7 +1003,7 @@ fn begin_records_the_candidate_binding_in_the_manifest() {
 // --- confined builder -------------------------------------------------------
 
 fn repo_with_dockerfile(root: &Path, dockerfile: &str) -> (PathBuf, String) {
-    let (repo, oid) = init_repo(root, "ctl");
+    let (repo, _oid) = init_repo(root, "ctl");
     std::fs::create_dir_all(repo.join("ci")).unwrap();
     std::fs::write(repo.join("ci/Dockerfile"), dockerfile).unwrap();
     git(&repo, &["add", "ci/Dockerfile"]);

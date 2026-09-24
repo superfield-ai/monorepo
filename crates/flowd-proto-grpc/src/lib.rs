@@ -270,7 +270,10 @@ impl FlowdService {
     /// (`flowd-v2-execution-attempts-provenance`). Without one, the
     /// execution methods refuse outright: the service never invents an
     /// executor.
-    pub fn with_execution_backend(mut self, execution: Arc<dyn forge_flowd_protocol::ExecutionBackend>) -> Self {
+    pub fn with_execution_backend(
+        mut self,
+        execution: Arc<dyn forge_flowd_protocol::ExecutionBackend>,
+    ) -> Self {
         self.execution = Some(execution);
         self
     }
@@ -324,10 +327,12 @@ impl FlowdService {
         Ok(forge_flowd_protocol::jcs::digest(&canonical))
     }
 
-    fn execution_backend_required(&self) -> Result<&Arc<dyn forge_flowd_protocol::ExecutionBackend>, Status> {
-        self.execution.as_ref().ok_or_else(|| {
-            Status::unimplemented("execution backend not configured on this flowd")
-        })
+    fn execution_backend_required(
+        &self,
+    ) -> Result<&Arc<dyn forge_flowd_protocol::ExecutionBackend>, Status> {
+        self.execution
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("execution backend not configured on this flowd"))
     }
 
     pub fn session_store(&self) -> &SessionStore {
@@ -1209,14 +1214,16 @@ impl Flowd for FlowdService {
             _ => CancellationResult::TooLate,
         };
         Ok(TonicResponse::new(CancelExecutionResponse {
-            result: Some(CancelResult {
-                operation_id: execution_id,
-                result,
-            }.into()),
+            result: Some(
+                CancelResult {
+                    operation_id: execution_id,
+                    result,
+                }
+                .into(),
+            ),
             error: None,
         }))
     }
-
 
     async fn create_child_session(
         &self,

@@ -483,6 +483,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bytes",
+ "forge-core",
  "forge-flowd",
  "forge-flowd-proto-grpc",
  "forge-flowd-protocol",

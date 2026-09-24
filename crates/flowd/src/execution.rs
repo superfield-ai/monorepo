@@ -51,14 +51,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use forge_core::SandboxConfig;
+use forge_flowd_proto_grpc::DurableStore;
 use forge_flowd_protocol::{
     AttemptRecord, AttemptStatus, AttemptStep, AttemptStepStatus, BeginExecutionIntent,
     BeginExecutionOutcome, BuildProvenance, CandidateBinding, CandidateRequest, ExecutionBackend,
     ExecutionManifest, ExecutionSpec, ManifestStep, OperationId, ProtocolError, RegisteredProject,
     SecretReference, StepSubmissionOutcome, SubmitStepIntent,
 };
-use forge_flowd_proto_grpc::DurableStore;
-use forge_core::SandboxConfig;
 
 /// How one manifest step is executed. The production runner confines the
 /// step in the attempt's image; tests inject a local-process runner so the
@@ -164,10 +164,7 @@ pub fn validate_registered_projects(
             return Err("registered project with empty project_id".to_string());
         }
         if entry.repository.trim().is_empty() {
-            return Err(format!(
-                "project {}: empty repository",
-                entry.project_id
-            ));
+            return Err(format!("project {}: empty repository", entry.project_id));
         }
         if entry.gate_workflow.steps.is_empty() {
             return Err(format!(
@@ -246,14 +243,8 @@ pub fn validate_registered_projects(
             policy_version: entry.policy_version.clone(),
             allow_submodules: entry.allow_submodules,
         };
-        if projects
-            .insert(entry.project_id.clone(), project)
-            .is_some()
-        {
-            return Err(format!(
-                "duplicate registered project {}",
-                entry.project_id
-            ));
+        if projects.insert(entry.project_id.clone(), project).is_some() {
+            return Err(format!("duplicate registered project {}", entry.project_id));
         }
     }
     Ok(projects)
@@ -279,6 +270,11 @@ impl AttemptEngine {
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
         }
+    }
+
+    /// The durable store this engine journals through.
+    pub fn durable(&self) -> &Arc<DurableStore> {
+        &self.durable
     }
 
     /// Inject a step runner (tests). The default is [`ConfinedStepRunner`].
@@ -342,7 +338,9 @@ impl AttemptEngine {
                     continue;
                 }
             } else {
-                state.reservations.insert(record.project_id.clone(), record.execution_id);
+                state
+                    .reservations
+                    .insert(record.project_id.clone(), record.execution_id);
             }
             drop(state);
             if record.status != AttemptStatus::Reconciling {
@@ -366,7 +364,11 @@ impl AttemptEngine {
     /// Reserve the project's one execution slot. The reservation is
     /// in-memory; the durable record written later is what survives a
     /// restart (`reconcile`).
-    fn reserve_slot(&self, project_id: &str, execution_id: OperationId) -> Result<(), ProtocolError> {
+    fn reserve_slot(
+        &self,
+        project_id: &str,
+        execution_id: OperationId,
+    ) -> Result<(), ProtocolError> {
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = state.reservations.get(project_id) {
             return Err(ProtocolError::ResourceExhausted(format!(
@@ -374,7 +376,9 @@ impl AttemptEngine {
                 existing, project_id
             )));
         }
-        state.reservations.insert(project_id.to_string(), execution_id);
+        state
+            .reservations
+            .insert(project_id.to_string(), execution_id);
         Ok(())
     }
 
@@ -403,7 +407,11 @@ impl AttemptEngine {
     /// Transition the execution's operation record (the one the handler
     /// durably admitted) and write an event, so the operation journal and
     /// the attempt record tell the same story.
-    fn transition_operation(&self, execution_id: OperationId, status: forge_flowd_protocol::OperationStatus) {
+    fn transition_operation(
+        &self,
+        execution_id: OperationId,
+        status: forge_flowd_protocol::OperationStatus,
+    ) {
         let _ = self
             .durable
             .transition_operation_status(&execution_id, status);
@@ -436,7 +444,12 @@ impl AttemptEngine {
             })?;
             let result = forge_git::run_in(
                 "git",
-                &["clone", "--bare", &project.repository, clone.to_str().unwrap_or_default()],
+                &[
+                    "clone",
+                    "--bare",
+                    &project.repository,
+                    clone.to_str().unwrap_or_default(),
+                ],
                 None,
             );
             if !result.exit_ok {
@@ -486,7 +499,12 @@ impl AttemptEngine {
         }
         let result = forge_git::run_in(
             "git",
-            &["-C", clone.to_str().unwrap_or_default(), "rev-parse", "--show-object-format"],
+            &[
+                "-C",
+                clone.to_str().unwrap_or_default(),
+                "rev-parse",
+                "--show-object-format",
+            ],
             None,
         );
         if result.exit_ok {
@@ -515,7 +533,13 @@ impl AttemptEngine {
         let clone_str = clone.to_str().unwrap_or_default();
         let cat = forge_git::run_in(
             "git",
-            &["-C", clone_str, "cat-file", "-e", &format!("{}^{{commit}}", oid)],
+            &[
+                "-C",
+                clone_str,
+                "cat-file",
+                "-e",
+                &format!("{}^{{commit}}", oid),
+            ],
             None,
         );
         if !cat.exit_ok {
@@ -523,7 +547,13 @@ impl AttemptEngine {
             self.fetch_registered(project)?;
             let retry = forge_git::run_in(
                 "git",
-                &["-C", clone_str, "cat-file", "-e", &format!("{}^{{commit}}", oid)],
+                &[
+                    "-C",
+                    clone_str,
+                    "cat-file",
+                    "-e",
+                    &format!("{}^{{commit}}", oid),
+                ],
                 None,
             );
             if !retry.exit_ok {
@@ -677,7 +707,7 @@ impl AttemptEngine {
             let source = project
                 .secrets
                 .iter()
-                .find(|s| &s.name == &reference.name)
+                .find(|s| s.name == reference.name)
                 .ok_or_else(|| {
                     format!(
                         "secret reference {} is not registered for project {}",
@@ -685,11 +715,7 @@ impl AttemptEngine {
                     )
                 })?;
             let value = std::fs::read_to_string(&source.file).map_err(|e| {
-                format!(
-                    "cannot read secret source {}: {}",
-                    source.file.display(),
-                    e
-                )
+                format!("cannot read secret source {}: {}", source.file.display(), e)
             })?;
             env.push((reference.name.clone(), value.trim_end().to_string()));
         }
@@ -700,6 +726,7 @@ impl AttemptEngine {
     /// verified source (under an explicit adoption rule, and never
     /// removing a required check), then compare the caller's expectations
     /// against it.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_manifest(
         &self,
         project: &RegisteredProject,
@@ -728,7 +755,9 @@ impl AttemptEngine {
             environment: project
                 .secrets
                 .iter()
-                .map(|s| SecretReference { name: s.name.clone() })
+                .map(|s| SecretReference {
+                    name: s.name.clone(),
+                })
                 .collect(),
             mounts: project.mounts.clone(),
             network_rules: project.network_rules.clone(),
@@ -857,7 +886,11 @@ impl AttemptEngine {
                 request.destination_ref, project.protected_destination
             )));
         }
-        if !project.allowed_staging_refs.iter().any(|r| r == &request.staging_ref) {
+        if !project
+            .allowed_staging_refs
+            .iter()
+            .any(|r| r == &request.staging_ref)
+        {
             return Err(ProtocolError::PolicyDenied(format!(
                 "staging ref {} is not an allowed staging ref for project {}",
                 request.staging_ref, project.project_id
@@ -875,7 +908,13 @@ impl AttemptEngine {
         let clone_str = clone.to_str().unwrap_or_default();
         let fetch = forge_git::run_in(
             "git",
-            &["-C", clone_str, "fetch", &project.repository, &request.staging_ref],
+            &[
+                "-C",
+                clone_str,
+                "fetch",
+                &project.repository,
+                &request.staging_ref,
+            ],
             None,
         );
         if !fetch.exit_ok {
@@ -886,7 +925,13 @@ impl AttemptEngine {
         }
         let rev = forge_git::run_in(
             "git",
-            &["-C", clone_str, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            &[
+                "-C",
+                clone_str,
+                "rev-parse",
+                "--verify",
+                "FETCH_HEAD^{commit}",
+            ],
             None,
         );
         if !rev.exit_ok {
@@ -969,8 +1014,8 @@ impl AttemptEngine {
             );
             format!("sha256:{}", hex)
         };
-        let (base_image, platform, entrypoint) = parse_dockerfile(&recipe, &project.builder_platform)
-            .ok_or_else(|| {
+        let (base_image, platform, entrypoint) =
+            parse_dockerfile(&recipe, &project.builder_platform).ok_or_else(|| {
                 ProtocolError::ExecutionFailed(format!(
                     "builder provenance cannot be established: Dockerfile {} has no parseable \
                      FROM line",
@@ -992,7 +1037,9 @@ impl AttemptEngine {
             Path::new(workspace).join(&context_rel).display(),
             tag
         );
-        let run = self.step_runner.run(&command, Path::new(workspace), &sandbox, &[], &label)
+        let run = self
+            .step_runner
+            .run(&command, Path::new(workspace), &sandbox, &[], &label)
             .map_err(ProtocolError::ExecutionFailed)?;
         let digest_line = run
             .stdout
@@ -1028,13 +1075,22 @@ impl AttemptEngine {
         self.release_slot(&record.project_id, record.execution_id);
         match record.status {
             AttemptStatus::Succeeded => {
-                self.transition_operation(record.execution_id, forge_flowd_protocol::OperationStatus::Succeeded);
+                self.transition_operation(
+                    record.execution_id,
+                    forge_flowd_protocol::OperationStatus::Succeeded,
+                );
             }
             AttemptStatus::Cancelled => {
-                self.transition_operation(record.execution_id, forge_flowd_protocol::OperationStatus::Cancelled);
+                self.transition_operation(
+                    record.execution_id,
+                    forge_flowd_protocol::OperationStatus::Cancelled,
+                );
             }
             _ => {
-                self.transition_operation(record.execution_id, forge_flowd_protocol::OperationStatus::Failed);
+                self.transition_operation(
+                    record.execution_id,
+                    forge_flowd_protocol::OperationStatus::Failed,
+                );
             }
         }
         self.append_event(
@@ -1059,7 +1115,10 @@ fn manifest_network(network_rules: &[String]) -> String {
 /// digest alone cannot prove (§7.1: "A pinned resulting image digest alone
 /// does not prove that an approved recipe, context, base image, entrypoint,
 /// or test command produced the result").
-fn parse_dockerfile(recipe: &[u8], default_platform: &str) -> Option<(String, String, Vec<String>)> {
+fn parse_dockerfile(
+    recipe: &[u8],
+    default_platform: &str,
+) -> Option<(String, String, Vec<String>)> {
     let text = std::str::from_utf8(recipe).ok()?;
     let mut base_image = None;
     let mut platform = default_platform.to_string();
@@ -1192,7 +1251,10 @@ impl ExecutionBackend for AttemptEngine {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
                 self.release_slot(&project.project_id, execution_id);
-                self.transition_operation(execution_id, forge_flowd_protocol::OperationStatus::Failed);
+                self.transition_operation(
+                    execution_id,
+                    forge_flowd_protocol::OperationStatus::Failed,
+                );
                 self.transition_operation(
                     preparation_operation_id,
                     forge_flowd_protocol::OperationStatus::Failed,
@@ -1202,7 +1264,10 @@ impl ExecutionBackend for AttemptEngine {
         }
     }
 
-    fn submit_step(&self, intent: &SubmitStepIntent) -> Result<StepSubmissionOutcome, ProtocolError> {
+    fn submit_step(
+        &self,
+        intent: &SubmitStepIntent,
+    ) -> Result<StepSubmissionOutcome, ProtocolError> {
         let now = (self.clock)();
         let mut record = self.load(intent.execution_id)?;
         if record.session_id != intent.session_id {
@@ -1285,9 +1350,13 @@ impl ExecutionBackend for AttemptEngine {
             }
         };
         let label = format!("flowd.execution={}", record.execution_id);
-        let run = self
-            .step_runner
-            .run(&step.command, Path::new(&record.workspace), &sandbox, &env, &label);
+        let run = self.step_runner.run(
+            &step.command,
+            Path::new(&record.workspace),
+            &sandbox,
+            &env,
+            &label,
+        );
 
         let (step_status, failure_reason) = match &run {
             Ok(run) if run.exit_code == Some(0) => (AttemptStepStatus::Succeeded, None),
@@ -1296,7 +1365,9 @@ impl ExecutionBackend for AttemptEngine {
                 Some(format!(
                     "step {} failed (exit {}){}",
                     step.step_id,
-                    run.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".to_string()),
+                    run.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
                     run.failed_command
                         .as_ref()
                         .map(|c| format!(": command failed: {}", c))
@@ -1311,14 +1382,9 @@ impl ExecutionBackend for AttemptEngine {
 
         record.steps[next_index].status = step_status;
         record.steps[next_index].finished_at = Some(now);
-        record.steps[next_index].exit_code = run
-            .as_ref()
-            .ok()
-            .and_then(|r| r.exit_code);
-        record.steps[next_index].failed_command = run
-            .as_ref()
-            .ok()
-            .and_then(|r| r.failed_command.clone());
+        record.steps[next_index].exit_code = run.as_ref().ok().and_then(|r| r.exit_code);
+        record.steps[next_index].failed_command =
+            run.as_ref().ok().and_then(|r| r.failed_command.clone());
         if step_status == AttemptStepStatus::Succeeded && next_index + 1 == record.steps.len() {
             // Final required-step success starts finalization; only a
             // complete sequential attempt can pass.
@@ -1341,11 +1407,12 @@ impl ExecutionBackend for AttemptEngine {
 
         // Settle the step's own durable operation.
         if let Some(op) = intent.operation_id {
-            let op_status = if record.status.is_passing() || step_status == AttemptStepStatus::Succeeded {
-                forge_flowd_protocol::OperationStatus::Succeeded
-            } else {
-                forge_flowd_protocol::OperationStatus::Failed
-            };
+            let op_status =
+                if record.status.is_passing() || step_status == AttemptStepStatus::Succeeded {
+                    forge_flowd_protocol::OperationStatus::Succeeded
+                } else {
+                    forge_flowd_protocol::OperationStatus::Failed
+                };
             self.transition_operation(op, op_status);
         }
 
@@ -1385,7 +1452,8 @@ impl ExecutionBackend for AttemptEngine {
             return Ok(record.status);
         }
         record.status = AttemptStatus::Cancelled;
-        record.failure_reason = Some("cancelled by CancelExecution; invalidated for passing evidence".to_string());
+        record.failure_reason =
+            Some("cancelled by CancelExecution; invalidated for passing evidence".to_string());
         record.finished_at = Some(now);
         record.updated_at = now;
         for step in &mut record.steps {
@@ -1398,7 +1466,10 @@ impl ExecutionBackend for AttemptEngine {
         Ok(AttemptStatus::Cancelled)
     }
 
-    fn verify_candidate(&self, request: &CandidateRequest) -> Result<CandidateBinding, ProtocolError> {
+    fn verify_candidate(
+        &self,
+        request: &CandidateRequest,
+    ) -> Result<CandidateBinding, ProtocolError> {
         let project = self.project(&request.project_id)?;
         self.verify_candidate_inner(project, request)
     }
@@ -1454,13 +1525,9 @@ impl AttemptEngine {
         };
 
         // Confined builder for a dockerfile: image spec.
-        let build = if project.image.starts_with(forge_sandbox::DOCKERFILE_PREFIX) && gate_eligible {
-            Some(self.run_confined_builder(
-                project,
-                execution_id,
-                &workspace,
-                &project.image,
-            )?)
+        let build = if project.image.starts_with(forge_sandbox::DOCKERFILE_PREFIX) && gate_eligible
+        {
+            Some(self.run_confined_builder(project, execution_id, &workspace, &project.image)?)
         } else {
             None
         };

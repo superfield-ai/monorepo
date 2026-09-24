@@ -81,7 +81,9 @@ pub enum JcsError {
     DuplicateKey(String),
     #[error("invalid JSON: {0}")]
     InvalidJson(String),
-    #[error("integer {0} is outside the I-JSON range ±(2^53 − 1); encode larger counters as strings")]
+    #[error(
+        "integer {0} is outside the I-JSON range ±(2^53 − 1); encode larger counters as strings"
+    )]
     IntegerOutOfRange(String),
     #[error("number not representable in JSON: {0}")]
     Number(String),
@@ -371,9 +373,7 @@ fn format_number(n: &serde_json::Number) -> Result<String, JcsError> {
     if let Some(u) = n.as_u64() {
         return Ok(u.to_string());
     }
-    let f = n
-        .as_f64()
-        .ok_or_else(|| JcsError::Number(n.to_string()))?;
+    let f = n.as_f64().ok_or_else(|| JcsError::Number(n.to_string()))?;
     if f.is_nan() || f.is_infinite() {
         return Err(JcsError::Number(f.to_string()));
     }
@@ -418,9 +418,9 @@ fn decimal_digits(f: f64) -> (String, i64) {
         }
         None => {
             if let Some(p) = unsigned.find('.') {
-                if unsigned.ends_with(".0") {
+                if let Some(without_fraction) = unsigned.strip_suffix(".0") {
                     // An integral float ryu spelled with a fraction part.
-                    (unsigned[..unsigned.len() - 2].to_string(), 0)
+                    (without_fraction.to_string(), 0)
                 } else {
                     let digits: String = unsigned.chars().filter(|c| *c != '.').collect();
                     let k = -((unsigned.len() - p - 1) as i64);
@@ -539,7 +539,10 @@ mod tests {
     #[test]
     fn rfc8785_negative_zero_and_integral_floats_vector() {
         let input = r#"{"numbers": [-0.0, 0.0, 1.0, 2.0]}"#;
-        assert_eq!(canonicalize_text(input).unwrap(), r#"{"numbers":[0,0,1,2]}"#);
+        assert_eq!(
+            canonicalize_text(input).unwrap(),
+            r#"{"numbers":[0,0,1,2]}"#
+        );
     }
 
     /// RFC 8785 Appendix E — string subtypes are preserved verbatim: `"055"`
@@ -554,19 +557,23 @@ mod tests {
     }
 
     /// RFC 8785 Appendix B samples that the number formatter must reproduce:
-    /// smallest/largest doubles, and the exponent forms.
+    /// smallest/largest doubles, and the exponent forms. The
+    /// `333333333.33333329` literal is the RFC's own input: its precision
+    /// is the point of the vector (the parsed f64 must canonicalize to
+    /// `333333333.3333333`).
     #[test]
+    #[allow(clippy::excessive_precision)]
     fn rfc8785_appendix_b_number_samples() {
         assert_eq!(canon(json!(5e-324)), "5e-324");
         assert_eq!(canon(json!(-5e-324)), "-5e-324");
-        assert_eq!(
-            canon(json!(f64::MAX)),
-            "1.7976931348623157e+308"
-        );
+        assert_eq!(canon(json!(f64::MAX)), "1.7976931348623157e+308");
         assert_eq!(canon(json!(9.999999999999997e-7)), "9.999999999999997e-7");
         assert_eq!(canon(json!(0.000001)), "0.000001");
         assert_eq!(canon(json!(1e23)), "1e+23");
-        assert_eq!(canon(json!(1.0000000000000001e23)), "1.0000000000000001e+23");
+        assert_eq!(
+            canon(json!(1.0000000000000001e23)),
+            "1.0000000000000001e+23"
+        );
         assert_eq!(canon(json!(333333333.3333333)), "333333333.3333333");
         assert_eq!(canon(json!(333333333.33333329)), "333333333.3333333");
     }
@@ -590,10 +597,7 @@ mod tests {
     /// serialization).
     #[test]
     fn restricted_layer_bounds_integers_but_jcs_does_not() {
-        assert_eq!(
-            canon(json!(MAX_SAFE_INTEGER)),
-            "9007199254740991"
-        );
+        assert_eq!(canon(json!(MAX_SAFE_INTEGER)), "9007199254740991");
         assert_eq!(canon(json!(-MAX_SAFE_INTEGER)), "-9007199254740991");
 
         let big = json!({"n": 9007199254740992u64});
@@ -631,7 +635,12 @@ mod tests {
     #[test]
     fn string_escaping_follows_section_3_2_2_2() {
         assert_eq!(canon(json!("a\"b\\c/d")), r#""a\"b\\c/d""#);
-        assert_eq!(canon(json!("\u{0001}\u{0008}\u{0009}\u{000a}\u{000c}\u{000d}\u{001f}")), r#""\u0001\b\t\n\f\r\u001f""#);
+        assert_eq!(
+            canon(json!(
+                "\u{0001}\u{0008}\u{0009}\u{000a}\u{000c}\u{000d}\u{001f}"
+            )),
+            r#""\u0001\b\t\n\f\r\u001f""#
+        );
         assert_eq!(canon(json!("€$")), r#""€$""#);
     }
 

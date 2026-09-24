@@ -691,6 +691,7 @@ is-active flowd` is the health check.
 | §5.2, §7 in full, §10 gate changes in forgectl and workctl, `FORGECTL_CAPS=gate` retired | `flowd-gate-authority` |
 | §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
+| §7.1 authority-resolved execution and §8.1/§8.2 v2 execution attempts: `flowd-transports.md`'s `BeginExecution`/per-step `SubmitRun`/`GetExecution`/`CancelExecution` surface, authority-owned attempt records (one slot, one isolated shared workspace per complete sequential attempt), daemon-resolved manifests (registered `projects:` in policy.yaml), restricted RFC 8785 JCS intent/manifest digests, confined builders with recorded provenance, exact merge-candidate binding, non-gating developer workspaces, policy adoption that cannot remove required checks | `flowd-v2-execution-attempts-provenance` (see `crates/flowd/src/execution.rs`; cross-node receipts and protected ref pushes are a later feature) |
 
 ## 13. Open questions
 

@@ -640,8 +640,8 @@ impl ExecutionManifest {
     /// manifest (bounded integers, no secrets — environment carries only
     /// references). This is the bytes the manifest digest commits to.
     pub fn canonical_json(&self) -> Result<String, jcs::JcsError> {
-        let value = serde_json::to_value(self)
-            .map_err(|e| jcs::JcsError::Unsupported(e.to_string()))?;
+        let value =
+            serde_json::to_value(self).map_err(|e| jcs::JcsError::Unsupported(e.to_string()))?;
         jcs::canonicalize_restricted(&value)
     }
 
@@ -704,6 +704,7 @@ impl AttemptStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "preparing" => Some(Self::Preparing),
@@ -721,6 +722,7 @@ impl AttemptStatus {
 
     /// Whether a transition is legal in the attempt state machine. Terminal
     /// states accept no further transitions.
+    #[allow(clippy::match_like_matches_macro)]
     pub fn can_advance_to(&self, next: AttemptStatus) -> bool {
         use AttemptStatus::*;
         if self.is_terminal() {
@@ -802,10 +804,7 @@ pub enum AttemptStepStatus {
 
 impl AttemptStepStatus {
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded | Self::Failed | Self::Skipped
-        )
+        matches!(self, Self::Succeeded | Self::Failed | Self::Skipped)
     }
 }
 
@@ -845,13 +844,12 @@ impl AttemptRecord {
     /// Index of the next step the attempt accepts: the first step that is
     /// not terminal. Only exactly this step may be submitted next.
     pub fn next_step_index(&self) -> Option<usize> {
-        self.steps
-            .iter()
-            .position(|s| !s.status.is_terminal())
+        self.steps.iter().position(|s| !s.status.is_terminal())
     }
 
     pub fn next_step_id(&self) -> Option<&str> {
-        self.next_step_index().map(|i| self.steps[i].step_id.as_str())
+        self.next_step_index()
+            .map(|i| self.steps[i].step_id.as_str())
     }
 }
 
@@ -1025,7 +1023,10 @@ pub trait ExecutionBackend: Send + Sync {
     /// ([`ProtocolError::StalePrecondition`]); terminal failure, a missing
     /// required step, cancellation or abandonment prevents a passing
     /// result.
-    fn submit_step(&self, intent: &SubmitStepIntent) -> Result<StepSubmissionOutcome, ProtocolError>;
+    fn submit_step(
+        &self,
+        intent: &SubmitStepIntent,
+    ) -> Result<StepSubmissionOutcome, ProtocolError>;
 
     /// Read the authorized attempt state.
     fn get_attempt(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError>;
@@ -1036,7 +1037,10 @@ pub trait ExecutionBackend: Send + Sync {
 
     /// Verify the exact candidate object intended for the destination ref,
     /// fetched from the registered repository only (an allowed staging ref).
-    fn verify_candidate(&self, request: &CandidateRequest) -> Result<CandidateBinding, ProtocolError>;
+    fn verify_candidate(
+        &self,
+        request: &CandidateRequest,
+    ) -> Result<CandidateBinding, ProtocolError>;
 }
 
 /// Protocol errors.
@@ -1303,7 +1307,7 @@ mod tests {
     /// integers, and *no secrets* — environment carries only references.
     #[test]
     fn execution_manifest_canonical_json_commits_to_restricted_jcs() {
-        let mut manifest = ExecutionManifest {
+        let manifest = ExecutionManifest {
             project_id: "ctl".to_string(),
             repository: "/srv/git/ctl.git".to_string(),
             source_oid: "a".repeat(40),
@@ -1333,8 +1337,16 @@ mod tests {
         assert!(!canonical.contains("s3cr3t"), "{}", canonical);
         assert!(canonical.contains("registry-token"), "{}", canonical);
         assert!(canonical.contains("\"format\":1"), "{}", canonical);
-        assert!(canonical.contains("\"schema\":\"flowd.execution-manifest.v1\""), "{}", canonical);
-        assert!(canonical.contains("\"object_format\":\"sha1\""), "{}", canonical);
+        assert!(
+            canonical.contains("\"schema\":\"flowd.execution-manifest.v1\""),
+            "{}",
+            canonical
+        );
+        assert!(
+            canonical.contains("\"object_format\":\"sha1\""),
+            "{}",
+            canonical
+        );
         assert!(
             canonical.contains("\"defaults\":{\"lease_seconds\":600,\"max_attempt_duration_seconds\":14400,\"max_runtime_seconds\":3600}"),
             "{}",

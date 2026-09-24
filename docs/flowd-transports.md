@@ -568,6 +568,28 @@ Hash algorithm, schema version, and git object format are explicit. Sensitive
 environment values must not leak into public digest manifests; use protected
 secret references and authority-recorded versions.
 
+**Implementation status (`flowd-v2-execution-attempts-provenance`):** the
+versioned restricted JCS representation is implemented as
+`forge_flowd_protocol::jcs` and used for both the caller intent digest and the
+resolved execution-manifest digest. **Selection record** (the criterion's
+"selected library and version, with rationale and maintenance policy"):
+selected is the in-repo implementation `forge_flowd_protocol::jcs` version
+1 — rationale: the flowd authority's minimal pure-Rust dependency policy (see
+the 2026-09-14 checkpointing amendment in §8.2), with RFC 8785's own Appendix A
+vectors pinned verbatim as the conformance oracle and `ryu` (the reference
+number formatter the RFC itself names) doing the number half; maintenance
+policy: any change must keep the pinned vectors passing and bump
+`jcs::JCS_VERSION` if emitted bytes could change. The admission digest is that
+module's `sha256:` output — never a generic JSON serializer whose key ordering
+is unspecified. The authority-owned attempt engine implementing this section's
+slot/workspace/step semantics lives in `crates/flowd/src/execution.rs` with
+durable per-attempt records under the flowd durable store (`attempts/`),
+registered projects in policy.yaml's `projects:` section, and the
+`BeginExecution` / per-step `SubmitRun` / `GetExecution` / `CancelExecution`
+RPC surface of §8.1. Cross-node receipts (§7.2) and protected ref pushes
+(§7.3's push half) are the later `flowd-v2-peer-receipts-protected-push`
+feature; this feature prepares the evidence inputs those build on.
+
 Developer runs may use registered mutable workspaces for iteration, but those
 results must not satisfy a protected merge gate. Initial remote runs use git
 objects reachable from registered repositories, not a laptop's absolute path.
@@ -694,9 +716,26 @@ required capabilities on admission; a prior `GetServerInfo` is only discovery.
 These operation/execution read methods intentionally amend daemon.md's blanket
 “no query surface” restriction. They answer questions about operations flowd
 already owns, enabling recovery and bounded streaming. They do not expose the
-plan DAG, enumerate policy, or make flowd a forge status server. An operation ID
-is not an access credential; ownership and delegated project scope are checked
+plan DAG, enumerate policy, or make flowd a forge status server. An operation
+ID is not an access credential; ownership and delegated project scope are checked
 on every read, cancellation, and watch.
+
+**Implementation status (`flowd-v2-execution-attempts-provenance`):**
+`BeginExecution`, `SubmitRun` (per-step), `GetExecution` and
+`CancelExecution` are implemented as gRPC methods against the authority-owned
+attempt engine (`crates/flowd/src/execution.rs`). `BeginExecution` durably
+admits the source/preparation intent through the checkpointing store,
+reserves the project's one execution slot (or returns `RESOURCE_EXHAUSTED`
+without creating pending work), admits preparation as its own durable
+operation, and returns both IDs together with the resolved manifest digest
+and required step IDs. `SubmitRun` against an execution ID accepts exactly
+the next manifest step, executes it confined in the attempt's isolated
+shared workspace, and reports the step result plus the attempt's terminal
+state. A failed, cancelled or abandoned attempt cannot pass; a retry starts
+a fresh workspace and a complete attempt. `PreviewRun`, `PerformGate`,
+`RenewExecutionLease`, `WatchOperation`, `LookupRequest` and the
+enrollment/session surface remain as specified; receipt signing (§7.2) and
+protected ref updates (§7.3) are `flowd-v2-peer-receipts-protected-push`.
 
 ### 8.2 Persistence and replay
 
