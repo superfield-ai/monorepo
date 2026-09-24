@@ -323,6 +323,49 @@ fn no_binary_anywhere_still_gets_the_unchanged_fixed_refusal() {
     }
 }
 
+#[test]
+fn isolated_profile_never_auto_spawns() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let scratch = scratch_dir("isolated-never-spawns");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let binary = fixture_binary(&scratch);
+    let socket_path = scratch.join("flowd.sock");
+
+    let _env = EnvVarGuard::set(&[
+        ("FLOWD_BIN", Some(binary.to_str().unwrap())),
+        ("FLOWD_PROFILE", Some("isolated")),
+    ]);
+
+    ensure_flowd_reachable(&socket_path);
+    assert!(
+        !socket_path.exists(),
+        "isolated service profile must NEVER auto-spawn from client"
+    );
+}
+
+#[test]
+fn external_authority_endpoint_never_auto_spawns() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let scratch = scratch_dir("external-never-spawns");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let binary = fixture_binary(&scratch);
+    let socket_path = scratch.join("flowd.sock");
+
+    let _env = EnvVarGuard::set(&[
+        ("FLOWD_BIN", Some(binary.to_str().unwrap())),
+        (
+            "FLOWD_ENDPOINT",
+            Some("https://remote-authority.example.com:7443"),
+        ),
+    ]);
+
+    ensure_flowd_reachable(&socket_path);
+    assert!(
+        !socket_path.exists(),
+        "external authority endpoint must NEVER be auto-spawned locally"
+    );
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_61369d38() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

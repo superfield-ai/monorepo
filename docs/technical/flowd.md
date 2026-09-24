@@ -1169,3 +1169,31 @@ that is noted inline.
   `NetworkGrant`'s `allow` list is documentary, enforced once, statically,
   in the proxy's own config for the `proxy` address it names, not pushed or
   reconciled by `resolve_bound` at run time; see Open questions.
+
+## Revision: 2026-09-24 — v2 platform qualification and deployment boundaries
+
+Following the `flowd-v2-platform-qualification` milestone, flowd formalizes cross-platform
+client qualification and defines an honest deployment support matrix:
+
+1. **Client Portability vs Authority Qualification**:
+   Native `forgectl` and `workctl` client binaries build and run natively on Linux, macOS,
+   and Windows, connecting to a Linux execution authority over server-authenticated TLS/TCP.
+   Qualifying client binaries does not imply or claim native macOS or Windows daemon/authority support.
+2. **macOS Docker Desktop Ownership Boundary**:
+   Under Docker Desktop on macOS, the Docker daemon runs inside a VM owned and administered by
+   the desktop user. Because any desktop user process can inspect containers, execute commands,
+   or read bind-mounted secrets, local macOS daemon execution is bounded to Developer mode;
+   claims of an Isolated Local Authority on macOS remain unsupported.
+3. **Windows Local Authority Requirements**:
+   Native Windows flowd service management, Job Object process group tracking, and isolated
+   Windows container runtimes require independent OS adapters and evidence, remaining unsupported today.
+   WSL2 guest environments are classified strictly under Linux platform qualification, not native Windows.
+4. **Deliberate Loopback and Container Network Isolation**:
+   Loopback bindings enforce explicit IPv4 (`127.0.0.1`) and IPv6 (`::1`) handling and forbid wildcard
+   (`0.0.0.0`, `::`) bindings. Containerized steps receive explicitly reachable bridge endpoints and scoped
+   child credentials; controller credentials are never forwarded wholesale, and administrative enrollment
+   routes are absent from worker-facing surfaces.
+5. **Service Management vs Lazy-Start**:
+   Developer lazy-start is restricted to local loopback developer workflows. An isolated service starts
+   strictly through trusted service management (`systemd`) from installed immutable executables.
+   External authorities and caller-selected writable binaries from repository checkouts are never auto-spawned.

@@ -67,11 +67,70 @@ pub fn ensure_flowd_reachable(socket_path: &Path) {
         // unchanged in wording (lazy-spawn.md §3).
         return;
     };
+
+    let profile = std::env::var("FLOWD_PROFILE").ok();
+    let endpoint = std::env::var("FLOWD_ENDPOINT").ok();
+    if is_lazy_spawn_permitted(endpoint.as_deref(), profile.as_deref(), &binary).is_err() {
+        // Launcher policy refused auto-spawn (e.g. external authority, isolated service,
+        // or caller-selected writable binary in protected mode).
+        return;
+    }
+
     let config_path = resolve_flowd_config_path_from_env();
     if spawn_flowd_detached(&binary, &config_path).is_err() {
         return;
     }
     poll_until_reachable(socket_path, spawn_poll_timeout_from_env());
+}
+
+/// Check whether client-side lazy-spawn is permitted by policy.
+///
+/// Per docs/flowd-transports.md §9 and docs/technical/daemon.md:
+/// - Developer profile allows lazy startup for local loopback.
+/// - An isolated service starts ONLY through trusted service management (systemd, etc.)
+///   from installed executables; client lazy-spawn is refused.
+/// - External endpoints must never be auto-spawned locally.
+/// - Caller-selected writable binaries cannot be promoted into a protected authority.
+pub fn is_lazy_spawn_permitted(
+    endpoint_or_socket: Option<&str>,
+    profile: Option<&str>,
+    binary: &Path,
+) -> Result<(), forge_flowd_client::LauncherRefusal> {
+    let profile_enum = match profile {
+        Some("isolated") | Some("isolated_local") => {
+            forge_flowd_client::DeploymentProfile::IsolatedLocal
+        }
+        Some("external") | Some("external_authority") => {
+            forge_flowd_client::DeploymentProfile::ExternalAuthority
+        }
+        _ => forge_flowd_client::DeploymentProfile::Developer,
+    };
+
+    let endpoint_str = endpoint_or_socket.unwrap_or("https://127.0.0.1:7443");
+    let ep = forge_flowd_protocol::Endpoint {
+        address: endpoint_str.to_string(),
+        installation: "flowd".to_string(),
+        trust: String::new(),
+        session: String::new(),
+    };
+
+    let is_writable = is_writable_by_caller(binary);
+
+    forge_flowd_client::LauncherPolicy::can_lazy_spawn(&ep, profile_enum, binary, is_writable)
+}
+
+fn is_writable_by_caller(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return meta.permissions().mode() & 0o222 != 0;
+        }
+    }
+    !path
+        .metadata()
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(true)
 }
 
 fn is_reachable(socket_path: &Path) -> bool {
