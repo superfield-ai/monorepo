@@ -24,3 +24,6 @@ pub mod selfcheck;
 pub mod server;
 pub mod spawn;
 pub mod watchdog;
+
+pub use forge_flowd_proto_grpc as proto_grpc;
+pub use tonic;

@@ -202,29 +202,35 @@ fn main() -> ExitCode {
         }
     }
 
-    let listener = match server::bind(&config.socket) {
-        Ok(listener) => listener,
-        Err(server::BindError::LostRace) => {
-            // `flowd-lazy-spawn`, `docs/technical/lazy-spawn.md` §4: another
-            // flowd already won the bind() race for this socket path. This
-            // is not a failure — "make sure something is listening" is
-            // already true — so the loser exits cleanly.
-            eprintln!(
-                "flowd: another flowd is already listening on {} — exiting",
-                config.socket.display()
-            );
-            return ExitCode::SUCCESS;
-        }
-        Err(server::BindError::Io(e)) => {
-            eprintln!(
-                "flowd: refusing to start: could not bind {}: {e}",
-                config.socket.display()
-            );
-            return ExitCode::FAILURE;
+    let listener = if config.is_legacy_listener_disabled() {
+        eprintln!("flowd: legacy UID listener is disabled (isolated v2 mode)");
+        None
+    } else {
+        match server::bind(&config.socket) {
+            Ok(listener) => {
+                eprintln!("flowd: listening on {}", config.socket.display());
+                Some(listener)
+            }
+            Err(server::BindError::LostRace) => {
+                // `flowd-lazy-spawn`, `docs/technical/lazy-spawn.md` §4: another
+                // flowd already won the bind() race for this socket path. This
+                // is not a failure — "make sure something is listening" is
+                // already true — so the loser exits cleanly.
+                eprintln!(
+                    "flowd: another flowd is already listening on {} — exiting",
+                    config.socket.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(server::BindError::Io(e)) => {
+                eprintln!(
+                    "flowd: refusing to start: could not bind {}: {e}",
+                    config.socket.display()
+                );
+                return ExitCode::FAILURE;
+            }
         }
     };
-
-    eprintln!("flowd: listening on {}", config.socket.display());
 
     // `flowd-network-egress-self-provisioned`: the self-provisioned proxy
     // is started only here — after `server::bind` above has already
@@ -331,12 +337,32 @@ fn main() -> ExitCode {
                 server::NodeGrants::default()
             })
     };
+    let installation = config
+        .installation
+        .clone()
+        .unwrap_or_else(|| "installation-42".to_string());
+    let durable_dir = config
+        .durable_root
+        .clone()
+        .unwrap_or_else(|| config.run_root.join("durable"));
+    let durable = forge_flowd_proto_grpc::DurableStore::create_or_open(
+        &durable_dir,
+        &installation,
+        forge_flowd_proto_grpc::durable::types::DurableConfig::default(),
+    )
+    .ok()
+    .map(std::sync::Arc::new);
+    let shared_session_store = durable
+        .as_ref()
+        .map(|d| forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::clone(d)));
+
     // `flowd-gate-authority`, §5.2: "Both files are re-read from disk on
     // every request" — `policy.yaml` here, alongside `config.yaml`'s own
     // `push`/`repos_root` above, both fresh on every `gate` request, exactly
     // as `grants_for_request` above already does for the run_step grants.
     let gate_config_path = config_path.clone();
     let gate_policy_path = policy_path.clone();
+    let gate_session_store = shared_session_store.clone();
     let gate_context_for_request = move || {
         let policy = forge_flowd::config::load_policy_config(&gate_policy_path)
             .map(|p| p.gate)
@@ -344,19 +370,27 @@ fn main() -> ExitCode {
                 eprintln!("flowd: policy.yaml unreadable mid-run, treating as no policy: {e}");
                 Vec::new()
             });
-        let (push, repos_root) = load_flowd_config(&gate_config_path)
+        let loaded_cfg = load_flowd_config(&gate_config_path).ok();
+        let legacy_mode = loaded_cfg
+            .as_ref()
+            .map(|c| c.effective_legacy_listener_mode())
+            .unwrap_or(forge_flowd::config::LegacyListenerMode::LegacyUid);
+        let (raw_push, repos_root) = loaded_cfg
             .map(|c| (c.push, c.repos_root))
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "flowd: config.yaml unreadable mid-run, gate requests will see no push \
-                     config: {e}"
-                );
-                (None, forge_flowd::config::default_repos_root())
-            });
+            .unwrap_or_else(|| (None, forge_flowd::config::default_repos_root()));
+        // Retained v1 endpoint is explicit, bounded, visibly legacy and cannot share
+        // protected credentials or effects that exceed the v2 session path.
+        let push = if legacy_mode == forge_flowd::config::LegacyListenerMode::LegacyUid {
+            None
+        } else {
+            raw_push
+        };
         forge_flowd::gate::GateContext {
             policy,
             push,
             repos_root,
+            legacy_listener_mode: Some(legacy_mode),
+            session_store: gate_session_store.clone(),
             ..forge_flowd::gate::GateContext::default()
         }
     };
@@ -405,43 +439,34 @@ fn main() -> ExitCode {
             })
             .unwrap_or_else(|| "127.0.0.1:7443".parse().unwrap());
 
-        let installation = config
-            .installation
-            .clone()
-            .unwrap_or_else(|| "installation-42".to_string());
-        let durable_dir = config
-            .durable_root
-            .clone()
-            .unwrap_or_else(|| config.run_root.join("durable"));
-        let durable = match forge_flowd_proto_grpc::DurableStore::create_or_open(
-            &durable_dir,
-            &installation,
-            forge_flowd_proto_grpc::durable::types::DurableConfig::default(),
-        ) {
-            Ok(d) => std::sync::Arc::new(d),
-            Err(e) => {
-                eprintln!(
-                    "flowd: refusing to start: initialize durable store at {}: {e}",
-                    durable_dir.display()
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-
         let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).ok();
         let projects = policy_cfg
             .and_then(|p| forge_flowd::execution::validate_registered_projects(&p.projects).ok())
             .unwrap_or_default();
+        let engine_durable = durable.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(
+                forge_flowd_proto_grpc::DurableStore::new_in_memory(
+                    &installation,
+                    forge_flowd_proto_grpc::durable::types::DurableConfig::default(),
+                )
+                .expect("durable store"),
+            )
+        });
         let engine = std::sync::Arc::new(forge_flowd::execution::AttemptEngine::new(
             projects,
-            std::sync::Arc::clone(&durable),
+            std::sync::Arc::clone(&engine_durable),
             config.repos_root.clone(),
             config.run_root.clone(),
         ));
-        let flowd_svc =
-            forge_flowd_proto_grpc::FlowdService::new(&installation).with_execution_backend(engine);
-        let admin_svc =
-            forge_flowd_proto_grpc::FlowdAdminService::new(flowd_svc.session_store().clone());
+        let session_store_instance = shared_session_store
+            .clone()
+            .unwrap_or_else(|| forge_flowd_proto_grpc::SessionStore::new(&installation));
+        let flowd_svc = forge_flowd_proto_grpc::FlowdService::new_with_session_store(
+            &installation,
+            session_store_instance.clone(),
+        )
+        .with_execution_backend(engine);
+        let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance);
 
         eprintln!("flowd: v2 authority listening on {} (TLS)", addr);
         Some(std::thread::spawn(move || {
@@ -470,14 +495,23 @@ fn main() -> ExitCode {
         startup_elapsed.as_secs_f64()
     );
 
-    server::serve(
-        listener,
-        &socket_path,
-        idle_timeout,
-        &roots,
-        grants_for_request,
-        gate_context_for_request,
-    );
+    if let Some(listener) = listener {
+        server::serve(
+            listener,
+            &socket_path,
+            idle_timeout,
+            &roots,
+            grants_for_request,
+            gate_context_for_request,
+        );
+    } else if let Some(grpc_thread) = _grpc_thread {
+        eprintln!("flowd: running v2 authority with legacy listener disabled");
+        let _ = grpc_thread.join();
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("flowd: neither legacy listener nor v2 authority endpoint is active");
+        ExitCode::FAILURE
+    }
 }
 
 /// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other

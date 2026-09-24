@@ -251,6 +251,9 @@ pub mod wire {
         /// today's real-run behaviour unchanged.
         #[serde(default)]
         pub dry_run: bool,
+        /// Opaque session credential for session-routed legacy listener mode.
+        #[serde(default)]
+        pub session_token: Option<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +324,9 @@ pub mod wire {
         /// which command this is.
         pub repo: String,
         pub args: serde_json::Value,
+        /// Opaque session credential for session-routed legacy listener mode.
+        #[serde(default)]
+        pub session_token: Option<String>,
     }
 
     /// `docs/technical/daemon.md` §4's `gate` responses.
@@ -618,6 +624,7 @@ pub fn run_step(
         sha: args.sha.to_string(),
         workflow_hash: args.workflow_hash.to_string(),
         dry_run: false,
+        session_token: None,
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
@@ -728,6 +735,7 @@ pub fn dry_run(
         sha: String::new(),
         workflow_hash: String::new(),
         dry_run: true,
+        session_token: None,
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
@@ -811,6 +819,7 @@ pub fn gate(
         feature_id: args.feature_id.to_string(),
         repo: args.repo.display().to_string(),
         args: args.args,
+        session_token: None,
     };
     let payload = serde_json::to_vec(&wire_request)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;

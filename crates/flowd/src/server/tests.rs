@@ -189,6 +189,7 @@ fn base_request(
         sha: String::new(),
         workflow_hash: String::new(),
         dry_run: false,
+        session_token: None,
     }
 }
 
@@ -1745,6 +1746,7 @@ fn a_slow_run_does_not_block_a_second_request() {
         feature_id: String::new(),
         repo: "/tmp".to_string(),
         args: serde_json::json!({}),
+        session_token: None,
     };
     let payload = serde_json::to_vec(&gate_request).unwrap();
     wire::write_frame(&mut b, &payload).unwrap();

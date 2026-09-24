@@ -116,6 +116,7 @@ impl StepRunner for ConfinedStepRunner {
             sha: String::new(),
             workflow_hash: String::new(),
             dry_run: false,
+            session_token: None,
         };
         let result = crate::spawn::run_step_commands(&request, sandbox, workspace, label)?;
         Ok(StepRun {
