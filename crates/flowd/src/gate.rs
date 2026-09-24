@@ -28,6 +28,8 @@ pub struct GateContext {
         std::collections::HashMap<String, forge_flowd_protocol::RegisteredProject>,
     pub durable: Option<std::sync::Arc<forge_flowd_proto_grpc::DurableStore>>,
     pub policy_path: Option<PathBuf>,
+    pub legacy_listener_mode: Option<crate::config::LegacyListenerMode>,
+    pub session_store: Option<forge_flowd_proto_grpc::SessionStore>,
 }
 
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
@@ -436,6 +438,7 @@ mod tests {
             feature_id: "f1".to_string(),
             repo: "/tmp/repo".to_string(),
             args: serde_json::json!({}),
+            session_token: None,
         }
     }
 

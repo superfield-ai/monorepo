@@ -224,6 +224,27 @@ As a consequence:
   enrollment credentials run under a dedicated daemon user outside worker reach) or the
   **External authority** profile (where flowd runs on an independently administered remote host).
 
+### 3.3 Retirement of ambient UID authority and legacy listener modes
+
+Following v2 platform qualification, ambient OS UID authority is retired as a source of
+operational privileges. Every reachable v2 operation requires an opaque, scoped session credential
+authenticated against flowd's session store. OS identity (`SO_PEERCRED` on Linux, Windows SID, or PID)
+enriches audit logs and may restrict transport-level admission (e.g. filesystem socket permissions),
+but never manufactures session authority.
+
+The legacy Unix socket listener supports three explicit modes:
+1. **Disabled (`disabled`)**: The legacy Unix listener is not started or bound at all. The production daemon
+   serves only the v2 TLS authority. Required for isolated v2 deployments claiming full enforcement.
+2. **Session-Routed (`session_routed`)**: The legacy Unix listener accepts connections, but every operation
+   is routed through mandatory opaque session checks. Peers sharing a UID possess zero authority without
+   presenting a valid opaque credential.
+3. **Legacy UID (`legacy_uid`)**: Visibly legacy mode retained strictly for backward compatibility. Bounded
+   and explicit; no v2 enforcement claim can be made while a broader UID path remains. A legacy UID listener
+   cannot inherit or share the external authority's protected trunk-push credentials or execution receipt signing keys.
+
+Deployment documentation and manifests must explicitly name which mode applies; no v2 enforcement claim
+is valid while a broader UID path remains active.
+
 ## 4. Plausible communication designs
 
 ### 4.1 Native local IPC
@@ -320,8 +341,15 @@ place through shared schemas, explicit compatibility, streaming, and standard
 status/deadline machinery, not a throughput claim. HTTP with JSON remains a
 credible alternative if the prototype cannot meet the CLI/packaging budget;
 do not ship both public protocols. Unix sockets may
-remain for migration or a demonstrated local integration need. Do not require
-three native IPC implementations before shipping the portable client.
+remain for migration or a demonstrated local integration need, but connecting
+through one cannot manufacture authority unavailable through TCP or bypass
+mandatory session checks.
+
+No client or service downgrade exists: server-identity failure, invalid or expired
+credential, revoked session, unavailable endpoint, unsupported version, or unknown
+required security capability on v2 never retries a less restrictive v1 endpoint.
+Likewise, no automatic fallback from an unavailable external authority to a local
+developer daemon is permitted.
 
 ## 5. Proposed ownership and interfaces
 
@@ -1159,9 +1187,16 @@ or PR gate is introduced.
    against a Linux authority; then independently qualify local native services
    and runtime adapters. Test container/VM paths as deployment combinations.
 7. **Retire ambient UID authority.** A TLS-authenticated v2 failure never retries
-   against a less restrictive v1 endpoint. An isolated v2 deployment cannot keep
-   a legacy listener that grants broader rights by UID; disable it or route it
-   through the same mandatory session checks before claiming v2 enforcement.
+   against a less restrictive v1 endpoint. In an isolated v2 deployment, the legacy
+   UID-gated listener is disabled or routed through the same mandatory session checks.
+   The SO_PEERCRED policy path no longer grants authority in v2. Deployment documentation
+   names which mode applies and makes no v2 enforcement claim while a broader UID path remains.
+   No automatic fallback from an unavailable external authority to a local developer daemon exists.
+   UID, SID, and PID may enrich audit or restrict transport admission, but never manufacture
+   session authority. An OS-authenticated peer without a valid opaque credential is denied on all
+   v2 methods, including reads. In an isolated v2 deployment, the v2 authority is served by the
+   production daemon, the legacy listener is disabled, and legacy/developer endpoints cannot inherit
+   the external authority's protected signing or push credentials.
 
 The following are required behavioral tests, not claims that the chosen
 framework already provides them:

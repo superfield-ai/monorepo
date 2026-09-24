@@ -125,9 +125,23 @@ line naming the path and the required mode, exits 1, and `systemd` does not
 retry — a misconfigured flowd is an operator's problem to see, not to have
 papered over by restarts.
 
-Caller identity: `SO_PEERCRED` on every accepted connection yields `(uid,
-gid, pid)`. The uid is what policy is keyed on and what the audit log
-records. The pid is recorded only.
+Caller identity: In legacy v1 mode, `SO_PEERCRED` on accepted Unix connections
+yields `(uid, gid, pid)` to match `/etc/flowd/policy.yaml`.
+Following v2 platform qualification, ambient UID authority is retired: all v2 operations
+require an opaque scoped session credential checked against the flowd session store.
+OS identity (UID, GID/SID, PID) enriches audit logs and may restrict transport admission,
+but never manufactures session authority.
+
+Legacy listener modes:
+- `disabled`: The legacy Unix socket is not bound. Required for isolated v2 enforcement claims.
+- `session_routed`: The legacy Unix socket is bound, but routes all operations through mandatory
+  opaque session checks. Same-UID peers lack authority without valid credentials.
+- `legacy_uid`: Visibly legacy UID-gated path. Cannot make v2 enforcement claims, and cannot share
+  protected trunk-push credentials or receipt signing keys that belong to external authorities.
+
+Downgrade and fallback prohibition:
+v2 authenticated failures never retry against a legacy v1 endpoint, and unavailable external
+authorities never automatically fall back to local developer daemons.
 
 ## 4. Wire protocol
 

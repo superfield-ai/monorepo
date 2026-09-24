@@ -737,6 +737,52 @@ impl DeploymentVerifier {
             verified_checks: verified,
         })
     }
+
+    /// Verify that an isolated v2 deployment satisfies the retirement of ambient UID authority.
+    ///
+    /// Per acceptance criteria 2 & 6:
+    /// In an isolated v2 deployment the legacy UID-gated listener is disabled or routed through
+    /// the same mandatory session checks. Deployment documentation names which mode applies and
+    /// makes no v2 enforcement claim while a broader UID path remains.
+    pub fn verify_isolated_v2_listener(
+        profile: DeploymentProfile,
+        legacy_listener_mode: Option<&str>,
+    ) -> Result<(), String> {
+        let is_isolated = matches!(
+            profile,
+            DeploymentProfile::IsolatedLocal | DeploymentProfile::ExternalAuthority
+        );
+        if is_isolated {
+            match legacy_listener_mode {
+                Some("disabled") | Some("session_routed") => Ok(()),
+                Some("legacy_uid") => Err(
+                    "v2 enforcement claim rejected: legacy UID-gated listener cannot be active in an isolated deployment; must be disabled or session_routed".to_string(),
+                ),
+                None => Ok(()), // Defaults to disabled in isolated deployment
+                Some(other) => Err(format!("unknown legacy listener mode: {other}")),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Verify that legacy and developer endpoints cannot inherit external authority protected credentials.
+    ///
+    /// Per acceptance criteria 5 & test plan:
+    /// Legacy and developer endpoints cannot inherit the external authority's protected signing or push credentials.
+    pub fn verify_protected_credentials_not_inherited(
+        profile: DeploymentProfile,
+        is_legacy_endpoint: bool,
+        has_external_push_key: bool,
+        has_external_receipt_key: bool,
+    ) -> Result<(), String> {
+        if (profile == DeploymentProfile::Developer || is_legacy_endpoint)
+            && (has_external_push_key || has_external_receipt_key)
+        {
+            return Err("legacy and developer endpoints cannot inherit the external authority's protected signing or push credentials".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

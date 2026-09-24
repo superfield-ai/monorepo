@@ -22,8 +22,36 @@ use crate::capability::CapabilityGrant;
 use crate::network::NetworkGrant;
 use crate::policy::PolicyEntry;
 use crate::secrets::SecretGrant;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Mode for the legacy Unix socket listener.
+///
+/// Per `docs/flowd-transports.md` §3 and §10:
+/// - In an isolated v2 deployment, the legacy UID-gated listener is disabled or routed through
+///   mandatory session checks.
+/// - No v2 enforcement claim can be made while a broader UID path remains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyListenerMode {
+    /// The legacy listener is completely disabled. Required for isolated v2 enforcement claims.
+    Disabled,
+    /// The legacy listener accepts connections but requires mandatory session tokens.
+    SessionRouted,
+    /// Visibly legacy UID-gated mode. Explicitly bounded; cannot make v2 enforcement claims
+    /// or share protected signing/push credentials.
+    LegacyUid,
+}
+
+impl LegacyListenerMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LegacyListenerMode::Disabled => "disabled",
+            LegacyListenerMode::SessionRouted => "session_routed",
+            LegacyListenerMode::LegacyUid => "legacy_uid",
+        }
+    }
+}
 
 fn default_socket() -> PathBuf {
     PathBuf::from("/run/flowd/flowd.sock")
@@ -143,6 +171,44 @@ pub struct FlowdConfig {
     /// Root path for durable store objects.
     #[serde(default)]
     pub durable_root: Option<PathBuf>,
+    /// Legacy Unix socket listener mode (`disabled`, `session_routed`, `legacy_uid`).
+    #[serde(default)]
+    pub legacy_listener: Option<LegacyListenerMode>,
+    /// Deployment profile name (`developer`, `isolated_local`, `external_authority`).
+    #[serde(default)]
+    pub deployment_profile: Option<String>,
+}
+
+impl FlowdConfig {
+    /// Whether the legacy Unix listener is disabled.
+    pub fn is_legacy_listener_disabled(&self) -> bool {
+        match self.legacy_listener {
+            Some(LegacyListenerMode::Disabled) => true,
+            Some(_) => false,
+            None => self.is_isolated_deployment() && self.endpoint.is_some(),
+        }
+    }
+
+    /// Whether this configuration represents an isolated deployment.
+    pub fn is_isolated_deployment(&self) -> bool {
+        self.deployment_profile.as_deref().is_some_and(|p| {
+            p.eq_ignore_ascii_case("isolated_local")
+                || p.eq_ignore_ascii_case("isolated")
+                || p.eq_ignore_ascii_case("external_authority")
+                || p.eq_ignore_ascii_case("external")
+        })
+    }
+
+    /// Effective legacy listener mode.
+    pub fn effective_legacy_listener_mode(&self) -> LegacyListenerMode {
+        self.legacy_listener.unwrap_or_else(|| {
+            if self.is_isolated_deployment() && self.endpoint.is_some() {
+                LegacyListenerMode::Disabled
+            } else {
+                LegacyListenerMode::LegacyUid
+            }
+        })
+    }
 }
 
 /// `/etc/flowd/config.yaml`'s `push:` section (§5.1) — `merge-feature`'s
@@ -280,7 +346,35 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
         .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
     crate::secrets::validate_grants(&config.secret_grants)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    validate_flowd_config(&config, path)?;
     Ok(config)
+}
+
+/// Validate flowd configuration against deployment profile and security invariants.
+pub fn validate_flowd_config(config: &FlowdConfig, path: &Path) -> Result<(), String> {
+    if config.is_isolated_deployment()
+        && config.legacy_listener == Some(LegacyListenerMode::LegacyUid)
+    {
+        return Err(format!(
+            "{}: v2 enforcement claim rejected: legacy UID-gated listener cannot be enabled in an isolated deployment (must be disabled or session_routed)",
+            path.display()
+        ));
+    }
+    if config
+        .deployment_profile
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("developer"))
+    {
+        if let Some(push) = &config.push {
+            if push.remote.contains("external-authority") || push.remote.contains("upstream-auth") {
+                return Err(format!(
+                    "{}: developer endpoint cannot inherit external authority protected push credentials",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read and parse `path` as [`PolicyConfig`].

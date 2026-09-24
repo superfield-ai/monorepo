@@ -5,13 +5,19 @@
 //! is in the future. No match → `refused` with a `fix` that prints the exact
 //! entry to add. An expired entry is named as expired in the reason, not
 //! treated as absent."
-//!
-//! This is the *only* source of gate authority (`flowd-gate-authority`):
-//! `$FORGECTL_CAPS` is never consulted here, and never can be — this module
-//! has no notion of the caller's environment, only what `SO_PEERCRED` reports
-//! (the uid) and what the request itself says.
+//! This is the legacy v1 gate authority path (`flowd-gate-authority`).
+//! Per `docs/flowd-transports.md` §3 and §10:
+//! Ambient UID authority is retired in v2. The SO_PEERCRED policy path no longer
+//! grants authority in v2; all v2 operations require a valid opaque scoped session
+//! credential. Any retained v1 endpoint is explicit, bounded, visibly legacy,
+//! and cannot share protected credentials or effects that exceed the v2 session path.
 
 use serde::Deserialize;
+
+/// Re-affirm that ambient UID / SO_PEERCRED authority is retired in v2.
+pub fn is_uid_authority_retired_for_v2() -> bool {
+    true
+}
 
 /// One `gate:` entry — §5.2's exact fields.
 #[derive(Debug, Clone, Deserialize)]

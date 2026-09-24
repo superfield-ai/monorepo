@@ -183,6 +183,7 @@ fn a_connection_while_well_within_the_idle_window_is_served_not_refused() {
         sha: String::new(),
         workflow_hash: String::new(),
         dry_run: false,
+        session_token: None,
     };
     let payload = serde_json::to_vec(&request).unwrap();
     wire::write_frame(&mut stream, &payload).unwrap();

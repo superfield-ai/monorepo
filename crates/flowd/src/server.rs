@@ -328,7 +328,29 @@ fn handle_connection(
         }),
         Ok(env) if env.kind == "run_step" => {
             match serde_json::from_slice::<RunStepRequest>(&frame) {
-                Ok(request) => encode(&resolve_run_step(request, grants, roots, uid)),
+                Ok(request) => {
+                    if gate_ctx.legacy_listener_mode
+                        == Some(crate::config::LegacyListenerMode::SessionRouted)
+                    {
+                        let token = request.session_token.as_deref().unwrap_or("");
+                        let authorized = match &gate_ctx.session_store {
+                            Some(store) => store
+                                .authenticate_and_authorize(token, "run.submit", None)
+                                .is_ok(),
+                            None => false,
+                        };
+                        if !authorized {
+                            encode(&RunStepResponse::Refused {
+                                reason: "refused: missing or invalid session token: legacy listener is operating in session_routed mode; UID alone provides no authority".to_string(),
+                                fix: None,
+                            })
+                        } else {
+                            encode(&resolve_run_step(request, grants, roots, uid))
+                        }
+                    } else {
+                        encode(&resolve_run_step(request, grants, roots, uid))
+                    }
+                }
                 Err(e) => encode(&RunStepResponse::Error {
                     error_kind: "protocol".to_string(),
                     message: format!("malformed run_step request: {e}"),
@@ -337,15 +359,43 @@ fn handle_connection(
         }
         Ok(env) if env.kind == "gate" => match serde_json::from_slice::<GateRequest>(&frame) {
             Ok(request) => {
-                let now = crate::ledger::now_ts().parse::<u64>().unwrap_or(0);
-                encode(&crate::gate::resolve_gate(
-                    request,
-                    gate_ctx,
-                    &roots.log_root,
-                    uid,
-                    pid,
-                    now,
-                ))
+                if gate_ctx.legacy_listener_mode
+                    == Some(crate::config::LegacyListenerMode::SessionRouted)
+                {
+                    let token = request.session_token.as_deref().unwrap_or("");
+                    let authorized = match &gate_ctx.session_store {
+                        Some(store) => store
+                            .authenticate_and_authorize(token, "gate.perform", None)
+                            .is_ok(),
+                        None => false,
+                    };
+                    if !authorized {
+                        encode(&forge_core::bound::wire::GateResponse::Refused {
+                            reason: "refused: missing or invalid session token: legacy listener is operating in session_routed mode; UID alone provides no authority".to_string(),
+                            fix: None,
+                        })
+                    } else {
+                        let now = crate::ledger::now_ts().parse::<u64>().unwrap_or(0);
+                        encode(&crate::gate::resolve_gate(
+                            request,
+                            gate_ctx,
+                            &roots.log_root,
+                            uid,
+                            pid,
+                            now,
+                        ))
+                    }
+                } else {
+                    let now = crate::ledger::now_ts().parse::<u64>().unwrap_or(0);
+                    encode(&crate::gate::resolve_gate(
+                        request,
+                        gate_ctx,
+                        &roots.log_root,
+                        uid,
+                        pid,
+                        now,
+                    ))
+                }
             }
             Err(e) => encode(&RunStepResponse::Error {
                 error_kind: "protocol".to_string(),

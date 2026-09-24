@@ -17,6 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::ClientConfig as RustlsClientConfig;
 use tokio_rustls::rustls::RootCertStore;
 
+pub mod downgrade;
+pub use downgrade::{DowngradeDecision, DowngradeMatrix, DowngradeScenario, FallbackPolicy};
+
 pub mod qualification;
 pub use qualification::{
     ContainerBridgeProvisioner, DeploymentChecks, DeploymentProfile, DeploymentReport,
