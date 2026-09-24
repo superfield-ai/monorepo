@@ -149,6 +149,14 @@ paths accessible to all processes under that UID.
   under the **Isolated local** profile (dedicated `flowd` user with filesystem/IPC controls)
   or the **External authority** profile (independently administered remote host).
 
+### Production conformance audit (`flowd-v2-decisions-recorded`)
+
+The v2 production conformance audit and finalized architectural decisions
+(single gRPC carrier over server TLS, pure-Rust in-repo capability authority,
+Kubelet-style atomic checkpointing, JCS RFC 8785 canonicalization, Ed25519
+receipt signing, numeric budgets, and platform qualification matrix) are
+recorded in [`docs/flowd-transports.md` §11](../flowd-transports.md#11-production-conformance-audit--recorded-decisions).
+
 ### Phased implementation plan
 
 ### What moves in the phased migration

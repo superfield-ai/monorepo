@@ -583,6 +583,11 @@ Implemented under `flowd-v2-peer-receipts-protected-push` (completing `flowd-tra
      - Moved trunk → `PushStatus::Conflict` (requires candidate rebuild and retest).
      - Inconclusive / network unreachable → `PushStatus::Unknown`, permanently recorded without automatic key reuse.
 
+### 7.5 Production conformance audit & decisions recorded (`flowd-v2-decisions-recorded`)
+
+The definitive v2 production conformance audit is recorded in [`flowd-transports.md` §11](../flowd-transports.md#11-production-conformance-audit--recorded-decisions).
+All architectural, operational, and security decisions — single gRPC carrier over server TLS, pure-Rust in-repo capability authority, Kubelet-style atomic file-per-object checkpointing, JCS RFC 8785 canonicalization, Ed25519 receipt signing with `ring`, numeric budgets, rotation runbooks, and tested platform matrix across Linux/macOS/Windows — are verified with passing behavioral test suites (`tests/flowd_v2_conformance.rs`). Ambient OS UID authority is retired; all v2 operations require opaque session credentials.
+
 ## 8. Failure modes
 
 | Situation | Behaviour |
@@ -757,6 +762,8 @@ is-active flowd` is the health check.
 | §7.4, `flowd-transports.md` §7.2, §7.3, §7.4: dedicated Ed25519 receipt key distinct from TLS/SSH/node keys, canonical JCS receipt with NUL domain separator, public manifest attachment without secrets, gate verification allowlist & single-attempt requirement, protected ref CAS push with ancestry rules (`fast_forward_or_merge`, `fast_forward_only`, `exact_parent`), pre-push durable persistence & live policy recheck, lost push reconciliation via `git ls-remote` (conflict on moved trunk, inconclusive unknown without key reuse), credential isolation, and disaster recovery runbook | `flowd-v2-peer-receipts-protected-push` |
 | §4, `flowd-transports.md` §6, §10: migrate forge-ci and forgectl to v2 client over gRPC/TLS, automatic LookupRequest recovery on timeout, sequential attempt slot and step execution, gate exit codes without false "flowd is not running" | `flowd-v2-client-migration` |
 | §3.1, §9, `flowd-transports.md` §9: qualify portable v2 client on Linux, macOS and Windows against Linux authority; deliberate IPv4/IPv6 loopback and container bridge provisioning; launcher policy forbidding auto-spawn of external authorities or writable binaries; honest support matrix; macOS Docker Desktop boundary reduction to developer mode; WSL classified as Linux support | `flowd-v2-platform-qualification` |
+| §3.3, `flowd-transports.md` §3.3 & §10: retire ambient OS UID authority; enforce opaque session credentials for all v2 operations; legacy listener modes (`disabled`, `session_routed`, `legacy_uid`); downgrade and fallback prohibition across all failure scenarios; isolated credential protection | `flowd-v2-retire-uid-authority` |
+| §7.5, `flowd-transports.md` §11: final v2 production conformance audit; record single carrier, library versions, rationale, maintenance policies, budgets, rotation runbooks, test vectors, platform matrix, and durable store risk analysis amendment | `flowd-v2-decisions-recorded` |
 
 ## 13. Open questions
 
