@@ -19,11 +19,15 @@ use std::path::{Path, PathBuf};
 /// The `gate`-specific context re-read fresh on every request (§5.2:
 /// "Both files are re-read from disk on every request"), alongside
 /// `server::NodeGrants`'s own re-read of `config.yaml`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct GateContext {
     pub policy: Vec<PolicyEntry>,
     pub push: Option<PushConfig>,
     pub repos_root: PathBuf,
+    pub registered_projects:
+        std::collections::HashMap<String, forge_flowd_protocol::RegisteredProject>,
+    pub durable: Option<std::sync::Arc<forge_flowd_proto_grpc::DurableStore>>,
+    pub policy_path: Option<PathBuf>,
 }
 
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
@@ -184,6 +188,78 @@ fn resolve_merge_feature(
             message: reason,
         };
     };
+    let reg_project = ctx.registered_projects.get(&request.project);
+
+    // If registered project has trusted executors, verify execution receipt! (§7.2, §7.3)
+    let mut receipt_digest = None;
+    if let Some(rp) = reg_project {
+        if !rp.trusted_executors.is_empty() {
+            let mut found_receipt: Option<forge_flowd_protocol::ExecutionReceipt> = None;
+
+            if let Some(val) = request.args.get("receipt_json").and_then(|v| v.as_str()) {
+                if let Ok(r) = serde_json::from_str(val) {
+                    found_receipt = Some(r);
+                }
+            } else if let Some(val) = request.args.get("receipt") {
+                if let Ok(r) = serde_json::from_value(val.clone()) {
+                    found_receipt = Some(r);
+                }
+            }
+
+            if found_receipt.is_none() {
+                if let Some(durable) = &ctx.durable {
+                    if let Ok(attempts) = durable.list_attempts() {
+                        for att in attempts {
+                            if att.project_id == request.project
+                                && att.manifest.source_oid == head_sha
+                                && att.status == forge_flowd_protocol::AttemptStatus::Succeeded
+                                && att.receipt.is_some()
+                            {
+                                found_receipt = att.receipt;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(receipt) = found_receipt else {
+                let reason = format!(
+                    "project {} requires a verified execution receipt from a trusted executor; none found for {head_sha}",
+                    request.project
+                );
+                audit(
+                    log_root,
+                    uid,
+                    pid,
+                    request,
+                    "refused",
+                    &reason,
+                    Some(policy_entry),
+                );
+                return GateResponse::Refused { reason, fix: None };
+            };
+
+            if let Err(e) = crate::receipt::verify_receipt(&receipt, rp, head_sha, "sha1", _now) {
+                let reason = format!("execution receipt verification failed: {e}");
+                audit(
+                    log_root,
+                    uid,
+                    pid,
+                    request,
+                    "refused",
+                    &reason,
+                    Some(policy_entry),
+                );
+                return GateResponse::Refused { reason, fix: None };
+            }
+
+            receipt_digest = receipt
+                .canonical_payload_json()
+                .ok()
+                .map(|c| forge_flowd_protocol::jcs::digest(&c));
+        }
+    }
 
     let outcome = crate::merge::perform(crate::merge::MergeArgs {
         project: &request.project,
@@ -194,6 +270,28 @@ fn resolve_merge_feature(
         expected_trunk_sha,
         repos_root: &ctx.repos_root,
         push,
+        session_id: request
+            .args
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        receipt_digest,
+        ancestry_rule: reg_project.and_then(|p| p.ancestry_rule),
+        protected_destination: reg_project.map(|p| p.protected_destination.as_str()),
+        durable: ctx.durable.as_deref(),
+        policy_check: {
+            let policy = ctx.policy.clone();
+            let req_project = request.project.clone();
+            let req_command = request.command.clone();
+            let req_feature = request.feature_id.clone();
+            Some(std::sync::Arc::new(move || {
+                match match_policy(&policy, uid, &req_project, &req_command, &req_feature, _now) {
+                    PolicyOutcome::Allowed(_) => Ok(()),
+                    PolicyOutcome::Refused(r) => Err(r.reason),
+                }
+            }))
+        },
+        now: Some(_now),
     });
 
     match outcome {
@@ -351,6 +449,22 @@ mod tests {
         }
     }
 
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     #[test]
     fn no_policy_at_all_refuses_every_gate_command() {
         let log_root = scratch_dir("no-policy");
@@ -414,6 +528,7 @@ mod tests {
             policy: vec![entry(1000, &["merge-feature"])],
             push: None,
             repos_root: log_root.join("repos"),
+            ..GateContext::default()
         };
         let mut req = base_request("merge-feature");
         req.args = serde_json::json!({ "no_push": true });
@@ -476,6 +591,7 @@ mod tests {
             policy: vec![entry(1000, &["merge-feature"])],
             push: None,
             repos_root: log_root.join("repos"),
+            ..GateContext::default()
         };
         let mut req = base_request("merge-feature");
         req.args = serde_json::json!({
@@ -577,6 +693,7 @@ mod tests {
                 git_identity: "flowd <flowd@test-node>".to_string(),
             }),
             repos_root,
+            ..GateContext::default()
         };
         let mut req = base_request("merge-feature");
         req.project = "ctl".to_string();
@@ -658,5 +775,370 @@ mod tests {
             other => panic!("expected Refused (ledger), got {other:?}"),
         }
         std::fs::remove_dir_all(&log_root).ok();
+    }
+
+    #[test]
+    fn merge_feature_for_project_requiring_receipt_refuses_when_no_receipt_found() {
+        let log_root = scratch_dir("gate-no-receipt");
+        let repos_root = scratch_dir("gate-no-receipt-repos");
+        let bare = scratch_dir("gate-no-receipt-bare");
+        let caller_repo = scratch_dir("gate-no-receipt-caller");
+
+        std::process::Command::new("git")
+            .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+            .output()
+            .unwrap();
+        sh(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        sh(&caller_repo, &["init", "-q", "-b", "main"]);
+        sh(&caller_repo, &["config", "user.email", "c@example.com"]);
+        sh(&caller_repo, &["config", "user.name", "c"]);
+        std::fs::write(caller_repo.join("README.md"), "hi\n").unwrap();
+        sh(&caller_repo, &["add", "README.md"]);
+        sh(&caller_repo, &["commit", "-q", "-m", "initial"]);
+        sh(
+            &caller_repo,
+            &["remote", "add", "arbiter", bare.to_str().unwrap()],
+        );
+        sh(&caller_repo, &["push", "-q", "arbiter", "main"]);
+        let trunk_sha = sh(&caller_repo, &["rev-parse", "main"]);
+        sh(&caller_repo, &["switch", "-q", "-c", "feature/f1"]);
+        std::fs::write(caller_repo.join("a.txt"), "work\n").unwrap();
+        sh(&caller_repo, &["add", "a.txt"]);
+        sh(&caller_repo, &["commit", "-q", "-m", "work"]);
+        let head_sha = sh(&caller_repo, &["rev-parse", "feature/f1"]);
+        sh(&caller_repo, &["switch", "-q", "main"]);
+
+        crate::ledger::append(
+            &log_root,
+            &crate::ledger::RunLedgerLine {
+                ts: crate::ledger::now_ts(),
+                run_id: "run-1".to_string(),
+                uid: 1000,
+                project: "ctl".to_string(),
+                sha: head_sha.clone(),
+                workflow_hash: "hash1".to_string(),
+                step_id: "ci".to_string(),
+                exit_code: Some(0),
+                duration_ms: 1,
+                secrets: vec![],
+                network: false,
+            },
+        )
+        .unwrap();
+
+        let key = crate::receipt::ReceiptKey::generate("exec-key-1", "node-1").unwrap();
+        let mut reg_projects = std::collections::HashMap::new();
+        reg_projects.insert(
+            "ctl".to_string(),
+            forge_flowd_protocol::RegisteredProject {
+                project_id: "ctl".to_string(),
+                repository: caller_repo.display().to_string(),
+                protected_destination: "refs/heads/main".to_string(),
+                allowed_staging_refs: vec!["refs/staging/*".to_string()],
+                gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
+                    name: "ci".to_string(),
+                    steps: vec![forge_flowd_protocol::ManifestStep {
+                        id: "ci".to_string(),
+                        command: "cargo test".to_string(),
+                        timeout_seconds: Some(600),
+                    }],
+                },
+                policy_adoption: None,
+                execution_profile: "ci-unprivileged".to_string(),
+                image: "rust:1.80".to_string(),
+                builder_image: "docker:cli".to_string(),
+                builder_platform: "linux/amd64".to_string(),
+                secrets: Vec::new(),
+                mounts: Vec::new(),
+                network_rules: Vec::new(),
+                allowed_parameters: Vec::new(),
+                defaults: forge_flowd_protocol::ManifestDefaults {
+                    max_runtime_seconds: 3600,
+                    lease_seconds: 600,
+                    max_attempt_duration_seconds: 14400,
+                },
+                runtime_limits: forge_flowd_protocol::ResourceLimits::default(),
+                policy_version: "v1".to_string(),
+                allow_submodules: false,
+                trusted_executors: vec![forge_flowd_protocol::TrustedExecutor {
+                    key_id: "exec-key-1".to_string(),
+                    public_key: key.public_key_hex(),
+                    allowed_profiles: vec!["ci-unprivileged".to_string()],
+                }],
+                revoked_keys: Vec::new(),
+                receipt_freshness_seconds: Some(86400),
+                ancestry_rule: Some(forge_flowd_protocol::AncestryRule::FastForwardOrMerge),
+            },
+        );
+
+        let ctx = GateContext {
+            policy: vec![entry(1000, &["merge-feature"])],
+            push: Some(PushConfig {
+                remote: "arbiter".to_string(),
+                key: PathBuf::from("/nonexistent/unused"),
+                git_identity: "flowd <flowd@test-node>".to_string(),
+            }),
+            repos_root: repos_root.clone(),
+            registered_projects: reg_projects,
+            ..GateContext::default()
+        };
+
+        let mut req = base_request("merge-feature");
+        req.project = "ctl".to_string();
+        req.feature_id = "f1".to_string();
+        req.repo = caller_repo.display().to_string();
+        req.args = serde_json::json!({
+            "head_sha": head_sha,
+            "branch": "feature/f1",
+            "workflow_hash": "hash1",
+            "expected_trunk_sha": trunk_sha,
+            "trunk": "main",
+        });
+
+        let response = resolve_gate(req, &ctx, &log_root, 1000, 42, 100);
+        match response {
+            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
+                assert!(
+                    reason
+                        .contains("requires a verified execution receipt from a trusted executor"),
+                    "expected receipt refusal, got: {reason}"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&log_root).ok();
+        std::fs::remove_dir_all(&repos_root).ok();
+        std::fs::remove_dir_all(&bare).ok();
+        std::fs::remove_dir_all(&caller_repo).ok();
+    }
+
+    #[test]
+    fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
+        let log_root = scratch_dir("gate-receipt-lifecycle");
+        let repos_root = scratch_dir("gate-receipt-lifecycle-repos");
+        let bare = scratch_dir("gate-receipt-lifecycle-bare");
+        let caller_repo = scratch_dir("gate-receipt-lifecycle-caller");
+
+        std::process::Command::new("git")
+            .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+            .output()
+            .unwrap();
+        sh(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        sh(&caller_repo, &["init", "-q", "-b", "main"]);
+        sh(&caller_repo, &["config", "user.email", "c@example.com"]);
+        sh(&caller_repo, &["config", "user.name", "c"]);
+        std::fs::write(caller_repo.join("README.md"), "hi\n").unwrap();
+        sh(&caller_repo, &["add", "README.md"]);
+        sh(&caller_repo, &["commit", "-q", "-m", "initial"]);
+        sh(
+            &caller_repo,
+            &["remote", "add", "arbiter", bare.to_str().unwrap()],
+        );
+        sh(&caller_repo, &["push", "-q", "arbiter", "main"]);
+        let trunk_sha = sh(&caller_repo, &["rev-parse", "main"]);
+        sh(&caller_repo, &["switch", "-q", "-c", "feature/f1"]);
+        std::fs::write(caller_repo.join("a.txt"), "work\n").unwrap();
+        sh(&caller_repo, &["add", "a.txt"]);
+        sh(&caller_repo, &["commit", "-q", "-m", "work"]);
+        let head_sha = sh(&caller_repo, &["rev-parse", "feature/f1"]);
+        sh(&caller_repo, &["switch", "-q", "main"]);
+
+        crate::ledger::append(
+            &log_root,
+            &crate::ledger::RunLedgerLine {
+                ts: crate::ledger::now_ts(),
+                run_id: "run-1".to_string(),
+                uid: 1000,
+                project: "ctl".to_string(),
+                sha: head_sha.clone(),
+                workflow_hash: "hash1".to_string(),
+                step_id: "ci".to_string(),
+                exit_code: Some(0),
+                duration_ms: 1,
+                secrets: vec![],
+                network: false,
+            },
+        )
+        .unwrap();
+
+        let key = crate::receipt::ReceiptKey::generate("exec-key-1", "node-1").unwrap();
+        let now = 1000u64;
+
+        let manifest = forge_flowd_protocol::ExecutionManifest {
+            project_id: "ctl".to_string(),
+            source_oid: head_sha.clone(),
+            object_format: "sha1".to_string(),
+            gate_eligible: true,
+            required_step_ids: vec!["ci".to_string()],
+            execution_profile: "ci-unprivileged".to_string(),
+            policy_version: "v1".to_string(),
+            ..forge_flowd_protocol::ExecutionManifest::default()
+        };
+        let manifest_digest = manifest.digest().unwrap();
+
+        let op_id = forge_flowd_protocol::OperationId::new();
+        let payload = forge_flowd_protocol::ReceiptPayload {
+            schema: forge_flowd_protocol::RECEIPT_SCHEMA.to_string(),
+            algorithm: forge_flowd_protocol::RECEIPT_ALGORITHM.to_string(),
+            issuer: "node-1".to_string(),
+            key_id: "exec-key-1".to_string(),
+            project_id: "ctl".to_string(),
+            source_oid: head_sha.clone(),
+            object_format: "sha1".to_string(),
+            execution_id: op_id,
+            attempt_id: op_id,
+            manifest_digest,
+            policy_version: "v1".to_string(),
+            required_step_results: vec![forge_flowd_protocol::ReceiptStepResult {
+                step_id: "ci".to_string(),
+                status: forge_flowd_protocol::AttemptStepStatus::Succeeded,
+                exit_code: Some(0),
+                started_at: now - 30,
+                finished_at: now - 10,
+            }],
+            build: None,
+            platform: "linux/amd64".to_string(),
+            execution_profile: "ci-unprivileged".to_string(),
+            created_at: now - 5,
+            started_at: now - 40,
+            finished_at: now - 5,
+            outcome: "succeeded".to_string(),
+            cleanup_confirmed: true,
+        };
+
+        let receipt = key.sign_payload(&payload, Some(manifest)).unwrap();
+
+        let mut reg_projects = std::collections::HashMap::new();
+        let reg_project = forge_flowd_protocol::RegisteredProject {
+            project_id: "ctl".to_string(),
+            repository: caller_repo.display().to_string(),
+            protected_destination: "refs/heads/main".to_string(),
+            allowed_staging_refs: vec!["refs/staging/*".to_string()],
+            gate_workflow: forge_flowd_protocol::RegisteredWorkflow {
+                name: "ci".to_string(),
+                steps: vec![forge_flowd_protocol::ManifestStep {
+                    id: "ci".to_string(),
+                    command: "cargo test".to_string(),
+                    timeout_seconds: Some(600),
+                }],
+            },
+            policy_adoption: None,
+            execution_profile: "ci-unprivileged".to_string(),
+            image: "rust:1.80".to_string(),
+            builder_image: "docker:cli".to_string(),
+            builder_platform: "linux/amd64".to_string(),
+            secrets: Vec::new(),
+            mounts: Vec::new(),
+            network_rules: Vec::new(),
+            allowed_parameters: Vec::new(),
+            defaults: forge_flowd_protocol::ManifestDefaults {
+                max_runtime_seconds: 3600,
+                lease_seconds: 600,
+                max_attempt_duration_seconds: 14400,
+            },
+            runtime_limits: forge_flowd_protocol::ResourceLimits::default(),
+            policy_version: "v1".to_string(),
+            allow_submodules: false,
+            trusted_executors: vec![forge_flowd_protocol::TrustedExecutor {
+                key_id: "exec-key-1".to_string(),
+                public_key: key.public_key_hex(),
+                allowed_profiles: vec!["ci-unprivileged".to_string()],
+            }],
+            revoked_keys: Vec::new(),
+            receipt_freshness_seconds: Some(86400),
+            ancestry_rule: Some(forge_flowd_protocol::AncestryRule::FastForwardOrMerge),
+        };
+        reg_projects.insert("ctl".to_string(), reg_project.clone());
+
+        // Part A: Revoked key rejects receipt
+        let mut revoked_projects = reg_projects.clone();
+        revoked_projects.get_mut("ctl").unwrap().revoked_keys =
+            vec![forge_flowd_protocol::RevokedKey {
+                key_id: "exec-key-1".to_string(),
+                revoked_at: now - 100,
+                reason: "emergency revocation".to_string(),
+            }];
+
+        let ctx_revoked = GateContext {
+            policy: vec![entry(1000, &["merge-feature"])],
+            push: Some(PushConfig {
+                remote: "arbiter".to_string(),
+                key: PathBuf::from("/nonexistent/unused"),
+                git_identity: "flowd <flowd@test-node>".to_string(),
+            }),
+            repos_root: repos_root.clone(),
+            registered_projects: revoked_projects,
+            ..GateContext::default()
+        };
+
+        let mut req_revoked = base_request("merge-feature");
+        req_revoked.project = "ctl".to_string();
+        req_revoked.feature_id = "f1".to_string();
+        req_revoked.repo = caller_repo.display().to_string();
+        req_revoked.args = serde_json::json!({
+            "head_sha": head_sha,
+            "branch": "feature/f1",
+            "workflow_hash": "hash1",
+            "expected_trunk_sha": trunk_sha,
+            "trunk": "main",
+            "receipt": serde_json::to_value(&receipt).unwrap(),
+        });
+
+        let response = resolve_gate(req_revoked, &ctx_revoked, &log_root, 1000, 42, now);
+        match response {
+            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
+                assert!(
+                    reason.contains("key exec-key-1 revoked"),
+                    "expected revocation refusal, got: {reason}"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        // Part B: Valid receipt succeeds through gate and protected push
+        let ctx_valid = GateContext {
+            policy: vec![entry(1000, &["merge-feature"])],
+            push: Some(PushConfig {
+                remote: "arbiter".to_string(),
+                key: PathBuf::from("/nonexistent/unused"),
+                git_identity: "flowd <flowd@test-node>".to_string(),
+            }),
+            repos_root: repos_root.clone(),
+            registered_projects: reg_projects,
+            ..GateContext::default()
+        };
+
+        let mut req_valid = base_request("merge-feature");
+        req_valid.project = "ctl".to_string();
+        req_valid.feature_id = "f1".to_string();
+        req_valid.repo = caller_repo.display().to_string();
+        req_valid.args = serde_json::json!({
+            "head_sha": head_sha,
+            "branch": "feature/f1",
+            "workflow_hash": "hash1",
+            "expected_trunk_sha": trunk_sha,
+            "trunk": "main",
+            "receipt": serde_json::to_value(&receipt).unwrap(),
+        });
+
+        let response = resolve_gate(req_valid, &ctx_valid, &log_root, 1000, 42, now);
+        match response {
+            forge_core::bound::wire::GateResponse::Done { output } => {
+                assert!(output.contains("arbiter/main"), "{output}");
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        let remote_main = sh(&bare, &["rev-parse", "main"]);
+        assert_ne!(
+            remote_main, trunk_sha,
+            "merge commit must have been pushed to arbiter"
+        );
+
+        std::fs::remove_dir_all(&log_root).ok();
+        std::fs::remove_dir_all(&repos_root).ok();
+        std::fs::remove_dir_all(&bare).ok();
+        std::fs::remove_dir_all(&caller_repo).ok();
     }
 }

@@ -211,6 +211,10 @@ fn registered_project(project_id: &str, repository: &str) -> RegisteredProject {
         runtime_limits: forge_flowd_protocol::ResourceLimits::default(),
         policy_version: "1".to_string(),
         allow_submodules: false,
+        trusted_executors: Vec::new(),
+        revoked_keys: Vec::new(),
+        receipt_freshness_seconds: None,
+        ancestry_rule: None,
     }
 }
 

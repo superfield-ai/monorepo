@@ -527,6 +527,7 @@ impl From<ExecutionState> for pb::ExecutionState {
             workspace_path: s.workspace_path,
             source_oid: s.source_oid,
             workflow_digest: s.workflow_digest,
+            receipt_json: s.receipt_json,
         }
     }
 }
@@ -551,6 +552,7 @@ impl From<pb::ExecutionState> for ExecutionState {
             workspace_path: s.workspace_path,
             source_oid: s.source_oid,
             workflow_digest: s.workflow_digest,
+            receipt_json: s.receipt_json,
         }
     }
 }
@@ -718,5 +720,10 @@ pub(crate) fn execution_state_from_record(record: AttemptRecord) -> pb::Executio
         workspace_path: record.workspace,
         source_oid: record.manifest.source_oid,
         workflow_digest: record.manifest_digest.clone(),
+        receipt_json: record
+            .receipt
+            .as_ref()
+            .and_then(|r| serde_json::to_string(r).ok())
+            .unwrap_or_default(),
     }
 }

@@ -358,6 +358,8 @@ pub struct ExecutionState {
     pub workspace_path: String,
     pub source_oid: String,
     pub workflow_digest: String,
+    #[serde(default)]
+    pub receipt_json: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,6 +668,9 @@ impl ExecutionManifest {
     }
 }
 
+pub mod receipts;
+pub use receipts::*;
+
 /// Lifecycle of one execution attempt (§7.1: preparation, ready,
 /// running steps, finalization, and the terminal or abandoned outcomes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,6 +890,9 @@ pub struct AttemptRecord {
     /// Whether the executor was marked degraded due to uncertain capacity or termination.
     #[serde(default)]
     pub degraded: bool,
+    /// Signed execution receipt for completed attempt (§7.2).
+    #[serde(default)]
+    pub receipt: Option<ExecutionReceipt>,
 }
 
 impl AttemptRecord {
@@ -977,6 +985,18 @@ pub struct RegisteredProject {
     /// Submodule fetch/checkout during preparation; disabled unless an
     /// execution policy explicitly allows it.
     pub allow_submodules: bool,
+    /// Allowlisted executor signing keys (§7.2).
+    #[serde(default)]
+    pub trusted_executors: Vec<TrustedExecutor>,
+    /// Revoked executor signing keys (§7.2, §7.3).
+    #[serde(default)]
+    pub revoked_keys: Vec<RevokedKey>,
+    /// Receipt freshness window in seconds. None means no maximum age check.
+    #[serde(default)]
+    pub receipt_freshness_seconds: Option<u64>,
+    /// Configured ancestry rule for protected destination push (§7.3).
+    #[serde(default)]
+    pub ancestry_rule: Option<AncestryRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1562,6 +1582,7 @@ mod tests {
             active_watchdog_id: None,
             output_bytes: 0,
             degraded: false,
+            receipt: None,
         };
         assert_eq!(record.next_step_id(), Some("test"));
         assert_eq!(record.next_step_index(), Some(1));

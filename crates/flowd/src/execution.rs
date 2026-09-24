@@ -151,6 +151,7 @@ pub struct AttemptEngine {
     watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
     degraded: Arc<AtomicBool>,
     max_output_bytes: u64,
+    receipt_key: Option<Arc<crate::receipt::ReceiptKey>>,
 }
 
 fn now_secs() -> u64 {
@@ -207,6 +208,36 @@ pub fn validate_registered_projects(
                 ));
             }
         }
+        for te in &entry.trusted_executors {
+            if te.key_id.trim().is_empty() {
+                return Err(format!(
+                    "project {}: trusted_executor has empty key_id",
+                    entry.project_id
+                ));
+            }
+            let pk_bytes = crate::receipt::hex_decode(&te.public_key).map_err(|e| {
+                format!(
+                    "project {}: trusted_executor {} has invalid public key hex: {}",
+                    entry.project_id, te.key_id, e
+                )
+            })?;
+            if pk_bytes.len() != 32 {
+                return Err(format!(
+                    "project {}: trusted_executor {} public key must be 32 bytes (got {})",
+                    entry.project_id,
+                    te.key_id,
+                    pk_bytes.len()
+                ));
+            }
+        }
+        for rk in &entry.revoked_keys {
+            if rk.key_id.trim().is_empty() {
+                return Err(format!(
+                    "project {}: revoked_key has empty key_id",
+                    entry.project_id
+                ));
+            }
+        }
         let project = RegisteredProject {
             project_id: entry.project_id.clone(),
             repository: entry.repository.clone(),
@@ -250,6 +281,10 @@ pub fn validate_registered_projects(
             runtime_limits: entry.runtime_limits.clone(),
             policy_version: entry.policy_version.clone(),
             allow_submodules: entry.allow_submodules,
+            trusted_executors: entry.trusted_executors.clone(),
+            revoked_keys: entry.revoked_keys.clone(),
+            receipt_freshness_seconds: entry.receipt_freshness_seconds,
+            ancestry_rule: entry.ancestry_rule,
         };
         if projects.insert(entry.project_id.clone(), project).is_some() {
             return Err(format!("duplicate registered project {}", entry.project_id));
@@ -283,7 +318,14 @@ impl AttemptEngine {
             watchdog_manager,
             degraded: Arc::new(AtomicBool::new(false)),
             max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
+            receipt_key: None,
         }
+    }
+
+    /// Inject a dedicated Ed25519 receipt signing key (§7.2).
+    pub fn with_receipt_key(mut self, key: Arc<crate::receipt::ReceiptKey>) -> Self {
+        self.receipt_key = Some(key);
+        self
     }
 
     /// The durable store this engine journals through.
@@ -1221,6 +1263,14 @@ impl AttemptEngine {
         self.release_slot(&record.project_id, record.execution_id);
         match record.status {
             AttemptStatus::Succeeded => {
+                if let Some(rk) = &self.receipt_key {
+                    let now = (self.clock)();
+                    if let Ok(receipt) = rk.sign_attempt(record, now, true) {
+                        let mut updated = record.clone();
+                        updated.receipt = Some(receipt);
+                        let _ = self.save(&updated);
+                    }
+                }
                 self.transition_operation(
                     record.execution_id,
                     forge_flowd_protocol::OperationStatus::Succeeded,
@@ -1882,6 +1932,7 @@ impl AttemptEngine {
             active_watchdog_id: None,
             output_bytes: 0,
             degraded: false,
+            receipt: None,
         };
         self.save(&record)?;
 

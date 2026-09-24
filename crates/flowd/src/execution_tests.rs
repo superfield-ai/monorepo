@@ -99,6 +99,10 @@ fn project(project_id: &str, repository: &str, steps: Vec<ManifestStep>) -> Regi
         runtime_limits: forge_flowd_protocol::ResourceLimits::default(),
         policy_version: "1".to_string(),
         allow_submodules: false,
+        trusted_executors: Vec::new(),
+        revoked_keys: Vec::new(),
+        receipt_freshness_seconds: None,
+        ancestry_rule: None,
     }
 }
 
@@ -1658,6 +1662,10 @@ fn validate_registered_projects_refuses_invalid_registry_entries() {
         runtime_limits: forge_flowd_protocol::ResourceLimits::default(),
         policy_version: "1".to_string(),
         allow_submodules: false,
+        trusted_executors: vec![],
+        revoked_keys: vec![],
+        receipt_freshness_seconds: None,
+        ancestry_rule: None,
     };
     let ok = validate_registered_projects(std::slice::from_ref(&entry)).expect("valid entry");
     assert_eq!(ok.len(), 1);
@@ -1707,3 +1715,70 @@ projects:
     assert_eq!(p.secrets.len(), 1);
     assert_eq!(p.network_rules, vec!["forgectl-egress"]);
 }
+
+#[test]
+fn attempt_succeeded_signs_and_attaches_execution_receipt() {
+    let root = scratch_root("attempt-receipt");
+    let (repo_dir, head_oid) = init_repo(&root, "ctl");
+    let step = ManifestStep {
+        id: "test".to_string(),
+        command: "true".to_string(),
+        timeout_seconds: Some(60),
+    };
+    let key = crate::receipt::ReceiptKey::generate("exec-key-1", "flowd-test-node").unwrap();
+    let mut project_def = project("ctl", repo_dir.to_str().unwrap(), vec![step]);
+    project_def.trusted_executors = vec![forge_flowd_protocol::TrustedExecutor {
+        key_id: "exec-key-1".to_string(),
+        public_key: key.public_key_hex(),
+        allowed_profiles: vec!["ci-unprivileged".to_string()],
+    }];
+
+    let mut projects = HashMap::new();
+    projects.insert("ctl".to_string(), project_def.clone());
+
+    let durable = Arc::new(
+        DurableStore::new_in_memory("installation-1", forge_flowd_proto_grpc::DurableConfig::default())
+            .unwrap(),
+    );
+    let runner = Arc::new(ScriptStepRunner::new());
+    let repos_root = root.join("repos");
+    let run_root = root.join("runs");
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&run_root).unwrap();
+
+    let engine = AttemptEngine::new(projects, durable, repos_root, run_root)
+        .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_docker_probe(Arc::new(|| true))
+        .with_clock(Arc::new(|| 1000))
+        .with_receipt_key(Arc::new(key));
+
+    let intent = begin_intent("ctl", &head_oid, vec!["true".to_string()]);
+    let op_id = OperationId::new();
+    let prep_op_id = OperationId::new();
+    let begin_outcome = engine.begin(&intent, op_id, prep_op_id).expect("begin");
+    assert_eq!(begin_outcome.execution_id, op_id);
+
+    let submit = SubmitStepIntent {
+        execution_id: op_id,
+        step_id: "test".to_string(),
+        session_id: "session-1".to_string(),
+        now: 1010,
+        operation_id: Some(OperationId::new()),
+    };
+    let submit_outcome = engine.submit_step(&submit).expect("submit");
+    assert_eq!(submit_outcome.attempt_status, AttemptStatus::Succeeded);
+
+    let attempt = engine.get_attempt(op_id).expect("get_attempt");
+    assert_eq!(attempt.status, AttemptStatus::Succeeded);
+
+    let receipt = attempt.receipt.expect("receipt must be attached on success");
+    assert_eq!(receipt.key_id, "exec-key-1");
+    assert_eq!(receipt.issuer, "flowd-test-node");
+    assert_eq!(receipt.source_oid, head_oid);
+    assert_eq!(receipt.outcome, "succeeded");
+    assert!(receipt.cleanup_confirmed);
+
+    crate::receipt::verify_receipt(&receipt, &project_def, &head_oid, "sha1", 1010)
+        .expect("signed receipt must pass gate verification");
+}
+

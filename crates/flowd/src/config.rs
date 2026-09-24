@@ -124,6 +124,10 @@ pub struct FlowdConfig {
     /// clone for `merge-feature` lives at `<repos_root>/<project>`.
     #[serde(default = "default_repos_root")]
     pub repos_root: PathBuf,
+    /// Dedicated Ed25519 signing key for protected execution receipts (§7.2).
+    /// Distinct from TLS credentials, trunk-push SSH key, and node pairing keys.
+    #[serde(default)]
+    pub receipt_key: Option<PathBuf>,
 }
 
 /// `/etc/flowd/config.yaml`'s `push:` section (§5.1) — `merge-feature`'s
@@ -194,6 +198,14 @@ pub struct RegisteredProjectYaml {
     pub policy_version: String,
     #[serde(default)]
     pub allow_submodules: bool,
+    #[serde(default)]
+    pub trusted_executors: Vec<forge_flowd_protocol::TrustedExecutor>,
+    #[serde(default)]
+    pub revoked_keys: Vec<forge_flowd_protocol::RevokedKey>,
+    #[serde(default)]
+    pub receipt_freshness_seconds: Option<u64>,
+    #[serde(default)]
+    pub ancestry_rule: Option<forge_flowd_protocol::AncestryRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

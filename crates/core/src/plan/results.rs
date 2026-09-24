@@ -134,6 +134,9 @@ pub struct StepResultFile {
     pub tests_executed: u32,
     #[serde(default)]
     pub recorded_at: u64,
+    /// Execution receipt carried byte-for-byte in git fact sync (§7.2, §7.3).
+    #[serde(default)]
+    pub receipt: Option<forge_flowd_protocol::ExecutionReceipt>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -181,6 +184,7 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
         if existing.conclusion == record.conclusion
             && existing.tests_collected == record.tests_collected
             && existing.tests_executed == record.tests_executed
+            && existing.receipt == record.receipt
         {
             return Ok(());
         }
@@ -385,6 +389,7 @@ mod tests {
             tests_collected: 10,
             tests_executed: 10,
             recorded_at: 1,
+            receipt: None,
         }
     }
 
@@ -597,6 +602,7 @@ mod tests {
                 tests_collected: 0,
                 tests_executed: 0,
                 recorded_at: 1,
+                receipt: None,
             },
         )
         .expect("write node A's second, config-real record");
@@ -680,6 +686,103 @@ mod tests {
             before, after,
             "an unchanged result must not produce a new commit"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Git fact sync transports receipts byte-for-byte; unsigned or self-signed
+    /// plan facts remain non-authoritative (§7.2, AC4).
+    #[test]
+    fn git_fact_sync_transports_receipt_byte_for_byte() {
+        use forge_flowd_protocol::*;
+
+        let root = scratch("receipt-transport");
+        let node_a = bootstrapped_store(&root);
+
+        let op_id = OperationId::new();
+        let payload = ReceiptPayload {
+            schema: RECEIPT_SCHEMA.to_string(),
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            issuer: "node-1/executor".to_string(),
+            key_id: "exec-key-1".to_string(),
+            project_id: "ctl".to_string(),
+            source_oid: "sha-test-12345".to_string(),
+            object_format: "sha1".to_string(),
+            execution_id: op_id,
+            attempt_id: op_id,
+            manifest_digest: "sha256:manifest123".to_string(),
+            policy_version: "v1".to_string(),
+            required_step_results: vec![ReceiptStepResult {
+                step_id: "ci".to_string(),
+                status: AttemptStepStatus::Succeeded,
+                exit_code: Some(0),
+                started_at: 10,
+                finished_at: 20,
+            }],
+            build: None,
+            platform: "linux/amd64".to_string(),
+            execution_profile: "ci-unprivileged".to_string(),
+            created_at: 25,
+            started_at: 8,
+            finished_at: 22,
+            outcome: "succeeded".to_string(),
+            cleanup_confirmed: true,
+        };
+
+        let receipt = ExecutionReceipt {
+            schema: payload.schema.clone(),
+            algorithm: payload.algorithm.clone(),
+            issuer: payload.issuer.clone(),
+            key_id: payload.key_id.clone(),
+            project_id: payload.project_id.clone(),
+            source_oid: payload.source_oid.clone(),
+            object_format: payload.object_format.clone(),
+            execution_id: payload.execution_id,
+            attempt_id: payload.attempt_id,
+            manifest_digest: payload.manifest_digest.clone(),
+            policy_version: payload.policy_version.clone(),
+            required_step_results: payload.required_step_results.clone(),
+            build: payload.build.clone(),
+            platform: payload.platform.clone(),
+            execution_profile: payload.execution_profile.clone(),
+            created_at: payload.created_at,
+            started_at: payload.started_at,
+            finished_at: payload.finished_at,
+            outcome: payload.outcome.clone(),
+            cleanup_confirmed: payload.cleanup_confirmed,
+            signature: "ed25519-signature-hex-1234".to_string(),
+            manifest: None,
+        };
+
+        let mut rec = record("sha-test-12345", "wf1", "img1", StepConclusion::Success);
+        rec.receipt = Some(receipt.clone());
+
+        write_step_result(&node_a, &rec).expect("write with receipt on node A");
+
+        // Clone to node B
+        let bare = crate::plan::bare_dir(&node_a);
+        let node_b = root.join("node-b-checkout");
+        git::output(
+            &root,
+            &[
+                "clone",
+                "--quiet",
+                bare.to_str().unwrap(),
+                node_b.to_str().unwrap(),
+            ],
+        )
+        .expect("clone to node B");
+
+        let key = ResultKey {
+            sha: "sha-test-12345".to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "wf1".to_string(),
+            image: "img1".to_string(),
+        };
+
+        let loaded =
+            read_step_result(&node_b, &key, "ci").expect("read step result with receipt on node B");
+        assert_eq!(loaded.receipt, Some(receipt));
 
         let _ = std::fs::remove_dir_all(&root);
     }

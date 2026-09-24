@@ -11,3 +11,4 @@ serde_json = "1"
 # and it is the only YAML serializer here that can be told to quote every
 # scalar. Resolves to the 1.1.0 already in Cargo.lock, so nothing new arrives.
 serde-saphyr = "1"
+forge-flowd-protocol = { path = "../flowd-protocol" }

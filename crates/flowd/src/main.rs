@@ -356,6 +356,7 @@ fn main() -> ExitCode {
             policy,
             push,
             repos_root,
+            ..forge_flowd::gate::GateContext::default()
         }
     };
     server::serve(

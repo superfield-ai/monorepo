@@ -224,6 +224,7 @@ message ExecutionState {
   string workspace_path = 12;
   string source_oid = 13;
   string workflow_digest = 14;
+  string receipt_json = 15;
 }
 
 message StepState {
