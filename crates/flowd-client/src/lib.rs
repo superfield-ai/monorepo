@@ -39,6 +39,25 @@ pub trait FlowdClient: Send + Sync {
         idempotency_key: String,
     ) -> Result<OperationId, ClientError>;
 
+    /// Submit a run for execution with automatic LookupRequest recovery on timeout.
+    async fn submit_run_with_recovery(
+        &self,
+        session_id: &str,
+        spec: ExecutionSpec,
+        idempotency_key: String,
+    ) -> Result<OperationId, ClientError> {
+        match self.submit_run(spec, idempotency_key.clone()).await {
+            Ok(op_id) => Ok(op_id),
+            Err(ClientError::Timeout) => {
+                let state = self
+                    .lookup_request(session_id.to_string(), idempotency_key)
+                    .await?;
+                Ok(state.operation_id)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Begin an execution attempt: admit preparation, reserve slot, return
     /// execution and preparation IDs.
     async fn begin_execution(
@@ -75,6 +94,28 @@ pub trait FlowdClient: Send + Sync {
         idempotency_key: String,
     ) -> Result<serde_json::Value, ClientError>;
 
+    /// Perform a gate action with automatic LookupRequest recovery on timeout.
+    async fn perform_gate_with_recovery(
+        &self,
+        session_id: &str,
+        action: GateAction,
+        idempotency_key: String,
+    ) -> Result<serde_json::Value, ClientError> {
+        match self.perform_gate(action, idempotency_key.clone()).await {
+            Ok(val) => Ok(val),
+            Err(ClientError::Timeout) => {
+                let state = self
+                    .lookup_request(session_id.to_string(), idempotency_key)
+                    .await?;
+                Ok(serde_json::json!({
+                    "status": "recovered",
+                    "operation_id": state.operation_id.to_string(),
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Get operation state.
     async fn get_operation(&self, operation_id: OperationId)
         -> Result<OperationState, ClientError>;
@@ -106,6 +147,14 @@ pub trait FlowdClient: Send + Sync {
         &self,
         operation_id: OperationId,
     ) -> Result<LeaseRenewal, ClientError>;
+
+    /// Renew an execution lease within its admitted absolute deadline.
+    async fn renew_execution_lease(
+        &self,
+        execution_id: OperationId,
+    ) -> Result<LeaseRenewal, ClientError> {
+        self.renew_operation_lease(execution_id).await
+    }
 
     /// Delegate a bounded child session.
     async fn create_child_session(
@@ -255,31 +304,52 @@ impl From<tokio_rustls::rustls::Error> for ClientError {
 
 impl From<tonic::Status> for ClientError {
     fn from(s: tonic::Status) -> Self {
+        let msg = s.message().to_string();
+        let msg_lower = msg.to_lowercase();
+        if msg_lower.contains("cancelling") || msg_lower.contains("canceling") {
+            return ClientError::Protocol(ProtocolError::Cancelling(msg));
+        }
+        if msg_lower.contains("wrong identity:") {
+            return ClientError::Protocol(ProtocolError::WrongIdentity {
+                expected: "installation".to_string(),
+                got: msg.clone(),
+            });
+        }
+        if msg_lower.contains("unsupported protocol")
+            || msg_lower.contains("unsupported capability")
+        {
+            return ClientError::Protocol(ProtocolError::UnsupportedProtocol(msg));
+        }
+
         match s.code() {
             tonic::Code::Unauthenticated => {
-                ClientError::Protocol(ProtocolError::Unauthenticated(s.message().to_string()))
+                ClientError::Protocol(ProtocolError::Unauthenticated(msg))
             }
             tonic::Code::PermissionDenied => {
-                ClientError::Protocol(ProtocolError::PolicyDenied(s.message().to_string()))
+                ClientError::Protocol(ProtocolError::PolicyDenied(msg))
             }
             tonic::Code::NotFound | tonic::Code::InvalidArgument | tonic::Code::AlreadyExists => {
-                ClientError::Protocol(ProtocolError::InvalidRequest(s.message().to_string()))
+                ClientError::Protocol(ProtocolError::InvalidRequest(msg))
             }
             tonic::Code::ResourceExhausted => {
-                ClientError::Protocol(ProtocolError::ResourceExhausted(s.message().to_string()))
+                ClientError::Protocol(ProtocolError::ResourceExhausted(msg))
             }
-            tonic::Code::Unavailable => {
-                ClientError::Protocol(ProtocolError::Unavailable(s.message().to_string()))
-            }
+            tonic::Code::Unavailable => ClientError::Protocol(ProtocolError::Unavailable(msg)),
             tonic::Code::FailedPrecondition => {
-                if s.message().to_lowercase().contains("result expired") {
-                    ClientError::Protocol(ProtocolError::ResultExpired(s.message().to_string()))
+                if msg_lower.contains("result expired") {
+                    ClientError::Protocol(ProtocolError::ResultExpired(msg))
                 } else {
-                    ClientError::Protocol(ProtocolError::StalePrecondition(s.message().to_string()))
+                    ClientError::Protocol(ProtocolError::StalePrecondition(msg))
                 }
             }
+            tonic::Code::Unimplemented => {
+                ClientError::Protocol(ProtocolError::UnsupportedProtocol(msg))
+            }
+            tonic::Code::Cancelled => ClientError::Protocol(ProtocolError::Cancelled(msg)),
+            tonic::Code::Internal => ClientError::Protocol(ProtocolError::ExecutionFailed(msg)),
+            tonic::Code::Unknown => ClientError::Protocol(ProtocolError::UnknownOutcome(msg)),
             tonic::Code::DeadlineExceeded => ClientError::Timeout,
-            _ => ClientError::Transport(format!("gRPC error {}: {}", s.code(), s.message())),
+            _ => ClientError::Transport(format!("gRPC error {}: {}", s.code(), msg)),
         }
     }
 }

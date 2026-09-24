@@ -436,10 +436,13 @@ dependencies = [
  "forge-core",
  "forge-flow",
  "forge-flowd",
+ "forge-flowd-client",
+ "forge-flowd-protocol",
  "forge-git",
  "forge-sandbox",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -477,6 +480,9 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]
@@ -593,6 +599,8 @@ dependencies = [
  "forge-core",
  "forge-flow",
  "forge-flowd",
+ "forge-flowd-client",
+ "forge-flowd-protocol",
  "forge-git",
  "forge-workflow",
  "libc",
@@ -601,6 +609,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "shlex 1.3.0",
+ "tokio",
 ]
 
 [[package]]

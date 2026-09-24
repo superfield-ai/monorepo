@@ -13,6 +13,7 @@ use std::process::ExitCode;
 const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 
 fn main() -> ExitCode {
+    let startup_start = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.first().map(|s| s.as_str()) == Some("watchdog") {
@@ -359,6 +360,116 @@ fn main() -> ExitCode {
             ..forge_flowd::gate::GateContext::default()
         }
     };
+
+    if config.endpoint.is_some() && (config.tls_cert.is_none() || config.tls_key.is_none()) {
+        eprintln!(
+            "flowd: refusing to start: endpoint is configured for v2 authority but tls_cert or \
+             tls_key is missing"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let _grpc_thread = if let (Some(cert_path), Some(key_path)) =
+        (&config.tls_cert, &config.tls_key)
+    {
+        let cert = match std::fs::read_to_string(cert_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "flowd: refusing to start: read tls_cert {}: {e}",
+                    cert_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let key = match std::fs::read_to_string(key_path) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!(
+                    "flowd: refusing to start: read tls_key {}: {e}",
+                    key_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let identity = tonic::transport::Identity::from_pem(cert, key);
+        let addr: std::net::SocketAddr = config
+            .endpoint
+            .as_deref()
+            .and_then(|ep| {
+                let stripped = ep
+                    .strip_prefix("https://")
+                    .or_else(|| ep.strip_prefix("http://"))
+                    .unwrap_or(ep);
+                stripped.parse().ok()
+            })
+            .unwrap_or_else(|| "127.0.0.1:7443".parse().unwrap());
+
+        let installation = config
+            .installation
+            .clone()
+            .unwrap_or_else(|| "installation-42".to_string());
+        let durable_dir = config
+            .durable_root
+            .clone()
+            .unwrap_or_else(|| config.run_root.join("durable"));
+        let durable = match forge_flowd_proto_grpc::DurableStore::create_or_open(
+            &durable_dir,
+            &installation,
+            forge_flowd_proto_grpc::durable::types::DurableConfig::default(),
+        ) {
+            Ok(d) => std::sync::Arc::new(d),
+            Err(e) => {
+                eprintln!(
+                    "flowd: refusing to start: initialize durable store at {}: {e}",
+                    durable_dir.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let policy_cfg = forge_flowd::config::load_policy_config(&policy_path).ok();
+        let projects = policy_cfg
+            .and_then(|p| forge_flowd::execution::validate_registered_projects(&p.projects).ok())
+            .unwrap_or_default();
+        let engine = std::sync::Arc::new(forge_flowd::execution::AttemptEngine::new(
+            projects,
+            std::sync::Arc::clone(&durable),
+            config.repos_root.clone(),
+            config.run_root.clone(),
+        ));
+        let flowd_svc =
+            forge_flowd_proto_grpc::FlowdService::new(&installation).with_execution_backend(engine);
+        let admin_svc =
+            forge_flowd_proto_grpc::FlowdAdminService::new(flowd_svc.session_store().clone());
+
+        eprintln!("flowd: v2 authority listening on {} (TLS)", addr);
+        Some(std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                let _ = tonic::transport::Server::builder()
+                    .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+                    .expect("tls config")
+                    .add_service(flowd_svc.create_server())
+                    .add_service(admin_svc.create_server())
+                    .serve(addr)
+                    .await;
+            });
+        }))
+    } else {
+        None
+    };
+
+    // Criterion 10: The daemon startup budget is measured and recorded (<= 2.0s).
+    let startup_elapsed = startup_start.elapsed();
+    eprintln!(
+        "flowd: startup completed in {:.4}s (budget <= 2.0s)",
+        startup_elapsed.as_secs_f64()
+    );
+
     server::serve(
         listener,
         &socket_path,

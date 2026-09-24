@@ -143,6 +143,7 @@ fn request_at<'a>(
         slot_dir: &roots.slot,
         slots,
         now: 1_700_000_000,
+        flowd_client_config: None,
     }
 }
 
@@ -337,6 +338,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
             slot_dir: &slot_root,
             slots: 1,
             now: 1_700_000_000,
+            flowd_client_config: None,
         })
     });
 
