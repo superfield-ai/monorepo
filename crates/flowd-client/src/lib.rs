@@ -17,6 +17,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::ClientConfig as RustlsClientConfig;
 use tokio_rustls::rustls::RootCertStore;
 
+pub mod qualification;
+pub use qualification::{
+    ContainerBridgeProvisioner, DeploymentChecks, DeploymentProfile, DeploymentReport,
+    DeploymentVerifier, EndpointError, LauncherPolicy, LauncherRefusal, LoopbackKind,
+    LoopbackPolicy, OperatingSystem, PlatformCredentialLoader, PlatformPathHelper,
+    QualificationStatus, SupportMatrix, SupportMatrixEntry,
+};
+
 /// Transport-agnostic client trait.
 ///
 /// Implementations provide the actual RPC mechanism (gRPC production carrier)

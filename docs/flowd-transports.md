@@ -1072,6 +1072,61 @@ from a writable checkout cannot be promoted into a privileged authority by
 changing an environment variable. Existing release/debug dogfooding rules stay
 in this checkout's AGENTS.md; they are not a substitute for service enrollment.
 
+### 9.1 Platform qualification and tested deployment matrix
+
+The product's initial milestone qualifies native forgectl and workctl clients on
+Linux, macOS, and Windows communicating with an independently administered Linux
+execution authority over TLS/TCP. Local authority qualification requires independent
+OS runtime and service adapters.
+
+| Client OS | Authority OS | Deployment Profile | Qualification Status | Honest Guarantee & Evidence |
+|---|---|---|---|---|
+| Linux | Linux | Developer | **Qualified** | Portable workflow control and scoped requests for cooperating tools; shared UID custody; no hostile same-user isolation. |
+| Linux | Linux | Isolated local | **Qualified** | Enforcement against confined workers via dedicated flowd user, systemd service unit, flowd-clients group, and 5s watchdog grace period. |
+| Linux | Linux | External authority | **Qualified** | Enforcement against a root worker host for resources held by authority; worker holds only scoped attempt token; push keys isolated. |
+| macOS | Linux | External authority | **Qualified** | Native macOS forgectl/workctl client binaries communicate over TLS/TCP; full trust provisioning, begin/watch/cancel execution lifecycle. |
+| Windows | Linux | External authority | **Qualified** | Native Windows forgectl/workctl client binaries communicate over TLS/TCP; cross-platform path normalization (drive letters, UNC paths) and credential loading. |
+| macOS | macOS | Developer | **Experimental** | Reduced to developer mode. Docker Desktop VM and Docker socket are owned by the desktop user; desktop user can inspect/bypass containers. |
+| macOS | macOS | Isolated local | **Unsupported** | Unsupported: Docker Desktop VM ownership cannot prevent desktop user bypass without an independent hypervisor runtime controlled by authority. |
+| Windows | Windows | Developer | **Unsupported** | Unsupported: native Windows flowd service launcher and container runtime adapters are not yet implemented. |
+| Windows | Windows | Isolated local | **Unsupported** | Unsupported: Windows Service management, Job Object process isolation, and isolated Windows container runtime require independent evidence. |
+| WSL | Linux | Any | **Qualified (as Linux)** | Formally classified under Linux platform support; WSL guest execution is explicitly NOT claimed as native Windows qualification. |
+
+### 9.2 Qualification requirements and verified deployment dimensions
+
+1. **Native cross-platform client binaries**:
+   Native forgectl and workctl binaries build and run on Linux, macOS, and Windows.
+   Clients can provision CA trust anchors, present scoped bearer credentials, authenticate
+   a Linux authority, begin execution attempts, stream output events, and cancel runs.
+   WSL is recorded under Linux support, not native Windows qualification.
+2. **Unix vs Windows assumptions**:
+   Qualification audits process lifecycle, signal handling (POSIX `SIGTERM`/`SIGKILL`/process
+   groups vs Windows Job Objects / `taskkill`), filesystem permissions (`0600`/`0750` vs
+   NTFS ACLs), path representations (`C:\`, backslashes, UNC paths vs Unix forward slashes),
+   and credential sources.
+3. **Loopback and container network isolation**:
+   Loopback binding explicitly differentiates IPv4 (`127.0.0.1`) and IPv6 (`::1`), and forbids
+   wildcard (`0.0.0.0`, `::`) bindings. Containerized workers receive explicitly reachable bridge
+   endpoints (e.g. `172.17.0.1` or `host.docker.internal`) with server TLS verification and
+   scoped child credentials. Controller credentials are never forwarded wholesale into containers,
+   and administrative enrollment routes are absent from worker-facing surfaces.
+4. **Service management vs developer lazy-start**:
+   Developer lazy-start is restricted to local loopback under the developer profile. An isolated
+   service starts only through trusted service managers (systemd, etc.) from installed executables.
+   External authorities and caller-selected writable binaries from checkout paths are never auto-spawned.
+5. **macOS Docker Desktop boundary**:
+   Under Docker Desktop on macOS, the Linux VM and Docker socket are managed under the desktop user's
+   account. An unprivileged local daemon cannot prevent the desktop user from executing `docker exec`
+   or inspecting mounted secrets; local macOS deployments are therefore reduced to Developer guarantees.
+6. **Deployment verification dimensions**:
+   Every supported claim verifies:
+   - Runtime access (container daemon access bounded or isolated)
+   - Credential custody (bearer tokens scoped, filesystem permissions verified)
+   - Worktree mapping (principal checkout and shared git store isolated read-only)
+   - Watchdog process termination (5s grace period, SIGTERM then SIGKILL or container termination)
+   - Nested-container restrictions (nested Docker socket withheld from workers)
+   - Inability to bypass protected pushes (worker root tested against external authority; root on authority host acknowledged outside guarantee).
+
 ## 10. Migration and validation
 
 Adopt this as a sequence of explicit plan features, with acceptance criteria and
