@@ -222,26 +222,28 @@ pub struct ServerSession {
     pub exp: u64,
 }
 
+/// Concurrency limits with explicit rationale (docs/flowd-transports.md §8.3):
+/// - Build/execution: 10 slots (bounds concurrent compile/docker containers)
+/// - Control: 50 slots (small authenticated read/cancel RPCs have independent capacity)
+/// - Watchers: 100 slots (bounded stream watchers)
+pub const MAX_CONCURRENT_BUILDS: usize = 10;
+pub const MAX_CONCURRENT_CONTROL: usize = 50;
+pub const MAX_CONCURRENT_WATCHERS: usize = 100;
+
 /// gRPC service implementation.
 #[derive(Clone)]
 pub struct FlowdService {
     server_info: ServerInfo,
     session_store: SessionStore,
     execution: Option<Arc<dyn forge_flowd_protocol::ExecutionBackend>>,
+    build_semaphore: Arc<tokio::sync::Semaphore>,
+    control_semaphore: Arc<tokio::sync::Semaphore>,
+    watcher_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl FlowdService {
     pub fn new(installation: &str) -> Self {
-        FlowdService {
-            server_info: ServerInfo {
-                protocol_version: 2,
-                build_version: env!("CARGO_PKG_VERSION").to_string(),
-                installation: installation.to_string(),
-                profiles: vec!["ci-unprivileged".to_string()],
-            },
-            session_store: SessionStore::new(installation),
-            execution: None,
-        }
+        Self::new_with_session_store(installation, SessionStore::new(installation))
     }
 
     pub fn new_with_session_store(installation: &str, session_store: SessionStore) -> Self {
@@ -254,6 +256,9 @@ impl FlowdService {
             },
             session_store,
             execution: None,
+            build_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS)),
+            control_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONTROL)),
+            watcher_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WATCHERS)),
         }
     }
 
@@ -280,6 +285,18 @@ impl FlowdService {
 
     pub fn execution_backend(&self) -> Option<&Arc<dyn forge_flowd_protocol::ExecutionBackend>> {
         self.execution.as_ref()
+    }
+
+    pub fn build_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.build_semaphore
+    }
+
+    pub fn control_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.control_semaphore
+    }
+
+    pub fn watcher_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.watcher_semaphore
     }
 
     /// Map a backend [`ProtocolError`] onto the gRPC status that preserves
@@ -575,6 +592,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetServerInfoRequest>,
     ) -> Result<TonicResponse<GetServerInfoResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         self.authenticate(&request, "server.info")?;
 
         Ok(TonicResponse::new(GetServerInfoResponse {
@@ -587,6 +608,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<PreviewRunRequest>,
     ) -> Result<TonicResponse<PreviewRunResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         self.authenticate(&request, "run.submit")?;
 
         let inner = request.into_inner();
@@ -608,6 +633,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<SubmitRunRequest>,
     ) -> Result<TonicResponse<SubmitRunResponse>, Status> {
+        let _build_permit = self
+            .build_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("build/execution capacity exhausted"))?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
         let spec: ExecutionSpec = inner
@@ -637,7 +666,7 @@ impl Flowd for FlowdService {
         if let Some(execution_id_pb) = inner.execution_id {
             let execution_id: OperationId = execution_id_pb.into();
             let step_id = inner.step_id;
-            let backend = self.execution_backend_required()?;
+            let backend = self.execution_backend_required()?.clone();
 
             let (op_id, recovered, session_id) = self.session_store.admit_operation(
                 &token,
@@ -657,17 +686,19 @@ impl Flowd for FlowdService {
                     remaining_step_ids: Vec::new(),
                 }));
             }
-            let outcome = backend
-                .submit_step(&forge_flowd_protocol::SubmitStepIntent {
-                    execution_id,
-                    step_id,
-                    session_id,
-                    now: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                    operation_id: Some(op_id),
-                })
+            let intent = forge_flowd_protocol::SubmitStepIntent {
+                execution_id,
+                step_id,
+                session_id,
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                operation_id: Some(op_id),
+            };
+            let outcome = tokio::task::spawn_blocking(move || backend.submit_step(&intent))
+                .await
+                .map_err(|e| Status::internal(format!("task join error: {}", e)))?
                 .map_err(Self::status_from_protocol_error)?;
             return Ok(TonicResponse::new(SubmitRunResponse {
                 operation_id: Some(op_id.into()),
@@ -786,6 +817,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetOperationRequest>,
     ) -> Result<TonicResponse<GetOperationResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.read")?;
 
         let inner = request.into_inner();
@@ -822,6 +857,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<LookupRequestRequest>,
     ) -> Result<TonicResponse<LookupRequestResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.read")?;
         let inner = request.into_inner();
 
@@ -861,6 +900,11 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<WatchOperationRequest>,
     ) -> Result<TonicResponse<Self::WatchOperationStream>, Status> {
+        let watcher_permit = self
+            .watcher_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("watcher capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.read")?;
         let session_id = auth_ctx.session_id;
 
@@ -959,6 +1003,7 @@ impl Flowd for FlowdService {
 
         let session_store = self.session_store.clone();
         tokio::spawn(async move {
+            let _permit = watcher_permit;
             let mut check_interval = tokio::time::interval(tokio::time::Duration::from_millis(250));
             loop {
                 tokio::select! {
@@ -1030,6 +1075,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<CancelOperationRequest>,
     ) -> Result<TonicResponse<CancelOperationResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.cancel")?;
 
         let inner = request.into_inner();
@@ -1065,6 +1114,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<RenewOperationLeaseRequest>,
     ) -> Result<TonicResponse<RenewOperationLeaseResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.renew")?;
 
         let inner = request.into_inner();
@@ -1106,6 +1159,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<BeginExecutionRequest>,
     ) -> Result<TonicResponse<BeginExecutionResponse>, Status> {
+        let _build_permit = self
+            .build_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("build/execution capacity exhausted"))?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
         let spec: ExecutionSpec = inner
@@ -1113,7 +1170,7 @@ impl Flowd for FlowdService {
             .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
             .into();
         let idempotency_key = inner.idempotency_key;
-        let backend = self.execution_backend_required()?;
+        let backend = self.execution_backend_required()?.clone();
 
         // Canonical intent digest: restricted RFC 8785 JCS — the versioned
         // normalization including defaults; never a generic serializer.
@@ -1138,9 +1195,12 @@ impl Flowd for FlowdService {
         )?;
 
         if recovered {
-            let record = backend
-                .get_attempt(execution_id)
-                .map_err(Self::status_from_protocol_error)?;
+            let backend_clone = backend.clone();
+            let record =
+                tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
+                    .await
+                    .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                    .map_err(Self::status_from_protocol_error)?;
             return Ok(TonicResponse::new(BeginExecutionResponse {
                 execution_id: Some(execution_id.into()),
                 preparation_operation_id: Some(record.preparation_operation_id.into()),
@@ -1185,7 +1245,13 @@ impl Flowd for FlowdService {
                 .unwrap_or_default()
                 .as_secs(),
         };
-        let outcome = match backend.begin(&intent, execution_id, preparation_operation_id) {
+        let backend_clone = backend.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            backend_clone.begin(&intent, execution_id, preparation_operation_id)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join error: {}", e)))?;
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 // The engine may reject before it takes a project slot (in
@@ -1214,16 +1280,21 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetExecutionRequest>,
     ) -> Result<TonicResponse<GetExecutionResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.read")?;
         let inner = request.into_inner();
         let execution_id: OperationId = inner
             .execution_id
             .ok_or_else(|| Status::invalid_argument("missing execution id"))?
             .into();
-        let backend = self.execution_backend_required()?;
+        let backend = self.execution_backend_required()?.clone();
 
-        let record = backend
-            .get_attempt(execution_id)
+        let record = tokio::task::spawn_blocking(move || backend.get_attempt(execution_id))
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
             .map_err(Self::status_from_protocol_error)?;
         if record.session_id != auth_ctx.session_id {
             return Err(Status::permission_denied(
@@ -1240,24 +1311,31 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<CancelExecutionRequest>,
     ) -> Result<TonicResponse<CancelExecutionResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let auth_ctx = self.authenticate(&request, "operation.cancel")?;
         let inner = request.into_inner();
         let execution_id: OperationId = inner
             .execution_id
             .ok_or_else(|| Status::invalid_argument("missing execution id"))?
             .into();
-        let backend = self.execution_backend_required()?;
+        let backend = self.execution_backend_required()?.clone();
 
-        let record = backend
-            .get_attempt(execution_id)
+        let backend_clone = backend.clone();
+        let record = tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
             .map_err(Self::status_from_protocol_error)?;
         if record.session_id != auth_ctx.session_id {
             return Err(Status::permission_denied(
                 "this session does not own the execution attempt",
             ));
         }
-        let status = backend
-            .cancel_attempt(execution_id)
+        let status = tokio::task::spawn_blocking(move || backend.cancel_attempt(execution_id))
+            .await
+            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
             .map_err(Self::status_from_protocol_error)?;
         let result = match status {
             forge_flowd_protocol::AttemptStatus::Cancelled => CancellationResult::Stopping,
@@ -1282,6 +1360,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<CreateChildSessionRequest>,
     ) -> Result<TonicResponse<CreateChildSessionResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
 
@@ -1322,6 +1404,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<RotateCredentialRequest>,
     ) -> Result<TonicResponse<RotateCredentialResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
 
@@ -1342,6 +1428,10 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<RevokeSessionRequest>,
     ) -> Result<TonicResponse<RevokeSessionResponse>, Status> {
+        let _control_permit = self
+            .control_semaphore
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
 

@@ -128,6 +128,21 @@ pub struct ResourceLimits {
     pub disk_bytes: Option<u64>,
 }
 
+impl ResourceLimits {
+    pub fn cpus_flag(&self) -> Option<String> {
+        self.cpu_millicores
+            .map(|m| format!("{:.3}", m as f64 / 1000.0))
+    }
+
+    pub fn memory_flag(&self) -> Option<String> {
+        self.memory_bytes.map(|b| format!("{}b", b))
+    }
+
+    pub fn disk_flag(&self) -> Option<String> {
+        self.disk_bytes.map(|d| format!("{}", d))
+    }
+}
+
 /// Opaque bearer credential for transport authorization metadata.
 ///
 /// Per docs/flowd-transports.md §6.2: "Send the credential in gRPC
@@ -671,18 +686,22 @@ pub enum AttemptStatus {
     Failed,
     /// Explicitly cancelled — invalidated for passing evidence.
     Cancelled,
+    /// Cancellation requested and in progress; awaiting verified process termination.
+    Cancelling,
     /// The attempt's lease expired or its session lapsed between steps —
     /// invalidated for passing evidence.
     Abandoned,
     /// Daemon crashed mid-attempt; outcome not yet re-established.
     Reconciling,
+    /// The execution effect or termination could not be established.
+    Unknown,
 }
 
 impl AttemptStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Abandoned
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Abandoned | Self::Unknown
         )
     }
 
@@ -699,8 +718,10 @@ impl AttemptStatus {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Cancelling => "cancelling",
             Self::Abandoned => "abandoned",
             Self::Reconciling => "reconciling",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -714,8 +735,10 @@ impl AttemptStatus {
             "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
             "cancelled" => Some(Self::Cancelled),
+            "cancelling" => Some(Self::Cancelling),
             "abandoned" => Some(Self::Abandoned),
             "reconciling" => Some(Self::Reconciling),
+            "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
@@ -731,31 +754,43 @@ impl AttemptStatus {
         match (self, next) {
             (Preparing, Ready) => true,
             (Preparing, Failed) => true,
+            (Preparing, Cancelling) => true,
             (Preparing, Cancelled) => true,
             (Preparing, Abandoned) => true,
+            (Preparing, Reconciling) => true,
+            (Preparing, Unknown) => true,
             (Ready, RunningStep) => true,
+            (Ready, Cancelling) => true,
             (Ready, Cancelled) => true,
             (Ready, Abandoned) => true,
+            (Ready, Reconciling) => true,
             (RunningStep, Ready) => true,
             (RunningStep, Finalizing) => true,
             (RunningStep, Failed) => true,
+            (RunningStep, Cancelling) => true,
             (RunningStep, Cancelled) => true,
             (RunningStep, Abandoned) => true,
+            (RunningStep, Reconciling) => true,
+            (RunningStep, Unknown) => true,
+            (Cancelling, Cancelled) => true,
+            (Cancelling, Reconciling) => true,
+            (Cancelling, Unknown) => true,
             (Finalizing, Succeeded) => true,
             (Finalizing, Failed) => true,
+            (Finalizing, Cancelling) => true,
             (Finalizing, Cancelled) => true,
             (Finalizing, Abandoned) => true,
-            (Preparing, Reconciling) => true,
-            (Ready, Reconciling) => true,
-            (RunningStep, Reconciling) => true,
             (Finalizing, Reconciling) => true,
+            (Finalizing, Unknown) => true,
             (Reconciling, Ready) => true,
             (Reconciling, RunningStep) => true,
             (Reconciling, Finalizing) => true,
             (Reconciling, Succeeded) => true,
             (Reconciling, Failed) => true,
+            (Reconciling, Cancelling) => true,
             (Reconciling, Cancelled) => true,
             (Reconciling, Abandoned) => true,
+            (Reconciling, Unknown) => true,
             _ => false,
         }
     }
@@ -838,6 +873,18 @@ pub struct AttemptRecord {
     pub finished_at: Option<u64>,
     pub failure_reason: Option<String>,
     pub lease_until: Option<u64>,
+    /// Absolute immutable attempt horizon covering preparation, gaps, commands, and cleanup.
+    #[serde(default)]
+    pub absolute_deadline: Option<u64>,
+    /// Persisted watchdog record ID currently supervising the active workload.
+    #[serde(default)]
+    pub active_watchdog_id: Option<String>,
+    /// Cumulative subprocess output bytes drained for this attempt.
+    #[serde(default)]
+    pub output_bytes: u64,
+    /// Whether the executor was marked degraded due to uncertain capacity or termination.
+    #[serde(default)]
+    pub degraded: bool,
 }
 
 impl AttemptRecord {
@@ -851,6 +898,39 @@ impl AttemptRecord {
         self.next_step_index()
             .map(|i| self.steps[i].step_id.as_str())
     }
+}
+
+/// Persisted watchdog record representing an external authority-controlled watchdog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchdogRecord {
+    pub watchdog_id: String,
+    pub execution_id: OperationId,
+    pub runtime_kind: WatchdogRuntimeKind,
+    pub target_identity: String,
+    pub absolute_deadline: u64,
+    pub armed_at: u64,
+    pub disarmed: bool,
+    pub status: WatchdogStatus,
+}
+
+/// Status of an external watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogStatus {
+    Armed,
+    Disarmed,
+    Triggered,
+    Reconciled,
+}
+
+/// Runtime target kind for watchdog termination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogRuntimeKind {
+    DockerContainer,
+    ProcessTree,
+    Simulated,
 }
 
 /// A project registered with the flowd authority — the only source of
@@ -1478,9 +1558,25 @@ mod tests {
             finished_at: None,
             failure_reason: None,
             lease_until: Some(1000),
+            absolute_deadline: Some(5000),
+            active_watchdog_id: None,
+            output_bytes: 0,
+            degraded: false,
         };
         assert_eq!(record.next_step_id(), Some("test"));
         assert_eq!(record.next_step_index(), Some(1));
+    }
+
+    #[test]
+    fn resource_limits_helpers() {
+        let limits = ResourceLimits {
+            cpu_millicores: Some(1500),
+            memory_bytes: Some(2147483648),
+            disk_bytes: Some(10737418240),
+        };
+        assert_eq!(limits.cpus_flag(), Some("1.500".to_string()));
+        assert_eq!(limits.memory_flag(), Some("2147483648b".to_string()));
+        assert_eq!(limits.disk_flag(), Some("10737418240".to_string()));
     }
 
     /// Intent digest is the JCS of the submitted spec — deterministic and

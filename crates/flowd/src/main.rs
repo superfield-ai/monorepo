@@ -15,6 +15,23 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if args.first().map(|s| s.as_str()) == Some("watchdog") {
+        let record_flag = args.iter().position(|a| a == "--record");
+        if let Some(pos) = record_flag {
+            if let Some(path_str) = args.get(pos + 1) {
+                if let Err(e) =
+                    forge_flowd::watchdog::run_watchdog_loop(std::path::Path::new(path_str))
+                {
+                    eprintln!("flowd watchdog error: {e}");
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+        }
+        eprintln!("Usage: flowd watchdog --record <path>");
+        return ExitCode::FAILURE;
+    }
+
     // `--version`/`--help` are answered before anything touches the config.
     // They used to fall through to `parse_config_path`, which ignores every
     // flag it does not recognise: `flowd --version` on a host with no

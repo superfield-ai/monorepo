@@ -235,6 +235,24 @@ Semantics the client must honour:
   begun acting does not abort it — the action is short and the audit line is
   written regardless.
 
+### 4.1 Numeric budgets, concurrency limits, and runtime supervision (`flowd-v2-runtime-supervision`)
+
+The v2 runtime supervision engine (`flowd-v2-runtime-supervision`, `docs/flowd-transports.md` §8.3 & §8.4) enforces explicit concurrency partitioning, latency budgets, and resource supervision:
+
+- **Concurrency partitions**:
+  - `MAX_CONCURRENT_BUILDS = 10`: bounds concurrent heavy container executions and confined builders admitted across projects to prevent CPU/IO exhaustion.
+  - `MAX_CONCURRENT_CONTROL = 50`: dedicated semaphore capacity for small authenticated read and cancel operations (`GetServerInfo`, `PreviewRun`, `GetOperation`, `CancelOperation`, `CancelExecution`, `RenewExecutionLease`, session management). Small control operations are isolated from build workloads and cannot be starved.
+  - `MAX_CONCURRENT_WATCHERS = 100`: dedicated streaming capacity for concurrent event watchers.
+- **Latency and timing budgets**:
+  - **Daemon startup and self-check budget**: `<= 2.0s`. Ensures fast daemon restart, crash recovery, and socket re-binding.
+  - **Connection and TLS handshake budget**: `<= 1.0s`. Bounds handshake duration and prevents client hangs under degraded network conditions.
+  - **Control latency under heavy build load**: `<= 50ms`. Achieved by isolating control semaphore capacity from build execution and delegating all synchronous runtime backend calls to `tokio::task::spawn_blocking`, ensuring the async network event loop is never blocked.
+  - **Watchdog termination grace period**: `5.0s`. External watchdogs issue graceful termination (`SIGTERM` / `docker stop -t 5`) followed by immediate hard termination (`SIGKILL` / `docker kill`) after 5.0 seconds, allowing processes to flush diagnostics while guaranteeing prompt resource reclamation.
+- **Streaming and message sizing budgets**:
+  - **Maximum RPC message size**: `16 MiB`. Accommodates structured RFC 8785 JCS manifests, candidate provenance, and bounded control envelopes while preventing memory exhaustion attacks.
+  - **Streaming event chunk size**: `64 KiB`. Subprocess stdout and stderr are continuously drained, scrubbed across chunk boundaries via `SecretScrubber`, and streamed to clients in bounded 64 KiB chunks, ensuring responsiveness without excessive framing overhead.
+  - **Output quota enforcement**: `OUTPUT_LIMIT_EXCEEDED` triggers process and container termination when total cumulative output exceeds configured limits (default 100 MiB), recording actual termination state before releasing slot reservations.
+
 ## 5. Configuration
 
 ### 5.1 `/etc/flowd/config.yaml`
@@ -692,6 +710,7 @@ is-active flowd` is the health check.
 | §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
 | §7.1 authority-resolved execution and §8.1/§8.2 v2 execution attempts: `flowd-transports.md`'s `BeginExecution`/per-step `SubmitRun`/`GetExecution`/`CancelExecution` surface, authority-owned attempt records (one slot, one isolated shared workspace per complete sequential attempt), daemon-resolved manifests (registered `projects:` in policy.yaml), restricted RFC 8785 JCS intent/manifest digests, confined builders with recorded provenance, exact merge-candidate binding, non-gating developer workspaces, policy adoption that cannot remove required checks | `flowd-v2-execution-attempts-provenance` (see `crates/flowd/src/execution.rs`; cross-node receipts and protected ref pushes are a later feature) |
+| §4.1, `flowd-transports.md` §8.3 & §8.4 runtime supervision: external authority-controlled watchdog arming and persistence, crash reconciliation without blind replay, idempotent cancellation with container stop verification, attempt horizons/deadlines, continuous secret-scrubbed output draining across chunk boundaries, `OUTPUT_LIMIT_EXCEEDED` termination and diagnostic capture, degraded executor capacity reservation retention, control/build concurrency partitioning via semaphores, non-blocking network event loop, CPU/memory/disk runtime limit enforcement, and numeric budgets | `flowd-v2-runtime-supervision` |
 
 ## 13. Open questions
 
