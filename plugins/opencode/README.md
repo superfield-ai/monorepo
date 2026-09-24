@@ -83,3 +83,17 @@ An OS scheduler is optional recovery for a lost host session, not the mechanism 
 The shared skill defines restart, claim, wave, and merge behavior. The
 `session.idle` adapter only applies the shared trunk-clean hook when OpenCode
 goes idle.
+
+The same source directory is also an Antigravity plugin. Antigravity loads the
+root `plugin.json`, shared `skills/`, `agents/`, `rules/`, and `hooks.json` from
+`plugins/forgectl`. For a workspace-local install, run:
+
+```sh
+bash plugins/forgectl/antigravity-install.sh
+```
+
+For a managed Antigravity CLI or IDE install, use:
+
+```sh
+agy plugin install plugins/forgectl
+```
